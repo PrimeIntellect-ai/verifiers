@@ -23,6 +23,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.tunnel import PrimeTunnel
 from verifiers.v1.mcp.server import (
+    READY_PATH,
     STATE_ROUTE_PARAM,
     STATE_SIGNATURE_PARAM,
     STATE_URL_PARAM,
@@ -58,15 +59,22 @@ _PACKAGE_BUILD_STATES: dict[
     tuple[Path, asyncio.AbstractEventLoop], _PackageBuildState
 ] = {}
 
-# Any HTTP response, including MCP's 406 to a bare GET, proves the server is listening.
+# A reused port must not let another rollout's server satisfy readiness.
 _PROBE = """
-import sys, time, urllib.error, urllib.request
+import http.client, sys, time, urllib.error, urllib.request
+expected = sys.argv[2].encode()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 for _ in range(180):
     try:
-        urllib.request.urlopen(sys.argv[1], timeout=2); sys.exit(0)
-    except urllib.error.HTTPError:
-        sys.exit(0)
-    except Exception:
+        with opener.open(sys.argv[1], timeout=2) as response:
+            if response.status == 200 and response.read(len(expected) + 1) == expected:
+                sys.exit(0)
+            print('MCP readiness instance mismatch', file=sys.stderr)
+            sys.exit(2)
+    except urllib.error.HTTPError as error:
+        print(f'MCP readiness returned HTTP {error.code}', file=sys.stderr)
+        sys.exit(2)
+    except (OSError, urllib.error.URLError, http.client.HTTPException):
         time.sleep(1)
 sys.exit(1)
 """
@@ -318,6 +326,10 @@ async def serve_in_runtime(
         "VF_CONFIG": server.config.model_dump_json(),
         "VF_STATE_URL": state_url or "",
         "VF_STATE_SECRET": state_secret,
+        "VF_MCP_INSTANCE_ID": secrets.token_hex(32),
+        "MCP_HOST": "127.0.0.1",
+        "MCP_PORT": "0",
+        "MCP_PORT_FILE": "",
     }
     if runtime.type == "subprocess":
         # Keep provider temp files in the runtime workdir so cleanup removes them.
@@ -353,11 +365,19 @@ async def serve_in_runtime(
         except ToolsetError as e:
             raise ToolsetError(f"{e}: {await log_tail(runtime, log)}") from e
     probe = await runtime.run(
-        [python, "-c", _PROBE, f"http://127.0.0.1:{port}/mcp"], {}
+        [
+            python,
+            "-c",
+            _PROBE,
+            f"http://127.0.0.1:{port}{READY_PATH}",
+            env["VF_MCP_INSTANCE_ID"],
+        ],
+        {},
     )
     if probe.exit_code != 0:
         raise ToolsetError(
-            f"tool server {server.server_name!r} not serving in runtime: {await log_tail(runtime, log)}"
+            f"tool server {server.server_name!r} not serving in runtime: "
+            f"{probe.stderr[-2000:]} {await log_tail(runtime, log)}"
         )
     return port
 

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # State calls may cross a tunnel, so allow transient startup failures without hanging forever.
 STATE_TIMEOUT = 30.0  # seconds per request
 STATE_RETRIES = 4
+READY_PATH = "/_verifiers/ready"
 
 
 async def _channel_request(
@@ -276,14 +277,15 @@ class ServerBase(Generic[ConfigT, StateT]):
 
         _die_with_parent()
         host = os.environ.get("MCP_HOST", "127.0.0.1")
-        # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
-        # before setup so an expensive setup does not block port discovery.
+        # Reserve the listening port before publishing it or awaiting expensive setup.
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
+        sock.listen(2048)
         port_file = os.environ.get("MCP_PORT_FILE")
         if port_file:
             Path(port_file).write_text(str(sock.getsockname()[1]))
+        instance_id = os.environ.get("VF_MCP_INSTANCE_ID", "").encode()
 
         async def serve() -> None:
             import httpx
@@ -316,6 +318,26 @@ class ServerBase(Generic[ConfigT, StateT]):
                     )
 
                     async def app(scope, receive, send):
+                        if (
+                            instance_id
+                            and scope["type"] == "http"
+                            and scope["path"] == READY_PATH
+                            and scope["method"] == "GET"
+                        ):
+                            await send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 200,
+                                    "headers": [
+                                        (b"content-type", b"text/plain"),
+                                        (b"cache-control", b"no-store"),
+                                    ],
+                                }
+                            )
+                            await send(
+                                {"type": "http.response.body", "body": instance_id}
+                            )
+                            return
                         query = (
                             parse_qs(
                                 scope.get("query_string", b"").decode(),
@@ -335,7 +357,10 @@ class ServerBase(Generic[ConfigT, StateT]):
             finally:
                 self._state_client = None
 
-        asyncio.run(serve())
+        try:
+            asyncio.run(serve())
+        finally:
+            sock.close()
 
     @classmethod
     def _config_cls(cls) -> type[BaseConfig]:
