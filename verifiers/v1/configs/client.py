@@ -97,6 +97,9 @@ class TrainClientConfig(BaseClientConfig):
     demand, so N concurrent rollouts hold ~N/multiplex tokenizers. A renderer is only busy
     for the render itself (ms against a multi-second turn), so one absorbs many rollouts;
     lower this when rendering is the slow part (very long prompts, frequent bridge misses)."""
+    require_logprobs: bool = True
+    """Require a sampled logprob per completion token. False captures token ids from an
+    endpoint that omits logprobs (e.g. a hosted generate endpoint), leaving them empty."""
 
 
 # Discriminated union for a CLI-selectable client (`--client.type eval|train`).

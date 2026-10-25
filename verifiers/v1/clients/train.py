@@ -473,6 +473,7 @@ class TrainClient(Client):
                     sampling_params=sampling_params,
                     process_multimodal=process_multimodal,
                     cache_salt=cache_salt,
+                    require_logprobs=self.config.require_logprobs,
                     extra_headers={SESSION_ID_HEADER: session_id}
                     if session_id
                     else None,
