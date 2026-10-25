@@ -442,9 +442,10 @@ class TrainClient(Client):
                     prompt_ids = bridged.token_ids
                     prompt_attribution = bridged
                     bridged_turn = turn
-                    sampling_params["routed_experts_prompt_start"] = max(
-                        turn.path_len - 1, 0
-                    )
+                    if self.config.send_routed_experts_prompt_start:
+                        sampling_params["routed_experts_prompt_start"] = max(
+                            turn.path_len - 1, 0
+                        )
 
             # Render here (encode-side, so through the slot) rather than inside `generate`:
             # handed prebuilt prompt_ids, generate's own renderer touches are decode-side

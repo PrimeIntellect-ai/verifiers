@@ -98,6 +98,9 @@ class TrainClientConfig(BaseClientConfig):
     for the render itself (ms against a multi-second turn), so one absorbs many rollouts;
     lower this when rendering is the slow part (very long prompts, frequent bridge misses)."""
     require_logprobs: bool = True
+    send_routed_experts_prompt_start: bool = True
+    """Send prime-rl's vLLM bridge offset on bridged turns; endpoints without that
+    extension reject it."""
     """Require a sampled logprob per completion token. False captures token ids from an
     endpoint that omits logprobs (e.g. a hosted generate endpoint), leaving them empty."""
 
