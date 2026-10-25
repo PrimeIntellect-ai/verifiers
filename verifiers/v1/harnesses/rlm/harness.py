@@ -87,6 +87,12 @@ class PopulationConfig(BaseConfig):
     """Let agents read each other's conversations without waking them."""
     max_seconds: PositiveFloat | None = None
     """Episode wall clock; the episode ends with its current answer when it runs out."""
+    artifacts: list[str] | None = None
+    """Final files the task scores (relative to the working directory); agents replace
+    them only through revision-checked publication."""
+    process_isolation: Literal["none", "per_agent"] | None = None
+    """`per_agent` runs each agent's processes under its own uid in a shared group (the
+    runtime must run rlm as root); `none` shares one uid."""
 
 
 class RLMHarnessConfig(HarnessConfig):

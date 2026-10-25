@@ -55,7 +55,15 @@ def test_rlm_population_reaches_the_policy_and_the_trace():
         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="q")),
     )
     harness = RLMHarness(
-        RLMHarnessConfig(id="rlm", population={"founders": 3, "max_seconds": 600})
+        RLMHarnessConfig(
+            id="rlm",
+            population={
+                "founders": 3,
+                "max_seconds": 600,
+                "artifacts": ["out/final.txt"],
+                "process_isolation": "per_agent",
+            },
+        )
     )
     payload = harness._runtime_metadata(
         SimpleNamespace(model="m"),
@@ -65,7 +73,12 @@ def test_rlm_population_reaches_the_policy_and_the_trace():
         "s",
         None,
     )[RLM_RUNTIME_METADATA_KEY]
-    assert payload["policy"]["population"] == {"founders": 3, "max_seconds": 600.0}
+    assert payload["policy"]["population"] == {
+        "founders": 3,
+        "max_seconds": 600.0,
+        "artifacts": ["out/final.txt"],
+        "process_isolation": "per_agent",
+    }
 
     metadata = {
         RLM_SESSION_METADATA_KEY: {
