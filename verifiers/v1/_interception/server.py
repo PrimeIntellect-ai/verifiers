@@ -837,7 +837,7 @@ class InterceptionServer(Interception):
         session.trace.calls.append(call)
         if not session.judge_only and session.limits.turn_capped(call):
             session.trace.stop("max_turn_tokens")
-        session.trace.notify()
+        session.trace._notify()
 
     async def handle_request(
         self, request: web.Request, dialect: Dialect
@@ -1022,7 +1022,7 @@ class InterceptionServer(Interception):
             body: dict, turn: graph.PendingTurn | None = None
         ) -> tuple[Response, bytes | None]:
             if relay:
-                reply = await client.relay(
+                reply = await client._relay(
                     dialect,
                     body,
                     headers=upstream_headers,
@@ -1083,7 +1083,7 @@ class InterceptionServer(Interception):
                                 "error": str(error) if error is not None else None,
                             }
                         )
-                        session.trace.notify()
+                        session.trace._notify()
 
             return await respond(sample_judge())
 
@@ -1153,7 +1153,7 @@ class InterceptionServer(Interception):
             return self._fail(session, dialect, error)
         # The tail is what the harness added since the last turn (tool results, user
         # turns): live watchers see it now rather than with the model's reply.
-        session.trace.preview(turn, turn.tail)
+        session.trace._preview(turn, turn.tail)
         if session.on_turn_input is not None:
             on_input, session.on_turn_input = session.on_turn_input, None
             on_input()
@@ -1305,7 +1305,7 @@ class InterceptionServer(Interception):
             if ctx.model:
                 body["model"] = ctx.model
             body = self.mediate_capabilities(session, dialect, body)[0]
-            result = await self._client(ctx.client).relay_aux(
+            result = await self._client(ctx.client)._relay_aux(
                 dialect,
                 route.removeprefix("/v1") if route.startswith("/v1/v1/") else route,
                 body,

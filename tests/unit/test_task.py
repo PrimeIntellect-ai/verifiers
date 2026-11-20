@@ -76,7 +76,7 @@ async def test_config_plugged_fns_merge_and_override(tmp_path) -> None:
     )
 
     # the plugged `single_turn` replaces the decorated one: no stop after one turn
-    no_reply, stop = task.hooks("stop")
+    no_reply, stop = task._hooks("stop")
     assert stop.__name__ == "single_turn"
     assert not await stop(trace)
     assert no_reply.stop_skip_scoring and not stop.stop_skip_scoring
@@ -95,7 +95,7 @@ async def test_config_plugged_fns_merge_and_override(tmp_path) -> None:
     # a fn-less entry must name an existing decorated method
     config = vf.TaskConfig(rewards={"nope": vf.RewardFunctionConfig(weight=1.0)})
     with pytest.raises(ValueError, match="no @vf.reward method named 'nope'"):
-        HookTask(HookData(idx=0, prompt="abc"), config).hooks("reward")
+        HookTask(HookData(idx=0, prompt="abc"), config)._hooks("reward")
 
 
 async def test_defer_scoring_defers_only_task_scoring() -> None:
@@ -105,7 +105,7 @@ async def test_defer_scoring_defers_only_task_scoring() -> None:
         task=vf.TraceTask(type="HookTask", data=task.data),
     )
 
-    await task.defer_scoring().score(trace)
+    await task._defer_scoring().score(trace)
     assert trace.rewards == {}
     invalid = trace.model_copy(deep=True)
     invalid.stop("format_violation")
@@ -131,7 +131,7 @@ def test_plugged_stops_set_skip_scoring(tmp_path) -> None:
         config = vf.TaskConfig(stops=stops)
         return {
             fn.__name__: fn.stop_skip_scoring
-            for fn in HookTask(data, config).hooks("stop")
+            for fn in HookTask(data, config)._hooks("stop")
         }
 
     # a fresh plugged stop scores by default; a fn-less entry keeps or overrides the decorator's

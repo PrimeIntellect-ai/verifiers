@@ -676,12 +676,12 @@ class PendingTurn:
                     for tool in [*self.trace.tools, *self.tools]
                 }.values()
             )
-        self.trace.clear_preview(self)
+        self.trace._clear_preview(self)
         return assistant_id
 
     def abandon(self) -> None:
         """The request failed or was cancelled before a commit: its preview goes."""
-        self.trace.clear_preview(self)
+        self.trace._clear_preview(self)
 
     def commit_prompt(self) -> int | None:
         """Record an input that terminated before model inference; returns the last
@@ -711,8 +711,7 @@ class PendingTurn:
                     for tool in [*self.trace.tools, *self.tools]
                 }.values()
             )
-        self.trace.clear_preview(self)
-        return parent
+        self.trace._clear_preview(self)
 
 
 def prepare_turn(

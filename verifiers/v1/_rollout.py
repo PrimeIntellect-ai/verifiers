@@ -244,8 +244,9 @@ class Rollout:
             (hook_boundary(fn, allow_trace=False), fn)
             for fn in discover_decorated(task, "intercept")
         ]
-        stops = [(hook_boundary(fn, allow_trace=True), fn) for fn in task.hooks("stop")]
-        # Each `skip_scoring` stop, mapped to its fixed reward (None for `True`).
+        stops = [
+            (hook_boundary(fn, allow_trace=True), fn) for fn in task._hooks("stop")
+        ]
         self._skip_scoring_stops = {
             fn.__name__: None if skip is True else float(skip)
             for _, fn in stops
@@ -361,7 +362,7 @@ class Rollout:
         """Record `stage`'s expired deadline as this rollout's outcome: a stop, not
         a failure — no further segments run, but finalize and scoring still do."""
         logger.debug("Hit the %s timeout", stage)
-        self.trace.record_timeout(stage)
+        self.trace._record_timeout(stage)
 
     async def open(self) -> bool:
         """Boot the rollout's world up to the point where segments can run: start
@@ -371,7 +372,7 @@ class Rollout:
         self._opened = True
         LIVE.add(self)
         self.trace.timing.boot.start = time.time()
-        self.trace.notify()
+        self.trace._notify()
         if self._borrowed_runtime is None:
             config = self.runtime_config
             name = self.trace.id
@@ -478,21 +479,18 @@ class Rollout:
                 now = time.time()
                 self.trace.timing.boot.end = now
                 self.trace.timing.setup.start = now
-                self.trace.notify()
-                # A restored box already holds the task's setup.
-                if self._restore is None:
-                    started = time.perf_counter()
-                    async with boundary(TaskError, "task setup"):
-                        await invoke(
-                            self.task.setup,
-                            {
-                                "trace": self.trace,
-                                "runtime": runtime,
-                                "deployment": self.deployment,
-                            },
-                        )
-                    logger.debug(
-                        "Set up task in %s", format_time(time.perf_counter() - started)
+                self.trace._notify()
+                started = time.perf_counter()
+                async with (
+                    boundary(TaskError, "task setup"),
+                ):
+                    await invoke(
+                        self.task.setup,
+                        {
+                            "trace": self.trace,
+                            "runtime": runtime,
+                            "deployment": self.deployment,
+                        },
                     )
                 started = time.perf_counter()
                 async with (
@@ -586,7 +584,7 @@ class Rollout:
                 services = (
                     {
                         name: self.deployment.target(name)
-                        for name in self.deployment.target_backends
+                        for name in self.deployment.target_names
                     }
                     if self.deployment.spec is not None
                     else {}
@@ -606,7 +604,7 @@ class Rollout:
                         # `service` names a task-declared service.
                         placements={
                             name: self.deployment.target(name)
-                            for name in self.deployment.tool_vms
+                            for name in self.deployment._tool_vms
                         },
                     )
                 )
@@ -619,7 +617,7 @@ class Rollout:
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
                 internal = {*services, *self.deployment.hosts.values()}
-                await self.deployment.prepare_execution(
+                await self.deployment._prepare_execution(
                     [
                         url
                         for url in [
@@ -771,7 +769,7 @@ class Rollout:
         now = time.time()
         self.trace.timing.setup.end = now
         self.trace.timing.agent.start = now
-        self.trace.notify()
+        self.trace._notify()
         logger.debug("Starting agent")
         return not self._session.stopped
 
@@ -1578,8 +1576,7 @@ class Rollout:
                 )
             if not self._agent_finished():
                 await self._close_harness()
-            self._session.flush_rewrites()
-            trace.notify()
+            trace._notify()
             if not self._failed and self._opened:
                 assert runtime is not None
                 assert self.deployment is not None
@@ -1636,12 +1633,12 @@ class Rollout:
                             boundary(TaskError, "task finalize"),
                         ):
                             await self._cleanup_harness(runtime)
-                            await self.deployment.stop_execution()
+                            await self.deployment._stop_execution()
                             await self.task.finalize_services(
                                 trace,
                                 {
                                     name: self.deployment.target(name)
-                                    for name in self.deployment.target_backends
+                                    for name in self.deployment.target_names
                                 },
                             )
                 except TimeoutError:
@@ -1656,7 +1653,7 @@ class Rollout:
                 now = time.time()
                 trace.timing.finalize.end = now
                 trace.timing.scoring.start = now
-                trace.notify()
+                trace._notify()
                 logger.debug(
                     "Finalized task in %s", format_time(trace.timing.finalize.duration)
                 )
@@ -1741,7 +1738,7 @@ class Rollout:
                         await self._close_harness()
                         await self._score_harness(runtime, self._metrics_deadline())
                 trace.timing.scoring.end = time.time()
-                trace.notify()
+                trace._notify()
                 logger.debug(
                     "Scored rollout in %s", format_time(trace.timing.scoring.duration)
                 )
@@ -1765,6 +1762,7 @@ class Rollout:
             ):
                 if span.start and not span.end:
                     span.end = now
+            trace._split_agent_time()
             if runtime is not None:
                 await self._cleanup_harness(runtime)
             # A failed attempt's retry restores the newest snapshot, which must be

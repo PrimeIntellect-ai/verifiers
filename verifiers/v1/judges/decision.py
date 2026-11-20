@@ -152,14 +152,8 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         finally:
             # The call was billed even if the score could not be parsed.
             if trace is not None:
-                logged = request.copy()
-                if images:
-                    del logged["images"]
-                    logged["image_count"] = len(images)
-                if trace_state is not None:
-                    logged["state"] = trace_state
-                trace.record_judge_call(
-                    name=self.reward_name, request=logged, response=response
+                trace._record_judge_call(
+                    name=self.reward_name, request=request, response=response
                 )
 
     async def score(self, task: TaskData, trace: Trace) -> float:
