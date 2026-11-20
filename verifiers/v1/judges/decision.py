@@ -6,26 +6,19 @@ from typing import Any, TypeVar, cast
 
 from pydantic import Field
 
-from verifiers.v1.clients.base import build_async_openai
-from verifiers.v1.configs.harness import ID
-from verifiers.v1.configs.judge import JudgeConfig
-from verifiers.v1.judge import (
+from verifiers.v1._clients.base import build_async_openai
+from verifiers.v1._configs.harness import ID
+from verifiers.v1._configs.judge import JudgeConfig
+from verifiers.v1._judge import (
     Judge,
     JudgeResponse,
     JudgeView,
     judge_question,
     judge_response,
 )
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
-from verifiers.v1.types import Messages, Usage
-
-_Result = TypeVar("_Result")
-_MAX_QUESTIONS = 64
-
-
-class DecisionScoreError(ValueError):
-    """The evaluations response has no valid numeric grade."""
+from verifiers.v1._task import TaskData
+from verifiers.v1._trace import Trace
+from verifiers.v1._types import Usage
 
 
 class DecisionJudgeConfig(JudgeConfig):
