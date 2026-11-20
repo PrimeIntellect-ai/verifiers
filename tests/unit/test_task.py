@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 import verifiers.v1 as vf
+from verifiers.v1._configs.scoring import ScoringConfig
 from verifiers.v1._graph import MessageNode
+from verifiers.v1._rollout import Rollout
 from verifiers.v1._types import AssistantMessage, UserMessage
 
 PLUGGED_FNS_PY = """
@@ -105,7 +107,7 @@ async def test_defer_scoring_defers_only_task_scoring() -> None:
         task=vf.TraceTask(type="HookTask", data=task.data),
     )
 
-    await task._defer_scoring().score(trace)
+    await task.defer_scoring().score(trace)
     assert trace.rewards == {}
     invalid = trace.model_copy(deep=True)
     invalid.stop("format_violation")
@@ -150,7 +152,7 @@ def test_skip_scoring_takes_a_reward(tmp_path) -> None:
     fns = tmp_path / "fns.py"
     fns.write_text(PLUGGED_FNS_PY)
     config = vf.TaskConfig(stops={"no_reply": vf.StopFunctionConfig(skip_scoring=-1)})
-    stops = HookTask(HookData(idx=0, prompt="abc"), config).hooks("stop")
+    stops = HookTask(HookData(idx=0, prompt="abc"), config)._hooks("stop")
     assert {fn.__name__: fn.stop_skip_scoring for fn in stops}["no_reply"] == -1.0
     assert vf.StopFunctionConfig(skip_scoring=True).skip_scoring is True
     with pytest.raises(ValueError, match="must be finite"):
