@@ -5,12 +5,51 @@ from typing import Literal
 from pydantic import Field, FiniteFloat, SerializationInfo, field_serializer
 from pydantic_config import BaseConfig
 
+from verifiers.v1._configs.client import BaseClientConfig
 from verifiers.v1._configs.retries import RetryConfig
 from verifiers.v1._configs.runtime import NetworkPolicyConfig, RuntimeConfig
-from verifiers.v1._utils.generic import merge_defaults
+from verifiers.v1._configs.sampling import SamplingConfig
+from verifiers.v1._utils.generic import deep_merge, merge_defaults
+
+
+class ScoringJudgeConfig(BaseClientConfig):
+    """Host inference for a packaged grader, reached through a temporary endpoint."""
+
+    model: str | None = None
+    """Override the grader's model; None preserves each request's model."""
+    sampling: SamplingConfig = SamplingConfig()
+    """Explicit settings override the grader's request, including provider parameters."""
+    env: dict[str, Literal["base_url", "api_key"]] = Field(
+        default_factory=lambda: {
+            "OPENAI_BASE_URL": "base_url",
+            "OPENAI_API_BASE": "base_url",
+            "OPENAI_API_KEY": "api_key",
+        }
+    )
+    """Grader environment names mapped to the temporary endpoint or session token."""
+
+    @field_serializer("sampling")
+    def _serialize_sampling(self, sampling: SamplingConfig) -> dict:
+        # Omitted settings must stay omitted after task/config transport.
+        return sampling.model_dump(exclude_unset=True)
+
+
+SkipReason = Literal[
+    "truncated",
+    "timeout",
+    "format_violation",
+    "max_turns",
+    "max_input_tokens",
+    "max_output_tokens",
+    "max_total_tokens",
+    "max_turn_tokens",
+    "compaction_failed",
+]
 
 
 class ScoringConfig(BaseConfig):
+    """Where and how a task's scoring runs."""
+
     mode: Literal["shared", "isolated"] = "shared"
     """Score in the workspace or restore into a fresh runtime."""
     runtime: RuntimeConfig | None = None
@@ -36,7 +75,7 @@ class ScoringConfig(BaseConfig):
     for a format violation, keeps no rewards."""
 
     @field_serializer("runtime")
-    def serialize_runtime(
+    def _serialize_runtime(
         self, runtime: RuntimeConfig | None, info: SerializationInfo
     ) -> dict | None:
         if runtime is None:

@@ -17,7 +17,7 @@ from verifiers.v1.harnesses._utils.install import ensure_installed, remove_dir
 from verifiers.v1.harnesses._utils.replay import strip_text
 
 PROGRAM_SOURCE = (Path(__file__).resolve().parent / "_program.py").read_text()
-HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
+HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}-{digest}"
 INSTALL = f"""
 set -e
 {_ENSURE_UV}
@@ -53,6 +53,8 @@ INSTALL_DIGEST = hashlib.sha256(INSTALL.encode()).hexdigest()[:12]
 
 
 class HermesAgentHarnessConfig(HarnessConfig):
+    """Config for the Hermes Agent harness."""
+
     version: PinnedVersion = "v0.23.2"
     """Hermes Agent Git release tag to install, pinned for reproducibility."""
     use_bundled_skill: bool = False
@@ -64,6 +66,8 @@ class HermesAgentHarnessConfig(HarnessConfig):
 
 
 class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
+    """Run Hermes Agent through its ACP server."""
+
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

@@ -78,12 +78,12 @@ async def serve_interception(
     lifecycle), else on a per-rollout `InterceptionServer` owned — brought up and torn
     down — by the caller's context."""
     # A remote runtime cannot reach a loopback-only shared interception.
-    if interception is not None and (runtime.is_local or interception.requires_tunnel):
+    if interception is not None and (runtime._is_local or interception.requires_tunnel):
         async with interception.acquire(session) as slot:
             yield slot
         return
     tunneled = requires_tunnel(
-        runtime.is_local,
+        runtime._is_local,
         [server.config for server in servers],
         shared_tools.values(),
     )

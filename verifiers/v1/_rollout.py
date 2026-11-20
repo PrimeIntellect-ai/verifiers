@@ -12,7 +12,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from verifiers.v1._clients import ModelRoute
-from verifiers.v1._configs.agent import AgentConfig
+from verifiers.v1._configs.agent import AgentConfig, RolloutCheckpointConfig
 from verifiers.v1._configs.runtime import NetworkPolicyConfig
 from verifiers.v1._configs.scoring import resolve_scoring
 from verifiers.v1._errors import (
@@ -25,7 +25,6 @@ from verifiers.v1._errors import (
     boundary,
 )
 from verifiers.v1._grading import (
-    bind_scoring_env,
     grade_task,
     score_shared,
     scoring_transaction,
@@ -33,7 +32,9 @@ from verifiers.v1._grading import (
 )
 from verifiers.v1._harness import Harness, HarnessSession
 from verifiers.v1._interception import Interception, serve_interception
+from verifiers.v1._interception.relay import Relay
 from verifiers.v1._mcp import SharedToolServer, serve_tools
+from verifiers.v1._restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1._runtimes import (
     Runtime,
     RuntimeConfig,
@@ -42,11 +43,16 @@ from verifiers.v1._runtimes import (
     make_backend,
 )
 from verifiers.v1._runtimes.private_network import tool_vms
-from verifiers.v1._session import RolloutLimits, RolloutSession, hook_boundary
+from verifiers.v1._session import (
+    RolloutLimits,
+    RolloutSession,
+    hook_boundary,
+)
 from verifiers.v1._state import state_cls
 from verifiers.v1._task import Task
-from verifiers.v1._trace import AgentInfo, Trace, TraceTask
+from verifiers.v1._trace import AgentInfo, Checkpoint, TimeSpan, Trace, TraceTask
 from verifiers.v1._types import Messages, Request, Response, SystemMessage, UserMessage
+from verifiers.v1._utils.aio import run_shielded
 from verifiers.v1._utils.artifacts import collect
 from verifiers.v1._utils.decorators import discover_decorated, invoke
 from verifiers.v1._utils.format import format_time
@@ -229,7 +235,7 @@ class Rollout:
             self.trace = Trace(
                 **({"id": trace_id} if trace_id is not None else {}),
                 attempt=attempt,
-                task=TraceTask.from_task(task),
+                task=TraceTask._from_task(task),
                 state=state_cls(type(task))(),
                 # The seat's resolved config, role overrides included — the agent
                 # this trace can be reproduced with.
@@ -247,6 +253,7 @@ class Rollout:
         stops = [
             (hook_boundary(fn, allow_trace=True), fn) for fn in task._hooks("stop")
         ]
+        # Each `skip_scoring` stop, mapped to its fixed reward (None for `True`).
         self._skip_scoring_stops = {
             fn.__name__: None if skip is True else float(skip)
             for _, fn in stops
@@ -480,17 +487,20 @@ class Rollout:
                 self.trace.timing.boot.end = now
                 self.trace.timing.setup.start = now
                 self.trace._notify()
-                started = time.perf_counter()
-                async with (
-                    boundary(TaskError, "task setup"),
-                ):
-                    await invoke(
-                        self.task.setup,
-                        {
-                            "trace": self.trace,
-                            "runtime": runtime,
-                            "deployment": self.deployment,
-                        },
+                # A restored box already holds the task's setup.
+                if self._restore is None:
+                    started = time.perf_counter()
+                    async with boundary(TaskError, "task setup"):
+                        await invoke(
+                            self.task.setup,
+                            {
+                                "trace": self.trace,
+                                "runtime": runtime,
+                                "deployment": self.deployment,
+                            },
+                        )
+                    logger.debug(
+                        "Set up task in %s", format_time(time.perf_counter() - started)
                     )
                 started = time.perf_counter()
                 async with (
@@ -501,7 +511,7 @@ class Rollout:
                     )
                     # A harness in a remote box reaches the interception server through
                     # a relay in its box, which starts alongside the harness setup.
-                    if not runtime.is_local:
+                    if not runtime._is_local:
                         self._relay = Relay(
                             runtime,
                             self.trace.id,
@@ -525,7 +535,7 @@ class Rollout:
                     else "its task has tool servers or services of its own"
                     if toolsets
                     or self._shared_tools
-                    or self.deployment.spec is not None
+                    or self.deployment._spec is not None
                     else None
                 )
                 self._memory = self.unsaveable is None and self._relay is not None
@@ -550,7 +560,7 @@ class Rollout:
                     self._relay is not None
                     and not toolsets
                     and not self._shared_tools
-                    and self.deployment.spec is None
+                    and self.deployment._spec is None
                 ):
                     self._session.reroute = self._reroute
                 (
@@ -586,7 +596,7 @@ class Rollout:
                         name: self.deployment.target(name)
                         for name in self.deployment.target_names
                     }
-                    if self.deployment.spec is not None
+                    if self.deployment._spec is not None
                     else {}
                 )
                 self._urls = await self._stack.enter_async_context(
@@ -1352,7 +1362,7 @@ class Rollout:
                 self.trace.checkpoints.remove(checkpoint)
         else:
             checkpoint.time.end = time.time()
-            self.trace.notify()
+            self.trace._notify()
             await self._prune()
         finally:
             self._durable.pop(checkpoint.id, None)
@@ -1576,6 +1586,7 @@ class Rollout:
                 )
             if not self._agent_finished():
                 await self._close_harness()
+            self._session.flush_rewrites()
             trace._notify()
             if not self._failed and self._opened:
                 assert runtime is not None
@@ -1762,14 +1773,13 @@ class Rollout:
             ):
                 if span.start and not span.end:
                     span.end = now
-            trace._split_agent_time()
             if runtime is not None:
                 await self._cleanup_harness(runtime)
             # A failed attempt's retry restores the newest snapshot, which must be
             # durable before the box goes.
             await self._settle_checkpoints(wait=not trace.ok)
             # After the settle: a capture that was still running has its hold time now.
-            trace.split_agent_time()
+            trace._split_agent_time()
             # Tear down here — the env's `finalize()` (later) needs only the traces,
             # not a live runtime. A borrowed runtime is its creator's to tear down,
             # not this rollout's.

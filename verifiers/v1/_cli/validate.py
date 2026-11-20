@@ -30,7 +30,6 @@ from verifiers.v1._cli.resume import distribute
 from verifiers.v1._configs.cli.validate import ValidateConfig
 from verifiers.v1._errors import TaskError, boundary
 from verifiers.v1._grading import (
-    bind_scoring_env,
     grade_task,
     score_shared,
     verifier_runtime,
@@ -317,7 +316,7 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
             config=config.deployment,
         )
         trace = Trace(
-            task=TraceTask.from_task(task),
+            task=TraceTask._from_task(task),
             state=state_cls(type(task))(),
             # No agent runs here — the info only records the runtime policy.
             agent=vf.AgentInfo(

@@ -6,20 +6,30 @@ from verifiers.v1._clients import ModelContext
 from verifiers.v1._configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1._harness import Harness
 from verifiers.v1._runtimes import ProgramResult, Runtime
+from verifiers.v1._runtimes.base import current_program
 from verifiers.v1._task import TaskData
 from verifiers.v1._trace import Trace
 from verifiers.v1.harnesses._utils.launch import stage_text
 
-PROGRAM_SOURCE = (Path(__file__).resolve().parent / "_program.py").read_text()
+REPEATED_FORMAT_ERROR_EXIT_CODE = 98
+PROGRAM_SOURCE = (
+    (Path(__file__).resolve().parent / "_program.py")
+    .read_text()
+    .replace("{repeated_format_error_exit_code}", str(REPEATED_FORMAT_ERROR_EXIT_CODE))
+)
 
 
 class MiniSWEAgentHarnessConfig(HarnessConfig):
+    """Config for the mini-swe-agent harness."""
+
     dialect: Literal["chat_completions"] = "chat_completions"
     version: PinnedVersion = "2.4.6"
     """mini-swe-agent release to install, pinned for reproducibility."""
 
 
 class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
+    """Run mini-swe-agent."""
+
     APPENDS_SYSTEM_PROMPT = False
     SUPPORTS_MCP = False
     SUPPORTS_MEMORY_RESTORE = True
