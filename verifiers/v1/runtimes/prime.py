@@ -100,7 +100,7 @@ class PrimeConfig(NetworkPolicyConfig):
     ``checkpoint`` and ``wait_for_checkpoint``)."""
     idle_timeout: float | None = 3600
     """Seconds of inactivity before the sandbox self-deletes (None disables)."""
-    timeout_minutes: int = Field(default=120, gt=0)
+    timeout_minutes: int = Field(default=1440, gt=0)
     """Maximum lifetime of the sandbox in minutes before the platform terminates it."""
     creates_per_min: int | None = None
     """Pace sandbox creation to this many per minute, enforced run-wide across every

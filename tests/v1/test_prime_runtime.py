@@ -10,14 +10,14 @@ from verifiers.v1.runtimes.prime import PrimeConfig, PrimeRuntime
 
 
 def test_prime_config_timeout_minutes_default_and_validation() -> None:
-    assert PrimeConfig().timeout_minutes == 120
+    assert PrimeConfig().timeout_minutes == 1440
     assert PrimeConfig(timeout_minutes=240).timeout_minutes == 240
     for bad in (-1, 0):
         with pytest.raises(ValidationError):
             PrimeConfig(timeout_minutes=bad)
 
 
-@pytest.mark.parametrize(("configured", "expected"), [(None, 120), (45, 45)])
+@pytest.mark.parametrize(("configured", "expected"), [(None, 1440), (45, 45)])
 @pytest.mark.asyncio
 async def test_prime_runtime_start_sends_finite_timeout_minutes(
     monkeypatch: pytest.MonkeyPatch, configured: int | None, expected: int
