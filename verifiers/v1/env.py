@@ -31,6 +31,7 @@ from verifiers.v1.interception import (
     requires_tunnel,
 )
 from verifiers.v1.mcp import SharedToolServer, serve_shared
+from verifiers.v1.pause import Pause, pausing
 from verifiers.v1.restore import EpisodeCalls
 from verifiers.v1.runtimes import SubprocessConfig, runtime_is_local
 from verifiers.v1.task import Task
@@ -76,6 +77,8 @@ class RunSlot:
     calls: EpisodeCalls | None = None
     """The agent calls of the attempt in flight, for an owner that saves the episode
     (`episode_restore_point`)."""
+    pause: Pause = field(default_factory=Pause)
+    """Holds back the episode's model calls while paused (`Pause`)."""
 
 
 ConfigT = TypeVar("ConfigT", bound=EnvConfig)
@@ -388,7 +391,11 @@ class Env(ABC, Generic[ConfigT]):
 
         started: float | None = None
         with scope(episode=short_id(slot.id)):
-            episode = await run_episode_with_retry(attempt, self.config.retries)
+            token = pausing.set(slot.pause)
+            try:
+                episode = await run_episode_with_retry(attempt, self.config.retries)
+            finally:
+                pausing.reset(token)
             elapsed = format_time(
                 time.perf_counter() - (started or time.perf_counter())
             )
