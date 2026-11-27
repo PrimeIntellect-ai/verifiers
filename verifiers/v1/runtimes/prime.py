@@ -100,6 +100,8 @@ class PrimeConfig(NetworkPolicyConfig):
     ``checkpoint`` and ``wait_for_checkpoint``)."""
     idle_timeout: float | None = 3600
     """Seconds of inactivity before the sandbox self-deletes (None disables)."""
+    timeout_minutes: int = Field(default=120, gt=0)
+    """Maximum lifetime of the sandbox in minutes before the platform terminates it."""
     creates_per_min: int | None = None
     """Pace sandbox creation to this many per minute, enforced run-wide across every
     env-server worker process (None/<= 0 disables it). (Tunnel creation is limited separately
@@ -178,7 +180,10 @@ class PrimeRuntime(Runtime):
         # prime's idle timeout is in whole minutes; convert from the seconds config surface
         # (raised to the SDK's 1-minute minimum).
         idle_minutes = (
-            max(1, math.ceil(self.config.idle_timeout / 60))
+            min(
+                self.config.timeout_minutes,
+                max(1, math.ceil(self.config.idle_timeout / 60)),
+            )
             if self.config.idle_timeout is not None
             else None
         )
@@ -186,7 +191,7 @@ class PrimeRuntime(Runtime):
             "cpu_cores": self.config.cpu,
             "memory_gb": self.config.memory,
             "gpu_count": gpu_count,
-            "timeout_minutes": -1,
+            "timeout_minutes": self.config.timeout_minutes,
             "idle_timeout_minutes": idle_minutes,
             "gpu_type": gpu_type,
             "region": self.config.region,
