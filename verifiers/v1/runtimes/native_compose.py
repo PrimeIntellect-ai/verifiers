@@ -821,8 +821,12 @@ class NativeProcesses:
                 # Internal-only services have no internet, including during setup.
                 await backend.prepare_execution([])
             install = f"printf %s {shlex.quote(host_entries)} >> /etc/hosts"
-            install += " && mkdir -p /run/lock && chmod 1777 /run/lock"
-            install += " && (printf 0 > /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || true)"
+            # Docker parity, best-effort: Debian's /var/lock points at /run/lock, which the
+            # VM's fresh /run tmpfs lacks, and Docker lets non-root processes bind ports <1024.
+            install += (
+                " && (mkdir -p /run/lock && chmod 1777 /run/lock;"
+                " printf 0 > /proc/sys/net/ipv4/ip_unprivileged_port_start; true) 2>/dev/null"
+            )
             if hostname:
                 install += (
                     f" && printf %s {shlex.quote(hostname)} > /proc/sys/kernel/hostname"
