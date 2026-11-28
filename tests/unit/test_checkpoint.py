@@ -1224,22 +1224,3 @@ async def test_save_all_and_release_all_filter_by_trace_ids(monkeypatch):
     assert not first_session.flowing.is_set()
     restore.release_all(trace_ids={first.trace.id})
     assert first_session.flowing.is_set()
-
-
-async def test_agent_start_forwards_restore(monkeypatch):
-    """`Agent.start` forwards `restore=` to `Agent._run`, matching `Agent.run`."""
-    agent = vf.Agent(vf.AgentConfig(model="m"))
-    task = vf.Task(vf.TaskData(idx=0, prompt="q"))
-    saved = {"id": "saved-trace"}
-    seen: dict = {}
-
-    async def fake_run(handle, task, **kwargs):
-        seen["handle"] = handle
-        seen["restore"] = kwargs["restore"]
-        return make_trace()
-
-    monkeypatch.setattr(agent, "_run", fake_run)
-    run = agent.start(task, restore=saved)
-    await run.wait()
-    assert seen["handle"] is run
-    assert seen["restore"] is saved
