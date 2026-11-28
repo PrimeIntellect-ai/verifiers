@@ -318,6 +318,7 @@ async def test_task_follow_up_loop_errors_and_timeout(monkeypatch):
             self.task, self.trace = task, make_trace()
             self._failed, self._failure = False, None
             self._agent_time_remaining = time_remaining
+            self._agent_time_spent = 0.0
             self.deleted_snapshots = set()
 
         async def open(self) -> bool:

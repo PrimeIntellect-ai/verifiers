@@ -1102,10 +1102,10 @@ class Agent:
                             run.fail(exc, stage="agent")
                             break
                         finally:
+                            elapsed = max(0.0, loop.time() - started)
+                            run._agent_time_spent += elapsed
                             if budget is not None:
-                                run._agent_time_remaining = max(
-                                    0.0, budget - (loop.time() - started)
-                                )
+                                run._agent_time_remaining = max(0.0, budget - elapsed)
                         if messages is None:
                             break
                         continuable = await run.step(messages)
