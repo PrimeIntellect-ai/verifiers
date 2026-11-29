@@ -301,8 +301,8 @@ async def test_request_hook_failure_fails_the_rollout(outcome):
     assert cancelled == ([True] if outcome == "keeps waiting" else [])
 
 
-async def test_task_follow_up_loop_errors_and_timeout(monkeypatch):
-    """`Task.follow_up` drives follow-up segments until None, records `TaskError`
+async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
+    """`Task.nudge` drives follow-up segments until None, records `TaskError`
     without aborting, and honors the remaining agent timeout budget."""
     from verifiers.v1 import agent as agent_mod
 
@@ -333,14 +333,14 @@ async def test_task_follow_up_loop_errors_and_timeout(monkeypatch):
             return self.trace
 
         async def abort(self) -> None:
-            raise AssertionError("follow_up failure must close, not abort")
+            raise AssertionError("nudge failure must close, not abort")
 
     monkeypatch.setattr(agent_mod, "Rollout", FakeRollout)
     agent = vf.Agent(vf.AgentConfig(model="m"))
     data = vf.TaskData(idx=0, prompt="go")
 
     class RepairTask(vf.Task):
-        async def follow_up(self, trace, runtime):
+        async def nudge(self, trace, runtime):
             trace.info["n"] = trace.info.get("n", 0) + 1
             return "fix it" if trace.info["n"] == 1 else None
 
@@ -349,7 +349,7 @@ async def test_task_follow_up_loop_errors_and_timeout(monkeypatch):
     assert seen_steps == [None, [vf.UserMessage(content="fix it")]]
 
     class FailingTask(vf.Task):
-        async def follow_up(self, trace, runtime):
+        async def nudge(self, trace, runtime):
             raise ValueError("bad output")
 
     failed = await agent.run(FailingTask(data))
@@ -358,7 +358,7 @@ async def test_task_follow_up_loop_errors_and_timeout(monkeypatch):
     ]
 
     class SlowTask(vf.Task):
-        async def follow_up(self, runtime):
+        async def nudge(self, runtime):
             await asyncio.sleep(10)
 
     time_remaining = 0.02

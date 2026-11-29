@@ -1077,10 +1077,10 @@ class Agent:
                         try:
                             async with (
                                 deadline,
-                                boundary(TaskError, "task follow_up"),
+                                boundary(TaskError, "task nudge"),
                             ):
-                                follow_up = await invoke(
-                                    task.follow_up,
+                                nudge = await invoke(
+                                    task.nudge,
                                     {
                                         "trace": run.trace,
                                         "runtime": run.runtime,
@@ -1088,9 +1088,7 @@ class Agent:
                                     },
                                 )
                                 messages = (
-                                    _as_messages(follow_up)
-                                    if follow_up is not None
-                                    else None
+                                    _as_messages(nudge) if nudge is not None else None
                                 )
                         except TimeoutError as exc:
                             if deadline.expired():
