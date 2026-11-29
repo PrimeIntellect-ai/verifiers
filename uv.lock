@@ -3273,7 +3273,7 @@ toml = [
 
 [[package]]
 name = "prime-sandboxes"
-version = "0.5.18"
+version = "0.5.20"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -3285,9 +3285,9 @@ dependencies = [
     { name = "pyqwest" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d5/e8/4c5375fc0e26e2878a4e0b5d21a6e8554413cea24c7a343dc5c707c51010/prime_sandboxes-0.5.18.tar.gz", hash = "sha256:0a241c834b5d85237b3364a5d89a831677ecb2fed68a654facfe80d8f21f24aa", size = 184734, upload-time = "2026-11-26T05:05:34.481Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/70/96/8542755f405e6290ec844a3e75bb2c8ee80cc008016f2d6bdf363b9d7d6d/prime_sandboxes-0.5.20.tar.gz", hash = "sha256:b38819c175d82885edfad67f6accdaf58e635803565e2028b623a5ebede9f749", size = 188046, upload-time = "2026-11-29T05:12:41.569Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fc/07/38c8b507569fffee8fc2e7f815107a808c9bde8d975016a8ca23be902f93/prime_sandboxes-0.5.18-py3-none-any.whl", hash = "sha256:d0ff75fdbd4cc30ea07f6dbf062683ddac9772ef79cd0188b56d75f75c67cdb1", size = 113451, upload-time = "2026-11-26T05:05:32.929Z" },
+    { url = "https://files.pythonhosted.org/packages/57/77/2bae7703e9fcc48daa6512682cc881fd9fccc079685434569f9b1f74b32f/prime_sandboxes-0.5.20-py3-none-any.whl", hash = "sha256:108232e4aec1708151a7a20a153f58b80634bd33bfd2b1a4e21c84bd5dcd3ce3", size = 115666, upload-time = "2026-11-29T05:12:40.047Z" },
 ]
 
 [[package]]
@@ -3443,7 +3443,7 @@ name = "protobuf-py"
 version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/72/ed/02fd902d9c51b7ff53dfc9a745eb11490722edfd30073af889e171f07b8e/protobuf_py-0.1.1.tar.gz", hash = "sha256:6bd08ac4d8f1661965bbe2685429d79043704cdd1ee720a7a89617331742240b", size = 133525, upload-time = "2026-06-24T19:02:15.271Z" }
 wheels = [
