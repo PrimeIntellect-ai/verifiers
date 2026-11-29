@@ -4,10 +4,10 @@ import asyncio
 import contextlib
 import json
 import shlex
-import time
+import sys
 import uuid
 from abc import abstractmethod
-from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, TypeAlias, TypeVar, cast
@@ -16,10 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.errors import HarnessError, InterceptionError
+from verifiers.v1.errors import HarnessError, InterceptionError, SandboxError
 from verifiers.v1.harness import Harness, HarnessSession
 from verifiers.v1.runtimes import ProgramResult, Runtime, RuntimeProcess
-from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes.base import _ENSURE_UV
 from verifiers.v1.semantic import (
     ACP_SEMANTIC_EDGES_METADATA_KEY,
     SemanticEdgeSet,
@@ -29,11 +29,11 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils.aio import run_shielded
 
-ACP_SOURCE = (Path(__file__).resolve().parent / "runner.py").read_text()
-MAX_PACKET_BYTES = 128 * 1024 * 1024
-ACP_ROOT = "/tmp/vf-acp"
-"""Where a detached runner keeps its socket, log and request files, per rollout."""
-RUNNER_START_SECONDS = 120
+_ACP_PKG = "agent-client-protocol==0.12.1"
+_RUNNER_VENV = "/var/tmp/vf-acp-venv"
+_MAX_FRAME = 32 * 1024 * 1024
+_RUNNER_SOURCE = (Path(__file__).resolve().parent / "runner.py").read_text()
+
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
     "max_turn_requests": "max_turns",
@@ -48,6 +48,128 @@ JsonValue: TypeAlias = (
     str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 )
 JsonObject: TypeAlias = dict[str, JsonValue]
+
+
+async def _prepare_acp_python(runtime: Runtime) -> list[str]:
+    """Resolve an interpreter in the harness sandbox with `agent-client-protocol` installed."""
+    if getattr(runtime, "type", "") not in ("docker", "prime"):
+        return [
+            "uv",
+            "run",
+            "--quiet",
+            "--no-project",
+            "--python",
+            sys.executable,
+            "--with",
+            _ACP_PKG,
+            "--with",
+            "httpx>=0.27.0",
+            "python",
+        ]
+    root_rt = runtime.backend.bind(env=runtime.env).with_user(None)
+    cache = root_rt.backend.cache
+    if "acp-python" in cache.uv_interpreters:
+        return [cache.uv_interpreters["acp-python"]]
+    async with cache.setup_lock:
+        if "acp-python" in cache.uv_interpreters:
+            return [cache.uv_interpreters["acp-python"]]
+        check = "import importlib.metadata as m, httpx; assert m.version('agent-client-protocol') == '0.12.1'"
+        venv_q = shlex.quote(_RUNNER_VENV)
+        cmd = (
+            "set -e; "
+            "sys_py=$(command -v python3 || command -v python); "
+            f'if [ -n "$sys_py" ] && "$sys_py" -I -c "{check}" >/dev/null 2>&1; then printf "%s\\n" "$sys_py"; exit 0; fi; '
+            f'if [ -x {venv_q}/bin/python ] && {venv_q}/bin/python -I -c "{check}" >/dev/null 2>&1; then printf "%s\\n" "{_RUNNER_VENV}/bin/python"; exit 0; fi; '
+            f"{{ {_ENSURE_UV}; }}; "
+            f"uv venv --allow-existing {venv_q} -q; "
+            f"uv pip install --python {venv_q} {shlex.quote(_ACP_PKG)} 'httpx>=0.27.0' -q; "
+            f'printf "%s\\n" "{_RUNNER_VENV}/bin/python"'
+        )
+        res = await root_rt.run(["sh", "-c", cmd], {})
+        if res.exit_code != 0 or not res.stdout.strip():
+            raise HarnessError(
+                f"ACP runner setup failed: {(res.stderr or res.stdout).strip()[-1000:]}"
+            )
+        python = res.stdout.strip().splitlines()[-1]
+        cache.uv_interpreters["acp-python"] = python
+        return [python]
+
+
+class _ACPRunnerRPC:
+    """Host-side framed stdio client to one `acp/runner.py` process in the harness sandbox."""
+
+    def __init__(self, process: RuntimeProcess) -> None:
+        self.process = process
+        self._pending: dict[str, asyncio.Future] = {}
+        self._write_lock = asyncio.Lock()
+        self._error: BaseException | None = None
+        self._stderr = bytearray()
+        self._tasks = [
+            asyncio.create_task(self._receive()),
+            asyncio.create_task(self._drain()),
+        ]
+
+    async def _receive(self) -> None:
+        buffer = bytearray()
+        try:
+            async for chunk in self.process.stdout:
+                buffer.extend(chunk)
+                while len(buffer) >= 4:
+                    size = int.from_bytes(buffer[:4], "big")
+                    if size > _MAX_FRAME:
+                        raise RuntimeError("ACP runner frame exceeds 32 MiB")
+                    if len(buffer) < size + 4:
+                        break
+                    message = json.loads(buffer[4 : 4 + size])
+                    del buffer[: 4 + size]
+                    future = self._pending.get(message["id"])
+                    if future is not None and not future.done():
+                        if "error" in message:
+                            future.set_exception(SandboxError(message["error"]))
+                        else:
+                            future.set_result(message["result"])
+            raise SandboxError(
+                f"ACP runner closed - {self._stderr.decode(errors='replace')}"
+            )
+        except BaseException as error:  # noqa: BLE001
+            self._error = error
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(error)
+
+    async def _drain(self) -> None:
+        async for chunk in self.process.stderr:
+            self._stderr.extend(chunk)
+            del self._stderr[:-4000]
+
+    async def call(self, operation: str, **values: Any) -> Any:
+        if self._error is not None:
+            raise self._error
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        data = json.dumps({**values, "id": request_id, "operation": operation}).encode()
+        if len(data) > _MAX_FRAME:
+            raise RuntimeError("ACP runner frame exceeds 32 MiB")
+        try:
+            async with self._write_lock:
+                await self.process.write(len(data).to_bytes(4, "big") + data)
+            return await future
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def close(self, *, abandon: bool = False) -> None:
+        try:
+            if abandon:
+                with contextlib.suppress(Exception):
+                    await self.process.abandon()
+            else:
+                with contextlib.suppress(Exception):
+                    await self.process.kill()
+        finally:
+            for task in self._tasks:
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
 class ACPTurn(BaseModel):
@@ -70,8 +192,13 @@ class ACPConfig:
     prompt: str | Messages | None
     mcp_urls: dict[str, str] | None = None
     system_prompt: str | None = None
+    cwd: str | None = None
+    """The session's working directory, such as the worker sandbox's workdir."""
     session_meta: JsonObject | None = None
     client_capabilities: JsonObject | None = None
+    required_agent_metadata: str | None = None
+    ready_file: str | None = None
+    """A trusted native plugin must create this file before the first prompt."""
     session_title: str | None = None
 
 
@@ -81,9 +208,7 @@ class ACPHarness(Harness[ConfigT]):
     SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = True
 
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(
-            ACP_SOURCE, {**self.config.resolved_env, "UV_FROZEN": "false"}
-        )
+        await _prepare_acp_python(runtime)
 
     def acp_turn_result(self, trace: Trace, result: ACPTurn) -> None:
         """Consume the typed result of one ACP prompt."""
@@ -101,13 +226,6 @@ class ACPHarness(Harness[ConfigT]):
             )
             trace.add_semantic_edges(edge_set)
 
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        """Configure the agent to ask before every tool call, so each request reaches the
-        runner's gate (`/tool` at `url`, keyed by `secret`). A harness that advertises
-        `SUPPORTS_TOOL_INTERCEPTION` implements this with the agent's own config."""
-
     @abstractmethod
     async def prepare_acp(
         self,
@@ -118,6 +236,7 @@ class ACPHarness(Harness[ConfigT]):
         secret: str,
         mcp_urls: dict[str, str],
         data: TaskData,
+        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         pass
 
@@ -133,10 +252,15 @@ class ACPHarness(Harness[ConfigT]):
         tool_interception_url: str | None = None,
     ) -> HarnessSession:
         config = await self.prepare_acp(
-            ctx, trace, runtime, endpoint, secret, mcp_urls, data
+            ctx,
+            trace,
+            runtime,
+            endpoint,
+            secret,
+            mcp_urls,
+            data,
+            tool_interception_url=tool_interception_url,
         )
-        if tool_interception_url is not None:
-            await self.gate_tools(config, runtime, tool_interception_url, secret)
         return ACPHarnessSession(
             self,
             ctx,
@@ -165,18 +289,6 @@ class ACPHarness(Harness[ConfigT]):
         )
 
 
-def _packet(value: JsonObject) -> bytes:
-    data = json.dumps(value, ensure_ascii=False).encode()
-    if len(data) > MAX_PACKET_BYTES:
-        raise ValueError(f"ACP session packet is too large: {len(data)} bytes")
-    return len(data).to_bytes(8, "big") + data
-
-
-def _turn_result(response: JsonObject) -> ACPTurn:
-    value = response.get("result")
-    return ACPTurn.model_validate(value)
-
-
 def _require_model_turn(trace: Trace, calls_before: int, result: ProgramResult) -> None:
     if (
         result.exit_code
@@ -186,28 +298,6 @@ def _require_model_turn(trace: Trace, calls_before: int, result: ProgramResult) 
         return
     detail = (result.stderr or result.stdout).strip()[-500:] or "<no output>"
     raise RuntimeError("ACP agent completed without committing a model turn: " + detail)
-
-
-class _PacketReader:
-    def __init__(self, source: AsyncIterator[bytes]) -> None:
-        self._source = source.__aiter__()
-        self._buffer = bytearray()
-
-    async def _readexactly(self, size: int) -> bytes:
-        while len(self._buffer) < size:
-            try:
-                self._buffer.extend(await anext(self._source))
-            except StopAsyncIteration as e:
-                raise EOFError("ACP process closed its stdout") from e
-        data = bytes(self._buffer[:size])
-        del self._buffer[:size]
-        return data
-
-    async def read(self) -> JsonObject:
-        size = int.from_bytes(await self._readexactly(8), "big")
-        if size > MAX_PACKET_BYTES:
-            raise ValueError(f"ACP session packet is too large: {size} bytes")
-        return json.loads((await self._readexactly(size)).decode())
 
 
 class ACPHarnessSession(HarnessSession):
@@ -238,188 +328,44 @@ class ACPHarnessSession(HarnessSession):
             tool_interception_url,
         )
         self.config = config
-        self._process: RuntimeProcess | None = None
-        self._reader: _PacketReader | None = None
-        self._stderr_tail = bytearray()
-        self._stderr_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
-        self._write_lock = asyncio.Lock()
-        self._responses: dict[int, asyncio.Future] = {}
-        self._request_id = 0
-        self._response_task: asyncio.Task | None = None
-        self._detached: list[str] | None = None
-        """The runner's argv once it runs as a job of the box (`memory`): each request
-        is then a job too, since no connection from the host survives a stopped box."""
-        self._prompt: dict[str, Any] | None = None
-        """The reply file and the trace's call count of the prompt request under way."""
+        self._rpc: _ACPRunnerRPC | None = None
+        self._graceful_close: bool = True
 
-    @property
-    def _dir(self) -> str:
-        return f"{ACP_ROOT}/{self.trace.id}"
-
-    @property
-    def _running(self) -> bool:
-        return self._process is not None or self._detached is not None
-
-    async def _start(self) -> None:
-        self._stderr_tail.clear()
-        program = await self.runtime.prepare_uv_script(
-            ACP_SOURCE,
-            {**self.config.env, "UV_FROZEN": "false"},
-            activate=False,
-        )
-        if self.memory:
-            socket = f"{self._dir}/socket"
-            await self.runtime.run(["mkdir", "-p", self._dir], {})
-            await self.runtime.run_background(
-                [*program, "--socket", socket],
-                self.config.env,
-                log=f"{self._dir}/runner.log",
+    async def _ensure_runner(self) -> _ACPRunnerRPC:
+        if self._rpc is None:
+            root_rt = self.runtime.backend.bind(env={}).with_user(None)
+            command = await _prepare_acp_python(root_rt)
+            process = await root_rt.exec(
+                [*command, "-I", "-u", "-c", _RUNNER_SOURCE], {}
             )
-            deadline = time.monotonic() + RUNNER_START_SECONDS
-            while (await self.runtime.run(["test", "-S", socket], {})).exit_code:
-                if time.monotonic() > deadline:
-                    raise RuntimeError(
-                        f"ACP runner did not start: {await self._runner_log()}"
-                    )
-                await asyncio.sleep(0.2)
-            self._detached = program
-            return
-        process = await self.runtime.exec(program, self.config.env)
-        self._process = process
-        self._reader = _PacketReader(process.stdout)
-        self._response_task = asyncio.create_task(self._read_responses(self._reader))
-        self._stderr_task = asyncio.create_task(self._drain_stderr(process.stderr))
-
-    async def _read_responses(self, reader: _PacketReader) -> None:
-        try:
-            while True:
-                response = await reader.read()
-                future = self._responses.get(response.get("id"))
-                if future is not None and not future.done():
-                    future.set_result(response)
-        except BaseException as error:  # noqa: BLE001 - settle callers on disconnect or shutdown
-            for future in self._responses.values():
-                if not future.done():
-                    future.set_exception(
-                        RuntimeError(f"ACP connection closed: {error}")
-                    )
-
-    async def _runner_log(self) -> str:
-        with contextlib.suppress(Exception):
-            log = await self.runtime.run(
-                ["tail", "-c", "4000", f"{self._dir}/runner.log"], {}
-            )
-            return log.stdout.strip()
-        return ""
-
-    async def _call(self, operation: str, payload: dict[str, Any]) -> JsonObject:
-        """One request to the detached runner, as a job of the box."""
-        assert self._detached is not None
-        name = uuid.uuid4().hex
-        request, reply = f"{self._dir}/{name}.request", f"{self._dir}/{name}.reply"
-        await self.runtime.write(
-            request,
-            json.dumps({"id": name, "operation": operation, **payload}).encode(),
-        )
-        program = None
-        if operation == "prompt":
-            program = current_program.get()
-            self._prompt = {"reply": reply, "calls_before": len(self.trace.calls)}
-        try:
-            result = await self.runtime.run(
-                [*self._detached, "--call", f"{self._dir}/socket", request, reply],
-                self.config.env,
-                program=program,
-            )
-        finally:
-            if operation == "prompt":
-                self._prompt = None
-        return await self._reply(result, reply)
-
-    async def _reply(self, result: ProgramResult, reply: str) -> JsonObject:
-        if result.exit_code:
-            detail = (result.stderr or result.stdout).strip()[-1000:]
-            raise RuntimeError(
-                f"ACP runner request failed (exit {result.exit_code}): {detail}"
-            )
-        response = json.loads(await self.runtime.read(reply))
-        if not response.get("ok"):
-            self._stderr_tail[:] = (await self._runner_log()).encode()
-        return response
-
-    def memory_state(self) -> dict[str, Any] | None:
-        state = super().memory_state()
-        if state is None or self._prompt is None or self._detached is None:
-            return None
-        return {**state, **self._prompt, "runner": list(self._detached)}
-
-    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
-        # The restored box runs the runner and the request's job; only their result
-        # is still to collect.
-        self._detached = list(state["runner"])
-        async with self._lock:
-            self._prompt = {
-                "reply": state["reply"],
-                "calls_before": state["calls_before"],
-            }
+            rpc = _ACPRunnerRPC(process)
             try:
-                result = await self.runtime.attach(state["job"], program=self.program)
-                response = await self._reply(result, state["reply"])
+                await asyncio.wait_for(rpc.call("ready"), timeout=45)
             except BaseException:
-                await run_shielded(self._stop(graceful=False))
+                await rpc.close()
                 raise
-            finally:
-                self._prompt = None
-        return self._finish(response, state["calls_before"])
-
-    async def _request(self, operation: str, **payload: Any) -> JsonObject:
-        if self._detached is not None:
-            return await self._call(operation, payload)
-        process = self._process
-        if process is None or self._response_task is None or self._response_task.done():
-            raise RuntimeError("ACP process is not running")
-        self._request_id += 1
-        request_id = self._request_id
-        future = asyncio.get_running_loop().create_future()
-        self._responses[request_id] = future
-        try:
-            async with self._write_lock:
-                await process.write(
-                    _packet({"id": request_id, "operation": operation, **payload})
-                )
-            return await future
-        finally:
-            self._responses.pop(request_id, None)
-            if not future.done():
-                future.cancel()
+            self._rpc = rpc
+        return self._rpc
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         if self._closed:
             raise RuntimeError("ACP session is closed")
         if not isinstance(message, str) or not message.strip():
             raise ValueError("steering requires a nonempty user message")
-        if not self._running:
+        if self._rpc is None:
             return {"outcome": "promptRequired", "reason": "noRunningTurn"}
-        response = await self._request("steer", message=message, message_id=message_id)
-        if not response.get("ok"):
-            if response.get("error_type") == "NotImplementedError":
-                error = str(response.get("error"))
-                raise NotImplementedError(error.removeprefix("NotImplementedError: "))
-            raise RuntimeError(response.get("error") or "ACP steering failed")
-        result = response.get("result")
+        res = await self._rpc.call("acp_steer", message=message, message_id=message_id)
+        if (
+            isinstance(res, dict)
+            and res.get("ok") is False
+            and "not_implemented" in res
+        ):
+            raise NotImplementedError(res["not_implemented"])
+        result = res["result"] if isinstance(res, dict) and "result" in res else res
         if not isinstance(result, dict):
             raise TypeError("invalid ACP steering receipt")
         return result
-
-    async def _drain_stderr(self, stream: AsyncIterator[bytes]) -> None:
-        async for chunk in stream:
-            self._stderr_tail.extend(chunk)
-            if len(self._stderr_tail) > 4000:
-                del self._stderr_tail[:-4000]
-
-    def _stderr(self) -> str:
-        return self._stderr_tail.decode(errors="replace").strip()
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
         prompt = self.config.prompt if messages is None else messages
@@ -439,12 +385,15 @@ class ACPHarnessSession(HarnessSession):
         )
         config = {
             "command": self.config.command,
+            "cwd": self.config.cwd or getattr(self.runtime.info, "workdir", None),
+            "ready_file": self.config.ready_file,
             "user_contents": user_contents,
             "mcp_urls": self.mcp_urls,
             "mcp_headers": self.harness.config.resolve_mcp_headers(self.mcp_urls),
             "system_prompt": self.config.system_prompt or "",
             "session_meta": self.config.session_meta or {},
             "client_capabilities": self.config.client_capabilities or {},
+            "required_agent_metadata": self.config.required_agent_metadata,
             "session_title": self.config.session_title,
             "tool_interception": {
                 "url": self.tool_interception_url,
@@ -458,25 +407,22 @@ class ACPHarnessSession(HarnessSession):
                 raise HarnessError(
                     f"harness {self.harness.config.id!r} session is already closed"
                 )
-            if not self._running:
-                await self._start()
+            rpc = await self._ensure_runner()
             calls_before = len(self.trace.calls)
             try:
-                response = await self._request("prompt", config=config)
+                response = await rpc.call(
+                    "acp_prompt",
+                    env=self.config.env,
+                    config=config,
+                )
             except BaseException:
                 await run_shielded(self._stop(graceful=False))
                 raise
-        return self._finish(response, calls_before)
-
-    def _finish(self, response: JsonObject, calls_before: int) -> ProgramResult:
-        """Consume a prompt request's response as the segment's result."""
-        turn = _turn_result(response)
+        turn = ACPTurn.model_validate(response.get("result"))
         self.trace.root_reply = turn.reply.strip()
         self.trace.info["acp_stop_reason"] = turn.stop_reason
         if not response.get("ok"):
             detail = response.get("error") or "ACP session request failed"
-            if stderr := self._stderr():
-                detail = f"{detail}\n\nACP process stderr:\n{stderr}"
             error_data = response.get("error_data")
             if (
                 isinstance(error_data, dict)
@@ -493,84 +439,24 @@ class ACPHarnessSession(HarnessSession):
         _require_model_turn(self.trace, calls_before, result)
         return result
 
-    async def _stop_detached(self, *, graceful: bool) -> dict[str, Any]:
-        response_metadata: dict[str, Any] = {}
-        try:
-            if graceful:
-                with contextlib.suppress(BaseException):
-                    response = await asyncio.wait_for(self._call("shutdown", {}), 30)
-                    result = response.get("result")
-                    if response.get("ok") and isinstance(result, dict):
-                        metadata = result.get("response_metadata")
-                        if isinstance(metadata, dict):
-                            response_metadata = metadata
-            # Best effort: the box may be gone already.
-            pid = shlex.quote(f"{self._dir}/socket.pid")
-            with contextlib.suppress(BaseException):
-                await asyncio.wait_for(
-                    self.runtime.run(
-                        ["sh", "-c", f'kill "$(cat {pid})" 2>/dev/null; true'], {}
-                    ),
-                    30,
-                )
-        finally:
-            self._detached = None
-        return response_metadata
-
     async def _stop(self, *, graceful: bool) -> dict[str, Any]:
-        if self._detached is not None:
-            return await self._stop_detached(graceful=graceful)
-        process = self._process
-        response_task = self._response_task
-        stderr_task, self._stderr_task = self._stderr_task, None
-        if process is None:
+        if self._rpc is None:
             return {}
-        response_metadata: dict[str, Any] = {}
+        rpc, self._rpc = self._rpc, None
+        meta: dict[str, Any] = {}
         try:
-            if graceful:
-                with contextlib.suppress(BaseException):
-                    response = await asyncio.wait_for(
-                        self._request("shutdown"), timeout=10
+            if rpc._error is None:
+                with suppress(Exception):
+                    meta = await rpc.call(
+                        "acp_close", graceful=graceful and self._graceful_close
                     )
-                    result = response.get("result")
-                    if response.get("ok") and isinstance(result, dict):
-                        metadata = result.get("response_metadata")
-                        if isinstance(metadata, dict):
-                            response_metadata = metadata
-            for timeout, stop in (
-                (10 if graceful else 0.1, None),
-                (5, process.terminate),
-                (5, process.kill),
-            ):
-                if stop is not None:
-                    with contextlib.suppress(BaseException):
-                        await stop()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout)
-                    break
-                except TimeoutError:
-                    continue
         finally:
-            self._process = None
-            self._reader = None
-            self._response_task = None
-            if response_task is not None:
-                response_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await response_task
-            if stderr_task is not None:
-                if not stderr_task.done():
-                    stderr_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await stderr_task
-        return response_metadata
+            await rpc.close(abandon=not graceful or not self._graceful_close)
+        return meta
 
     async def close(self) -> None:
         if self._closed:
             return
-        # Publish closure before waiting for the process lock. A turn that
-        # already passed HarnessSession.turn()'s fast check rechecks under the
-        # same lock in _run(), so it cannot restart after teardown.
         await super().close()
 
         async def close_process() -> None:

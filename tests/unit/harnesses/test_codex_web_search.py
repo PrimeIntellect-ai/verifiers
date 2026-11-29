@@ -19,6 +19,7 @@ from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
 async def test_codex_web_search_is_off_unless_asked(config, expected):
     harness = CodexHarness(CodexHarnessConfig(**config))
     runtime = RecordingRuntime()
+    runtime._execution_bridge = type("Bridge", (), {"runtime": runtime})()
     data = vf.TaskData(idx=0, prompt="task")
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
