@@ -189,6 +189,130 @@ async def test_each_sample_keeps_its_tool_result_across_assistant_replays():
     assert restored.messages[-1].content == "First result"
 
 
+async def test_code_mode_wrapper_block_propagates_to_nested_calls_and_pins_result():
+    """Blocking a Codex Code Mode wrapper (`exec`) denies every nested tool call it
+    spawns and pins the wrapper's rewritten result on replay, while non-wrapper calls
+    still fail closed if never gated."""
+    forbidden = "blocked.example"
+    blocked_script = (
+        f'text(await tools.exec_command({{cmd: "curl https://{forbidden}/"}}));\n'
+        'text(await tools.exec_command({cmd: "ls"}));\n'
+    )
+    exec_call = vf.ToolCall(
+        id="call_exec", type="custom", name="exec", arguments=blocked_script
+    )
+    probe_calls: list[str] = []
+
+    def block_forbidden(request: vf.Request) -> vf.Request | None:
+        *before, last = request.messages
+        if not isinstance(last, vf.ToolMessage) or last.content != "":
+            return None
+        probe_calls.append(last.tool_call_id)
+        calls = [c for m in before for c in getattr(m, "tool_calls", None) or []]
+        call = next((c for c in calls if c.id == last.tool_call_id), None)
+        if call is None or forbidden not in call.arguments:
+            return None
+        return request.model_copy(
+            update={
+                "messages": [
+                    *before,
+                    last.model_copy(update={"content": "Blocked by policy."}),
+                ]
+            }
+        )
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        request_interceptors=[block_forbidden],
+        gates_tools=True,
+    )
+
+    def commit(
+        messages: vf.Messages, assistant: AssistantMessage, dialect: str = "responses"
+    ) -> int:
+        turn = graph.prepare_turn(trace, messages, dialect=dialect)  # type: ignore[arg-type]
+        return turn.commit(
+            vf.Response(
+                id="", created=0, model="test", message=assistant, finish_reason="stop"
+            )
+        )
+
+    active_prompt: vf.Messages = [vf.UserMessage(content="go")]
+    exec_node = commit(active_prompt, AssistantMessage(tool_calls=[exec_call]))
+    await session.gate_tool_calls(exec_node, "responses")
+    assert probe_calls == ["call_exec"]
+
+    # Both the offending command and an otherwise benign nested command are denied
+    # with the wrapper's verdict, without re-probing hooks.
+    for nested_id, cmd in (
+        ("exec-0001", f"curl https://{forbidden}/"),
+        ("exec-0002", "ls"),
+    ):
+        decision = await session.decide_tool(nested_id, "Bash", {"command": cmd})
+        assert decision["action"] == "deny"
+        assert decision["message"]["content"] == "Blocked by policy."
+        assert decision["message"]["tool_call_id"] == nested_id
+        assert decision["message"]["name"] == "Bash"
+    assert probe_calls == ["call_exec"]
+
+    # When Codex sends the wrapper's output on the next request, the session pins the
+    # policy's rewritten result instead of failing on the ungated `exec` wrapper.
+    next_request = vf.Request(
+        messages=[
+            *active_prompt,
+            AssistantMessage(tool_calls=[exec_call]),
+            vf.ToolMessage(tool_call_id="call_exec", content="command was denied"),
+        ]
+    )
+    rewritten, _, _ = await session.rewrite_request(next_request, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+    # A non-wrapper tool call (or a non-Responses `wait` tool) that was blocked but never
+    # gated still fails closed.
+    direct_call = vf.ToolCall(
+        id="call_direct",
+        name="Bash",
+        arguments=f'{{"command": "curl https://{forbidden}/"}}',
+    )
+    direct_node = commit(rewritten.messages, AssistantMessage(tool_calls=[direct_call]))
+    await session.gate_tool_calls(direct_node, "responses")
+    with pytest.raises(HarnessError, match="never consulted the tool gate"):
+        await session.rewrite_request(
+            vf.Request(
+                messages=[
+                    *rewritten.messages,
+                    AssistantMessage(tool_calls=[direct_call]),
+                    vf.ToolMessage(tool_call_id="call_direct", content="ran anyway"),
+                ]
+            ),
+            dialect="responses",
+        )
+
+    other_wait = vf.ToolCall(
+        id="call_wait_chat",
+        name="wait",
+        arguments=f'{{"host": "{forbidden}"}}',
+    )
+    chat_wait_prompt: vf.Messages = [vf.UserMessage(content="chat wait")]
+    chat_wait_node = commit(
+        chat_wait_prompt, AssistantMessage(tool_calls=[other_wait]), "chat_completions"
+    )
+    await session.gate_tool_calls(chat_wait_node, "chat_completions")
+    with pytest.raises(HarnessError, match="never consulted the tool gate"):
+        await session.rewrite_request(
+            vf.Request(
+                messages=[
+                    *chat_wait_prompt,
+                    AssistantMessage(tool_calls=[other_wait]),
+                    vf.ToolMessage(tool_call_id="call_wait_chat", content="ran anyway"),
+                ]
+            ),
+            dialect="chat_completions",
+        )
+
+
 def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run = FailingSegmentRollout()
     run.trace = trace

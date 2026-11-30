@@ -251,6 +251,16 @@ def same_arguments(call: ToolCall, arguments: object) -> bool:
         return call.arguments == arguments
 
 
+def _is_code_mode_wrapper(call: ToolCall) -> bool:
+    """Whether `call` is a Codex Code Mode wrapper (`exec` / `wait` in the default
+    namespace) that runs without consulting `/tool` itself and instead gates each
+    nested tool it invokes."""
+    return call.namespace is None and (
+        (call.type == "custom" and call.name == "exec")
+        or (call.type == "function" and call.name == "wait")
+    )
+
+
 @dataclass(frozen=True)
 class RolloutLimits:
     """Per-rollout framework limits (None = no cap), checked before each turn is served.
@@ -604,6 +614,28 @@ class RolloutSession:
                         calls[call.id] = alias
         return keys
 
+    def _code_mode_wrapper_call(self, key: ToolResultKey) -> bool:
+        """Whether `key` identifies a Codex Code Mode wrapper (`exec` / `wait`) on a
+        Responses turn."""
+        issuer, call_id = key
+        if isinstance(issuer, int):
+            nodes = (issuer,) if 0 <= issuer < len(self.trace.nodes) else ()
+        else:
+            nodes = tuple(self.tool_issuers.get((issuer, call_id), ()))
+        for node in nodes:
+            if not (0 <= node < len(self.trace.nodes)):
+                continue
+            dialect = self.tool_dialects.get(node)
+            if dialect not in (None, "responses"):
+                continue
+            message = self.trace.nodes[node].message
+            if isinstance(message, AssistantMessage) and any(
+                call.id == call_id and _is_code_mode_wrapper(call)
+                for call in message.tool_calls or []
+            ):
+                return True
+        return False
+
     def pin_tool_results(
         self,
         request: Request,
@@ -623,7 +655,11 @@ class RolloutSession:
             pinned = self.pinned_tool_results.get(key)
             if pinned is None:
                 continue
-            if self.tool_decisions.get(key) is not None and key not in self.gated_tools:
+            if (
+                self.tool_decisions.get(key) is not None
+                and key not in self.gated_tools
+                and not self._code_mode_wrapper_call(key)
+            ):
                 raise HarnessError(
                     f"tool call {key[1]!r} executed although the policy "
                     "blocked it: the harness never consulted the tool gate"
@@ -1038,8 +1074,9 @@ class RolloutSession:
         """Answer the harness's gate for a call it is about to execute with the verdict
         `gate_tool_calls` recorded. Native gates may wrap the model's call id or carry it
         in their input, and some only know the arguments. A call the model never made — a
-        tool a Codex Code Mode script invokes on its behalf — had no earlier point to be
-        judged at, so the request hooks judge it now, appended to the turn that spawned it."""
+        tool a Codex Code Mode script invokes on its behalf — is denied with the wrapper's
+        verdict if the turn's Code Mode wrapper (`exec` / `wait`) was blocked; otherwise the
+        request hooks judge it now, appended to the turn that spawned it."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
         leaves = [
@@ -1091,38 +1128,61 @@ class RolloutSession:
                 f"{len(matches)} proposed calls"
             )
         else:
-            spawn_node = leaves[0][0]
-            known_path = graph.path_node_ids(self.trace, spawn_node)
-            *branch, assistant = [self.trace.nodes[i].message for i in known_path]
-            assert isinstance(assistant, AssistantMessage)
-            args = arguments if isinstance(arguments, str) else json.dumps(arguments)
-            call = ToolCall(id=tool_call_id, name=name, arguments=args)
-            assistant = assistant.model_copy(
-                update={"tool_calls": [*(assistant.tool_calls or []), call]}
+            spawn_node, spawn_message = leaves[0]
+            blocked_wrapper = (
+                next(
+                    (
+                        verdict
+                        for wrapper in spawn_message.tool_calls or []
+                        if _is_code_mode_wrapper(wrapper)
+                        and (
+                            verdict := self.tool_decisions.get((spawn_node, wrapper.id))
+                        )
+                        is not None
+                    ),
+                    None,
+                )
+                if self.tool_dialects.get(spawn_node) in (None, "responses")
+                else None
             )
-            probe = ToolMessage(tool_call_id=call.id, content="", name=name)
-            request, pending, stopped = await self.rewrite_request(
-                Request(
-                    messages=[*branch, assistant, probe],
-                    tools=self.trace.nodes[known_path[0]].tools or None,
-                ),
-                dialect=self.tool_dialects.get(spawn_node),
-                known_path=known_path[:-1],
-                node=spawn_node,
-            )
-            records = [rec for _, rec in pending]
-            self.trace.request_rewrites.extend(records)
-            if stopped is not None:
-                stop_name, stop_info = stopped
-                self.trace.stop(stop_name, info=stop_info)
-                self.trace.notify()
-                return {"action": "stop", "reason": stop_name}
-            if records:
-                self.trace.notify()
-            verdict = request.messages[-1]
-            assert isinstance(verdict, ToolMessage)
-            if verdict == probe:
-                verdict = None
+            if blocked_wrapper is not None:
+                verdict = blocked_wrapper.model_copy(
+                    update={"tool_call_id": tool_call_id, "name": name}
+                )
+            else:
+                known_path = graph.path_node_ids(self.trace, spawn_node)
+                *branch, assistant = [self.trace.nodes[i].message for i in known_path]
+                assert isinstance(assistant, AssistantMessage)
+                args = (
+                    arguments if isinstance(arguments, str) else json.dumps(arguments)
+                )
+                call = ToolCall(id=tool_call_id, name=name, arguments=args)
+                assistant = assistant.model_copy(
+                    update={"tool_calls": [*(assistant.tool_calls or []), call]}
+                )
+                probe = ToolMessage(tool_call_id=call.id, content="", name=name)
+                request, pending, stopped = await self.rewrite_request(
+                    Request(
+                        messages=[*branch, assistant, probe],
+                        tools=self.trace.nodes[known_path[0]].tools or None,
+                    ),
+                    dialect=self.tool_dialects.get(spawn_node),
+                    known_path=known_path[:-1],
+                    node=spawn_node,
+                )
+                records = [rec for _, rec in pending]
+                self.trace.request_rewrites.extend(records)
+                if stopped is not None:
+                    stop_name, stop_info = stopped
+                    self.trace.stop(stop_name, info=stop_info)
+                    self.trace.notify()
+                    return {"action": "stop", "reason": stop_name}
+                if records:
+                    self.trace.notify()
+                verdict = request.messages[-1]
+                assert isinstance(verdict, ToolMessage)
+                if verdict == probe:
+                    verdict = None
         if verdict is None:
             return {"action": "allow"}
         return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
