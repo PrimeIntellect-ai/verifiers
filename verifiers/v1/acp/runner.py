@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10,<3.15"
-# dependencies = ["agent-client-protocol==0.12.1", "httpx"]
+# dependencies = ["agent-client-protocol==1.0.0", "httpx"]
 # ///
 """Run harness segments through an ACP agent."""
 
@@ -16,13 +16,13 @@ from typing import Any
 
 import httpx
 from acp import (
+    AGENT_METHODS,
     PROTOCOL_VERSION,
     Client,
     RequestError,
-    image_block,
     spawn_agent_process,
-    text_block,
 )
+from acp.connection import StreamDirection
 from acp.schema import (
     AgentMessageChunk,
     AllowedOutcome,
@@ -30,10 +30,14 @@ from acp.schema import (
     DeniedOutcome,
     HttpHeader,
     HttpMcpServer,
+    ImageContentBlock,
+    NewSessionRequest,
+    NewSessionResponse,
     PermissionOption,
     RequestPermissionResponse,
     TextContentBlock,
 )
+from acp.utils import serialize_params
 
 MAX_PACKET_BYTES = 128 * 1024 * 1024
 
@@ -56,7 +60,9 @@ class ToolGate:
             timeout=httpx.Timeout(120, connect=5),
         )
 
-    async def decision(self, tool_call_id: str, arguments: Any) -> str:
+    async def decision(
+        self, tool_call_id: str, arguments: Any, name: str | None = None
+    ) -> str:
         try:
             # pi-acp wraps extension confirmations in a separate UI permission call.
             if (
@@ -68,9 +74,13 @@ class ToolGate:
                     arguments["title"],
                     json.loads(arguments["message"]),
                 )
-            response = await self.client.post(
-                self.url, json={"tool_call_id": tool_call_id, "arguments": arguments}
-            )
+            payload: dict[str, Any] = {
+                "tool_call_id": tool_call_id,
+                "arguments": arguments,
+            }
+            if name is not None:
+                payload["name"] = name
+            response = await self.client.post(self.url, json=payload)
             response.raise_for_status()
             return response.json()["action"]
         except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
@@ -129,7 +139,9 @@ class VerifiersACPClient(Client):
         kinds = ("allow_once", "allow_always")
         if self.gate is not None:
             decision = await self.gate.decision(
-                tool_call.tool_call_id, tool_call.raw_input
+                tool_call.tool_call_id,
+                tool_call.raw_input,
+                name=getattr(tool_call, "name", None),
             )
             if decision == "stop":
                 self.stop_reason = "cancelled"
@@ -156,14 +168,14 @@ def user_content_blocks(contents: list, supports_images: bool) -> list:
     blocks = []
     for index, content in enumerate(contents):
         if index:
-            blocks.append(text_block("\n\n"))
+            blocks.append(TextContentBlock(text="\n\n"))
         content = content or ""
         parts = (
             [{"type": "text", "text": content}] if isinstance(content, str) else content
         )
         for part in parts:
             if part["type"] == "text":
-                blocks.append(text_block(part["text"]))
+                blocks.append(TextContentBlock(text=part["text"]))
                 continue
             if not supports_images:
                 raise ValueError("ACP agent does not support image prompts")
@@ -176,7 +188,7 @@ def user_content_blocks(contents: list, supports_images: bool) -> list:
                 or not any(value.lower() == "base64" for value in parameters)
             ):
                 raise ValueError("ACP image prompts require base64 data:image URLs")
-            blocks.append(image_block(data, media_type))
+            blocks.append(ImageContentBlock(data=data, mime_type=media_type))
     return blocks
 
 
@@ -203,13 +215,16 @@ async def prompt(
     config: dict,
     *,
     is_new: bool,
+    sent_system_prompt: bool,
 ) -> ACPTurn:
     client.reset()
     prompt_capabilities = capabilities and capabilities.prompt_capabilities
     supports_images = bool(prompt_capabilities and prompt_capabilities.image)
     blocks = []
-    if is_new and config["system_prompt"]:
-        blocks.append(text_block(f"(system)\n{config['system_prompt']}\n\n[user]\n"))
+    if is_new and config["system_prompt"] and not sent_system_prompt:
+        blocks.append(
+            TextContentBlock(text=f"(system)\n{config['system_prompt']}\n\n[user]\n")
+        )
     blocks.extend(user_content_blocks(config["user_contents"], supports_images))
     if not blocks:
         raise ValueError("ACP prompt has no content")
@@ -241,11 +256,24 @@ class ACPSession:
         self.connection: Any = None
         self.capabilities: Any = None
         self.supports_steering = False
+        self.supports_system_prompt = False
+        self.sent_system_prompt = False
         self.session_id: str | None = None
         self.is_new = True
 
     async def start(self, config: dict) -> None:
         command = config["command"]
+        raw_initialize: dict[str, Any] = {}
+
+        def observe_initialize(event: Any) -> None:
+            if (
+                not raw_initialize
+                and event.direction == StreamDirection.INCOMING
+                and isinstance(result := event.message.get("result"), dict)
+                and "protocolVersion" in result
+            ):
+                raw_initialize.update(result)
+
         try:
             agent_process = await self.stack.enter_async_context(
                 spawn_agent_process(
@@ -254,6 +282,7 @@ class ACPSession:
                     *command[1:],
                     env=os.environ.copy(),
                     transport_kwargs={"stderr": None},
+                    observers=[observe_initialize],
                 )
             )
             self.connection = agent_process[0]
@@ -267,11 +296,38 @@ class ACPSession:
             self.supports_steering = (initialized.field_meta or {}).get(
                 "steering", {}
             ).get("supported") is True
-            session = await self.connection.new_session(
-                cwd=os.getcwd(),
-                mcp_servers=mcp_servers(config),
-                **config["session_meta"],
+            # SDK 1.0.0 targets schema v1.23.0, before sessionCapabilities.systemPrompt
+            # was stabilized; inspect the raw initialize result until the SDK adds it.
+            session_caps = (raw_initialize.get("agentCapabilities") or {}).get(
+                "sessionCapabilities"
+            ) or {}
+            self.supports_system_prompt = isinstance(
+                session_caps.get("systemPrompt"), dict
             )
+            system_prompt = config["system_prompt"]
+            if system_prompt and self.supports_system_prompt:
+                params = serialize_params(
+                    NewSessionRequest(
+                        cwd=os.getcwd(),
+                        mcp_servers=mcp_servers(config),
+                        field_meta=config["session_meta"] or None,
+                    )
+                )
+                params["systemPrompt"] = {
+                    "mode": "append",
+                    "content": [{"type": "text", "text": system_prompt}],
+                }
+                raw_session = await self.connection._conn.send_request(
+                    AGENT_METHODS["session_new"], params
+                )
+                session = NewSessionResponse.model_validate(raw_session)
+                self.sent_system_prompt = True
+            else:
+                session = await self.connection.new_session(
+                    cwd=os.getcwd(),
+                    mcp_servers=mcp_servers(config),
+                    **config["session_meta"],
+                )
             if title := config.get("session_title"):
                 await self.connection.ext_method(
                     "session/rename", {"sessionId": session.session_id, "title": title}
@@ -298,6 +354,7 @@ class ACPSession:
             self.session_id,
             config,
             is_new=self.is_new,
+            sent_system_prompt=self.sent_system_prompt,
         )
         self.is_new = False
         return result
@@ -328,7 +385,10 @@ class ACPSession:
                         response = await self.connection.close_session(
                             session_id=self.session_id
                         )
-                        response_metadata = dict(response.field_meta or {})
+                        response_metadata = dict(
+                            (response.field_meta if response is not None else None)
+                            or {}
+                        )
         finally:
             try:
                 await self.stack.aclose()
