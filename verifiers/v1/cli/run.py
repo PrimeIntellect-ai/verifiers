@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Literal, overload
 
 from pydantic_config import cli
 
@@ -42,6 +43,18 @@ def ensure_fresh(out: Path) -> None:
         )
 
 
+@overload
+async def run_episodes(
+    config: RunnerConfig, *, collect: Literal[True] = True
+) -> list[Episode]: ...
+
+
+@overload
+async def run_episodes(
+    config: RunnerConfig, *, collect: Literal[False]
+) -> tuple[int, int, float]: ...
+
+
 async def run_episodes(
     config: RunnerConfig, *, collect: bool = True
 ) -> list[Episode] | tuple[int, int, float]:
@@ -66,7 +79,6 @@ async def run_episodes(
     write_lock = asyncio.Lock()
     ok = episodes = traces = 0
     reward_sum = 0.0
-    collected: list[Episode] = []
 
     async def on_complete(episode: Episode) -> None:
         nonlocal ok, episodes, traces, reward_sum
@@ -76,23 +88,23 @@ async def run_episodes(
         ok += int(episode.ok)
         traces += len(episode.traces)
         reward_sum += sum(trace.reward for trace in episode.traces)
-        if collect:
-            collected.append(episode)
 
-    async def run_one(slot) -> None:
-        await env.run_slot(slot, ctx, semaphore, on_complete)
-        if not collect:
-            slot.episode = None
-            slot.traces.clear()
+    async def run_one(slot) -> Episode | None:
+        episode = await env.run_slot(slot, ctx, semaphore, on_complete)
+        if collect:
+            return episode
+        slot.episode = None
+        slot.traces.clear()
+        return None
 
     async with env.serving():
-        rollouts: list[asyncio.Future[None]] = []
+        rollouts: list[asyncio.Future[Episode | None]] = []
         try:
             # Scheduled inside the try: a lazy taskset can raise after earlier tasks started.
             for task in taskset:
                 for slot in env.slots(task, config.num_rollouts):
                     rollouts.append(asyncio.ensure_future(run_one(slot)))
-            await asyncio.gather(*rollouts)
+            results = await asyncio.gather(*rollouts)
         except BaseException:
             # Unwind every sibling before `serving()` tears down the resources they use.
             for rollout in rollouts:
@@ -100,7 +112,7 @@ async def run_episodes(
             await asyncio.gather(*rollouts, return_exceptions=True)
             raise
     if collect:
-        return collected
+        return [episode for episode in results if episode is not None]
     return ok, episodes, reward_sum / traces if traces else 0.0
 
 
