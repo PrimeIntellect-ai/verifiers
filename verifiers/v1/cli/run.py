@@ -42,9 +42,12 @@ def ensure_fresh(out: Path) -> None:
         )
 
 
-async def run_episodes(config: RunnerConfig) -> list[Episode]:
+async def run_episodes(
+    config: RunnerConfig, *, collect: bool = True
+) -> list[Episode] | tuple[int, int, float]:
     """Run `num_rollouts` episodes per selected task and append each to `traces.jsonl`
-    as it completes."""
+    as it completes. With `collect=False`, stream-aggregate `(ok, episodes, mean_reward)`
+    and drop each finished episode immediately instead of keeping them all in memory."""
     env = load_environment(config.env)
     taskset = env.taskset.select(config.select)
     if not taskset.bounded:
@@ -61,29 +64,44 @@ async def run_episodes(config: RunnerConfig) -> list[Episode]:
         asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
     )
     write_lock = asyncio.Lock()
+    ok = episodes = traces = 0
+    reward_sum = 0.0
+    collected: list[Episode] = []
 
     async def on_complete(episode: Episode) -> None:
+        nonlocal ok, episodes, traces, reward_sum
         episode.record_run(EvalRunInfo(id=config.run.id, name=config.run.name))
         await append_episode(out, episode, write_lock)
+        episodes += 1
+        ok += int(episode.ok)
+        traces += len(episode.traces)
+        reward_sum += sum(trace.reward for trace in episode.traces)
+        if collect:
+            collected.append(episode)
+
+    async def run_one(slot) -> None:
+        await env.run_slot(slot, ctx, semaphore, on_complete)
+        if not collect:
+            slot.episode = None
+            slot.traces.clear()
 
     async with env.serving():
-        rollouts: list[asyncio.Future[Episode]] = []
+        rollouts: list[asyncio.Future[None]] = []
         try:
             # Scheduled inside the try: a lazy taskset can raise after earlier tasks started.
             for task in taskset:
                 for slot in env.slots(task, config.num_rollouts):
-                    rollouts.append(
-                        asyncio.ensure_future(
-                            env.run_slot(slot, ctx, semaphore, on_complete)
-                        )
-                    )
-            return list(await asyncio.gather(*rollouts))
+                    rollouts.append(asyncio.ensure_future(run_one(slot)))
+            await asyncio.gather(*rollouts)
         except BaseException:
             # Unwind every sibling before `serving()` tears down the resources they use.
             for rollout in rollouts:
                 rollout.cancel()
             await asyncio.gather(*rollouts, return_exceptions=True)
             raise
+    if collect:
+        return collected
+    return ok, episodes, reward_sum / traces if traces else 0.0
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -120,12 +138,9 @@ def main(argv: list[str] | None = None) -> None:
     # A first Ctrl-C raises KeyboardInterrupt so each rollout's teardown still runs.
     install_interrupt()
     try:
-        episodes = asyncio.run(run_episodes(config))
+        ok, total, reward = asyncio.run(run_episodes(config, collect=False))
     except KeyboardInterrupt:
         raise SystemExit(130)
-    traces = [trace for episode in episodes for trace in episode.traces]
-    ok = sum(episode.ok for episode in episodes)
-    reward = sum(trace.reward for trace in traces) / len(traces) if traces else 0.0
-    print(f"{ok}/{len(episodes)} episodes ok, mean reward {reward:.3f}: {out}")
-    if ok < len(episodes):
+    print(f"{ok}/{total} episodes ok, mean reward {reward:.3f}: {out}")
+    if ok < total:
         raise SystemExit(1)
