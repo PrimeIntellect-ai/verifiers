@@ -298,15 +298,9 @@ class ACPSession:
             )
             self.sent_system_prompt = system_prompt is not None
             if title := config.get("session_title"):
-                if session_caps and session_caps.title is not None:
-                    await self.connection.set_session_title(
-                        session_id=session.session_id, title=title
-                    )
-                else:
-                    await self.connection.ext_method(
-                        "session/rename",
-                        {"sessionId": session.session_id, "title": title},
-                    )
+                await self.connection.set_session_title(
+                    session_id=session.session_id, title=title
+                )
         except BaseException:
             with suppress(BaseException):
                 await self.stack.aclose()
