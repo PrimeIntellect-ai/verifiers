@@ -114,10 +114,23 @@ def _is_final(row: object, key: str, mode: str) -> bool:
     )
 
 
+def _check_resume_mode(saved_mode: object, mode: str) -> None:
+    if isinstance(saved_mode, str) and saved_mode != mode:
+        raise SystemExit(
+            f"cannot change validation mode from {saved_mode!r} to {mode!r} on resume"
+            " - start a new run with a different --run.dir"
+        )
+
+
 def load_results(
     results_dir: Path, selected_keys: list[str], mode: str
 ) -> tuple[list[ResultRow], dict[str, int]]:
     """Keep final rows by eval task-content key; return counts owed per key."""
+    with contextlib.suppress(FileNotFoundError, ValueError):
+        summary = from_json((results_dir / SUMMARY_FILE).read_bytes())
+        if isinstance(summary, dict):
+            _check_resume_mode(summary.get("mode"), mode)
+
     path = results_dir / RESULTS_FILE
     targets = Counter(selected_keys)
     good: dict[str, list[ResultRow]] = defaultdict(list)
@@ -132,6 +145,7 @@ def load_results(
                     continue
                 if not isinstance(row, dict):
                     continue
+                _check_resume_mode(row.get("mode"), mode)
                 key = row.get("task_key")
                 if (
                     isinstance(key, str)
