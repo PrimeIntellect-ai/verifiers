@@ -251,6 +251,16 @@ def same_arguments(call: ToolCall, arguments: object) -> bool:
         return call.arguments == arguments
 
 
+def _is_code_mode_wrapper(call: ToolCall) -> bool:
+    """Whether `call` is a Codex Code Mode wrapper (`exec` / `wait` in the default
+    namespace) that runs without consulting `/tool` itself and instead gates each
+    nested tool it invokes."""
+    return call.namespace is None and (
+        (call.type == "custom" and call.name == "exec")
+        or (call.type == "function" and call.name == "wait")
+    )
+
+
 @dataclass(frozen=True)
 class RolloutLimits:
     """Per-rollout framework limits (None = no cap), checked before each turn is served.
@@ -1085,13 +1095,19 @@ class RolloutSession:
             key = (leaf, call.id)
             self.gated_tools.add(key)
             verdict = self.tool_decisions.get(key)
-        elif matches or not name or len(leaves) != 1:
-            raise HarnessError(
-                f"tool gate asked about {tool_call_id!r}, which matches "
-                f"{len(matches)} proposed calls"
-            )
         else:
-            spawn_node = leaves[0][0]
+            spawners = [
+                (leaf, message)
+                for leaf, message in leaves
+                if self.tool_dialects.get(leaf) in (None, "responses")
+                and any(_is_code_mode_wrapper(c) for c in message.tool_calls or [])
+            ]
+            if matches or not name or len(spawners) != 1:
+                raise HarnessError(
+                    f"tool gate asked about {tool_call_id!r}, which matches "
+                    f"{len(matches)} proposed calls"
+                )
+            spawn_node = spawners[0][0]
             known_path = graph.path_node_ids(self.trace, spawn_node)
             *branch, assistant = [self.trace.nodes[i].message for i in known_path]
             assert isinstance(assistant, AssistantMessage)
