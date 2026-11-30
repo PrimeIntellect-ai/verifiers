@@ -225,7 +225,8 @@ class Judge(Generic[ParsedT, ConfigT]):
                         )
                 else:
                     async with client.chat.completions.stream(**kwargs) as stream:
-                        completion = await stream.get_final_completion()
+                        await stream.until_done()
+                        completion = stream.current_completion_snapshot
                     response = JudgeResponse(
                         text=completion.choices[0].message.content or "",
                         usage=Usage.from_openai(completion.usage),
