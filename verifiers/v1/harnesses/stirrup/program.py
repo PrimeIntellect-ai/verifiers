@@ -461,7 +461,6 @@ async def main() -> None:
                 agent,
                 input_stream=writer,
                 output_stream=reader,
-                use_unstable_protocol=True,  # session/close in the pinned SDK.
             )
         finally:
             await agent.close()
