@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10,<3.15"
-# dependencies = ["agent-client-protocol==1.0.0", "httpx"]
+# dependencies = ["agent-client-protocol==1.1.0", "httpx"]
 # ///
 """Run harness segments through an ACP agent."""
 
@@ -16,13 +16,11 @@ from typing import Any
 
 import httpx
 from acp import (
-    AGENT_METHODS,
     PROTOCOL_VERSION,
     Client,
     RequestError,
     spawn_agent_process,
 )
-from acp.connection import StreamDirection
 from acp.schema import (
     AgentMessageChunk,
     AllowedOutcome,
@@ -31,13 +29,11 @@ from acp.schema import (
     HttpHeader,
     HttpMcpServer,
     ImageContentBlock,
-    NewSessionRequest,
-    NewSessionResponse,
     PermissionOption,
     RequestPermissionResponse,
+    SystemPrompt,
     TextContentBlock,
 )
-from acp.utils import serialize_params
 
 MAX_PACKET_BYTES = 128 * 1024 * 1024
 
@@ -256,24 +252,12 @@ class ACPSession:
         self.connection: Any = None
         self.capabilities: Any = None
         self.supports_steering = False
-        self.supports_system_prompt = False
         self.sent_system_prompt = False
         self.session_id: str | None = None
         self.is_new = True
 
     async def start(self, config: dict) -> None:
         command = config["command"]
-        raw_initialize: dict[str, Any] = {}
-
-        def observe_initialize(event: Any) -> None:
-            if (
-                not raw_initialize
-                and event.direction == StreamDirection.INCOMING
-                and isinstance(result := event.message.get("result"), dict)
-                and "protocolVersion" in result
-            ):
-                raw_initialize.update(result)
-
         try:
             agent_process = await self.stack.enter_async_context(
                 spawn_agent_process(
@@ -282,7 +266,6 @@ class ACPSession:
                     *command[1:],
                     env=os.environ.copy(),
                     transport_kwargs={"stderr": None},
-                    observers=[observe_initialize],
                 )
             )
             self.connection = agent_process[0]
@@ -296,42 +279,34 @@ class ACPSession:
             self.supports_steering = (initialized.field_meta or {}).get(
                 "steering", {}
             ).get("supported") is True
-            # SDK 1.0.0 targets schema v1.23.0, before sessionCapabilities.systemPrompt
-            # was stabilized; inspect the raw initialize result until the SDK adds it.
-            session_caps = (raw_initialize.get("agentCapabilities") or {}).get(
-                "sessionCapabilities"
-            ) or {}
-            self.supports_system_prompt = isinstance(
-                session_caps.get("systemPrompt"), dict
+            session_caps = self.capabilities and self.capabilities.session_capabilities
+            system_prompt = (
+                SystemPrompt(
+                    mode="append",
+                    content=[TextContentBlock(text=config["system_prompt"])],
+                )
+                if config["system_prompt"]
+                and session_caps
+                and session_caps.system_prompt is not None
+                else None
             )
-            system_prompt = config["system_prompt"]
-            if system_prompt and self.supports_system_prompt:
-                params = serialize_params(
-                    NewSessionRequest(
-                        cwd=os.getcwd(),
-                        mcp_servers=mcp_servers(config),
-                        field_meta=config["session_meta"] or None,
-                    )
-                )
-                params["systemPrompt"] = {
-                    "mode": "append",
-                    "content": [{"type": "text", "text": system_prompt}],
-                }
-                raw_session = await self.connection._conn.send_request(
-                    AGENT_METHODS["session_new"], params
-                )
-                session = NewSessionResponse.model_validate(raw_session)
-                self.sent_system_prompt = True
-            else:
-                session = await self.connection.new_session(
-                    cwd=os.getcwd(),
-                    mcp_servers=mcp_servers(config),
-                    **config["session_meta"],
-                )
+            session = await self.connection.new_session(
+                cwd=os.getcwd(),
+                mcp_servers=mcp_servers(config),
+                system_prompt=system_prompt,
+                **config["session_meta"],
+            )
+            self.sent_system_prompt = system_prompt is not None
             if title := config.get("session_title"):
-                await self.connection.ext_method(
-                    "session/rename", {"sessionId": session.session_id, "title": title}
-                )
+                if session_caps and session_caps.title is not None:
+                    await self.connection.set_session_title(
+                        session_id=session.session_id, title=title
+                    )
+                else:
+                    await self.connection.ext_method(
+                        "session/rename",
+                        {"sessionId": session.session_id, "title": title},
+                    )
         except BaseException:
             with suppress(BaseException):
                 await self.stack.aclose()

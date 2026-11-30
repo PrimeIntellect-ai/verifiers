@@ -55,12 +55,6 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         state_dir = f"/tmp/vf-stirrup-{trace.id}"
         skills_dir = f"{state_dir}/skills"
         await self.install_skills(runtime, skills_dir)
-        system_prompt_args = []
-        if system_prompt:
-            # Kept until cleanup, not deleted on read, so a restarted bridge finds it.
-            path = f"{state_dir}/system-prompt.txt"
-            await runtime.write(path, system_prompt.encode())
-            system_prompt_args.append(f"--system-prompt-file={path}")
         program = await runtime.prepare_uv_script(
             self._source(), self.config.resolved_env, activate=False
         )
@@ -76,11 +70,9 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--skills-dir={skills_dir}",
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-                *system_prompt_args,
             ],
             prompt=prompt,
-            # The bridge owns system-prompt placement; the ACP runner must not
-            # also fold it into the first user message.
+            system_prompt=system_prompt,
         )
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:

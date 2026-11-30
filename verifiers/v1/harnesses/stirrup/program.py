@@ -3,7 +3,7 @@
 # dependencies = [
 #     "stirrup[mcp] @ https://github.com/ArtificialAnalysis/Stirrup/archive/{version}.tar.gz",
 #     "mcp==1.30.0",
-#     "agent-client-protocol==1.0.0",
+#     "agent-client-protocol==1.1.0",
 # ]
 # ///
 """Expose Stirrup's agent loop as a rollout-scoped ACP agent over stdio."""
@@ -36,6 +36,7 @@ from acp.schema import (
     PromptResponse,
     SessionCapabilities,
     SessionCloseCapabilities,
+    SessionSystemPromptCapabilities,
     TextContentBlock,
 )
 from openai import APIError
@@ -235,10 +236,11 @@ class Session:
     session/close's separate RPC task would violate their lifetime rules.
     """
 
-    def __init__(self, args, cwd, servers):
+    def __init__(self, args, cwd, servers, system_prompt=None):
         self.args = args
         self.cwd = cwd
         self.servers = servers
+        self.system_prompt = system_prompt
         self.queue = asyncio.Queue()
         self.ready = asyncio.get_running_loop().create_future()
         self.worker = asyncio.create_task(self.run())
@@ -271,7 +273,7 @@ class Session:
                 name="stirrup",
                 client=client,
                 tools=tools,
-                system_prompt=args.system_prompt,
+                system_prompt=self.system_prompt,
                 max_turns=sys.maxsize,  # Verifiers owns per-run limits.
             )
             async with agent.session(
@@ -356,16 +358,28 @@ class StirrupACPAgent:
             agent_capabilities=AgentCapabilities(
                 mcp_capabilities=McpCapabilities(http=True, sse=False),
                 session_capabilities=SessionCapabilities(
-                    close=SessionCloseCapabilities()
+                    close=SessionCloseCapabilities(),
+                    system_prompt=SessionSystemPromptCapabilities(),
                 ),
             ),
         )
 
-    async def new_session(self, cwd, mcp_servers=None, **kwargs):
+    async def new_session(self, cwd, mcp_servers=None, system_prompt=None, **kwargs):
         if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
             raise RequestError.invalid_params(
                 {"details": "cwd must be an existing absolute directory"}
             )
+        prompt_text = None
+        if system_prompt is not None:
+            if system_prompt.mode != "append" or not system_prompt.content:
+                raise RequestError.invalid_params(
+                    {"details": "Stirrup supports non-empty append systemPrompt only"}
+                )
+            if any(block.type != "text" for block in system_prompt.content):
+                raise RequestError.invalid_params(
+                    {"details": "Stirrup accepts text systemPrompt blocks only"}
+                )
+            prompt_text = "\n\n".join(block.text for block in system_prompt.content)
         servers = {}
         for server in mcp_servers or []:
             if getattr(server, "type", None) != "http":
@@ -379,7 +393,7 @@ class StirrupACPAgent:
                 "sse_read_timeout": self.args.tool_timeout,
             }
         session_id = uuid4().hex
-        session = Session(self.args, cwd, servers)
+        session = Session(self.args, cwd, servers, system_prompt=prompt_text)
         self.sessions[session_id] = session
         try:
             await session.ready
@@ -440,18 +454,12 @@ async def main() -> None:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--system-prompt-file")
     parser.add_argument("--context-window-tokens", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, required=True)
     parser.add_argument("--skills-dir", required=True)
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
     args = parser.parse_args()
-    args.system_prompt = (
-        Path(args.system_prompt_file).read_text(encoding="utf-8")
-        if args.system_prompt_file
-        else None
-    )
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()
     # Reserve stdout for ACP packets; Stirrup's logger prints rich console output.
