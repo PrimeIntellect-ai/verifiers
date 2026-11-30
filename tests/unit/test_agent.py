@@ -299,3 +299,68 @@ async def test_request_hook_failure_fails_the_rollout(outcome):
     assert [(e.type, e.stage) for e in trace.errors] == [("ProviderError", "agent")]
     assert not trace.is_timeout
     assert cancelled == ([True] if outcome == "keeps waiting" else [])
+
+
+async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
+    """`Task.nudge` drives follow-up segments until None, records `TaskError`
+    without aborting, and honors the remaining agent timeout budget."""
+    from verifiers.v1 import agent as agent_mod
+
+    seen_steps: list = []
+    time_remaining: float | None = None
+
+    class FakeRollout:
+        ok, fail, timeout = Rollout.ok, Rollout.fail, Rollout.timeout
+        runtime, deployment = object(), None
+        _borrowed_runtime, _attempt, rewound_snapshots = None, 1, ()
+
+        def __init__(self, *, task, **_kwargs):
+            self.task, self.trace = task, make_trace()
+            self._failed, self._failure = False, None
+            self._agent_time_remaining = time_remaining
+            self._agent_time_spent = 0.0
+            self.deleted_snapshots = set()
+
+        async def open(self) -> bool:
+            return True
+
+        async def step(self, messages=None) -> bool:
+            seen_steps.append(messages)
+            return True
+
+        async def close(self) -> vf.Trace:
+            self.trace.ok = not self._failed
+            return self.trace
+
+        async def abort(self) -> None:
+            raise AssertionError("nudge failure must close, not abort")
+
+    monkeypatch.setattr(agent_mod, "Rollout", FakeRollout)
+    agent = vf.Agent(vf.AgentConfig(model="m"))
+    data = vf.TaskData(idx=0, prompt="go")
+
+    class RepairTask(vf.Task):
+        async def nudge(self, trace, runtime):
+            trace.info["n"] = trace.info.get("n", 0) + 1
+            return "fix it" if trace.info["n"] == 1 else None
+
+    trace = await agent.run(RepairTask(data))
+    assert trace.ok and trace.info["n"] == 2
+    assert seen_steps == [None, [vf.UserMessage(content="fix it")]]
+
+    class FailingTask(vf.Task):
+        async def nudge(self, trace, runtime):
+            raise ValueError("bad output")
+
+    failed = await agent.run(FailingTask(data))
+    assert not failed.ok and [(e.type, e.stage) for e in failed.errors] == [
+        ("TaskError", "agent")
+    ]
+
+    class SlowTask(vf.Task):
+        async def nudge(self, runtime):
+            await asyncio.sleep(10)
+
+    time_remaining = 0.02
+    timed_out = await agent.run(SlowTask(data))
+    assert timed_out.stop_condition == "agent_timeout" and not timed_out.errors
