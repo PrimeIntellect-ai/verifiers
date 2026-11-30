@@ -142,7 +142,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "jetbrains": {
                         "air": {
                             "version": 1,
-                            "capabilities": ["sessionFailure", "sessionIndex"],
+                            "capabilities": ["sessionFailure"],
                         }
                     }
                 }
