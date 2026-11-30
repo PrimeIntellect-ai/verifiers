@@ -12,7 +12,6 @@ def encode_ndarray(arr: np.ndarray) -> dict:
     """A numpy array as a msgpack-safe dict (dtype + shape + raw bytes). The bytes ride a
     binary wire natively (msgpack's `bin` type) — no base64 — so a payload for such a wire
     must come from `model_dump(mode="python")` (`mode="json"` would coerce the bytes to str)."""
-    arr = np.ascontiguousarray(arr)
     return {
         "__nd__": True,
         "dtype": str(arr.dtype),

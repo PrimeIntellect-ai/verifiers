@@ -4,7 +4,20 @@ import numpy as np
 
 from verifiers.v1.graph import MessageNode
 from verifiers.v1.trace import Branch
-from verifiers.v1.types import AssistantMessage, UserMessage
+from verifiers.v1.types import (
+    AssistantMessage,
+    UserMessage,
+    decode_ndarray,
+    encode_ndarray,
+)
+
+
+def test_ndarray_round_trip_preserves_scalar_shape():
+    original = np.array(0, dtype=np.int32)
+    restored = decode_ndarray(encode_ndarray(original))
+    assert restored.shape == original.shape
+    assert restored.dtype == original.dtype
+    np.testing.assert_array_equal(restored, original)
 
 
 def assistant(**fields) -> MessageNode:
