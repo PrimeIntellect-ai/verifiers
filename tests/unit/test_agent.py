@@ -3,6 +3,7 @@ expired agent deadline stops the rollout as a timeout."""
 
 import asyncio
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -189,128 +190,205 @@ async def test_each_sample_keeps_its_tool_result_across_assistant_replays():
     assert restored.messages[-1].content == "First result"
 
 
-async def test_code_mode_wrapper_block_propagates_to_nested_calls_and_pins_result():
-    """Blocking a Codex Code Mode wrapper (`exec`) denies every nested tool call it
-    spawns and pins the wrapper's rewritten result on replay, while non-wrapper calls
-    still fail closed if never gated."""
-    forbidden = "blocked.example"
-    blocked_script = (
-        f'text(await tools.exec_command({{cmd: "curl https://{forbidden}/"}}));\n'
-        'text(await tools.exec_command({cmd: "ls"}));\n'
-    )
-    exec_call = vf.ToolCall(
-        id="call_exec", type="custom", name="exec", arguments=blocked_script
-    )
-    probe_calls: list[str] = []
+def code_mode_session(version):
+    def block_reviewed(request: vf.Request):
+        probe = request.messages[-1]
+        if (
+            isinstance(probe, vf.ToolMessage)
+            and probe.content == ""
+            and probe.tool_call_id == "blocked"
+        ):
+            probe.content = "Blocked by policy."
+            return request
 
-    def block_forbidden(request: vf.Request) -> vf.Request | None:
-        *before, last = request.messages
-        if not isinstance(last, vf.ToolMessage) or last.content != "":
-            return None
-        probe_calls.append(last.tool_call_id)
-        calls = [c for m in before for c in getattr(m, "tool_calls", None) or []]
-        call = next((c for c in calls if c.id == last.tool_call_id), None)
-        if call is None or forbidden not in call.arguments:
-            return None
-        return request.model_copy(
-            update={
-                "messages": [
-                    *before,
-                    last.model_copy(update={"content": "Blocked by policy."}),
-                ]
-            }
-        )
-
-    trace = make_trace()
-    session = RolloutSession(
+    return RolloutSession(
         ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
-        trace,
-        request_interceptors=[block_forbidden],
+        make_trace(),
+        request_interceptors=[block_reviewed],
         gates_tools=True,
+        codex_version=version,
     )
 
-    def commit(
-        messages: vf.Messages, assistant: AssistantMessage, dialect: str = "responses"
-    ) -> int:
-        turn = graph.prepare_turn(trace, messages, dialect=dialect)  # type: ignore[arg-type]
-        return turn.commit(
-            vf.Response(
-                id="", created=0, model="test", message=assistant, finish_reason="stop"
-            )
+
+async def propose_tools(
+    session, calls, *, label="go", dialect="responses", thread=None
+):
+    prompt = [vf.UserMessage(content=label)]
+    assistant = AssistantMessage(tool_calls=calls)
+    turn = graph.prepare_turn(session.trace, prompt, dialect=dialect)
+    node = turn.commit(
+        vf.Response(
+            id="", created=0, model="test", message=assistant, finish_reason="stop"
         )
-
-    active_prompt: vf.Messages = [vf.UserMessage(content="go")]
-    exec_node = commit(active_prompt, AssistantMessage(tool_calls=[exec_call]))
-    await session.gate_tool_calls(exec_node, "responses")
-    assert probe_calls == ["call_exec"]
-
-    # Both the offending command and an otherwise benign nested command are denied
-    # with the wrapper's verdict, without re-probing hooks.
-    for nested_id, cmd in (
-        ("exec-0001", f"curl https://{forbidden}/"),
-        ("exec-0002", "ls"),
-    ):
-        decision = await session.decide_tool(nested_id, "Bash", {"command": cmd})
-        assert decision["action"] == "deny"
-        assert decision["message"]["content"] == "Blocked by policy."
-        assert decision["message"]["tool_call_id"] == nested_id
-        assert decision["message"]["name"] == "Bash"
-    assert probe_calls == ["call_exec"]
-
-    # When Codex sends the wrapper's output on the next request, the session pins the
-    # policy's rewritten result instead of failing on the ungated `exec` wrapper.
-    next_request = vf.Request(
+    )
+    stopped = await session.gate_tool_calls(node, dialect, codex_thread_id=thread)
+    receipt = vf.Request(
         messages=[
-            *active_prompt,
-            AssistantMessage(tool_calls=[exec_call]),
-            vf.ToolMessage(tool_call_id="call_exec", content="command was denied"),
+            *prompt,
+            assistant,
+            vf.ToolMessage(
+                tool_call_id=calls[0].id,
+                content="Script completed\nWall time 0.1 seconds\nOutput:\n",
+            ),
         ]
     )
-    rewritten, _, _ = await session.rewrite_request(next_request, dialect="responses")
+    return stopped, receipt
+
+
+@pytest.mark.parametrize("namespace", [None, "", "functions"])
+async def test_legacy_codex_exec_requires_a_denied_nested_call(namespace):
+    session = code_mode_session("0.172.0")
+    call = vf.ToolCall(
+        id="blocked",
+        name="exec",
+        type="custom",
+        namespace=namespace,
+        arguments="text('hello')",
+    )
+    stopped, receipt = await propose_tools(session, [call], thread="child")
+    assert stopped is None
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+
+    other = vf.ToolCall(
+        id="permitted", name="exec", type="custom", arguments="text('other')"
+    )
+    await propose_tools(session, [other], label="other task", thread="root")
+    assert (await session.decide_tool("exec-a", "Bash", {}, codex_thread_id="root"))[
+        "action"
+    ] == "allow"
+    with pytest.raises(HarnessError, match="issuing turn"):
+        await session.decide_tool("exec-ambiguous", "Bash", {})
+    with pytest.raises(HarnessError, match="Cannot attribute"):
+        await session.decide_tool("foreign-hook", "Bash", {}, codex_thread_id="child")
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+    for child in (f"exec-{uuid4()}", f"exec-{uuid4()}"):
+        verdict = await session.decide_tool(child, "Bash", {}, codex_thread_id="child")
+        assert verdict["action"] == "deny"
+        assert verdict["message"]["tool_call_id"] == child
+        assert verdict["message"]["content"] == "Blocked by policy."
+
+    restored = code_mode_session("0.172.0")
+    restored.trace = session.trace
+    restored.restore(session.checkpoint())
+    assert (await restored.decide_tool("exec-d", "Bash", {}, codex_thread_id="root"))[
+        "action"
+    ] == "allow"
+    rewritten, _, _ = await restored.rewrite_request(receipt, dialect="responses")
     assert rewritten.messages[-1].content == "Blocked by policy."
 
-    # A non-wrapper tool call (or a non-Responses `wait` tool) that was blocked but never
-    # gated still fails closed.
-    direct_call = vf.ToolCall(
-        id="call_direct",
-        name="Bash",
-        arguments=f'{{"command": "curl https://{forbidden}/"}}',
-    )
-    direct_node = commit(rewritten.messages, AssistantMessage(tool_calls=[direct_call]))
-    await session.gate_tool_calls(direct_node, "responses")
-    with pytest.raises(HarnessError, match="never consulted the tool gate"):
-        await session.rewrite_request(
-            vf.Request(
-                messages=[
-                    *rewritten.messages,
-                    AssistantMessage(tool_calls=[direct_call]),
-                    vf.ToolMessage(tool_call_id="call_direct", content="ran anyway"),
-                ]
-            ),
-            dialect="responses",
-        )
 
-    other_wait = vf.ToolCall(
-        id="call_wait_chat",
-        name="wait",
-        arguments=f'{{"host": "{forbidden}"}}',
+@pytest.mark.parametrize("version", ["0.170.0", "0.171.0", "0.172.0"])
+async def test_legacy_codex_stops_before_delivering_ambiguous_wrappers(version):
+    session = code_mode_session(version)
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
     )
-    chat_wait_prompt: vf.Messages = [vf.UserMessage(content="chat wait")]
-    chat_wait_node = commit(
-        chat_wait_prompt, AssistantMessage(tool_calls=[other_wait]), "chat_completions"
+    allowed = blocked.model_copy(update={"id": "permitted"})
+    stopped, _ = await propose_tools(session, [allowed, blocked])
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+    wait = vf.ToolCall(id="blocked", name="wait", arguments='{"cell_id":"earlier"}')
+    stopped, _ = await propose_tools(session, [wait], label="wait for an earlier cell")
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+
+async def test_legacy_yielded_exec_keeps_its_thread_until_wait_finishes():
+    session = code_mode_session("0.172.0")
+    allowed = vf.ToolCall(
+        id="first", name="exec", type="custom", arguments="text('ok')"
     )
-    await session.gate_tool_calls(chat_wait_node, "chat_completions")
-    with pytest.raises(HarnessError, match="never consulted the tool gate"):
-        await session.rewrite_request(
-            vf.Request(
-                messages=[
-                    *chat_wait_prompt,
-                    AssistantMessage(tool_calls=[other_wait]),
-                    vf.ToolMessage(tool_call_id="call_wait_chat", content="ran anyway"),
-                ]
-            ),
-            dialect="chat_completions",
-        )
+    blocked = allowed.model_copy(update={"id": "blocked"})
+    _, receipt = await propose_tools(session, [allowed], thread="root")
+    receipt.messages[
+        -1
+    ].content = (
+        "Script running with cell ID first-cell\nWall time 0.1 seconds\nOutput:\n"
+    )
+    await session.rewrite_request(receipt, dialect="responses")
+    stopped, _ = await propose_tools(session, [blocked], label="overlap", thread="root")
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+    restored = code_mode_session("0.172.0")
+    restored.trace = session.trace
+    restored.restore(session.checkpoint())
+    wait = vf.ToolCall(id="join", name="wait", arguments='{"cell_id":"first-cell"}')
+    _, finished = await propose_tools(restored, [wait], label="join", thread="root")
+    await restored.rewrite_request(finished, dialect="responses")
+    assert not restored.open_legacy_execs
+    stopped, _ = await propose_tools(
+        restored, [blocked], label="after join", thread="root"
+    )
+    assert stopped is None
+
+
+async def test_legacy_nested_denial_cannot_acknowledge_a_still_running_script():
+    session = code_mode_session("0.172.0")
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('hi')"
+    )
+    _, receipt = await propose_tools(session, [blocked])
+    assert (await session.decide_tool(f"exec-{uuid4()}", "Bash", {}))[
+        "action"
+    ] == "deny"
+    receipt.messages[
+        -1
+    ].content = "Script running with cell ID busy\nWall time 0.1 seconds\nOutput:\n"
+    with pytest.raises(HarnessError, match="completion"):
+        await session.rewrite_request(receipt, dialect="responses")
+
+
+async def test_native_codex_requires_original_id_and_allows_nested_tools_of_sibling():
+    session = code_mode_session("custom-build")
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
+    )
+    allowed = blocked.model_copy(
+        update={"id": "allowed", "arguments": "text('allowed')"}
+    )
+    stopped, receipt = await propose_tools(session, [blocked, allowed])
+    assert stopped is None
+    with pytest.raises(HarnessError):
+        await session.decide_tool("different-id", "exec", blocked.arguments)
+    assert (await session.decide_tool("allowed", "exec", allowed.arguments))[
+        "action"
+    ] == "allow"
+    assert (await session.decide_tool(f"exec-{uuid4()}", "Bash", {}))[
+        "action"
+    ] == "allow"
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+    assert (await session.decide_tool("blocked", "exec", blocked.arguments))[
+        "action"
+    ] == "deny"
+    assert (await session.decide_tool("exec-child", "Bash", {}))["action"] == "allow"
+    rewritten, _, _ = await session.rewrite_request(receipt, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+
+@pytest.mark.parametrize(
+    "version,dialect,kind,name,namespace",
+    [
+        (None, "responses", "function", "wait", None),
+        (None, "responses", "custom", "exec", None),
+        ("0.172.0", "chat_completions", "function", "wait", None),
+        ("0.172.0", None, "function", "wait", None),
+        ("0.172.0", "responses", "custom", "exec", "another"),
+        ("0.172.0", "responses", "function", "wait", "another"),
+        ("0.173.0", "responses", "custom", "exec", "functions"),
+        ("0.172.0", "responses", "function", "Bash", None),
+    ],
+)
+async def test_direct_tool_still_requires_gate(version, dialect, kind, name, namespace):
+    session = code_mode_session(version)
+    call = vf.ToolCall(
+        id="blocked", type=kind, name=name, namespace=namespace, arguments="{}"
+    )
+    stopped, receipt = await propose_tools(session, [call], dialect=dialect)
+    assert stopped is None
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect=dialect)
 
 
 def make_rollout(trace: vf.Trace, session, time_remaining=None):

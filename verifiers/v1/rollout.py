@@ -31,6 +31,7 @@ from verifiers.v1.grading import (
     verifier_runtime,
 )
 from verifiers.v1.harness import Harness, HarnessSession
+from verifiers.v1.harnesses.codex import CodexHarness
 from verifiers.v1.interception import Interception, serve_interception
 from verifiers.v1.interception.relay import Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
@@ -277,6 +278,9 @@ class Rollout:
             request_stops=[fn for boundary, fn in stops if boundary is Request],
             response_stops=[fn for boundary, fn in stops if boundary is Response],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
+            codex_version=harness.config.version
+            if isinstance(harness, CodexHarness)
+            else None,
         )
         self._memory = False
         """Whether this run can take memory snapshots: decided at `open`, once the box,
