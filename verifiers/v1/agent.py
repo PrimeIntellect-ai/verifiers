@@ -1027,6 +1027,8 @@ class Agent:
                             exc_info=logger.isEnabledFor(logging.DEBUG),
                         )
         assert trace is not None and run is not None
+        for node in trace.nodes:
+            node.renderer_token_ids = None
         if history:
             # The full history rides the final trace either way; success is the
             # `ok` stamp, never errors-emptiness.
