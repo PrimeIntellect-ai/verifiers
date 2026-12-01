@@ -63,6 +63,51 @@ npm install --ignore-scripts --no-audit --no-fund \
 touch {ready}
 """
 
+_FETCH_EXECUTOR = r"""
+target=$1; url=$2; triple=$3
+if [ -x "$target/bin/codex" ]; then exit 0; fi
+parent=$(dirname "$target")
+mkdir -p "$parent"
+stage="$parent/.codex-fetch-$$"
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage"
+p="package/vendor/$triple"
+if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+    curl -fsSL "$url" | tar -xz -C "$stage" --strip-components=3 \
+        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg"
+elif command -v wget >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+    wget -qO- "$url" | tar -xz -C "$stage" --strip-components=3 \
+        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg"
+elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, sys, tarfile, urllib.request
+url, prefix, dst = sys.argv[1], sys.argv[2] + "/", sys.argv[3]
+wanted = {"bin/codex", "codex-resources/bwrap", "codex-path/rg"}
+with urllib.request.urlopen(url, timeout=60) as resp:
+    with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+        for m in tf:
+            rel = m.name[len(prefix):] if m.name.startswith(prefix) else None
+            if rel in wanted:
+                out = os.path.join(dst, rel)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(tf.extractfile(m).read())
+' "$url" "$p" "$stage"
+else
+    if command -v gzip >/dev/null 2>&1; then echo need-upload-gzip; else echo need-upload-raw; fi
+    exit 42
+fi
+for file in bin/codex codex-resources/bwrap codex-path/rg; do
+    chmod 755 "$stage/$file"
+done
+chmod -R a+rX "$stage"
+if [ -x "$target/bin/codex" ]; then
+    rm -rf "$stage"
+else
+    mv -n "$stage" "$target" 2>/dev/null || test -x "$target/bin/codex"
+fi
+"""
+
 _PUBLISH_EXECUTOR = """
 stage=$1; parent=$2; suffix=$3; shift 3
 for file do
@@ -78,7 +123,7 @@ else
 fi
 """
 
-
+_EXECUTOR_DISK_CACHE = Path.home() / ".cache" / "verifiers" / "codex-executor"
 _EXECUTOR_CACHE: dict[str, dict[str, bytes]] = {}
 _EXECUTOR_LOCKS: WeakValueDictionary[
     tuple[asyncio.AbstractEventLoop, str], asyncio.Lock
@@ -95,11 +140,29 @@ async def _executor_files(
     async with lock:
         if url in _EXECUTOR_CACHE:
             return _EXECUTOR_CACHE[url]
+        wanted = ("bin/codex", "codex-resources/bwrap", "codex-path/rg")
+        cache_dir = _EXECUTOR_DISK_CACHE / f"{version}-{triple}"
+
+        def load_cached() -> dict[str, bytes] | None:
+            if not (cache_dir / ".ready").is_file():
+                return None
+            files = {}
+            for rel in wanted:
+                p = cache_dir / f"{rel}.gz"
+                if not p.is_file():
+                    return None
+                files[rel] = p.read_bytes()
+            return files
+
+        cached = await asyncio.to_thread(load_cached)
+        if cached is not None:
+            _EXECUTOR_CACHE[url] = cached
+            return cached
+
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
             response = await client.get(url)
             response.raise_for_status()
         prefix = f"package/vendor/{triple}/"
-        wanted = {"bin/codex", "codex-resources/bwrap", "codex-path/rg"}
 
         def extract() -> dict[str, bytes]:
             files: dict[str, bytes] = {}
@@ -114,6 +177,21 @@ async def _executor_files(
                     if source is None:
                         raise HarnessError(f"missing content for {member.name}")
                     files[rel] = gzip.compress(source.read(), compresslevel=1)
+            if "bin/codex" in files:
+                with contextlib.suppress(OSError):
+                    tmp = cache_dir.parent / f".tmp-{uuid.uuid4().hex}"
+                    for rel, data in files.items():
+                        out = tmp / f"{rel}.gz"
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        out.write_bytes(data)
+                    (tmp / ".ready").write_bytes(b"")
+                    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if not cache_dir.exists():
+                        tmp.rename(cache_dir)
+                    else:
+                        import shutil
+
+                        shutil.rmtree(tmp, ignore_errors=True)
             return files
 
         files = await asyncio.to_thread(extract)
@@ -129,64 +207,85 @@ async def _install_executor(
     directory = PurePosixPath(EXECUTOR_DIR.format(version=version))
     cache = runtime.backend.cache
     key = f"codex-executor:{directory}:{triple}"
+    url = f"https://registry.npmjs.org/@openai/codex/-/codex-{version}-{tarball_suffix}.tgz"
     async with cache.setup_lock:
         if key in cache.installed:
             return
-        probe = await runtime.run(
-            [
-                "sh",
-                "-c",
-                'if [ -x "$1" ]; then echo ready; elif command -v gzip >/dev/null; then echo gzip; else echo raw; fi',
-                "codex",
-                str(directory / "bin/codex"),
-            ],
+        # Fast path: stream the npm tarball directly inside the workspace VM (~4-5s)
+        # when curl+tar, wget+tar, or python3 exist and egress is open. Fall back to
+        # disk-cached host upload for minimal/offline images.
+        fetch = await runtime.run(
+            ["sh", "-ec", _FETCH_EXECUTOR, "codex", str(directory), url, triple],
             {},
         )
-        if probe.exit_code:
-            raise HarnessError(f"Codex executor check failed: {probe.stderr.strip()}")
-        if probe.stdout.strip() != "ready":
-            files = await _executor_files(version, tarball_suffix, triple)
-            scratch = directory.parent / f".codex-{uuid.uuid4().hex}"
-            staged = scratch / directory.name
-            suffix = ".gz" if probe.stdout.strip() == "gzip" else ""
-            raw_lock = _RAW_WRITE_LOCKS.setdefault(
-                (asyncio.get_running_loop(), version, triple), asyncio.Lock()
+        if fetch.exit_code == 0:
+            cache.installed.add(key)
+            return
+        out = fetch.stdout.strip()
+        if fetch.exit_code == 42 and out in ("need-upload-gzip", "need-upload-raw"):
+            mode = "gzip" if out == "need-upload-gzip" else "raw"
+        else:
+            probe = await runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    'if [ -x "$1" ]; then echo ready; elif command -v gzip >/dev/null; then echo gzip; else echo raw; fi',
+                    "codex",
+                    str(directory / "bin/codex"),
+                ],
+                {},
             )
-            try:
-
-                async def upload_one(path: str, data: bytes) -> None:
-                    target = str(staged / (path + suffix))
-                    if suffix:
-                        await runtime.write(target, data)
-                    else:
-                        async with raw_lock:
-                            await runtime.write(
-                                target, await asyncio.to_thread(gzip.decompress, data)
-                            )
-
-                await asyncio.gather(
-                    *(upload_one(path, data) for path, data in files.items())
+            if probe.exit_code:
+                raise HarnessError(
+                    f"Codex executor check failed: {probe.stderr.strip()}"
                 )
-                result = await runtime.run(
-                    [
-                        "sh",
-                        "-ec",
-                        _PUBLISH_EXECUTOR,
-                        "codex",
-                        str(staged),
-                        str(directory.parent),
-                        suffix,
-                        *files,
-                    ],
-                    {},
+            mode = probe.stdout.strip()
+            if mode == "ready":
+                cache.installed.add(key)
+                return
+
+        files = await _executor_files(version, tarball_suffix, triple)
+        scratch = directory.parent / f".codex-{uuid.uuid4().hex}"
+        staged = scratch / directory.name
+        suffix = ".gz" if mode == "gzip" else ""
+        raw_lock = _RAW_WRITE_LOCKS.setdefault(
+            (asyncio.get_running_loop(), version, triple), asyncio.Lock()
+        )
+        try:
+
+            async def upload_one(path: str, data: bytes) -> None:
+                target = str(staged / (path + suffix))
+                if suffix:
+                    await runtime.write(target, data)
+                else:
+                    async with raw_lock:
+                        await runtime.write(
+                            target, await asyncio.to_thread(gzip.decompress, data)
+                        )
+
+            await asyncio.gather(
+                *(upload_one(path, data) for path, data in files.items())
+            )
+            result = await runtime.run(
+                [
+                    "sh",
+                    "-ec",
+                    _PUBLISH_EXECUTOR,
+                    "codex",
+                    str(staged),
+                    str(directory.parent),
+                    suffix,
+                    *files,
+                ],
+                {},
+            )
+            if result.exit_code:
+                raise HarnessError(
+                    f"Codex executor install failed: {(result.stderr or result.stdout).strip()[-500:]}"
                 )
-                if result.exit_code:
-                    raise HarnessError(
-                        f"Codex executor install failed: {(result.stderr or result.stdout).strip()[-500:]}"
-                    )
-            finally:
-                with contextlib.suppress(Exception):
-                    await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
+        finally:
+            with contextlib.suppress(Exception):
+                await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
         cache.installed.add(key)
 
 
