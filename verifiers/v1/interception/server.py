@@ -98,7 +98,7 @@ the server (a 404 for an unknown path) from the error page of a tunnel edge that
 not reach it (`relay/server.py`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
-IDEMPOTENCY_CACHE_MAX_COMPLETED = 64
+IDEMPOTENCY_CACHE_MAX_COMPLETED = 16
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
