@@ -3,8 +3,7 @@ FROM docker.io/library/python:3.14-bookworm AS base
 COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /usr/local/bin/
-# Ensure aiohttp is installed in the base harness image so Prime LAN
-# interception VMs boot without a runtime pip install.
+# Keep Dockerfile base lean with core ACP/chat runner packages.
 RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
@@ -12,7 +11,6 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && apt-get install -y -qq --no-install-recommends curl ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && uv pip install --system --no-cache \
-      "aiohttp>=3.14.1" \
       "agent-client-protocol==0.12.1" \
       "openai>=2.54.0,<3.0.0" \
       "mcp==2.3.0" \

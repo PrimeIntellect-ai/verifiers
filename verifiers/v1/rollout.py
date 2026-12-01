@@ -618,7 +618,6 @@ class Rollout:
                         self._session,
                         toolsets,
                         self._shared_tools,
-                        lan_network_id=self.deployment.lan_network_id,
                     )
                 )
                 harness_base = self._agent_runtime.host_url(
@@ -669,7 +668,6 @@ class Rollout:
                         state_route=self.trace.id,
                         state_base=base_url,
                         execution_base=harness_base,
-                        local_state_base=self._session.local_state_base,
                         services=services,
                         hosts=self.deployment.hosts,
                         # Tool servers on VMs of their own, by server name; an explicit

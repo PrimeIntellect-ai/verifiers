@@ -25,10 +25,6 @@ from verifiers.v1.configs.interception import (
 )
 from verifiers.v1.errors import TunnelError
 from verifiers.v1.interception.base import Interception, Slot
-from verifiers.v1.interception.prime_lan import (
-    MAX_LANS_PER_SANDBOX,
-    PrimeLanInterceptionServer,
-)
 from verifiers.v1.interception.server import InterceptionServer
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.utils.aio import run_shielded
@@ -60,12 +56,7 @@ class StaticInterceptionPool(Interception):
             await self.stack.enter_async_context(server)
 
     @asynccontextmanager
-    async def acquire(
-        self,
-        session: RolloutSession,
-        *,
-        lan_network_id: str | None = None,
-    ) -> AsyncIterator[Slot]:
+    async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
         # server.acquire registers before its first yield, so concurrent acquires see the
         # updated load before choosing their own least-loaded server.
         healthy = [server for server in self.servers if server.healthy]
@@ -74,38 +65,27 @@ class StaticInterceptionPool(Interception):
                 "no interception servers left: all their tunnels are gone"
             )
         server = min(healthy, key=lambda s: s.load)
-        async with server.acquire(session, lan_network_id=lan_network_id) as slot:
+        async with server.acquire(session) as slot:
             yield slot
 
 
 class ElasticInterceptionPool(Interception):
     """Warm the first interception server on start, then grow on demand: `multiplex`
-    rollouts share one server (one prime tunnel behind a remote consumer, or one Prime
-    LAN interception VM when `use_prime_lan=True`, capped at 32 LANs per VM); `acquire`
-    hands a rollout a slot on one, bringing up a new server when all are at capacity."""
+    rollouts share one server (one prime tunnel behind a remote consumer); `acquire` hands
+    a rollout a slot on one, bringing up a new server when all are at capacity."""
 
     def __init__(
         self,
         config: ElasticInterceptionPoolConfig | None = None,
         requires_tunnel: bool = False,
         state_service_secrets: tuple[str, ...] = (),
-        *,
-        use_prime_lan: bool = False,
     ) -> None:
-        super().__init__(requires_tunnel=requires_tunnel, uses_prime_lan=use_prime_lan)
+        super().__init__(requires_tunnel=requires_tunnel)
         self.config = config or ElasticInterceptionPoolConfig()
-        self.use_prime_lan = use_prime_lan
-        self.multiplex = (
-            max(1, min(self.config.multiplex, MAX_LANS_PER_SANDBOX))
-            if use_prime_lan
-            else self.config.multiplex
-        )
         self.state_service_secrets = state_service_secrets
-        self.servers: list[InterceptionServer | PrimeLanInterceptionServer] = []
+        self.servers: list[InterceptionServer] = []
         self._lock = asyncio.Lock()
-        self._warm_task: (
-            asyncio.Task[InterceptionServer | PrimeLanInterceptionServer] | None
-        ) = None
+        self._warm_task: asyncio.Task[InterceptionServer] | None = None
 
     async def start(self) -> None:
         self._warm_task = asyncio.create_task(self._server())
@@ -130,34 +110,20 @@ class ElasticInterceptionPool(Interception):
                     "Failed to stop a retired interception server", exc_info=True
                 )
 
-    async def _server(self) -> InterceptionServer | PrimeLanInterceptionServer:
+    async def _server(self) -> InterceptionServer:
         """A server with spare capacity — reuse one under `multiplex`, else bring up a new
-        one (its own tunnel or Prime LAN VM, on `stack`, torn down with the pool). Acquires
-        hold `_lock`; the warm task runs before they reach this path."""
+        one (its own tunnel, on `stack`, torn down with the pool). Acquires hold `_lock`;
+        the warm task runs before they reach this path."""
         await self._free_retired()
         for server in self.servers:
-            if (
-                server.healthy
-                and server.load < self.multiplex
-                and (
-                    not isinstance(server, PrimeLanInterceptionServer)
-                    or server.lan_count < MAX_LANS_PER_SANDBOX
-                )
-            ):
+            if server.healthy and server.load < self.config.multiplex:
                 return server
-        if self.use_prime_lan:
-            server: InterceptionServer | PrimeLanInterceptionServer = (
-                PrimeLanInterceptionServer(
-                    state_service_secrets=self.state_service_secrets
-                )
-            )
-        else:
-            # Pin prime explicitly — the only tunnel kind that can be minted on demand.
-            server = InterceptionServer(
-                InterceptionServerConfig(tunnel=PrimeTunnelConfig()),
-                self.requires_tunnel,
-                self.state_service_secrets,
-            )
+        # Pin prime explicitly — the only tunnel kind that can be minted on demand.
+        server = InterceptionServer(
+            InterceptionServerConfig(tunnel=PrimeTunnelConfig()),
+            self.requires_tunnel,
+            self.state_service_secrets,
+        )
         # The pool outlives the rollout that grows it: its server (and the tasks the
         # server starts) log without that rollout's scope.
         with isolated():
@@ -166,39 +132,21 @@ class ElasticInterceptionPool(Interception):
             logger.info(
                 "Grew interception pool to %d server(s) multiplex=%d",
                 len(self.servers),
-                self.multiplex,
+                self.config.multiplex,
             )
         return server
 
     @asynccontextmanager
-    async def acquire(
-        self,
-        session: RolloutSession,
-        *,
-        lan_network_id: str | None = None,
-    ) -> AsyncIterator[Slot]:
+    async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
         if self._warm_task is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._warm_task)
             self._warm_task = None
-        # Register under `_lock` so concurrent acquires see each other's load, then
-        # run any LAN control-plane I/O outside `_lock` so rollouts don't serialize.
+        # Register under the lock so concurrent acquires see each other's load.
         async with self._lock:
             server = await self._server()
             model_secret, state_secret = server.register(session)
-        attached = False
         try:
-            if lan_network_id is not None and isinstance(
-                server, PrimeLanInterceptionServer
-            ):
-                await server.attach_lan(lan_network_id)
-                attached = True
             yield server.base_url, model_secret, state_secret
         finally:
             server.unregister(model_secret, state_secret)
-            if (
-                attached
-                and lan_network_id is not None
-                and isinstance(server, PrimeLanInterceptionServer)
-            ):
-                await run_shielded(server.detach_lan(lan_network_id))

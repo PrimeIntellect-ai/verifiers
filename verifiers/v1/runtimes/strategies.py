@@ -3,7 +3,6 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from verifiers.v1.configs.deployment import (
     DOCKER_HARNESS_IMAGE,
@@ -256,20 +255,17 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
     _internal: frozenset[str] = frozenset()
 
     async def start(self, d):
-        native = isinstance(d.spec, ServicesSpec)
-        members = d.spec.services if native else d.tool_vms
-        if d.borrowed_runtime is not None and (native or members):
+        if d.borrowed_runtime is not None:
             raise ValueError(
                 "a deployment with service VMs cannot borrow a single target"
             )
-        borrowed = d.borrowed_runtime is not None
-        d.execution_backend = d.borrowed_runtime.backend if borrowed else d.backend
-        if not borrowed:
-            d.backend.env = d.env
+        native = isinstance(d.spec, ServicesSpec)
+        members = d.spec.services if native else d.tool_vms
+        d.backend.env = d.env
+        d.execution_backend = d.backend
         if d.for_agent:
             d.harness_backend = _make_harness(d)
         self._services = await d.enter(AsyncExitStack())
-        network_ids: list[str] = []
         vms = await self._services.enter_async_context(
             private_network(
                 d.execution_backend,
@@ -278,14 +274,8 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 networks=self._networks,
                 harness=d.harness_backend,
                 harness_peers=d.tool_services,
-                borrowed_workspace=borrowed,
-                allow_interception=d.for_agent or bool(members),
-                internal_members=self._internal,
-                network_id_out=network_ids,
             )
         )
-        if network_ids:
-            d.lan_network_id = network_ids[0]
         d.target_backends = {"main": d.execution_backend, **vms}
         d.hosts = {name: lan_host(backend) for name, backend in vms.items()}
         if native:
@@ -300,12 +290,11 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 else:
                     calls.append(backend.prepare_execution(routes))
             else:
-                if state_route and name not in self._internal:
-                    resolved = backend.host_url(state_route)
-                    host = urlsplit(resolved).hostname or ""
-                    own = [] if host.endswith(".sandbox.internal") else [resolved]
-                else:
-                    own = []
+                own = (
+                    [backend.host_url(state_route)]
+                    if state_route and name not in self._internal
+                    else []
+                )
                 calls.append(backend.prepare_execution(own))
         if d.harness_backend is not None:
             calls.append(d.harness_backend.prepare_execution(routes))
@@ -425,6 +414,6 @@ def _deployment_strategy(
                 "cannot run Compose services; use ServicesSpec on Prime or local Docker"
             )
         return _ContainerDeployment()
-    if isinstance(backend, PrimeBackend) and (tool_vms or has_harness):
+    if isinstance(backend, PrimeBackend) and tool_vms:
         return _PrivateNetworkDeployment()
     return _DirectDeployment()

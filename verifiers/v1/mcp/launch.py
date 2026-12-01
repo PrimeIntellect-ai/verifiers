@@ -496,7 +496,6 @@ async def _serve(
     *,
     state_secret: str = "",
     state_base: str | None = None,
-    local_state_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
@@ -545,11 +544,6 @@ async def _serve(
             backend = await stack.enter_async_context(provision_backend(cfg.runtime))
             runtime = backend.bind()
 
-        effective_state_base = (
-            local_state_base
-            if runtime.is_local and local_state_base is not None
-            else state_base
-        )
         port = await serve_in_runtime(
             server,
             runtime,
@@ -557,8 +551,8 @@ async def _serve(
             exposed=host is None,
             listen_all=host is not None,
             state_url=(
-                runtime.host_url(f"{effective_state_base.rstrip('/')}/state")
-                if effective_state_base
+                runtime.host_url(f"{state_base.rstrip('/')}/state")
+                if state_base
                 else None
             ),
             state_secret=state_secret,
@@ -597,7 +591,6 @@ async def serve(
     *,
     state_secret: str = "",
     state_base: str | None = None,
-    local_state_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
@@ -610,7 +603,6 @@ async def serve(
         harness_is_local,
         state_secret=state_secret,
         state_base=state_base,
-        local_state_base=local_state_base,
         proxy_mcp=proxy_mcp,
         services=services,
         hosts=hosts,
@@ -726,7 +718,6 @@ async def serve_tools(
     state_route: str = "",
     state_base: str | None = None,
     execution_base: str | None = None,
-    local_state_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
@@ -739,9 +730,8 @@ async def serve_tools(
     join under their per-rollout state tag.
     `state_secret` is private to task-scoped servers; shared servers keep an
     eval-level service secret and receive only signed `state_route` coordinates.
-    `state_base` is reachable from the harness and LAN VMs; `execution_base`, when set,
-    routes `WorkspaceToolset` calls through the harness's loopback relay; `local_state_base`,
-    when set, reaches the same state endpoints over host loopback for host-local tool servers."""
+    `state_base` is universally reachable from either placement; `execution_base`, when set,
+    routes `WorkspaceToolset` calls through the harness's loopback relay."""
     urls: dict[str, str] = {}
     async with contextlib.AsyncExitStack() as stack:
         for name, server in (shared or {}).items():
@@ -753,14 +743,7 @@ async def serve_tools(
                 logger.debug("Using external tool server %s url=%s", name, server.url)
                 continue
             url = harness_runtime.host_url(server.url) if server.local else server.url
-            shared_state_base = (
-                local_state_base
-                if server.local and local_state_base is not None
-                else state_base
-            )
-            urls[name] = _shared_url_for_rollout(
-                server, url, shared_state_base, state_route
-            )
+            urls[name] = _shared_url_for_rollout(server, url, state_base, state_route)
             logger.debug("Using shared tool server %s url=%s", name, server.url)
         for toolset in toolsets:
             name = toolset.server_name
@@ -792,7 +775,6 @@ async def serve_tools(
                     harness_runtime,
                     state_secret=state_secret,
                     state_base=state_base,
-                    local_state_base=local_state_base,
                     proxy_mcp=proxy_mcp,
                     services=services,
                     hosts=hosts,

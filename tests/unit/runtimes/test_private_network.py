@@ -66,7 +66,7 @@ def test_the_deployment_joins_tool_vms_over_a_private_network():
     )
     assert isinstance(
         _deployment_strategy(None, monkey_prime, None, {}, has_harness=True),
-        _PrivateNetworkDeployment,
+        _DirectDeployment,
     )
     assert isinstance(
         _deployment_strategy(None, monkey_prime, None, {}),
@@ -304,48 +304,3 @@ async def test_borrowed_workspace_restores_each_rollouts_network(monkeypatch):
         ["outer.example"],
         [],
     ]
-
-
-async def test_private_network_adds_interception_rules_and_handles_borrowed_workspace(
-    monkeypatch,
-):
-    events = []
-
-    @asynccontextmanager
-    async def leased_client():
-        yield FakeLanClient(events)
-
-    async def start(self):
-        self.info.id = f"id-{self.name}"
-        events.append(("start", self.name, self.lan))
-
-    async def stop(self):
-        events.append(("stop", self.name))
-
-    monkeypatch.setattr(private_network, "leased_client", leased_client)
-    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    monkeypatch.setattr(PrimeBackend, "start", start)
-    monkeypatch.setattr(PrimeBackend, "stop", stop)
-
-    workspace = PrimeBackend(PrimeConfig(), name="ws")
-    workspace.info.id = "sb-ws"
-    harness = PrimeBackend(PrimeConfig(), name="ws-harness")
-    net_ids = []
-
-    async with private_network.private_network(
-        workspace,
-        {},
-        harness=harness,
-        borrowed_workspace=True,
-        allow_interception=True,
-        network_id_out=net_ids,
-    ):
-        assert net_ids == ["net1"]
-
-    assert events[0] == ("network", [("tag:vf-harness", "tag:vf-interception")])
-    assert ("join", "net1", "sb-ws", ["vf-workspace"]) in events
-    assert ("start", "ws-harness", ("net1", ["vf-harness"])) in events
-    assert ("leave", "net1", "sb-ws") in events
-    assert ("stop", "ws") not in events
-    assert ("stop", "ws-harness") in events
-    assert "network deleted" in events

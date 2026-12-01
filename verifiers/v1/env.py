@@ -32,7 +32,7 @@ from verifiers.v1.interception import (
 )
 from verifiers.v1.mcp import SharedToolServer, serve_shared
 from verifiers.v1.restore import restoring
-from verifiers.v1.runtimes import PrimeConfig, SubprocessConfig, runtime_is_local
+from verifiers.v1.runtimes import SubprocessConfig, runtime_is_local
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, Trace, TraceTask
 from verifiers.v1.utils.format import format_time
@@ -411,18 +411,14 @@ class Env(ABC, Generic[ConfigT]):
         """Hold the env-level serving resources for the duration of an eval; plan and
         run slots inside. Torn down on exit (`stop()`, then the framework's)."""
         async with self.shared_tools() as shared:
-            use_prime_lan = self._runs_prime()
             interception = make_interception(
                 self.config.interception,
-                requires_tunnel=self._requires_tunnel(
-                    shared, uses_prime_lan=use_prime_lan
-                ),
+                requires_tunnel=self._requires_tunnel(shared),
                 state_service_secrets=tuple(
                     server.state_secret
                     for server in shared.values()
                     if server.state_secret
                 ),
-                use_prime_lan=use_prime_lan,
             )
             async with interception:
                 self._shared_tools = shared
@@ -444,15 +440,7 @@ class Env(ABC, Generic[ConfigT]):
             runtime_is_local(spec.runtime) for spec in self._agent_specs.values()
         )
 
-    def _runs_prime(self) -> bool:
-        """Whether every role's runtime policy is Prime (reaches interception over LAN)."""
-        return bool(self._agent_specs) and all(
-            isinstance(spec.runtime, PrimeConfig) for spec in self._agent_specs.values()
-        )
-
-    def _requires_tunnel(
-        self, shared: dict[str, SharedToolServer], *, uses_prime_lan: bool = False
-    ) -> bool:
+    def _requires_tunnel(self, shared: dict[str, SharedToolServer]) -> bool:
         """`requires_tunnel` over the consumers known before any rollout: role
         runtimes, live `shared` servers, and the task class's tool servers
         (`Task.toolsets` is a classmethod, so no task instance is needed)."""
@@ -460,12 +448,7 @@ class Env(ABC, Generic[ConfigT]):
         configs = [
             server.config for server in task_cls.toolsets(self.taskset.config.task)
         ]
-        return requires_tunnel(
-            self._runs_local(),
-            configs,
-            shared.values(),
-            uses_prime_lan=uses_prime_lan,
-        )
+        return requires_tunnel(self._runs_local(), configs, shared.values())
 
     @contextlib.asynccontextmanager
     async def shared_tools(self):
