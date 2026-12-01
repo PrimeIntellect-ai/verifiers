@@ -55,6 +55,9 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         super().__init__()
         self.workspace = Path(cwd)
 
+    def _check_absolute_paths(self, argv, cmd):
+        return None
+
     async def __aenter__(self):
         self._temp_dir = self.workspace
         tool = self.get_code_exec_tool()
@@ -72,6 +75,12 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
+
+    def _resolve_and_validate_path(self, path: str) -> Path:
+        if self._temp_dir is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+        resolved = Path(path)
+        return resolved if resolved.is_absolute() else self._temp_dir / resolved
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(

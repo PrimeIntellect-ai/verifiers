@@ -484,7 +484,8 @@ class PrimeLanInterceptionServer(Interception):
 
             content_type = response.headers.get("content-type", "").lower()
             is_stream = response.headers.get("content-length") is None and (
-                path.startswith("/mcp/") or "text/event-stream" in content_type
+                path.startswith(("/mcp/", "/execution/stream"))
+                or "text/event-stream" in content_type
             )
             if not is_stream:
                 chunks = [chunk async for chunk in response.aiter_raw()]
@@ -510,7 +511,7 @@ class PrimeLanInterceptionServer(Interception):
             async def pump() -> None:
                 rpc = self._rpc
                 try:
-                    async for chunk in response.aiter_raw(_STREAM_CHUNK_SIZE):
+                    async for chunk in response.aiter_raw():
                         if rpc is None or rpc.closed:
                             break
                         await rpc.notify(

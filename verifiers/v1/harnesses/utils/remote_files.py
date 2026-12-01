@@ -218,51 +218,62 @@ async def _read_lines(runtime, target, args):
     offset = args["offset"]
     if not offset:
         raise ValueError("line offsets are 1-based")
-    kind = await _command(
-        runtime,
-        "sh",
-        "-c",
-        'if [ -d "$1" ]; then echo dir; else wc -c < "$1"; fi',
-        "stat",
-        target,
-    )
-    if kind.strip() == "dir":
-        names = await _names(runtime, _LIST, target)
-        lines = [
-            name + "\n"
-            for name in sorted(names, key=lambda name: name.removesuffix("/"))
-        ]
-    elif int(kind) <= MAX_FILE_BYTES:
-        lines = (await read_text(runtime, target, normalize=True)).splitlines(
-            keepends=True
-        )
-    else:
-        # A small window into a large log should transfer only that window from B.
-        if offset < 0:
-            count = await _command(
-                runtime, "sh", "-c", """awk 'END {print NR}' < "$1" """, "lines", target
+    # Fast path (1 RPC): read directly up to MAX_FILE_BYTES. Fall back to
+    # directory listing or windowed `sed` only when `read()` reports a directory
+    # or exceeds the 16 MiB bound.
+    try:
+        data = await runtime.read(target, max_bytes=MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError("read stream exceeded its byte limit")
+    except Exception as error:
+        msg = str(error).lower()
+        if "directory" in msg:
+            names = await _names(runtime, _LIST, target)
+            lines = [
+                name + "\n"
+                for name in sorted(names, key=lambda name: name.removesuffix("/"))
+            ]
+        elif "limit" in msg or "too large" in msg or "exceeded" in msg:
+            if offset < 0:
+                count = await _command(
+                    runtime,
+                    "sh",
+                    "-c",
+                    """awk 'END {print NR}' < "$1" """,
+                    "lines",
+                    target,
+                )
+                offset = max(1, int(count) + offset + 1)
+            end = offset + args["limit"] - 1
+            budget = min(
+                MAX_FILE_BYTES,
+                4 * (min(args["max_chars"], 100001) + args["column_offset"] + 1),
             )
-            offset = max(1, int(count) + offset + 1)
-        end = offset + args["limit"] - 1
-        # Four bytes cover one UTF-8 code point. Read enough to apply the first-line column offset.
-        budget = min(
-            MAX_FILE_BYTES,
-            4 * (min(args["max_chars"], 100001) + args["column_offset"] + 1),
-        )
-        selected = await _command(
-            runtime,
-            "sh",
-            "-c",
-            'sed -n "$1" < "$2" | head -c "$3"',
-            "read",
-            f"{offset},{end}p;{end}q",
-            target,
-            str(budget),
-        )
+            selected = await _command(
+                runtime,
+                "sh",
+                "-c",
+                'sed -n "$1" < "$2" | head -c "$3"',
+                "read",
+                f"{offset},{end}p;{end}q",
+                target,
+                str(budget),
+            )
+            lines = (
+                selected.replace("\r\n", "\n")
+                .replace("\r", "\n")
+                .splitlines(keepends=True)
+            )
+            return _numbered(lines, args, offset - 1)
+        else:
+            raise
+    else:
         lines = (
-            selected.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+            data.decode(errors="replace")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .splitlines(keepends=True)
         )
-        return _numbered(lines, args, offset - 1)
     start = max(0, offset - 1 if offset > 0 else len(lines) + offset)
     return _numbered(lines[start : start + args["limit"]], args, start)
 

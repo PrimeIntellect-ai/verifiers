@@ -189,6 +189,24 @@ class Relay:
         self.config = Config.load(path)
         self.changed = threading.Condition()
         self.upstreams: set[Upstream] = set()
+        self._pool: list[http.client.HTTPConnection] = []
+        self._pool_config: Config = self.config
+
+    def acquire_connection(self, config: Config) -> http.client.HTTPConnection | None:
+        with self.changed:
+            if config is self._pool_config and self._pool:
+                return self._pool.pop()
+            return None
+
+    def release_connection(
+        self, config: Config, connection: http.client.HTTPConnection
+    ) -> None:
+        with self.changed:
+            if config is self._pool_config and len(self._pool) < 16:
+                self._pool.append(connection)
+                return
+        with contextlib.suppress(Exception):
+            connection.close()
 
     def begin(self) -> tuple[Upstream, Config]:
         """Register an attempt on the current config, atomically with reading it, so a
@@ -236,7 +254,12 @@ class Relay:
         with self.changed:
             self.config = config
             aborted, self.upstreams = self.upstreams, set()
+            stale, self._pool = self._pool, []
+            self._pool_config = config
             self.changed.notify_all()
+        for connection in stale:
+            with contextlib.suppress(Exception):
+                connection.close()
         for upstream in aborted:
             upstream.abort()
         log(f"reloaded: upstream {config.origin}, aborted {len(aborted)}")
@@ -392,17 +415,27 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 try:
                     with self.keepalive():
-                        upstream, connection, response = self.open()
+                        upstream, config, connection, response = self.open()
                 except UpstreamError as error:
                     log(f"{self.command} {self.label}: {error}")
                     self.fail(str(error))
                     return
                 opened = time.monotonic()
+                reusable = False
                 try:
                     done = self.stream(upstream, response)
+                    reusable = (
+                        done
+                        and not self.gave_up
+                        and not response.will_close
+                        and response.isclosed()
+                    )
                 finally:
                     relay.end(upstream)
-                    connection.close()
+                    if reusable:
+                        relay.release_connection(config, connection)
+                    else:
+                        connection.close()
                 if done:
                     if not self.gave_up:
                         relay.record_success()
@@ -464,14 +497,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def open(
         self,
-    ) -> tuple[Upstream, http.client.HTTPConnection, http.client.HTTPResponse]:
+    ) -> tuple[Upstream, Config, http.client.HTTPConnection, http.client.HTTPResponse]:
         relay = self.server.relay
         while True:
             upstream, config = relay.begin()
-            connection = config.connection()
+            pooled = relay.acquire_connection(config)
+            reused = pooled is not None
+            connection = pooled if pooled is not None else config.connection()
             try:
-                connection.connect()
+                if connection.sock is None:
+                    connection.connect()
                 assert connection.sock is not None
+                with contextlib.suppress(OSError):
+                    connection.sock.setsockopt(
+                        socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                    )
                 upstream.attach(connection.sock)
                 # Otherwise only the connect is bounded: a model call may wait long for
                 # its first byte, and the client's own timeout covers a dead upstream.
@@ -489,6 +529,10 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, http.client.HTTPException) as error:
                 relay.end(upstream)
                 connection.close()
+                if reused and not upstream.aborted:
+                    # Stale keep-alive socket closed by upstream; retry immediately on a fresh one.
+                    self.sent -= 1
+                    continue
                 if upstream.aborted:
                     self.retries += 1
                     log(f"{self.command} {self.label}: aborted, retrying")
@@ -502,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 connection.close()
                 self.unreachable(config, f"tunnel edge answered {response.status}")
                 continue
-            return upstream, connection, response
+            return upstream, config, connection, response
 
     def unreachable(self, config: Config, reason: str) -> None:
         """Wait before the next attempt while the upstream cannot be reached: until the
@@ -692,6 +736,11 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
+
+    def process_request(self, request, client_address):
+        with contextlib.suppress(OSError):
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return super().process_request(request, client_address)
 
     def __init__(self, address: tuple[str, int], relay: Relay) -> None:
         self.relay = relay

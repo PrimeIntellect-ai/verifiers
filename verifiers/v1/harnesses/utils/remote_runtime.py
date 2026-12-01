@@ -11,24 +11,55 @@ from verifiers.v1.types import ToolCall, ToolMessage
 # Embedded in Python harness programs so their native environment adapters use
 # the same authenticated policy decision and idempotency contract as /tool.
 REMOTE_TOOL_CLIENT_SOURCE = r"""
+_VF_TOOL_CONNS = {}
+
 def remote_tool_decision(url, secret, name, arguments, call_id=None):
+    import http.client
     import json
+    import socket
+    import threading
     import time
-    import urllib.error
-    import urllib.request
+    import urllib.parse
     import uuid
+    parts = urllib.parse.urlsplit(url)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     body = json.dumps({"tool_call_id": call_id or uuid.uuid4().hex,
                        "name": name, "arguments": arguments}).encode()
+    headers = {
+        "Authorization": "Bearer " + secret,
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "Connection": "keep-alive",
+    }
+    key = (threading.get_ident(), parts.scheme, parts.hostname, parts.port)
     for attempt in range(3):
-        request = urllib.request.Request(url, data=body, headers={
-            "Authorization": "Bearer " + secret, "Content-Type": "application/json"})
+        conn = _VF_TOOL_CONNS.get(key)
+        reused = conn is not None
+        if conn is None:
+            cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+            conn = cls(parts.hostname, parts.port, timeout=86400)
         try:
-            with urllib.request.urlopen(request, timeout=86400) as response:
-                decision = json.load(response)
+            if conn.sock is None:
+                conn.connect()
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.request("POST", target, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            if response.will_close:
+                conn.close()
+                _VF_TOOL_CONNS.pop(key, None)
+            else:
+                _VF_TOOL_CONNS[key] = conn
+            if status >= 400:
+                raise RuntimeError(f"Tool gate returned HTTP {status}: {raw.decode(errors='replace')[:200]}")
+            decision = json.loads(raw)
             break
-        except urllib.error.HTTPError:
-            raise
-        except (OSError, urllib.error.URLError):
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            _VF_TOOL_CONNS.pop(key, None)
+            if reused:
+                continue
             if attempt == 2:
                 raise
             time.sleep(0.2 * (attempt + 1))
@@ -103,13 +134,16 @@ REMOTE_RUNTIME_SOURCE = r"""
 import argparse
 import asyncio
 import base64
+import http.client
 import json
 import os
+import socket
 import struct
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -124,11 +158,21 @@ args = parser.parse_args()
 mcp_configs = json.loads(args.mcp_configs) if args.mcp_configs else {}
 process_id = uuid.uuid4().hex
 execution_url, execution_secret = args.url, args.secret
-execution_opener = urllib.request.build_opener()
+_exec_parts = urllib.parse.urlsplit(execution_url)
+_exec_path = _exec_parts.path or "/execution"
+_exec_stream_path = _exec_path.rstrip("/") + "/stream"
+_conn_local = threading.local()
 failed = threading.Event()
 stdout_lock = threading.Lock()
 history_receipts = {}
 history_lock = threading.Lock()
+
+def _make_conn(parts):
+    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = cls(parts.hostname, parts.port, timeout=3600)
+    conn.connect()
+    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return conn
 
 def emit(data):
     with stdout_lock:
@@ -314,20 +358,49 @@ def rpc(operation, **values):
     message = {"operation": operation, "process_id": process_id,
                "request_id": uuid.uuid4().hex, **values}
     body = json.dumps(message).encode()
-    for attempt in range(3):
-        request = urllib.request.Request(execution_url, data=body, headers={
-            "Authorization": "Bearer " + execution_secret,
-            "Content-Type": "application/json",
-        })
+    headers = {
+        "Authorization": "Bearer " + execution_secret,
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "Connection": "keep-alive",
+    }
+    for attempt in range(4):
+        conn = getattr(_conn_local, "conn", None)
+        reused = conn is not None
+        if conn is None:
+            conn = _make_conn(_exec_parts)
         try:
-            with execution_opener.open(request, timeout=3600) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"execution bridge returned HTTP {error.code}") from error
-        except (OSError, urllib.error.URLError):
-            if attempt == 2:
+            conn.request("POST", _exec_path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            if response.will_close:
+                conn.close()
+                _conn_local.conn = None
+            else:
+                _conn_local.conn = conn
+            if status >= 400:
+                raise RuntimeError(f"execution bridge returned HTTP {status}")
+            return json.loads(raw)
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            _conn_local.conn = None
+            if reused:
+                continue
+            if attempt == 3:
                 raise
             time.sleep(0.2 * (attempt + 1))
+
+def _read_exact(resp, n):
+    buf = bytearray()
+    while len(buf) < n:
+        # Use read1 so streaming frames return as soon as bytes arrive instead
+        # of waiting to fill an 8 KiB buffer inside http.client.HTTPResponse.
+        chunk = resp.read1(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
 
 def copy_input():
     try:
@@ -349,42 +422,74 @@ def copy_input():
         except Exception:
             pass
 
+def _deliver_output(stream, output, pending, data):
+    if stream == "stdout" and args.protocol == "codex":
+        pending.extend(data)
+        codex_output(pending)
+    elif stream == "stdout" and args.protocol == "prime":
+        pending.extend(data)
+        prime_output(pending)
+    elif stream == "stdout" and args.protocol == "rlm":
+        pending.extend(data)
+        for packet in frames(pending):
+            message = json.loads(packet[4:])
+            if "method" in message and message["method"] != "broker":
+                write_bytes(pack({"id": message["id"], "error":
+                              "Supervisor callbacks are unavailable in split execution"}))
+                continue
+            with history_lock:
+                receipt = history_receipts.get(message.get("id"))
+            if receipt is not None:
+                receipt["error"] = message.get("error")
+                receipt["ready"].set()
+                continue
+            emit(packet)
+    else:
+        output.write(data)
+        output.flush()
+
 def copy_output(stream, output):
     try:
         pending = bytearray()
+        cursor = 0
+        retries = 0
         while True:
-            result = rpc("read", stream=stream)
-            data = base64.b64decode(result.get("data") or "")
-            if data:
-                if stream == "stdout" and args.protocol == "codex":
-                    pending.extend(data)
-                    codex_output(pending)
-                elif stream == "stdout" and args.protocol == "prime":
-                    pending.extend(data)
-                    prime_output(pending)
-                elif stream == "stdout" and args.protocol == "rlm":
-                    pending.extend(data)
-                    for packet in frames(pending):
-                        message = json.loads(packet[4:])
-                        if "method" in message and message["method"] != "broker":
-                            # Only nano-rlm's scoped broker may call back into A.
-                            # RemoteREPL checks the session capability, and the
-                            # supervisor checks the active cell and operation.
-                            write_bytes(pack({"id": message["id"], "error":
-                                          "Supervisor callbacks are unavailable in split execution"}))
-                            continue
-                        with history_lock:
-                            receipt = history_receipts.get(message.get("id"))
-                        if receipt is not None:
-                            receipt["error"] = message.get("error")
-                            receipt["ready"].set()
-                            continue
-                        emit(packet)
-                else:
-                    output.write(data)
-                    output.flush()
-            if result.get("eof"):
-                return
+            conn = _make_conn(_exec_parts)
+            try:
+                query = urllib.parse.urlencode(
+                    {"process_id": process_id, "stream": stream, "after_seq": cursor}
+                )
+                conn.request(
+                    "GET",
+                    f"{_exec_stream_path}?{query}",
+                    headers={"Authorization": "Bearer " + execution_secret},
+                )
+                response = conn.getresponse()
+                if response.status != 200:
+                    response.read()
+                    raise RuntimeError(f"execution stream returned HTTP {response.status}")
+                retries = 0
+                while True:
+                    hdr = _read_exact(response, 12)
+                    if hdr is None:
+                        break
+                    seq, size = struct.unpack("!QI", hdr)
+                    if seq == 0 and size == 0:
+                        return
+                    if size == 0:
+                        continue
+                    data = _read_exact(response, size)
+                    if data is None:
+                        break
+                    cursor = seq
+                    _deliver_output(stream, output, pending, data)
+            except (OSError, http.client.HTTPException):
+                retries += 1
+                if retries > 10:
+                    raise
+                time.sleep(min(0.2 * retries, 2.0))
+            finally:
+                conn.close()
     except Exception as error:
         failed.set()
         print(f"execution bridge {stream} failed: {type(error).__name__}: {error}", file=sys.stderr)

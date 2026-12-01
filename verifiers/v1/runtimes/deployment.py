@@ -168,6 +168,23 @@ class _Worker:
     stderr_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     eof: set[str] = field(default_factory=set)
+    # Sequence-numbered output ring buffer for cursor-resumable streaming reads.
+    stream_seq: dict[str, int] = field(
+        default_factory=lambda: {"stdout": 0, "stderr": 0}
+    )
+    stream_buf: dict[str, list[tuple[int, bytes]]] = field(
+        default_factory=lambda: {"stdout": [], "stderr": []}
+    )
+    stream_buf_bytes: dict[str, int] = field(
+        default_factory=lambda: {"stdout": 0, "stderr": 0}
+    )
+    stream_cond: dict[str, asyncio.Condition] = field(
+        default_factory=lambda: {
+            "stdout": asyncio.Condition(),
+            "stderr": asyncio.Condition(),
+        }
+    )
+    stream_pumps: dict[str, asyncio.Task[None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -247,11 +264,98 @@ class ExecutionConnection:
             pending = list(self._active_mutations)
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def _stop_worker_pumps(self, worker: _Worker) -> None:
+        pumps = list(worker.stream_pumps.values())
+        worker.stream_pumps.clear()
+        for task in pumps:
+            if not task.done():
+                task.cancel()
+        if pumps:
+            await asyncio.gather(*pumps, return_exceptions=True)
+
+    def _ensure_stream_pump(self, worker: _Worker, stream: str) -> None:
+        existing = worker.stream_pumps.get(stream)
+        if existing is not None and not existing.done():
+            return
+
+        async def pump() -> None:
+            cond = worker.stream_cond[stream]
+            try:
+                async for chunk in getattr(worker.process, stream):
+                    if not chunk:
+                        continue
+                    async with cond:
+                        worker.stream_seq[stream] += 1
+                        seq = worker.stream_seq[stream]
+                        buf = worker.stream_buf[stream]
+                        buf.append((seq, chunk))
+                        worker.stream_buf_bytes[stream] += len(chunk)
+                        # Keep up to 16 MiB of recent chunks for reconnect replay.
+                        while (
+                            worker.stream_buf_bytes[stream] > 16 * 1024 * 1024
+                            and len(buf) > 1
+                        ):
+                            _, dropped = buf.pop(0)
+                            worker.stream_buf_bytes[stream] -= len(dropped)
+                        cond.notify_all()
+                async with cond:
+                    worker.eof.add(stream)
+                    cond.notify_all()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - end stream cleanly on provider read error
+                async with cond:
+                    worker.eof.add(stream)
+                    cond.notify_all()
+
+        worker.stream_pumps[stream] = asyncio.create_task(pump())
+
+    async def iter_stream(
+        self, process_id: str, stream: str, *, after_seq: int = 0
+    ) -> AsyncIterator[tuple[int, bytes]]:
+        """Yield `(seq, chunk)` pairs for `process_id`'s `stream` strictly after `after_seq`.
+
+        Safe to disconnect and reconnect across pause/resume or checkpoint restore:
+        chunks remain buffered while a pump runs, and `checkpoint()` stops pumps cleanly
+        and persists `(stream_seq, stream_buf)`.
+        """
+        if self.closed:
+            raise HarnessError("split execution bridge is closed")
+        worker = self.workers.get(process_id)
+        if worker is None:
+            raise HarnessError("split execution requested an unknown process")
+        if stream not in ("stdout", "stderr"):
+            raise HarnessError("invalid split output stream")
+        if stream not in worker.eof:
+            self._ensure_stream_pump(worker, stream)
+        cond = worker.stream_cond[stream]
+        cursor = after_seq
+        while True:
+            batch: list[tuple[int, bytes]] = []
+            done = False
+            async with cond:
+                while True:
+                    batch = [
+                        item for item in worker.stream_buf[stream] if item[0] > cursor
+                    ]
+                    if batch:
+                        cursor = batch[-1][0]
+                        break
+                    if stream in worker.eof or self.closed:
+                        done = True
+                        break
+                    await cond.wait()
+            for item in batch:
+                yield item
+            if done:
+                return
+
     async def checkpoint(self) -> dict[str, Any]:
         """Detach every live worker stream and serialize state for `Checkpoint.session`."""
         await self.drain_mutations()
         workers: dict[str, Any] = {}
         for process_id, worker in self.workers.items():
+            await self._stop_worker_pumps(worker)
             proc_state = await worker.process.detach()
             if proc_state is None:
                 raise SandboxError(
@@ -260,6 +364,11 @@ class ExecutionConnection:
             workers[process_id] = {
                 "name": worker.name,
                 "eof": sorted(worker.eof),
+                "stream_seq": dict(worker.stream_seq),
+                "stream_buf": {
+                    s: [(seq, chunk) for seq, chunk in items]
+                    for s, items in worker.stream_buf.items()
+                },
                 "process": proc_state,
             }
         now = time.monotonic()
@@ -293,6 +402,10 @@ class ExecutionConnection:
             await asyncio.gather(
                 *(worker.process.reattach() for worker in self.workers.values())
             )
+            for worker in self.workers.values():
+                for stream in ("stdout", "stderr"):
+                    if stream not in worker.eof and worker.stream_seq[stream] > 0:
+                        self._ensure_stream_pump(worker, stream)
 
     async def restore(self, data: dict[str, Any]) -> None:
         """Rebuild worker handles, commands, receipts, and cleanup markers from a checkpoint."""
@@ -330,10 +443,25 @@ class ExecutionConnection:
 
             async def attach_one(pid: str, info: dict[str, Any]) -> None:
                 proc = await self.runtime.attach_exec(info["process"])
+                stream_seq = {
+                    "stdout": int((info.get("stream_seq") or {}).get("stdout", 0)),
+                    "stderr": int((info.get("stream_seq") or {}).get("stderr", 0)),
+                }
+                raw_buf = info.get("stream_buf") or {}
+                stream_buf = {
+                    s: [(int(seq), bytes(chunk)) for seq, chunk in raw_buf.get(s, ())]
+                    for s in ("stdout", "stderr")
+                }
                 self.workers[pid] = _Worker(
                     name=info["name"],
                     process=proc,
                     eof=set(info.get("eof") or ()),
+                    stream_seq=stream_seq,
+                    stream_buf=stream_buf,
+                    stream_buf_bytes={
+                        s: sum(len(chunk) for _, chunk in items)
+                        for s, items in stream_buf.items()
+                    },
                 )
 
             await asyncio.gather(
@@ -498,6 +626,11 @@ class ExecutionConnection:
                     await asyncio.sleep(0.2)
         raise SandboxError(f"execution worker did not start: {output[-2000:]}")
 
+    @staticmethod
+    async def _notify_cond(cond: asyncio.Condition) -> None:
+        async with cond:
+            cond.notify_all()
+
     async def abandon(self) -> None:
         await self._shutdown(abandon=True)
 
@@ -508,7 +641,16 @@ class ExecutionConnection:
         if self.closed:
             return
         self.closed = True
-        tasks = [rec.task for rec in self.receipts.values()]
+        tasks = [rec.task for rec in self.receipts.values()] + [
+            pump
+            for worker in self.workers.values()
+            for pump in worker.stream_pumps.values()
+        ]
+        for worker in self.workers.values():
+            worker.stream_pumps.clear()
+            for cond in worker.stream_cond.values():
+                # Wake any iter_stream waiters so they exit cleanly.
+                asyncio.create_task(self._notify_cond(cond))
         for task in tasks:
             if not task.done():
                 task.cancel()

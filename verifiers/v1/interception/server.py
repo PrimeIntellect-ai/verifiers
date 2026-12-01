@@ -685,6 +685,7 @@ class InterceptionServer(Interception):
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool_request)
         app.router.add_post("/execution", self.handle_tool_request)
+        app.router.add_get("/execution/stream", self.handle_execution_stream)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
@@ -825,6 +826,59 @@ class InterceptionServer(Interception):
         except RolloutError as error:
             session.error = error
             return web.json_response({"error": str(error)}, status=400)
+
+    async def handle_execution_stream(self, request: web.Request) -> web.StreamResponse:
+        """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
+
+        Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
+        terminated by a zero-length frame `(seq=0, len=0)` on clean EOF.
+        """
+        auth_headers = request.headers.getall("Authorization", [])
+        raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
+        token = (
+            raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
+        )
+        session = self.sessions.get(token) if token else None
+        if session is None or session.judge_only:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        session.adopt(asyncio.current_task())
+        if session.released or session.execution_bridge is None:
+            return web.json_response({"error": "execution unavailable"}, status=409)
+        process_id = request.query.get("process_id", "")
+        stream_name = request.query.get("stream", "")
+        try:
+            after_seq = int(request.query.get("after_seq", "0"))
+        except ValueError:
+            return web.json_response({"error": "invalid after_seq"}, status=400)
+        if not process_id or stream_name not in ("stdout", "stderr"):
+            return web.json_response({"error": "invalid stream parameters"}, status=400)
+
+        await session.flowing.wait()
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "application/octet-stream",
+                SERVER_HEADER: "1",
+            },
+        )
+        await response.prepare(request)
+        # Flush an initial zero-length keepalive/ack frame (seq=0, len=0 is EOF,
+        # so use seq=1<<63 as a 0-byte ready frame) so intermediate proxies
+        # (`httpx.send(stream=True)`, `Relay`) emit response headers immediately
+        # before the worker writes its first byte.
+        await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
+        try:
+            async for seq, chunk in session.execution_bridge.iter_stream(
+                process_id, stream_name, after_seq=after_seq
+            ):
+                await session.flowing.wait()
+                header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
+                await response.write(header + chunk)
+            await response.write((0).to_bytes(12, "big"))
+            await response.write_eof()
+        except (ConnectionResetError, asyncio.CancelledError, RolloutError):
+            pass
+        return response
 
     def record_call(
         self,

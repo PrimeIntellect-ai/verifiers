@@ -153,7 +153,8 @@ async def _install_executor(
                 (asyncio.get_running_loop(), version, triple), asyncio.Lock()
             )
             try:
-                for path, data in files.items():
+
+                async def upload_one(path: str, data: bytes) -> None:
                     target = str(staged / (path + suffix))
                     if suffix:
                         await runtime.write(target, data)
@@ -162,6 +163,10 @@ async def _install_executor(
                             await runtime.write(
                                 target, await asyncio.to_thread(gzip.decompress, data)
                             )
+
+                await asyncio.gather(
+                    *(upload_one(path, data) for path, data in files.items())
+                )
                 result = await runtime.run(
                     [
                         "sh",

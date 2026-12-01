@@ -121,8 +121,8 @@ class ContainerProcess(RuntimeProcess):
         self._pidfile = pidfile
         self.stdout, self.stderr = process.stdout, process.stderr
 
-    async def write(self, data: bytes) -> None:
-        await self._process.write(data)
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+        await self._process.write(data, input_uuid=input_uuid)
 
     async def wait(self) -> int:
         try:
