@@ -77,22 +77,18 @@ async def rejoin(backends: Collection[RuntimeBackend]) -> None:
     ]
     if not joined:
         return
-    errors: list[Exception] = []
-    left: list[PrimeBackend] = []
     async with leased_client() as client:
-        for backend in joined:
+
+        async def cycle(backend: PrimeBackend) -> None:
             assert backend.lan is not None and backend.info.id is not None
-            try:
-                await client.remove_lan_member(backend.lan[0], backend.info.id)
-                left.append(backend)
-            except Exception as e:  # noqa: BLE001 - raised once every VM is back
-                errors.append(e)
-        for backend in left:
-            assert backend.lan is not None and backend.info.id is not None
-            try:
-                await client._join_lan(backend.lan[0], backend.info.id, backend.lan[1])
-            except Exception as e:  # noqa: BLE001 - raised once every VM is back
-                errors.append(e)
+            net_id, tags = backend.lan
+            await client.remove_lan_member(net_id, backend.info.id)
+            await client._join_lan(net_id, backend.info.id, tags)
+
+        results = await asyncio.gather(
+            *(cycle(backend) for backend in joined), return_exceptions=True
+        )
+    errors = [r for r in results if isinstance(r, BaseException)]
     if errors:
         raise SandboxError(f"rejoining the private network failed: {errors[0]}")
 
@@ -206,7 +202,9 @@ async def private_network(
 
         async def create_network() -> str:
             network = await client.create_lan_network(name, rules=rules)
-            stack.push_async_callback(delete_network, network.id)
+            stack.push_async_callback(
+                lambda nid=network.id: run_shielded(delete_network(nid))
+            )
             return network.id
 
         network_id = await run_shielded(create_network())

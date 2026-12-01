@@ -312,20 +312,20 @@ async def install_in_runtime(
                     f"{(result.stderr or result.stdout).strip()[-2000:]}"
                 )
             runtime.backend.cache.mcp_sources.update(pending)
-        if agent_runtime.user is not None:
-            # Root's uv lives in its home; copy it into the venv, open to the agent.
-            python_q = shlex.quote(python_dir)
-            share = (
-                'set -e; export PATH="$HOME/.local/bin:$PATH"; '
-                f'cp "$(command -v uv)" {venv_q}/bin/uv; chmod -R a+rX {venv_q}; '
-                f"[ ! -d {python_q} ] || chmod -R a+rX {python_q}"
-            )
-            result = await run_shielded(runtime.run(["sh", "-c", share], {}))
-            if result.exit_code != 0:
-                raise ToolsetError(
-                    f"{label} could not be shared with "
-                    f"{agent_runtime.user!r}: {(result.stderr or result.stdout).strip()[-2000:]}"
+            if agent_runtime.user is not None:
+                # Root's uv lives in its home; copy it into the venv, open to the agent.
+                python_q = shlex.quote(python_dir)
+                share = (
+                    'set -e; export PATH="$HOME/.local/bin:$PATH"; '
+                    f'cp "$(command -v uv)" {venv_q}/bin/uv; chmod -R a+rX {venv_q}; '
+                    f"[ ! -d {python_q} ] || chmod -R a+rX {python_q}"
                 )
+                result = await run_shielded(runtime.run(["sh", "-c", share], {}))
+                if result.exit_code != 0:
+                    raise ToolsetError(
+                        f"{label} could not be shared with "
+                        f"{agent_runtime.user!r}: {(result.stderr or result.stdout).strip()[-2000:]}"
+                    )
     return f"{venv}/bin/python"
 
 
@@ -429,14 +429,15 @@ async def serve_in_runtime(
     )
 
     async def stop_server() -> None:
-        try:
-            async with asyncio.timeout(5):
-                await process.terminate()
-                await process.wait()
-        except TimeoutError:
-            async with asyncio.timeout(5):
-                await process.kill()
-                await process.wait()
+        with contextlib.suppress(Exception):
+            try:
+                async with asyncio.timeout(5):
+                    await process.terminate()
+                    await process.wait()
+            except TimeoutError:
+                async with asyncio.timeout(5):
+                    await process.kill()
+                    await process.wait()
 
     stack.push_async_callback(stop_server)
     if fixed is not None:

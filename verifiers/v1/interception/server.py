@@ -522,7 +522,6 @@ class InterceptionServer(Interception):
         *,
         lan_network_id: str | None = None,
     ) -> AsyncIterator[Slot]:
-        del lan_network_id
         model_secret, state_secret = self.register(session)
         try:
             yield self.base_url, model_secret, state_secret
@@ -780,9 +779,12 @@ class InterceptionServer(Interception):
 
     async def handle_tool_request(self, request: web.Request) -> web.Response:
         """Authorize tool decisions and workspace process I/O with the rollout bearer."""
-        session = self.sessions.get(
-            request.headers.get("Authorization", "").removeprefix("Bearer ")
+        auth_headers = request.headers.getall("Authorization", [])
+        raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
+        token = (
+            raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
         )
+        session = self.sessions.get(token) if token else None
         if session is None or session.judge_only:
             return web.json_response({"error": "unauthorized"}, status=401)
         session.adopt(asyncio.current_task())
@@ -805,16 +807,20 @@ class InterceptionServer(Interception):
                     )
                 result = await session.execution_bridge.handle(body)
                 await session.flowing.wait()
+                response = web.json_response(result)
+                await response.prepare(request)
+                await response.write_eof()
                 req_id = body.get("request_id")
                 if isinstance(req_id, str):
                     session.execution_bridge.mark_sent(req_id)
-            else:
+                return response
+            async with session.committing():
                 result = await session.decide_tool(
                     str(body.get("tool_call_id", "")),
                     body.get("name"),
                     body.get("arguments"),
                 )
-                await session.flowing.wait()
+            await session.flowing.wait()
             return web.json_response(result)
         except RolloutError as error:
             session.error = error

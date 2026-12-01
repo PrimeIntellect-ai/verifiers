@@ -1,64 +1,9 @@
-"""Host-side helpers for installing a harness's program or static binaries into a runtime."""
+"""Host-side helpers for installing a harness's program into a runtime."""
 
-import asyncio
 import hashlib
-import io
 import shlex
-import tarfile
-from collections.abc import Callable
-from weakref import WeakValueDictionary
-
-import httpx
 
 from verifiers.v1.runtimes import Runtime
-
-_ARCHIVE_CACHE: dict[tuple, dict[str, bytes]] = {}
-_ARCHIVE_LOCKS: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
-
-
-async def cached_npm_tarball_members(
-    url: str,
-    select: Callable[[str], str | None],
-    *,
-    sha512_b64: str | None = None,
-    transform: Callable[[bytes], bytes] | None = None,
-) -> dict[str, bytes]:
-    """Download an npm tarball once per host event loop and cache selected files."""
-    import base64
-
-    key = (url, sha512_b64)
-    if key in _ARCHIVE_CACHE:
-        return _ARCHIVE_CACHE[key]
-    lock = _ARCHIVE_LOCKS.setdefault((asyncio.get_running_loop(), *key), asyncio.Lock())
-    async with lock:
-        if key in _ARCHIVE_CACHE:
-            return _ARCHIVE_CACHE[key]
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-        if sha512_b64 and hashlib.sha512(response.content).digest() != base64.b64decode(
-            sha512_b64
-        ):
-            raise ValueError(f"package checksum mismatch for {url}")
-
-        def extract() -> dict[str, bytes]:
-            files: dict[str, bytes] = {}
-            with tarfile.open(
-                fileobj=io.BytesIO(response.content), mode="r:gz"
-            ) as archive:
-                for member in archive:
-                    rel = select(member.name)
-                    if rel is None:
-                        continue
-                    source = archive.extractfile(member)
-                    if source is None:
-                        raise ValueError(f"missing content for {member.name}")
-                    raw = source.read()
-                    files[rel] = transform(raw) if transform is not None else raw
-            return files
-
-        _ARCHIVE_CACHE[key] = await asyncio.to_thread(extract)
-        return _ARCHIVE_CACHE[key]
 
 
 async def ensure_installed(

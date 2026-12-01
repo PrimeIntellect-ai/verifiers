@@ -11,13 +11,10 @@
 import argparse
 import asyncio
 import json
-import os
-import signal
 import sys
-from contextlib import redirect_stdout, suppress
+from contextlib import redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 from acp import (
@@ -44,88 +41,25 @@ from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.clients.chat_completions_client import ChatCompletionsClient
 from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
-from stirrup.core.models import ToolCall, ToolMessage, UserMessage
+from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
-from stirrup.tools.code_backends.base import CommandResult
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
-from stirrup.utils.logging import AgentLogger
-
-COMMAND_CLEANUP_TIMEOUT = 5.0
 
 # REMOTE_TOOL_CLIENT
 
 
-class RemoteToolWorker:
-    """The supervisor holds credentials; its worker only sees native tool calls."""
-
-    def __init__(self, process):
-        self.process = process
-        self.lock = asyncio.Lock()
-
-    @classmethod
-    async def start(cls, command):
-        return cls(
-            await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=sys.stderr,
-                limit=64 * 1024 * 1024,
-            )
-        )
-
-    async def call(self, call):
-        async with self.lock:
-            self.process.stdin.write(call.model_dump_json().encode() + b"\n")
-            await self.process.stdin.drain()
-            response = await self.process.stdout.readline()
-            if not response:
-                raise RuntimeError("Stirrup execution worker stopped")
-            result = ToolMessage.model_validate_json(response)
-            if result.tool_call_id != call.tool_call_id or result.name != call.name:
-                raise RuntimeError(
-                    "Stirrup execution worker returned another tool's result"
-                )
-            return result
-
-    async def close(self):
-        self.process.stdin.close()
-        try:
-            await asyncio.wait_for(self.process.wait(), COMMAND_CLEANUP_TIMEOUT)
-        except TimeoutError:
-            self.process.kill()
-            await self.process.wait()
-
-
-class WorkerLogger(AgentLogger):
-    """Only the supervisor reports the agent run's lifecycle."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return None
-
-
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
-    """Borrow the container workspace; its lifetime belongs to Verifiers."""
+    """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
     def __init__(self, cwd: str):
         super().__init__()
         self.workspace = Path(cwd)
 
-    def _check_absolute_paths(self, argv, cmd):
-        # The runtime already isolates the container filesystem.
-        return None
-
     async def __aenter__(self):
-        # The pinned local backend only exposes temporary directories. The
-        # runtime already provides isolation and owns this workspace's lifetime.
         self._temp_dir = self.workspace
         tool = self.get_code_exec_tool()
         if "cmd" in getattr(tool.parameters, "model_fields", {}):
-            # LocalCodeExecToolProvider's default schema instructs the model not to use
-            # absolute paths because host runs lack sandboxing; container runs allow them.
+
             class ContainerCodeExecutionParams(tool.parameters):
                 pass
 
@@ -139,67 +73,10 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
 
-    def _resolve_and_validate_path(self, path: str) -> Path:
-        # Commands and file helpers share the container filesystem. The cwd is
-        # only the base for relative paths; Verifiers owns sandbox isolation.
-        if self._temp_dir is None:
-            raise RuntimeError("ExecutionEnvironment not started.")
-        resolved = Path(path)
-        return resolved if resolved.is_absolute() else self._temp_dir / resolved
-
     async def run_command(self, cmd, *, timeout=None):
-        # The pinned local backend cleans up on timeouts, but not task
-        # cancellation. ACP cancellation must also stop the command's children.
-        process = None
-        completed = False
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "bash",
-                "-c",
-                cmd,
-                cwd=self.workspace,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                self._shell_timeout if timeout is None else timeout,
-            )
-            completed = True
-            return CommandResult(
-                exit_code=process.returncode,
-                stdout=stdout.decode(errors="replace"),
-                stderr=stderr.decode(errors="replace"),
-            )
-        except TimeoutError:
-            return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr="Command timed out",
-                error_kind="timeout",
-            )
-        except Exception as error:  # noqa: BLE001 - shell execution failures are recoverable tool results
-            return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr=str(error),
-                error_kind="execution_error",
-            )
-        finally:
-            if process is not None and not completed:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                try:
-                    await asyncio.wait_for(process.wait(), COMMAND_CLEANUP_TIMEOUT)
-                except TimeoutError:
-                    # A detached child can retain the pipes after Bash exits.
-                    # asyncio has no public API to close subprocess read pipes.
-                    for stream in (process.stdout, process.stderr):
-                        stream._transport.close()
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(process.wait(), COMMAND_CLEANUP_TIMEOUT)
+        raise RuntimeError(
+            "Stirrup code_exec must execute through the remote tool gate"
+        )
 
 
 _RAW_REASONING_KEY = "_vf_raw_reasoning"
@@ -274,8 +151,6 @@ class RuntimeSessionAgent(SessionAgent):
     async def run_tool(self, tool_call, run_metadata):
         if tool_call.name not in ("code_exec", "fetch_web_page"):
             return await super().run_tool(tool_call, run_metadata)
-        if getattr(self, "remote_worker", None) is None:
-            raise RuntimeError("Stirrup supervisor requires a remote execution worker")
         try:
             arguments = json.loads(tool_call.arguments)
         except json.JSONDecodeError:
@@ -294,10 +169,11 @@ class RuntimeSessionAgent(SessionAgent):
                 content=content if isinstance(content, str) else json.dumps(content),
                 tool_call_id=tool_call.tool_call_id,
                 name=tool_call.name,
-                success=False,
+                success=tool_call.name == "code_exec",
             )
-        run_metadata.setdefault(tool_call.name, [])
-        return await self.remote_worker.call(tool_call)
+        if tool_call.name == "code_exec":
+            raise RuntimeError("Tool gate did not return a remote result for code_exec")
+        return await super().run_tool(tool_call, run_metadata)
 
     async def step(self, messages, *args, **kwargs):
         self.accepted_history = list(messages[1:])
@@ -333,7 +209,6 @@ class Session:
     async def run(self):
         current = None
         client = None
-        remote_worker = None
         try:
             args = self.args
             client = _ReasoningChatClient(
@@ -345,10 +220,6 @@ class Session:
                 max_retries=0,  # Verifiers owns request recovery.
             )
             tools = [RuntimeCodeExecToolProvider(self.cwd), WebToolProvider()]
-            if args.execution_command:
-                remote_worker = await RemoteToolWorker.start(
-                    json.loads(args.execution_command)
-                )
             if self.servers:
                 tools.append(
                     MCPToolProvider(
@@ -374,7 +245,6 @@ class Session:
                 session = RuntimeSessionAgent.from_agent(
                     active_session, active_session._output_state
                 )
-                session.remote_worker = remote_worker
                 session.gate_url = args.tool_interception_url
                 session.gate_secret = args.api_key
                 for name in json.loads(args.disabled_tools):
@@ -421,8 +291,6 @@ class Session:
                     item[1].set_exception(RuntimeError("Stirrup session is closed"))
             if client is not None:
                 await client._client.close()
-            if remote_worker is not None:
-                await remote_worker.close()
 
     async def prompt(self, text):
         if self.worker.done():
@@ -532,48 +400,19 @@ class StirrupACPAgent:
         self.sessions.clear()
 
 
-async def execution_worker(args):
-    # Construct the native tool session without any model client or callback
-    # endpoint. No code path in this worker can delegate to the supervisor.
-    agent = Agent(
-        name="stirrup-execution",
-        client=SimpleNamespace(context_window_tokens=128_000, model_slug="execution"),
-        tools=[RuntimeCodeExecToolProvider(os.getcwd()), WebToolProvider()],
-        logger=WorkerLogger(),
-    )
-    output = sys.stdout
-    with redirect_stdout(sys.stderr):
-        async with agent.session(
-            skills_dir=args.skills_dir if Path(args.skills_dir).is_dir() else None,
-            cache_on_interrupt=False,
-        ) as session:
-            for name in json.loads(args.disabled_tools):
-                session.tools.pop(name, None)
-            while line := await asyncio.to_thread(sys.stdin.readline):
-                call = ToolCall.model_validate_json(line)
-                result = await session.run_tool(call, {})
-                output.write(result.model_dump_json() + "\n")
-                output.flush()
-
-
 async def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", default="")
-    parser.add_argument("--api-key", default="")
-    parser.add_argument("--model", default="")
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--api-key", required=True)
+    parser.add_argument("--model", required=True)
     parser.add_argument("--system-prompt-file")
     parser.add_argument("--context-window-tokens", type=int, default=128_000)
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--skills-dir", default="")
     parser.add_argument("--tool-timeout", type=float, default=300)
     parser.add_argument("--disabled-tools", default="[]")
-    parser.add_argument("--execution-command", default="")
-    parser.add_argument("--execution-worker", action="store_true")
-    parser.add_argument("--tool-interception-url", default="")
+    parser.add_argument("--tool-interception-url", required=True)
     args = parser.parse_args()
-    if args.execution_worker:
-        await execution_worker(args)
-        return
     args.system_prompt = (
         Path(args.system_prompt_file).read_text(encoding="utf-8")
         if args.system_prompt_file

@@ -18,9 +18,8 @@ from verifiers.v1.runtimes.backends import prime
 from verifiers.v1.runtimes.strategies import (
     _ContainerDeployment,
     _deployment_strategy,
+    _DirectDeployment,
     _PrivateNetworkDeployment,
-    _SplitDeployment,
-    _WorkspaceOnlyDeployment,
 )
 
 ATLAS = PrimeConfig(image="atlas:1", cpu=4, memory=10)  # open egress by default
@@ -71,11 +70,11 @@ def test_the_deployment_joins_tool_vms_over_a_private_network():
     )
     assert isinstance(
         _deployment_strategy(None, monkey_prime, None, {}),
-        _WorkspaceOnlyDeployment,
+        _DirectDeployment,
     )
     assert isinstance(
         _deployment_strategy(None, DockerBackend, None, {}, has_harness=True),
-        _SplitDeployment,
+        _DirectDeployment,
     )
     spec = vf.ComposeSpec("task")
     assert isinstance(
@@ -101,6 +100,12 @@ class FakeLanClient:
     async def create_lan_network(self, name, rules):
         self.events.append(("network", [(rule.from_, rule.to) for rule in rules]))
         return SimpleNamespace(id="net1")
+
+    async def _join_lan(self, network_id, sandbox_id, tags):
+        self.events.append(("join", network_id, sandbox_id, list(tags)))
+
+    async def remove_lan_member(self, network_id, sandbox_id):
+        self.events.append(("leave", network_id, sandbox_id))
 
     async def delete_lan_network(self, network_id):
         self.events.append("network deleted")
@@ -306,23 +311,9 @@ async def test_private_network_adds_interception_rules_and_handles_borrowed_work
 ):
     events = []
 
-    class FakeClient:
-        async def create_lan_network(self, name, rules):
-            events.append(("network", [(r.from_, r.to) for r in rules]))
-            return SimpleNamespace(id="net-borrowed")
-
-        async def _join_lan(self, network_id, sandbox_id, tags):
-            events.append(("join", network_id, sandbox_id, list(tags)))
-
-        async def remove_lan_member(self, network_id, sandbox_id):
-            events.append(("leave", network_id, sandbox_id))
-
-        async def delete_lan_network(self, network_id):
-            events.append(("delete", network_id))
-
     @asynccontextmanager
     async def leased_client():
-        yield FakeClient()
+        yield FakeLanClient(events)
 
     async def start(self):
         self.info.id = f"id-{self.name}"
@@ -349,17 +340,12 @@ async def test_private_network_adds_interception_rules_and_handles_borrowed_work
         allow_interception=True,
         network_id_out=net_ids,
     ):
-        assert net_ids == ["net-borrowed"]
+        assert net_ids == ["net1"]
 
-    # Rules admit harness -> interception only, never workspace -> interception.
-    assert events[0] == (
-        "network",
-        [("tag:vf-harness", "tag:vf-interception")],
-    )
-    assert ("join", "net-borrowed", "sb-ws", ["vf-workspace"]) in events
-    assert ("start", "ws-harness", ("net-borrowed", ["vf-harness"])) in events
-    # Borrowed workspace is detached rather than stopped; harness is stopped.
-    assert ("leave", "net-borrowed", "sb-ws") in events
+    assert events[0] == ("network", [("tag:vf-harness", "tag:vf-interception")])
+    assert ("join", "net1", "sb-ws", ["vf-workspace"]) in events
+    assert ("start", "ws-harness", ("net1", ["vf-harness"])) in events
+    assert ("leave", "net1", "sb-ws") in events
     assert ("stop", "ws") not in events
     assert ("stop", "ws-harness") in events
-    assert ("delete", "net-borrowed") in events
+    assert "network deleted" in events

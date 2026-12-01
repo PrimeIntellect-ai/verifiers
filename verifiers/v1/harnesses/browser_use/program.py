@@ -211,12 +211,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mcp-config", default="")
     parser.add_argument("--tool-interception-url", default="")
     parser.add_argument("--execute-code")
+    parser.add_argument("--execute-file")
     return parser.parse_args()
 
 
 async def main() -> None:
     args = parse_args()
-    if args.execute_code is not None:
+    if args.execute_code is not None or args.execute_file is not None:
+        code = (
+            read_staged(args.execute_file).decode()
+            if args.execute_file is not None
+            else args.execute_code
+        )
         state_dir = Path(args.state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         endpoint = (
@@ -233,9 +239,7 @@ async def main() -> None:
                 else "BU_CDP_URL"
             ): endpoint,
         }
-        print(
-            await asyncio.to_thread(run_browser, args.execute_code, browser_env), end=""
-        )
+        print(await asyncio.to_thread(run_browser, code, browser_env), end="")
         return
     if not args.tool_interception_url:
         raise RuntimeError("browser-use requires a remote tool gate")

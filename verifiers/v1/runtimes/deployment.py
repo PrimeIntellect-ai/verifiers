@@ -201,13 +201,15 @@ class ExecutionConnection:
         self._abandon_on_close = False
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
-    def _evict_receipts(self) -> None:
-        """Drop delivered receipts past the checkpoint window to keep memory bounded."""
+    def _evict_receipts(self, *, aggressive: bool = False) -> None:
+        """Drop delivered receipts past the checkpoint window (or oldest delivered ones under pressure)."""
         cutoff = time.monotonic() - _RECEIPT_CHECKPOINT_WINDOW
         stale = [
             req_id
             for req_id, rec in self.receipts.items()
-            if rec.sent and rec.completed_at is not None and rec.completed_at < cutoff
+            if rec.sent
+            and rec.completed_at is not None
+            and (aggressive or rec.completed_at < cutoff)
         ]
         for req_id in stale:
             rec = self.receipts.pop(req_id)
@@ -216,6 +218,8 @@ class ExecutionConnection:
     def _retain(self, size: int) -> None:
         if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
             self._evict_receipts()
+        if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
+            self._evict_receipts(aggressive=True)
         if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
             raise HarnessError("split execution exceeded its replay buffer budget")
         self._receipt_bytes += size
@@ -305,13 +309,20 @@ class ExecutionConnection:
         now = time.monotonic()
         for req_id, entry in (data.get("receipts") or {}).items():
             fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
-            fut.set_result(entry["result"])
+            result = entry["result"]
+            fut.set_result(result)
+            fp = bytes(entry["fingerprint"])
+            retained = len(fp) + (
+                len(result["data"]) if isinstance(result.get("data"), str) else 0
+            )
+            self._receipt_bytes += retained
             self.receipts[req_id] = _Receipt(
-                fingerprint=bytes(entry["fingerprint"]),
+                fingerprint=fp,
                 task=fut,  # type: ignore[arg-type]
                 operation=entry.get("operation", ""),
+                retained_bytes=retained,
                 completed_at=now,
-                result=entry["result"],
+                result=result,
                 sent=False,
             )
         workers_data = data.get("workers") or {}
@@ -370,6 +381,13 @@ class ExecutionConnection:
                     record.result = result
                     record.completed_at = time.monotonic()
                     return result
+                except BaseException:
+                    if self.receipts.get(request_id) is record:
+                        self.receipts.pop(request_id, None)
+                        self._receipt_bytes = max(
+                            0, self._receipt_bytes - record.retained_bytes
+                        )
+                    raise
                 finally:
                     self._receipt_bytes = max(0, self._receipt_bytes - size)
 
@@ -433,9 +451,15 @@ class ExecutionConnection:
                 )
                 if chunk is None:
                     worker.eof.add(stream)
-            self._retain(((len(chunk) + 2) // 3) * 4 if chunk is not None else 0)
+            encoded_data = (
+                base64.b64encode(chunk).decode() if chunk is not None else None
+            )
+            if encoded_data:
+                if self._receipt_bytes + len(encoded_data) > _MAX_RECEIPT_BYTES:
+                    self._evict_receipts(aggressive=True)
+                self._receipt_bytes += len(encoded_data)
             return {
-                "data": base64.b64encode(chunk).decode() if chunk is not None else None,
+                "data": encoded_data,
                 "eof": chunk is None,
             }
         if operation in {"wait", "kill"}:
@@ -475,55 +499,46 @@ class ExecutionConnection:
         raise SandboxError(f"execution worker did not start: {output[-2000:]}")
 
     async def abandon(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        tasks = [rec.task for rec in self.receipts.values()]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(
-            *(worker.process.abandon() for worker in self.workers.values()),
-            return_exceptions=True,
-        )
-        self.receipts.clear()
-        self.workers.clear()
-        self._receipt_bytes = 0
+        await self._shutdown(abandon=True)
 
     async def close(self) -> None:
+        await self._shutdown(abandon=self._abandon_on_close)
+
+    async def _shutdown(self, *, abandon: bool) -> None:
         if self.closed:
-            return
-        if self._abandon_on_close:
-            await self.abandon()
-            self._workers._listeners.clear()
             return
         self.closed = True
         tasks = [rec.task for rec in self.receipts.values()]
         for task in tasks:
             if not task.done():
                 task.cancel()
-        try:
-            async with asyncio.timeout(10):
-                await asyncio.gather(*tasks, return_exceptions=True)
-                processes = [worker.process for worker in self.workers.values()]
-                await asyncio.gather(
-                    *(proc.kill() for proc in processes),
-                    return_exceptions=True,
-                )
-                await asyncio.gather(
-                    *(proc.wait() for proc in processes),
-                    return_exceptions=True,
-                )
-        except TimeoutError:
-            logger.warning(
-                "Timed out waiting for split workers to exit",
-                exc_info=logger.isEnabledFor(logging.DEBUG),
+        processes = [worker.process for worker in self.workers.values()]
+        if abandon:
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(
+                *(proc.abandon() for proc in processes), return_exceptions=True
             )
+            self._workers._listeners.clear()
+        else:
+            try:
+                async with asyncio.timeout(10):
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(
+                        *(proc.kill() for proc in processes), return_exceptions=True
+                    )
+                    await asyncio.gather(
+                        *(proc.wait() for proc in processes), return_exceptions=True
+                    )
+            except TimeoutError:
+                logger.warning(
+                    "Timed out waiting for split workers to exit",
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
         self.receipts.clear()
         self.workers.clear()
         self._receipt_bytes = 0
-        await self._workers.close()
+        if not abandon:
+            await self._workers.close()
 
 
 class _DeploymentStrategy:

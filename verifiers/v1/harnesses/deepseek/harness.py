@@ -8,8 +8,6 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote import native_remote_tools
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -38,9 +36,6 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
-
-    async def remote_tools(self, runtime: Runtime, data: TaskData) -> RemoteToolsSpec:
-        return native_remote_tools(runtime, "deepseek", self.config.disabled_tools)
 
     async def setup(self, runtime: Runtime) -> None:
         directory = DEEPSEEK_DIR.format(version=self.config.version)

@@ -9,7 +9,7 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends curl ca-certificates git ripgrep tmux \
+ && apt-get install -y -qq --no-install-recommends curl ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
  && uv pip install --system --no-cache \
       "aiohttp>=3.14.1" \
@@ -20,12 +20,11 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "httpx2>=2.12.0" \
       "tenacity>=8.5.0" \
       "certifi" \
-      "packaging" \
- && for tool in python3 node npm npx uv uvx curl git rg; do "$tool" --version || exit 1; done \
- && tmux -V
+      "packaging"
 
 FROM base AS browser-use
-RUN uv pip install --system --no-cache "browser-harness==0.1.13"
+ARG VERSION=0.1.13
+RUN uv pip install --system --no-cache "browser-harness==${VERSION}"
 
 FROM base AS claude-code
 ARG VERSION=2.1.327
@@ -69,16 +68,22 @@ RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
     | tar -xz --strip-components=1 -C "$dir" \
  && sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\    (frozenset({RC, RD}), frozenset({"custom"}), ()),' \
       "$dir/agent/message_sanitization.py" \
+ && grep -qF '(frozenset({RC, RD}), frozenset({"custom"}), ()),' "$dir/agent/message_sanitization.py" \
  && sed -i 's/_is_claude_platform_endpoint(url)),/_is_claude_platform_endpoint(url) or (isinstance(model, str) and "claude" in model.lower())),/' \
       "$dir/agent/anthropic_thinking_policy.py" \
+ && grep -qF '"claude" in model.lower()' "$dir/agent/anthropic_thinking_policy.py" \
  && sed -i 's/), "third_party")/), "minimax")/' \
       "$dir/agent/anthropic_thinking_policy.py" \
+ && grep -qF '), "minimax")' "$dir/agent/anthropic_thinking_policy.py" \
  && sed -i 's/if b.get("signature") else out/if isinstance(b.get("signature"), str) else out/' \
       "$dir/agent/anthropic_message_convert.py" \
+ && grep -qF 'if isinstance(b.get("signature"), str) else out' "$dir/agent/anthropic_message_convert.py" \
  && sed -i 's/signed = b.get("data") if is_redacted else b.get("signature")/signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)/' \
       "$dir/agent/anthropic_message_convert.py" \
+ && grep -qF 'signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)' "$dir/agent/anthropic_message_convert.py" \
  && sed -i 's/return (re\.sub(r"\[^a-zA-Z0-9_-]", "_", tool_id) if tool_id else "") or "tool_0"/return tool_id or "tool_0"/' \
       "$dir/agent/anthropic_message_convert.py" \
+ && grep -qF 'return tool_id or "tool_0"' "$dir/agent/anthropic_message_convert.py" \
  && UV_CACHE_DIR=/tmp/uv-cache uv sync --project "$dir" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic \
  && rm -rf /tmp/uv-cache \
  && touch "$dir/.ready" \
@@ -123,7 +128,6 @@ if (!patches.every(([, after]) => patched.includes(after))) {
 }
 fs.writeFileSync(file, patched);
 NODE
-RUN dir="/var/tmp/vf-openclaw-${VERSION}" \
  && touch "$dir/.ready" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"

@@ -1,20 +1,9 @@
 """Prime-VM interception server: runs aiohttp inside a Prime VM on the rollout LAN.
 
-Instead of opening a public `PrimeTunnel` back to the evaluator host, Prime rollouts
-reach the interception server over their private LAN at
-`http://<vm-id>.sandbox.internal:<port>`. The VM runs an aiohttp listener on
-`0.0.0.0:0` and forwards every HTTP request over a binary-framed, write-batched stdio
-RPC pipe (`FramedRPC`) to a host-side loopback `InterceptionServer`.
-
-Delegating directly to `InterceptionServer` keeps one source of truth for model
-dialects, `EvalClient` / `TrainClient`, `session.flowing` / `session.committing()`,
-`x-vf-interception`, `judge_only`, tool gates, `/execution`, `/state`, `/task`, and
-`/mcp/{capability}` — while keeping the env worker, ZMQ, renderers, and local vLLM on
-the host/training cluster.
-
-Each VM joins at most `MAX_LANS_PER_SANDBOX` (32) rollout LANs concurrently. The
-`PrimeLanInterceptionPool` warms one VM and scales horizontally as concurrent Prime
-rollouts grow, reusing each VM across rollouts until teardown.
+Prime rollouts reach interception at `http://<vm-id>.sandbox.internal:<port>` instead of
+opening a public `PrimeTunnel`. The VM runs aiohttp on `0.0.0.0:0` and forwards every HTTP
+request over binary-framed, write-batched stdio RPC (`FramedRPC`) to a host-side loopback
+`InterceptionServer`.
 """
 
 from __future__ import annotations
@@ -22,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
+from collections import deque
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from typing import Any
@@ -31,11 +21,15 @@ import httpx
 from verifiers.v1.configs.deployment import HARNESS_IMAGE
 from verifiers.v1.configs.interception import InterceptionServerConfig
 from verifiers.v1.configs.runtime import PrimeConfig
-from verifiers.v1.errors import InterceptionError, SandboxError
+from verifiers.v1.errors import InterceptionError
 from verifiers.v1.interception import rpc as _rpc_mod
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.rpc import FramedRPC
-from verifiers.v1.interception.server import InterceptionServer
+from verifiers.v1.interception.server import (
+    _HOP_HEADERS,
+    SERVER_HEADER,
+    InterceptionServer,
+)
 from verifiers.v1.runtimes import PrimeBackend, make_backend
 from verifiers.v1.runtimes.backends.prime import leased_client
 from verifiers.v1.runtimes.private_network import INTERCEPTION_TAG, keepalive, lan_host
@@ -49,35 +43,12 @@ MAX_LANS_PER_SANDBOX = 32
 """Prime Sandboxes hard limit on simultaneous LAN network memberships per VM."""
 
 _STREAM_CHUNK_SIZE = 65536
-_HOP_HEADERS = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-}
-
-
-def _default_interception_vm_config() -> PrimeConfig:
-    return PrimeConfig(image=HARNESS_IMAGE, cpu=2.0, memory=4.0)
-
-
-# ---------------------------------------------------------------------------
-# VM-side HTTP front-end (executed inside the Prime VM)
-# Reuses `verifiers/v1/interception/rpc.py` directly so the framing protocol
-# lives in one file instead of two.
-# ---------------------------------------------------------------------------
 
 
 _VM_HTTP_MAIN = r"""
 from aiohttp import web
 
 MAX_REQUEST_BODY = 1024**3
-HEALTH_PATH = "/vf/health"
 
 
 async def _main():
@@ -105,7 +76,7 @@ async def _main():
         await writer.drain()
 
     streams = {}
-    stop_event = asyncio.Event()
+    next_stream_id = 0
 
     async def handle_rpc(op, params, payload):
         if op == "http_chunk":
@@ -113,35 +84,41 @@ async def _main():
             if queue is not None:
                 await queue.put((params, payload))
             return None
-        if op == "shutdown":
-            stop_event.set()
-            return {"ok": True}
         raise ValueError(f"unknown op {op!r}")
 
     rpc = FramedRPC(chunks(), write, handle_rpc)
 
-    async def handle_health(request):
-        resp = web.Response(text="ok", headers={"x-vf-interception": "1"})
-        resp.force_close()
-        return resp
-
     async def handle_http(request):
+        nonlocal next_stream_id
         raw = await request.read() if request.can_read_body else b""
-        stream_id = f"r-{id(request)}-{loop.time()}"
-        queue = asyncio.Queue()
+        next_stream_id += 1
+        stream_id = str(next_stream_id)
+        queue = asyncio.Queue(maxsize=64)
         streams[stream_id] = queue
-        streaming_open = False
+        sent_request = False
+        finished = False
         try:
-            init, body = await rpc.call_binary(
-                "http_request",
-                payload=raw,
-                stream_id=stream_id,
-                method=request.method,
-                path=request.path,
-                query=request.rel_url.raw_query_string,
-                headers=[[k, v] for k, v in request.headers.items()],
-            )
+            sent_request = True
+            try:
+                init, body = await rpc.call_binary(
+                    "http_request",
+                    payload=raw,
+                    stream_id=stream_id,
+                    method=request.method,
+                    path=request.path,
+                    query=request.rel_url.raw_query_string,
+                    headers=[[k, v] for k, v in request.headers.items()],
+                )
+            except Exception as error:
+                finished = True
+                return web.Response(
+                    status=502,
+                    text=str(error),
+                    headers={"x-vf-interception": "1"},
+                )
+
             if not init.get("stream"):
+                finished = True
                 resp = web.Response(status=init["status"], body=body)
                 for name, value in init.get("headers") or ():
                     if name.lower() != "content-length":
@@ -153,7 +130,6 @@ async def _main():
                 if name.lower() != "content-length":
                     stream.headers.add(name, value)
             await stream.prepare(request)
-            streaming_open = True
             while True:
                 if request.transport is None or request.transport.is_closing():
                     break
@@ -166,20 +142,19 @@ async def _main():
                 if meta.get("error"):
                     if request.transport is not None:
                         request.transport.close()
-                    streaming_open = False
+                    finished = True
                     break
                 if meta.get("eof"):
                     await stream.write_eof()
-                    streaming_open = False
+                    finished = True
                     break
             return stream
         finally:
             streams.pop(stream_id, None)
-            if streaming_open:
+            if sent_request and not finished:
                 await rpc.notify("http_cancel", stream_id=stream_id)
 
     app = web.Application(client_max_size=MAX_REQUEST_BODY)
-    app.router.add_get(HEALTH_PATH, handle_health)
     app.router.add_route("*", "/{tail:.*}", handle_http)
 
     runner = web.AppRunner(app, access_log=None)
@@ -189,13 +164,7 @@ async def _main():
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         await rpc.notify("ready", port=port)
-        stop_wait = asyncio.create_task(stop_event.wait())
-        _, pending = await asyncio.wait(
-            {rpc._reader, stop_wait}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await rpc.wait_closed()
     finally:
         await runner.cleanup()
         read_transport.close()
@@ -213,32 +182,17 @@ def _vm_server_bootstrap() -> str:
     return f"{rpc_source}\nimport os, sys\n{_VM_HTTP_MAIN}"
 
 
-# ---------------------------------------------------------------------------
-# Host-side controller for one Prime interception VM
-# ---------------------------------------------------------------------------
-
-
 class PrimeLanInterceptionServer(Interception):
-    """An interception server exposed on a Prime VM over rollout LANs.
-
-    All interception logic runs in a loopback host `InterceptionServer` (`self._host`),
-    keeping one implementation of dialects, `EvalClient` / `TrainClient`, `flowing` /
-    `committing`, `judge_only`, `x-vf-interception`, `/tool`, `/execution`, `/state`,
-    `/task`, and `/mcp/{capability}`. The Prime VM runs aiohttp on `0.0.0.0:0` and
-    tunnels LAN HTTP traffic to `self._host` over a binary-framed, write-batched stdio
-    RPC pipe (`FramedRPC`).
-    """
+    """Interception server exposed on a Prime VM over rollout LANs, delegating to host `_host`."""
 
     def __init__(
         self,
         config: PrimeConfig | None = None,
         state_service_secrets: Collection[str] = (),
-        *,
-        name: str | None = None,
     ) -> None:
-        super().__init__(requires_tunnel=False)
-        self.vm_config = config or _default_interception_vm_config()
-        self.name = name or f"vf-interception-{secrets.token_hex(4)}"
+        super().__init__(requires_tunnel=False, uses_prime_lan=True)
+        self.vm_config = config or PrimeConfig(image=HARNESS_IMAGE, cpu=2.0, memory=4.0)
+        self.name = f"vf-interception-{secrets.token_hex(4)}"
         self.state_service_secrets = frozenset(state_service_secrets)
         self._host = InterceptionServer(
             InterceptionServerConfig(),
@@ -250,14 +204,13 @@ class PrimeLanInterceptionServer(Interception):
         self.sandbox_id: str | None = None
         self.port = 0
         self.base_url = ""
-        self.local_state_url = ""
         self._rpc: FramedRPC | None = None
         self._http: httpx.AsyncClient | None = None
         self._ready = asyncio.Event()
         self._stream_tasks: dict[str, asyncio.Task] = {}
+        self._cancelled_streams: deque[str] = deque(maxlen=1024)
         self._joined_lans: dict[str, int] = {}
         self._lan_locks: dict[str, asyncio.Lock] = {}
-        self._lan_count_lock = asyncio.Lock()
 
     @property
     def sessions(self) -> dict[str, RolloutSession]:
@@ -271,6 +224,13 @@ class PrimeLanInterceptionServer(Interception):
     def lan_count(self) -> int:
         return len(self._joined_lans)
 
+    def has_capacity(self, multiplex: int) -> bool:
+        return (
+            self.healthy
+            and self.load < multiplex
+            and self.lan_count < MAX_LANS_PER_SANDBOX
+        )
+
     def _handle_vm_gone(self, reason: str) -> None:
         if not self.healthy:
             return
@@ -281,9 +241,7 @@ class PrimeLanInterceptionServer(Interception):
             session.release()
 
     async def start(self) -> None:
-        # 1. Start the host-side loopback InterceptionServer + local HTTPX client.
         await self.stack.enter_async_context(self._host)
-        self.local_state_url = self._host.base_url
         self._http = await self.stack.enter_async_context(
             httpx.AsyncClient(
                 base_url=self._host.base_url,
@@ -293,7 +251,6 @@ class PrimeLanInterceptionServer(Interception):
             )
         )
 
-        # 2. Boot the Prime interception VM and start its binary-framed HTTP front-end.
         backend = make_backend(self.vm_config, name=self.name)
         assert isinstance(backend, PrimeBackend)
         self.backend = backend
@@ -306,20 +263,6 @@ class PrimeLanInterceptionServer(Interception):
         runtime = backend.bind()
         script_path = "/tmp/vf-interception-server.py"
         await runtime.write(script_path, _vm_server_bootstrap().encode("utf-8"))
-        check = await runtime.run(["python3", "-c", "import aiohttp"], {})
-        if check.exit_code != 0:
-            install_cmd = (
-                "if command -v uv >/dev/null 2>&1; then "
-                "uv pip install --system --no-cache 'aiohttp>=3.14.1'; "
-                "else python3 -m pip install --quiet 'aiohttp>=3.14.1'; fi"
-            )
-            install = await runtime.run(["sh", "-c", install_cmd], {})
-            if install.exit_code != 0:
-                raise SandboxError(
-                    "failed to install aiohttp in Prime interception VM: "
-                    f"{clip((install.stderr or install.stdout).strip())}"
-                )
-
         process = await runtime.exec(["python3", "-u", script_path], {})
         stderr_tail = bytearray()
 
@@ -330,7 +273,6 @@ class PrimeLanInterceptionServer(Interception):
                     del stderr_tail[:-4000]
 
         stderr_task = asyncio.create_task(drain_stderr())
-
         rpc = FramedRPC(process.stdout, process.write, self._handle_rpc)
         self._rpc = rpc
 
@@ -344,10 +286,6 @@ class PrimeLanInterceptionServer(Interception):
 
         async def cleanup_process() -> None:
             watch_task.cancel()
-            with contextlib.suppress(Exception):
-                if not rpc.closed:
-                    async with asyncio.timeout(2):
-                        await rpc.call("shutdown")
             await rpc.close()
             with contextlib.suppress(Exception):
                 await process.kill()
@@ -397,8 +335,7 @@ class PrimeLanInterceptionServer(Interception):
         """Join this interception VM to `network_id` as `tag:vf-interception`."""
         if not self.sandbox_id:
             raise InterceptionError("Prime LAN interception VM is not started")
-        async with self._lan_count_lock:
-            lock = self._lan_locks.setdefault(network_id, asyncio.Lock())
+        lock = self._lan_locks.setdefault(network_id, asyncio.Lock())
         async with lock:
             if network_id in self._joined_lans:
                 self._joined_lans[network_id] += 1
@@ -411,15 +348,13 @@ class PrimeLanInterceptionServer(Interception):
         """Leave `network_id` once its last rollout releases it."""
         if not self.sandbox_id:
             return
-        async with self._lan_count_lock:
-            lock = self._lan_locks.get(network_id)
+        lock = self._lan_locks.get(network_id)
         if lock is None:
             return
         async with lock:
             count = self._joined_lans.get(network_id, 0)
             if count <= 1:
                 self._joined_lans.pop(network_id, None)
-                self._lan_locks.pop(network_id, None)
                 try:
                     async with leased_client() as client:
                         await client.remove_lan_member(network_id, self.sandbox_id)
@@ -430,15 +365,23 @@ class PrimeLanInterceptionServer(Interception):
                         network_id,
                         exc_info=True,
                     )
+                if not lock.locked() and network_id not in self._joined_lans:
+                    self._lan_locks.pop(network_id, None)
             else:
                 self._joined_lans[network_id] = count - 1
+        if (
+            self._lan_locks.get(network_id) is lock
+            and not lock.locked()
+            and network_id not in self._joined_lans
+        ):
+            self._lan_locks.pop(network_id, None)
 
     def register(self, session: RolloutSession) -> tuple[str, str]:
         if not self.healthy:
             raise InterceptionError("Prime LAN interception VM lost")
         model_secret, state_secret = self._host.register(session)
         if not session.judge_only:
-            session.local_state_base = self.local_state_url or None
+            session.local_state_base = self._host.base_url or None
             host_proxy = session.proxy_mcp
             if host_proxy is not None:
 
@@ -464,17 +407,17 @@ class PrimeLanInterceptionServer(Interception):
         *,
         lan_network_id: str | None = None,
     ) -> AsyncIterator[Slot]:
-        if lan_network_id is not None:
-            await self.attach_lan(lan_network_id)
         model_secret, state_secret = self.register(session)
+        attached = False
         try:
+            if lan_network_id is not None:
+                await self.attach_lan(lan_network_id)
+                attached = True
             yield self.base_url, model_secret, state_secret
         finally:
             self.unregister(model_secret, state_secret)
-            if lan_network_id is not None:
+            if attached and lan_network_id is not None:
                 await run_shielded(self.detach_lan(lan_network_id))
-
-    # --- RPC dispatch from the VM-side HTTP front-end -----------------------
 
     async def _handle_rpc(self, op: str, params: dict[str, Any], payload: bytes) -> Any:
         if op == "ready":
@@ -484,9 +427,12 @@ class PrimeLanInterceptionServer(Interception):
         if op == "http_request":
             return await self._handle_http_request(params, payload)
         if op == "http_cancel":
-            task = self._stream_tasks.pop(params.get("stream_id", ""), None)
+            stream_id = str(params.get("stream_id", ""))
+            task = self._stream_tasks.pop(stream_id, None)
             if task is not None and not task.done():
                 task.cancel()
+            elif stream_id:
+                self._cancelled_streams.append(stream_id)
             return None
         raise ValueError(f"unknown interception RPC op {op!r}")
 
@@ -500,68 +446,88 @@ class PrimeLanInterceptionServer(Interception):
         query = str(params.get("query") or "")
         url = f"{path}?{query}" if query else path
 
-        header_pairs: list[list[str]] = params.get("headers") or []
-        headers = httpx.Headers([(k, v) for k, v in header_pairs])
+        headers = httpx.Headers([(k, v) for k, v in (params.get("headers") or ())])
         blocked = _HOP_HEADERS | set(
             map(str.strip, headers.get("connection", "").lower().split(","))
         )
-        for name in blocked | {"host", "content-length", "content-encoding"}:
+        # Preserve `content-encoding`: VM aiohttp reads raw bytes without decompressing.
+        for name in blocked | {"host", "content-length"}:
             headers.pop(name, None)
 
         request = self._http.build_request(
             method, url, headers=headers, content=payload
         )
         response = await self._http.send(request, stream=True)
-        resp_blocked = _HOP_HEADERS | set(
-            map(str.strip, response.headers.get("connection", "").lower().split(","))
-        )
-        resp_headers = [
-            [name, value]
-            for name, value in response.headers.multi_items()
-            if name.lower() not in resp_blocked
-        ]
+        close_now = True
+        try:
+            resp_blocked = _HOP_HEADERS | set(
+                map(
+                    str.strip, response.headers.get("connection", "").lower().split(",")
+                )
+            )
+            resp_headers = [
+                [name, value]
+                for name, value in response.headers.multi_items()
+                if name.lower() not in resp_blocked
+            ]
+            if not any(k.lower() == SERVER_HEADER for k, _ in resp_headers):
+                resp_headers.append([SERVER_HEADER, "1"])
 
-        content_type = response.headers.get("content-type", "").lower()
-        is_stream = path.startswith("/mcp/") or "text/event-stream" in content_type
-        if not is_stream:
-            try:
-                body = await response.aread()
-            finally:
-                await response.aclose()
+            content_type = response.headers.get("content-type", "").lower()
+            is_stream = response.headers.get("content-length") is None and (
+                path.startswith("/mcp/") or "text/event-stream" in content_type
+            )
+            if not is_stream:
+                chunks = [chunk async for chunk in response.aiter_raw()]
+                return (
+                    {
+                        "status": response.status_code,
+                        "headers": resp_headers,
+                        "stream": False,
+                    },
+                    b"".join(chunks),
+                )
+
+            if stream_id in self._cancelled_streams:
+                return (
+                    {
+                        "status": response.status_code,
+                        "headers": resp_headers,
+                        "stream": False,
+                    },
+                    b"",
+                )
+
+            async def pump() -> None:
+                rpc = self._rpc
+                try:
+                    async for chunk in response.aiter_raw(_STREAM_CHUNK_SIZE):
+                        if rpc is None or rpc.closed:
+                            break
+                        await rpc.notify(
+                            "http_chunk", payload=chunk, stream_id=stream_id
+                        )
+                    if rpc is not None and not rpc.closed:
+                        await rpc.notify("http_chunk", stream_id=stream_id, eof=True)
+                except httpx.TransportError:
+                    if rpc is not None and not rpc.closed:
+                        await rpc.notify("http_chunk", stream_id=stream_id, error=True)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    self._stream_tasks.pop(stream_id, None)
+                    await run_shielded(response.aclose())
+
+            close_now = False
+            self._stream_tasks[stream_id] = asyncio.create_task(pump())
             return (
                 {
                     "status": response.status_code,
                     "headers": resp_headers,
-                    "stream": False,
+                    "stream": True,
                 },
-                body,
+                b"",
             )
-
-        async def pump() -> None:
-            rpc = self._rpc
-            try:
-                async for chunk in response.aiter_raw(_STREAM_CHUNK_SIZE):
-                    if rpc is None or rpc.closed:
-                        break
-                    await rpc.notify("http_chunk", payload=chunk, stream_id=stream_id)
-                if rpc is not None and not rpc.closed:
-                    await rpc.notify("http_chunk", stream_id=stream_id, eof=True)
-            except httpx.TransportError:
-                if rpc is not None and not rpc.closed:
-                    await rpc.notify("http_chunk", stream_id=stream_id, error=True)
-            except asyncio.CancelledError:
-                raise
-            finally:
-                self._stream_tasks.pop(stream_id, None)
+        finally:
+            if close_now:
                 await run_shielded(response.aclose())
-
-        task = asyncio.create_task(pump())
-        self._stream_tasks[stream_id] = task
-        return (
-            {
-                "status": response.status_code,
-                "headers": resp_headers,
-                "stream": True,
-            },
-            b"",
-        )

@@ -92,7 +92,7 @@ class ElasticInterceptionPool(Interception):
         *,
         use_prime_lan: bool = False,
     ) -> None:
-        super().__init__(requires_tunnel=requires_tunnel)
+        super().__init__(requires_tunnel=requires_tunnel, uses_prime_lan=use_prime_lan)
         self.config = config or ElasticInterceptionPoolConfig()
         self.use_prime_lan = use_prime_lan
         self.multiplex = (
@@ -181,19 +181,24 @@ class ElasticInterceptionPool(Interception):
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._warm_task)
             self._warm_task = None
-        # Register under the lock so concurrent acquires see each other's load.
+        # Register under `_lock` so concurrent acquires see each other's load, then
+        # run any LAN control-plane I/O outside `_lock` so rollouts don't serialize.
         async with self._lock:
             server = await self._server()
+            model_secret, state_secret = server.register(session)
+        attached = False
+        try:
             if lan_network_id is not None and isinstance(
                 server, PrimeLanInterceptionServer
             ):
                 await server.attach_lan(lan_network_id)
-            model_secret, state_secret = server.register(session)
-        try:
+                attached = True
             yield server.base_url, model_secret, state_secret
         finally:
             server.unregister(model_secret, state_secret)
-            if lan_network_id is not None and isinstance(
-                server, PrimeLanInterceptionServer
+            if (
+                attached
+                and lan_network_id is not None
+                and isinstance(server, PrimeLanInterceptionServer)
             ):
                 await run_shielded(server.detach_lan(lan_network_id))

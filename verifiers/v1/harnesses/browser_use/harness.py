@@ -1,4 +1,6 @@
+import json
 import secrets
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -10,13 +12,53 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import Harness
-from verifiers.v1.harnesses.browser_use.remote import BrowserRemoteTools
 from verifiers.v1.harnesses.utils import mcp
 from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
 from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.types import ToolCall, ToolMessage
+
+
+@dataclass
+class _BrowserRemoteTools:
+    runtime: Runtime
+    program: list[str]
+    env: dict[str, str]
+
+    async def __call__(self, call: ToolCall) -> ToolMessage:
+        if call.name != "browser":
+            return ToolMessage(
+                tool_call_id=call.id,
+                name=call.name,
+                content=f"error: browser-use has no built-in tool {call.name!r}",
+            )
+        try:
+            arguments = json.loads(call.arguments or "{}")
+            if not isinstance(arguments, dict) or not isinstance(
+                arguments.get("code"), str
+            ):
+                raise TypeError("browser code must be a string")
+        except (json.JSONDecodeError, TypeError) as error:
+            content = f"error: {error}"
+        else:
+            code = arguments["code"]
+            if len(code.encode()) <= 65536 and "\x00" not in code:
+                result = await self.runtime.run(
+                    [*self.program, f"--execute-code={code}"], self.env
+                )
+            else:
+                script_file = self.runtime.temp_path(
+                    f"vf-browser-code-{call.id}.py", env=self.env
+                )
+                await self.runtime.write(script_file, code.encode())
+                result = await self.runtime.run(
+                    [*self.program, f"--execute-file={script_file}"], self.env
+                )
+            content = result.stdout + result.stderr
+        return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
+
 
 PROGRAM_SOURCE = bundle_program(
     (Path(__file__).resolve().parent / "program.py").read_text(), mcp
@@ -69,13 +111,14 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
         await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
-        program = await runtime.prepare_uv_script(PROGRAM_SOURCE, {})
-        state = f"/tmp/browser-session-{secrets.token_hex(16)}"
+        env = dict(self.config.resolved_env)
+        program = await runtime.prepare_uv_script(PROGRAM_SOURCE, env)
+        state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}", env=env)
         args = await self._browser_args(runtime, state)
 
         return RemoteToolsSpec(
-            BrowserRemoteTools,
-            {"program": [*program, *args]},
+            _BrowserRemoteTools,
+            {"program": [*program, *args], "env": env},
             native_tools=frozenset({"browser"}),
         )
 

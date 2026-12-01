@@ -13,9 +13,7 @@ from verifiers.v1.configs.harness import (
     skill_destination,
 )
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote import native_remote_tools
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -75,9 +73,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         if dialect in ("chat_completions", "anthropic_messages"):
             return drop_blank_text(message)
         return message
-
-    async def remote_tools(self, runtime: Runtime, data: TaskData) -> RemoteToolsSpec:
-        return native_remote_tools(runtime, "pi", self.config.disabled_tools)
 
     async def setup(self, runtime: Runtime) -> None:
         logger.debug(

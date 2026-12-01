@@ -10,13 +10,9 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote_runtime import (
-    REMOTE_TOOL_CLIENT_SOURCE,
-    prepare_remote_bridge,
-)
+from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
-from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
@@ -50,12 +46,12 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
             "# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE
         )
 
-    async def _prepare_runner(
-        self, runtime: Runtime, env: dict[str, str], *, label: str
-    ) -> list[str]:
+    async def _prepare_runner(self, runtime: Runtime) -> list[str]:
         source = self._source()
         if getattr(runtime, "type", self.config.id) not in ("docker", "prime"):
-            return await runtime.prepare_uv_script(source, env, activate=False)
+            return await runtime.prepare_uv_script(
+                source, self.config.resolved_env, activate=False
+            )
         ver_q = shlex.quote(self.config.version)
         dir_q = shlex.quote(STIRRUP_DIR)
         script_path = f"{STIRRUP_DIR}/program-{self.config.version}.py"
@@ -77,8 +73,8 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                     f'[ "$(cat {dir_q}/.version 2>/dev/null)" = {ver_q} ]'
                 ),
                 install=install,
-                env=env,
-                label=label,
+                env=self.config.resolved_env,
+                label="Stirrup",
             )
         script_key = f"stirrup-script:{script_path}"
         root_rt = runtime.with_user(None) if hasattr(runtime, "with_user") else runtime
@@ -89,13 +85,8 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 cache.installed.add(script_key)
         return [f"{STIRRUP_DIR}/venv/bin/python", "-P", "-u", script_path]
 
-    async def setup_execution(
-        self, runtime: Runtime, connection: ExecutionConnection
-    ) -> None:
-        await self._prepare_runner(connection.runtime, {}, label="Stirrup worker")
-
     async def setup(self, runtime: Runtime) -> None:
-        await self._prepare_runner(runtime, self.config.resolved_env, label="Stirrup")
+        await self._prepare_runner(runtime)
         await super().setup(runtime)
 
     async def prepare_acp(
@@ -118,12 +109,10 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
             path = f"{state_dir}/system-prompt.txt"
             await runtime.write(path, system_prompt.encode())
             system_prompt_args.append(f"--system-prompt-file={path}")
-        program = await self._prepare_runner(
-            runtime, self.config.resolved_env, label="Stirrup"
-        )
-        if runtime._execution_bridge is None:
-            raise HarnessError("Stirrup requires an execution bridge")
+        program = await self._prepare_runner(runtime)
         bridge = runtime._execution_bridge
+        if bridge is None:
+            raise HarnessError("Stirrup requires an execution bridge")
         cwd = bridge.runtime.info.workdir
         created = await runtime.run(["mkdir", "-p", "--", cwd], {})
         if created.exit_code:
@@ -131,28 +120,9 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 "could not prepare the Stirrup supervisor working directory"
             )
         await self.install_skills(runtime, skills_dir, mirror_to=bridge.runtime)
-        worker_program = await self._prepare_runner(
-            bridge.runtime, {}, label="Stirrup worker"
+        gate_url = (
+            tool_interception_url or f"{endpoint.removesuffix('/v1').rstrip('/')}/tool"
         )
-        worker = f"stirrup-{trace.id}"
-        bridge.register(
-            worker,
-            [
-                *worker_program,
-                "--execution-worker",
-                f"--skills-dir={skills_dir}",
-                "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-            ],
-            {},
-        )
-        root = endpoint.removesuffix("/v1").rstrip("/")
-        command = await prepare_remote_bridge(
-            runtime, f"{root}/execution", secret, worker
-        )
-        remote_args = [
-            "--execution-command=" + json.dumps(command),
-            f"--tool-interception-url={root}/tool",
-        ]
         return ACPConfig(
             env=self.config.resolved_env,
             cwd=cwd,
@@ -166,7 +136,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--skills-dir={skills_dir}",
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-                *remote_args,
+                f"--tool-interception-url={gate_url}",
                 *system_prompt_args,
             ],
             prompt=prompt,

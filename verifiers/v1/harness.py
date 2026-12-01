@@ -174,6 +174,14 @@ class Harness(ABC, Generic[ConfigT]):
     ) -> RemoteToolsSpec | None:
         """Prepare an adapter to run in A against B. Native workers return None and register
         their workspace commands with the connection in setup_execution()."""
+        from verifiers.v1.harnesses.utils.remote import (
+            _NATIVE_NAMES,
+            native_remote_tools,
+        )
+
+        key = (self.HARNESS_TARGET or "").replace("-", "_")
+        if key in _NATIVE_NAMES:
+            return native_remote_tools(runtime, key, self.config.disabled_tools)
         return None
 
     def can_gate_tool(self, call: ToolCall) -> bool:
@@ -198,15 +206,20 @@ class Harness(ABC, Generic[ConfigT]):
         Runtime roots are copied in place (or bridged from the workspace);
         host skill folders are uploaded."""
         copy_script = (
-            '[ -d "$1" ] || exit 0; mkdir -p -- "$2" && '
-            "cd -- \"$1\" && find . -type f -print0 | while IFS= read -r -d '' f; do "
-            'mkdir -p -- "$2/$(dirname -- "$f")" && cp -p -- "$f" "$2/$f"; '
+            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
+            'mkdir -p -- "$2" && '
+            'src=$(CDPATH= cd -- "$1" && pwd -P) && '
+            'dst=$(CDPATH= cd -- "$2" && pwd -P) && '
+            '[ "$src" != "$dst" ] || exit 0; '
+            'case "$dst" in "$src"/*) echo "skill destination $dst is inside source $src" >&2; exit 1;; esac; '
+            'cd -- "$src" && find . -type f | while IFS= read -r f; do '
+            'd="$dst/$(dirname -- "$f")"; mkdir -p -- "$d" && cp -p -- "$f" "$dst/$f"; '
             "done"
         )
 
         async def copy_in_place(rt: Runtime, src: str, dst: str) -> None:
             copied = await rt.run(
-                ["bash", "-e", "-c", copy_script, "vf-skills", src, dst], {}
+                ["sh", "-e", "-c", copy_script, "vf-skills", src, dst], {}
             )
             if copied.exit_code:
                 raise RuntimeError(
@@ -222,14 +235,15 @@ class Harness(ABC, Generic[ConfigT]):
                     continue
                 archived = await bridge.runtime.run(
                     [
-                        "bash",
+                        "sh",
                         "-e",
                         "-c",
                         (
-                            '[ -d "$1" ] || exit 0; cd -- "$1" && '
-                            "find . -type f -print0 | while IFS= read -r -d '' f; do "
+                            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
+                            'cd -- "$1" && '
+                            "find . -type f | while IFS= read -r f; do "
                             'mode=0; [ -x "$f" ] && mode=1; '
-                            'printf "%s\\0%s\\0%s\\0" "${f#./}" "$mode" "$(base64 < "$f" | tr -d "\\n")"; '
+                            'printf "%s\\n%s\\n%s\\n" "${f#./}" "$mode" "$(base64 < "$f" | tr -d "\\r\\n")"; '
                             "done"
                         ),
                         "vf-skills",
@@ -244,9 +258,9 @@ class Harness(ABC, Generic[ConfigT]):
                 uploads = []
                 executables = []
                 if archived.stdout:
-                    parts = archived.stdout.split("\0")
-                    for i in range(0, len(parts) - 1, 3):
-                        rel, mode, b64 = parts[i], parts[i + 1], parts[i + 2]
+                    lines = archived.stdout.splitlines()
+                    for i in range(0, len(lines) - 2, 3):
+                        rel, mode, b64 = lines[i], lines[i + 1], lines[i + 2]
                         target = f"{target_dir}/{rel}"
                         uploads.append((target, base64.b64decode(b64)))
                         if mode == "1":
@@ -319,13 +333,10 @@ class Harness(ABC, Generic[ConfigT]):
         mcp_urls: dict[str, str],
         data: TaskData,
         tool_interception_url: str | None = None,
+        *,
+        restoring: bool = False,
     ) -> HarnessSession:
-        """Create the rollout-scoped handle that drives this harness.
-
-        The default adapts the existing launch/resume contract. Stateful harness
-        transports override this factory so one handle can own their live process,
-        connection, or native session for the rollout's full interaction.
-        """
+        """Create the rollout-scoped handle that drives this harness."""
         return HarnessSession(
             self,
             ctx,

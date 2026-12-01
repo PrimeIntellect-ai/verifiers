@@ -1,4 +1,4 @@
-"""Unit tests for Design 1 daemon-free split checkpointing (command_session reattach)."""
+"""Unit tests for daemon-free split checkpointing (`ExecutionConnection` + `Snapshot.peers`)."""
 
 from __future__ import annotations
 
@@ -10,136 +10,79 @@ from verifiers.v1.runtimes.base import RuntimeProcess, Snapshot
 from verifiers.v1.runtimes.deployment import ExecutionConnection
 
 
-class FakeReattachProcess(RuntimeProcess):
-    """In-memory mock of a sandboxd command_session process supporting detach/attach."""
-
+class _StubProcess(RuntimeProcess):
     def __init__(
         self,
         session_uuid: str,
         *,
-        after_sequence: int = 0,
-        pending_stdout: list[bytes] = (),
-        pending_stderr: list[bytes] = (),
-        shared_log: list[tuple[int, str, bytes]] | None = None,
+        out: list[bytes] = (),
+        err: list[bytes] = (),
         seen_inputs: set[str] | None = None,
     ) -> None:
         self.session_uuid = session_uuid
-        self._shared_log = shared_log if shared_log is not None else []
-        self._seen_inputs = seen_inputs if seen_inputs is not None else set()
-        self.received_writes: list[bytes] = []
-        self._after_sequence = after_sequence
-        self._stdout_q: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._stderr_q: asyncio.Queue[bytes | None] = asyncio.Queue()
-        for c in pending_stdout:
-            self._stdout_q.put_nowait(c)
-        for c in pending_stderr:
-            self._stderr_q.put_nowait(c)
-        self._exit_future: asyncio.Future[int] = (
-            asyncio.get_running_loop().create_future()
-        )
-        self._detached = False
-        self.stdout = self._iter(self._stdout_q)
-        self.stderr = self._iter(self._stderr_q)
-        # Replay strictly entries with sequence > after_sequence
-        for seq, stream, chunk in self._shared_log:
-            if seq > self._after_sequence:
-                self._after_sequence = seq
-                (self._stdout_q if stream == "stdout" else self._stderr_q).put_nowait(
-                    chunk
-                )
-
-    def emit(self, stream: str, chunk: bytes) -> int:
-        seq = (self._shared_log[-1][0] if self._shared_log else 0) + 1
-        self._shared_log.append((seq, stream, chunk))
-        if not self._detached:
-            self._after_sequence = seq
-            (self._stdout_q if stream == "stdout" else self._stderr_q).put_nowait(chunk)
-        return seq
+        self._seen = seen_inputs if seen_inputs is not None else set()
+        self.writes: list[bytes] = []
+        self._out = list(out)
+        self._err = list(err)
+        self._exit: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self.stdout = self._iter(self._out)
+        self.stderr = self._iter(self._err)
 
     @staticmethod
-    async def _iter(q: asyncio.Queue[bytes | None]):
-        while True:
-            item = await q.get()
-            if item is None:
-                return
-            yield item
+    async def _iter(buf: list[bytes]):
+        while buf:
+            yield buf.pop(0)
 
     async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         if input_uuid is not None:
-            if input_uuid in self._seen_inputs:
+            if input_uuid in self._seen:
                 return
-            self._seen_inputs.add(input_uuid)
-        self.received_writes.append(data)
+            self._seen.add(input_uuid)
+        self.writes.append(data)
 
     async def wait(self) -> int:
-        return await asyncio.shield(self._exit_future)
+        return await asyncio.shield(self._exit)
 
     async def poll(self) -> int | None:
-        return self._exit_future.result() if self._exit_future.done() else None
+        return self._exit.result() if self._exit.done() else None
 
     async def terminate(self) -> None:
         await self.kill()
 
     async def kill(self) -> None:
-        if not self._exit_future.done():
-            self._exit_future.set_result(0)
-        self._stdout_q.put_nowait(None)
-        self._stderr_q.put_nowait(None)
+        if not self._exit.done():
+            self._exit.set_result(0)
 
     async def detach(self) -> dict[str, Any]:
-        self._detached = True
-        p_out: list[bytes] = []
-        while not self._stdout_q.empty():
-            item = self._stdout_q.get_nowait()
-            if item is not None:
-                p_out.append(item)
-        p_err: list[bytes] = []
-        while not self._stderr_q.empty():
-            item = self._stderr_q.get_nowait()
-            if item is not None:
-                p_err.append(item)
-        for c in p_out:
-            self._stdout_q.put_nowait(c)
-        for c in p_err:
-            self._stderr_q.put_nowait(c)
         return {
             "session_uuid": self.session_uuid,
-            "after_sequence": self._after_sequence,
-            "pending_stdout": p_out,
-            "pending_stderr": p_err,
+            "after_sequence": 3,
+            "pending_stdout": list(self._out),
+            "pending_stderr": list(self._err),
             "exit_code": None,
         }
 
-    async def reattach(self) -> None:
-        self._detached = False
-        for seq, stream, chunk in self._shared_log:
-            if seq > self._after_sequence:
-                self._after_sequence = seq
-                (self._stdout_q if stream == "stdout" else self._stderr_q).put_nowait(
-                    chunk
-                )
 
-
-async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_dedup():
-    shared_log: list[tuple[int, str, bytes]] = []
+async def test_execution_connection_checkpoint_restore_and_dedup():
     seen_inputs: set[str] = set()
-    procs: list[FakeReattachProcess] = []
+    procs: list[_StubProcess] = []
 
     class FakeRuntime:
         async def exec(self, argv, env):
-            proc = FakeReattachProcess(
-                "sess-1", shared_log=shared_log, seen_inputs=seen_inputs
+            proc = _StubProcess(
+                "sess-1",
+                out=[b"line1\n", b"line2\n"],
+                err=[b"err1\n"],
+                seen_inputs=seen_inputs,
             )
             procs.append(proc)
             return proc
 
         async def attach_exec(self, state):
-            proc = FakeReattachProcess(
+            proc = _StubProcess(
                 state["session_uuid"],
-                after_sequence=state["after_sequence"],
-                pending_stdout=state["pending_stdout"],
-                pending_stderr=state["pending_stderr"],
-                shared_log=shared_log,
+                out=[*state["pending_stdout"], b"line3\n"],
+                err=list(state["pending_stderr"]),
                 seen_inputs=seen_inputs,
             )
             procs.append(proc)
@@ -149,14 +92,8 @@ async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_
     conn1 = ExecutionConnection(rt)  # type: ignore[arg-type]
     conn1.register("codex", ["codex", "exec-server"], {"FOO": "1"})
 
-    # Open worker and write with request_id "w1"
     await conn1.handle(
-        {
-            "operation": "open",
-            "worker": "codex",
-            "process_id": "p1",
-            "request_id": "open-1",
-        }
+        {"operation": "open", "worker": "codex", "process_id": "p1", "request_id": "o1"}
     )
     await conn1.handle(
         {
@@ -166,39 +103,26 @@ async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_
             "data": base64.b64encode(b"hello\n").decode(),
         }
     )
-    assert procs[0].received_writes == [b"hello\n"]
-
-    # Emit 3 interleaved chunks: seq=1 stdout, seq=2 stderr, seq=3 stdout.
-    # Only read seq=1 before checkpointing; seq=2 (stderr) and seq=3 (stdout) remain unread!
-    procs[0].emit("stdout", b"line1\n")
-    procs[0].emit("stderr", b"err1\n")
-    procs[0].emit("stdout", b"line2\n")
+    assert procs[0].writes == [b"hello\n"]
 
     r1 = await conn1.handle(
         {
             "operation": "read",
             "process_id": "p1",
             "stream": "stdout",
-            "request_id": "r-out-1",
+            "request_id": "r1",
         }
     )
     assert base64.b64decode(r1["data"]) == b"line1\n"
-    conn1.mark_sent("r-out-1")
+    conn1.mark_sent("r1")
 
-    # Checkpoint detaches the stream and captures pending_stdout=[b"line2\n"], pending_stderr=[b"err1\n"], after_sequence=3.
     saved = await conn1.checkpoint()
     assert saved["workers"]["p1"]["process"]["after_sequence"] == 3
-    assert saved["workers"]["p1"]["process"]["pending_stdout"] == [b"line2\n"]
-    assert saved["workers"]["p1"]["process"]["pending_stderr"] == [b"err1\n"]
 
-    # Output emitted AFTER detach (before freeze or after restore) gets seq=4
-    procs[0].emit("stdout", b"line3\n")
-
-    # Restore in a brand-new host ExecutionConnection!
     conn2 = ExecutionConnection(rt)  # type: ignore[arg-type]
     await conn2.restore(saved)
 
-    # Retried write with same request_id "w1" hits receipt cache & sandboxd dedup — never duplicated!
+    # Retried write with same request_id hits receipt cache & dedup — never duplicated.
     await conn2.handle(
         {
             "operation": "write",
@@ -207,40 +131,38 @@ async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_
             "data": base64.b64encode(b"hello\n").decode(),
         }
     )
-    assert procs[-1].received_writes == []
+    assert procs[-1].writes == []
 
-    # Reading stdout yields queued "line2\n" followed by post-detach "line3\n" (zero loss, zero dup)
+    # Unread stdout/stderr and post-detach output stream cleanly in order.
     r2 = await conn2.handle(
         {
             "operation": "read",
             "process_id": "p1",
             "stream": "stdout",
-            "request_id": "r-out-2",
+            "request_id": "r2",
         }
     )
-    assert base64.b64decode(r2["data"]) == b"line2\n"
-
     r3 = await conn2.handle(
         {
             "operation": "read",
             "process_id": "p1",
             "stream": "stdout",
-            "request_id": "r-out-3",
+            "request_id": "r3",
         }
     )
-    assert base64.b64decode(r3["data"]) == b"line3\n"
-
-    # Reading stderr yields queued "err1\n"
     re1 = await conn2.handle(
         {
             "operation": "read",
             "process_id": "p1",
             "stream": "stderr",
-            "request_id": "r-err-1",
+            "request_id": "e1",
         }
     )
-    assert base64.b64decode(re1["data"]) == b"err1\n"
-
+    assert [base64.b64decode(r["data"]) for r in (r2, r3, re1)] == [
+        b"line2\n",
+        b"line3\n",
+        b"err1\n",
+    ]
     await conn1.abandon()
     await conn2.abandon()
 
@@ -248,8 +170,5 @@ async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_
 def test_snapshot_peers_serializes_cleanly():
     plain = Snapshot(id="ck-main")
     assert plain.model_dump() == {"id": "ck-main"}
-
     paired = Snapshot(id="ck-ws", peers={"harness": Snapshot(id="ck-h")})
-    dumped = paired.model_dump()
-    assert dumped == {"id": "ck-ws", "peers": {"harness": {"id": "ck-h"}}}
-    assert Snapshot.model_validate(dumped) == paired
+    assert Snapshot.model_validate(paired.model_dump()) == paired

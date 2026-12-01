@@ -136,36 +136,33 @@ async def launch_chat_program(
             initial = [{"role": "user", "content": prompt}] if prompt else []
         else:
             initial = [message_to_wire(message) for message in prompt or []]
-        prep_tasks = [
-            runtime.prepare_uv_script(source, config.resolved_env, activate=activate)
+        to_stage = [
+            (
+                "--system-prompt-file",
+                "system-prompt.txt",
+                system_prompt,
+            )
+            if system_prompt
+            else None,
+            (
+                "--initial-messages-file",
+                "initial-messages.json",
+                json.dumps(initial),
+            )
+            if initial
+            else None,
         ]
-        if system_prompt:
-            prep_tasks.append(
-                stage_text(
-                    runtime, trace, "system-prompt.txt", system_prompt, env=process_env
-                )
-            )
-        if initial:
-            prep_tasks.append(
-                stage_text(
-                    runtime,
-                    trace,
-                    "initial-messages.json",
-                    json.dumps(initial),
-                    env=process_env,
-                )
-            )
-        program, *staged_paths = await asyncio.gather(*prep_tasks)
-        idx = 0
-        if system_prompt:
-            path = staged_paths[idx]
-            idx += 1
+        staged_specs = [spec for spec in to_stage if spec is not None]
+        program, *staged_paths = await asyncio.gather(
+            runtime.prepare_uv_script(source, config.resolved_env, activate=activate),
+            *(
+                stage_text(runtime, trace, filename, text, env=process_env)
+                for _, filename, text in staged_specs
+            ),
+        )
+        for (flag, _, _), path in zip(staged_specs, staged_paths, strict=True):
             prompt_files.append(path)
-            args.append(f"--system-prompt-file={path}")
-        if initial:
-            path = staged_paths[idx]
-            prompt_files.append(path)
-            args.append(f"--initial-messages-file={path}")
+            args.append(f"{flag}={path}")
         return await runtime.run(
             [*program, *args], process_env, program=current_program.get()
         )

@@ -299,10 +299,8 @@ async def run_chat_loop(
                 # Valid JSON can still be a non-object (`[]`, `42`, `null`).
                 if not isinstance(tool_args, dict):
                     content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
-                elif name in dispatch:
-                    content = await call_mcp(servers, dispatch, name, tool_args)
                 else:
-                    content = f"error: unknown tool {name!r}"
+                    content = await call_mcp(servers, dispatch, name, tool_args)
             tool_message["content"] = content
             # Results are rewritten at the model boundary, not here.
             tool_message = bound_tool_message(tool_message)

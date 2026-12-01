@@ -3,19 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import shlex
 
 from verifiers.v1.runtimes import Runtime
 
+_MAX_OUTPUT_BYTES = 100_000
 
-async def search(runtime: Runtime, cwd: str, args: dict) -> str:
+
+async def _has_rg(runtime: Runtime) -> bool:
+    cache = getattr(getattr(runtime, "backend", None), "cache", None)
+    if cache is not None:
+        if "search:rg" in cache.installed:
+            return True
+        if "search:no-rg" in cache.installed:
+            return False
+    res = await runtime.run(["sh", "-c", "command -v rg >/dev/null 2>&1"], {})
+    found = res.exit_code == 0
+    if cache is not None:
+        cache.installed.add("search:rg" if found else "search:no-rg")
+    return found
+
+
+def _build_rg_args(args: dict, target: str, before: int, after: int) -> list[str]:
     mode = args["output_mode"]
-    target = "./-" if args["path"] == "-" else args["path"]
-    before, after = (
-        max(args["before"], args["context"]),
-        max(args["after"], args["context"]),
-    )
-
-    rg_args = [
+    cmd = [
+        "rg",
         "--no-config",
         "--no-messages",
         "--no-ignore",
@@ -28,89 +41,108 @@ async def search(runtime: Runtime, cwd: str, args: dict) -> str:
         "!**/.git/**",
     ]
     if args["glob"]:
-        rg_args.extend(["--glob", args["glob"]])
+        cmd.extend(["--glob", args["glob"]])
     if args["ignore_case"]:
-        rg_args.append("--ignore-case")
+        cmd.append("--ignore-case")
     if args["literal"]:
-        rg_args.append("--fixed-strings")
+        cmd.append("--fixed-strings")
     if args["multiline"]:
-        rg_args.extend(["--multiline", "--multiline-dotall"])
+        cmd.extend(["--multiline", "--multiline-dotall"])
     if mode == "files_with_matches":
-        rg_args.append("--files-with-matches")
+        cmd.append("--files-with-matches")
     elif mode in {"count", "count_matches"}:
-        rg_args.extend(["--count-matches", "--with-filename"])
+        cmd.extend(["--count-matches", "--with-filename"])
     else:
-        rg_args.extend(["--line-number", "--with-filename", "--no-heading"])
+        cmd.extend(["--line-number", "--with-filename", "--no-heading"])
         if before:
-            rg_args.extend(["-B", str(before)])
+            cmd.extend(["-B", str(before)])
         if after:
-            rg_args.extend(["-A", str(after)])
-    rg_args.extend(["-e", args["pattern"], "--", target])
+            cmd.extend(["-A", str(after)])
+    cmd.extend(["-e", args["pattern"], "--", target])
+    return cmd
 
-    grep_args = ["-r", "-I", "--exclude-dir=.git"]
+
+def _build_grep_args(args: dict, target: str, before: int, after: int) -> list[str]:
+    mode = args["output_mode"]
+    cmd = ["grep", "-r", "-I", "--exclude-dir=.git"]
     if args["glob"]:
-        grep_args.append(f"--include={args['glob']}")
+        # GNU grep `--include` only matches basenames; strip leading path globs.
+        glob_pat = args["glob"].rsplit("/", 1)[-1]
+        if glob_pat:
+            cmd.append(f"--include={glob_pat}")
     if args["ignore_case"]:
-        grep_args.append("-i")
-    grep_args.append("-F" if args["literal"] else "-E")
+        cmd.append("-i")
+    cmd.append("-F" if args["literal"] else "-E")
     if mode == "files_with_matches":
-        grep_args.append("-l")
+        cmd.append("-l")
     elif mode in {"count", "count_matches"}:
-        grep_args.extend(["-c", "-H"])
+        cmd.extend(["-c", "-H"])
     else:
-        grep_args.extend(["-n", "-H"])
+        cmd.extend(["-n", "-H"])
         if before:
-            grep_args.extend(["-B", str(before)])
+            cmd.extend(["-B", str(before)])
         if after:
-            grep_args.extend(["-A", str(after)])
-    grep_args.extend(["-e", args["pattern"], "--", target])
+            cmd.extend(["-A", str(after)])
+    cmd.extend(["-e", args["pattern"], "--", target])
+    return cmd
 
-    script = (
-        'CDPATH= cd -- "$1" || exit 1; shift; n=$1; shift; '
-        "if command -v rg >/dev/null 2>&1; then "
-        "total=$#; keep=$n; "
-        'while [ "$total" -gt "$keep" ]; do '
-        '  i=1; for a in "$@"; do [ "$i" -eq 1 ] && set --; [ "$i" -lt "$total" ] && set -- "$@" "$a"; i=$((i+1)); done; '
-        "  total=$((total-1)); "
-        "done; "
-        'exec rg "$@"; '
-        "else "
-        'shift "$n"; exec grep "$@"; '
-        "fi"
+
+async def search(runtime: Runtime, cwd: str, args: dict) -> str:
+    mode = args["output_mode"]
+    target = "./-" if args["path"] == "-" else args["path"]
+    before, after = (
+        max(args["before"], args["context"]),
+        max(args["after"], args["context"]),
     )
+    use_rg = await _has_rg(runtime)
+    cmd = (
+        _build_rg_args(args, target, before, after)
+        if use_rg
+        else _build_grep_args(args, target, before, after)
+    )
+    script = f'CDPATH= cd -- "$1" || exit 1; exec {shlex.join(cmd)}'
+    # Stream stdout and stop early once output exceeds cap so huge workspaces
+    # never buffer megabytes into the evaluator.
+    process = await runtime.exec(["sh", "-c", script, "search", cwd or "."], {})
+    out_chunks = bytearray()
+    err_chunks = bytearray()
+    cap = _MAX_OUTPUT_BYTES * 2 if args["offset"] else _MAX_OUTPUT_BYTES + 1024
+    capped = False
+
+    async def drain_stdout() -> None:
+        nonlocal capped
+        async for chunk in process.stdout:
+            out_chunks.extend(chunk)
+            if len(out_chunks) >= cap:
+                capped = True
+                with contextlib.suppress(Exception):
+                    await process.kill()
+                return
+
+    async def drain_stderr() -> None:
+        async for chunk in process.stderr:
+            if len(err_chunks) < 4096:
+                err_chunks.extend(chunk)
+
     try:
         async with asyncio.timeout(60):
-            res = await runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    script,
-                    "search",
-                    cwd or ".",
-                    str(len(rg_args)),
-                    *rg_args,
-                    *grep_args,
-                ],
-                {},
-            )
+            await asyncio.gather(drain_stdout(), drain_stderr())
+            exit_code = await process.wait()
     except TimeoutError as error:
+        with contextlib.suppress(Exception):
+            await process.kill()
         raise ValueError("workspace search timed out after 60s") from error
-    if res.exit_code not in (0, 1):
-        reason = res.stderr.strip()[-1000:]
-        if res.exit_code != 2 or reason:
-            raise ValueError(reason or f"search exited with status {res.exit_code}")
-    lines = res.stdout.splitlines()
+
+    if not capped and exit_code not in (0, 1):
+        reason = err_chunks.decode(errors="replace").strip()[-1000:]
+        if exit_code != 2 or reason:
+            raise ValueError(reason or f"search exited with status {exit_code}")
+
+    lines = out_chunks.decode(errors="replace").splitlines()
     if mode in {"count", "count_matches"}:
-        # grep -c prints `file:0` for non-matching files; drop zeros to match rg.
         lines = [line for line in lines if not line.endswith(":0")]
     if args["offset"]:
         lines = lines[args["offset"] :]
     if args["limit"]:
         lines = lines[: args["limit"]]
-    out, size = [], 0
-    for line in lines:
-        size += len(line) + 1
-        if size > 100000:
-            break
-        out.append(line)
-    return "\n".join(out)
+    return "\n".join(lines)

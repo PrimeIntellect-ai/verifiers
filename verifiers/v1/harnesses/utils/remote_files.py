@@ -13,26 +13,30 @@ MAX_FILE_BYTES = 16 * 1024 * 1024
 TRUNCATED = "\n[Output truncated; narrow the query or read a smaller range]"
 
 
-async def run_shell(
-    runtime: Runtime, command: str, env: dict[str, str], *, shell: str = "bash"
+async def _exec_with_stdin(
+    runtime: Runtime, argv: list[str], env: dict[str, str], data: bytes
 ):
-    """Run a shell command, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
-    if len(command.encode()) <= 65536:
-        return await runtime.run([shell, "-c", command], env)
-    process = await runtime.exec([shell, "-s"], env)
+    process = await runtime.exec(argv, env)
     drain = asyncio.create_task(collect_process(process))
     try:
-        data = command.encode()
         for offset in range(0, len(data), 65536):
             await process.write(data[offset : offset + 65536])
-        if not data.endswith(b"\n"):
-            await process.write(b"\n")
-        await process.write(b"\nexit $?\n")
         return await drain
     finally:
         if not drain.done():
             drain.cancel()
             await asyncio.gather(drain, return_exceptions=True)
+
+
+async def run_shell(
+    runtime: Runtime, command: str, env: dict[str, str], *, shell: str = "bash"
+):
+    """Run a shell command, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    data = command.encode()
+    if len(data) <= 65536:
+        return await runtime.run([shell, "-c", command], env)
+    payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
+    return await _exec_with_stdin(runtime, [shell, "-s"], env, payload)
 
 
 async def _command(runtime, *argv):
@@ -46,26 +50,17 @@ async def _command(runtime, *argv):
 
 async def read_text(runtime, path, *, normalize=False):
     data = await runtime.read(str(path), max_bytes=MAX_FILE_BYTES)
-    text = data.decode()
+    text = data.decode(errors="replace")
     return text.replace("\r\n", "\n").replace("\r", "\n") if normalize else text
 
 
 async def _append(runtime, path, data):
     script = 'mkdir -p -- "$(dirname -- "$1")" && head -c "$2" >> "$1"'
-    process = await runtime.exec(
-        ["sh", "-c", script, "append", str(path), str(len(data))], {}
+    result = await _exec_with_stdin(
+        runtime, ["sh", "-c", script, "append", str(path), str(len(data))], {}, data
     )
-    drain = asyncio.create_task(collect_process(process))
-    try:
-        for offset in range(0, len(data), 65536):
-            await process.write(data[offset : offset + 65536])
-        result = await drain
-        if result.exit_code:
-            raise ValueError(result.stderr.strip())
-    finally:
-        if not drain.done():
-            drain.cancel()
-            await asyncio.gather(drain, return_exceptions=True)
+    if result.exit_code:
+        raise ValueError(result.stderr.strip())
 
 
 async def _names(runtime, script, *args):
@@ -110,7 +105,7 @@ async def _glob(runtime, cwd, pattern):
             and matches(path[1:], index + 1)
         )
 
-    script = 'cd -- "$1" || exit 0; [[ -d $2 ]] || exit 0; find -L "$2" "${@:3}" -type f -print0'
+    script = 'cd -- "$1" || exit 0; [[ -d $2 ]] || exit 0; find -L "$2" "${@:3}" -type f -print0 2>/dev/null || true'
     depth = [] if "**" in patterns else ["-maxdepth", str(len(patterns))]
     root = str(prefix) if prefix.is_absolute() else "./" + str(prefix)
     names = await _names(runtime, script, cwd, root, *depth)

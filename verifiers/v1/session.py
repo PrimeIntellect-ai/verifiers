@@ -416,12 +416,6 @@ class RolloutSession:
     """Wire dialect of each issuing node, used when its harness asks the tool gate."""
     tool_issuers: dict[tuple[str, str], set[int]] = field(default_factory=dict)
     """Sampled nodes that issued a call ID under a replay-equivalent prefix."""
-    tool_call_replays: dict[tuple[str, str], list[tuple[object, ToolCall]]] = field(
-        default_factory=dict
-    )
-    """Native argument forms observed at the gate, scoped to their conversation prefix.
-    Remote adapters execute the sampled call; replay must retain that call too."""
-    _tool_prefixes: dict[int, list[str]] = field(default_factory=dict)
     prepared_users: Counter[str] = field(default_factory=Counter)
     prepared_rewrites: list[tuple[int, InterceptRecord]] = field(default_factory=list)
     """`(user_slot, record)` pairs from `prepare_users` awaiting their prompt commit."""
@@ -525,6 +519,16 @@ class RolloutSession:
                 # One that still waits for the box, or that may be on its way.
                 and (not request.sent or now - request.completed_at <= REPLAY_SECONDS)
             },
+            "tool_receipts": [
+                (
+                    leaf,
+                    call_id,
+                    call.model_dump(mode="json"),
+                    task.result(),
+                )
+                for (leaf, call_id), (call, task) in self._tool_receipts.items()
+                if task.done() and not task.cancelled() and task.exception() is None
+            ],
         }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -558,6 +562,13 @@ class RolloutSession:
                 response=ReplayResponse(status, body, content_type),
                 completed_at=now,
             )
+        for leaf, call_id, call_data, decision in data.get("tool_receipts", ()):
+            fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+            fut.set_result(decision)
+            self._tool_receipts[(leaf, call_id)] = (
+                ToolCall.model_validate(call_data),
+                fut,  # type: ignore[arg-type]
+            )
 
     @property
     def ctx(self) -> ModelContext:
@@ -576,49 +587,18 @@ class RolloutSession:
     def stopped(self) -> bool:
         return self.trace.stop_condition is not None
 
-    def _prefix_hash(self, messages: Sequence, dialect: DialectName | None) -> str:
-        digest = hashlib.blake2b(digest_size=16)
-        for message in messages:
-            digest.update(
-                graph.replay_message_hash(self.trace, message, dialect).encode()
-            )
-        return digest.hexdigest()
-
-    def _tool_messages(
+    def tool_result_keys(
         self,
         request: Request,
         dialect: DialectName | None = None,
         known_path: Sequence[int] | Mapping[int, int] = (),
-    ) -> Iterator[tuple[int, Message, ToolResultKey | None]]:
-        """Use the sampled node and call ID for a model-issued tool, restoring any
-        native argument normalization observed at the split gate. A harness-supplied
+    ) -> dict[int, ToolResultKey]:
+        """Use the sampled node and call ID for a model-issued tool. A harness-supplied
         call outside the sampled graph uses its conversation prefix instead."""
         prefix = hashlib.blake2b(digest_size=16)
         calls: dict[str, ToolResultKey] = {}
+        keys: dict[int, ToolResultKey] = {}
         for position, message in enumerate(request.messages):
-            if (
-                isinstance(message, AssistantMessage)
-                and message.tool_calls
-                and self.tool_call_replays
-            ):
-                p_hex = prefix.hexdigest()
-                restored = []
-                for call in message.tool_calls:
-                    aliases = self.tool_call_replays.get((p_hex, call.id), ())
-                    restored.append(
-                        next(
-                            (
-                                original
-                                for arguments, original in aliases
-                                if original.name == call.name
-                                and same_arguments(call, arguments)
-                            ),
-                            call,
-                        )
-                    )
-                if restored != message.tool_calls:
-                    message = message.model_copy(update={"tool_calls": restored})
-            key: ToolResultKey | None = None
             if isinstance(message, ToolMessage) and message.tool_call_id in calls:
                 key = calls[message.tool_call_id]
                 issuer, call_id = key
@@ -631,14 +611,10 @@ class RolloutSession:
                             f"Ambiguous issuing turn for tool call {call_id!r}"
                         )
                     key = (next(iter(issuers)), call_id)
-            yield position, message, key
-            canonical = (
-                self.pinned_tool_results.get(key, message)
-                if key is not None
-                else message
-            )
+                keys[position] = key
+                message = self.pinned_tool_results.get(key, message)
             prefix.update(
-                graph.replay_message_hash(self.trace, canonical, dialect).encode()
+                graph.replay_message_hash(self.trace, message, dialect).encode()
             )
             if isinstance(message, AssistantMessage) and message.tool_calls:
                 prefix_hash = prefix.hexdigest()
@@ -655,18 +631,7 @@ class RolloutSession:
                         calls[call.id] = (issuer_node, call.id)
                     else:
                         calls[call.id] = (prefix_hash, call.id)
-
-    def tool_result_keys(
-        self,
-        request: Request,
-        dialect: DialectName | None = None,
-        known_path: Sequence[int] | Mapping[int, int] = (),
-    ) -> dict[int, ToolResultKey]:
-        return {
-            position: key
-            for position, _, key in self._tool_messages(request, dialect, known_path)
-            if key is not None
-        }
+        return keys
 
     def pin_tool_results(
         self,
@@ -677,24 +642,23 @@ class RolloutSession:
         """Re-impose the pinned results on the harness's request. A result for a blocked call
         the harness never gated means the call ran anyway: the transcript would no longer
         describe the sandbox, so that fails the rollout instead of being papered over."""
-        if not self.pinned_tool_results and not self.tool_call_replays:
+        if not self.pinned_tool_results:
             return request
         messages = list(request.messages)
         changed = False
-        for position, message, key in self._tool_messages(request, dialect, known_path):
-            pinned = self.pinned_tool_results.get(key) if key is not None else None
-            if (
-                key is not None
-                and pinned is not None
-                and self.tool_decisions.get(key) is not None
-                and key not in self.gated_tools
-            ):
+        for position, key in self.tool_result_keys(
+            request, dialect, known_path
+        ).items():
+            pinned = self.pinned_tool_results.get(key)
+            if pinned is None:
+                continue
+            if self.tool_decisions.get(key) is not None and key not in self.gated_tools:
                 raise HarnessError(
                     f"tool call {key[1]!r} executed although the policy "
                     "blocked it: the harness never consulted the tool gate"
                 )
-            messages[position] = pinned if pinned is not None else message
-            changed |= messages[position] is not request.messages[position]
+            messages[position] = pinned
+            changed = True
         return request.model_copy(update={"messages": messages}) if changed else request
 
     async def _rewrite_boundary(
@@ -1053,6 +1017,8 @@ class RolloutSession:
             self.request_interceptors or self.request_stops or self.remote_tool_handler
         ) or not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
             return None
+        if self.remote_tool_handler is not None and not self.gates_tools:
+            raise HarnessError("split tool execution requires a harness tool gate")
         known_path = graph.path_node_ids(self.trace, node)
         branch = [self.trace.nodes[i].message for i in known_path]
         tools = self.trace.nodes[known_path[0]].tools
@@ -1061,15 +1027,15 @@ class RolloutSession:
         histories = [branch]
         if harness_history is not None and harness_history != branch[:-1]:
             histories.append([*harness_history, assistant])
-        alias_prefixes: list[str] = []
         for history in histories:
-            before_assistant = self._prefix_hash(history[:-1], dialect)
-            if before_assistant not in alias_prefixes:
-                alias_prefixes.append(before_assistant)
-            prefix_hash = self._prefix_hash(history, dialect)
+            prefix = hashlib.blake2b(digest_size=16)
+            for message in history:
+                prefix.update(
+                    graph.replay_message_hash(self.trace, message, dialect).encode()
+                )
+            prefix_hash = prefix.hexdigest()
             for call in assistant.tool_calls:
                 self.tool_issuers.setdefault((prefix_hash, call.id), set()).add(node)
-        self._tool_prefixes[node] = alias_prefixes
         for call in assistant.tool_calls:
             if self.check_tool_call is not None:
                 self.check_tool_call(
@@ -1103,26 +1069,19 @@ class RolloutSession:
                     # the transcript and the sandbox in agreement.
                     return records[-1].handler, records[-1].info
                 self.tool_decisions[key] = verdict
-        if self.remote_tool_handler is not None and not self.gates_tools:
-            raise HarnessError("split tool execution requires a harness tool gate")
         return None
 
-    def _record_replay_alias(
-        self, alias_prefixes: Sequence[str], call: ToolCall, arguments: object
-    ) -> None:
-        if not same_arguments(call, arguments):
-            for alias_prefix in alias_prefixes:
-                aliases = self.tool_call_replays.setdefault((alias_prefix, call.id), [])
-                if not any(observed == arguments for observed, _ in aliases):
-                    aliases.append((arguments, call))
+    @staticmethod
+    def _decision_payload(verdict: ToolMessage | None) -> dict:
+        if verdict is None:
+            return {"action": "allow"}
+        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
 
-    def _pin_tool_verdict(
-        self, key: ToolResultKey, call: ToolCall, verdict: ToolMessage
-    ) -> ToolMessage:
+    async def _run_remote_tool(self, call: ToolCall) -> ToolMessage:
+        assert self.remote_tool_handler is not None
+        verdict = await self.remote_tool_handler(call)
         if verdict.tool_call_id != call.id or verdict.name != call.name:
             raise HarnessError("remote tool handler returned the wrong call")
-        self.tool_decisions[key] = verdict
-        self.pinned_tool_results[key] = verdict
         return verdict
 
     async def _tool_once(
@@ -1133,22 +1092,30 @@ class RolloutSession:
     ) -> dict:
         key = (leaf, call.id)
         receipt = self._tool_receipts.get(key)
+        if receipt is not None:
+            previous, task = receipt
+            if task.done() and (task.cancelled() or task.exception() is not None):
+                self._tool_receipts.pop(key, None)
+                receipt = None
+            elif previous != call:
+                raise HarnessError("tool call id was reused with different arguments")
         if receipt is None:
             task = asyncio.create_task(decide(leaf, call))
             self.adopt(task)
             self._tool_receipts[key] = (call, task)
-        else:
-            previous, task = receipt
-            if previous != call:
-                raise HarnessError("tool call id was reused with different arguments")
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            if task.done() and (task.cancelled() or task.exception() is not None):
+                self._tool_receipts.pop(key, None)
+            raise
 
     async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
-        assert self.remote_tool_handler is not None
-        verdict = self._pin_tool_verdict(
-            (leaf, call.id), call, await self.remote_tool_handler(call)
-        )
-        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
+        verdict = await self._run_remote_tool(call)
+        key = (leaf, call.id)
+        self.tool_decisions[key] = verdict
+        self.pinned_tool_results[key] = verdict
+        return self._decision_payload(verdict)
 
     async def decide_tool(
         self, tool_call_id: str, name: str | None = None, arguments: object = None
@@ -1198,9 +1165,9 @@ class RolloutSession:
                 if (name is None or call.name == name)
                 and same_arguments(call, arguments)
             ] or matches
+        deferred = getattr(self.remote_tool_handler, "defer_until_gate", False)
         if len(matches) == 1:
             leaf, call = matches[0]
-            deferred = getattr(self.remote_tool_handler, "defer_until_gate", False)
             if (
                 self.remote_tool_handler is not None
                 and not deferred
@@ -1208,32 +1175,27 @@ class RolloutSession:
                 and name != call.name
             ):
                 raise HarnessError("split tool gate call differs from the sampled call")
-            if self.remote_tool_handler is not None and not deferred:
-                self._record_replay_alias(
-                    self._tool_prefixes.get(leaf, ()), call, arguments
-                )
             key: ToolResultKey = (leaf, call.id)
             self.gated_tools.add(key)
             verdict = self.tool_decisions.get(key)
-            native_tools: frozenset[str] | None = getattr(
-                self.remote_tool_handler, "native_tools", None
-            )
-            is_native = native_tools is None or call.name in native_tools
-            if deferred and verdict is None:
-                return await self._decide_native_tool(
-                    leaf, tool_call_id, name or call.name, arguments
+            if verdict is None and self.remote_tool_handler is not None:
+                if deferred:
+                    return await self._decide_native_tool(
+                        leaf, tool_call_id, name or call.name, arguments
+                    )
+                native_tools: frozenset[str] | None = getattr(
+                    self.remote_tool_handler, "native_tools", None
                 )
-            if self.remote_tool_handler is not None and verdict is None and is_native:
-                if key not in self.tool_decisions:
-                    raise HarnessError("split tool gate has no policy decision")
-                return await self._tool_once(leaf, call, self._execute_sampled_tool)
+                if native_tools is None or call.name in native_tools:
+                    if key not in self.tool_decisions:
+                        raise HarnessError("split tool gate has no policy decision")
+                    return await self._tool_once(leaf, call, self._execute_sampled_tool)
         elif matches or not name:
             raise HarnessError(
                 f"tool gate asked about {tool_call_id!r}, which matches "
                 f"{len(matches)} proposed calls"
             )
         else:
-            deferred = getattr(self.remote_tool_handler, "defer_until_gate", False)
             if self.remote_tool_handler is not None and not deferred:
                 raise HarnessError("split tool gate received an unsampled call")
             native_worker = self.execution_bridge is not None
@@ -1251,9 +1213,7 @@ class RolloutSession:
             return await self._decide_native_tool(
                 native_leaves[0] if native_leaves else -1, tool_call_id, name, arguments
             )
-        if verdict is None:
-            return {"action": "allow"}
-        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
+        return self._decision_payload(verdict)
 
     async def _decide_native_tool(
         self, leaf: int, tool_call_id: str, name: str, arguments: object
@@ -1314,21 +1274,12 @@ class RolloutSession:
             verdict = request.messages[-1]
             assert isinstance(verdict, ToolMessage)
             if verdict == probe:
-                verdict = None
-                if self.remote_tool_handler is not None:
-                    verdict = await self.remote_tool_handler(call)
-                    if verdict.tool_call_id != call.id or verdict.name != call.name:
-                        raise HarnessError(
-                            "remote tool handler returned the wrong native call"
-                        )
-            decision = (
-                {"action": "allow"}
-                if verdict is None
-                else {
-                    "action": "deny",
-                    "message": verdict.model_dump(exclude_none=True),
-                }
-            )
+                verdict = (
+                    await self._run_remote_tool(call)
+                    if self.remote_tool_handler is not None
+                    else None
+                )
+            decision = self._decision_payload(verdict)
         return decision
 
     @cached_property

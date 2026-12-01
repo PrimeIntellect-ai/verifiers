@@ -137,19 +137,26 @@ class ACPHarness(Harness[ConfigT]):
         mcp_urls: dict[str, str],
         data: TaskData,
         tool_interception_url: str | None = None,
+        *,
+        restoring: bool = False,
     ) -> HarnessSession:
-        config = await self.prepare_acp(
-            ctx,
-            trace,
-            runtime,
-            endpoint,
-            secret,
-            mcp_urls,
-            data,
-            tool_interception_url=tool_interception_url,
-        )
-        if tool_interception_url is not None:
-            await self.gate_tools(config, runtime, tool_interception_url, secret)
+        if restoring:
+            # The restored harness VM already has its config, skills, and running
+            # detached ACP runner; skip prepare_acp() so we don't clobber live files.
+            config = ACPConfig(command=[], env=self.config.resolved_env)
+        else:
+            config = await self.prepare_acp(
+                ctx,
+                trace,
+                runtime,
+                endpoint,
+                secret,
+                mcp_urls,
+                data,
+                tool_interception_url=tool_interception_url,
+            )
+            if tool_interception_url is not None:
+                await self.gate_tools(config, runtime, tool_interception_url, secret)
         return ACPHarnessSession(
             self,
             ctx,

@@ -28,7 +28,7 @@ The default coding tools, skills, composed services, and separate MCP servers ar
 
 The shared file adapters support text and image reads, exact text edits, and basic glob and regex search. They do not reproduce every upstream output format, fuzzy edit rule, ignore-file rule, advanced search option, or PDF/media reader. Background jobs expose status and output files; native automatic completion notifications are not available in every adapter.
 
-Read can page through large text files. Edits and patches that read a whole file support files up to 16 MiB. Grep runs in the workspace. On its first call, the evaluator supplies a pinned ripgrep binary if the image lacks a suitable one.
+Read can page through large text files. Edits and patches that read a whole file support files up to 16 MiB. Grep runs in the workspace using `rg` when present, falling back to `grep` on minimal images.
 
 ## A minimal harness implementation
 

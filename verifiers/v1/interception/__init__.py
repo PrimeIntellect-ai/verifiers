@@ -92,17 +92,13 @@ def make_interception(
             return PrimeLanInterceptionServer(
                 state_service_secrets=state_service_secrets
             )
-        pool_cfg = (
-            config
-            if isinstance(config, ElasticInterceptionPoolConfig)
-            else ElasticInterceptionPoolConfig()
-        )
-        return ElasticInterceptionPool(
-            pool_cfg,
-            requires_tunnel=False,
-            state_service_secrets=state_service_secrets,
-            use_prime_lan=True,
-        )
+        if isinstance(config, ElasticInterceptionPoolConfig):
+            return ElasticInterceptionPool(
+                config,
+                requires_tunnel=False,
+                state_service_secrets=state_service_secrets,
+                use_prime_lan=True,
+            )
     if isinstance(config, InterceptionServerConfig):
         return InterceptionServer(config, requires_tunnel, state_service_secrets)
     if isinstance(config, StaticInterceptionPoolConfig):
@@ -122,20 +118,21 @@ async def serve_interception(
 ) -> AsyncIterator[Slot]:
     """A slot on the shared interception when one was injected (its owner keeps the
     lifecycle), else on a per-rollout interception server owned — brought up and torn
-    down — by the caller's context. When `lan_network_id` is set and all remote
-    consumers are on the Prime LAN, a per-rollout `PrimeLanInterceptionServer` joins
-    the LAN with no tunnel."""
-    session.state_service_secrets = frozenset(
+    down — by the caller's context."""
+    secrets = frozenset(
         tool.state_secret for tool in shared_tools.values() if tool.state_secret
     )
-    # A remote runtime cannot reach a loopback-only shared interception, and a
-    # Prime LAN interception VM can only serve rollouts that pass a `lan_network_id`.
-    is_prime_lan = isinstance(interception, PrimeLanInterceptionServer) or (
-        isinstance(interception, ElasticInterceptionPool) and interception.use_prime_lan
-    )
+    session.state_service_secrets = secrets
     if interception is not None and (
-        (is_prime_lan and lan_network_id is not None and runtime.type == "prime")
-        or (not is_prime_lan and (runtime.is_local or interception.requires_tunnel))
+        (
+            interception.uses_prime_lan
+            and lan_network_id is not None
+            and runtime.type == "prime"
+        )
+        or (
+            not interception.uses_prime_lan
+            and (runtime.is_local or interception.requires_tunnel)
+        )
     ):
         async with interception.acquire(session, lan_network_id=lan_network_id) as slot:
             yield slot
@@ -147,15 +144,12 @@ async def serve_interception(
         shared_tools.values(),
         uses_prime_lan=use_prime_lan,
     )
-    if use_prime_lan and not needs_tunnel:
-        server: Interception = PrimeLanInterceptionServer(
-            state_service_secrets=tuple(session.state_service_secrets),
-        )
-    else:
-        server = InterceptionServer(
-            requires_tunnel=needs_tunnel,
-            state_service_secrets=tuple(session.state_service_secrets),
-        )
+    server = make_interception(
+        InterceptionServerConfig(),
+        requires_tunnel=needs_tunnel,
+        state_service_secrets=tuple(secrets),
+        use_prime_lan=use_prime_lan,
+    )
     async with server, server.acquire(session, lan_network_id=lan_network_id) as slot:
         yield slot
 

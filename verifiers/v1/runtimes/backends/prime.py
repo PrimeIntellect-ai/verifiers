@@ -186,8 +186,8 @@ async def _attach_process_at(
     """Attach to an existing sandboxd `command_session` strictly after `after_sequence`.
 
     Delegates to `client.attach_process` (preserving its `reconnect` handler and
-    command-pool lease), passing `after_sequence` through the initial Connect request
-    and initializing `_output_sequence` before the SDK pump runs.
+    command-pool lease) and scopes the Connect/init override strictly to `session_uuid`
+    so concurrent processes on the same event loop are never affected.
     """
     if after_sequence == 0:
         return await client.attach_process(sandbox_id, session_uuid)
@@ -200,24 +200,19 @@ async def _attach_process_at(
     async with lock:
         orig_build = sb_mod.build_command_session_connect_request
         orig_init = proc_mod.AsyncSandboxProcess.__init__
-        used_build = False
-        used_init = False
+        target_session = session_uuid
+        target_seq = after_sequence
 
         def patched_build(session_uuid: str, after_sequence: int = 0):
-            nonlocal used_build
-            if not used_build and after_sequence == 0:
-                used_build = True
+            if session_uuid == target_session and after_sequence == 0:
                 return orig_build(session_uuid=session_uuid, after_sequence=target_seq)
             return orig_build(session_uuid=session_uuid, after_sequence=after_sequence)
 
         def patched_init(self, *args, **kwargs):
-            nonlocal used_init
             orig_init(self, *args, **kwargs)
-            if not used_init:
-                used_init = True
+            if self.session_uuid == target_session:
                 self._output_sequence = target_seq
 
-        target_seq = after_sequence
         sb_mod.build_command_session_connect_request = patched_build
         proc_mod.AsyncSandboxProcess.__init__ = patched_init
         try:
@@ -368,8 +363,11 @@ class PrimeProcess(RuntimeProcess):
         self._pump_tasks.clear()
         proc = self._process
         if proc is not None:
-            # Drain any chunks already delivered by the SDK pump into proc's queues
-            # before detaching, so `after_sequence` matches every queued byte.
+            # Stop the SDK pump FIRST (`proc.detach()`) so `_output_sequence` and
+            # `proc.stdout._queue`/`stderr._queue` are completely quiescent before we
+            # snapshot them — zero chunks lost or raced between drain and cancel.
+            with contextlib.suppress(Exception):
+                await run_shielded(proc.detach())
             for src, dst in (
                 (proc.stdout._queue, self._stdout_q),
                 (proc.stderr._queue, self._stderr_q),
@@ -380,8 +378,6 @@ class PrimeProcess(RuntimeProcess):
                         dst.put_nowait(item)
             seq = getattr(proc, "_output_sequence", self._after_sequence)
             self._after_sequence = max(self._after_sequence, seq)
-            with contextlib.suppress(Exception):
-                await run_shielded(proc.detach())
             self._process = None
         pending_stdout = self._drain_queue(self._stdout_q)
         pending_stderr = self._drain_queue(self._stderr_q)
@@ -418,7 +414,7 @@ class PrimeProcess(RuntimeProcess):
         if not data:
             return
         token = input_uuid or str(uuid.uuid4())
-        while True:
+        for attempt in range(4):
             if self._backend is not None:
                 await self._backend._awake.wait()
                 snapshots = self._backend._snapshots
@@ -445,9 +441,16 @@ class PrimeProcess(RuntimeProcess):
                     await self._process.write_stdin(data)
                 return
             except Exception as error:
-                if self._backend is not None and (
-                    snapshots != self._backend._snapshots
-                    or self._backend._stopped_by_snapshot(error)
+                if (
+                    attempt < 3
+                    and self._backend is not None
+                    and (
+                        snapshots != self._backend._snapshots
+                        or (
+                            not self._backend._awake.is_set()
+                            and self._backend._stopped_by_snapshot(error)
+                        )
+                    )
                 ):
                     await self._backend._awake.wait()
                     continue
@@ -471,6 +474,30 @@ class PrimeProcess(RuntimeProcess):
             with _process_errors():
                 await self._process.kill()
         else:
+            if (
+                self._backend is not None
+                and self._backend._client is not None
+                and self._backend.info.id is not None
+                and self.session_uuid is not None
+            ):
+                from prime_sandboxes.rpc_command_session import (
+                    COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                    build_command_session_send_signal_request,
+                )
+                from prime_sandboxes.sandbox import _PROCESS_SIGNAL_TIMEOUT_MS
+
+                with contextlib.suppress(Exception):
+                    await self._backend._client._execute_process_control_rpc(
+                        self._backend.info.id,
+                        build_command_session_send_signal_request(
+                            session_uuid=self.session_uuid,
+                            signal="kill",
+                            signal_uuid=str(uuid.uuid4()),
+                        ),
+                        COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                        _PROCESS_SIGNAL_TIMEOUT_MS,
+                        "signal",
+                    )
             self._closed = True
             if not self._exit_future.done():
                 self._exit_future.set_result(-9)

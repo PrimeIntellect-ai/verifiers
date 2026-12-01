@@ -1,17 +1,16 @@
 """OpenClaw's shell/process tools executed through the task Runtime."""
 
-import asyncio
 import base64
+import contextlib
 import fnmatch
 import json
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
-from verifiers.v1.runtimes import Runtime, RuntimeProcess
+from verifiers.v1.harnesses.utils.remote import NativeRemoteTools, _Job
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.types import ToolCall, ToolMessage
 
 
@@ -84,76 +83,42 @@ elif [[ $OSTYPE == darwin* ]] && command -v script >/dev/null; then
 elif script --version 2>/dev/null | grep -q util-linux; then
     script -qe -c "bash $(printf '%q' "$cmdfile")" /dev/null
 else
-    # Minimal images may have Python's standard library in place of script(1).
     python3 -c 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' bash "$cmdfile"
 fi
 """
 
+_NAMED_KEYS = {
+    "Enter": "\r",
+    "Return": "\r",
+    "Tab": "\t",
+    "Space": " ",
+    "Escape": "\x1b",
+    "Esc": "\x1b",
+    "BSpace": "\x7f",
+    "Up": "\x1b[A",
+    "Down": "\x1b[B",
+    "Right": "\x1b[C",
+    "Left": "\x1b[D",
+}
 
-@dataclass
-class _Session:
-    process: RuntimeProcess
-    command: str
-    output: bytearray = field(default_factory=bytearray)
-    cursor: int = 0
-    done: asyncio.Task | None = None
-    timer: asyncio.Task | None = None
 
-    async def collect(self) -> int:
-        async def drain(stream):
-            async for chunk in stream:
-                self.output.extend(chunk)
-                if len(self.output) > 1024 * 1024:
-                    removed = len(self.output) - 1024 * 1024
-                    del self.output[:removed]
-                    self.cursor = max(0, self.cursor - removed)
-
-        readers = [
-            asyncio.create_task(drain(stream))
-            for stream in (self.process.stdout, self.process.stderr)
-        ]
-        try:
-            code = await self.process.wait()
-            await asyncio.gather(*readers)
-            return code
-        finally:
-            for reader in readers:
-                if not reader.done():
-                    reader.cancel()
-            await asyncio.gather(*readers, return_exceptions=True)
-
-    async def expire(self, timeout: float) -> None:
-        await asyncio.sleep(timeout)
-        if self.done is not None and not self.done.done():
-            await self.process.kill()
-
-    async def wait(self, timeout: float | None) -> None:
-        assert self.done is not None
-        if timeout is None:
-            await asyncio.shield(self.done)
-        elif timeout > 0:
-            try:
-                await asyncio.wait_for(asyncio.shield(self.done), timeout)
-            except TimeoutError:
-                pass
-
-    def result(self, session_id: str, *, log: _Process | None = None) -> dict:
-        finished = self.done is not None and self.done.done()
-        if log is None:
-            content = bytes(self.output[self.cursor :]).decode(errors="replace")
-            self.cursor = len(self.output)
-        else:
-            lines = self.output.decode(errors="replace").splitlines()
-            offset = (
-                log.offset if log.offset is not None else max(0, len(lines) - log.limit)
-            )
-            content = "\n".join(lines[offset : offset + log.limit])
-        return {
-            "sessionId": session_id,
-            "status": "completed" if finished else "running",
-            "exitCode": self.done.result() if finished else None,
-            "output": content,
-        }
+def _session_result(job: _Job, session_id: str, *, log: _Process | None = None) -> dict:
+    finished = job.status is not None
+    if log is None:
+        content = bytes(job.output[job.cursor :]).decode(errors="replace")
+        job.cursor = len(job.output)
+    else:
+        lines = job.output.decode(errors="replace").splitlines()
+        offset = (
+            log.offset if log.offset is not None else max(0, len(lines) - log.limit)
+        )
+        content = "\n".join(lines[offset : offset + log.limit])
+    return {
+        "sessionId": session_id,
+        "status": "completed" if finished else "running",
+        "exitCode": job.status if finished else None,
+        "output": content,
+    }
 
 
 @dataclass
@@ -161,7 +126,6 @@ class OpenClawRemoteTools:
     runtime: Runtime
     disabled_tools: tuple[str, ...] = ()
     files: NativeRemoteTools = field(init=False)
-    sessions: dict[str, _Session] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.files = NativeRemoteTools(
@@ -169,58 +133,16 @@ class OpenClawRemoteTools:
         )
 
     async def detach(self) -> dict[str, Any] | None:
-        sessions_state: dict[str, Any] = {}
-        for session_id, session in self.sessions.items():
-            running = session.done is not None and not session.done.done()
-            proc_state = await session.process.detach() if running else None
-            sessions_state[session_id] = {
-                "command": session.command,
-                "output": bytes(session.output),
-                "cursor": session.cursor,
-                "exit_code": None if running else session.done.result(),
-                "process": proc_state,
-            }
-        return {"sessions": sessions_state}
+        return await self.files.detach()
 
     async def reattach(self) -> None:
-        for session in self.sessions.values():
-            if session.done is not None and not session.done.done():
-                await session.process.reattach()
+        await self.files.reattach()
 
     async def restore(self, data: dict[str, Any]) -> None:
-        for session_id, entry in (data.get("sessions") or {}).items():
-            proc_state = entry.get("process")
-            if proc_state is None:
-                continue
-            proc = await self.runtime.attach_exec(proc_state)
-            session = _Session(
-                proc,
-                entry["command"],
-                output=bytearray(entry.get("output") or b""),
-                cursor=int(entry.get("cursor", 0)),
-            )
-            session.done = asyncio.create_task(session.collect())
-            self.sessions[session_id] = session
+        await self.files.restore(data)
 
     async def aclose(self) -> None:
         await self.files.aclose()
-        for session in self.sessions.values():
-            if session.timer is not None:
-                session.timer.cancel()
-            await session.process.kill()
-        await asyncio.gather(
-            *(
-                session.done
-                for session in self.sessions.values()
-                if session.done is not None
-            ),
-            *(
-                session.timer
-                for session in self.sessions.values()
-                if session.timer is not None
-            ),
-            return_exceptions=True,
-        )
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if any(
@@ -235,7 +157,7 @@ class OpenClawRemoteTools:
             return await self.files(call)
         try:
             if call.name == "exec":
-                args = _Exec.model_validate_json(call.arguments)
+                args = _Exec.model_validate_json(call.arguments or "{}")
                 process = await self.runtime.exec(
                     [
                         "bash",
@@ -253,24 +175,23 @@ class OpenClawRemoteTools:
                         base64.b64encode(raw[offset : offset + 49152]) + b"\n"
                     )
                 await process.write(b".\n")
-                session = _Session(process, args.command)
-                self.sessions[session_id := uuid.uuid4().hex] = session
-                session.done = asyncio.create_task(session.collect())
-                if args.timeoutSeconds:
-                    session.timer = asyncio.create_task(
-                        session.expire(args.timeoutSeconds)
-                    )
-                await session.wait(
+                session_id, job = self.files.start_job(
+                    process,
+                    command=args.command,
+                    timeout=args.timeoutSeconds,
+                    max_bytes=1024 * 1024,
+                )
+                await job.wait_for(
                     0
                     if args.background
                     else None
                     if args.awaitResults
                     else args.yieldMs / 1000
                 )
-                result = session.result(session_id)
+                result = _session_result(job, session_id)
             else:
                 result = await self.control(
-                    _Process.model_validate_json(call.arguments)
+                    _Process.model_validate_json(call.arguments or "{}")
                 )
             content = json.dumps(result)
         except (ValidationError, ValueError) as error:
@@ -278,58 +199,46 @@ class OpenClawRemoteTools:
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
 
     async def control(self, args: _Process) -> dict:
+        sessions = self.files._jobs
         if args.action == "list":
             return {
                 "sessions": [
                     {
                         "sessionId": key,
-                        "command": session.command,
-                        "running": not session.done.done(),
+                        "command": job.command,
+                        "running": job.status is None,
                     }
-                    for key, session in self.sessions.items()
+                    for key, job in sessions.items()
                 ]
             }
-        if args.sessionId not in self.sessions:
+        if args.sessionId not in sessions:
             raise ValueError("unknown sessionId")
-        session = self.sessions[args.sessionId]
+        job = sessions[args.sessionId]
         if args.action in {"kill", "remove"}:
-            await session.process.kill()
-            await session.wait(None)
+            if job.process is not None and job.status is None:
+                await job.process.kill()
+            with contextlib.suppress(Exception):
+                await job.wait_for(None)
         if args.action in {"clear", "remove"}:
-            if not session.done.done():
+            if job.status is None:
                 raise ValueError("cannot clear a running session")
-            if session.timer is not None:
-                session.timer.cancel()
-            del self.sessions[args.sessionId]
+            del sessions[args.sessionId]
             return {"sessionId": args.sessionId, "status": "removed"}
         if args.action in {"write", "send-keys", "submit", "paste"}:
-            if session.done.done():
+            if job.status is not None or job.process is None:
                 raise ValueError("session has exited")
             data = args.data.encode()
             if args.action == "submit":
-                data = b"\r"
+                data = (args.data + "\r").encode()
             elif args.action == "paste":
                 data = args.text.encode()
                 if args.bracketed:
                     data = b"\x1b[200~" + data + b"\x1b[201~"
             elif args.action == "send-keys":
-                named = {
-                    "Enter": "\r",
-                    "Return": "\r",
-                    "Tab": "\t",
-                    "Space": " ",
-                    "Escape": "\x1b",
-                    "Esc": "\x1b",
-                    "BSpace": "\x7f",
-                    "Up": "\x1b[A",
-                    "Down": "\x1b[B",
-                    "Right": "\x1b[C",
-                    "Left": "\x1b[D",
-                }
                 pieces = []
                 for key in args.keys:
-                    if key in named:
-                        pieces.append(named[key])
+                    if key in _NAMED_KEYS:
+                        pieces.append(_NAMED_KEYS[key])
                     elif (
                         key.startswith("C-")
                         and len(key) == 3
@@ -345,11 +254,11 @@ class OpenClawRemoteTools:
                     + bytes.fromhex("".join(args.hex))
                     + args.literal.encode()
                 )
-            await session.process.write(
+            await job.process.write(
                 base64.b64encode(data) + b"\n" + (b".\n" if args.eof else b"")
             )
         if args.action == "poll":
-            await session.wait(min(args.timeout, 30000) / 1000)
-        return session.result(
-            args.sessionId, log=args if args.action == "log" else None
+            await job.wait_for(min(args.timeout, 30000) / 1000)
+        return _session_result(
+            job, args.sessionId, log=args if args.action == "log" else None
         )

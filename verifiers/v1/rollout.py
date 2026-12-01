@@ -800,11 +800,13 @@ class Rollout:
                     if self._session.stopped:
                         return
                     async with boundary(HarnessError, "opening harness session"):
-                        session_kwargs = (
+                        session_kwargs: dict[str, Any] = (
                             {"tool_interception_url": f"{harness_base}/tool"}
                             if self.harness.SUPPORTS_TOOL_INTERCEPTION
                             else {}
                         )
+                        if restored:
+                            session_kwargs["restoring"] = True
                         self._harness_session = await self.harness.session(
                             self.route.ctx,
                             self.trace,
@@ -1285,7 +1287,8 @@ class Rollout:
     def disown(self, saved: dict[str, Any]) -> None:
         """Give back a `save` whose owner never got it: the rollout goes on, and its
         teardown deletes the snapshot."""
-        snapshot_id = restore_entry(saved)["snapshot"]["id"]
+        snap = Snapshot.model_validate(restore_entry(saved)["snapshot"])
+        snapshot_id = snap.id
         found = False
         for checkpoint in self.trace.checkpoints:
             if checkpoint.snapshot.id == snapshot_id:
@@ -1295,7 +1298,7 @@ class Rollout:
             # Its durable wait failed and dropped it: the box's teardown frees it.
             stray = self.runtime.backend.stray_snapshots
             if all(snapshot.id != snapshot_id for snapshot in stray):
-                stray.append(Snapshot(id=snapshot_id))
+                stray.append(snap)
         self._release_hold(snapshot_id)
 
     def _release_hold(self, hold_id: str | None) -> None:
@@ -1702,6 +1705,15 @@ class Rollout:
                 await self.runtime.backend.stop()
         if self.runtime is not None:
             # Strays were never restorable, so nobody else knows of them.
+            strays = [*self.runtime.backend.stray_snapshots]
+            harness_backend = (
+                self.deployment.harness_backend if self.deployment is not None else None
+            )
+            if (
+                harness_backend is not None
+                and harness_backend is not self.runtime.backend
+            ):
+                strays.extend(harness_backend.stray_snapshots)
             with contextlib.suppress(Exception):
                 self.record_deleted(
                     await self.runtime.backend.discard_snapshots(
@@ -1712,7 +1724,7 @@ class Rollout:
                                 for c in self.trace.checkpoints
                                 if not c.deleted and not c.pinned
                             ),
-                            *self.runtime.backend.stray_snapshots,
+                            *strays,
                         ]
                     )
                 )
@@ -2048,10 +2060,20 @@ class Rollout:
                 ):
                     # Setup can fail before a deployment takes ownership.
                     await runtime.backend.stop()
-                if runtime is not None and runtime.backend.stray_snapshots:
-                    await runtime.backend.discard_snapshots(
-                        runtime.backend.stray_snapshots
-                    )
+                strays = (
+                    list(runtime.backend.stray_snapshots) if runtime is not None else []
+                )
+                harness_backend = (
+                    self.deployment.harness_backend
+                    if self.deployment is not None
+                    else None
+                )
+                if harness_backend is not None and (
+                    runtime is None or harness_backend is not runtime.backend
+                ):
+                    strays.extend(harness_backend.stray_snapshots)
+                if runtime is not None and strays:
+                    await runtime.backend.discard_snapshots(strays)
             except Exception as e:
                 logger.warning(
                     "Failed to tear down runtime - %s: %s",

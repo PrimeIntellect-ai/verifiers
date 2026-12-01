@@ -4,22 +4,22 @@ import asyncio
 import contextlib
 import gzip
 import hashlib
+import io
 import json
+import tarfile
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Literal
 from weakref import WeakValueDictionary
 
+import httpx
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
-from verifiers.v1.harnesses.utils.install import (
-    cached_npm_tarball_members,
-    ensure_installed,
-)
+from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.deployment import ExecutionConnection
@@ -70,29 +70,57 @@ for file do
     chmod 755 "$stage/$file"
 done
 chmod -R a+rX "$stage"
-mv "$stage" "$parent/" || test -x "$parent/${stage##*/}/bin/codex"
+target="$parent/${stage##*/}"
+if [ -x "$target/bin/codex" ]; then
+    rm -rf "$stage"
+else
+    mv -n "$stage" "$target" 2>/dev/null || test -x "$target/bin/codex"
+fi
 """
+
+
+_EXECUTOR_CACHE: dict[str, dict[str, bytes]] = {}
+_EXECUTOR_LOCKS: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, str], asyncio.Lock
+] = WeakValueDictionary()
 
 
 async def _executor_files(
     version: str, tarball_suffix: str, triple: str
 ) -> dict[str, bytes]:
     url = f"https://registry.npmjs.org/@openai/codex/-/codex-{version}-{tarball_suffix}.tgz"
-    prefix = f"package/vendor/{triple}/"
-    wanted = {"bin/codex", "codex-resources/bwrap", "codex-path/rg"}
+    if url in _EXECUTOR_CACHE:
+        return _EXECUTOR_CACHE[url]
+    lock = _EXECUTOR_LOCKS.setdefault((asyncio.get_running_loop(), url), asyncio.Lock())
+    async with lock:
+        if url in _EXECUTOR_CACHE:
+            return _EXECUTOR_CACHE[url]
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+        prefix = f"package/vendor/{triple}/"
+        wanted = {"bin/codex", "codex-resources/bwrap", "codex-path/rg"}
 
-    def select(name: str) -> str | None:
-        rel = name.removeprefix(prefix)
-        return rel if rel != name and rel in wanted else None
+        def extract() -> dict[str, bytes]:
+            files: dict[str, bytes] = {}
+            with tarfile.open(
+                fileobj=io.BytesIO(response.content), mode="r:gz"
+            ) as archive:
+                for member in archive:
+                    rel = member.name.removeprefix(prefix)
+                    if rel == member.name or rel not in wanted:
+                        continue
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise HarnessError(f"missing content for {member.name}")
+                    files[rel] = gzip.compress(source.read(), compresslevel=1)
+            return files
 
-    files = await cached_npm_tarball_members(
-        url,
-        select,
-        transform=lambda raw: gzip.compress(raw, compresslevel=1),
-    )
-    if "bin/codex" not in files:
-        raise HarnessError("codex binary missing from archive")
-    return files
+        files = await asyncio.to_thread(extract)
+        if "bin/codex" not in files:
+            raise HarnessError("codex binary missing from archive")
+        _EXECUTOR_CACHE[url] = files
+        return files
 
 
 async def _install_executor(

@@ -127,68 +127,65 @@ def _make_harness(d):
     return make_backend(config, name=f"{d.execution_backend.name}-harness")
 
 
-class _WorkspaceOnlyDeployment(_DeploymentStrategy):
-    """Model-free workspace deployment for `vf-validate` and `grade_submission`."""
+class _DirectDeployment(_DeploymentStrategy):
+    """Single-workspace or split (workspace + harness) deployment without a Prime LAN."""
 
     async def start(self, d):
         if d.borrowed_runtime is not None:
             d.execution_backend = d.borrowed_runtime.backend
-        else:
-            d.backend.env = d.env
-            await d.own(d.backend)
-            d.execution_backend = d.backend
-        d.target_backends = {"main": d.execution_backend}
-
-    async def prepare_verifier(self, deployment):
-        if deployment.borrowed_runtime is None:
-            try:
-                await deployment.execution_backend.stop()
-            except Exception:
-                logger.warning(
-                    "Failed to tear down the solver before grading", exc_info=True
+            if (
+                d.for_agent
+                and isinstance(d.execution_backend, DockerBackend)
+                and not d.execution_backend._restricted
+            ):
+                raise SandboxError(
+                    "borrowed Docker workspace cannot enforce the agent network policy; provision it with agent.provision() or provision_runtime()"
                 )
-
-
-class _SplitDeployment(_DeploymentStrategy):
-    """One workspace and one dedicated harness, connected through the evaluator."""
-
-    async def start(self, d):
-        d.execution_backend = (
-            d.borrowed_runtime.backend if d.borrowed_runtime is not None else d.backend
-        )
-        if (
-            d.borrowed_runtime is not None
-            and isinstance(d.execution_backend, DockerBackend)
-            and not d.execution_backend._restricted
-        ):
-            raise SandboxError(
-                "borrowed Docker workspace cannot enforce the agent network policy; provision it with agent.provision() or provision_runtime()"
-            )
-        d.harness_backend = _make_harness(d)
-        if isinstance(d.harness_backend, DockerBackend):
-            await _ensure_docker_harness_image(d.harness_backend.config.image)
-        if d.borrowed_runtime is not None:
-            await d.own(d.harness_backend)
         else:
+            d.execution_backend = d.backend
             d.backend.env = d.env
+        if d.for_agent:
+            d.harness_backend = _make_harness(d)
+            if isinstance(d.harness_backend, DockerBackend):
+                await _ensure_docker_harness_image(d.harness_backend.config.image)
+        to_start = [
+            b
+            for b in (
+                None if d.borrowed_runtime is not None else d.backend,
+                d.harness_backend,
+            )
+            if b is not None
+        ]
+        if len(to_start) == 1:
+            await d.own(to_start[0])
+        elif to_start:
             try:
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(d.own(d.backend))
-                    group.create_task(d.own(d.harness_backend))
+                    for backend in to_start:
+                        group.create_task(d.own(backend))
             except ExceptionGroup as failed:
                 raise failed.exceptions[0]
         d.target_backends = {"main": d.execution_backend}
 
     async def prepare_execution(self, d, routes, state_route=None):
-        await d.harness_backend.prepare_execution(routes)
-        if isinstance(d.execution_network, NetworkPolicyConfig):
-            await _prepare_split_workspace(d)
+        if d.harness_backend is not None:
+            await d.harness_backend.prepare_execution(routes)
+            if isinstance(d.execution_network, NetworkPolicyConfig):
+                await _prepare_split_workspace(d)
+        else:
+            await d.execution_backend.prepare_execution(routes)
 
     async def stop_execution(self, d):
-        owned = [d.harness_backend]
-        if d.borrowed_runtime is None:
-            owned.append(d.execution_backend)
-        await asyncio.gather(*(backend.stop() for backend in owned))
+        owned = [
+            b
+            for b in (
+                d.harness_backend,
+                None if d.borrowed_runtime is not None else d.execution_backend,
+            )
+            if b is not None
+        ]
+        if owned:
+            await asyncio.gather(*(backend.stop() for backend in owned))
 
     async def prepare_verifier(self, d):
         try:
@@ -430,6 +427,4 @@ def _deployment_strategy(
         return _ContainerDeployment()
     if isinstance(backend, PrimeBackend) and (tool_vms or has_harness):
         return _PrivateNetworkDeployment()
-    if has_harness:
-        return _SplitDeployment()
-    return _WorkspaceOnlyDeployment()
+    return _DirectDeployment()

@@ -96,7 +96,6 @@ def remote_shell_tools(runtime: Runtime):
             content=json.dumps({"_vf_shell_result": True, **output}),
         )
 
-    execute.defer_until_gate = True
     return execute
 
 
@@ -169,6 +168,8 @@ def read_lines(buffer, limit_label):
 _prime_loop = None
 _prime_lock = threading.Lock()
 
+_prime_sem = threading.Semaphore(16)
+
 def _dispatch_prime_mcp(req_id, req_type, req_data):
     global _prime_loop
     import rlm, rlm.mcp as _mcp
@@ -201,12 +202,16 @@ def _dispatch_prime_mcp(req_id, req_type, req_data):
         return await _mcp.host_request(req_type, req_data)
 
     def run():
-        try:
-            res = asyncio.run_coroutine_threadsafe(_call(), _prime_loop).result(timeout=630)
-            reply_data = {"status": "ok", "result": res}
-        except Exception as exc:
-            reply_data = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-        write_jsonl({"type": "host_reply", "id": req_id, "data": reply_data})
+        with _prime_sem:
+            try:
+                res = asyncio.run_coroutine_threadsafe(_call(), _prime_loop).result(timeout=630)
+                reply_data = {"status": "ok", "result": res}
+            except Exception as exc:
+                reply_data = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            try:
+                write_jsonl({"type": "host_reply", "id": req_id, "data": reply_data})
+            except Exception:
+                failed.set()
 
     threading.Thread(target=run, daemon=True).start()
 
