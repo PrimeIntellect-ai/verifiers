@@ -6,7 +6,7 @@ import fnmatch
 import json
 import uuid
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -167,6 +167,40 @@ class OpenClawRemoteTools:
         self.files = NativeRemoteTools(
             self.runtime, "openclaw", disabled_tools=self.disabled_tools
         )
+
+    async def detach(self) -> dict[str, Any] | None:
+        sessions_state: dict[str, Any] = {}
+        for session_id, session in self.sessions.items():
+            running = session.done is not None and not session.done.done()
+            proc_state = await session.process.detach() if running else None
+            sessions_state[session_id] = {
+                "command": session.command,
+                "output": bytes(session.output),
+                "cursor": session.cursor,
+                "exit_code": None if running else session.done.result(),
+                "process": proc_state,
+            }
+        return {"sessions": sessions_state}
+
+    async def reattach(self) -> None:
+        for session in self.sessions.values():
+            if session.done is not None and not session.done.done():
+                await session.process.reattach()
+
+    async def restore(self, data: dict[str, Any]) -> None:
+        for session_id, entry in (data.get("sessions") or {}).items():
+            proc_state = entry.get("process")
+            if proc_state is None:
+                continue
+            proc = await self.runtime.attach_exec(proc_state)
+            session = _Session(
+                proc,
+                entry["command"],
+                output=bytearray(entry.get("output") or b""),
+                cursor=int(entry.get("cursor", 0)),
+            )
+            session.done = asyncio.create_task(session.collect())
+            self.sessions[session_id] = session
 
     async def aclose(self) -> None:
         await self.files.aclose()

@@ -724,11 +724,13 @@ async def serve_tools(
     state_secret: str = "",
     state_route: str = "",
     state_base: str | None = None,
+    execution_base: str | None = None,
     local_state_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
+    restored_workspace_tools: Mapping[str, tuple[str, str]] | None = None,
 ):
     """Bring up a rollout's tool servers and yield `{name: url}` the harness reaches: the
     task-scoped `toolsets` own their connections through `Toolset.serve`, and
@@ -736,8 +738,9 @@ async def serve_tools(
     join under their per-rollout state tag.
     `state_secret` is private to task-scoped servers; shared servers keep an
     eval-level service secret and receive only signed `state_route` coordinates.
-    `state_base` is reachable from the harness and LAN VMs; `local_state_base`, when set,
-    reaches the same state endpoints over host loopback for host-local tool servers."""
+    `state_base` is reachable from the harness and LAN VMs; `execution_base`, when set,
+    routes `WorkspaceToolset` calls through the harness's loopback relay; `local_state_base`,
+    when set, reaches the same state endpoints over host loopback for host-local tool servers."""
     urls: dict[str, str] = {}
     async with contextlib.AsyncExitStack() as stack:
         for name, server in (shared or {}).items():
@@ -766,12 +769,19 @@ async def serve_tools(
                     f"and task-scoped — pick one scope, or give one a distinct TOOL_PREFIX"
                 )
             if isinstance(toolset, WorkspaceToolset):
-                if not state_base or not model_secret:
+                if restored_workspace_tools and name in restored_workspace_tools:
+                    restored_url, restored_secret = restored_workspace_tools[name]
+                    urls[name] = MCPURL(
+                        restored_url, restored_secret, harness_local=True
+                    )
+                    continue
+                exec_root = execution_base or state_base
+                if not exec_root or not model_secret:
                     raise ToolsetError(
                         "workspace tool servers require an authenticated execution endpoint"
                     )
                 endpoint = harness_runtime.host_url(
-                    f"{state_base.rstrip('/')}/execution"
+                    f"{exec_root.rstrip('/')}/execution"
                 )
                 server = toolset.serve_workspace(
                     harness_runtime, endpoint, model_secret

@@ -804,12 +804,17 @@ class InterceptionServer(Interception):
                         {"error": "execution unavailable"}, status=409
                     )
                 result = await session.execution_bridge.handle(body)
+                await session.flowing.wait()
+                req_id = body.get("request_id")
+                if isinstance(req_id, str):
+                    session.execution_bridge.mark_sent(req_id)
             else:
                 result = await session.decide_tool(
                     str(body.get("tool_call_id", "")),
                     body.get("name"),
                     body.get("arguments"),
                 )
+                await session.flowing.wait()
             return web.json_response(result)
         except RolloutError as error:
             session.error = error

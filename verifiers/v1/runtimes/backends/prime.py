@@ -148,41 +148,390 @@ def _process_errors():
         raise SandboxError(f"prime process I/O failed: {error}") from error
 
 
+async def _send_input_rpc(
+    client: Any,
+    sandbox_id: str,
+    session_uuid: str,
+    data: bytes,
+    input_uuid: str | None = None,
+) -> None:
+    from prime_sandboxes.rpc_command_session import (
+        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
+        build_command_session_send_input_request,
+    )
+    from prime_sandboxes.sandbox import _PROCESS_INPUT_TIMEOUT_MS
+
+    await client._execute_process_control_rpc(
+        sandbox_id,
+        build_command_session_send_input_request(
+            session_uuid=session_uuid,
+            data=data,
+            input_uuid=input_uuid or str(uuid.uuid4()),
+        ),
+        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
+        _PROCESS_INPUT_TIMEOUT_MS,
+        "stdin",
+    )
+
+
+async def _attach_process_at(
+    client: Any,
+    sandbox_id: str,
+    session_uuid: str,
+    after_sequence: int = 0,
+) -> Any:
+    """Attach to an existing sandboxd `command_session` strictly after `after_sequence`.
+
+    Uses the existing Connect protobuf `after_sequence` field directly so output before
+    the cursor is neither replayed nor rejected by ring-buffer eviction.
+    """
+    from prime_sandboxes.process import AsyncSandboxProcess
+    from prime_sandboxes.rpc_command_session import (
+        COMMAND_SESSION_CONNECT_RPC_METHOD,
+        COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+        build_command_session_connect_request,
+        build_command_session_send_signal_request,
+    )
+    from prime_sandboxes.sandbox import (
+        _LIVE_PROCESS_NO_TIMEOUT_MS,
+        _PROCESS_SIGNAL_TIMEOUT_MS,
+        GOOGLE_PROTOBUF_BINARY_CODEC,
+        ConnectClient,
+        HTTPClient,
+        _is_tls_gateway,
+        _live_process_transport,
+    )
+
+    if after_sequence == 0:
+        return await client.attach_process(sandbox_id, session_uuid)
+
+    auth = await client._auth_cache.get_or_refresh(sandbox_id)
+    gateway_url = auth["gateway_url"].rstrip("/")
+    base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
+    headers = {"Authorization": f"Bearer {auth['token']}"}
+    leases = contextlib.ExitStack()
+    if _is_tls_gateway(base_url):
+        transport = None
+        http_client = leases.enter_context(client._command_pool.lease())
+    else:
+        transport = _live_process_transport()
+        http_client = HTTPClient(transport=transport)
+    try:
+        rpc_client = ConnectClient(
+            base_url,
+            codec=GOOGLE_PROTOBUF_BINARY_CODEC,
+            send_compression=None,
+            http_client=http_client,
+        )
+        stream = rpc_client.execute_server_stream(
+            request=build_command_session_connect_request(
+                session_uuid=session_uuid, after_sequence=after_sequence
+            ),
+            method=COMMAND_SESSION_CONNECT_RPC_METHOD,
+            headers=headers,
+            timeout_ms=_LIVE_PROCESS_NO_TIMEOUT_MS,
+        )
+    except BaseException:
+        leases.close()
+        if transport is not None:
+            await transport.aclose()
+        raise
+
+    async def write_stdin(data: bytes) -> None:
+        await _send_input_rpc(client, sandbox_id, session_uuid, data)
+
+    async def send_signal(signal: Any) -> None:
+        await client._execute_process_control_rpc(
+            sandbox_id,
+            build_command_session_send_signal_request(
+                session_uuid=session_uuid,
+                signal=signal,
+                signal_uuid=str(uuid.uuid4()),
+            ),
+            COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+            _PROCESS_SIGNAL_TIMEOUT_MS,
+            "signal",
+        )
+
+    proc = AsyncSandboxProcess(
+        rpc_client,
+        stream,
+        write_stdin,
+        send_signal,
+        transport=transport,
+        release_transport=leases.close,
+        session_uuid=session_uuid,
+    )
+    proc._output_sequence = after_sequence
+    try:
+        await asyncio.shield(proc._started)
+    except BaseException:
+        await proc.detach()
+        raise
+    return proc
+
+
 class PrimeProcess(RuntimeProcess):
-    def __init__(self, process) -> None:
+    """Pause-aware, reattachable wrapper around a Prime `AsyncSandboxProcess`.
+
+    Drains `stdout` and `stderr` into internal queues so that `detach()` captures the
+    exact `(session_uuid, after_sequence, pending_stdout, pending_stderr)` cursor
+    atomically with releasing the host stream — losing or duplicating zero bytes across
+    in-place pause/resume or cross-process `restore_memory=True`.
+    """
+
+    def __init__(
+        self,
+        process: Any,
+        backend: PrimeBackend | None = None,
+        *,
+        session_uuid: str | None = None,
+        after_sequence: int = 0,
+        pending_stdout: list[bytes] = (),
+        pending_stderr: list[bytes] = (),
+        exit_code: int | None = None,
+    ) -> None:
         self._process = process
-        self.stdout = self._stream(process.stdout)
-        self.stderr = self._stream(process.stderr)
+        self._backend = backend
+        self.session_uuid: str | None = session_uuid or getattr(
+            process, "session_uuid", None
+        )
+        self._after_sequence = after_sequence
+        self._stdout_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        self._stderr_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        for chunk in pending_stdout:
+            self._stdout_q.put_nowait(chunk)
+        for chunk in pending_stderr:
+            self._stderr_q.put_nowait(chunk)
+        self._exit_code: int | None = exit_code
+        self._exit_future: asyncio.Future[int] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._exit_future.add_done_callback(
+            lambda f: f.exception() if not f.cancelled() else None
+        )
+        if exit_code is not None:
+            self._exit_future.set_result(exit_code)
+            self._stdout_q.put_nowait(None)
+            self._stderr_q.put_nowait(None)
+        self._detached = False
+        self._closed = False
+        self._pump_tasks: list[asyncio.Task[None]] = []
+        self.stdout = self._iter_queue(self._stdout_q)
+        self.stderr = self._iter_queue(self._stderr_q)
+        if process is not None and exit_code is None:
+            self._start_pumps()
+
+    def _start_pumps(self) -> None:
+        proc = self._process
+        assert proc is not None
+
+        async def pump_stream(
+            stream: AsyncIterator[bytes],
+            target: asyncio.Queue[bytes | BaseException | None],
+        ) -> None:
+            try:
+                async for chunk in stream:
+                    if self._detached or self._closed:
+                        return
+                    seq = getattr(proc, "_output_sequence", self._after_sequence)
+                    self._after_sequence = max(self._after_sequence, seq)
+                    target.put_nowait(chunk)
+            except asyncio.CancelledError:
+                return
+            except Exception as error:  # noqa: BLE001 - forward provider stream failures
+                if self._detached or self._closed:
+                    return
+                if self._backend is not None and self._backend._stopped_by_snapshot(
+                    error
+                ):
+                    return
+                target.put_nowait(SandboxError(f"prime process I/O failed: {error}"))
+
+        async def pump_exit() -> None:
+            try:
+                code = await proc.wait()
+            except asyncio.CancelledError:
+                return
+            except Exception as error:  # noqa: BLE001 - forward provider exit failures
+                if self._detached or self._closed:
+                    return
+                if self._backend is not None and self._backend._stopped_by_snapshot(
+                    error
+                ):
+                    return
+                if not self._exit_future.done():
+                    self._exit_future.set_exception(
+                        SandboxError(f"prime process I/O failed: {error}")
+                    )
+                self._stdout_q.put_nowait(None)
+                self._stderr_q.put_nowait(None)
+                return
+            if self._detached or self._closed:
+                return
+            self._exit_code = code
+            if not self._exit_future.done():
+                self._exit_future.set_result(code)
+            self._stdout_q.put_nowait(None)
+            self._stderr_q.put_nowait(None)
+
+        self._pump_tasks = [
+            asyncio.create_task(pump_stream(proc.stdout, self._stdout_q)),
+            asyncio.create_task(pump_stream(proc.stderr, self._stderr_q)),
+            asyncio.create_task(pump_exit()),
+        ]
 
     @staticmethod
-    async def _stream(stream: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        with _process_errors():
-            async for chunk in stream:
-                yield chunk
+    async def _iter_queue(
+        queue: asyncio.Queue[bytes | BaseException | None],
+    ) -> AsyncIterator[bytes]:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
 
-    async def write(self, data: bytes) -> None:
-        with _process_errors():
-            await self._process.write_stdin(data)
+    @staticmethod
+    def _drain_queue(queue: asyncio.Queue[bytes | BaseException | None]) -> list[bytes]:
+        items: list[bytes] = []
+        while not queue.empty():
+            item = queue.get_nowait()
+            if isinstance(item, bytes):
+                items.append(item)
+        return items
+
+    async def detach(self) -> dict[str, Any] | None:
+        if self.session_uuid is None:
+            return None
+        self._detached = True
+        for task in self._pump_tasks:
+            task.cancel()
+        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
+        self._pump_tasks.clear()
+        proc = self._process
+        if proc is not None:
+            # Drain any chunks already delivered by the SDK pump into proc's queues
+            # before detaching, so `after_sequence` matches every queued byte.
+            for src, dst in (
+                (proc.stdout._queue, self._stdout_q),
+                (proc.stderr._queue, self._stderr_q),
+            ):
+                while not src.empty():
+                    item = src.get_nowait()
+                    if isinstance(item, bytes):
+                        dst.put_nowait(item)
+            seq = getattr(proc, "_output_sequence", self._after_sequence)
+            self._after_sequence = max(self._after_sequence, seq)
+            with contextlib.suppress(Exception):
+                await run_shielded(proc.detach())
+            self._process = None
+        pending_stdout = self._drain_queue(self._stdout_q)
+        pending_stderr = self._drain_queue(self._stderr_q)
+        # Re-seed local queues so an in-place reattach keeps every unread chunk.
+        for chunk in pending_stdout:
+            self._stdout_q.put_nowait(chunk)
+        for chunk in pending_stderr:
+            self._stderr_q.put_nowait(chunk)
+        return {
+            "session_uuid": self.session_uuid,
+            "after_sequence": self._after_sequence,
+            "pending_stdout": pending_stdout,
+            "pending_stderr": pending_stderr,
+            "exit_code": self._exit_code,
+        }
+
+    async def reattach(self) -> None:
+        if not self._detached or self._closed or self._exit_code is not None:
+            return
+        if self._backend is None or self.session_uuid is None:
+            raise SandboxError("cannot reattach PrimeProcess without backend/session")
+        await self._backend._awake.wait()
+        proc = await _attach_process_at(
+            self._backend._client,
+            self._backend.info.id,
+            self.session_uuid,
+            after_sequence=self._after_sequence,
+        )
+        self._process = proc
+        self._detached = False
+        self._start_pumps()
+
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+        if not data:
+            return
+        token = input_uuid or str(uuid.uuid4())
+        while True:
+            if self._backend is not None:
+                await self._backend._awake.wait()
+                snapshots = self._backend._snapshots
+            else:
+                snapshots = 0
+            try:
+                if (
+                    self._backend is not None
+                    and self._backend._client is not None
+                    and self._backend.info.id is not None
+                    and self.session_uuid is not None
+                ):
+                    with _process_errors():
+                        await _send_input_rpc(
+                            self._backend._client,
+                            self._backend.info.id,
+                            self.session_uuid,
+                            data,
+                            input_uuid=token,
+                        )
+                    return
+                assert self._process is not None
+                with _process_errors():
+                    await self._process.write_stdin(data)
+                return
+            except Exception as error:
+                if self._backend is not None and (
+                    snapshots != self._backend._snapshots
+                    or self._backend._stopped_by_snapshot(error)
+                ):
+                    await self._backend._awake.wait()
+                    continue
+                raise
 
     async def wait(self) -> int:
-        with _process_errors():
-            return await self._process.wait()
+        return await asyncio.shield(self._exit_future)
 
     async def poll(self) -> int | None:
-        return self._process.returncode
+        if self._exit_code is not None:
+            return self._exit_code
+        return self._process.returncode if self._process is not None else None
 
     async def terminate(self) -> None:
-        with _process_errors():
-            await self._process.terminate()
+        if self._process is not None:
+            with _process_errors():
+                await self._process.terminate()
 
     async def kill(self) -> None:
-        with _process_errors():
-            await self._process.kill()
+        if self._process is not None:
+            with _process_errors():
+                await self._process.kill()
+        else:
+            self._closed = True
+            if not self._exit_future.done():
+                self._exit_future.set_result(-9)
+            self._stdout_q.put_nowait(None)
+            self._stderr_q.put_nowait(None)
 
     async def abandon(self) -> None:
-        self._process._remote_exited = True
-        with contextlib.suppress(Exception):
-            await self._process.aclose()
+        self._closed = True
+        for task in self._pump_tasks:
+            task.cancel()
+        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
+        self._pump_tasks.clear()
+        if self._process is not None:
+            self._process._remote_exited = True
+            with contextlib.suppress(Exception):
+                await self._process.aclose()
+            self._process = None
 
 
 class PrimeBackend(RuntimeBackend):
@@ -523,15 +872,21 @@ class PrimeBackend(RuntimeBackend):
 
     async def wait_snapshot(self, snapshot: Snapshot) -> int | None:
         started = time.monotonic()
-        durable = await self._wait_durable(snapshot.id)
-        self.stray_snapshots.remove(snapshot)
+        parts = [snapshot, *snapshot.peers.values()]
+        durables = await asyncio.gather(*(self._wait_durable(p.id) for p in parts))
+        part_ids = {p.id for p in parts}
+        self.stray_snapshots[:] = [
+            s for s in self.stray_snapshots if s.id not in part_ids
+        ]
+        total = sum(d.stored_bytes or 0 for d in durables) or None
         logger.debug(
-            "prime: checkpoint %s durable after %.1fs on sandbox %s",
+            "prime: checkpoint %s durable after %.1fs on sandbox %s peers=%d",
             snapshot.id,
             time.monotonic() - started,
             self.info.id,
+            len(snapshot.peers),
         )
-        return durable.stored_bytes
+        return total
 
     @classmethod
     async def discard(cls, snapshots: list[Snapshot]) -> list[str]:
@@ -541,17 +896,21 @@ class PrimeBackend(RuntimeBackend):
         deleted = []
         async with leased_client() as client:
             for snapshot in snapshots:
-                try:
-                    await client.delete_checkpoint(snapshot.id)
-                except Exception as e:  # noqa: BLE001 - provider cleanup is best-effort
-                    if "HTTP 404" in str(e):
-                        # Already gone: an owner that asks again must not ask forever.
-                        deleted.append(snapshot.id)
-                        continue
-                    logger.warning(
-                        "prime: failed to delete checkpoint %s: %s", snapshot.id, e
-                    )
-                else:
+                ids = [snapshot.id, *(peer.id for peer in snapshot.peers.values())]
+                all_deleted = True
+                for checkpoint_id in ids:
+                    try:
+                        await client.delete_checkpoint(checkpoint_id)
+                    except Exception as e:  # noqa: BLE001 - provider cleanup is best-effort
+                        if "HTTP 404" in str(e):
+                            continue
+                        all_deleted = False
+                        logger.warning(
+                            "prime: failed to delete checkpoint %s: %s",
+                            checkpoint_id,
+                            e,
+                        )
+                if all_deleted:
                     deleted.append(snapshot.id)
         return deleted
 
@@ -787,6 +1146,7 @@ class PrimeBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
+        await self._awake.wait()
         try:
             process = await self._client.open_process(
                 self.info.id,
@@ -797,7 +1157,47 @@ class PrimeBackend(RuntimeBackend):
             )
         except Exception as e:
             raise SandboxError(f"prime streaming process failed to start: {e}") from e
-        return PrimeProcess(process)
+        return PrimeProcess(process, self)
+
+    async def attach_exec(
+        self,
+        runtime: Runtime,
+        state: dict[str, Any],
+    ) -> RuntimeProcess:
+        del runtime
+        session_uuid = state["session_uuid"]
+        after_sequence = int(state.get("after_sequence", 0))
+        pending_stdout = list(state.get("pending_stdout") or ())
+        pending_stderr = list(state.get("pending_stderr") or ())
+        exit_code = state.get("exit_code")
+        if exit_code is not None:
+            return PrimeProcess(
+                None,
+                self,
+                session_uuid=session_uuid,
+                after_sequence=after_sequence,
+                pending_stdout=pending_stdout,
+                pending_stderr=pending_stderr,
+                exit_code=int(exit_code),
+            )
+        await self._awake.wait()
+        try:
+            proc = await _attach_process_at(
+                self._client,
+                self.info.id,
+                session_uuid,
+                after_sequence=after_sequence,
+            )
+        except Exception as e:
+            raise SandboxError(f"prime streaming attach failed: {e}") from e
+        return PrimeProcess(
+            proc,
+            self,
+            session_uuid=session_uuid,
+            after_sequence=after_sequence,
+            pending_stdout=pending_stdout,
+            pending_stderr=pending_stderr,
+        )
 
     async def expose(self, port: int) -> str:
         """Publish `port` through a LAN network whose `internet` rule exposes it on this

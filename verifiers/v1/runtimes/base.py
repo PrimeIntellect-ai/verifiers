@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -90,7 +90,7 @@ class RuntimeProcess(ABC):
     stderr: AsyncIterator[bytes]
 
     @abstractmethod
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         pass
 
     @abstractmethod
@@ -111,6 +111,14 @@ class RuntimeProcess(ABC):
 
     async def abandon(self) -> None:
         """Release local client resources without remote signals when the VM is stopping."""
+
+    async def detach(self) -> dict[str, Any] | None:
+        """Release the host stream while leaving the remote process running, returning
+        the cursor state needed to reattach after a memory snapshot/restore."""
+        return None
+
+    async def reattach(self) -> None:
+        """Reconnect a detached process stream after an in-place pause/resume."""
 
 
 async def collect_process(process: RuntimeProcess) -> ProgramResult:
@@ -185,6 +193,10 @@ class Snapshot(BaseModel):
 
     id: str
     """The provider's id for the snapshot."""
+    peers: dict[str, Snapshot] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    """Companion VM snapshots taken in the same stop (such as the split workspace VM
+    under `main` or tool server VMs by server name). Durability waits and deletes cover
+    all peers automatically."""
 
 
 @dataclass
@@ -341,6 +353,16 @@ class RuntimeBackend(ABC):
         booted from (`Program.job`), and return its result like `run`."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support memory snapshots"
+        )
+
+    async def attach_exec(
+        self,
+        runtime: Runtime,
+        state: dict[str, Any],
+    ) -> RuntimeProcess:
+        """Attach to an existing streaming process started before a memory snapshot."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support attaching streaming processes"
         )
 
     async def wait_snapshot(self, snapshot: Snapshot) -> int | None:

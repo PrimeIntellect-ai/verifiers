@@ -11,7 +11,7 @@ import mimetypes
 import shlex
 import uuid
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
@@ -269,6 +269,69 @@ class NativeRemoteTools:
     _shell_buffer: bytes = b""
     _jobs: dict[str, _Job] = field(default_factory=dict)
     _todos: list[dict] = field(default_factory=list)
+
+    async def detach(self) -> dict[str, Any] | None:
+        """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
+        shell_state = None
+        if self._shell is not None:
+            shell_state = await self._shell.detach()
+        jobs_state: dict[str, Any] = {}
+        for task_id, job in self._jobs.items():
+            proc_state = await job.process.detach() if job.status is None else None
+            jobs_state[task_id] = {
+                "log": job.log,
+                "output": bytes(job.output),
+                "status": job.status,
+                "process": proc_state,
+            }
+        return {
+            "cwd": self._cwd,
+            "pending_cwd": self._pending_cwd,
+            "shell": shell_state,
+            "shell_buffer": bytes(self._shell_buffer),
+            "jobs": jobs_state,
+            "todos": list(self._todos),
+        }
+
+    async def reattach(self) -> None:
+        if self._shell is not None:
+            await self._shell.reattach()
+        for job in self._jobs.values():
+            if job.status is None:
+                await job.process.reattach()
+
+    async def restore(self, data: dict[str, Any]) -> None:
+        self._cwd = str(data.get("cwd") or "")
+        self._pending_cwd = data.get("pending_cwd")
+        self._shell_buffer = bytes(data.get("shell_buffer") or b"")
+        self._todos = list(data.get("todos") or ())
+        shell_state = data.get("shell")
+        if shell_state is not None:
+            self._shell = await self.runtime.attach_exec(shell_state)
+        for task_id, entry in (data.get("jobs") or {}).items():
+            proc_state = entry.get("process")
+            if proc_state is None:
+                continue
+            proc = await self.runtime.attach_exec(proc_state)
+            job = _Job(
+                proc,
+                entry["log"],
+                output=bytes(entry.get("output") or b""),
+                status=entry.get("status"),
+            )
+
+            async def collect(stream, j=job):
+                async for chunk in stream:
+                    async with j.lock:
+                        j.output = (j.output + chunk)[-100000:]
+                        await self.runtime.write(j.log, j.output)
+
+            async def complete(j=job, p=proc):
+                await asyncio.gather(collect(p.stdout, j), collect(p.stderr, j))
+                j.status = await p.wait()
+
+            job.done = asyncio.create_task(complete())
+            self._jobs[task_id] = job
 
     async def aclose(self) -> None:
         if self._shell is not None:

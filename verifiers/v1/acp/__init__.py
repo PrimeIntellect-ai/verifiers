@@ -98,54 +98,104 @@ async def _prepare_acp_python(runtime: Runtime) -> list[str]:
 class _ACPRunnerRPC:
     """Host-side framed stdio client to one `acp/runner.py` process in the harness sandbox."""
 
-    def __init__(self, process: RuntimeProcess) -> None:
+    def __init__(
+        self,
+        process: RuntimeProcess,
+        *,
+        buffer: bytes = b"",
+    ) -> None:
         self.process = process
         self._pending: dict[str, asyncio.Future] = {}
         self._write_lock = asyncio.Lock()
         self._error: BaseException | None = None
         self._stderr = bytearray()
-        self._tasks = [
+        self._buffer = bytearray(buffer)
+        self._detached = False
+        self._tasks = self._start_tasks()
+
+    def _start_tasks(self) -> list[asyncio.Task[None]]:
+        return [
             asyncio.create_task(self._receive()),
             asyncio.create_task(self._drain()),
         ]
 
     async def _receive(self) -> None:
-        buffer = bytearray()
         try:
             async for chunk in self.process.stdout:
-                buffer.extend(chunk)
-                while len(buffer) >= 4:
-                    size = int.from_bytes(buffer[:4], "big")
+                self._buffer.extend(chunk)
+                while len(self._buffer) >= 4:
+                    size = int.from_bytes(self._buffer[:4], "big")
                     if size > _MAX_FRAME:
                         raise RuntimeError("ACP runner frame exceeds 32 MiB")
-                    if len(buffer) < size + 4:
+                    if len(self._buffer) < size + 4:
                         break
-                    message = json.loads(buffer[4 : 4 + size])
-                    del buffer[: 4 + size]
+                    message = json.loads(self._buffer[4 : 4 + size])
+                    del self._buffer[: 4 + size]
                     future = self._pending.get(message["id"])
                     if future is not None and not future.done():
                         if "error" in message:
                             future.set_exception(SandboxError(message["error"]))
                         else:
                             future.set_result(message["result"])
+            if self._detached:
+                return
             raise SandboxError(
                 f"ACP runner closed - {self._stderr.decode(errors='replace')}"
             )
+        except asyncio.CancelledError:
+            if self._detached:
+                return
+            raise
         except BaseException as error:  # noqa: BLE001
+            if self._detached:
+                return
             self._error = error
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(error)
 
     async def _drain(self) -> None:
-        async for chunk in self.process.stderr:
-            self._stderr.extend(chunk)
-            del self._stderr[:-4000]
+        try:
+            async for chunk in self.process.stderr:
+                self._stderr.extend(chunk)
+                del self._stderr[:-4000]
+        except asyncio.CancelledError:
+            if self._detached:
+                return
+            raise
+
+    async def detach(self) -> dict[str, Any] | None:
+        """Detach the underlying `command_session` stream while keeping pending calls alive."""
+        self._detached = True
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        proc_state = await self.process.detach()
+        if proc_state is None:
+            return None
+        return {
+            "process": proc_state,
+            "buffer": bytes(self._buffer),
+        }
+
+    async def reattach(self) -> None:
+        """Reconnect the runner stream after an in-place pause/resume."""
+        if not self._detached:
+            return
+        await self.process.reattach()
+        self._detached = False
+        self._tasks = self._start_tasks()
 
     async def call(self, operation: str, **values: Any) -> Any:
         if self._error is not None:
             raise self._error
         request_id = uuid.uuid4().hex
+        return await self.call_with_id(request_id, operation, **values)
+
+    async def call_with_id(self, request_id: str, operation: str, **values: Any) -> Any:
+        if self._error is not None:
+            raise self._error
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         data = json.dumps({**values, "id": request_id, "operation": operation}).encode()
@@ -154,6 +204,17 @@ class _ACPRunnerRPC:
         try:
             async with self._write_lock:
                 await self.process.write(len(data).to_bytes(4, "big") + data)
+            return await future
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def await_reply(self, request_id: str) -> Any:
+        """Wait for a response to a request that was already dispatched before restore."""
+        if self._error is not None:
+            raise self._error
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
             return await future
         finally:
             self._pending.pop(request_id, None)
@@ -331,6 +392,50 @@ class ACPHarnessSession(HarnessSession):
         self._lock = asyncio.Lock()
         self._rpc: _ACPRunnerRPC | None = None
         self._graceful_close: bool = True
+        self._prompt_state: dict[str, Any] | None = None
+        self._detached_rpc: dict[str, Any] | None = None
+
+    async def detach(self) -> dict[str, Any] | None:
+        if self._rpc is None or self._prompt_state is None:
+            return None
+        rpc_state = await self._rpc.detach()
+        if rpc_state is None:
+            return None
+        self._detached_rpc = {
+            "rpc": rpc_state,
+            "prompt": dict(self._prompt_state),
+        }
+        return self._detached_rpc
+
+    async def reattach(self) -> None:
+        self._detached_rpc = None
+        if self._rpc is not None:
+            await self._rpc.reattach()
+
+    def memory_state(self) -> dict[str, Any] | None:
+        if self._detached_rpc is not None:
+            return dict(self._detached_rpc)
+        if self._rpc is None or self._prompt_state is None:
+            return None
+        return {"prompt": dict(self._prompt_state)}
+
+    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
+        rpc_state = state["rpc"]
+        prompt_state = state["prompt"]
+        root_rt = self.runtime.backend.bind(env={}).with_user(None)
+        process = await root_rt.attach_exec(rpc_state["process"])
+        rpc = _ACPRunnerRPC(process, buffer=bytes(rpc_state.get("buffer") or b""))
+        self._rpc = rpc
+        async with self._lock:
+            self._prompt_state = dict(prompt_state)
+            try:
+                response = await rpc.await_reply(prompt_state["request_id"])
+            except BaseException:
+                await run_shielded(self._stop(graceful=False))
+                raise
+            finally:
+                self._prompt_state = None
+        return self._finish(response, int(prompt_state["calls_before"]))
 
     async def _ensure_runner(self) -> _ACPRunnerRPC:
         if self._rpc is None:
@@ -409,8 +514,14 @@ class ACPHarnessSession(HarnessSession):
                 )
             rpc = await self._ensure_runner()
             calls_before = len(self.trace.calls)
+            request_id = uuid.uuid4().hex
+            self._prompt_state = {
+                "request_id": request_id,
+                "calls_before": calls_before,
+            }
             try:
-                response = await rpc.call(
+                response = await rpc.call_with_id(
+                    request_id,
                     "acp_prompt",
                     env=self.config.env,
                     config=config,
@@ -418,6 +529,11 @@ class ACPHarnessSession(HarnessSession):
             except BaseException:
                 await run_shielded(self._stop(graceful=False))
                 raise
+            finally:
+                self._prompt_state = None
+        return self._finish(response, calls_before)
+
+    def _finish(self, response: dict[str, Any], calls_before: int) -> ProgramResult:
         turn = ACPTurn.model_validate(response.get("result"))
         self.trace.root_reply = turn.reply.strip()
         self.trace.info["acp_stop_reason"] = turn.stop_reason

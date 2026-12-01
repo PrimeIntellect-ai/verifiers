@@ -32,6 +32,7 @@ from verifiers.v1.configs.deployment import HARNESS_IMAGE
 from verifiers.v1.configs.interception import InterceptionServerConfig
 from verifiers.v1.configs.runtime import PrimeConfig
 from verifiers.v1.errors import InterceptionError, SandboxError
+from verifiers.v1.interception import rpc as _rpc_mod
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.rpc import FramedRPC
 from verifiers.v1.interception.server import InterceptionServer
@@ -67,149 +68,16 @@ def _default_interception_vm_config() -> PrimeConfig:
 
 # ---------------------------------------------------------------------------
 # VM-side HTTP front-end (executed inside the Prime VM)
+# Reuses `verifiers/v1/interception/rpc.py` directly so the framing protocol
+# lives in one file instead of two.
 # ---------------------------------------------------------------------------
 
 
-_VM_SERVER_BOOTSTRAP = r"""
-import asyncio
-import contextlib
-import json
-import os
-import sys
-
+_VM_HTTP_MAIN = r"""
 from aiohttp import web
 
-MAX_FRAME = 64 * 1024 * 1024
-MAX_WRITE_BATCH = 4 * 1024 * 1024
 MAX_REQUEST_BODY = 1024**3
 HEALTH_PATH = "/vf/health"
-
-
-def encode_frame(header, payload=b""):
-    hdr = json.dumps(header, separators=(",", ":")).encode()
-    if len(hdr) + len(payload) > MAX_FRAME:
-        raise RuntimeError("interception RPC frame exceeds 64 MiB")
-    return len(hdr).to_bytes(4, "big") + len(payload).to_bytes(4, "big") + hdr + payload
-
-
-async def iter_frames(chunks):
-    buf = bytearray()
-    async for chunk in chunks:
-        buf.extend(chunk)
-        while len(buf) >= 8:
-            hsz = int.from_bytes(buf[:4], "big")
-            psz = int.from_bytes(buf[4:8], "big")
-            total = hsz + psz
-            if total > MAX_FRAME:
-                raise RuntimeError("interception RPC frame exceeds 64 MiB")
-            if len(buf) < 8 + total:
-                break
-            hdr = json.loads(buf[8 : 8 + hsz])
-            payload = bytes(buf[8 + hsz : 8 + total])
-            del buf[: 8 + total]
-            yield hdr, payload
-    if buf:
-        raise RuntimeError("incomplete interception RPC frame")
-
-
-class RPCError(Exception):
-    def __init__(self, payload):
-        self.payload = payload
-        super().__init__(str(payload))
-
-
-class FramedRPC:
-    def __init__(self, chunks, write, handler):
-        self._chunks = chunks
-        self._write = write
-        self._handler = handler
-        self._pending = {}
-        self._tasks = set()
-        self._out_queue = asyncio.Queue()
-        self._closed = None
-        self._next_id = 0
-        self._writer = asyncio.create_task(self._write_loop())
-        self._reader = asyncio.create_task(self._read_loop())
-
-    async def _write_loop(self):
-        try:
-            while True:
-                first = await self._out_queue.get()
-                batch = bytearray(first)
-                while not self._out_queue.empty() and len(batch) < MAX_WRITE_BATCH:
-                    batch.extend(self._out_queue.get_nowait())
-                await self._write(bytes(batch))
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            self._fail(error)
-
-    def _fail(self, error):
-        if self._closed is None:
-            self._closed = error
-        for fut in list(self._pending.values()):
-            if not fut.done():
-                fut.set_exception(error)
-
-    def _enqueue(self, header, payload=b""):
-        if self._closed is not None:
-            raise self._closed
-        self._out_queue.put_nowait(encode_frame(header, payload))
-
-    async def _dispatch(self, header, payload):
-        req_id = header.get("id")
-        try:
-            result = await self._handler(header["op"], header.get("params") or {}, payload)
-        except Exception as error:
-            if req_id is not None:
-                with contextlib.suppress(Exception):
-                    self._enqueue(
-                        {
-                            "reply": req_id,
-                            "error": {"type": type(error).__name__, "message": str(error)},
-                        }
-                    )
-            return
-        if req_id is not None:
-            with contextlib.suppress(Exception):
-                self._enqueue({"reply": req_id, "result": result})
-
-    async def _read_loop(self):
-        try:
-            async for header, payload in iter_frames(self._chunks):
-                if "reply" in header:
-                    fut = self._pending.get(header["reply"])
-                    if fut is not None and not fut.done():
-                        if "error" in header:
-                            fut.set_exception(RPCError(header["error"]))
-                        else:
-                            fut.set_result((header.get("result"), payload))
-                elif "op" in header:
-                    task = asyncio.create_task(self._dispatch(header, payload))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
-            raise EOFError("RPC stream closed")
-        except BaseException as error:
-            self._fail(error)
-
-    async def call_binary(self, op, payload=b"", **params):
-        if self._closed is not None:
-            raise self._closed
-        self._next_id += 1
-        req_id = str(self._next_id)
-        fut = asyncio.get_running_loop().create_future()
-        self._pending[req_id] = fut
-        try:
-            self._enqueue({"id": req_id, "op": op, "params": params}, payload)
-            return await fut
-        finally:
-            self._pending.pop(req_id, None)
-
-    async def notify(self, op, payload=b"", **params):
-        if self._closed is not None:
-            return
-        with contextlib.suppress(Exception):
-            self._enqueue({"op": op, "params": params}, payload)
 
 
 async def _main():
@@ -276,18 +144,14 @@ async def _main():
             if not init.get("stream"):
                 resp = web.Response(status=init["status"], body=body)
                 for name, value in init.get("headers") or ():
-                    low = name.lower()
-                    if low == "content-length":
-                        continue
-                    resp.headers.add(name, value)
+                    if name.lower() != "content-length":
+                        resp.headers.add(name, value)
                 return resp
 
             stream = web.StreamResponse(status=init["status"])
             for name, value in init.get("headers") or ():
-                low = name.lower()
-                if low == "content-length":
-                    continue
-                stream.headers.add(name, value)
+                if name.lower() != "content-length":
+                    stream.headers.add(name, value)
             await stream.prepare(request)
             streaming_started = True
             while True:
@@ -328,7 +192,7 @@ async def _main():
         port = site._server.sockets[0].getsockname()[1]
         await rpc.notify("ready", port=port)
         stop_wait = asyncio.create_task(stop_event.wait())
-        done, pending = await asyncio.wait(
+        _, pending = await asyncio.wait(
             {rpc._reader, stop_wait}, return_when=asyncio.FIRST_COMPLETED
         )
         for task in pending:
@@ -342,6 +206,13 @@ async def _main():
 
 asyncio.run(_main())
 """
+
+
+def _vm_server_bootstrap() -> str:
+    from pathlib import Path
+
+    rpc_source = Path(_rpc_mod.__file__).read_text(encoding="utf-8")
+    return f"{rpc_source}\nimport os, sys\n{_VM_HTTP_MAIN}"
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +314,7 @@ class PrimeLanInterceptionServer(Interception):
 
         runtime = backend.bind()
         script_path = "/tmp/vf-interception-server.py"
-        await runtime.write(script_path, _VM_SERVER_BOOTSTRAP.encode("utf-8"))
+        await runtime.write(script_path, _vm_server_bootstrap().encode("utf-8"))
         check = await runtime.run(["python3", "-c", "import aiohttp"], {})
         if check.exit_code != 0:
             install_cmd = (

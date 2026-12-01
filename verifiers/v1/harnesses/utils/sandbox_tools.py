@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
 from verifiers.v1.runtimes import Runtime
@@ -38,6 +39,18 @@ class SandboxTools:
         return ToolMessage.model_validate(
             bound_tool_message(result.model_dump(exclude_none=True))
         )
+
+    async def detach(self) -> dict[str, Any] | None:
+        fn = getattr(self._adapter, "detach", None)
+        return await fn() if fn is not None else None
+
+    async def reattach(self) -> None:
+        if fn := getattr(self._adapter, "reattach", None):
+            await fn()
+
+    async def restore(self, data: dict[str, Any]) -> None:
+        if fn := getattr(self._adapter, "restore", None):
+            await fn(data)
 
     async def aclose(self) -> None:
         if close := getattr(self._adapter, "aclose", None):

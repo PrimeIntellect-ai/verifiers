@@ -17,7 +17,6 @@ from verifiers.v1.runtimes.backends.docker import cli as docker_cli
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
 from verifiers.v1.runtimes.private_network import (
-    keepalive,
     lan_host,
     private_network,
 )
@@ -98,6 +97,8 @@ def _make_harness(d):
                 else base.block,
             }
         )
+        if d.harness_restore is not None:
+            config = PrimeBackend.restore_config(config, d.harness_restore)
     elif isinstance(workspace, DockerConfig):
         base = d.config.harness
         explicit = base.model_fields_set
@@ -176,10 +177,6 @@ class _SplitDeployment(_DeploymentStrategy):
                     group.create_task(d.own(d.harness_backend))
             except ExceptionGroup as failed:
                 raise failed.exceptions[0]
-        if isinstance(d.execution_backend, PrimeBackend):
-            await d.enter(keepalive(d.execution_backend))
-        if isinstance(d.harness_backend, PrimeBackend):
-            await d.enter(keepalive(d.harness_backend))
         d.target_backends = {"main": d.execution_backend}
 
     async def prepare_execution(self, d, routes, state_route=None):

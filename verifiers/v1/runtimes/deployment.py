@@ -9,10 +9,12 @@ import hashlib
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.errors import HarnessError, SandboxError
@@ -36,6 +38,8 @@ logger = get_logger(__name__)
 
 _MAX_RECEIPTS = 100_000
 _MAX_RECEIPT_BYTES = 128 * 1024 * 1024
+_RECEIPT_CHECKPOINT_WINDOW = 30.0
+_EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
 
 @dataclass(frozen=True)
@@ -166,6 +170,16 @@ class _Worker:
     eof: set[str] = field(default_factory=set)
 
 
+@dataclass
+class _Receipt:
+    fingerprint: bytes
+    task: asyncio.Task[dict]
+    operation: str
+    completed_at: float | None = None
+    result: dict | None = None
+    sent: bool = False
+
+
 class ExecutionConnection:
     """Host-owned registration, stdio relay, and lifecycle for worker-sandbox processes.
 
@@ -177,13 +191,14 @@ class ExecutionConnection:
         self.runtime = runtime
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
-        self.receipts: dict[str, tuple[bytes, asyncio.Task]] = {}
+        self.receipts: dict[str, _Receipt] = {}
         self._open_lock = asyncio.Lock()
         self._receipt_bytes = 0
         self.closed = False
         self._workers = WorkerGroup()
         self._stdio_marker: dict[str, str] | None = None
         self._abandon_on_close = False
+        self._active_mutations: set[asyncio.Task[Any]] = set()
 
     def _retain(self, size: int) -> None:
         if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
@@ -200,14 +215,117 @@ class ExecutionConnection:
             self._stdio_marker = self._workers.mark(self.runtime)
         return await self.runtime.exec(argv, {**env, **self._stdio_marker})
 
+    def mark_sent(self, request_id: str) -> None:
+        receipt = self.receipts.get(request_id)
+        if receipt is not None:
+            receipt.sent = True
+
+    async def drain_mutations(self) -> None:
+        """Wait for any in-flight `open`/`write`/`kill` calls to settle before pause."""
+        while self._active_mutations:
+            pending = list(self._active_mutations)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def checkpoint(self) -> dict[str, Any]:
+        """Detach every live worker stream and serialize state for `Checkpoint.session`."""
+        await self.drain_mutations()
+        workers: dict[str, Any] = {}
+        for process_id, worker in self.workers.items():
+            proc_state = await worker.process.detach()
+            if proc_state is None:
+                raise SandboxError(
+                    f"worker {worker.name!r} does not support stream detach"
+                )
+            workers[process_id] = {
+                "name": worker.name,
+                "eof": sorted(worker.eof),
+                "process": proc_state,
+            }
+        now = time.monotonic()
+        recent_receipts: dict[str, dict[str, Any]] = {}
+        for req_id, rec in self.receipts.items():
+            if rec.result is None or rec.completed_at is None:
+                continue
+            if not rec.sent or now - rec.completed_at <= _RECEIPT_CHECKPOINT_WINDOW:
+                recent_receipts[req_id] = {
+                    "fingerprint": rec.fingerprint,
+                    "operation": rec.operation,
+                    "result": rec.result,
+                }
+        return {
+            "commands": {
+                name: [list(argv), dict(env)]
+                for name, (argv, env) in self.commands.items()
+            },
+            "stdio_marker": dict(self._stdio_marker) if self._stdio_marker else None,
+            "worker_group": [
+                {"marker": marker, "keep_detached": keep_detached}
+                for _, marker, keep_detached in self._workers._listeners
+            ],
+            "workers": workers,
+            "receipts": recent_receipts,
+        }
+
+    async def reattach(self) -> None:
+        """Reattach every detached worker stream after an in-place pause/resume."""
+        if self.workers:
+            await asyncio.gather(
+                *(worker.process.reattach() for worker in self.workers.values())
+            )
+
+    async def restore(self, data: dict[str, Any]) -> None:
+        """Rebuild worker handles, commands, receipts, and cleanup markers from a checkpoint."""
+        self.commands = {
+            name: (list(pair[0]), dict(pair[1]))
+            for name, pair in (data.get("commands") or {}).items()
+        }
+        marker = data.get("stdio_marker")
+        self._stdio_marker = dict(marker) if isinstance(marker, dict) else None
+        self._workers._listeners = [
+            (self.runtime, entry["marker"], bool(entry.get("keep_detached", False)))
+            for entry in (data.get("worker_group") or ())
+        ]
+        now = time.monotonic()
+        for req_id, entry in (data.get("receipts") or {}).items():
+            fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+            fut.set_result(entry["result"])
+            self.receipts[req_id] = _Receipt(
+                fingerprint=bytes(entry["fingerprint"]),
+                task=fut,  # type: ignore[arg-type]
+                operation=entry.get("operation", ""),
+                completed_at=now,
+                result=entry["result"],
+                sent=False,
+            )
+        workers_data = data.get("workers") or {}
+        if workers_data:
+
+            async def attach_one(pid: str, info: dict[str, Any]) -> None:
+                proc = await self.runtime.attach_exec(info["process"])
+                self.workers[pid] = _Worker(
+                    name=info["name"],
+                    process=proc,
+                    eof=set(info.get("eof") or ()),
+                )
+
+            await asyncio.gather(
+                *(attach_one(pid, info) for pid, info in workers_data.items())
+            )
+
     async def handle(self, body: dict) -> dict:
         if self.closed:
             raise HarnessError("split execution bridge is closed")
         request_id = body.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             raise HarnessError("split execution requires a request_id")
-        if body.get("operation") in {"kill", "wait"}:
-            return await self._handle(body)
+        operation = body.get("operation")
+        if operation in {"kill", "wait"}:
+            if operation == "kill":
+                task = asyncio.create_task(self._handle(body, request_id))
+                self._active_mutations.add(task)
+                task.add_done_callback(self._active_mutations.discard)
+                return await asyncio.shield(task)
+            return await self._handle(body, request_id)
         encoded = json.dumps(body, sort_keys=True).encode()
         fingerprint = hashlib.sha256(encoded).digest()
         receipt = self.receipts.get(request_id)
@@ -218,23 +336,35 @@ class ExecutionConnection:
                 )
             size = len(encoded)
             self._retain(size + len(fingerprint))
+            record = _Receipt(
+                fingerprint=fingerprint,
+                task=None,  # type: ignore[arg-type]
+                operation=str(operation or ""),
+            )
 
-            async def execute():
+            async def execute() -> dict:
                 try:
-                    return await self._handle(body)
+                    result = await self._handle(body, request_id)
+                    record.result = result
+                    record.completed_at = time.monotonic()
+                    return result
                 finally:
                     self._receipt_bytes -= size
 
             task = asyncio.create_task(execute())
-            self.receipts[request_id] = (fingerprint, task)
+            record.task = task
+            if operation in {"open", "write"}:
+                self._active_mutations.add(task)
+                task.add_done_callback(self._active_mutations.discard)
+            self.receipts[request_id] = record
+            receipt = record
         else:
-            previous, task = receipt
-            if previous != fingerprint:
+            if receipt.fingerprint != fingerprint:
                 raise HarnessError("split execution request_id was reused")
         del encoded
-        return await asyncio.shield(task)
+        return await asyncio.shield(receipt.task)
 
-    async def _handle(self, body: dict) -> dict:
+    async def _handle(self, body: dict, request_id: str) -> dict:
         operation = body.get("operation")
         process_id = body.get("process_id")
         if not isinstance(process_id, str) or not process_id:
@@ -265,8 +395,9 @@ class ExecutionConnection:
                 data = base64.b64decode(body["data"], validate=True)
             except (KeyError, ValueError, TypeError) as error:
                 raise HarnessError("invalid split stdin payload") from error
+            input_uuid = str(uuid.uuid5(_EXEC_INPUT_NAMESPACE, request_id))
             async with worker.stdin_lock:
-                await worker.process.write(data)
+                await worker.process.write(data, input_uuid=input_uuid)
             return {}
         if operation == "read":
             stream = body.get("stream")
@@ -325,7 +456,7 @@ class ExecutionConnection:
         if self.closed:
             return
         self.closed = True
-        tasks = [task for _, task in self.receipts.values()]
+        tasks = [rec.task for rec in self.receipts.values()]
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -346,7 +477,7 @@ class ExecutionConnection:
             self._workers._listeners.clear()
             return
         self.closed = True
-        tasks = [task for _, task in self.receipts.values()]
+        tasks = [rec.task for rec in self.receipts.values()]
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -425,6 +556,7 @@ class Deployment:
         for_agent: bool = False,
         execution_network: RuntimeConfig | None = None,
         harness_image: Callable[[str], str] | None = None,
+        harness_restore: Any = None,
     ):
         self.backend = backend
         self.spec = spec
@@ -438,6 +570,7 @@ class Deployment:
         self.borrowed_runtime = borrowed_runtime
         self.execution_network = execution_network or backend.config
         self.harness_image = harness_image
+        self.harness_restore = harness_restore
         self.for_agent = for_agent
         self.control_routes: list[str] = []
         from verifiers.v1.runtimes.strategies import _deployment_strategy

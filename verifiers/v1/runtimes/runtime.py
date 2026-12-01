@@ -173,6 +173,10 @@ class Runtime:
         """Start `argv` and return a handle that streams its stdio."""
         return await self.backend.exec(self, argv, env)
 
+    async def attach_exec(self, state: dict[str, Any]) -> RuntimeProcess:
+        """Attach to a streaming process started before a memory snapshot."""
+        return await self.backend.attach_exec(self, state)
+
     async def run_background(
         self, argv: list[str], env: dict[str, str], log: str
     ) -> None:
