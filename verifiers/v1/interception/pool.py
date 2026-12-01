@@ -56,7 +56,12 @@ class StaticInterceptionPool(Interception):
             await self.stack.enter_async_context(server)
 
     @asynccontextmanager
-    async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
+    async def acquire(
+        self,
+        session: RolloutSession,
+        *,
+        lan_network_id: str | None = None,
+    ) -> AsyncIterator[Slot]:
         # server.acquire registers before its first yield, so concurrent acquires see the
         # updated load before choosing their own least-loaded server.
         healthy = [server for server in self.servers if server.healthy]
@@ -65,7 +70,7 @@ class StaticInterceptionPool(Interception):
                 "no interception servers left: all their tunnels are gone"
             )
         server = min(healthy, key=lambda s: s.load)
-        async with server.acquire(session) as slot:
+        async with server.acquire(session, lan_network_id=lan_network_id) as slot:
             yield slot
 
 
@@ -137,7 +142,13 @@ class ElasticInterceptionPool(Interception):
         return server
 
     @asynccontextmanager
-    async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
+    async def acquire(
+        self,
+        session: RolloutSession,
+        *,
+        lan_network_id: str | None = None,
+    ) -> AsyncIterator[Slot]:
+        del lan_network_id
         if self._warm_task is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._warm_task)

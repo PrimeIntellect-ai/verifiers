@@ -370,6 +370,9 @@ class RolloutSession:
     """Point everything this rollout reaches the interception server through at a new
     base URL (the server replaced its tunnel). None when the rollout cannot move: its
     tunnel loss then fails it."""
+    local_state_base: str | None = field(default=None, repr=False)
+    """Host-loopback base URL for `/state` + `/task` when `base_url` is a Prime LAN address
+    that host-local tool servers cannot resolve."""
     error: "RolloutError | None" = None
     """The latest unresolved model-call failure. The harness only sees it as an HTTP error, so
     when its program dies on it the rollout records this original error instead of a secondary

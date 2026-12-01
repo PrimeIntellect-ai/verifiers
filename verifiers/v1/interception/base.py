@@ -54,6 +54,12 @@ class Interception(ABC):
         await self.stop()
 
     @abstractmethod
-    def acquire(self, session: RolloutSession) -> AbstractAsyncContextManager[Slot]:
+    def acquire(
+        self,
+        session: RolloutSession,
+        *,
+        lan_network_id: str | None = None,
+    ) -> AbstractAsyncContextManager[Slot]:
         """Register `session` on a server (bringing one up if needed) and yield its `Slot`;
-        free it on exit."""
+        free it on exit. When `lan_network_id` is given and the interception runs inside a
+        Prime VM, that VM joins the rollout's private LAN for the duration of the slot."""

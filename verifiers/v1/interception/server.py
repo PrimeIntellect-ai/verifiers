@@ -516,7 +516,13 @@ class InterceptionServer(Interception):
             session.release()
 
     @asynccontextmanager
-    async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
+    async def acquire(
+        self,
+        session: RolloutSession,
+        *,
+        lan_network_id: str | None = None,
+    ) -> AsyncIterator[Slot]:
+        del lan_network_id
         model_secret, state_secret = self.register(session)
         try:
             yield self.base_url, model_secret, state_secret

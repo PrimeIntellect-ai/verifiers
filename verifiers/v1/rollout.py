@@ -609,6 +609,7 @@ class Rollout:
                         self._session,
                         toolsets,
                         self._shared_tools,
+                        lan_network_id=self.deployment.lan_network_id,
                     )
                 )
                 harness_base = self._agent_runtime.host_url(
@@ -646,6 +647,7 @@ class Rollout:
                         proxy_mcp=self._session.proxy_mcp,
                         state_route=self.trace.id,
                         state_base=base_url,
+                        local_state_base=self._session.local_state_base,
                         services=services,
                         hosts=self.deployment.hosts,
                         # Tool servers on VMs of their own, by server name; an explicit
@@ -677,7 +679,8 @@ class Rollout:
                         *remote_tools,
                         *([upstream] if self._relay else []),
                     ]
-                    if urlsplit(url).hostname not in internal
+                    if (host := urlsplit(url).hostname) not in internal
+                    and not (host and host.endswith(".sandbox.internal"))
                 ]
                 self.deployment.control_routes = [
                     base_url,

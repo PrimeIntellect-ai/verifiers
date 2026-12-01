@@ -36,11 +36,16 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects import parse_message
 from verifiers.v1.errors import RolloutError, TaskError, boundary
 from verifiers.v1.harness import Harness
-from verifiers.v1.interception import Interception, InterceptionServer
+from verifiers.v1.interception import (
+    Interception,
+    InterceptionServer,
+    PrimeLanInterceptionServer,
+)
 from verifiers.v1.mcp import SharedToolServer
 from verifiers.v1.restore import open_restore, restoring, unsaveable
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.runtimes import (
+    PrimeConfig,
     Runtime,
     RuntimeConfig,
     Snapshot,
@@ -679,7 +684,7 @@ class Agent:
         # untrainable and traces are stamped from here; inert outside an env.
         self.trainable: bool = True
         self._entered = False
-        self._server: InterceptionServer | None = None
+        self._server: Interception | None = None
         self._warned_resources: set[tuple[str, str]] = set()
 
     async def __aenter__(self) -> Self:
@@ -689,11 +694,14 @@ class Agent:
             raise RuntimeError("Agent is closed; create a new agent")
         self._entered = True
         if self.interception is None:
-            # Sized to the runtime policy (remote needs the tunnel); runs the
-            # server can't serve fall back per run.
-            self._server = InterceptionServer(
-                requires_tunnel=not runtime_is_local(self.runtime_config)
-            )
+            # Prime runtimes use a Prime-VM interception server over the rollout LAN
+            # (no tunnel); other remote runtimes open a tunnel; local stays on loopback.
+            if isinstance(self.runtime_config, PrimeConfig):
+                self._server = PrimeLanInterceptionServer()
+            else:
+                self._server = InterceptionServer(
+                    requires_tunnel=not runtime_is_local(self.runtime_config)
+                )
             try:
                 await self._server.__aenter__()
             except BaseException:
@@ -710,11 +718,17 @@ class Agent:
             await server.__aexit__(*exc)
 
     def _interception_for(
-        self, run_is_local: bool, task: Task, shared_tools: Mapping
+        self,
+        run_is_local: bool,
+        task: Task,
+        shared_tools: Mapping,
+        *,
+        run_is_prime: bool = False,
     ) -> Interception | None:
         """Which interception this run rides: an injected one always (its owner
         sized its reach); the owned server only when provably reachable from all
-        the run's consumers — when it tunnels, else for a local run with no tool
+        the run's consumers — when it tunnels, when it's a Prime LAN VM serving a
+        Prime run with no remote shared tools, or for a local run with no tool
         servers in play (such servers may sit in a remote runtime and must reach
         `/state`). Otherwise `None`: a per-run server sized to the task."""
         if self.interception is not None:
@@ -725,9 +739,16 @@ class Agent:
             # Shared state credentials are attached per run, after this owned
             # server was created; let the rollout size a scoped server instead.
             return None
-        if self._server.tunnel is not None or (
-            run_is_local and not shared_tools and not task.toolsets(task.config)
-        ):
+        if isinstance(self._server, PrimeLanInterceptionServer):
+            if run_is_prime and not any(
+                not tool.external and not tool.local for tool in shared_tools.values()
+            ):
+                return self._server
+            return None
+        if (
+            isinstance(self._server, InterceptionServer)
+            and self._server.tunnel is not None
+        ) or (run_is_local and not shared_tools and not task.toolsets(task.config)):
             return self._server
         return None
 
@@ -1240,7 +1261,12 @@ class Agent:
             "timeouts": timeouts,
             "limits": self.limits,
             "shared_tools": shared_tools,
-            "interception": self._interception_for(run_is_local, task, shared_tools),
+            "interception": self._interception_for(
+                run_is_local,
+                task,
+                shared_tools,
+                run_is_prime=isinstance(runtime_config, PrimeConfig),
+            ),
             "runtime": runtime,
         }
 

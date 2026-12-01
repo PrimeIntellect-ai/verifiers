@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from verifiers.v1.configs.deployment import (
     DOCKER_HARNESS_IMAGE,
@@ -261,31 +262,40 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
     _internal: frozenset[str] = frozenset()
 
     async def start(self, d):
-        if d.borrowed_runtime is not None:
+        native = isinstance(d.spec, ServicesSpec)
+        members = d.spec.services if native else d.tool_vms
+        if d.borrowed_runtime is not None and (native or members):
             raise ValueError(
                 "a deployment with service VMs cannot borrow a single target"
             )
-        native = isinstance(d.spec, ServicesSpec)
-        members = d.spec.services if native else d.tool_vms
-        d.execution_backend = d.backend
-        d.backend.env = d.env
+        borrowed = d.borrowed_runtime is not None
+        d.execution_backend = d.borrowed_runtime.backend if borrowed else d.backend
+        if not borrowed:
+            d.backend.env = d.env
         if d.for_agent:
             d.harness_backend = _make_harness(d)
         self._services = await d.enter(AsyncExitStack())
+        network_ids: list[str] = []
         vms = await self._services.enter_async_context(
             private_network(
-                d.backend,
+                d.execution_backend,
                 members,
                 interconnect=native,
                 networks=self._networks,
                 harness=d.harness_backend,
                 harness_peers=d.tool_services,
+                borrowed_workspace=borrowed,
+                allow_interception=d.for_agent or bool(members),
+                internal_members=self._internal,
+                network_id_out=network_ids,
             )
         )
-        d.target_backends = {"main": d.backend, **vms}
+        if network_ids:
+            d.lan_network_id = network_ids[0]
+        d.target_backends = {"main": d.execution_backend, **vms}
         d.hosts = {name: lan_host(backend) for name, backend in vms.items()}
         if native:
-            d.hosts["main"] = lan_host(d.backend)
+            d.hosts["main"] = lan_host(d.execution_backend)
 
     async def prepare_execution(self, d, routes, state_route=None):
         calls = []
@@ -296,21 +306,25 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 else:
                     calls.append(backend.prepare_execution(routes))
             else:
-                own = (
-                    [backend.host_url(state_route)]
-                    if state_route and name not in self._internal
-                    else []
-                )
+                if state_route and name not in self._internal:
+                    resolved = backend.host_url(state_route)
+                    host = urlsplit(resolved).hostname or ""
+                    own = [] if host.endswith(".sandbox.internal") else [resolved]
+                else:
+                    own = []
                 calls.append(backend.prepare_execution(own))
         if d.harness_backend is not None:
             calls.append(d.harness_backend.prepare_execution(routes))
         await asyncio.gather(*calls)
 
     async def stop_execution(self, d):
-        vms = [d.execution_backend]
+        vms = []
+        if d.borrowed_runtime is None:
+            vms.append(d.execution_backend)
         if d.harness_backend is not None:
             vms.append(d.harness_backend)
-        await asyncio.gather(*(vm.stop() for vm in vms))
+        if vms:
+            await asyncio.gather(*(vm.stop() for vm in vms))
 
     async def prepare_verifier(self, deployment):
         try:
@@ -417,7 +431,7 @@ def _deployment_strategy(
                 "cannot run Compose services; use ServicesSpec on Prime or local Docker"
             )
         return _ContainerDeployment()
-    if isinstance(backend, PrimeBackend) and tool_vms:
+    if isinstance(backend, PrimeBackend) and (tool_vms or has_harness):
         return _PrivateNetworkDeployment()
     if has_harness:
         return _SplitDeployment()

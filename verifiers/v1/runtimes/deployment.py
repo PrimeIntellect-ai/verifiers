@@ -452,6 +452,8 @@ class Deployment:
         self.target_backends: dict[str, RuntimeBackend] = {}
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
+        self.lan_network_id: str | None = None
+        """Prime private LAN network ID created for this rollout, when deployed on Prime."""
         self.harness_backend: RuntimeBackend | None = None
         self.execution_backend: RuntimeBackend | None = None
         self._stack = AsyncExitStack()

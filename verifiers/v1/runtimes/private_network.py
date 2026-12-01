@@ -31,6 +31,7 @@ logger = get_logger(__name__)
 WORKSPACE_TAG = "vf-workspace"
 HARNESS_TAG = "vf-harness"
 TASK_TAG = "vf-task"
+INTERCEPTION_TAG = "vf-interception"
 
 
 def tool_vms(
@@ -99,6 +100,10 @@ async def private_network(
     networks: Mapping[str, list[str]] | None = None,
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
+    borrowed_workspace: bool = False,
+    allow_interception: bool = False,
+    internal_members: Collection[str] = (),
+    network_id_out: list[str] | None = None,
 ) -> AsyncIterator[dict[str, RuntimeBackend]]:
     """Own one rollout's workspace, services and optional harness on a private LAN."""
     if not isinstance(workspace, PrimeBackend):
@@ -142,6 +147,17 @@ async def private_network(
         )
         if "main" in harness_peers:
             rules.append(LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{WORKSPACE_TAG}"))
+    if allow_interception:
+        # The harness and non-internal tool/service VMs reach the interception VM;
+        # the untrusted workspace never gets a route to it.
+        if harness is not None:
+            rules.append(
+                LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{INTERCEPTION_TAG}")
+            )
+        internal_set = set(internal_members)
+        for name, tag in tags.items():
+            if name not in internal_set:
+                rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{INTERCEPTION_TAG}"))
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(leased_client())
         name = f"vf-{uuid.uuid4().hex[:16]}"
@@ -160,30 +176,56 @@ async def private_network(
             return network.id
 
         network_id = await run_shielded(create_network())
+        if network_id_out is not None:
+            network_id_out.append(network_id)
         backends = {
             name: make_backend(cfg, f"{workspace.name}-{tags[name]}")
             for name, cfg in members.items()
         }
-        targets = [
-            (workspace, memberships["main"]),
+        owned_targets: list[tuple[RuntimeBackend, list[str]]] = [
             *((vm, memberships[name]) for name, vm in backends.items()),
         ]
+        if not borrowed_workspace:
+            owned_targets.insert(0, (workspace, memberships["main"]))
         if harness is not None:
-            targets.append((harness, [HARNESS_TAG]))
+            owned_targets.append((harness, [HARNESS_TAG]))
 
         async def stop_vms() -> None:
             await asyncio.gather(
-                *(vm.stop() for vm, _ in targets), return_exceptions=True
+                *(vm.stop() for vm, _ in owned_targets), return_exceptions=True
             )
+
+        async def detach_borrowed_workspace() -> None:
+            if workspace.stopped or workspace.info.id is None:
+                return
+            try:
+                await client.remove_lan_member(network_id, workspace.info.id)
+            except Exception:
+                logger.warning(
+                    "Failed to detach borrowed prime workspace %s from LAN %s",
+                    workspace.info.id,
+                    network_id,
+                    exc_info=True,
+                )
 
         # Own every VM before startup so a cancelled or failed create still unwinds.
         stack.push_async_callback(stop_vms)
+        if borrowed_workspace:
+            stack.push_async_callback(lambda: run_shielded(detach_borrowed_workspace()))
         try:
             async with asyncio.TaskGroup() as group:
-                for backend, member_tags in targets:
+                for backend, member_tags in owned_targets:
                     assert isinstance(backend, PrimeBackend)
                     backend.lan = (network_id, member_tags)
                     group.create_task(backend.start())
+                if borrowed_workspace:
+                    if workspace.info.id is None:
+                        raise ValueError("borrowed Prime workspace has no sandbox id")
+                    group.create_task(
+                        client._join_lan(
+                            network_id, workspace.info.id, memberships["main"]
+                        )
+                    )
         except ExceptionGroup as failed:
             raise failed.exceptions[0]
         for backend in backends.values():
@@ -191,5 +233,6 @@ async def private_network(
         if harness is not None:
             await stack.enter_async_context(keepalive(workspace))
             await stack.enter_async_context(keepalive(harness))
-        logger.debug("Joined private LAN %s with %d VMs", network_id, len(targets))
+        total = len(owned_targets) + (1 if borrowed_workspace else 0)
+        logger.debug("Joined private LAN %s with %d VMs", network_id, total)
         yield backends
