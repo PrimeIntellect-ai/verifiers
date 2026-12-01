@@ -1159,6 +1159,7 @@ class RolloutSession:
         for task in list(self.tasks):
             task.cancel()
         self.flush_rewrites()
+        self.idempotent_requests.clear()
 
     async def refused(self) -> str | None:
         """The framework's limits (turns / token budget) and `@stop` checks, run before each
