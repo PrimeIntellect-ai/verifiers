@@ -1516,3 +1516,83 @@ def test_acp_idle_memory_state_and_reattach():
     restored.reattach({"runner": ["uv", "run", "runner.py"]})
     assert restored._detached == ["uv", "run", "runner.py"]
     assert restored._attached is None
+
+
+async def test_save_skipped_while_interaction_is_replaying():
+    """A restored interaction refuses snapshots until replay finishes so a concurrent
+    `save_all` cannot pair the restored box with partially replayed host segments."""
+    from verifiers.v1.agent import Interaction
+
+    run, backend, _ = make_rollout(running=False)
+    run._has_user = True
+    run._ready = True
+    run._replaying = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._initial_info = {}
+    run._initial_state = {}
+    run._harness_session = SimpleNamespace(  # type: ignore[assignment]
+        memory_state=lambda: None,
+        idle_memory_state=lambda: None,
+    )
+    run.trace.nodes = [
+        MessageNode(parent=None, message=UserMessage(content="open"), sampled=False),
+        MessageNode(parent=0, message=AssistantMessage(content="r0"), sampled=True),
+    ]
+    backend.durable.set()
+
+    replay = {
+        "segments": [
+            {"nodes_before": 0, "nodes_after": 2, "root_reply": "r0", "input": None}
+        ],
+        "active": None,
+    }
+    interaction = Interaction(run, replay=replay)
+
+    assert await run.save() is None
+    assert backend.taken == 0
+
+    seg0 = await interaction.turn()
+    assert seg0.last_reply == "r0"
+    assert not run._replaying
+    assert await run.save() is not None
+    assert backend.taken == 1
+
+
+async def test_step_delta_failure_fails_rollout_and_clears_segment_start():
+    """A corrupted `state_delta` on restore fails `step` cleanly inside its try/finally
+    so `_segment_start` and `_active_segment` never leak."""
+    from pydantic import Field
+
+    class TypedState(vf.State):
+        count: int = Field(default=0)
+
+    run, _, _ = make_rollout(running=True)
+    run.trace.state = TypedState()
+    run._has_user = True
+    run._ready = True
+    run._replaying = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._agent_time_remaining = None
+    run._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
+    run.deployment = SimpleNamespace()  # type: ignore[assignment]
+    run.deadline_at = None
+    run._relay = None
+    run._borrowed_runtime = None
+    run._attempt = 1
+
+    ok = await run.step(
+        segment={
+            "nodes_before": 0,
+            "turns_before": 0,
+            "input": None,
+            "state_delta": {"count": "not-an-int"},
+        }
+    )
+    assert not ok
+    assert not run.ok
+    assert run._segment_start is None
+    assert run._active_segment is None

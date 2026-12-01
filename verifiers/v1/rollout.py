@@ -167,6 +167,7 @@ class Rollout:
 
     _has_user: bool = False
     _ready: bool = False
+    _replaying: bool = False
     _active_segment: dict[str, Any] | None = None
     _initial_info: dict[str, Any] | None = None
     _initial_state: dict[str, Any] | None = None
@@ -360,6 +361,7 @@ class Rollout:
         self._failure: Exception | None = None
         self._opened = False
         self._ready = False
+        self._replaying = False
         self._completed_segments: list[dict[str, Any]] = []
         self._active_segment: dict[str, Any] | None = None
         self._initial_info: dict[str, Any] | None = None
@@ -883,6 +885,7 @@ class Rollout:
                         )
                         self._harness_session.memory = self._memory
                         if self._has_user and restored:
+                            self._replaying = True
                             interaction_live = self._live("interaction")
                             if "initial_info" in interaction_live:
                                 self._initial_info = copy.deepcopy(
@@ -990,10 +993,10 @@ class Rollout:
                         trace.root_reply = root_reply_before
                         return False
                     segment_start = self._segment_start = loop.time()
+                    self._replaying = False
                     if segment is not None:
                         info_before = copy.deepcopy(trace.info)
                         state_before = self._dump_state() if self._memory else None
-                        self.apply_segment_deltas(segment)
                         self._active_segment = {
                             "nodes_before": segment["nodes_before"],
                             "turns_before": segment["turns_before"],
@@ -1015,6 +1018,8 @@ class Rollout:
         # Prefer an intercepted model/tool error to the harness exit it caused.
         deadline = self._deadline = asyncio.timeout_at(self.deadline_at)
         try:
+            if segment is not None and getattr(self, "_has_user", False):
+                self.apply_segment_deltas(segment)
             async with deadline:
                 assert self._harness_session is not None
                 if messages is not None and self._session.request_interceptors:
@@ -1235,8 +1240,12 @@ class Rollout:
     def record_replayed_segment(self, segment: dict[str, Any]) -> None:
         self._completed_segments.append(copy.deepcopy(segment))
 
+    def finish_replay(self) -> None:
+        """Mark restored-segment replay complete so idle saves can run again."""
+        self._replaying = False
+
     def _live_program(self) -> tuple[bool, dict[str, Any] | None]:
-        if self._harness_session is None:
+        if self._harness_session is None or self._replaying:
             return False, None
         program = self._harness_session.memory_state()
         if program is not None:

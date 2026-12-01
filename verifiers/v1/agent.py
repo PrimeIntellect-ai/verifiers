@@ -342,6 +342,12 @@ class Interaction:
             else None
         )
         self._replay_index = 0
+        if (
+            replay is not None
+            and not self._replay_segments
+            and self._replay_active is None
+        ):
+            self._run.finish_replay()
         self._lock = asyncio.Lock()
         self._steering_locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
@@ -648,6 +654,8 @@ class Interaction:
             self._replay_index += 1
             self._run.apply_segment_deltas(saved)
             self._run.record_replayed_segment(saved)
+            if not self._replay_segments and self._replay_active is None:
+                self._run.finish_replay()
             if on_input is not None:
                 on_input()
             return _segment_from_nodes(
