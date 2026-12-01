@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.errors import (
+    COMPACTION_FAILED_EXIT_CODE,
+    COMPACTION_FORMAT_VIOLATION_EXIT_CODE,
     MODEL_TRANSPORT_ERROR_EXIT_CODE,
     HarnessError,
     InterceptionError,
@@ -196,6 +198,13 @@ copy_failed=$(
         if trace.stop_condition is not None:
             return  # a @stop refused a turn mid-rollout; the exit is expected
         if result.exit_code == 0:
+            return
+        # A failed compaction ends the rollout like a framework limit, not as an error.
+        if result.exit_code == COMPACTION_FORMAT_VIOLATION_EXIT_CODE:
+            trace.stop("format_violation")
+            return
+        if result.exit_code == COMPACTION_FAILED_EXIT_CODE:
+            trace.stop("compaction_failed")
             return
         # The real cause is at the END of a traceback, so keep the tail.
         detail = (result.stderr or result.stdout).strip()[-2000:] or "<no output>"
