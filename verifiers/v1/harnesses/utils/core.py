@@ -35,7 +35,10 @@ from tenacity import (
 if TYPE_CHECKING:
     # The harness bundles this module into the generated script before execution.
     from verifiers.v1.harnesses.utils.compaction import (  # noqa: TC004
+        COMPACTION_ATTEMPTS,
         TOOL_OUTPUT_MAX_BYTES,
+        CompactionFailed,
+        CompactionFormatViolation,
         Compactor,
         bound_tool_message,
         compactable,
@@ -46,9 +49,11 @@ if TYPE_CHECKING:
     from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
     from verifiers.v1.utils.network import network_rule_matches  # noqa: TC004
 
-# Mirror of verifiers.v1.errors.MODEL_TRANSPORT_ERROR_EXIT_CODE;
+# Mirrors of verifiers.v1.errors' reserved exit codes;
 # this bundled script cannot import verifiers.
 MODEL_TRANSPORT_ERROR_EXIT_CODE = 97
+COMPACTION_FAILED_EXIT_CODE = 98
+COMPACTION_FORMAT_VIOLATION_EXIT_CODE = 99
 
 SERPER_URL = "https://google.serper.dev/search"
 
@@ -538,6 +543,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
+    parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
@@ -589,13 +595,23 @@ async def main() -> None:
             tools,
             args.compaction,
             args.summarize_at_tokens,
+            args.compaction_attempts,
         )
         if compactor.enabled and compactor.threshold is None:
             compactor.threshold = await discover_threshold(client, args.model)
         # The initial conversation is the floor for checkpoint fallbacks: a first-turn
         # checkpoint must never retry from an empty base.
         compactor.note_good(messages)
-        await run_chat_loop(args, compactor, messages, dispatch, servers, tool_client)
+        try:
+            await run_chat_loop(
+                args, compactor, messages, dispatch, servers, tool_client
+            )
+        except CompactionFormatViolation as error:
+            traceback.print_exc()
+            raise SystemExit(COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
+        except CompactionFailed as error:
+            traceback.print_exc()
+            raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
     if tool_client is not None:
         await tool_client.aclose()
 
