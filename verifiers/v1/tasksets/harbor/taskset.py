@@ -402,61 +402,81 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # dependencies. Mixing it with packaged tests can retain obsolete helpers.
         stage = "test -f /tests/test.sh"
         clear = ""
-        if self.data.verifier is None or self.data.verifier_image is None:
-            # The packaged tests must be all that is in /tests: in a shared box the
-            # agent may have left a conftest.py or pytest.ini there, which the tests
-            # would load. An existing directory is emptied in place, keeping its owner,
-            # mode and any mount; anything else (a symlink, a file, nothing) is replaced
-            # by a directory owned like the archive, so the staging user can unpack it.
-            clear = (
-                "if [ -d /tests ] && [ ! -L /tests ]; "
-                "then find /tests -mindepth 1 -delete; "
-                "else rm -f /tests && mkdir /tests && "
-                'chown "$(stat -c %u:%g /tmp/tests.tgz)" /tests; fi && '
-            )
-            await runtime.write(
-                "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
-            )
-            # The archive holds the hidden tests: left in /tmp, it stays readable by
-            # whatever `test.sh` runs as another user, however /tests is protected.
-            stage = (
-                f"{'rm -rf /tests && ' if wipe else ''}"
-                "mkdir -p /tests && tar -xzf /tmp/tests.tgz -C /tests && "
-                "rm /tmp/tests.tgz"
-            )
-        # Verifier subprocesses can use different users; opening their log directory
-        # requires its owner or root, even when it is already writable. A grading box
-        # of its own starts with an empty log directory: anything already there came
-        # from the image or from the agent's restored artifacts, not from this grader.
-        isolated = wipe or self.scoring.mode == "isolated"
         setup = (
             runtime.with_user("root")
             if runtime.backend.SUPPORTS_USER_SWITCHING
             else runtime
         )
-        for view, command in (
-            (
-                setup,
-                (
-                    f"{clear}{'rm -rf /logs/verifier && ' if isolated else ''}"
-                    f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
-                    f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
-                ),
-            ),
-            (
-                runtime,
-                (
-                    "rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
-                    f"{stage}"
-                ),
-            ),
-        ):
-            result = await view.run(["sh", "-c", command], {})
-            if result.exit_code:
-                raise TaskError(
-                    f"staging tests failed (exit {result.exit_code}): "
-                    f"{(result.stderr or result.stdout).strip()[-500:]}"
-                )
+        if self.data.verifier is None or self.data.verifier_image is None:
+            owner = ""
+            if runtime.backend.SUPPORTS_USER_SWITCHING:
+                identity = await runtime.run(["sh", "-c", "id -u; id -g"], {})
+                ids = identity.stdout.split()
+                if (
+                    identity.exit_code
+                    or len(ids) != 2
+                    or not all(value.isdigit() for value in ids)
+                ):
+                    raise TaskError(
+                        f"staging tests failed: could not resolve staging user "
+                        f"(exit {identity.exit_code}): "
+                        f"{(identity.stderr or identity.stdout).strip()[-500:]}"
+                    )
+                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx /tests"
+            # The packaged tests must be all that is in /tests: in a shared box the
+            # agent may have left a conftest.py or pytest.ini there, which the tests
+            # would load. An existing directory is emptied in place using POSIX sh
+            # (preserving any mount point); anything else (a symlink, a file, nothing)
+            # is replaced by a fresh directory. Ownership is set to the staging user
+            # when switching from root, so a pre-existing /tests (e.g. mode 0700 owned
+            # by agent_user) or missing /tests never blocks the non-root unpack.
+            # Also clear /tmp/tests.tgz first so an agent-planted file or symlink at
+            # that path cannot be written through by `runtime.write`.
+            clear = (
+                "set -e; "
+                "if [ -d /tests ] && [ ! -L /tests ]; then "
+                "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
+                'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p"; fi; '
+                "done; "
+                "else rm -f /tests && mkdir /tests; fi"
+                f"{owner} && rm -rf /tmp/tests.tgz && "
+            )
+            # The archive holds the hidden tests: left in /tmp, it stays readable by
+            # whatever `test.sh` runs as another user, however /tests is protected.
+            stage = "tar -xzf /tmp/tests.tgz -C /tests && rm -f /tmp/tests.tgz"
+        # Verifier subprocesses can use different users; opening their log directory
+        # requires its owner or root, even when it is already writable. A grading box
+        # of its own starts with an empty log directory: anything already there came
+        # from the image or from the agent's restored artifacts, not from this grader.
+        isolated = wipe or self.scoring.mode == "isolated"
+        prepare = (
+            f"{clear}{'rm -rf /logs/verifier && ' if isolated else ''}"
+            f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
+            f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
+        )
+        result = await setup.run(["sh", "-c", prepare], {})
+        if result.exit_code:
+            raise TaskError(
+                f"staging tests failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+        if clear:
+            await runtime.write(
+                "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
+            )
+        result = await runtime.run(
+            [
+                "sh",
+                "-c",
+                f"rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && {stage}",
+            ],
+            {},
+        )
+        if result.exit_code:
+            raise TaskError(
+                f"staging tests failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
 
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime, trace: Trace) -> float | dict[str, float]:
