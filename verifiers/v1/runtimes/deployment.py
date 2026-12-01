@@ -175,6 +175,7 @@ class _Receipt:
     fingerprint: bytes
     task: asyncio.Task[dict]
     operation: str
+    retained_bytes: int = 0
     completed_at: float | None = None
     result: dict | None = None
     sent: bool = False
@@ -200,7 +201,21 @@ class ExecutionConnection:
         self._abandon_on_close = False
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
+    def _evict_receipts(self) -> None:
+        """Drop delivered receipts past the checkpoint window to keep memory bounded."""
+        cutoff = time.monotonic() - _RECEIPT_CHECKPOINT_WINDOW
+        stale = [
+            req_id
+            for req_id, rec in self.receipts.items()
+            if rec.sent and rec.completed_at is not None and rec.completed_at < cutoff
+        ]
+        for req_id in stale:
+            rec = self.receipts.pop(req_id)
+            self._receipt_bytes = max(0, self._receipt_bytes - rec.retained_bytes)
+
     def _retain(self, size: int) -> None:
+        if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
+            self._evict_receipts()
         if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
             raise HarnessError("split execution exceeded its replay buffer budget")
         self._receipt_bytes += size
@@ -219,6 +234,8 @@ class ExecutionConnection:
         receipt = self.receipts.get(request_id)
         if receipt is not None:
             receipt.sent = True
+        if len(self.receipts) > 256:
+            self._evict_receipts()
 
     async def drain_mutations(self) -> None:
         """Wait for any in-flight `open`/`write`/`kill` calls to settle before pause."""
@@ -331,6 +348,8 @@ class ExecutionConnection:
         receipt = self.receipts.get(request_id)
         if receipt is None:
             if len(self.receipts) >= _MAX_RECEIPTS:
+                self._evict_receipts()
+            if len(self.receipts) >= _MAX_RECEIPTS:
                 raise HarnessError(
                     "split execution exceeded its request receipt budget"
                 )
@@ -340,16 +359,19 @@ class ExecutionConnection:
                 fingerprint=fingerprint,
                 task=None,  # type: ignore[arg-type]
                 operation=str(operation or ""),
+                retained_bytes=len(fingerprint),
             )
 
             async def execute() -> dict:
                 try:
                     result = await self._handle(body, request_id)
+                    if isinstance(result.get("data"), str):
+                        record.retained_bytes += len(result["data"])
                     record.result = result
                     record.completed_at = time.monotonic()
                     return result
                 finally:
-                    self._receipt_bytes -= size
+                    self._receipt_bytes = max(0, self._receipt_bytes - size)
 
             task = asyncio.create_task(execute())
             record.task = task

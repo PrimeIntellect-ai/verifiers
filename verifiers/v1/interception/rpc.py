@@ -1,12 +1,10 @@
-"""Stdlib-only framed binary RPC over an async byte stream.
+"""Stdlib-only binary-framed RPC over an async byte stream.
 
 Wire format (big-endian):
     [4-byte header_len][4-byte payload_len][UTF-8 JSON header][raw payload bytes]
 
-Keeping HTTP request/response bodies as raw binary payloads avoids base64's 33%
-size expansion and encode/decode CPU overhead on large multimodal or long-context
-turns. Outgoing frames are coalesced onto an async queue so concurrent replies
-share a single provider `SendInput` RPC instead of serializing one RTT each.
+Outgoing frames are coalesced onto an async queue so concurrent replies share a
+single provider `SendInput` RPC instead of serializing one RTT each.
 """
 
 from __future__ import annotations
@@ -48,13 +46,7 @@ async def iter_frames(chunks):
 
 
 class FramedRPC:
-    """Bidirectional multiplexed binary-framed RPC over an async byte stream.
-
-    Both peers can initiate calls (`call`) and handle incoming calls (`handler`).
-    Requests carry `op` (and `id`); responses carry `reply` (matching `id`) with
-    either `result` or `error` (and optional raw `payload` bytes). Notifications
-    carry `op` without `id`.
-    """
+    """Bidirectional multiplexed binary-framed RPC with batched writes."""
 
     def __init__(self, chunks, write, handler) -> None:
         self._chunks = chunks
@@ -75,8 +67,7 @@ class FramedRPC:
     async def _write_loop(self) -> None:
         try:
             while True:
-                first = await self._out_queue.get()
-                batch = bytearray(first)
+                batch = bytearray(await self._out_queue.get())
                 while not self._out_queue.empty() and len(batch) < MAX_WRITE_BATCH:
                     batch.extend(self._out_queue.get_nowait())
                 await self._write(bytes(batch))
@@ -109,11 +100,7 @@ class FramedRPC:
                     self._enqueue(
                         {
                             "reply": request_id,
-                            "error": {
-                                "type": type(error).__name__,
-                                "message": str(error),
-                                "status_code": getattr(error, "status_code", None),
-                            },
+                            "error": f"{type(error).__name__}: {error}",
                         }
                     )
             return
@@ -136,7 +123,7 @@ class FramedRPC:
                     future = self._pending.get(header["reply"])
                     if future is not None and not future.done():
                         if "error" in header:
-                            future.set_exception(RPCError(header["error"]))
+                            future.set_exception(RuntimeError(str(header["error"])))
                         else:
                             future.set_result((header.get("result"), payload))
                 elif "op" in header:
@@ -146,20 +133,6 @@ class FramedRPC:
             raise EOFError("interception RPC stream closed")
         except BaseException as error:  # noqa: BLE001 - fail all waiters on EOF/cancellation
             self._fail(error)
-
-    async def call(self, op: str, *, payload: bytes = b"", **params):
-        if self._closed is not None:
-            raise self._closed
-        self._next_id += 1
-        request_id = str(self._next_id)
-        future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        try:
-            self._enqueue({"id": request_id, "op": op, "params": params}, payload)
-            result, _ = await future
-            return result
-        finally:
-            self._pending.pop(request_id, None)
 
     async def call_binary(self, op: str, *, payload: bytes = b"", **params):
         if self._closed is not None:
@@ -173,6 +146,10 @@ class FramedRPC:
             return await future
         finally:
             self._pending.pop(request_id, None)
+
+    async def call(self, op: str, *, payload: bytes = b"", **params):
+        result, _ = await self.call_binary(op, payload=payload, **params)
+        return result
 
     async def notify(self, op: str, *, payload: bytes = b"", **params) -> None:
         if self._closed is not None:
@@ -197,17 +174,3 @@ class FramedRPC:
         for task in tasks:
             task.cancel()
         await asyncio.gather(self._reader, self._writer, *tasks, return_exceptions=True)
-
-
-class RPCError(Exception):
-    def __init__(self, payload: dict | str) -> None:
-        if isinstance(payload, dict):
-            self.remote_type = str(payload.get("type") or "Error")
-            self.remote_message = str(payload.get("message") or "")
-            self.status_code = payload.get("status_code")
-            super().__init__(f"{self.remote_type}: {self.remote_message}")
-        else:
-            self.remote_type = "Error"
-            self.remote_message = str(payload)
-            self.status_code = None
-            super().__init__(self.remote_message)

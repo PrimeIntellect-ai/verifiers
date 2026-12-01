@@ -6,7 +6,6 @@ import asyncio
 import base64
 from typing import Any
 
-from verifiers.v1.acp import _ACPRunnerRPC
 from verifiers.v1.runtimes.base import RuntimeProcess, Snapshot
 from verifiers.v1.runtimes.deployment import ExecutionConnection
 
@@ -244,47 +243,6 @@ async def test_execution_connection_checkpoint_and_restore_preserves_cursor_and_
 
     await conn1.abandon()
     await conn2.abandon()
-
-
-async def test_acp_runner_rpc_survives_detach_and_restore():
-    import json
-
-    shared_log: list[tuple[int, str, bytes]] = []
-    p1 = FakeReattachProcess("acp-sess-1", shared_log=shared_log)
-    rpc1 = _ACPRunnerRPC(p1)
-
-    req_task = asyncio.create_task(
-        rpc1.call_with_id("req-42", "acp_prompt", config={"prompt": "hi"})
-    )
-    await asyncio.sleep(0)
-    assert len(p1.received_writes) == 1
-
-    # Detach while acp_prompt is still in flight!
-    state = await rpc1.detach()
-    assert state is not None
-    assert not req_task.done()
-
-    # Runner emits reply while detached (e.g. right after restore)
-    reply_bytes = json.dumps(
-        {"id": "req-42", "result": {"ok": True, "result": {"reply": "done"}}}
-    ).encode()
-    p1.emit("stdout", len(reply_bytes).to_bytes(4, "big") + reply_bytes)
-
-    # Restore in a new _ACPRunnerRPC attached at saved cursor
-    p2 = FakeReattachProcess(
-        state["process"]["session_uuid"],
-        after_sequence=state["process"]["after_sequence"],
-        pending_stdout=state["process"]["pending_stdout"],
-        pending_stderr=state["process"]["pending_stderr"],
-        shared_log=shared_log,
-    )
-    rpc2 = _ACPRunnerRPC(p2, buffer=state["buffer"])
-    res = await rpc2.await_reply("req-42")
-    assert res == {"ok": True, "result": {"reply": "done"}}
-
-    req_task.cancel()
-    await asyncio.gather(req_task, return_exceptions=True)
-    await rpc2.close(abandon=True)
 
 
 def test_snapshot_peers_serializes_cleanly():

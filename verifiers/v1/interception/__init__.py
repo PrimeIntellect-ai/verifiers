@@ -17,10 +17,7 @@ from verifiers.v1.interception.pool import (
     ElasticInterceptionPool,
     StaticInterceptionPool,
 )
-from verifiers.v1.interception.prime_lan import (
-    PrimeLanInterceptionPool,
-    PrimeLanInterceptionServer,
-)
+from verifiers.v1.interception.prime_lan import PrimeLanInterceptionServer
 from verifiers.v1.interception.server import InterceptionServer
 from verifiers.v1.runtimes import PrimeConfig, Runtime, runtime_is_local
 from verifiers.v1.session import RolloutSession
@@ -95,14 +92,16 @@ def make_interception(
             return PrimeLanInterceptionServer(
                 state_service_secrets=state_service_secrets
             )
-        multiplex = (
-            config.multiplex
+        pool_cfg = (
+            config
             if isinstance(config, ElasticInterceptionPoolConfig)
-            else 32
+            else ElasticInterceptionPoolConfig()
         )
-        return PrimeLanInterceptionPool(
-            multiplex=multiplex,
+        return ElasticInterceptionPool(
+            pool_cfg,
+            requires_tunnel=False,
             state_service_secrets=state_service_secrets,
+            use_prime_lan=True,
         )
     if isinstance(config, InterceptionServerConfig):
         return InterceptionServer(config, requires_tunnel, state_service_secrets)
@@ -131,8 +130,8 @@ async def serve_interception(
     )
     # A remote runtime cannot reach a loopback-only shared interception, and a
     # Prime LAN interception VM can only serve rollouts that pass a `lan_network_id`.
-    is_prime_lan = isinstance(
-        interception, (PrimeLanInterceptionServer, PrimeLanInterceptionPool)
+    is_prime_lan = isinstance(interception, PrimeLanInterceptionServer) or (
+        isinstance(interception, ElasticInterceptionPool) and interception.use_prime_lan
     )
     if interception is not None and (
         (is_prime_lan and lan_network_id is not None and runtime.type == "prime")
@@ -169,7 +168,6 @@ __all__ = [
     "InterceptionConfig",
     "InterceptionServer",
     "InterceptionServerConfig",
-    "PrimeLanInterceptionPool",
     "PrimeLanInterceptionServer",
     "Slot",
     "StaticInterceptionPool",

@@ -41,7 +41,7 @@ from verifiers.v1.runtimes.backends.prime import leased_client
 from verifiers.v1.runtimes.private_network import INTERCEPTION_TAG, keepalive, lan_host
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.utils.aio import run_shielded
-from verifiers.v1.utils.logging import clip, get_logger, isolated
+from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
 
@@ -130,7 +130,7 @@ async def _main():
         stream_id = f"r-{id(request)}-{loop.time()}"
         queue = asyncio.Queue()
         streams[stream_id] = queue
-        streaming_started = False
+        streaming_open = False
         try:
             init, body = await rpc.call_binary(
                 "http_request",
@@ -153,10 +153,9 @@ async def _main():
                 if name.lower() != "content-length":
                     stream.headers.add(name, value)
             await stream.prepare(request)
-            streaming_started = True
+            streaming_open = True
             while True:
                 if request.transport is None or request.transport.is_closing():
-                    await rpc.notify("http_cancel", stream_id=stream_id)
                     break
                 try:
                     meta, chunk = await asyncio.wait_for(queue.get(), timeout=0.25)
@@ -167,17 +166,16 @@ async def _main():
                 if meta.get("error"):
                     if request.transport is not None:
                         request.transport.close()
+                    streaming_open = False
                     break
                 if meta.get("eof"):
                     await stream.write_eof()
+                    streaming_open = False
                     break
             return stream
-        except ConnectionResetError:
-            await rpc.notify("http_cancel", stream_id=stream_id)
-            raise
         finally:
             streams.pop(stream_id, None)
-            if streaming_started:
+            if streaming_open:
                 await rpc.notify("http_cancel", stream_id=stream_id)
 
     app = web.Application(client_max_size=MAX_REQUEST_BODY)
@@ -272,13 +270,6 @@ class PrimeLanInterceptionServer(Interception):
     @property
     def lan_count(self) -> int:
         return len(self._joined_lans)
-
-    @property
-    def lan_member(self) -> tuple[str, int]:
-        """`(sandbox_id, port)` of this VM on Prime LANs."""
-        if not self.sandbox_id or not self.port:
-            raise InterceptionError("Prime LAN interception VM is not started")
-        return self.sandbox_id, self.port
 
     def _handle_vm_gone(self, reason: str) -> None:
         if not self.healthy:
@@ -574,93 +565,3 @@ class PrimeLanInterceptionServer(Interception):
             },
             b"",
         )
-
-
-class PrimeLanInterceptionPool(Interception):
-    """Elastic pool of `PrimeLanInterceptionServer` VMs for Prime LAN rollouts.
-
-    Each VM serves up to `min(multiplex, MAX_LANS_PER_SANDBOX)` concurrent rollout
-    LANs simultaneously. Starts warm on `start()` and grows on demand.
-    """
-
-    def __init__(
-        self,
-        *,
-        multiplex: int = MAX_LANS_PER_SANDBOX,
-        vm_config: PrimeConfig | None = None,
-        state_service_secrets: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__(requires_tunnel=False)
-        self.multiplex = max(1, min(multiplex, MAX_LANS_PER_SANDBOX))
-        self.vm_config = vm_config or _default_interception_vm_config()
-        self.state_service_secrets = state_service_secrets
-        self.servers: list[PrimeLanInterceptionServer] = []
-        self._lock = asyncio.Lock()
-        self._warm_task: asyncio.Task[PrimeLanInterceptionServer] | None = None
-
-    async def start(self) -> None:
-        self._warm_task = asyncio.create_task(self._server())
-
-    async def stop(self) -> None:
-        if self._warm_task is not None:
-            self._warm_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._warm_task
-        await super().stop()
-
-    async def _free_retired(self) -> None:
-        for server in [s for s in self.servers if not s.healthy and s.load == 0]:
-            self.servers.remove(server)
-            try:
-                await run_shielded(server.stop())
-            except Exception:
-                logger.warning(
-                    "Failed to stop a retired Prime LAN interception server",
-                    exc_info=True,
-                )
-
-    async def _server(self) -> PrimeLanInterceptionServer:
-        await self._free_retired()
-        for server in self.servers:
-            if (
-                server.healthy
-                and server.load < self.multiplex
-                and server.lan_count < MAX_LANS_PER_SANDBOX
-            ):
-                return server
-        server = PrimeLanInterceptionServer(
-            self.vm_config,
-            self.state_service_secrets,
-        )
-        with isolated():
-            await self.stack.enter_async_context(server)
-            self.servers.append(server)
-            logger.info(
-                "Grew Prime LAN interception pool to %d VM(s) multiplex=%d",
-                len(self.servers),
-                self.multiplex,
-            )
-        return server
-
-    @asynccontextmanager
-    async def acquire(
-        self,
-        session: RolloutSession,
-        *,
-        lan_network_id: str | None = None,
-    ) -> AsyncIterator[Slot]:
-        if self._warm_task is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._warm_task)
-            self._warm_task = None
-        async with self._lock:
-            server = await self._server()
-            if lan_network_id is not None:
-                await server.attach_lan(lan_network_id)
-            model_secret, state_secret = server.register(session)
-        try:
-            yield server.base_url, model_secret, state_secret
-        finally:
-            server.unregister(model_secret, state_secret)
-            if lan_network_id is not None:
-                await run_shielded(server.detach_lan(lan_network_id))

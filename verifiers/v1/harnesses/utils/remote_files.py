@@ -280,7 +280,7 @@ def _numbered(lines, args, start):
     ]
 
 
-async def file_tool(runtime: Runtime, operation: str, args: dict, cwd: str, rg: str):
+async def file_tool(runtime: Runtime, operation: str, args: dict, cwd: str):
     base = PurePosixPath(cwd)
     path = PurePosixPath(args.get("path", "."))
     target = str(base / path)
@@ -319,7 +319,7 @@ async def file_tool(runtime: Runtime, operation: str, args: dict, cwd: str, rg: 
             sorted(await _names(runtime, _LIST, target))[: args["limit"]]
         )
     elif operation == "grep":
-        result = await remote_search.search(runtime, rg, cwd, args)
+        result = await remote_search.search(runtime, cwd, args)
     elif operation == "directory":
         result = (
             await _command(

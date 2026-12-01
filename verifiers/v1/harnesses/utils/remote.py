@@ -17,7 +17,6 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.harnesses.utils.remote_files import file_tool, run_shell
-from verifiers.v1.harnesses.utils.remote_search import prepare_ripgrep, ripgrep_path
 from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import RuntimeProcess
@@ -156,6 +155,7 @@ class _Job:
 
 
 _NATIVE_NAMES: dict[str, frozenset[str]] = {
+    "bash": frozenset({"bash", "edit"}),
     "claude_code": frozenset(
         {
             "Bash",
@@ -231,22 +231,10 @@ def native_remote_tools(
     runtime: Runtime, harness: str, disabled_tools: list[str] | None
 ) -> RemoteToolsSpec:
     names = native_tool_names(harness)
-    disabled = tuple(disabled_tools or ())
-    target = ripgrep_path(runtime)
-
-    async def prepare(call: ToolCall) -> None:
-        if (
-            call.name.lower() in {"grep", "search_files"}
-            and call.name in names
-            and not any(fnmatch.fnmatchcase(call.name, pat) for pat in disabled)
-        ):
-            await prepare_ripgrep(runtime, target)
-
     return RemoteToolsSpec(
         NativeRemoteTools,
-        {"harness": harness, "disabled_tools": disabled, "rg": target},
+        {"harness": harness, "disabled_tools": tuple(disabled_tools or ())},
         native_tools=names,
-        prepare_tool=prepare,
     )
 
 
@@ -261,7 +249,6 @@ class NativeRemoteTools:
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
-    rg: str = "rg"
     _cwd: str = ""
     _pending_cwd: str | None = None
     _shell: RuntimeProcess | None = None
@@ -544,7 +531,7 @@ class NativeRemoteTools:
                         async with asyncio.timeout(timeout or None):
                             result = await run_shell(self.runtime, command, {})
                         content = result.stdout + result.stderr
-                        if result.exit_code:
+                        if result.exit_code and self.harness != "bash":
                             content += f"\n[Command finished with exit code {result.exit_code}]"
                     except TimeoutError:
                         content = f"error: command timed out after {timeout:g} seconds"
@@ -732,7 +719,7 @@ class NativeRemoteTools:
                         args.output_mode = "content"
                 try:
                     content = await file_tool(
-                        self.runtime, operation, args.model_dump(), self._cwd, self.rg
+                        self.runtime, operation, args.model_dump(), self._cwd
                     )
                 except (
                     OSError,

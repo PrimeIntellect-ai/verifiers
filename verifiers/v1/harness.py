@@ -57,8 +57,6 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 class Harness(ABC, Generic[ConfigT]):
     HARNESS_TARGET: ClassVar[str | None] = None
     """Dockerfile stage for this harness's dedicated image (`None` = `base`)."""
-    HARNESS_TAG: ClassVar[str | None] = None
-    """Tag suffix when the config carries no `version`/`commit` field."""
     APPENDS_SYSTEM_PROMPT: ClassVar[bool] = False
     """Emit `TaskData.system_prompt` separately instead of folding it into the user prompt."""
     SUPPORTS_MCP: ClassVar[bool] = False
@@ -101,8 +99,6 @@ class Harness(ABC, Generic[ConfigT]):
     @property
     def harness_tag(self) -> str:
         """Image tag corresponding to this harness's default pinned version."""
-        if self.HARNESS_TAG:
-            return self.HARNESS_TAG
         default_cfg = type(self.config).model_construct()
         raw = getattr(default_cfg, "version", getattr(default_cfg, "commit", None))
         if not raw:
@@ -201,32 +197,28 @@ class Harness(ABC, Generic[ConfigT]):
         """Install `config.skills` in the program's discovery directory.
         Runtime roots are copied in place (or bridged from the workspace);
         host skill folders are uploaded."""
+        copy_script = (
+            '[ -d "$1" ] || exit 0; mkdir -p -- "$2" && '
+            "cd -- \"$1\" && find . -type f -print0 | while IFS= read -r -d '' f; do "
+            'mkdir -p -- "$2/$(dirname -- "$f")" && cp -p -- "$f" "$2/$f"; '
+            "done"
+        )
+
+        async def copy_in_place(rt: Runtime, src: str, dst: str) -> None:
+            copied = await rt.run(
+                ["bash", "-e", "-c", copy_script, "vf-skills", src, dst], {}
+            )
+            if copied.exit_code:
+                raise RuntimeError(
+                    f"installing runtime skills from {src!r} failed: {copied.stderr}"
+                )
+
         bridge = getattr(runtime, "_execution_bridge", None)
         for skill in self.config.skills:
             target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
                 if bridge is None:
-                    copied = await runtime.run(
-                        [
-                            "bash",
-                            "-e",
-                            "-c",
-                            (
-                                '[ -d "$1" ] || exit 0; mkdir -p -- "$2" && '
-                                "cd -- \"$1\" && find . -type f -print0 | while IFS= read -r -d '' f; do "
-                                'mkdir -p -- "$2/$(dirname -- "$f")" && cp -p -- "$f" "$2/$f"; '
-                                "done"
-                            ),
-                            "vf-skills",
-                            skill["runtime"],
-                            target_dir,
-                        ],
-                        {},
-                    )
-                    if copied.exit_code:
-                        raise RuntimeError(
-                            f"installing runtime skills from {skill['runtime']!r} failed: {copied.stderr}"
-                        )
+                    await copy_in_place(runtime, skill["runtime"], target_dir)
                     continue
                 archived = await bridge.runtime.run(
                     [
@@ -260,27 +252,7 @@ class Harness(ABC, Generic[ConfigT]):
                         if mode == "1":
                             executables.append(target)
                 if mirror_to is not None and skill["runtime"] != target_dir:
-                    copied_b = await mirror_to.run(
-                        [
-                            "bash",
-                            "-e",
-                            "-c",
-                            (
-                                '[ -d "$1" ] || exit 0; mkdir -p -- "$2" && '
-                                "cd -- \"$1\" && find . -type f -print0 | while IFS= read -r -d '' f; do "
-                                'mkdir -p -- "$2/$(dirname -- "$f")" && cp -p -- "$f" "$2/$f"; '
-                                "done"
-                            ),
-                            "vf-skills",
-                            skill["runtime"],
-                            target_dir,
-                        ],
-                        {},
-                    )
-                    if copied_b.exit_code:
-                        raise RuntimeError(
-                            f"installing runtime skills from {skill['runtime']!r} failed: {copied_b.stderr}"
-                        )
+                    await copy_in_place(mirror_to, skill["runtime"], target_dir)
                 targets = (runtime,)
             else:
                 # Resolve so `.`/`..` entries get their real folder name (and can't
@@ -299,15 +271,14 @@ class Harness(ABC, Generic[ConfigT]):
                         executables.append(target)
                 targets = (runtime, mirror_to) if mirror_to is not None else (runtime,)
             for rt in targets:
-                results = await asyncio.gather(
-                    *(rt.write(target, data) for target, data in uploads),
-                    return_exceptions=True,
+                await asyncio.gather(
+                    *(rt.write(target, data) for target, data in uploads)
                 )
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
                 if executables:
                     await rt.run(["chmod", "+x", *executables], {})
+
+    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
+        """Clean up rollout-scoped harness files before teardown."""
 
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult

@@ -18,12 +18,13 @@ from verifiers.v1.configs.interception import (
 )
 from verifiers.v1.configs.runtime import PrimeConfig
 from verifiers.v1.interception import (
+    ElasticInterceptionPool,
     InterceptionServer,
-    PrimeLanInterceptionPool,
     PrimeLanInterceptionServer,
     make_interception,
     requires_tunnel,
 )
+from verifiers.v1.interception import pool as pool_mod
 from verifiers.v1.interception import prime_lan as prime_lan_mod
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.runtimes.backends import prime as prime_backend_mod
@@ -75,13 +76,14 @@ def test_prime_lan_interception_selection_and_tunnel_requirements():
     remote_shared = SimpleNamespace(external=False, local=False)
     assert requires_tunnel(False, [], [remote_shared], uses_prime_lan=True) is True
 
-    # Default elastic config on Prime chooses PrimeLanInterceptionPool (no tunnel).
+    # Default elastic config on Prime chooses ElasticInterceptionPool with use_prime_lan=True.
     pool = make_interception(
         ElasticInterceptionPoolConfig(multiplex=16),
         requires_tunnel=False,
         use_prime_lan=True,
     )
-    assert isinstance(pool, PrimeLanInterceptionPool)
+    assert isinstance(pool, ElasticInterceptionPool)
+    assert pool.use_prime_lan is True
     assert pool.multiplex == 16
 
     # Explicit custom tunnel overrides Prime LAN VM selection.
@@ -342,9 +344,23 @@ async def test_prime_lan_pool_scales_across_lan_cap(monkeypatch):
         def unregister(self, model_secret, state_secret):
             self.sessions.pop(model_secret, None)
 
-    monkeypatch.setattr(prime_lan_mod, "PrimeLanInterceptionServer", FakeServer)
+        @asynccontextmanager
+        async def acquire(self, session, *, lan_network_id=None):
+            if lan_network_id is not None:
+                await self.attach_lan(lan_network_id)
+            secret, state_secret = self.register(session)
+            try:
+                yield self.base_url, secret, state_secret
+            finally:
+                self.unregister(secret, state_secret)
+                if lan_network_id is not None:
+                    await self.detach_lan(lan_network_id)
 
-    async with PrimeLanInterceptionPool(multiplex=2) as pool:
+    monkeypatch.setattr(pool_mod, "PrimeLanInterceptionServer", FakeServer)
+
+    async with ElasticInterceptionPool(
+        ElasticInterceptionPoolConfig(multiplex=2), use_prime_lan=True
+    ) as pool:
         s1, s2, s3 = _make_session(), _make_session(), _make_session()
         async with (
             pool.acquire(s1, lan_network_id="lan-a") as slot1,

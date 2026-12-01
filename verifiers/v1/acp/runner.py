@@ -1,9 +1,15 @@
+# /// script
+# requires-python = ">=3.10,<3.15"
+# dependencies = ["agent-client-protocol==0.12.1", "httpx"]
+# ///
 """Run harness segments through an ACP agent."""
 
 import asyncio
 import json
 import os
+import signal
 import sys
+import traceback
 from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -29,6 +35,8 @@ from acp.schema import (
     TextContentBlock,
 )
 
+MAX_PACKET_BYTES = 128 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class ACPTurn:
@@ -46,8 +54,8 @@ class ToolGate:
         self.client = httpx.AsyncClient(
             headers={"Authorization": f"Bearer {secret}"},
             # The host may execute a remote tool before answering. Its tool and
-            # rollout deadlines own that work; timing out here could let A
-            # continue while the denied-looking command still runs in B.
+            # rollout deadlines own that work; timing out here could let the harness
+            # continue while a denied-looking command still runs in the workspace.
             timeout=httpx.Timeout(None, connect=5),
         )
 
@@ -109,8 +117,6 @@ class VerifiersACPClient(Client):
             "pending",
             "in_progress",
         }:
-            # Kimi requests permission before its final rawInput update. Its
-            # streaming updates replace one text block with cumulative JSON.
             content = getattr(update, "content", None) or []
             if len(content) == 1 and isinstance(
                 block := getattr(content[0], "content", None), TextContentBlock
@@ -145,9 +151,6 @@ class VerifiersACPClient(Client):
         """Ask the rollout before execution: deny rejects one call; stop cancels the turn."""
         kinds = ("allow_once", "allow_always")
         if self.gate is not None:
-            # Kimi and DeepSeek send argument-bearing tool updates first, then
-            # an ID-only permission request. Preserve an explicitly supplied
-            # request input; only fill the omitted field from this session.
             arguments = tool_call.raw_input
             if arguments is None:
                 arguments = self.tool_inputs.get((session_id, tool_call.tool_call_id))
@@ -253,9 +256,8 @@ async def prompt(
 class ACPSession:
     """One live ACP process, connection, and session shared by several turns."""
 
-    def __init__(self, *, env: dict[str, str] | None = None) -> None:
+    def __init__(self) -> None:
         self.client = VerifiersACPClient()
-        self._env = env
         self._reset()
 
     def _reset(self) -> None:
@@ -268,7 +270,6 @@ class ACPSession:
 
     async def start(self, config: dict) -> None:
         command = config["command"]
-        proc_env = {**os.environ, **(self._env or {})}
         cwd = config.get("cwd") or os.getcwd()
         try:
             agent_process = await self.stack.enter_async_context(
@@ -277,7 +278,7 @@ class ACPSession:
                     command[0],
                     *command[1:],
                     cwd=cwd,
-                    env=proc_env,
+                    env=os.environ.copy(),
                     transport_kwargs={"stderr": None},
                 )
             )
@@ -296,7 +297,7 @@ class ACPSession:
                 "steering", {}
             ).get("supported") is True
             session = await self.connection.new_session(
-                cwd=config.get("cwd") or os.getcwd(),
+                cwd=cwd,
                 mcp_servers=mcp_servers(config),
                 **config["session_meta"],
             )
@@ -352,10 +353,10 @@ class ACPSession:
             params["messageId"] = message_id
         return await self.connection.ext_method("session/steering", params)
 
-    async def close(self, *, graceful: bool = True) -> dict[str, Any]:
+    async def close(self) -> dict[str, Any]:
         response_metadata: dict[str, Any] = {}
         try:
-            if graceful and self.connection is not None and self.session_id is not None:
+            if self.connection is not None and self.session_id is not None:
                 session_capabilities = (
                     self.capabilities and self.capabilities.session_capabilities
                 )
@@ -376,115 +377,191 @@ class ACPSession:
         return response_metadata
 
 
-MAX_FRAME = 32 * 1024 * 1024
+async def read_packet(stream: asyncio.StreamReader) -> dict | None:
+    try:
+        header = await stream.readexactly(8)
+    except asyncio.IncompleteReadError as error:
+        if not error.partial:
+            return None
+        raise EOFError("ACP session packet ended early") from error
+    size = int.from_bytes(header, "big")
+    if size > MAX_PACKET_BYTES:
+        raise ValueError(f"ACP session packet is too large: {size} bytes")
+    try:
+        return json.loads((await stream.readexactly(size)).decode())
+    except asyncio.IncompleteReadError as error:
+        raise EOFError("ACP session packet ended early") from error
 
 
-def _encode_frame(message: dict) -> bytes:
-    data = json.dumps(message).encode()
-    if len(data) > MAX_FRAME:
-        raise RuntimeError("ACP runner frame exceeds 32 MiB")
-    return len(data).to_bytes(4, "big") + data
+def write_packet(stream: Any, value: dict) -> None:
+    data = json.dumps(value, ensure_ascii=False).encode()
+    if len(data) > MAX_PACKET_BYTES:
+        raise ValueError(f"ACP session packet is too large: {len(data)} bytes")
+    stream.write(len(data).to_bytes(8, "big"))
+    stream.write(data)
+    stream.flush()
 
 
-async def _serve_stdio() -> None:
-    session: ACPSession | None = None
-    prompt_task: asyncio.Task | None = None
-    reader = asyncio.StreamReader(limit=MAX_FRAME + 4)
+class Server:
+    """Serves the host's session requests, over whichever transport carries them."""
+
+    def __init__(self) -> None:
+        self.session = ACPSession()
+        self.tasks: set[asyncio.Task] = set()
+        self.prompt_lock = asyncio.Lock()
+
+    async def handle(self, request: dict) -> dict:
+        session = self.session
+        operation = request.get("operation")
+        try:
+            if operation == "prompt":
+                async with self.prompt_lock:
+                    result = asdict(await session.run(request["config"]))
+            elif operation == "steer":
+                result = await session.steer(
+                    request["message"], request.get("message_id")
+                )
+            elif operation == "shutdown":
+                if self.tasks:
+                    await asyncio.gather(*self.tasks, return_exceptions=True)
+                result = {"response_metadata": await session.close()}
+            else:
+                raise ValueError(f"unknown ACP session operation: {operation!r}")
+            response = {"ok": True, "result": result}
+        except Exception as error:  # noqa: BLE001 - serialize protocol failures
+            traceback.print_exc()
+            response = {
+                "ok": False,
+                "error": f"{type(error).__name__}: {error}",
+                "error_type": type(error).__name__,
+            }
+            if isinstance(error, RequestError) and isinstance(error.data, dict):
+                response["error"] = error.data.get("details") or str(error)
+                response["error_data"] = error.data
+            if operation == "prompt":
+                response["result"] = asdict(session.client.turn_result())
+        response["id"] = request.get("id")
+        return response
+
+    def spawn(self, request: dict, reply) -> asyncio.Task:
+        """Handle `request` in a task of its own and hand its response to `reply`."""
+
+        async def run() -> None:
+            reply(await self.handle(request))
+
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def close(self) -> None:
+        for task in self.tasks:
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.session.close()
+
+
+async def serve_stream() -> None:
+    server = Server()
+    reader = asyncio.StreamReader()
     protocol = asyncio.StreamReaderProtocol(reader)
     await asyncio.get_running_loop().connect_read_pipe(
         lambda: protocol, sys.stdin.buffer
     )
-    tasks: set[asyncio.Task] = set()
-    write_lock = asyncio.Lock()
 
-    async def close_session(graceful: bool) -> dict:
-        nonlocal session
-        if session is None:
-            return {}
-        active, session = session, None
-        if prompt_task is not None:
-            prompt_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await prompt_task
-        return await active.close(graceful=graceful)
+    def reply(response: dict) -> None:
+        write_packet(sys.stdout.buffer, response)
 
-    async def dispatch(message: dict[str, Any]) -> Any:
-        nonlocal session, prompt_task
-        op = message["operation"]
-        if op == "ready":
-            return None
-        if op == "acp_prompt":
-            if prompt_task is not None:
-                raise RuntimeError("an ACP prompt is already in progress")
-            if session is None:
-                session = ACPSession(env=message["env"])
-            active = session
-            prompt_task = asyncio.current_task()
-            try:
-                turn = await active.run(message["config"])
-                return {"ok": True, "result": asdict(turn)}
-            except Exception as error:  # noqa: BLE001
-                resp: dict[str, Any] = {
-                    "ok": False,
-                    "error": f"{type(error).__name__}: {error}",
-                }
-                if isinstance(error, RequestError) and isinstance(error.data, dict):
-                    resp["error"] = error.data.get("details") or str(error)
-                    resp["error_data"] = error.data
-                resp["result"] = asdict(active.client.turn_result())
-                return resp
-            finally:
-                prompt_task = None
-        if op == "acp_steer":
-            if session is None:
-                return {"outcome": "promptRequired", "reason": "noRunningTurn"}
-            try:
-                return {
-                    "ok": True,
-                    "result": await session.steer(
-                        message["message"], message.get("message_id")
-                    ),
-                }
-            except NotImplementedError as error:
-                return {"ok": False, "not_implemented": str(error)}
-        if op == "acp_close":
-            return await close_session(message["graceful"])
-        raise RuntimeError(f"unknown ACP runner operation: {op!r}")
-
-    async def reply(message: dict[str, Any]) -> None:
-        try:
-            packet = _encode_frame(
-                {"id": message["id"], "result": await dispatch(message)}
-            )
-        except Exception as error:  # noqa: BLE001
-            packet = _encode_frame(
-                {"id": message["id"], "error": f"{type(error).__name__}: {error}"}
-            )
-        async with write_lock:
-            sys.stdout.buffer.write(packet)
-            sys.stdout.buffer.flush()
-
-    buffer = bytearray()
     try:
-        while chunk := await reader.read(65536):
-            buffer.extend(chunk)
-            while len(buffer) >= 4:
-                size = int.from_bytes(buffer[:4], "big")
-                if size > MAX_FRAME:
-                    raise RuntimeError("ACP runner frame exceeds 32 MiB")
-                if len(buffer) < size + 4:
-                    break
-                msg = json.loads(buffer[4 : 4 + size])
-                del buffer[: 4 + size]
-                task = asyncio.create_task(reply(msg))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+        while request := await read_packet(reader):
+            if request.get("operation") == "shutdown":
+                reply(await server.handle(request))
+                break
+            server.spawn(request, reply)
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await close_session(False)
+        await server.close()
+
+
+async def serve_socket(path: str) -> None:
+    """Serve session requests on a Unix socket, one per connection, until a shutdown
+    request: the host's memory snapshots stop the box, which no connection from the
+    host survives, so each request comes from a job of the box (`call`) instead."""
+    server = Server()
+    stopped = asyncio.Event()
+
+    async def connected(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request = await read_packet(reader)
+            if request is None:
+                return
+            response = await server.handle(request)
+            data = json.dumps(response, ensure_ascii=False).encode()
+            writer.write(len(data).to_bytes(8, "big") + data)
+            await writer.drain()
+            if request.get("operation") == "shutdown":
+                stopped.set()
+        finally:
+            writer.close()
+
+    with suppress(FileNotFoundError):
+        os.unlink(path)
+    listener = await asyncio.start_unix_server(connected, path, limit=MAX_PACKET_BYTES)
+    # A few bytes, once, before any request is served.
+    with open(f"{path}.pid", "w") as file:  # noqa: ASYNC230
+        file.write(f"{os.getpid()}\n")
+    try:
+        async with listener:
+            await stopped.wait()
+    finally:
+        await server.close()
+
+
+def call(path: str, request_path: str, reply_path: str) -> None:
+    """Send the request in `request_path` to the server on the socket at `path` and
+    write its response to `reply_path`."""
+    import socket
+
+    with open(request_path, "rb") as file:
+        data = file.read()
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(path)
+        connection.sendall(len(data).to_bytes(8, "big") + data)
+        stream = connection.makefile("rb")
+        header = stream.read(8)
+        if len(header) != 8:
+            raise EOFError(
+                "ACP runner closed the connection before its response header"
+            )
+        size = int.from_bytes(header, "big")
+        response = stream.read(size)
+    if len(response) != size:
+        raise EOFError("ACP runner closed the connection before its response")
+    staged = f"{reply_path}.tmp"
+    with open(staged, "wb") as file:
+        file.write(response)
+    os.replace(staged, reply_path)
+
+
+async def main(socket_path: str | None) -> None:
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    if task is not None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with suppress(NotImplementedError):
+                loop.add_signal_handler(sig, task.cancel)
+    with suppress(asyncio.CancelledError):
+        if socket_path is None:
+            await serve_stream()
+        else:
+            await serve_socket(socket_path)
 
 
 if __name__ == "__main__":
-    asyncio.run(_serve_stdio())
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["--call"]:
+        call(*arguments[1:4])
+    else:
+        asyncio.run(main(arguments[1] if arguments[:1] == ["--socket"] else None))

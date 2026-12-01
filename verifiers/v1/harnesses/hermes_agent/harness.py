@@ -1,6 +1,5 @@
 """Run Hermes Agent against interception through its native ACP server."""
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Literal
@@ -19,7 +18,7 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
 PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
-HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}-{digest}"
+HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 INSTALL = f"""
 set -e
 {_ENSURE_UV}
@@ -57,7 +56,6 @@ grep -qF 'return tool_id or "tool_0"' "$AGENT_HERMES_DIR/agent/anthropic_message
 uv sync --project "$AGENT_HERMES_DIR" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic
 touch "$AGENT_HERMES_DIR/.ready"
 """
-INSTALL_DIGEST = hashlib.sha256(INSTALL.encode()).hexdigest()[:12]
 
 
 class HermesAgentHarnessConfig(HarnessConfig):
@@ -90,9 +88,7 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
 
     async def setup(self, runtime: Runtime) -> None:
         # Hermes needs its source-tree assets and supports editable installs only.
-        directory = HERMES_DIR.format(
-            version=self.config.version, digest=INSTALL_DIGEST
-        )
+        directory = HERMES_DIR.format(version=self.config.version)
         await ensure_installed(
             runtime,
             directory=directory,
@@ -186,7 +182,7 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
         return ACPConfig(
             env=env,
             command=[
-                f"{HERMES_DIR.format(version=self.config.version, digest=INSTALL_DIGEST)}/.venv/bin/python",
+                f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
                 "-P",  # Keep task files from shadowing installed Hermes modules.
                 "-c",
                 PROGRAM_SOURCE,

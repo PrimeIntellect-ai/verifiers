@@ -20,7 +20,7 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "httpx2>=2.12.0" \
       "tenacity>=8.5.0" \
       "certifi" \
-      "tomli-w>=1.0.0" \
+      "packaging" \
  && for tool in python3 node npm npx uv uvx curl git rg; do "$tool" --version || exit 1; done \
  && tmux -V
 
@@ -67,8 +67,18 @@ RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && mkdir -p "$dir" \
  && curl -fsSL "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/${VERSION}" \
     | tar -xz --strip-components=1 -C "$dir" \
- && sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\    (_DEFAULT_CARRIERS, frozenset({"custom"}), ()),' \
+ && sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\    (frozenset({RC, RD}), frozenset({"custom"}), ()),' \
       "$dir/agent/message_sanitization.py" \
+ && sed -i 's/_is_claude_platform_endpoint(url)),/_is_claude_platform_endpoint(url) or (isinstance(model, str) and "claude" in model.lower())),/' \
+      "$dir/agent/anthropic_thinking_policy.py" \
+ && sed -i 's/), "third_party")/), "minimax")/' \
+      "$dir/agent/anthropic_thinking_policy.py" \
+ && sed -i 's/if b.get("signature") else out/if isinstance(b.get("signature"), str) else out/' \
+      "$dir/agent/anthropic_message_convert.py" \
+ && sed -i 's/signed = b.get("data") if is_redacted else b.get("signature")/signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)/' \
+      "$dir/agent/anthropic_message_convert.py" \
+ && sed -i 's/return (re\.sub(r"\[^a-zA-Z0-9_-]", "_", tool_id) if tool_id else "") or "tool_0"/return tool_id or "tool_0"/' \
+      "$dir/agent/anthropic_message_convert.py" \
  && UV_CACHE_DIR=/tmp/uv-cache uv sync --project "$dir" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic \
  && rm -rf /tmp/uv-cache \
  && touch "$dir/.ready" \

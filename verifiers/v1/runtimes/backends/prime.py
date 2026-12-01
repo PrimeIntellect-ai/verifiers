@@ -174,6 +174,9 @@ async def _send_input_rpc(
     )
 
 
+_ATTACH_LOCK: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+
+
 async def _attach_process_at(
     client: Any,
     sandbox_id: str,
@@ -182,93 +185,46 @@ async def _attach_process_at(
 ) -> Any:
     """Attach to an existing sandboxd `command_session` strictly after `after_sequence`.
 
-    Uses the existing Connect protobuf `after_sequence` field directly so output before
-    the cursor is neither replayed nor rejected by ring-buffer eviction.
+    Delegates to `client.attach_process` (preserving its `reconnect` handler and
+    command-pool lease), passing `after_sequence` through the initial Connect request
+    and initializing `_output_sequence` before the SDK pump runs.
     """
-    from prime_sandboxes.process import AsyncSandboxProcess
-    from prime_sandboxes.rpc_command_session import (
-        COMMAND_SESSION_CONNECT_RPC_METHOD,
-        COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
-        build_command_session_connect_request,
-        build_command_session_send_signal_request,
-    )
-    from prime_sandboxes.sandbox import (
-        _LIVE_PROCESS_NO_TIMEOUT_MS,
-        _PROCESS_SIGNAL_TIMEOUT_MS,
-        GOOGLE_PROTOBUF_BINARY_CODEC,
-        ConnectClient,
-        HTTPClient,
-        _is_tls_gateway,
-        _live_process_transport,
-    )
-
     if after_sequence == 0:
         return await client.attach_process(sandbox_id, session_uuid)
 
-    auth = await client._auth_cache.get_or_refresh(sandbox_id)
-    gateway_url = auth["gateway_url"].rstrip("/")
-    base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-    headers = {"Authorization": f"Bearer {auth['token']}"}
-    leases = contextlib.ExitStack()
-    if _is_tls_gateway(base_url):
-        transport = None
-        http_client = leases.enter_context(client._command_pool.lease())
-    else:
-        transport = _live_process_transport()
-        http_client = HTTPClient(transport=transport)
-    try:
-        rpc_client = ConnectClient(
-            base_url,
-            codec=GOOGLE_PROTOBUF_BINARY_CODEC,
-            send_compression=None,
-            http_client=http_client,
-        )
-        stream = rpc_client.execute_server_stream(
-            request=build_command_session_connect_request(
-                session_uuid=session_uuid, after_sequence=after_sequence
-            ),
-            method=COMMAND_SESSION_CONNECT_RPC_METHOD,
-            headers=headers,
-            timeout_ms=_LIVE_PROCESS_NO_TIMEOUT_MS,
-        )
-    except BaseException:
-        leases.close()
-        if transport is not None:
-            await transport.aclose()
-        raise
+    from prime_sandboxes import process as proc_mod
+    from prime_sandboxes import sandbox as sb_mod
 
-    async def write_stdin(data: bytes) -> None:
-        await _send_input_rpc(client, sandbox_id, session_uuid, data)
+    loop = asyncio.get_running_loop()
+    lock = _ATTACH_LOCK.setdefault(loop, asyncio.Lock())
+    async with lock:
+        orig_build = sb_mod.build_command_session_connect_request
+        orig_init = proc_mod.AsyncSandboxProcess.__init__
+        used_build = False
+        used_init = False
 
-    async def send_signal(signal: Any) -> None:
-        await client._execute_process_control_rpc(
-            sandbox_id,
-            build_command_session_send_signal_request(
-                session_uuid=session_uuid,
-                signal=signal,
-                signal_uuid=str(uuid.uuid4()),
-            ),
-            COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
-            _PROCESS_SIGNAL_TIMEOUT_MS,
-            "signal",
-        )
+        def patched_build(session_uuid: str, after_sequence: int = 0):
+            nonlocal used_build
+            if not used_build and after_sequence == 0:
+                used_build = True
+                return orig_build(session_uuid=session_uuid, after_sequence=target_seq)
+            return orig_build(session_uuid=session_uuid, after_sequence=after_sequence)
 
-    proc = AsyncSandboxProcess(
-        rpc_client,
-        stream,
-        write_stdin,
-        send_signal,
-        transport=transport,
-        release_transport=leases.close,
-        session_uuid=session_uuid,
-    )
-    proc._output_sequence = after_sequence
-    try:
-        await asyncio.shield(proc._started)
-    except BaseException:
-        await proc.detach()
-        raise
-    return proc
+        def patched_init(self, *args, **kwargs):
+            nonlocal used_init
+            orig_init(self, *args, **kwargs)
+            if not used_init:
+                used_init = True
+                self._output_sequence = target_seq
+
+        target_seq = after_sequence
+        sb_mod.build_command_session_connect_request = patched_build
+        proc_mod.AsyncSandboxProcess.__init__ = patched_init
+        try:
+            return await client.attach_process(sandbox_id, session_uuid)
+        finally:
+            sb_mod.build_command_session_connect_request = orig_build
+            proc_mod.AsyncSandboxProcess.__init__ = orig_init
 
 
 class PrimeProcess(RuntimeProcess):

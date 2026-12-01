@@ -5,7 +5,6 @@ import hashlib
 import io
 import shlex
 import tarfile
-import uuid
 from collections.abc import Callable
 from weakref import WeakValueDictionary
 
@@ -60,25 +59,6 @@ async def cached_npm_tarball_members(
 
         _ARCHIVE_CACHE[key] = await asyncio.to_thread(extract)
         return _ARCHIVE_CACHE[key]
-
-
-async def stage_executable(runtime: Runtime, target: str, data: bytes) -> None:
-    """Atomically write an executable file into a worker sandbox."""
-    staged = f"{target}-{uuid.uuid4().hex}"
-    await runtime.write(staged, data)
-    res = await runtime.run(
-        [
-            "sh",
-            "-c",
-            'chmod 755 "$1" && mv -f -- "$1" "$2"',
-            "stage-bin",
-            staged,
-            target,
-        ],
-        {},
-    )
-    if res.exit_code:
-        raise RuntimeError(f"could not stage {target}: {res.stderr.strip()}")
 
 
 async def ensure_installed(

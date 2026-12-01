@@ -550,10 +550,8 @@ class Rollout:
                     self._agent_runtime = await resolve_agent_runtime(
                         runtime, self.task.data.agent_user, self.task.data.agent_home
                     )
-                    if not restored:
-                        await self._setup_harness()
-                    elif split_restore:
-                        await self._restore_split_harness()
+                    if not restored or split_restore:
+                        await self._setup_harness(restore=split_restore)
                     # A harness in a remote box reaches the interception server through
                     # a relay in its box (so restored VMs reroute to the new LAN VM + secret).
                     if not self._agent_runtime.is_local:
@@ -887,22 +885,33 @@ class Rollout:
         )
         await self._relay.reroute(upstream)
 
-    async def _setup_harness(self) -> None:
+    async def _setup_harness(self, *, restore: bool = False) -> None:
         """Bind adapters and native workers to the workspace, with one lifecycle."""
+        assert self.deployment is not None
         workspace = self._agent_runtime
         bridge = self._session.execution_bridge = self.deployment.connection(workspace)
         self._stack.push_async_callback(bridge.close)
+        live = (
+            self._restore.session["live"]
+            if restore and self._restore and self._restore.session
+            else {}
+        )
+        if restore and (exec_state := live.get("execution")):
+            await bridge.restore(exec_state)
         adapter = await self.harness.remote_tools(workspace, self.task.data)
         if adapter is not None:
             handler = self._session.remote_tool_handler = SandboxTools(
                 workspace, adapter
             )
             self._stack.push_async_callback(handler.aclose)
+            if restore and (tools_state := live.get("remote_tools")):
+                await handler.restore(tools_state)
         self._agent_runtime = replace(
             self.deployment._harness_runtime,
             _execution_bridge=bridge,
         )
-
+        if restore:
+            return
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.harness.setup(self._agent_runtime))
@@ -911,32 +920,6 @@ class Rollout:
                 )
         except ExceptionGroup as failed:
             raise failed.exceptions[0]
-
-    async def _restore_split_harness(self) -> None:
-        """Reattach split execution workers and tool adapters to the restored workspace VM."""
-        assert self.deployment is not None
-        workspace = self._agent_runtime
-        bridge = self._session.execution_bridge = self.deployment.connection(workspace)
-        self._stack.push_async_callback(bridge.close)
-        live = (
-            self._restore.session["live"]
-            if self._restore and self._restore.session
-            else {}
-        )
-        if exec_state := live.get("execution"):
-            await bridge.restore(exec_state)
-        adapter = await self.harness.remote_tools(workspace, self.task.data)
-        if adapter is not None:
-            handler = self._session.remote_tool_handler = SandboxTools(
-                workspace, adapter
-            )
-            self._stack.push_async_callback(handler.aclose)
-            if tools_state := live.get("remote_tools"):
-                await handler.restore(tools_state)
-        self._agent_runtime = replace(
-            self.deployment._harness_runtime,
-            _execution_bridge=bridge,
-        )
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         if self._closed or not self.ok:
@@ -1378,18 +1361,12 @@ class Rollout:
                 # Detach all host->VM command_session streams atomically before pausing
                 # so the captured cursors (after_sequence + queued chunks) are complete
                 # before `on_taken` hands the checkpoint out.
-                detached_harness = False
                 detached_exec = False
                 detached_tools = False
                 exec_state: dict[str, Any] | None = None
                 tools_state: dict[str, Any] | None = None
                 try:
-                    harness_detach = getattr(self._harness_session, "detach", None)
-                    if harness_detach is not None:
-                        program = await harness_detach()
-                        detached_harness = program is not None
-                    else:
-                        program = self._harness_session.memory_state()
+                    program = self._harness_session.memory_state()
                     if program is None:
                         return None
                     if session.execution_bridge is not None:
@@ -1527,8 +1504,6 @@ class Rollout:
                     # Reattach every detached host->VM command_session stream so the
                     # original in-place rollout keeps running seamlessly.
                     reattaches = []
-                    if detached_harness and hasattr(self._harness_session, "reattach"):
-                        reattaches.append(self._harness_session.reattach())
                     if detached_exec and session.execution_bridge is not None:
                         reattaches.append(session.execution_bridge.reattach())
                     if detached_tools and session.remote_tool_handler is not None:
@@ -1689,8 +1664,6 @@ class Rollout:
         self._harness_cleaned = True
 
     def _abandon_workers(self) -> None:
-        from verifiers.v1.acp import ACPHarness, ACPHarnessSession
-
         target = self._agent_runtime or self.runtime
         if (
             self._borrowed_runtime is not None
@@ -1702,11 +1675,6 @@ class Rollout:
             self._session.execution_bridge, "_abandon_on_close"
         ):
             self._session.execution_bridge._abandon_on_close = True
-        if (
-            isinstance(self._harness_session, ACPHarnessSession)
-            and type(self.harness).acp_close_result is ACPHarness.acp_close_result
-        ):
-            self._harness_session._graceful_close = False
 
     async def abort(self) -> None:
         """Free everything this run holds — the entered servers and an owned
@@ -1772,17 +1740,6 @@ class Rollout:
         Generation has already completed, so a teardown failure is logged rather than
         raised: it must not discard an otherwise scoreable (or already scored)
         trajectory."""
-        from verifiers.v1.acp import ACPHarness, ACPHarnessSession
-
-        target = self._agent_runtime or self.runtime
-        if (
-            self._borrowed_runtime is None
-            and target is not None
-            and target.type == "prime"
-            and isinstance(self._harness_session, ACPHarnessSession)
-            and type(self.harness).acp_close_result is ACPHarness.acp_close_result
-        ):
-            self._harness_session._graceful_close = False
         if self._harness_session is not None:
             try:
                 await self._harness_session.close()

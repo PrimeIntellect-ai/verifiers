@@ -151,6 +151,21 @@ def frames(buffer):
         del buffer[:size + 4]
         yield packet
 
+def write_bytes(data):
+    rpc("write", data=base64.b64encode(data).decode())
+
+def write_jsonl(obj):
+    write_bytes((json.dumps(obj) + "\n").encode())
+
+def read_lines(buffer, limit_label):
+    while b"\n" in buffer:
+        at = buffer.index(b"\n")
+        packet = bytes(buffer[:at + 1])
+        del buffer[:at + 1]
+        yield packet
+    if len(buffer) > 16 * 1024 * 1024:
+        raise ValueError(f"{limit_label} execution frame exceeds 16 MiB")
+
 _prime_loop = None
 _prime_lock = threading.Lock()
 
@@ -191,17 +206,13 @@ def _dispatch_prime_mcp(req_id, req_type, req_data):
             reply_data = {"status": "ok", "result": res}
         except Exception as exc:
             reply_data = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-        reply = {"type": "host_reply", "id": req_id, "data": reply_data}
-        rpc("write", data=base64.b64encode((json.dumps(reply) + "\n").encode()).decode())
+        write_jsonl({"type": "host_reply", "id": req_id, "data": reply_data})
 
     threading.Thread(target=run, daemon=True).start()
 
 
 def prime_output(buffer):
-    while b"\n" in buffer:
-        at = buffer.index(b"\n")
-        packet = bytes(buffer[:at + 1])
-        del buffer[:at + 1]
+    for packet in read_lines(buffer, "Prime Agent"):
         message = json.loads(packet)
         if message.get("event") == "host_request":
             req_data = message.get("data") or {}
@@ -219,15 +230,14 @@ def prime_output(buffer):
                 continue
             # The kernel is arbitrary task code. It cannot drive the supervisor's
             # model, filesystem, harness-state, or delegation callbacks.
-            reply = {
+            write_jsonl({
                 "type": "host_reply",
                 "id": message["id"],
                 "data": {
                     "status": "error",
                     "error": "Supervisor callbacks are unavailable in split execution",
                 },
-            }
-            rpc("write", data=base64.b64encode((json.dumps(reply) + "\n").encode()).decode())
+            })
             continue
         if message.get("event") == "display":
             # Native bash activity carries executor PIDs. Never let B name a PID
@@ -238,25 +248,17 @@ def prime_output(buffer):
             message["data"] = {key: value for key, value in (message.get("data") or {}).items() if key in safe}
             packet = (json.dumps(message) + "\n").encode()
         emit(packet)
-    if len(buffer) > 16 * 1024 * 1024:
-        raise ValueError("Prime Agent execution frame exceeds 16 MiB")
 
 def codex_output(buffer):
-    while b"\n" in buffer:
-        at = buffer.index(b"\n")
-        packet = bytes(buffer[:at + 1])
-        del buffer[:at + 1]
+    for packet in read_lines(buffer, "Codex"):
         message = json.loads(packet)
         if "method" in message and "id" in message:
             # Exec-server can ask its supervisor for network policy decisions.
             # B's Runtime owns that policy; expose no reverse A capability.
-            reply = {"id": message["id"], "error": {"code": -32601,
-                "message": "Supervisor callbacks are unavailable in split execution"}}
-            rpc("write", data=base64.b64encode((json.dumps(reply) + "\n").encode()).decode())
+            write_jsonl({"id": message["id"], "error": {"code": -32601,
+                "message": "Supervisor callbacks are unavailable in split execution"}})
             continue
         emit(packet)
-    if len(buffer) > 16 * 1024 * 1024:
-        raise ValueError("Codex execution frame exceeds 16 MiB")
 
 def rlm_input(packet):
     message = json.loads(packet[4:])
@@ -290,7 +292,7 @@ def rlm_input(packet):
         history = pack({"id": history_id,
                         "method": "history", "params": params["history"]})
         try:
-            rpc("write", data=base64.b64encode(history).decode())
+            write_bytes(history)
             if not receipt["ready"].wait(30) or receipt.get("error"):
                 raise RuntimeError("execution worker did not accept blocked-call history")
         finally:
@@ -330,9 +332,9 @@ def copy_input():
                 pending.extend(data)
                 for packet in frames(pending):
                     if packet := rlm_input(packet):
-                        rpc("write", data=base64.b64encode(packet).decode())
+                        write_bytes(packet)
             else:
-                rpc("write", data=base64.b64encode(data).decode())
+                write_bytes(data)
         rpc("kill")
     except Exception as error:
         failed.set()
@@ -363,9 +365,8 @@ def copy_output(stream, output):
                             # Only nano-rlm's scoped broker may call back into A.
                             # RemoteREPL checks the session capability, and the
                             # supervisor checks the active cell and operation.
-                            reply = pack({"id": message["id"], "error":
-                                          "Supervisor callbacks are unavailable in split execution"})
-                            rpc("write", data=base64.b64encode(reply).decode())
+                            write_bytes(pack({"id": message["id"], "error":
+                                          "Supervisor callbacks are unavailable in split execution"}))
                             continue
                         with history_lock:
                             receipt = history_receipts.get(message.get("id"))
