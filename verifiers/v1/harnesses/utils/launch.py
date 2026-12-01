@@ -49,6 +49,11 @@ class CompactionConfig(BaseConfig):
     summarize_at_tokens: PositiveInt | None = None
     """Compact at this token count. When unset, compact when 16k tokens remain below the
     model context window when the provider advertises it."""
+    max_attempts: PositiveInt | None = None
+    """Summary attempts within one compaction; `None` = the chat program's default (3). A
+    summary must be a complete, tool-free text reply, or it is resampled. When no attempt
+    gives one, the rollout stops as a `format_violation` (`compaction_failed` when the
+    conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
 def compaction_args(compaction: CompactionConfig | None) -> list[str]:
@@ -58,6 +63,8 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
     args = ["--compaction"]
     if compaction.summarize_at_tokens is not None:
         args.append(f"--summarize-at-tokens={compaction.summarize_at_tokens}")
+    if compaction.max_attempts is not None:
+        args.append(f"--compaction-attempts={compaction.max_attempts}")
     return args
 
 
