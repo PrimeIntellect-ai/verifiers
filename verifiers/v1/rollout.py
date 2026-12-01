@@ -1395,6 +1395,7 @@ class Rollout:
         for checkpoint in self.trace.checkpoints:
             if checkpoint.id in self.deleted_snapshots:
                 checkpoint.deleted = True
+                checkpoint.session = None
 
     async def _settle_checkpoints(self, *, wait: bool) -> None:
         """Before the box goes: wait for the snapshots still uploading, so a retry
