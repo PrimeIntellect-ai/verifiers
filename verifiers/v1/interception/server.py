@@ -814,7 +814,7 @@ class InterceptionServer(Interception):
                 if isinstance(req_id, str):
                     session.execution_bridge.mark_sent(req_id)
                 return response
-            async with session.committing():
+            with session.committing():
                 result = await session.decide_tool(
                     str(body.get("tool_call_id", "")),
                     body.get("name"),

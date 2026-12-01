@@ -263,7 +263,16 @@ class PrimeLanInterceptionServer(Interception):
         runtime = backend.bind()
         script_path = "/tmp/vf-interception-server.py"
         await runtime.write(script_path, _vm_server_bootstrap().encode("utf-8"))
-        process = await runtime.exec(["python3", "-u", script_path], {})
+        # Zero extra RTT when `aiohttp` is already baked into the image; fall back to
+        # installing it once on older images so the VM still boots cleanly.
+        boot_cmd = (
+            '(python3 -c "import aiohttp" >/dev/null 2>&1 || '
+            "(if command -v uv >/dev/null 2>&1; then "
+            "uv pip install --system --no-cache 'aiohttp>=3.14.1' >/dev/null; "
+            "else python3 -m pip install --quiet 'aiohttp>=3.14.1'; fi)) && "
+            f"exec python3 -u {script_path}"
+        )
+        process = await runtime.exec(["sh", "-c", boot_cmd], {})
         stderr_tail = bytearray()
 
         async def drain_stderr() -> None:

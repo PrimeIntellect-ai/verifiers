@@ -159,8 +159,9 @@ async def test_prime_lan_server_bridges_http_and_mcp_over_framed_rpc(monkeypatch
     orig_exec = SubprocessBackend.exec
 
     async def exec_venv(self, runtime, argv, env):
-        if argv and argv[0] == "python3":
-            argv = [sys.executable, *argv[1:]]
+        if argv and argv[:2] == ["sh", "-c"] and "exec python3 -u" in argv[2]:
+            script_path = argv[2].rsplit("exec python3 -u ", 1)[1]
+            argv = [sys.executable, "-u", script_path]
         return await orig_exec(self, runtime, argv, env)
 
     monkeypatch.setattr(prime_backend_mod, "ensure_prime_auth", lambda: None)
