@@ -149,10 +149,12 @@ class HarborConfig(TasksetConfig):
         ]
         if not named:
             return self
-        selectors = ("dataset", "repo", "registry_path", "registry_url")
-        others = named[1:] + [
-            name for name in selectors if name in self.model_fields_set
-        ]
+        # Compared by value: a run's saved config names every field, defaults too.
+        others = named[1:]
+        if self.dataset != type(self).model_fields["dataset"].default:
+            others.append("dataset")
+        selectors = ("repo", "registry_path", "registry_url")
+        others += [name for name in selectors if getattr(self, name) is not None]
         if others:
             raise ValueError(
                 f"{named[0]} names where the tasks come from, so it can't be combined "

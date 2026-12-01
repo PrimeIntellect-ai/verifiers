@@ -103,3 +103,9 @@ def test_a_release_has_to_be_pinned(release):
 def test_a_release_is_the_only_source(other):
     with pytest.raises(ValueError, match="can't be combined"):
         HarborConfig(prime_taskset=RELEASE, **other)
+
+
+def test_a_saved_config_loads_again():
+    """A run writes its config with every field, defaults and nulls too."""
+    saved = HarborConfig(prime_taskset=RELEASE).model_dump(mode="json")
+    assert HarborConfig.model_validate(saved).prime_taskset == RELEASE

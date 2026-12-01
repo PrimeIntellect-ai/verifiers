@@ -68,3 +68,11 @@ def test_a_folder_with_no_tasks_is_refused(tmp_path):
 def test_a_path_is_the_only_source(folder, selector):
     with pytest.raises(ValueError, match="can't be combined"):
         HarborConfig(path=folder, **selector)
+
+
+def test_a_saved_config_loads_again(folder):
+    """A run writes its config with every field, defaults and nulls too."""
+    saved = HarborConfig(path=folder).model_dump(mode="json")
+    again = HarborConfig.model_validate(saved)
+    assert again.path == folder
+    assert len(list(HarborTaskset(again))) == 2
