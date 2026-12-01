@@ -100,9 +100,6 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
-    path: Path | None = None
-    """A local folder of Harbor tasks, read in place of downloading `dataset`: every
-    folder under it that holds a `task.toml` is a task."""
     prime_taskset: str | None = None
     """A taskset release stored on the Prime Hub, as "owner/name@release", downloaded
     with the `prime` CLI in place of `dataset`. The release is always pinned: the latest
@@ -138,27 +135,22 @@ class HarborConfig(TasksetConfig):
     @model_validator(mode="after")
     def _one_source(self) -> "HarborConfig":
         release = self.prime_taskset
-        if release is not None and not PRIME_TASKSET.fullmatch(release):
+        if release is None:
+            return self
+        if not PRIME_TASKSET.fullmatch(release):
             raise ValueError(
                 f"prime_taskset {release!r} must pin a release: owner/name@release"
             )
-        named = [
-            name
-            for name in ("path", "prime_taskset")
-            if getattr(self, name) is not None
-        ]
-        if not named:
-            return self
         # Compared by value: a run's saved config names every field, defaults too.
-        others = named[1:]
+        others = []
         if self.dataset != type(self).model_fields["dataset"].default:
             others.append("dataset")
         selectors = ("repo", "registry_path", "registry_url")
         others += [name for name in selectors if getattr(self, name) is not None]
         if others:
             raise ValueError(
-                f"{named[0]} names where the tasks come from, so it can't be combined "
-                f"with {', '.join(others)}"
+                "prime_taskset names where the tasks come from, so it can't be "
+                f"combined with {', '.join(others)}"
             )
         return self
 
@@ -799,14 +791,6 @@ def dataset_dir(config: HarborConfig) -> Path:
     return out
 
 
-def local_dir(path: Path) -> Path:
-    """The local folder `path` names, read where it is."""
-    root = path.expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError(f"path {str(path)!r} is not a folder")
-    return root
-
-
 def resolve_image(
     task_dir: Path,
     image: str | None,
@@ -1110,8 +1094,7 @@ def make_tar(directory: Path) -> bytes:
 
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
-        path = self.config.path
-        root = local_dir(path) if path is not None else dataset_dir(self.config)
+        root = dataset_dir(self.config)
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))

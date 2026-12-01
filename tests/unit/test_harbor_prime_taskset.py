@@ -95,7 +95,7 @@ def test_a_release_has_to_be_pinned(release):
 @pytest.mark.parametrize(
     "other",
     [
-        {"path": "tasks"},
+        {"repo": "org/repo"},
         {"dataset": "org/name"},
         {"registry_url": "https://example.com/r.json"},
     ],
