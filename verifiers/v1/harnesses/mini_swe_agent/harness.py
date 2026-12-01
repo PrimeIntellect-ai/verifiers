@@ -10,7 +10,6 @@ from verifiers.v1.harnesses.utils.remote_runtime import (
     REMOTE_TOOL_CLIENT_SOURCE,
     remote_shell_tools,
 )
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
@@ -43,7 +42,7 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         )
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
-        return RemoteToolsSpec(remote_shell_tools, defer_until_gate=True)
+        return remote_shell_tools(runtime)
 
     async def setup(self, runtime: Runtime) -> None:
         source = self._source()

@@ -31,7 +31,6 @@ from verifiers.v1.grading import (
     verifier_runtime,
 )
 from verifiers.v1.harness import Harness, HarnessSession
-from verifiers.v1.harnesses.utils.sandbox_tools import SandboxTools
 from verifiers.v1.interception import Interception, serve_interception
 from verifiers.v1.interception.relay import Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
@@ -45,7 +44,7 @@ from verifiers.v1.runtimes import (
     backend_cls,
     make_backend,
 )
-from verifiers.v1.runtimes.private_network import rejoin, tool_vms
+from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
     RolloutSession,
@@ -553,7 +552,7 @@ class Rollout:
                     if not restored or split_restore:
                         await self._setup_harness(restore=split_restore)
                     # A harness in a remote box reaches the interception server through
-                    # a relay in its box (so restored VMs reroute to the new LAN VM + secret).
+                    # a relay in its box (so restored VMs reroute to the new URL + secret).
                     if not self._agent_runtime.is_local:
                         self._relay = Relay(
                             self._agent_runtime,
@@ -700,8 +699,7 @@ class Rollout:
                         *remote_tools,
                         *([upstream] if self._relay else []),
                     ]
-                    if (host := urlsplit(url).hostname) not in internal
-                    and not (host and host.endswith(".sandbox.internal"))
+                    if urlsplit(url).hostname not in internal
                 ]
                 self.deployment.control_routes = [
                     base_url,
@@ -898,14 +896,17 @@ class Rollout:
         )
         if restore and (exec_state := live.get("execution")):
             await bridge.restore(exec_state)
-        adapter = await self.harness.remote_tools(workspace, self.task.data)
-        if adapter is not None:
-            handler = self._session.remote_tool_handler = SandboxTools(
-                workspace, adapter
-            )
-            self._stack.push_async_callback(handler.aclose)
-            if restore and (tools_state := live.get("remote_tools")):
-                await handler.restore(tools_state)
+        handler = await self.harness.remote_tools(workspace, self.task.data)
+        if handler is not None:
+            self._session.remote_tool_handler = handler
+            if close := getattr(handler, "aclose", None):
+                self._stack.push_async_callback(close)
+            if (
+                restore
+                and (tools_state := live.get("remote_tools"))
+                and (fn := getattr(handler, "restore", None))
+            ):
+                await fn(tools_state)
         self._agent_runtime = replace(
             self.deployment._harness_runtime,
             _execution_bridge=bridge,
@@ -1481,26 +1482,6 @@ class Rollout:
                     if checkpoint is None:
                         on_taken(snapshot)
                     assert checkpoint is not None
-
-                    # Rejoin every paused VM to the rollout's Prime LAN before
-                    # reconnecting the relay or host streams (resumed Prime VMs lose
-                    # LAN routing until they leave and rejoin).
-                    paused_backends = [self.runtime.backend]
-                    if split_snapshot and harness_backend is not None:
-                        paused_backends.append(harness_backend)
-                    if any(
-                        getattr(b, "lan", None) is not None for b in paused_backends
-                    ):
-                        try:
-                            await run_shielded(rejoin(paused_backends))
-                        except Exception:
-                            logger.warning(
-                                "LAN rejoin failed after memory snapshot (rollout %s)",
-                                self.trace.id,
-                                exc_info=True,
-                            )
-                            self._drop_capture(checkpoint)
-                            return None
                 finally:
                     # Reattach every detached host->VM command_session stream so the
                     # original in-place rollout keeps running seamlessly.
@@ -1677,6 +1658,18 @@ class Rollout:
         ):
             self._session.execution_bridge._abandon_on_close = True
 
+    def _stray_snapshots(self, runtime: Runtime | None = None) -> list[Snapshot]:
+        rt = runtime if runtime is not None else self.runtime
+        strays = list(rt.backend.stray_snapshots) if rt is not None else []
+        harness_backend = (
+            self.deployment.harness_backend if self.deployment is not None else None
+        )
+        if harness_backend is not None and (
+            rt is None or harness_backend is not rt.backend
+        ):
+            strays.extend(harness_backend.stray_snapshots)
+        return strays
+
     async def abort(self) -> None:
         """Free everything this run holds — the entered servers and an owned
         runtime — without finalizing or scoring: the escape path when an exception
@@ -1703,15 +1696,6 @@ class Rollout:
                 await self.runtime.backend.stop()
         if self.runtime is not None:
             # Strays were never restorable, so nobody else knows of them.
-            strays = [*self.runtime.backend.stray_snapshots]
-            harness_backend = (
-                self.deployment.harness_backend if self.deployment is not None else None
-            )
-            if (
-                harness_backend is not None
-                and harness_backend is not self.runtime.backend
-            ):
-                strays.extend(harness_backend.stray_snapshots)
             with contextlib.suppress(Exception):
                 self.record_deleted(
                     await self.runtime.backend.discard_snapshots(
@@ -1722,7 +1706,7 @@ class Rollout:
                                 for c in self.trace.checkpoints
                                 if not c.deleted and not c.pinned
                             ),
-                            *strays,
+                            *self._stray_snapshots(),
                         ]
                     )
                 )
@@ -2058,19 +2042,7 @@ class Rollout:
                 ):
                     # Setup can fail before a deployment takes ownership.
                     await runtime.backend.stop()
-                strays = (
-                    list(runtime.backend.stray_snapshots) if runtime is not None else []
-                )
-                harness_backend = (
-                    self.deployment.harness_backend
-                    if self.deployment is not None
-                    else None
-                )
-                if harness_backend is not None and (
-                    runtime is None or harness_backend is not runtime.backend
-                ):
-                    strays.extend(harness_backend.stray_snapshots)
-                if runtime is not None and strays:
+                if runtime is not None and (strays := self._stray_snapshots(runtime)):
                     await runtime.backend.discard_snapshots(strays)
             except Exception as e:
                 logger.warning(

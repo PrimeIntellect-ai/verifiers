@@ -126,6 +126,13 @@ def _make_harness(d):
     return make_backend(config, name=f"{d.execution_backend.name}-harness")
 
 
+async def _prepare_harness_backend(d):
+    harness = _make_harness(d)
+    if isinstance(harness, DockerBackend):
+        await _ensure_docker_harness_image(harness.config.image)
+    return harness
+
+
 class _DirectDeployment(_DeploymentStrategy):
     """Single-workspace or split (workspace + harness) deployment without a Prime LAN."""
 
@@ -144,9 +151,7 @@ class _DirectDeployment(_DeploymentStrategy):
             d.execution_backend = d.backend
             d.backend.env = d.env
         if d.for_agent:
-            d.harness_backend = _make_harness(d)
-            if isinstance(d.harness_backend, DockerBackend):
-                await _ensure_docker_harness_image(d.harness_backend.config.image)
+            d.harness_backend = await _prepare_harness_backend(d)
         to_start = [
             b
             for b in (
@@ -218,10 +223,7 @@ class _ContainerDeployment(_DeploymentStrategy):
         d.target_backends = dict(services)
         d.execution_backend = services[d.spec.workspace]
         if d.for_agent:
-            harness = _make_harness(d)
-            if isinstance(harness, DockerBackend):
-                await _ensure_docker_harness_image(harness.config.image)
-            d.harness_backend = await d.own(harness)
+            d.harness_backend = await d.own(await _prepare_harness_backend(d))
 
     async def prepare_execution(self, d, routes, state_route=None):
         if d.harness_backend is not None:
@@ -301,13 +303,10 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
         await asyncio.gather(*calls)
 
     async def stop_execution(self, d):
-        vms = []
-        if d.borrowed_runtime is None:
-            vms.append(d.execution_backend)
+        vms = [d.execution_backend]
         if d.harness_backend is not None:
             vms.append(d.harness_backend)
-        if vms:
-            await asyncio.gather(*(vm.stop() for vm in vms))
+        await asyncio.gather(*(vm.stop() for vm in vms))
 
     async def prepare_verifier(self, deployment):
         try:
@@ -375,24 +374,22 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         await self._processes.stop(d, ["main"])
         await super().stop_execution(d)
 
-    async def prepare_verifier(self, deployment):
+    async def _stop_all_processes(self, deployment) -> None:
         if self._processes is not None:
             await self._processes.stop(
                 deployment, reversed(list(self._processes.processes))
             )
+
+    async def prepare_verifier(self, deployment):
+        await self._stop_all_processes(deployment)
         await super().prepare_verifier(deployment)
 
     async def close(self, deployment):
-        if self._processes is not None:
-            await self._processes.stop(
-                deployment, reversed(list(self._processes.processes))
-            )
+        await self._stop_all_processes(deployment)
         await super().close(deployment)
 
 
-def _deployment_strategy(
-    config, backend, spec, tool_vms=None, *, has_harness: bool = False
-):
+def _deployment_strategy(config, backend, spec, tool_vms=None):
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")

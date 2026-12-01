@@ -363,7 +363,6 @@ class RolloutSession:
     server-owned client for its route's endpoint config (one per distinct config) at
     `register` and again when the route changes, so every rollout it multiplexes shares one
     keepalive connection pool instead of opening its own."""
-    state_service_secrets: frozenset[str] = field(default_factory=frozenset, repr=False)
     proxy_mcp: MCPProxy | None = field(default=None, repr=False)
     """Register a host MCP backend on this session's interception server while serving."""
     reroute: Callable[[str], Awaitable[None]] | None = field(default=None, repr=False)
@@ -1079,7 +1078,9 @@ class RolloutSession:
         verdict = await self.remote_tool_handler(call)
         if verdict.tool_call_id != call.id or verdict.name != call.name:
             raise HarnessError("remote tool handler returned the wrong call")
-        return verdict
+        return ToolMessage.model_validate(
+            bound_tool_message(verdict.model_dump(exclude_none=True))
+        )
 
     async def _tool_once(
         self,

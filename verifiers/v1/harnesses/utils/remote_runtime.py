@@ -127,6 +127,7 @@ def remote_shell_tools(runtime: Runtime):
             content=json.dumps({"_vf_shell_result": True, **output}),
         )
 
+    execute.defer_until_gate = True  # type: ignore[attr-defined]
     return execute
 
 
@@ -142,9 +143,7 @@ import struct
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 parser = argparse.ArgumentParser()
@@ -161,6 +160,8 @@ execution_url, execution_secret = args.url, args.secret
 _exec_parts = urllib.parse.urlsplit(execution_url)
 _exec_path = _exec_parts.path or "/execution"
 _exec_stream_path = _exec_path.rstrip("/") + "/stream"
+_tool_parts = urllib.parse.urlsplit(args.tool_url) if args.tool_url else None
+_tool_path = (_tool_parts.path or "/tool") if _tool_parts else ""
 _conn_local = threading.local()
 failed = threading.Event()
 stdout_lock = threading.Lock()
@@ -173,6 +174,41 @@ def _make_conn(parts):
     conn.connect()
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return conn
+
+def _post_json(parts, path, payload, slot="conn", *, retries=4):
+    body = json.dumps(payload).encode()
+    headers = {
+        "Authorization": "Bearer " + execution_secret,
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "Connection": "keep-alive",
+    }
+    for attempt in range(retries):
+        conn = getattr(_conn_local, slot, None)
+        reused = conn is not None
+        if conn is None:
+            conn = _make_conn(parts)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            if response.will_close:
+                conn.close()
+                setattr(_conn_local, slot, None)
+            else:
+                setattr(_conn_local, slot, conn)
+            if status >= 400:
+                raise RuntimeError(f"endpoint {path} returned HTTP {status}")
+            return json.loads(raw)
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            setattr(_conn_local, slot, None)
+            if reused:
+                continue
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 def emit(data):
     with stdout_lock:
@@ -322,10 +358,7 @@ def rlm_input(packet):
     body = {"tool_call_id": "rlm:" + str(message["id"]),
             "name": params["name"] if method == "tool" else method,
             "arguments": params["args"] if method == "tool" else params}
-    request = urllib.request.Request(args.tool_url, data=json.dumps(body).encode(), headers={
-        "Authorization": "Bearer " + args.secret, "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=3600) as response:
-        decision = json.load(response)
+    decision = _post_json(_tool_parts, _tool_path, body, slot="tool_conn", retries=2)
     if decision["action"] == "allow":
         return packet
     content = decision.get("reason") if decision["action"] == "stop" else decision.get("message", {}).get("content", "")
@@ -357,39 +390,7 @@ def rlm_input(packet):
 def rpc(operation, **values):
     message = {"operation": operation, "process_id": process_id,
                "request_id": uuid.uuid4().hex, **values}
-    body = json.dumps(message).encode()
-    headers = {
-        "Authorization": "Bearer " + execution_secret,
-        "Content-Type": "application/json",
-        "Content-Length": str(len(body)),
-        "Connection": "keep-alive",
-    }
-    for attempt in range(4):
-        conn = getattr(_conn_local, "conn", None)
-        reused = conn is not None
-        if conn is None:
-            conn = _make_conn(_exec_parts)
-        try:
-            conn.request("POST", _exec_path, body=body, headers=headers)
-            response = conn.getresponse()
-            raw = response.read()
-            status = response.status
-            if response.will_close:
-                conn.close()
-                _conn_local.conn = None
-            else:
-                _conn_local.conn = conn
-            if status >= 400:
-                raise RuntimeError(f"execution bridge returned HTTP {status}")
-            return json.loads(raw)
-        except (OSError, http.client.HTTPException):
-            conn.close()
-            _conn_local.conn = None
-            if reused:
-                continue
-            if attempt == 3:
-                raise
-            time.sleep(0.2 * (attempt + 1))
+    return _post_json(_exec_parts, _exec_path, message)
 
 def _read_exact(resp, n):
     buf = bytearray()

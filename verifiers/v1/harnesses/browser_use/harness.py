@@ -14,7 +14,6 @@ from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import Harness
 from verifiers.v1.harnesses.utils import mcp
 from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -26,6 +25,7 @@ class _BrowserRemoteTools:
     runtime: Runtime
     program: list[str]
     env: dict[str, str]
+    native_tools: frozenset[str] = frozenset({"browser"})
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if call.name != "browser":
@@ -115,12 +115,7 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
         program = await runtime.prepare_uv_script(PROGRAM_SOURCE, env)
         state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}", env=env)
         args = await self._browser_args(runtime, state)
-
-        return RemoteToolsSpec(
-            _BrowserRemoteTools,
-            {"program": [*program, *args], "env": env},
-            native_tools=frozenset({"browser"}),
-        )
+        return _BrowserRemoteTools(runtime, [*program, *args], env)
 
     async def _browser_args(self, runtime: Runtime, state: str) -> list[str]:
         args = [f"--browser={self.config.browser}", f"--state-dir={state}"]

@@ -106,13 +106,6 @@ class ACPHarness(Harness[ConfigT]):
             )
             trace.add_semantic_edges(edge_set)
 
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        """Configure the agent to ask before every tool call, so each request reaches the
-        runner's gate (`/tool` at `url`, keyed by `secret`). A harness that advertises
-        `SUPPORTS_TOOL_INTERCEPTION` implements this with the agent's own config."""
-
     @abstractmethod
     async def prepare_acp(
         self,
@@ -155,8 +148,6 @@ class ACPHarness(Harness[ConfigT]):
                 data,
                 tool_interception_url=tool_interception_url,
             )
-            if tool_interception_url is not None:
-                await self.gate_tools(config, runtime, tool_interception_url, secret)
         return ACPHarnessSession(
             self,
             ctx,

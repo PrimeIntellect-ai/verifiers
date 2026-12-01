@@ -11,7 +11,6 @@ from verifiers.v1.harnesses.utils.launch import (
     launch_chat_program,
 )
 from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -46,12 +45,10 @@ class BashHarness(Harness[BashHarnessConfig]):
     NEEDS_CONTAINER = False
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
-        return RemoteToolsSpec(
-            NativeRemoteTools,
-            {
-                "harness": "bash",
-                "disabled_tools": () if self.config.edit else ("edit",),
-            },
+        return NativeRemoteTools(
+            runtime,
+            "bash",
+            disabled_tools=() if self.config.edit else ("edit",),
             native_tools=frozenset({"bash", "edit"} if self.config.edit else {"bash"}),
         )
 

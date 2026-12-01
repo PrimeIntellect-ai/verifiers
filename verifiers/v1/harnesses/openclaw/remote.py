@@ -4,13 +4,16 @@ import base64
 import contextlib
 import fnmatch
 import json
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from verifiers.v1.harnesses.utils.remote import NativeRemoteTools, _Job
-from verifiers.v1.runtimes import Runtime
+from verifiers.v1.harnesses.utils.remote import (
+    NativeRemoteTools,
+    _Job,
+    native_tool_names,
+)
 from verifiers.v1.types import ToolCall, ToolMessage
 
 
@@ -103,48 +106,30 @@ _NAMED_KEYS = {
 
 
 def _session_result(job: _Job, session_id: str, *, log: _Process | None = None) -> dict:
-    finished = job.status is not None
     if log is None:
         content = bytes(job.output[job.cursor :]).decode(errors="replace")
         job.cursor = len(job.output)
     else:
-        lines = job.output.decode(errors="replace").splitlines()
-        offset = (
-            log.offset if log.offset is not None else max(0, len(lines) - log.limit)
-        )
-        content = "\n".join(lines[offset : offset + log.limit])
+        content = job.tail(log.offset, log.limit)
     return {
         "sessionId": session_id,
-        "status": "completed" if finished else "running",
-        "exitCode": job.status if finished else None,
+        "status": job.state,
+        "exitCode": job.status,
         "output": content,
     }
 
 
+_OPENCLAW_NATIVE = native_tool_names("openclaw") | {"exec", "process"}
+
+
 @dataclass
-class OpenClawRemoteTools:
-    runtime: Runtime
-    disabled_tools: tuple[str, ...] = ()
-    files: NativeRemoteTools = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.files = NativeRemoteTools(
-            self.runtime, "openclaw", disabled_tools=self.disabled_tools
-        )
-
-    async def detach(self) -> dict[str, Any] | None:
-        return await self.files.detach()
-
-    async def reattach(self) -> None:
-        await self.files.reattach()
-
-    async def restore(self, data: dict[str, Any]) -> None:
-        await self.files.restore(data)
-
-    async def aclose(self) -> None:
-        await self.files.aclose()
+class OpenClawRemoteTools(NativeRemoteTools):
+    harness: str = "openclaw"
+    native_tools: frozenset[str] = _OPENCLAW_NATIVE
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
+        if call.name not in {"exec", "process"}:
+            return await super().__call__(call)
         if any(
             fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
         ):
@@ -153,8 +138,6 @@ class OpenClawRemoteTools:
                 name=call.name,
                 content=f"error: tool {call.name!r} is disabled",
             )
-        if call.name not in {"exec", "process"}:
-            return await self.files(call)
         try:
             if call.name == "exec":
                 args = _Exec.model_validate_json(call.arguments or "{}")
@@ -175,7 +158,7 @@ class OpenClawRemoteTools:
                         base64.b64encode(raw[offset : offset + 49152]) + b"\n"
                     )
                 await process.write(b".\n")
-                session_id, job = self.files.start_job(
+                session_id, job = self.start_job(
                     process,
                     command=args.command,
                     timeout=args.timeoutSeconds,
@@ -199,7 +182,7 @@ class OpenClawRemoteTools:
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
 
     async def control(self, args: _Process) -> dict:
-        sessions = self.files._jobs
+        sessions = self._jobs
         if args.action == "list":
             return {
                 "sessions": [

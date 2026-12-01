@@ -149,13 +149,13 @@ RUN packages="/var/tmp/vf-pi/mcp" \
  && chmod -R a+rX "/var/tmp/vf-pi"
 
 FROM base AS prime-agent
-ARG VERSION=033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe
-ARG RELEASE_VERSION=0.10.5
+ARG VERSION=e955fba0803be8450ade01644e3d8082052ae763
+ARG RELEASE_VERSION=0.10.7
 RUN dir="/var/tmp/vf-prime-agent" \
  && prefix="$dir/$VERSION" \
  && case "$(uname -m)" in \
-      x86_64) platform=linux-x64; sha=b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3 ;; \
-      aarch64|arm64) platform=linux-arm64; sha=8ddee5f1ed1a4443829944117509212f1294abbf0cbed22765f8a6efefaa2516 ;; \
+      x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;; \
+      aarch64|arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;; \
       *) exit 1 ;; \
     esac \
  && mkdir -p "$prefix/bin" \
@@ -170,7 +170,7 @@ RUN dir="/var/tmp/vf-prime-agent" \
  && chmod -R a+rX "$dir"
 
 FROM base AS rlm
-ARG VERSION=8ca926cdd64fd7725b78cf95a4e1667315d3b1f6
+ARG VERSION=b0e934c3262c84682667293c31f4978d7bc4d51e
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
  && mkdir -p "$dir/checkout" \

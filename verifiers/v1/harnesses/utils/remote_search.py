@@ -25,60 +25,54 @@ async def _has_rg(runtime: Runtime) -> bool:
     return found
 
 
-def _build_rg_args(args: dict, target: str, before: int, after: int) -> list[str]:
+def _build_search_args(
+    args: dict, target: str, before: int, after: int, *, use_rg: bool
+) -> list[str]:
     mode = args["output_mode"]
-    cmd = [
-        "rg",
-        "--no-config",
-        "--no-messages",
-        "--no-ignore",
-        "--hidden",
-        "--sort=path",
-        "--color=never",
-        "--glob",
-        "!.git",
-        "--glob",
-        "!**/.git/**",
-    ]
-    if args["glob"]:
-        cmd.extend(["--glob", args["glob"]])
-    if args["ignore_case"]:
-        cmd.append("--ignore-case")
-    if args["literal"]:
-        cmd.append("--fixed-strings")
-    if args["multiline"]:
-        cmd.extend(["--multiline", "--multiline-dotall"])
-    if mode == "files_with_matches":
-        cmd.append("--files-with-matches")
-    elif mode in {"count", "count_matches"}:
-        cmd.extend(["--count-matches", "--with-filename"])
+    if use_rg:
+        cmd = [
+            "rg",
+            "--no-config",
+            "--no-messages",
+            "--no-ignore",
+            "--hidden",
+            "--sort=path",
+            "--color=never",
+            "--glob",
+            "!.git",
+            "--glob",
+            "!**/.git/**",
+        ]
+        if args["glob"]:
+            cmd.extend(["--glob", args["glob"]])
+        if args["multiline"]:
+            cmd.extend(["--multiline", "--multiline-dotall"])
+        if args["literal"]:
+            cmd.append("--fixed-strings")
+        flags = {
+            "files_with_matches": ["--files-with-matches"],
+            "count": ["--count-matches", "--with-filename"],
+            "content": ["--line-number", "--with-filename", "--no-heading"],
+        }
     else:
-        cmd.extend(["--line-number", "--with-filename", "--no-heading"])
-        if before:
-            cmd.extend(["-B", str(before)])
-        if after:
-            cmd.extend(["-A", str(after)])
-    cmd.extend(["-e", args["pattern"], "--", target])
-    return cmd
-
-
-def _build_grep_args(args: dict, target: str, before: int, after: int) -> list[str]:
-    mode = args["output_mode"]
-    cmd = ["grep", "-r", "-I", "--exclude-dir=.git"]
-    if args["glob"]:
-        # GNU grep `--include` only matches basenames; strip leading path globs.
-        glob_pat = args["glob"].rsplit("/", 1)[-1]
-        if glob_pat:
+        cmd = ["grep", "-r", "-I", "--exclude-dir=.git"]
+        if args["glob"] and (glob_pat := args["glob"].rsplit("/", 1)[-1]):
+            # GNU grep `--include` only matches basenames; strip leading path globs.
             cmd.append(f"--include={glob_pat}")
+        cmd.append("-F" if args["literal"] else "-E")
+        flags = {
+            "files_with_matches": ["-l"],
+            "count": ["-c", "-H"],
+            "content": ["-n", "-H"],
+        }
     if args["ignore_case"]:
         cmd.append("-i")
-    cmd.append("-F" if args["literal"] else "-E")
     if mode == "files_with_matches":
-        cmd.append("-l")
+        cmd.extend(flags["files_with_matches"])
     elif mode in {"count", "count_matches"}:
-        cmd.extend(["-c", "-H"])
+        cmd.extend(flags["count"])
     else:
-        cmd.extend(["-n", "-H"])
+        cmd.extend(flags["content"])
         if before:
             cmd.extend(["-B", str(before)])
         if after:
@@ -95,11 +89,7 @@ async def search(runtime: Runtime, cwd: str, args: dict) -> str:
         max(args["after"], args["context"]),
     )
     use_rg = await _has_rg(runtime)
-    cmd = (
-        _build_rg_args(args, target, before, after)
-        if use_rg
-        else _build_grep_args(args, target, before, after)
-    )
+    cmd = _build_search_args(args, target, before, after, use_rg=use_rg)
     script = f'CDPATH= cd -- "$1" || exit 1; exec {shlex.join(cmd)}'
     # Stream stdout and stop early once output exceeds cap so huge workspaces
     # never buffer megabytes into the evaluator.

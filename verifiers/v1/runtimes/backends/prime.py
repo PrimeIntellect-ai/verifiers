@@ -234,7 +234,7 @@ class PrimeProcess(RuntimeProcess):
     def __init__(
         self,
         process: Any,
-        backend: PrimeBackend | None = None,
+        backend: PrimeBackend,
         *,
         session_uuid: str | None = None,
         after_sequence: int = 0,
@@ -261,17 +261,32 @@ class PrimeProcess(RuntimeProcess):
         self._exit_future.add_done_callback(
             lambda f: f.exception() if not f.cancelled() else None
         )
-        if exit_code is not None:
-            self._exit_future.set_result(exit_code)
-            self._stdout_q.put_nowait(None)
-            self._stderr_q.put_nowait(None)
         self._detached = False
         self._closed = False
         self._pump_tasks: list[asyncio.Task[None]] = []
         self.stdout = self._iter_queue(self._stdout_q)
         self.stderr = self._iter_queue(self._stderr_q)
-        if process is not None and exit_code is None:
+        if exit_code is not None:
+            self._finish(code=exit_code)
+        elif process is not None:
             self._start_pumps()
+
+    def _finish(
+        self, *, code: int | None = None, error: BaseException | None = None
+    ) -> None:
+        if not self._exit_future.done():
+            if error is not None:
+                self._exit_future.set_exception(error)
+            else:
+                self._exit_future.set_result(code if code is not None else -9)
+        self._stdout_q.put_nowait(None)
+        self._stderr_q.put_nowait(None)
+
+    async def _stop_pumps(self) -> None:
+        for task in self._pump_tasks:
+            task.cancel()
+        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
+        self._pump_tasks.clear()
 
     def _start_pumps(self) -> None:
         proc = self._process
@@ -293,9 +308,7 @@ class PrimeProcess(RuntimeProcess):
             except Exception as error:  # noqa: BLE001 - forward provider stream failures
                 if self._detached or self._closed:
                     return
-                if self._backend is not None and self._backend._stopped_by_snapshot(
-                    error
-                ):
+                if self._backend._stopped_by_snapshot(error):
                     return
                 target.put_nowait(SandboxError(f"prime process I/O failed: {error}"))
 
@@ -307,24 +320,14 @@ class PrimeProcess(RuntimeProcess):
             except Exception as error:  # noqa: BLE001 - forward provider exit failures
                 if self._detached or self._closed:
                     return
-                if self._backend is not None and self._backend._stopped_by_snapshot(
-                    error
-                ):
+                if self._backend._stopped_by_snapshot(error):
                     return
-                if not self._exit_future.done():
-                    self._exit_future.set_exception(
-                        SandboxError(f"prime process I/O failed: {error}")
-                    )
-                self._stdout_q.put_nowait(None)
-                self._stderr_q.put_nowait(None)
+                self._finish(error=SandboxError(f"prime process I/O failed: {error}"))
                 return
             if self._detached or self._closed:
                 return
             self._exit_code = code
-            if not self._exit_future.done():
-                self._exit_future.set_result(code)
-            self._stdout_q.put_nowait(None)
-            self._stderr_q.put_nowait(None)
+            self._finish(code=code)
 
         self._pump_tasks = [
             asyncio.create_task(pump_stream(proc.stdout, self._stdout_q)),
@@ -357,10 +360,7 @@ class PrimeProcess(RuntimeProcess):
         if self.session_uuid is None:
             return None
         self._detached = True
-        for task in self._pump_tasks:
-            task.cancel()
-        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
-        self._pump_tasks.clear()
+        await self._stop_pumps()
         proc = self._process
         if proc is not None:
             # Stop the SDK pump FIRST (`proc.detach()`) so `_output_sequence` and
@@ -397,8 +397,8 @@ class PrimeProcess(RuntimeProcess):
     async def reattach(self) -> None:
         if not self._detached or self._closed or self._exit_code is not None:
             return
-        if self._backend is None or self.session_uuid is None:
-            raise SandboxError("cannot reattach PrimeProcess without backend/session")
+        if self.session_uuid is None:
+            raise SandboxError("cannot reattach PrimeProcess without session")
         await self._backend._awake.wait()
         proc = await _attach_process_at(
             self._backend._client,
@@ -415,15 +415,11 @@ class PrimeProcess(RuntimeProcess):
             return
         token = input_uuid or str(uuid.uuid4())
         for attempt in range(4):
-            if self._backend is not None:
-                await self._backend._awake.wait()
-                snapshots = self._backend._snapshots
-            else:
-                snapshots = 0
+            await self._backend._awake.wait()
+            snapshots = self._backend._snapshots
             try:
                 if (
-                    self._backend is not None
-                    and self._backend._client is not None
+                    self._backend._client is not None
                     and self._backend.info.id is not None
                     and self.session_uuid is not None
                 ):
@@ -441,15 +437,11 @@ class PrimeProcess(RuntimeProcess):
                     await self._process.write_stdin(data)
                 return
             except Exception as error:
-                if (
-                    attempt < 3
-                    and self._backend is not None
-                    and (
-                        snapshots != self._backend._snapshots
-                        or (
-                            not self._backend._awake.is_set()
-                            and self._backend._stopped_by_snapshot(error)
-                        )
+                if attempt < 3 and (
+                    snapshots != self._backend._snapshots
+                    or (
+                        not self._backend._awake.is_set()
+                        and self._backend._stopped_by_snapshot(error)
                     )
                 ):
                     await self._backend._awake.wait()
@@ -475,8 +467,7 @@ class PrimeProcess(RuntimeProcess):
                 await self._process.kill()
         else:
             if (
-                self._backend is not None
-                and self._backend._client is not None
+                self._backend._client is not None
                 and self._backend.info.id is not None
                 and self.session_uuid is not None
             ):
@@ -499,17 +490,11 @@ class PrimeProcess(RuntimeProcess):
                         "signal",
                     )
             self._closed = True
-            if not self._exit_future.done():
-                self._exit_future.set_result(-9)
-            self._stdout_q.put_nowait(None)
-            self._stderr_q.put_nowait(None)
+            self._finish(code=-9)
 
     async def abandon(self) -> None:
         self._closed = True
-        for task in self._pump_tasks:
-            task.cancel()
-        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
-        self._pump_tasks.clear()
+        await self._stop_pumps()
         if self._process is not None:
             self._process._remote_exited = True
             with contextlib.suppress(Exception):
@@ -1150,36 +1135,27 @@ class PrimeBackend(RuntimeBackend):
         del runtime
         session_uuid = state["session_uuid"]
         after_sequence = int(state.get("after_sequence", 0))
-        pending_stdout = list(state.get("pending_stdout") or ())
-        pending_stderr = list(state.get("pending_stderr") or ())
         exit_code = state.get("exit_code")
-        if exit_code is not None:
-            return PrimeProcess(
-                None,
-                self,
-                session_uuid=session_uuid,
-                after_sequence=after_sequence,
-                pending_stdout=pending_stdout,
-                pending_stderr=pending_stderr,
-                exit_code=int(exit_code),
-            )
-        await self._awake.wait()
-        try:
-            proc = await _attach_process_at(
-                self._client,
-                self.info.id,
-                session_uuid,
-                after_sequence=after_sequence,
-            )
-        except Exception as e:
-            raise SandboxError(f"prime streaming attach failed: {e}") from e
+        proc = None
+        if exit_code is None:
+            await self._awake.wait()
+            try:
+                proc = await _attach_process_at(
+                    self._client,
+                    self.info.id,
+                    session_uuid,
+                    after_sequence=after_sequence,
+                )
+            except Exception as e:
+                raise SandboxError(f"prime streaming attach failed: {e}") from e
         return PrimeProcess(
             proc,
             self,
             session_uuid=session_uuid,
             after_sequence=after_sequence,
-            pending_stdout=pending_stdout,
-            pending_stderr=pending_stderr,
+            pending_stdout=list(state.get("pending_stdout") or ()),
+            pending_stderr=list(state.get("pending_stderr") or ()),
+            exit_code=int(exit_code) if exit_code is not None else None,
         )
 
     async def expose(self, port: int) -> str:

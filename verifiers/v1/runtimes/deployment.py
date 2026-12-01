@@ -37,7 +37,6 @@ from verifiers.v1.utils.logging import clip, get_logger
 logger = get_logger(__name__)
 
 _MAX_RECEIPTS = 100_000
-_MAX_RECEIPT_BYTES = 128 * 1024 * 1024
 _RECEIPT_CHECKPOINT_WINDOW = 30.0
 _EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
@@ -164,8 +163,6 @@ class WorkerGroup:
 class _Worker:
     name: str
     process: RuntimeProcess
-    stdout_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    stderr_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     eof: set[str] = field(default_factory=set)
     # Sequence-numbered output ring buffer for cursor-resumable streaming reads.
@@ -191,8 +188,6 @@ class _Worker:
 class _Receipt:
     fingerprint: bytes
     task: asyncio.Task[dict]
-    operation: str
-    retained_bytes: int = 0
     completed_at: float | None = None
     result: dict | None = None
     sent: bool = False
@@ -211,35 +206,21 @@ class ExecutionConnection:
         self.workers: dict[str, _Worker] = {}
         self.receipts: dict[str, _Receipt] = {}
         self._open_lock = asyncio.Lock()
-        self._receipt_bytes = 0
         self.closed = False
         self._workers = WorkerGroup()
         self._stdio_marker: dict[str, str] | None = None
         self._abandon_on_close = False
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
-    def _evict_receipts(self, *, aggressive: bool = False) -> None:
-        """Drop delivered receipts past the checkpoint window (or oldest delivered ones under pressure)."""
+    def _evict_receipts(self) -> None:
+        """Drop delivered receipts past the checkpoint window to keep memory bounded."""
         cutoff = time.monotonic() - _RECEIPT_CHECKPOINT_WINDOW
-        stale = [
+        for req_id in [
             req_id
             for req_id, rec in self.receipts.items()
-            if rec.sent
-            and rec.completed_at is not None
-            and (aggressive or rec.completed_at < cutoff)
-        ]
-        for req_id in stale:
-            rec = self.receipts.pop(req_id)
-            self._receipt_bytes = max(0, self._receipt_bytes - rec.retained_bytes)
-
-    def _retain(self, size: int) -> None:
-        if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
-            self._evict_receipts()
-        if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
-            self._evict_receipts(aggressive=True)
-        if self._receipt_bytes + size > _MAX_RECEIPT_BYTES:
-            raise HarnessError("split execution exceeded its replay buffer budget")
-        self._receipt_bytes += size
+            if rec.sent and rec.completed_at is not None and rec.completed_at < cutoff
+        ]:
+            self.receipts.pop(req_id, None)
 
     def register(self, name: str, argv: list[str], env: dict[str, str]) -> None:
         if self.closed or name in self.commands or not argv:
@@ -379,7 +360,6 @@ class ExecutionConnection:
             if not rec.sent or now - rec.completed_at <= _RECEIPT_CHECKPOINT_WINDOW:
                 recent_receipts[req_id] = {
                     "fingerprint": rec.fingerprint,
-                    "operation": rec.operation,
                     "result": rec.result,
                 }
         return {
@@ -404,7 +384,7 @@ class ExecutionConnection:
             )
             for worker in self.workers.values():
                 for stream in ("stdout", "stderr"):
-                    if stream not in worker.eof and worker.stream_seq[stream] > 0:
+                    if stream not in worker.eof:
                         self._ensure_stream_pump(worker, stream)
 
     async def restore(self, data: dict[str, Any]) -> None:
@@ -424,16 +404,9 @@ class ExecutionConnection:
             fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
             result = entry["result"]
             fut.set_result(result)
-            fp = bytes(entry["fingerprint"])
-            retained = len(fp) + (
-                len(result["data"]) if isinstance(result.get("data"), str) else 0
-            )
-            self._receipt_bytes += retained
             self.receipts[req_id] = _Receipt(
-                fingerprint=fp,
+                fingerprint=bytes(entry["fingerprint"]),
                 task=fut,  # type: ignore[arg-type]
-                operation=entry.get("operation", ""),
-                retained_bytes=retained,
                 completed_at=now,
                 result=result,
                 sent=False,
@@ -492,32 +465,21 @@ class ExecutionConnection:
                 raise HarnessError(
                     "split execution exceeded its request receipt budget"
                 )
-            size = len(encoded)
-            self._retain(size + len(fingerprint))
             record = _Receipt(
                 fingerprint=fingerprint,
                 task=None,  # type: ignore[arg-type]
-                operation=str(operation or ""),
-                retained_bytes=len(fingerprint),
             )
 
             async def execute() -> dict:
                 try:
                     result = await self._handle(body, request_id)
-                    if isinstance(result.get("data"), str):
-                        record.retained_bytes += len(result["data"])
                     record.result = result
                     record.completed_at = time.monotonic()
                     return result
                 except BaseException:
                     if self.receipts.get(request_id) is record:
                         self.receipts.pop(request_id, None)
-                        self._receipt_bytes = max(
-                            0, self._receipt_bytes - record.retained_bytes
-                        )
                     raise
-                finally:
-                    self._receipt_bytes = max(0, self._receipt_bytes - size)
 
             task = asyncio.create_task(execute())
             record.task = task
@@ -567,29 +529,6 @@ class ExecutionConnection:
             async with worker.stdin_lock:
                 await worker.process.write(data, input_uuid=input_uuid)
             return {}
-        if operation == "read":
-            stream = body.get("stream")
-            if stream not in ("stdout", "stderr"):
-                raise HarnessError("invalid split output stream")
-            async with getattr(worker, f"{stream}_lock"):
-                chunk = (
-                    None
-                    if stream in worker.eof
-                    else await anext(getattr(worker.process, stream), None)
-                )
-                if chunk is None:
-                    worker.eof.add(stream)
-            encoded_data = (
-                base64.b64encode(chunk).decode() if chunk is not None else None
-            )
-            if encoded_data:
-                if self._receipt_bytes + len(encoded_data) > _MAX_RECEIPT_BYTES:
-                    self._evict_receipts(aggressive=True)
-                self._receipt_bytes += len(encoded_data)
-            return {
-                "data": encoded_data,
-                "eof": chunk is None,
-            }
         if operation in {"wait", "kill"}:
             if operation == "kill":
                 await worker.process.kill()
@@ -649,8 +588,7 @@ class ExecutionConnection:
         for worker in self.workers.values():
             worker.stream_pumps.clear()
             for cond in worker.stream_cond.values():
-                # Wake any iter_stream waiters so they exit cleanly.
-                asyncio.create_task(self._notify_cond(cond))
+                await self._notify_cond(cond)
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -678,7 +616,6 @@ class ExecutionConnection:
                 )
         self.receipts.clear()
         self.workers.clear()
-        self._receipt_bytes = 0
         if not abandon:
             await self._workers.close()
 
@@ -759,7 +696,6 @@ class Deployment:
             backend,
             spec,
             self.tool_vms,
-            has_harness=for_agent,
         )
         self.target_backends: dict[str, RuntimeBackend] = {}
         self.hosts: dict[str, str] = {}

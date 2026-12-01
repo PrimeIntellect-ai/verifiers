@@ -16,7 +16,6 @@ import uuid
 from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
     PrimeBackend,
     PrimeConfig,
@@ -61,35 +60,6 @@ def tool_vms(
 def lan_host(backend: RuntimeBackend) -> str:
     """The name a LAN member resolves a VM by."""
     return f"{backend.info.id}.sandbox.internal"
-
-
-async def rejoin(backends: Collection[RuntimeBackend]) -> None:
-    """Join each VM to its LAN network again after a memory snapshot. A VM that resumes
-    in place reaches no LAN peer, by name or address, though the network still lists it
-    as a synced member; leaving and joining again restores its routes and names."""
-    joined = [
-        backend
-        for backend in backends
-        if isinstance(backend, PrimeBackend)
-        and backend.lan is not None
-        and backend.info.id is not None
-    ]
-    if not joined:
-        return
-    async with leased_client() as client:
-
-        async def cycle(backend: PrimeBackend) -> None:
-            assert backend.lan is not None and backend.info.id is not None
-            net_id, tags = backend.lan
-            await client.remove_lan_member(net_id, backend.info.id)
-            await client._join_lan(net_id, backend.info.id, tags)
-
-        results = await asyncio.gather(
-            *(cycle(backend) for backend in joined), return_exceptions=True
-        )
-    errors = [r for r in results if isinstance(r, BaseException)]
-    if errors:
-        raise SandboxError(f"rejoining the private network failed: {errors[0]}")
 
 
 def _tag(index: int) -> str:

@@ -18,7 +18,6 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.harnesses.utils.remote_files import file_tool, run_shell
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import RuntimeProcess
 from verifiers.v1.types import (
@@ -159,6 +158,15 @@ class _Job:
     started_at: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    @property
+    def state(self) -> str:
+        return "running" if self.status is None else "completed"
+
+    def tail(self, offset: int | None, limit: int) -> str:
+        lines = self.output.decode(errors="replace").splitlines()
+        start = offset if offset is not None else max(0, len(lines) - limit)
+        return "\n".join(lines[start : start + limit])
+
     async def wait_for(self, timeout: float | None) -> None:
         if self.done is None:
             return
@@ -267,8 +275,8 @@ _OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "todo": (_Todos, "todos"),
     "todo_list": (_Todos, "todos"),
     "todo_write": (_Todos, "todos"),
-    "todoread": (_Arguments, "todo_read"),
-    "todo_read": (_Arguments, "todo_read"),
+    "todoread": (_Todos, "todos"),
+    "todo_read": (_Todos, "todos"),
     "enterplanmode": (_Arguments, "plan"),
     "exitplanmode": (_Arguments, "plan"),
     "patch": (_Patch, "patch"),
@@ -279,17 +287,6 @@ _OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
 
 def native_tool_names(harness: str) -> frozenset[str]:
     return _NATIVE_NAMES[harness]
-
-
-def native_remote_tools(
-    runtime: Runtime, harness: str, disabled_tools: list[str] | None
-) -> RemoteToolsSpec:
-    names = native_tool_names(harness)
-    return RemoteToolsSpec(
-        NativeRemoteTools,
-        {"harness": harness, "disabled_tools": tuple(disabled_tools or ())},
-        native_tools=names,
-    )
 
 
 @dataclass
@@ -303,6 +300,7 @@ class NativeRemoteTools:
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
+    native_tools: frozenset[str] = field(default=frozenset())
     _cwd: str = ""
     _pending_cwd: str | None = None
     _shell: RuntimeProcess | None = None
@@ -310,6 +308,10 @@ class NativeRemoteTools:
     _shell_buffer: bytes = b""
     _jobs: dict[str, _Job] = field(default_factory=dict)
     _todos: list[dict] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.native_tools:
+            self.native_tools = _NATIVE_NAMES[self.harness]
 
     async def detach(self) -> dict[str, Any] | None:
         """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
@@ -599,56 +601,43 @@ class NativeRemoteTools:
                 operation = "image"
             if operation == "bash":
                 assert isinstance(args, _Shell)
-                if self.harness == "bash":
-                    timeout = 3600.0
-                    command = args.command
-                    if self._cwd:
-                        command = f"cd -- {shlex.quote(self._cwd)} && {command}"
+                # Claude/OpenCode pass milliseconds; Pi and Kimi use seconds; bash uses a 1h cap.
+                timeout = (
+                    3600.0
+                    if self.harness == "bash"
+                    else args.timeoutMs / 1000
+                    if args.timeoutMs is not None
+                    else args.timeout
+                    / (
+                        1000
+                        if self.harness in {"claude_code", "opencode"}
+                        and "timeout" in args.model_fields_set
+                        else 1
+                    )
+                )
+                command = args.command
+                cwd = (None if self.harness == "bash" else args.cwd) or self._cwd
+                if cwd:
+                    command = f"cd -- {shlex.quote(cwd)} && {command}"
+                if args.run_in_background and self.harness != "bash":
+                    content = await self._background(command, timeout)
+                elif self.harness in {"deepseek", "hermes_agent"}:
+                    content = await self._persistent_bash(
+                        args.command, timeout or None, args.cwd
+                    )
+                else:
                     try:
-                        async with asyncio.timeout(timeout):
+                        async with asyncio.timeout(timeout or None):
                             result = await run_shell(self.runtime, command, {})
                         content = result.stdout + result.stderr
+                        if result.exit_code and self.harness != "bash":
+                            if self.harness == "stirrup":
+                                content = f"exit_code: {result.exit_code}\n{content}"
+                            else:
+                                content += f"\n[Command finished with exit code {result.exit_code}]"
                     except TimeoutError:
-                        content = f"error: tool timed out after {timeout:g} seconds"
-                else:
-                    # Claude's timeout is milliseconds; Pi and Kimi use seconds.
-                    timeout = (
-                        args.timeoutMs / 1000
-                        if args.timeoutMs is not None
-                        else args.timeout
-                        / (
-                            1000
-                            if self.harness in {"claude_code", "opencode"}
-                            and "timeout" in args.model_fields_set
-                            else 1
-                        )
-                    )
-                    command = args.command
-                    cwd = args.cwd or self._cwd
-                    if cwd:
-                        command = f"cd -- {shlex.quote(cwd)} && {command}"
-                    if args.run_in_background:
-                        content = await self._background(command, timeout)
-                    elif self.harness in {"deepseek", "hermes_agent"}:
-                        content = await self._persistent_bash(
-                            args.command, timeout or None, args.cwd
-                        )
-                    else:
-                        try:
-                            async with asyncio.timeout(timeout or None):
-                                result = await run_shell(self.runtime, command, {})
-                            content = result.stdout + result.stderr
-                            if result.exit_code:
-                                if self.harness == "stirrup":
-                                    content = (
-                                        f"exit_code: {result.exit_code}\n{content}"
-                                    )
-                                else:
-                                    content += f"\n[Command finished with exit code {result.exit_code}]"
-                        except TimeoutError:
-                            content = (
-                                f"error: command timed out after {timeout:g} seconds"
-                            )
+                        noun = "tool" if self.harness == "bash" else "command"
+                        content = f"error: {noun} timed out after {timeout:g} seconds"
             elif operation in {"task_output", "task_stop"}:
                 assert isinstance(args, _Task)
                 job = self._jobs.get(args.task_id)
@@ -662,14 +651,8 @@ class NativeRemoteTools:
                     ):
                         await job.process.kill()
                     if args.block or operation == "task_stop":
-                        assert job.done is not None
-                        try:
-                            await asyncio.wait_for(
-                                asyncio.shield(job.done), args.timeout / 1000
-                            )
-                        except TimeoutError:
-                            pass
-                    content = f"task_id: {args.task_id}\nstatus: {'running' if job.status is None else 'completed'}\nexit_code: {job.status}\n{job.output.decode(errors='replace')}"
+                        await job.wait_for(args.timeout / 1000)
+                    content = f"task_id: {args.task_id}\nstatus: {job.state}\nexit_code: {job.status}\n{job.output.decode(errors='replace')}"
             elif operation in {"task_list", "wait"}:
                 task_id = args.task_id if isinstance(args, _Wait) else None
                 if isinstance(args, _Wait):
@@ -689,10 +672,7 @@ class NativeRemoteTools:
                         )
                 content = json.dumps(
                     {
-                        key: {
-                            "status": "running" if job.status is None else "completed",
-                            "exit_code": job.status,
-                        }
+                        key: {"status": job.state, "exit_code": job.status}
                         for key, job in self._jobs.items()
                         if task_id is None or key == task_id
                     }
@@ -705,9 +685,7 @@ class NativeRemoteTools:
                             "sessions": [
                                 {
                                     "session_id": key,
-                                    "status": "running"
-                                    if job.status is None
-                                    else "completed",
+                                    "status": job.state,
                                     "exit_code": job.status,
                                 }
                                 for key, job in self._jobs.items()
@@ -733,15 +711,9 @@ class NativeRemoteTools:
                             and job.process is not None
                         ):
                             await job.process.kill()
-                            if job.done is not None:
-                                await asyncio.shield(job.done)
-                        elif args.action == "wait" and job.done is not None:
-                            try:
-                                await asyncio.wait_for(
-                                    asyncio.shield(job.done), args.timeout
-                                )
-                            except TimeoutError:
-                                pass
+                            await job.wait_for(None)
+                        elif args.action == "wait":
+                            await job.wait_for(args.timeout)
                         elif (
                             args.action in {"write", "submit"}
                             and job.status is None
@@ -751,21 +723,15 @@ class NativeRemoteTools:
                                 args.data + ("\n" if args.action == "submit" else "")
                             ).encode()
                             await job.process.write(payload)
-                        text_out = job.output.decode(errors="replace")
-                        if args.action == "log":
-                            lines = text_out.splitlines()
-                            start = (
-                                args.offset
-                                if args.offset is not None
-                                else max(0, len(lines) - args.limit)
-                            )
-                            text_out = "\n".join(lines[start : start + args.limit])
+                        text_out = (
+                            job.tail(args.offset, args.limit)
+                            if args.action == "log"
+                            else job.output.decode(errors="replace")
+                        )
                         content = json.dumps(
                             {
                                 "session_id": sid,
-                                "status": "running"
-                                if job.status is None
-                                else "completed",
+                                "status": job.state,
                                 "exit_code": job.status,
                                 "output": text_out,
                             }
@@ -783,8 +749,6 @@ class NativeRemoteTools:
                         self._todos = list(by_id.values())
                     else:
                         self._todos = args.todos
-                content = json.dumps(self._todos)
-            elif operation == "todo_read":
                 content = json.dumps(self._todos)
             elif operation == "plan":
                 content = (

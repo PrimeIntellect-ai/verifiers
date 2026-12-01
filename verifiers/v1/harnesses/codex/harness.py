@@ -72,12 +72,13 @@ stage="$parent/.codex-fetch-$$"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage"
 p="package/vendor/$triple"
+fetched=0
 if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     curl -fsSL "$url" | tar -xz -C "$stage" --strip-components=3 \
-        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg"
+        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg" && fetched=1
 elif command -v wget >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     wget -qO- "$url" | tar -xz -C "$stage" --strip-components=3 \
-        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg"
+        "$p/bin/codex" "$p/codex-resources/bwrap" "$p/codex-path/rg" && fetched=1
 elif command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import os, sys, tarfile, urllib.request
@@ -92,9 +93,10 @@ with urllib.request.urlopen(url, timeout=60) as resp:
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 with open(out, "wb") as f:
                     f.write(tf.extractfile(m).read())
-' "$url" "$p" "$stage"
-else
-    if command -v gzip >/dev/null 2>&1; then echo need-upload-gzip; else echo need-upload-raw; fi
+' "$url" "$p" "$stage" && fetched=1
+fi
+if [ "$fetched" -ne 1 ]; then
+    if command -v gzip >/dev/null 2>&1; then echo gzip; else echo raw; fi
     exit 42
 fi
 for file in bin/codex codex-resources/bwrap codex-path/rg; do
@@ -215,34 +217,17 @@ async def _install_executor(
         # when curl+tar, wget+tar, or python3 exist and egress is open. Fall back to
         # disk-cached host upload for minimal/offline images.
         fetch = await runtime.run(
-            ["sh", "-ec", _FETCH_EXECUTOR, "codex", str(directory), url, triple],
+            ["sh", "-c", _FETCH_EXECUTOR, "codex", str(directory), url, triple],
             {},
         )
         if fetch.exit_code == 0:
             cache.installed.add(key)
             return
-        out = fetch.stdout.strip()
-        if fetch.exit_code == 42 and out in ("need-upload-gzip", "need-upload-raw"):
-            mode = "gzip" if out == "need-upload-gzip" else "raw"
-        else:
-            probe = await runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    'if [ -x "$1" ]; then echo ready; elif command -v gzip >/dev/null; then echo gzip; else echo raw; fi',
-                    "codex",
-                    str(directory / "bin/codex"),
-                ],
-                {},
+        mode = fetch.stdout.strip().splitlines()[-1] if fetch.stdout.strip() else ""
+        if fetch.exit_code != 42 or mode not in ("gzip", "raw"):
+            raise HarnessError(
+                f"Codex executor install failed: {(fetch.stderr or fetch.stdout).strip()[-500:]}"
             )
-            if probe.exit_code:
-                raise HarnessError(
-                    f"Codex executor check failed: {probe.stderr.strip()}"
-                )
-            mode = probe.stdout.strip()
-            if mode == "ready":
-                cache.installed.add(key)
-                return
 
         files = await _executor_files(version, tarball_suffix, triple)
         scratch = directory.parent / f".codex-{uuid.uuid4().hex}"

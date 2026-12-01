@@ -65,15 +65,11 @@ def test_the_deployment_joins_tool_vms_over_a_private_network():
         _PrivateNetworkDeployment,
     )
     assert isinstance(
-        _deployment_strategy(None, monkey_prime, None, {}, has_harness=True),
-        _DirectDeployment,
-    )
-    assert isinstance(
         _deployment_strategy(None, monkey_prime, None, {}),
         _DirectDeployment,
     )
     assert isinstance(
-        _deployment_strategy(None, DockerBackend, None, {}, has_harness=True),
+        _deployment_strategy(None, DockerBackend, None, {}),
         _DirectDeployment,
     )
     spec = vf.ComposeSpec("task")
@@ -100,12 +96,6 @@ class FakeLanClient:
     async def create_lan_network(self, name, rules):
         self.events.append(("network", [(rule.from_, rule.to) for rule in rules]))
         return SimpleNamespace(id="net1")
-
-    async def _join_lan(self, network_id, sandbox_id, tags):
-        self.events.append(("join", network_id, sandbox_id, list(tags)))
-
-    async def remove_lan_member(self, network_id, sandbox_id):
-        self.events.append(("leave", network_id, sandbox_id))
 
     async def delete_lan_network(self, network_id):
         self.events.append("network deleted")

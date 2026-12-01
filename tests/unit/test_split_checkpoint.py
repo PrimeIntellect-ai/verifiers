@@ -22,16 +22,32 @@ class _StubProcess(RuntimeProcess):
         self.session_uuid = session_uuid
         self._seen = seen_inputs if seen_inputs is not None else set()
         self.writes: list[bytes] = []
-        self._out = list(out)
-        self._err = list(err)
+        self._out: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._err: asyncio.Queue[bytes | None] = asyncio.Queue()
+        for chunk in out:
+            self._out.put_nowait(chunk)
+        for chunk in err:
+            self._err.put_nowait(chunk)
         self._exit: asyncio.Future[int] = asyncio.get_running_loop().create_future()
         self.stdout = self._iter(self._out)
         self.stderr = self._iter(self._err)
 
     @staticmethod
-    async def _iter(buf: list[bytes]):
-        while buf:
-            yield buf.pop(0)
+    async def _iter(queue: asyncio.Queue[bytes | None]):
+        while (item := await queue.get()) is not None:
+            yield item
+
+    def push(self, stream: str, chunk: bytes | None) -> None:
+        (self._out if stream == "stdout" else self._err).put_nowait(chunk)
+
+    @staticmethod
+    def _drain(queue: asyncio.Queue[bytes | None]) -> list[bytes]:
+        items: list[bytes] = []
+        while not queue.empty():
+            item = queue.get_nowait()
+            if item is not None:
+                items.append(item)
+        return items
 
     async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         if input_uuid is not None:
@@ -57,10 +73,14 @@ class _StubProcess(RuntimeProcess):
         return {
             "session_uuid": self.session_uuid,
             "after_sequence": 3,
-            "pending_stdout": list(self._out),
-            "pending_stderr": list(self._err),
+            "pending_stdout": self._drain(self._out),
+            "pending_stderr": self._drain(self._err),
             "exit_code": None,
         }
+
+    async def reattach(self) -> None:
+        self.stdout = self._iter(self._out)
+        self.stderr = self._iter(self._err)
 
 
 async def test_execution_connection_checkpoint_restore_and_dedup():
@@ -71,7 +91,7 @@ async def test_execution_connection_checkpoint_restore_and_dedup():
         async def exec(self, argv, env):
             proc = _StubProcess(
                 "sess-1",
-                out=[b"line1\n", b"line2\n"],
+                out=[b"line1\n"],
                 err=[b"err1\n"],
                 seen_inputs=seen_inputs,
             )
@@ -81,10 +101,12 @@ async def test_execution_connection_checkpoint_restore_and_dedup():
         async def attach_exec(self, state):
             proc = _StubProcess(
                 state["session_uuid"],
-                out=[*state["pending_stdout"], b"line3\n"],
+                out=[*state["pending_stdout"], b"line2\n", b"line3\n"],
                 err=list(state["pending_stderr"]),
                 seen_inputs=seen_inputs,
             )
+            proc.push("stdout", None)
+            proc.push("stderr", None)
             procs.append(proc)
             return proc
 
@@ -105,16 +127,10 @@ async def test_execution_connection_checkpoint_restore_and_dedup():
     )
     assert procs[0].writes == [b"hello\n"]
 
-    r1 = await conn1.handle(
-        {
-            "operation": "read",
-            "process_id": "p1",
-            "stream": "stdout",
-            "request_id": "r1",
-        }
-    )
-    assert base64.b64decode(r1["data"]) == b"line1\n"
-    conn1.mark_sent("r1")
+    stream = conn1.iter_stream("p1", "stdout", after_seq=0)
+    seq1, chunk1 = await anext(stream)
+    assert (seq1, chunk1) == (1, b"line1\n")
+    await stream.aclose()
 
     saved = await conn1.checkpoint()
     assert saved["workers"]["p1"]["process"]["after_sequence"] == 3
@@ -133,38 +149,49 @@ async def test_execution_connection_checkpoint_restore_and_dedup():
     )
     assert procs[-1].writes == []
 
-    # Unread stdout/stderr and post-detach output stream cleanly in order.
-    r2 = await conn2.handle(
-        {
-            "operation": "read",
-            "process_id": "p1",
-            "stream": "stdout",
-            "request_id": "r2",
-        }
-    )
-    r3 = await conn2.handle(
-        {
-            "operation": "read",
-            "process_id": "p1",
-            "stream": "stdout",
-            "request_id": "r3",
-        }
-    )
-    re1 = await conn2.handle(
-        {
-            "operation": "read",
-            "process_id": "p1",
-            "stream": "stderr",
-            "request_id": "e1",
-        }
-    )
-    assert [base64.b64decode(r["data"]) for r in (r2, r3, re1)] == [
-        b"line2\n",
-        b"line3\n",
-        b"err1\n",
+    # Cursor-resumable iter_stream picks up cleanly after seq1 and replays stderr from 0.
+    rest_out = [
+        chunk async for _, chunk in conn2.iter_stream("p1", "stdout", after_seq=seq1)
     ]
+    rest_err = [
+        chunk async for _, chunk in conn2.iter_stream("p1", "stderr", after_seq=0)
+    ]
+    assert rest_out == [b"line2\n", b"line3\n"]
+    assert rest_err == [b"err1\n"]
     await conn1.abandon()
     await conn2.abandon()
+
+
+async def test_execution_connection_reattach_resumes_waiting_stream():
+    """A stream that had emitted 0 bytes before checkpoint() still resumes on reattach()."""
+    proc = _StubProcess("sess-2")
+
+    class FakeRuntime:
+        async def exec(self, argv, env):
+            return proc
+
+    conn = ExecutionConnection(FakeRuntime())  # type: ignore[arg-type]
+    conn.register("codex", ["codex", "exec-server"], {})
+    await conn.handle(
+        {"operation": "open", "worker": "codex", "process_id": "p1", "request_id": "o1"}
+    )
+
+    received: list[tuple[int, bytes]] = []
+
+    async def reader() -> None:
+        async for item in conn.iter_stream("p1", "stdout", after_seq=0):
+            received.append(item)
+
+    task = asyncio.create_task(reader())
+    await asyncio.sleep(0)
+
+    await conn.checkpoint()
+    await conn.reattach()
+    proc.push("stdout", b"after-resume\n")
+    proc.push("stdout", None)
+    await asyncio.wait_for(task, timeout=2.0)
+    assert received == [(1, b"after-resume\n")]
+    await conn.abandon()
 
 
 def test_snapshot_peers_serializes_cleanly():

@@ -773,8 +773,7 @@ class InterceptionServer(Interception):
             )
         return mediated, capabilities
 
-    async def handle_tool_request(self, request: web.Request) -> web.Response:
-        """Authorize tool decisions and workspace process I/O with the rollout bearer."""
+    def _authorized_tool_session(self, request: web.Request) -> RolloutSession | None:
         auth_headers = request.headers.getall("Authorization", [])
         raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
         token = (
@@ -782,8 +781,15 @@ class InterceptionServer(Interception):
         )
         session = self.sessions.get(token) if token else None
         if session is None or session.judge_only:
-            return web.json_response({"error": "unauthorized"}, status=401)
+            return None
         session.adopt(asyncio.current_task())
+        return session
+
+    async def handle_tool_request(self, request: web.Request) -> web.Response:
+        """Authorize tool decisions and workspace process I/O with the rollout bearer."""
+        session = self._authorized_tool_session(request)
+        if session is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
         if session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
         try:
@@ -828,15 +834,9 @@ class InterceptionServer(Interception):
         Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
         terminated by a zero-length frame `(seq=0, len=0)` on clean EOF.
         """
-        auth_headers = request.headers.getall("Authorization", [])
-        raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
-        token = (
-            raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
-        )
-        session = self.sessions.get(token) if token else None
-        if session is None or session.judge_only:
+        session = self._authorized_tool_session(request)
+        if session is None:
             return web.json_response({"error": "unauthorized"}, status=401)
-        session.adopt(asyncio.current_task())
         if session.released or session.execution_bridge is None:
             return web.json_response({"error": "execution unavailable"}, status=409)
         process_id = request.query.get("process_id", "")
@@ -1457,15 +1457,10 @@ class InterceptionServer(Interception):
         auth = request.headers.get("Authorization", "")
         secret = auth[len("Bearer ") :] if auth.startswith("Bearer ") else ""
         session = self.state_sessions.get(secret)
-        if session is None and allow_service:
-            routed = self.state_routes.get(
+        if session is None and allow_service and secret in self.state_service_secrets:
+            session = self.state_routes.get(
                 request.headers.get("X-Verifiers-State-Route", "")
             )
-            if routed is not None and (
-                secret in self.state_service_secrets
-                or secret in routed.state_service_secrets
-            ):
-                session = routed
         if session is not None:  # state writes must not land on a sealed trace either
             session.adopt(asyncio.current_task())
         return session

@@ -9,8 +9,6 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote import native_tool_names
-from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -161,11 +159,12 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
 
-    async def remote_tools(self, runtime: Runtime, data: TaskData) -> RemoteToolsSpec:
-        return RemoteToolsSpec(
-            OpenClawRemoteTools,
-            {"disabled_tools": self.config.disabled_tools or []},
-            native_tools=native_tool_names("openclaw") | {"exec", "process"},
+    async def remote_tools(
+        self, runtime: Runtime, data: TaskData
+    ) -> OpenClawRemoteTools:
+        return OpenClawRemoteTools(
+            runtime,
+            disabled_tools=tuple(self.config.disabled_tools or ()),
         )
 
     def __init__(self, config: OpenClawHarnessConfig) -> None:
@@ -298,46 +297,46 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         if not self.config.use_bundled_skill:
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
-        gate_ready = None
-        if tool_interception_url is not None:
-            gate_dir = f"{state_dir}/execution-gate"
-            gate_ready = f"{gate_dir}/ready"
-            native = sorted(native_tool_names("openclaw") | {"exec", "process"})
-            await runtime.write(
-                f"{gate_dir}/index.mjs",
-                GATE_SOURCE.replace("__URL__", json.dumps(tool_interception_url))
-                .replace("__SECRET__", json.dumps(secret))
-                .replace("__NATIVE_TOOLS__", json.dumps(native))
-                .replace("__READY__", json.dumps(gate_ready))
-                .encode(),
-            )
-            await runtime.write(
-                f"{gate_dir}/package.json",
-                json.dumps(
-                    {
-                        "name": "execution-gate",
-                        "type": "module",
-                        "openclaw": {"extensions": ["./index.mjs"]},
-                    }
-                ).encode(),
-            )
-            await runtime.write(
-                f"{gate_dir}/openclaw.plugin.json",
-                json.dumps(
-                    {
-                        "id": "execution-gate",
-                        "activation": {"onStartup": True},
-                        "configSchema": {
-                            "type": "object",
-                            "additionalProperties": False,
-                        },
-                    }
-                ).encode(),
-            )
-            config["plugins"] = {
-                "load": {"paths": [gate_dir]},
-                "entries": {"execution-gate": {"enabled": True}},
-            }
+        if tool_interception_url is None:
+            raise RuntimeError("OpenClaw requires a tool interception URL")
+        gate_dir = f"{state_dir}/execution-gate"
+        gate_ready = f"{gate_dir}/ready"
+        native = sorted(OpenClawRemoteTools.native_tools)
+        await runtime.write(
+            f"{gate_dir}/index.mjs",
+            GATE_SOURCE.replace("__URL__", json.dumps(tool_interception_url))
+            .replace("__SECRET__", json.dumps(secret))
+            .replace("__NATIVE_TOOLS__", json.dumps(native))
+            .replace("__READY__", json.dumps(gate_ready))
+            .encode(),
+        )
+        await runtime.write(
+            f"{gate_dir}/package.json",
+            json.dumps(
+                {
+                    "name": "execution-gate",
+                    "type": "module",
+                    "openclaw": {"extensions": ["./index.mjs"]},
+                }
+            ).encode(),
+        )
+        await runtime.write(
+            f"{gate_dir}/openclaw.plugin.json",
+            json.dumps(
+                {
+                    "id": "execution-gate",
+                    "activation": {"onStartup": True},
+                    "configSchema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                    },
+                }
+            ).encode(),
+        )
+        config["plugins"] = {
+            "load": {"paths": [gate_dir]},
+            "entries": {"execution-gate": {"enabled": True}},
+        }
         await runtime.write(config_path, json.dumps(config).encode())
         await self.install_skills(runtime, skills_dir)
 
@@ -351,7 +350,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "OPENCLAW_SUPPRESS_NOTES": "1",
             "NO_COLOR": "1",
             "VF_OPENCLAW_BIN": OPENCLAW_BIN.format(version=self.config.version),
-            **({"AGENT_OPENCLAW_GATE_READY": gate_ready} if gate_ready else {}),
+            "AGENT_OPENCLAW_GATE_READY": gate_ready,
         }
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.

@@ -37,8 +37,6 @@ from verifiers.v1.utils.decorators import (
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from verifiers.v1.harnesses.utils.sandbox_tools import RemoteToolsSpec
-
     # Annotation-only: `Trace` appears in signatures only, so this module stays
     # importable below the trace record.
     from verifiers.v1.runtimes.deployment import ExecutionConnection
@@ -169,19 +167,19 @@ class Harness(ABC, Generic[ConfigT]):
     async def setup(self, runtime: Runtime) -> None:
         """Provision this harness through `runtime` before its execution timeout starts."""
 
-    async def remote_tools(
-        self, runtime: Runtime, data: TaskData
-    ) -> RemoteToolsSpec | None:
+    async def remote_tools(self, runtime: Runtime, data: TaskData) -> Any:
         """Prepare an adapter to run in A against B. Native workers return None and register
         their workspace commands with the connection in setup_execution()."""
         from verifiers.v1.harnesses.utils.remote import (
             _NATIVE_NAMES,
-            native_remote_tools,
+            NativeRemoteTools,
         )
 
         key = (self.HARNESS_TARGET or "").replace("-", "_")
         if key in _NATIVE_NAMES:
-            return native_remote_tools(runtime, key, self.config.disabled_tools)
+            return NativeRemoteTools(
+                runtime, key, tuple(self.config.disabled_tools or ())
+            )
         return None
 
     def can_gate_tool(self, call: ToolCall) -> bool:
