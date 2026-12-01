@@ -759,6 +759,8 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     _generation: int = PrivateAttr(default=0)
     """Bumped by `rewind`: the graph is no longer an extension of what it was, so a
     consumer streaming it incrementally starts over."""
+    _restore_failed: bool = PrivateAttr(default=False)
+    """Set when an offered restore point failed before producing any new turn."""
 
     @property
     def generation(self) -> int:

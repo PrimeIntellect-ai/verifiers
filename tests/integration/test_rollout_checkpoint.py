@@ -649,3 +649,384 @@ async def test_held_save_inside_rlm_cell(
         if owned:
             await PrimeBackend.discard(owned)
     await assert_no_leaks(taken)
+
+
+@asynccontextmanager
+async def scripted_http_model(handler):
+    """Serve an OpenAI-compatible local model backed by `handler(body) -> (message, finish_reason)`."""
+    from aiohttp import web
+
+    dialect = ChatDialect()
+
+    async def answer(request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        message, finish_reason = await handler(body)
+        turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
+        raw = {
+            "id": f"chatcmpl-{turn}",
+            "object": "chat.completion",
+            "created": 0,
+            "model": str(body.get("model", "scripted")),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        if not dialect.streaming(body):
+            return web.json_response(raw)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in dialect.stream_events(raw):
+            await response.write(event)
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/{tail:.*}", answer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield {"base_url": f"http://127.0.0.1:{port}/v1"}
+    finally:
+        await runner.cleanup()
+
+
+async def _interaction_restore_handler(body: dict) -> tuple[dict, str]:
+    from interaction_restore import SLOW_STEP_COMMAND, STEP_COMMAND
+
+    messages = body["messages"]
+    last = messages[-1]
+    if last.get("role") == "tool":
+        output = (last.get("content") or "").strip().splitlines()[-1].strip()
+        return {"role": "assistant", "content": output}, "stop"
+    user_turns = sum(m.get("role") == "user" for m in messages)
+    cmd = SLOW_STEP_COMMAND if user_turns == 2 else STEP_COMMAND
+    call = {
+        "id": f"call_{user_turns}",
+        "type": "function",
+        "function": {"name": "bash", "arguments": json.dumps({"command": cmd})},
+    }
+    return {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+
+
+@pytest.mark.parametrize("mode", ["mid-segment", "idle"])
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(["bash"], needs=NEEDS), indirect=True
+)
+async def test_interaction_mid_segment_and_idle_restore(
+    taken, harness, harness_runtime, mode
+):
+    """Checkpoint a multi-segment `Agent.interaction` rollout both mid-segment (while
+    a slow shell command runs in the box) and idle between segments. Both modes must
+    preserve the in-memory FIFO server's nonce and counter (1, 2, 3), replay segment 0
+    without re-executing it, avoid duplicating host-side `trace.info` updates, and
+    finish with messages identical to the uninterrupted first run."""
+    from interaction_restore import set_idle_gate
+
+    async with scripted_http_model(_interaction_restore_handler) as client:
+        config = _eval_config(
+            "interaction-restore",
+            harness=harness,
+            runtime=harness_runtime,
+            max_turns=12,
+            max_tokens=4096,
+            rollout_timeout=300,
+            client=client,
+        )
+        ctx = ModelContext(
+            client=config.client, model=config.model, sampling=config.sampling
+        )
+        env = load_environment(config.env)
+        (task,) = list(env.taskset)
+        entered = asyncio.Event()
+        release_gate = asyncio.Event()
+        if mode == "idle":
+            set_idle_gate(entered, release_gate)
+        else:
+            set_idle_gate(None, None)
+        point = None
+        try:
+            async with env.serving():
+                (slot,) = env.slots(task)
+                running = asyncio.ensure_future(env.run_slot(slot, ctx))
+                try:
+                    async with asyncio.timeout(300):
+                        if mode == "idle":
+                            await entered.wait()
+                            (point,) = await save_all(hold=True)
+                            assert (
+                                restore_entry(point)["session"]["live"]["interaction"][
+                                    "active"
+                                ]
+                                is None
+                            )
+                            release_gate.set()
+                            await asyncio.sleep(0.2)
+                            # Held while idle: segment 1 must not start before release.
+                            assert slot.traces[0].num_turns == 2
+                            release_all()
+                        else:
+                            # Wait for segment 1's bash tool call (turn 3) to start sleeping.
+                            while not (slot.traces and slot.traces[0].num_turns >= 3):
+                                assert not running.done(), (
+                                    "the rollout ended before segment 1"
+                                )
+                                await asyncio.sleep(0.1)
+                            (point,) = await save_all()
+                            assert (
+                                restore_entry(point)["session"]["live"]["interaction"][
+                                    "active"
+                                ]
+                                is not None
+                            )
+                    episode = await running
+                finally:
+                    set_idle_gate(None, None)
+                    release_gate.set()
+                    release_all()
+                    if not running.done():
+                        running.cancel()
+                    await asyncio.gather(running, return_exceptions=True)
+        finally:
+            set_idle_gate(None, None)
+
+        (reference,) = episode.traces
+        assert reference.ok, [error.message for error in reference.errors]
+        assert reference.reward == 1.0
+        assert reference.metrics["host_ledger"] == 1.0
+        assert len(reference.info["interaction_replies"]) == 3
+
+        assert point is not None
+        saved_nonce = reference.info["nonce"]
+        point = pickle.loads(pickle.dumps(point))
+
+        second = load_environment(config.env)
+        (task2,) = list(second.taskset)
+        async with second.serving():
+            resumed_ep = await second.run_slot(
+                RunSlot(task2, id=slot.id, restore=point), ctx
+            )
+        (trace,) = resumed_ep.traces
+        assert trace.ok, [error.message for error in trace.errors]
+        assert trace.id == reference.id
+        assert trace.has_restored and trace.attempt == 2
+        assert trace.info["nonce"] == saved_nonce
+        assert trace.reward == 1.0
+        assert trace.metrics["host_ledger"] == 1.0
+        assert len(trace.info["interaction_replies"]) == 3
+        assert sum(node.parent is None for node in trace.nodes) == 1
+
+        def messages(t):
+            return [node.message.model_dump(exclude_none=True) for node in t.nodes]
+
+        assert messages(trace) == messages(reference)
+        (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
+        assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        await assert_no_leaks(taken)
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(["bash"], needs=NEEDS), indirect=True
+)
+async def test_interaction_corrupted_restore_starts_over(
+    taken, harness, harness_runtime
+):
+    """A corrupted interaction restore point starts over cleanly without losing the run."""
+    async with scripted_http_model(_interaction_restore_handler) as client:
+        config = _eval_config(
+            "interaction-restore",
+            harness=harness,
+            runtime=harness_runtime,
+            max_turns=12,
+            max_tokens=4096,
+            rollout_timeout=300,
+            client=client,
+        )
+        ctx = ModelContext(
+            client=config.client, model=config.model, sampling=config.sampling
+        )
+        slot, point = await saved_rollout(
+            config, ctx, ready=lambda trace: trace.num_turns >= 3
+        )
+        snapshot = restore_entry(point)["snapshot"]
+        snapshot_id, snapshot["id"] = snapshot["id"], "no-such-checkpoint"
+
+        second = load_environment(config.env)
+        (task,) = list(second.taskset)
+        async with second.serving():
+            episode = await second.run_slot(
+                RunSlot(task, id=slot.id, restore=point), ctx
+            )
+        (trace,) = episode.traces
+        assert trace.ok, [error.message for error in trace.errors]
+        assert trace.id == point["id"]
+        assert trace.reward == 1.0
+        assert trace.metrics["host_ledger"] == 1.0
+        assert trace.attempt == 3
+
+        async with AsyncSandboxClient() as api, asyncio.timeout(300):
+            while (await api.get_checkpoint(snapshot_id)).state != "DURABLE":
+                await asyncio.sleep(2)
+        assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        await assert_no_leaks(taken)
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(["null"], needs=NEEDS), indirect=True
+)
+async def test_wordle_interaction_checkpoint_and_restore(
+    taken, harness, harness_runtime
+):
+    """End-to-end Wordle (TextArenaEnv + `Agent.interaction`, prompted) checkpointed
+    mid-game during guess 2 on Prime sandboxes and resumed in a fresh env."""
+    guesses = ["[crane]", "[slate]", "[audio]", "[roast]", "[blink]", "[pound]"]
+    guess_two_in_flight = asyncio.Event()
+    allow_guess_two = asyncio.Event()
+
+    async def wordle_model(body: dict) -> tuple[dict, str]:
+        turn = sum(m.get("role") == "assistant" for m in body["messages"])
+        if turn == 1 and not allow_guess_two.is_set():
+            guess_two_in_flight.set()
+            await allow_guess_two.wait()
+        reply = guesses[turn % len(guesses)]
+        return {"role": "assistant", "content": reply}, "stop"
+
+    async with scripted_http_model(wordle_model) as client:
+        config = _eval_config(
+            "wordle",
+            harness=None,
+            env={"player": {"harness": harness, "runtime": harness_runtime}},
+            max_turns=10,
+            max_tokens=512,
+            rollout_timeout=300,
+            client=client,
+        )
+        ctx = ModelContext(
+            client=config.client, model=config.model, sampling=config.sampling
+        )
+        env = load_environment(config.env)
+        task = next(iter(env.taskset))
+        async with env.serving():
+            (slot,) = env.slots(task)
+            running = asyncio.ensure_future(env.run_slot(slot, ctx))
+            try:
+                async with asyncio.timeout(300):
+                    await guess_two_in_flight.wait()
+                    (point,) = await save_all()
+                allow_guess_two.set()
+                episode = await running
+            finally:
+                allow_guess_two.set()
+                if not running.done():
+                    running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+
+        (reference,) = episode.traces
+        assert reference.ok, [error.message for error in reference.errors]
+        assert reference.num_turns >= 2
+        point = pickle.loads(pickle.dumps(point))
+
+        second = load_environment(config.env)
+        task2 = next(iter(second.taskset))
+        async with second.serving():
+            resumed = await second.run_slot(
+                RunSlot(task2, id=slot.id, restore=point), ctx
+            )
+        (trace,) = resumed.traces
+        assert trace.ok, [error.message for error in trace.errors]
+        assert trace.id == reference.id
+        assert trace.has_restored and trace.attempt == 2
+        assert sum(node.parent is None for node in trace.nodes) == 1
+        assert trace.reward == reference.reward
+        assert trace.info.get("game_outcome") == reference.info.get("game_outcome")
+        assert [n.message.model_dump(exclude_none=True) for n in trace.nodes] == [
+            n.message.model_dump(exclude_none=True) for n in reference.nodes
+        ]
+        (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
+        assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        await assert_no_leaks(taken)
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(["null"], needs=NEEDS), indirect=True
+)
+async def test_alphabet_sort_interaction_checkpoint_and_restore(
+    taken, harness, harness_runtime
+):
+    """End-to-end alphabet-sort (AlphabetSortEnv + `Agent.interaction`, prompt-less)
+    checkpointed mid-turn 2 on Prime sandboxes and resumed in a fresh env."""
+    turn_two_in_flight = asyncio.Event()
+    allow_turn_two = asyncio.Event()
+
+    async def sort_model(body: dict) -> tuple[dict, str]:
+        turn = sum(m.get("role") == "assistant" for m in body["messages"])
+        if turn == 1 and not allow_turn_two.is_set():
+            turn_two_in_flight.set()
+            await allow_turn_two.wait()
+        tag = "alphabetical_sorted" if turn == 0 else "combined_alphabetical_sorted"
+        return {
+            "role": "assistant",
+            "content": f"<{tag}>\nAlice\nBob\n</{tag}>",
+        }, "stop"
+
+    async with scripted_http_model(sort_model) as client:
+        config = _eval_config(
+            "alphabet-sort",
+            harness=harness,
+            runtime=harness_runtime,
+            taskset_overrides={"min_turns": 3, "max_turns": 3},
+            max_turns=10,
+            max_tokens=512,
+            rollout_timeout=300,
+            client=client,
+        )
+        ctx = ModelContext(
+            client=config.client, model=config.model, sampling=config.sampling
+        )
+        env = load_environment(config.env)
+        task = next(iter(env.taskset))
+        async with env.serving():
+            (slot,) = env.slots(task)
+            running = asyncio.ensure_future(env.run_slot(slot, ctx))
+            try:
+                async with asyncio.timeout(300):
+                    await turn_two_in_flight.wait()
+                    (point,) = await save_all()
+                allow_turn_two.set()
+                episode = await running
+            finally:
+                allow_turn_two.set()
+                if not running.done():
+                    running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+
+        (reference,) = episode.traces
+        assert reference.ok, [error.message for error in reference.errors]
+        assert reference.num_turns == 3
+        point = pickle.loads(pickle.dumps(point))
+
+        second = load_environment(config.env)
+        task2 = next(iter(second.taskset))
+        async with second.serving():
+            resumed = await second.run_slot(
+                RunSlot(task2, id=slot.id, restore=point), ctx
+            )
+        (trace,) = resumed.traces
+        assert trace.ok, [error.message for error in trace.errors]
+        assert trace.id == reference.id
+        assert trace.has_restored and trace.attempt == 2
+        assert sum(node.parent is None for node in trace.nodes) == 1
+        assert trace.reward == reference.reward
+        assert [n.message.model_dump(exclude_none=True) for n in trace.nodes] == [
+            n.message.model_dump(exclude_none=True) for n in reference.nodes
+        ]
+        (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
+        assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        await assert_no_leaks(taken)
