@@ -21,10 +21,10 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["51f4ce239eb087b742ace5b17c0c7548550e8677"] = (
-    "51f4ce239eb087b742ace5b17c0c7548550e8677"
+PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
+    "e955fba0803be8450ade01644e3d8082052ae763"
 )
-PRIME_AGENT_VERSION = "0.10.6"
+PRIME_AGENT_VERSION = "0.10.7"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
@@ -40,10 +40,10 @@ prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
 if [ ! -x "$prefix/bin/prime-agent" ]; then
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=1e68d083495e19c1294a8d5c85ff6e5671c93c51ff9270260dc274ceae7b51a9 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=5e92a8d436644ba225981b6e5c3739a064b4f92a60c44662ec8f742592645afa ;;
-        Darwin-x86_64) platform=darwin-x64; sha=afa6b579aade6a046b659e26affa95a996516f16368bbf310bd5f2838e35f062 ;;
-        Darwin-arm64) platform=darwin-arm64; sha=26f7ba7c09745b0b78ed87caea5790113cf3a39271e2fb0a0a6097f6faeb7ab9 ;;
+        Linux-x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;;
+        Darwin-x86_64) platform=darwin-x64; sha=81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76 ;;
+        Darwin-arm64) platform=darwin-arm64; sha=704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64 ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
     command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } || apk add --no-cache curl ca-certificates
@@ -78,7 +78,7 @@ touch "$prefix/.ready"
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["51f4ce239eb087b742ace5b17c0c7548550e8677"] = PRIME_AGENT_COMMIT
+    commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
     """Prime Agent release commit to install."""
 
     autonomous: bool = False
