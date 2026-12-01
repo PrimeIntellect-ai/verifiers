@@ -1,7 +1,8 @@
-"""A Harbor taskset downloaded from the Prime Hub with the `prime` CLI."""
+"""A Harbor taskset downloaded from the Prime Hub with the `prime-hub` package."""
 
-import os
-import stat
+import sys
+import types
+from typing import ClassVar
 
 import pytest
 
@@ -12,39 +13,72 @@ from verifiers.v1.tasksets.harbor import taskset as harbor
 
 RELEASE = "my-team/my-set@3"
 
-# A stand-in for `prime tasksets pull NAME DESTINATION --plain`: it writes a release the
-# way the CLI does (a folder per task under tasks/), and notes each call it gets.
-PRIME = """#!/bin/sh
-echo "$@" >> "$PRIME_CALLS"
-[ -n "$PRIME_FAILS" ] && { echo "no such release" >&2; exit 3; }
-for name in group--a b; do
-  mkdir -p "$4/tasks/$name/tests"
-  echo "Do $name." > "$4/tasks/$name/instruction.md"
-  echo "echo 1 > /logs/verifier/reward.txt" > "$4/tasks/$name/tests/test.sh"
-  printf 'version = "1.0"\\n[environment]\\ndocker_image = "python:3.11-slim"\\n' \\
-    > "$4/tasks/$name/task.toml"
-done
-echo '{}' > "$4/manifest.json"
-"""
+
+class PrimeHubError(Exception):
+    pass
+
+
+class Report:
+    def __init__(self, failed):
+        self.failed = failed
+
+    def raise_for_failures(self):
+        if self.failed:
+            raise PrimeHubError("1 of 2 tasks failed")
+
+
+class Tasksets:
+    """A stand-in for `HubClient().tasksets`: a download writes a release the way the
+    package does, a folder per task under tasks/."""
+
+    def __init__(self, hub):
+        self.hub = hub
+
+    def download(self, owner, name, destination, *, release):
+        self.hub.calls.append((owner, name, release))
+        if self.hub.refuses:
+            raise PrimeHubError("There is no such release")
+        for task in ("group--a", "b"):
+            folder = destination / "tasks" / task
+            (folder / "tests").mkdir(parents=True)
+            (folder / "instruction.md").write_text(f"Do {task}.")
+            (folder / "tests" / "test.sh").write_text(
+                "echo 1 > /logs/verifier/reward.txt\n"
+            )
+            (folder / "task.toml").write_text(
+                'version = "1.0"\n[environment]\ndocker_image = "python:3.11-slim"\n'
+            )
+        (destination / "manifest.json").write_text("{}")
+        return Report(self.hub.fails)
+
+
+class Hub:
+    calls: ClassVar[list] = []
+    refuses = False
+    fails = False
+
+    def __init__(self):
+        self.tasksets = Tasksets(type(self))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
 
 
 @pytest.fixture
-def prime(tmp_path, monkeypatch):
-    """The `prime` CLI on PATH, and the calls it got."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    script = bin_dir / "prime"
-    script.write_text(PRIME.replace("$4", "$4"))
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    calls = tmp_path / "calls"
-    calls.write_text("")
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("PRIME_CALLS", str(calls))
+def hub(tmp_path, monkeypatch):
+    """The `prime-hub` package, installed, and the downloads it was asked for."""
+    Hub.calls, Hub.refuses, Hub.fails = [], False, False
+    package = types.ModuleType("prime_hub")
+    package.HubClient, package.PrimeHubError = Hub, PrimeHubError
+    monkeypatch.setitem(sys.modules, "prime_hub", package)
     monkeypatch.setattr(harbor, "CACHE", tmp_path / "cache")
-    return lambda: calls.read_text().splitlines()
+    return Hub
 
 
-def test_a_release_is_pulled_once_and_read_from_the_cache(prime, tmp_path):
+def test_a_release_is_downloaded_once_and_read_from_the_cache(hub, tmp_path):
     config = HarborConfig(prime_taskset=RELEASE)
     tasks = list(HarborTaskset(config))
     root = harbor.cache_dir(config)
@@ -53,33 +87,32 @@ def test_a_release_is_pulled_once_and_read_from_the_cache(prime, tmp_path):
         str(root / "tasks" / "b"),
         str(root / "tasks" / "group--a"),
     ]
-    (call,) = prime()
-    assert call.startswith(f"tasksets pull {RELEASE} ") and call.endswith(" --plain")
-    # Run again, the cached release is read and the CLI isn't called.
+    assert hub.calls == [("my-team", "my-set", 3)]
+    # Run again, the cached release is read and nothing is downloaded.
     assert len(list(HarborTaskset(config))) == 2
-    assert len(prime()) == 1
+    assert len(hub.calls) == 1
 
 
-def test_another_release_has_a_cache_of_its_own(prime):
+def test_another_release_has_a_cache_of_its_own(hub):
     one = harbor.cache_dir(HarborConfig(prime_taskset="my-team/my-set@3"))
     assert one != harbor.cache_dir(HarborConfig(prime_taskset="my-team/my-set@4"))
     assert one != harbor.cache_dir(HarborConfig(prime_taskset="my-team_my/set@3"))
 
 
-def test_a_pull_that_fails_says_why_and_caches_nothing(prime, monkeypatch):
-    monkeypatch.setenv("PRIME_FAILS", "1")
+@pytest.mark.parametrize("how", ["refuses", "fails"])
+def test_a_download_that_fails_says_why_and_caches_nothing(hub, how):
+    setattr(hub, how, True)
     config = HarborConfig(prime_taskset=RELEASE)
-    with pytest.raises(
-        RuntimeError, match="(?s)Prime Hub download failed.*no such release"
-    ):
+    why = "no such release" if how == "refuses" else "1 of 2 tasks failed"
+    with pytest.raises(RuntimeError, match=f"Prime Hub download failed.*{why}"):
         list(HarborTaskset(config))
     assert not harbor.cache_dir(config).exists()
 
 
-def test_a_missing_cli_says_how_to_install_it(tmp_path, monkeypatch):
-    monkeypatch.setenv("PATH", str(tmp_path))
+def test_a_missing_package_says_how_to_install_it(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "prime_hub", None)
     monkeypatch.setattr(harbor, "CACHE", tmp_path / "cache")
-    with pytest.raises(RuntimeError, match="uv tool install prime"):
+    with pytest.raises(RuntimeError, match="uv add prime-hub"):
         list(HarborTaskset(HarborConfig(prime_taskset=RELEASE)))
 
 

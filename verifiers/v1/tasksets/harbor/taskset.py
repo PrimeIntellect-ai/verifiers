@@ -64,7 +64,7 @@ logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
 PRIME_TASKSET = re.compile(r"[^/@\s]+/[^@\s]+@[1-9][0-9]*")
-PRIME_INSTALL_HINT = "uv tool install prime"
+PRIME_HUB_INSTALL_HINT = "uv add prime-hub"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
@@ -102,8 +102,8 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
     prime_taskset: str | None = None
     """A taskset release stored on the Prime Hub, as "owner/name@release", downloaded
-    with the `prime` CLI in place of `dataset`. The release is always pinned: the latest
-    one can't be reproduced."""
+    with the `prime-hub` package in place of `dataset`. The release is always pinned: the
+    latest one can't be reproduced."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
@@ -687,14 +687,24 @@ def harbor_cli() -> str:
     return harbor_bin
 
 
-def prime_cli() -> str:
-    prime_bin = shutil.which("prime")
-    if prime_bin is None:
+def download_prime_taskset(release: str, output_dir: Path) -> None:
+    """Download a pinned Prime Hub taskset release into `output_dir`, each task checked
+    against the hashes the release pins."""
+    try:
+        from prime_hub import HubClient, PrimeHubError
+    except ImportError as exc:
         raise RuntimeError(
-            "A Prime Hub taskset is downloaded with the `prime` CLI, which isn't on "
-            f"PATH. Install it with: `{PRIME_INSTALL_HINT}`"
-        )
-    return prime_bin
+            "A Prime Hub taskset is downloaded with the `prime-hub` package. "
+            f"Install it with: `{PRIME_HUB_INSTALL_HINT}`"
+        ) from exc
+    taskset, _, number = release.rpartition("@")
+    owner, _, name = taskset.partition("/")
+    try:
+        with HubClient() as hub:
+            report = hub.tasksets.download(owner, name, output_dir, release=int(number))
+            report.raise_for_failures()
+    except PrimeHubError as exc:
+        raise RuntimeError(f"Prime Hub download failed for {release!r}: {exc}") from exc
 
 
 def cache_dir(config: HarborConfig) -> Path:
@@ -723,15 +733,6 @@ def cache_dir(config: HarborConfig) -> Path:
 
 
 def download_command(config: HarborConfig, output_dir: Path) -> list[str]:
-    if config.prime_taskset is not None:
-        return [
-            prime_cli(),
-            "tasksets",
-            "pull",
-            config.prime_taskset,
-            str(output_dir),
-            "--plain",
-        ]
     command = [
         harbor_cli(),
         "download",
@@ -764,24 +765,25 @@ def dataset_dir(config: HarborConfig) -> Path:
     # Publish only a complete CLI export to the cache.
     with tempfile.TemporaryDirectory(dir=CACHE) as temp:
         export_dir = Path(temp) / "export"
-        command = download_command(config, export_dir)
-        try:
-            subprocess.run(command, check=True, capture_output=True, text=True)
-        except subprocess.CalledProcessError as exc:
-            what = (
-                f"Prime Hub download failed for {config.prime_taskset!r}"
-                if config.prime_taskset is not None
-                else f"Harbor download failed for {config.dataset!r}"
-            )
-            message = f"{what} with exit code {exc.returncode}"
-            outputs = [
-                output.strip()
-                for output in (exc.stdout, exc.stderr)
-                if isinstance(output, str) and output.strip()
-            ]
-            if output := "\n".join(outputs):
-                message = f"{message}:\n{output}"
-            raise RuntimeError(message) from exc
+        if config.prime_taskset is not None:
+            download_prime_taskset(config.prime_taskset, export_dir)
+        else:
+            command = download_command(config, export_dir)
+            try:
+                subprocess.run(command, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                message = (
+                    f"Harbor download failed for {config.dataset!r} with exit code "
+                    f"{exc.returncode}"
+                )
+                outputs = [
+                    output.strip()
+                    for output in (exc.stdout, exc.stderr)
+                    if isinstance(output, str) and output.strip()
+                ]
+                if output := "\n".join(outputs):
+                    message = f"{message}:\n{output}"
+                raise RuntimeError(message) from exc
         try:
             export_dir.rename(out)
         except OSError:
