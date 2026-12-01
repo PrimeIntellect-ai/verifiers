@@ -433,10 +433,9 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             # Also clear /tmp/tests.tgz first so an agent-planted file or symlink at
             # that path cannot be written through by `runtime.write`.
             clear = (
-                "set -e; "
                 "if [ -d /tests ] && [ ! -L /tests ]; then "
                 "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
-                'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p"; fi; '
+                'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p" || exit 1; fi; '
                 "done; "
                 "else rm -f /tests && mkdir /tests; fi"
                 f"{owner} && rm -rf /tmp/tests.tgz && "

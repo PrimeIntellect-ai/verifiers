@@ -13,6 +13,7 @@ import shutil
 
 import pytest
 
+from verifiers.v1.errors import TaskError
 from verifiers.v1.runtimes.base import ProgramResult
 from verifiers.v1.tasksets.harbor.taskset import HarborData, HarborTask
 
@@ -152,3 +153,20 @@ async def test_stage_tests_chowns_tests_to_staging_user_and_uses_no_gnu_tools(tm
     assert "find " not in setup_cmd
     assert "stat " not in setup_cmd
     assert "rm -rf /tests" not in stage_cmd
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root bypasses directory write permissions"
+)
+async def test_stage_tests_fails_closed_when_cleanup_cannot_remove_file(tmp_path):
+    task = make_task(tmp_path)
+    box = Box(tmp_path / "box")
+    locked = box.root / "tests" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "conftest.py").write_text("raise SystemExit\n")
+    locked.chmod(0o500)
+    try:
+        with pytest.raises(TaskError, match="staging tests failed"):
+            await task.stage_tests(box)
+    finally:
+        locked.chmod(0o700)
