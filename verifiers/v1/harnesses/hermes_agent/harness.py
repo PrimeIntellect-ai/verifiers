@@ -35,6 +35,10 @@ sed -i 's/_is_claude_platform_endpoint(url)),/_is_claude_platform_endpoint(url) 
 sed -i 's/), "third_party")/), "minimax")/' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 grep -qF '"claude" in model.lower()' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 grep -qF '), "minimax")' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
+# Keep DeepSeek's strip-signed contract to its own endpoint: relays such as Prime sign DeepSeek thinking (`signature: "erased"`) and take it back.
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_thinking_policy.py#L78-L79
+sed -i 's/or (_is_off_anthropic(url) and _model_name_is_deepseek_thinking(model))//' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
+! grep -qF '_model_name_is_deepseek_thinking(model)' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py" || exit 1
 # Preserve empty-string signatures (e.g. `signature: ""`) verbatim on Anthropic thinking replay without bypassing invalidation.
 # Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L301
 # Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L571
