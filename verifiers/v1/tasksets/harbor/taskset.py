@@ -29,7 +29,14 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import ScoringConfig
@@ -90,6 +97,9 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
+    path: Path | None = None
+    """A local folder of Harbor tasks, read in place of downloading `dataset`: every
+    folder under it that holds a `task.toml` is a task."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
@@ -117,6 +127,17 @@ class HarborConfig(TasksetConfig):
     separate one. Trades the isolation for a sandbox per task; useful when provisioning
     is the bottleneck. Note what it gives up: the grader becomes reachable by the agent
     that just ran."""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "HarborConfig":
+        if self.path is None:
+            return self
+        selectors = ("dataset", "repo", "registry_path", "registry_url")
+        if given := [name for name in selectors if name in self.model_fields_set]:
+            raise ValueError(
+                f"path reads a local folder, so it can't be combined with {', '.join(given)}"
+            )
+        return self
 
 
 class Author(BaseModel):
@@ -730,6 +751,14 @@ def dataset_dir(config: HarborConfig) -> Path:
     return out
 
 
+def local_dir(path: Path) -> Path:
+    """The local folder `path` names, read where it is."""
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"path {str(path)!r} is not a folder")
+    return root
+
+
 def resolve_image(
     task_dir: Path,
     image: str | None,
@@ -1033,7 +1062,8 @@ def make_tar(directory: Path) -> bytes:
 
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
-        root = dataset_dir(self.config)
+        path = self.config.path
+        root = local_dir(path) if path is not None else dataset_dir(self.config)
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))
