@@ -1188,7 +1188,13 @@ class RolloutSession:
             for leaf in graph.leaves(self.trace)
             if isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
         ]
-        if self.codex_version and codex_thread_id and self.codex_threads:
+        known_codex_thread = bool(
+            self.codex_version
+            and codex_thread_id
+            and self.codex_threads
+            and any(tid == codex_thread_id for tid in self.codex_threads.values())
+        )
+        if known_codex_thread:
             leaves = [
                 (leaf, message)
                 for leaf, message in leaves
@@ -1253,6 +1259,22 @@ class RolloutSession:
                 ]
             if self._legacy_codex_gate and self.open_legacy_execs:
                 # Include cells that yielded on an earlier turn in this native thread.
+                # When multiple allowed cells overlap on one thread, hooks still run on
+                # the thread's latest active turn; a blocked wrapper never overlaps an
+                # open exec on the same thread (enforced at `gate_tool_calls`).
+                open_on_thread = [
+                    (origin, call_id)
+                    for origin, call_id in self.open_legacy_execs
+                    if not codex_thread_id
+                    or not known_codex_thread
+                    or self.codex_threads.get(origin) in (None, codex_thread_id)
+                ]
+                blocked_open = [
+                    origin
+                    for origin, call_id in open_on_thread
+                    if (origin, call_id) not in self.gated_tools
+                    and self.tool_decisions.get((origin, call_id)) is not None
+                ]
                 candidates = {
                     leaf: message
                     for leaf, message in leaves
@@ -1261,14 +1283,19 @@ class RolloutSession:
                         for call in message.tool_calls or []
                     )
                 }
-                for origin, _ in self.open_legacy_execs:
-                    if not codex_thread_id or self.codex_threads.get(origin) in (
-                        None,
-                        codex_thread_id,
-                    ):
+                if blocked_open:
+                    for origin in blocked_open:
                         parent = self.trace.nodes[origin].message
                         assert isinstance(parent, AssistantMessage)
                         candidates[origin] = parent
+                elif not candidates and open_on_thread:
+                    # Wait-only turn (or no active exec leaf) with yielded allowed cells:
+                    # attach the hook to the most recent open cell on this thread so
+                    # overlapping allowed cells still reach the request hooks.
+                    latest_origin = max(origin for origin, _ in open_on_thread)
+                    parent = self.trace.nodes[latest_origin].message
+                    assert isinstance(parent, AssistantMessage)
+                    candidates[latest_origin] = parent
                 leaves = list(candidates.items())
             if len(leaves) != 1:
                 raise HarnessError(

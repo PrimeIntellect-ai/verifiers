@@ -323,6 +323,106 @@ async def test_legacy_yielded_exec_keeps_its_thread_until_wait_finishes():
     assert stopped is None
 
 
+async def test_overlapping_allowed_legacy_execs_still_gate_nested_calls():
+    session = code_mode_session("0.172.0")
+    first = vf.ToolCall(id="first", name="exec", type="custom", arguments="text('1')")
+    second = vf.ToolCall(id="second", name="exec", type="custom", arguments="text('2')")
+    prompt1 = [vf.UserMessage(content="start first")]
+    turn1 = graph.prepare_turn(session.trace, prompt1, dialect="responses")
+    node1 = turn1.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=AssistantMessage(tool_calls=[first]),
+            finish_reason="stop",
+        )
+    )
+    assert (
+        await session.gate_tool_calls(node1, "responses", codex_thread_id="root")
+        is None
+    )
+    yield1 = vf.Request(
+        messages=[
+            *prompt1,
+            AssistantMessage(tool_calls=[first]),
+            vf.ToolMessage(
+                tool_call_id="first",
+                content="Script running with cell ID cell-1\nWall time 0.1 seconds\nOutput:\n",
+            ),
+        ]
+    )
+    await session.rewrite_request(yield1, dialect="responses")
+
+    turn2 = graph.prepare_turn(session.trace, yield1.messages, dialect="responses")
+    node2 = turn2.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=AssistantMessage(tool_calls=[second]),
+            finish_reason="stop",
+        )
+    )
+    assert (
+        await session.gate_tool_calls(node2, "responses", codex_thread_id="root")
+        is None
+    )
+    # Nested hook while second allowed exec runs alongside first yielded cell.
+    assert (
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
+    )["action"] == "allow"
+
+    # Both cells yielded and the model polls with wait: hooks still reach the policy.
+    yield2 = vf.Request(
+        messages=[
+            *yield1.messages,
+            AssistantMessage(tool_calls=[second]),
+            vf.ToolMessage(
+                tool_call_id="second",
+                content="Script running with cell ID cell-2\nWall time 0.1 seconds\nOutput:\n",
+            ),
+        ]
+    )
+    await session.rewrite_request(yield2, dialect="responses")
+    wait = vf.ToolCall(id="poll", name="wait", arguments='{"cell_id":"cell-1"}')
+    turn3 = graph.prepare_turn(session.trace, yield2.messages, dialect="responses")
+    node3 = turn3.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=AssistantMessage(tool_calls=[wait]),
+            finish_reason="stop",
+        )
+    )
+    assert (
+        await session.gate_tool_calls(node3, "responses", codex_thread_id="root")
+        is None
+    )
+    assert (
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
+    )["action"] == "allow"
+
+
+async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
+    session = code_mode_session("0.172.0")
+    call = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
+    )
+    stopped, receipt = await propose_tools(session, [call], thread="fork-thread-id")
+    assert stopped is None
+    # A forked Codex thread sends its own thread-id header on model requests while
+    # PreToolUse reports the parent session_id; single active leaf still resolves.
+    verdict = await session.decide_tool(
+        f"exec-{uuid4()}", "Bash", {}, codex_thread_id="parent-session-id"
+    )
+    assert verdict["action"] == "deny"
+    assert verdict["message"]["content"] == "Blocked by policy."
+    rewritten, _, _ = await session.rewrite_request(receipt, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+
 async def test_legacy_nested_denial_cannot_acknowledge_a_still_running_script():
     session = code_mode_session("0.172.0")
     blocked = vf.ToolCall(

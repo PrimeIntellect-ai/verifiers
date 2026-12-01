@@ -1227,7 +1227,10 @@ class InterceptionServer(Interception):
                                 node,
                                 dialect.name,
                                 harness_history,
-                                codex_thread_id=request.headers.get("thread-id"),
+                                codex_thread_id=(
+                                    request.headers.get("thread-id")
+                                    or request.headers.get("thread_id")
+                                ),
                             )
                         if stopped is not None:
                             stop_name, stop_info = stopped
