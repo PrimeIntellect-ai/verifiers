@@ -19,6 +19,7 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,8 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
+PRIME_TASKSET = re.compile(r"[^/@\s]+/[^@\s]+@[1-9][0-9]*")
+PRIME_INSTALL_HINT = "uv tool install prime"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
@@ -100,6 +103,10 @@ class HarborConfig(TasksetConfig):
     path: Path | None = None
     """A local folder of Harbor tasks, read in place of downloading `dataset`: every
     folder under it that holds a `task.toml` is a task."""
+    prime_taskset: str | None = None
+    """A taskset release stored on the Prime Hub, as "owner/name@release", downloaded
+    with the `prime` CLI in place of `dataset`. The release is always pinned: the latest
+    one can't be reproduced."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
@@ -130,12 +137,26 @@ class HarborConfig(TasksetConfig):
 
     @model_validator(mode="after")
     def _one_source(self) -> "HarborConfig":
-        if self.path is None:
+        release = self.prime_taskset
+        if release is not None and not PRIME_TASKSET.fullmatch(release):
+            raise ValueError(
+                f"prime_taskset {release!r} must pin a release: owner/name@release"
+            )
+        named = [
+            name
+            for name in ("path", "prime_taskset")
+            if getattr(self, name) is not None
+        ]
+        if not named:
             return self
         selectors = ("dataset", "repo", "registry_path", "registry_url")
-        if given := [name for name in selectors if name in self.model_fields_set]:
+        others = named[1:] + [
+            name for name in selectors if name in self.model_fields_set
+        ]
+        if others:
             raise ValueError(
-                f"path reads a local folder, so it can't be combined with {', '.join(given)}"
+                f"{named[0]} names where the tasks come from, so it can't be combined "
+                f"with {', '.join(others)}"
             )
         return self
 
@@ -672,7 +693,21 @@ def harbor_cli() -> str:
     return harbor_bin
 
 
+def prime_cli() -> str:
+    prime_bin = shutil.which("prime")
+    if prime_bin is None:
+        raise RuntimeError(
+            "A Prime Hub taskset is downloaded with the `prime` CLI, which isn't on "
+            f"PATH. Install it with: `{PRIME_INSTALL_HINT}`"
+        )
+    return prime_bin
+
+
 def cache_dir(config: HarborConfig) -> Path:
+    if config.prime_taskset is not None:
+        digest = hashlib.sha256(config.prime_taskset.encode()).hexdigest()[:12]
+        name = config.prime_taskset.replace("/", "_").replace("@", "_")
+        return CACHE / f"prime_{name}_{digest}"
     selector_parts = [config.dataset]
     if config.repo is not None:
         selector_parts.extend(("repo", config.repo))
@@ -694,6 +729,15 @@ def cache_dir(config: HarborConfig) -> Path:
 
 
 def download_command(config: HarborConfig, output_dir: Path) -> list[str]:
+    if config.prime_taskset is not None:
+        return [
+            prime_cli(),
+            "tasksets",
+            "pull",
+            config.prime_taskset,
+            str(output_dir),
+            "--plain",
+        ]
     command = [
         harbor_cli(),
         "download",
@@ -730,10 +774,12 @@ def dataset_dir(config: HarborConfig) -> Path:
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as exc:
-            message = (
-                f"Harbor download failed for {config.dataset!r} with exit code "
-                f"{exc.returncode}"
+            what = (
+                f"Prime Hub download failed for {config.prime_taskset!r}"
+                if config.prime_taskset is not None
+                else f"Harbor download failed for {config.dataset!r}"
             )
+            message = f"{what} with exit code {exc.returncode}"
             outputs = [
                 output.strip()
                 for output in (exc.stdout, exc.stderr)
