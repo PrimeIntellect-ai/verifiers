@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from prime_sandboxes.models import validate_egress_lists
 
+from verifiers.v1.configs.deployment import HARNESS_IMAGE, HARNESS_IMAGE_PREFIX
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.base import (
@@ -72,6 +73,8 @@ _PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
 """Domain of the public URLs `https://<port>-<sandbox-id>.<domain>` that a LAN network's
 `internet` rule publishes ports at."""
 _EXPOSE_TAG = "vf-exposed"
+_MISSING_HARNESS_IMAGES: set[str] = set()
+"""Per-harness Prime images the platform reported as missing; skip straight to `HARNESS_IMAGE`."""
 
 
 BASE_LABELS: list[str] = []
@@ -592,8 +595,13 @@ class PrimeBackend(RuntimeBackend):
         elif self.config.checkpoint:
             source = {"checkpoint_id": self.config.checkpoint}
         else:
+            image = self.config.image
+            if image in _MISSING_HARNESS_IMAGES:
+                image = HARNESS_IMAGE
+                self.config = self.config.model_copy(update={"image": image})
+                self.info.image = image
             source = {
-                "docker_image": self.config.image,
+                "docker_image": image,
                 "disk_size_gb": self.config.disk,
             }
         if self.lan is not None:
@@ -631,15 +639,42 @@ class PrimeBackend(RuntimeBackend):
                     # mid-flight leaves the platform creating a sandbox this side
                     # never learned the id of — teardown() then cannot delete it
                     async def create_and_capture_id():
-                        sandbox = await self._client.create(
-                            CreateSandboxRequest(
-                                name=self.name,
-                                labels=list(dict.fromkeys(labels)),
-                                **({} if memory else {"environment_vars": self.env}),
-                                **source,
-                                **{k: v for k, v in options.items() if v is not None},
+                        req_kwargs = {
+                            "name": self.name,
+                            "labels": list(dict.fromkeys(labels)),
+                            **({} if memory else {"environment_vars": self.env}),
+                            **{k: v for k, v in options.items() if v is not None},
+                        }
+                        try:
+                            sandbox = await self._client.create(
+                                CreateSandboxRequest(**req_kwargs, **source)
                             )
-                        )
+                        except APIError as error:
+                            requested = source.get("docker_image")
+                            if (
+                                isinstance(requested, str)
+                                and requested.startswith(f"{HARNESS_IMAGE_PREFIX}-")
+                                and requested != HARNESS_IMAGE
+                                and "image not found" in str(error).lower()
+                            ):
+                                if requested not in _MISSING_HARNESS_IMAGES:
+                                    _MISSING_HARNESS_IMAGES.add(requested)
+                                    logger.warning(
+                                        "Harness image %s is not published on Prime; "
+                                        "falling back to %s and installing at setup",
+                                        requested,
+                                        HARNESS_IMAGE,
+                                    )
+                                source["docker_image"] = HARNESS_IMAGE
+                                self.config = self.config.model_copy(
+                                    update={"image": HARNESS_IMAGE}
+                                )
+                                self.info.image = HARNESS_IMAGE
+                                sandbox = await self._client.create(
+                                    CreateSandboxRequest(**req_kwargs, **source)
+                                )
+                            else:
+                                raise
                         self.info.id = sandbox.id
                         return sandbox
 
