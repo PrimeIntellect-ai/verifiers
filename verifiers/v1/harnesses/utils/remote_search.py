@@ -69,7 +69,7 @@ def _build_search_args(
         cmd.append("-i")
     if mode == "files_with_matches":
         cmd.extend(flags["files_with_matches"])
-    elif mode in {"count", "count_matches"}:
+    elif mode == "count":
         cmd.extend(flags["count"])
     else:
         cmd.extend(flags["content"])
@@ -129,7 +129,7 @@ async def search(runtime: Runtime, cwd: str, args: dict) -> str:
             raise ValueError(reason or f"search exited with status {exit_code}")
 
     lines = out_chunks.decode(errors="replace").splitlines()
-    if mode in {"count", "count_matches"}:
+    if mode == "count":
         lines = [line for line in lines if not line.endswith(":0")]
     if args["offset"]:
         lines = lines[args["offset"] :]

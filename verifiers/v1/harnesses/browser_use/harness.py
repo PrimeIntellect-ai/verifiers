@@ -9,8 +9,7 @@ import httpx
 from pydantic import model_validator
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.errors import HarnessError
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import Harness
 from verifiers.v1.harnesses.utils import mcp
 from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
@@ -79,6 +78,8 @@ Finding elements: prefer the accessibility tree over screenshots. cdp("Accessibi
 
 class BrowserUseHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
+    version: PinnedVersion = "0.1.13"
+    """browser-harness release to install, pinned for reproducibility."""
     browser: Literal["chromium", "cdp"] = "chromium"
     """`chromium` launches locally; `cdp` attaches to `cdp_url` without owning it."""
 
@@ -107,12 +108,15 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
     # The browser tool executes model-authored Python through a third-party daemon.
     NEEDS_CONTAINER = True
 
+    def _source(self) -> str:
+        return PROGRAM_SOURCE.replace("{version}", self.config.version)
+
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
+        await runtime.prepare_uv_script(self._source(), self.config.resolved_env)
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
         env = dict(self.config.resolved_env)
-        program = await runtime.prepare_uv_script(PROGRAM_SOURCE, env)
+        program = await runtime.prepare_uv_script(self._source(), env)
         state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}", env=env)
         args = await self._browser_args(runtime, state)
         return _BrowserRemoteTools(runtime, [*program, *args], env)
@@ -159,18 +163,11 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
                 for message in prompt
             )
         )
-        if not tool_interception_url:
-            raise HarnessError("browser-use requires a remote tool gate")
+        gate_url = self._require_tool_gate(tool_interception_url)
         env = {**self.config.resolved_env}
-        state = runtime.temp_path(
-            f"vf-browser-{trace.id}", env=self.config.resolved_env
-        )
-        args = [
-            f"--state-dir={state}",
-            f"--tool-interception-url={tool_interception_url}",
-        ]
+        args = [f"--tool-interception-url={gate_url}"]
         return await launch_chat_program(
-            PROGRAM_SOURCE,
+            self._source(),
             self.config,
             ctx,
             trace,

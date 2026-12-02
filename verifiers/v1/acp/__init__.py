@@ -133,10 +133,12 @@ class ACPHarness(Harness[ConfigT]):
         *,
         restoring: bool = False,
     ) -> HarnessSession:
+        if self.SUPPORTS_TOOL_INTERCEPTION:
+            tool_interception_url = self._require_tool_gate(tool_interception_url)
         if restoring:
             # The restored harness VM already has its config, skills, and running
             # detached ACP runner; skip prepare_acp() so we don't clobber live files.
-            config = ACPConfig(command=[], env=self.config.resolved_env)
+            config = ACPConfig(command=[], env=self.config.resolved_env, prompt=None)
         else:
             config = await self.prepare_acp(
                 ctx,

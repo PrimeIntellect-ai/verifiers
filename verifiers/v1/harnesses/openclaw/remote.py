@@ -1,8 +1,6 @@
 """OpenClaw's shell/process tools executed through the task Runtime."""
 
 import base64
-import contextlib
-import fnmatch
 import json
 from dataclasses import dataclass
 from typing import Literal
@@ -130,9 +128,7 @@ class OpenClawRemoteTools(NativeRemoteTools):
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if call.name not in {"exec", "process"}:
             return await super().__call__(call)
-        if any(
-            fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
-        ):
+        if self._is_disabled(call.name):
             return ToolMessage(
                 tool_call_id=call.id,
                 name=call.name,
@@ -198,10 +194,7 @@ class OpenClawRemoteTools(NativeRemoteTools):
             raise ValueError("unknown sessionId")
         job = sessions[args.sessionId]
         if args.action in {"kill", "remove"}:
-            if job.process is not None and job.status is None:
-                await job.process.kill()
-            with contextlib.suppress(Exception):
-                await job.wait_for(None)
+            await job.stop()
         if args.action in {"clear", "remove"}:
             if job.status is None:
                 raise ValueError("cannot clear a running session")

@@ -17,7 +17,12 @@ from typing import Any, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.harnesses.utils.remote_files import file_tool, run_shell
+from verifiers.v1.harnesses.utils.remote_files import (
+    file_tool,
+    run_shell,
+    start_shell,
+    write_chunks,
+)
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import RuntimeProcess
 from verifiers.v1.types import (
@@ -176,6 +181,13 @@ class _Job:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(self.done), timeout)
 
+    async def stop(self, *, wait: float | None = None) -> None:
+        if self.status is None and self.process is not None:
+            await self.process.kill()
+        if wait is not None or self.process is not None:
+            with contextlib.suppress(Exception):
+                await self.wait_for(wait)
+
 
 _NATIVE_NAMES: dict[str, frozenset[str]] = {
     "bash": frozenset({"bash", "edit"}),
@@ -313,7 +325,7 @@ class NativeRemoteTools:
         if not self.native_tools:
             self.native_tools = _NATIVE_NAMES[self.harness]
 
-    async def detach(self) -> dict[str, Any] | None:
+    async def detach(self) -> dict[str, Any]:
         """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
         async with self._shell_lock:
             shell_state = (
@@ -429,11 +441,9 @@ class NativeRemoteTools:
                 "max_bytes": int(entry.get("max_bytes", 100_000)),
             }
             if proc_state is None:
-                job = _Job(None, status=entry.get("status", 0), **common)
-                fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-                fut.set_result(None)
-                job.done = fut  # type: ignore[assignment]
-                self._jobs[task_id] = job
+                self._jobs[task_id] = _Job(
+                    None, status=entry.get("status", 0), **common
+                )
                 continue
             proc = await self.runtime.attach_exec(proc_state)
             remaining = float(entry.get("remaining_timeout") or 0.0)
@@ -483,15 +493,10 @@ class NativeRemoteTools:
             return_exceptions=True,
         )
 
-    async def _background(self, command: str, timeout: float) -> str:
-        if len(command.encode()) <= 65536:
-            process = await self.runtime.exec(["bash", "-c", command], {})
-        else:
-            process = await self.runtime.exec(["bash", "-s"], {})
-            data = command.encode()
-            for offset in range(0, len(data), 65536):
-                await process.write(data[offset : offset + 65536])
-            await process.write(b"\nexit $?\n")
+    async def _background(
+        self, command: str, timeout: float, cwd: str | None = None
+    ) -> str:
+        process = await start_shell(self.runtime, command, {}, cwd=cwd)
         log = f"/tmp/verifiers-background-{uuid.uuid4().hex}.log"
         await self.runtime.write(log, b"")
         task_id, job = self.start_job(
@@ -524,8 +529,7 @@ class NativeRemoteTools:
             payload = (
                 f"eval -- {shlex.quote(command)}; printf '\\n{marker}%s\\n' \"$?\"\n"
             ).encode()
-            for offset in range(0, len(payload), 65536):
-                await self._shell.write(payload[offset : offset + 65536])
+            await write_chunks(self._shell, payload)
             truncated = False
             try:
                 async with asyncio.timeout(timeout):
@@ -555,24 +559,132 @@ class NativeRemoteTools:
                 self._shell = None
                 return "error: persistent shell stopped or timed out; the next call starts a fresh shell"
 
-    async def __call__(self, call: ToolCall) -> ToolMessage:
+    def _is_disabled(self, call_name: str) -> bool:
         permission = (
             "edit"
-            if self.harness == "opencode" and call.name in {"write", "patch"}
-            else call.name
+            if self.harness == "opencode" and call_name in {"write", "patch"}
+            else call_name
         )
-        if any(
+        return any(
             fnmatch.fnmatchcase(permission, pattern) for pattern in self.disabled_tools
+        )
+
+    async def _exec_bash(self, args: _Shell) -> str:
+        # Claude/OpenCode pass milliseconds; Pi and Kimi use seconds; bash uses a 1h cap.
+        timeout = (
+            3600.0
+            if self.harness == "bash"
+            else args.timeoutMs / 1000
+            if args.timeoutMs is not None
+            else args.timeout
+            / (
+                1000
+                if self.harness in {"claude_code", "opencode"}
+                and "timeout" in args.model_fields_set
+                else 1
+            )
+        )
+        cwd = (None if self.harness == "bash" else args.cwd) or self._cwd or None
+        if args.run_in_background and self.harness != "bash":
+            return await self._background(args.command, timeout, cwd=cwd)
+        if self.harness in {"deepseek", "hermes_agent"}:
+            return await self._persistent_bash(args.command, timeout or None, args.cwd)
+        try:
+            async with asyncio.timeout(timeout or None):
+                result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
+            content = result.stdout + result.stderr
+            if result.exit_code and self.harness != "bash":
+                if self.harness == "stirrup":
+                    return f"exit_code: {result.exit_code}\n{content}"
+                return (
+                    f"{content}\n[Command finished with exit code {result.exit_code}]"
+                )
+            return content
+        except TimeoutError:
+            noun = "tool" if self.harness == "bash" else "command"
+            return f"error: {noun} timed out after {timeout:g} seconds"
+
+    async def _exec_process_manage(self, args: _ProcessManage) -> str:
+        if args.action == "list":
+            return json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "session_id": key,
+                            "status": job.state,
+                            "exit_code": job.status,
+                        }
+                        for key, job in self._jobs.items()
+                    ]
+                }
+            )
+        if args.action == "handoff":
+            return "error: process handoff is not supported in split execution"
+        sid = next(
+            (
+                k
+                for k in self._jobs
+                if args.session_id and k.startswith(args.session_id)
+            ),
+            args.session_id or "",
+        )
+        job = self._jobs.get(sid)
+        if job is None:
+            return f"error: session {args.session_id!r} not found"
+        if args.action in {"kill", "close"}:
+            await job.stop()
+            if args.action == "close":
+                self._jobs.pop(sid, None)
+        elif args.action == "wait":
+            await job.wait_for(args.timeout)
+        elif (
+            args.action in {"write", "submit"}
+            and job.status is None
+            and job.process is not None
         ):
+            payload = (args.data + ("\n" if args.action == "submit" else "")).encode()
+            await job.process.write(payload)
+        text_out = (
+            job.tail(args.offset, args.limit)
+            if args.action == "log"
+            else job.output.decode(errors="replace")
+        )
+        return json.dumps(
+            {
+                "session_id": sid,
+                "status": job.state,
+                "exit_code": job.status,
+                "output": text_out,
+            }
+        )
+
+    async def _exec_image(self, path: str) -> str | list[ImageUrlContentPart]:
+        if self._cwd and not path.startswith("/"):
+            path = f"{self._cwd}/{path}"
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if not mime.startswith("image/"):
+            return "error: the requested file is not a supported image"
+        try:
+            data = await self.runtime.read(path, max_bytes=20 * 1024 * 1024)
+        except (OSError, SandboxError) as error:
+            return f"error: {error}"
+        return [
+            ImageUrlContentPart(
+                image_url=ImageUrlSource(
+                    url=f"data:{mime};base64,{base64.b64encode(data).decode()}"
+                )
+            )
+        ]
+
+    async def __call__(self, call: ToolCall) -> ToolMessage:
+        if self._is_disabled(call.name):
             return ToolMessage(
                 tool_call_id=call.id,
                 name=call.name,
                 content=f"error: tool {call.name!r} is disabled",
             )
         name = call.name.lower()
-        if name not in _OPERATIONS or call.name not in _NATIVE_NAMES.get(
-            self.harness, set()
-        ):
+        if name not in _OPERATIONS or call.name not in self.native_tools:
             return ToolMessage(
                 tool_call_id=call.id,
                 name=call.name,
@@ -586,6 +698,7 @@ class NativeRemoteTools:
                 raw_parsed = None
             if isinstance(raw_parsed, dict) and "patch" not in raw_parsed:
                 model, operation = _Edit, "edit"
+        content: str | list[ImageUrlContentPart]
         try:
             args = model.model_validate_json(call.arguments or "{}")
         except ValidationError as error:
@@ -601,56 +714,16 @@ class NativeRemoteTools:
                 operation = "image"
             if operation == "bash":
                 assert isinstance(args, _Shell)
-                # Claude/OpenCode pass milliseconds; Pi and Kimi use seconds; bash uses a 1h cap.
-                timeout = (
-                    3600.0
-                    if self.harness == "bash"
-                    else args.timeoutMs / 1000
-                    if args.timeoutMs is not None
-                    else args.timeout
-                    / (
-                        1000
-                        if self.harness in {"claude_code", "opencode"}
-                        and "timeout" in args.model_fields_set
-                        else 1
-                    )
-                )
-                command = args.command
-                cwd = (None if self.harness == "bash" else args.cwd) or self._cwd
-                if cwd:
-                    command = f"cd -- {shlex.quote(cwd)} && {command}"
-                if args.run_in_background and self.harness != "bash":
-                    content = await self._background(command, timeout)
-                elif self.harness in {"deepseek", "hermes_agent"}:
-                    content = await self._persistent_bash(
-                        args.command, timeout or None, args.cwd
-                    )
-                else:
-                    try:
-                        async with asyncio.timeout(timeout or None):
-                            result = await run_shell(self.runtime, command, {})
-                        content = result.stdout + result.stderr
-                        if result.exit_code and self.harness != "bash":
-                            if self.harness == "stirrup":
-                                content = f"exit_code: {result.exit_code}\n{content}"
-                            else:
-                                content += f"\n[Command finished with exit code {result.exit_code}]"
-                    except TimeoutError:
-                        noun = "tool" if self.harness == "bash" else "command"
-                        content = f"error: {noun} timed out after {timeout:g} seconds"
+                content = await self._exec_bash(args)
             elif operation in {"task_output", "task_stop"}:
                 assert isinstance(args, _Task)
                 job = self._jobs.get(args.task_id)
                 if job is None:
                     content = f"error: task {args.task_id!r} not found"
                 else:
-                    if (
-                        operation == "task_stop"
-                        and job.status is None
-                        and job.process is not None
-                    ):
-                        await job.process.kill()
-                    if args.block or operation == "task_stop":
+                    if operation == "task_stop":
+                        await job.stop(wait=args.timeout / 1000)
+                    elif args.block:
                         await job.wait_for(args.timeout / 1000)
                     content = f"task_id: {args.task_id}\nstatus: {job.state}\nexit_code: {job.status}\n{job.output.decode(errors='replace')}"
             elif operation in {"task_list", "wait"}:
@@ -679,63 +752,7 @@ class NativeRemoteTools:
                 )
             elif operation == "process_manage":
                 assert isinstance(args, _ProcessManage)
-                if args.action == "list":
-                    content = json.dumps(
-                        {
-                            "sessions": [
-                                {
-                                    "session_id": key,
-                                    "status": job.state,
-                                    "exit_code": job.status,
-                                }
-                                for key, job in self._jobs.items()
-                            ]
-                        }
-                    )
-                else:
-                    sid = next(
-                        (
-                            k
-                            for k in self._jobs
-                            if args.session_id and k.startswith(args.session_id)
-                        ),
-                        args.session_id or "",
-                    )
-                    job = self._jobs.get(sid)
-                    if job is None:
-                        content = f"error: session {args.session_id!r} not found"
-                    else:
-                        if (
-                            args.action == "kill"
-                            and job.status is None
-                            and job.process is not None
-                        ):
-                            await job.process.kill()
-                            await job.wait_for(None)
-                        elif args.action == "wait":
-                            await job.wait_for(args.timeout)
-                        elif (
-                            args.action in {"write", "submit"}
-                            and job.status is None
-                            and job.process is not None
-                        ):
-                            payload = (
-                                args.data + ("\n" if args.action == "submit" else "")
-                            ).encode()
-                            await job.process.write(payload)
-                        text_out = (
-                            job.tail(args.offset, args.limit)
-                            if args.action == "log"
-                            else job.output.decode(errors="replace")
-                        )
-                        content = json.dumps(
-                            {
-                                "session_id": sid,
-                                "status": job.state,
-                                "exit_code": job.status,
-                                "output": text_out,
-                            }
-                        )
+                content = await self._exec_process_manage(args)
             elif operation == "todos":
                 assert isinstance(args, _Todos)
                 if args.todos is not None:
@@ -758,29 +775,13 @@ class NativeRemoteTools:
                 )
             elif operation == "image":
                 assert isinstance(args, _Path)
-                path = args.path
-                if self._cwd and not path.startswith("/"):
-                    path = f"{self._cwd}/{path}"
-                mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-                if not mime.startswith("image/"):
-                    content = "error: the requested file is not a supported image"
-                else:
-                    try:
-                        data = await self.runtime.read(path, max_bytes=20 * 1024 * 1024)
-                    except (OSError, SandboxError) as error:
-                        content = f"error: {error}"
-                    else:
-                        content = [
-                            ImageUrlContentPart(
-                                image_url=ImageUrlSource(
-                                    url=f"data:{mime};base64,{base64.b64encode(data).decode()}"
-                                )
-                            )
-                        ]
+                content = await self._exec_image(args.path)
             else:
                 if isinstance(args, _Search):
                     if args.output_mode == "files_only":
                         args.output_mode = "files_with_matches"
+                    elif args.output_mode == "count_matches":
+                        args.output_mode = "count"
                     if name == "search_files" and args.target == "files":
                         operation = "glob"
                     if (

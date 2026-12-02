@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "browser-harness==0.1.13",
+#     "browser-harness=={version}",
 #     "openai",
 #     "mcp==2.3.0",
 #     "httpx",
@@ -203,7 +203,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", default="")
     parser.add_argument("--api-key", default="")
     parser.add_argument("--model", default="")
-    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--state-dir", default="")
     parser.add_argument("--browser", default="chromium")
     parser.add_argument("--cdp-url", default="")
     parser.add_argument("--system-prompt-file", default="")

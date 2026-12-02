@@ -260,13 +260,12 @@ class Rollout:
             for _, fn in stops
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
-        execution_policy = runtime_config
         self._session = RolloutSession(
             route=route,
             trace=self.trace,
             network_policy=(
-                execution_policy
-                if isinstance(execution_policy, NetworkPolicyConfig)
+                runtime_config
+                if isinstance(runtime_config, NetworkPolicyConfig)
                 else NetworkPolicyConfig()
             ),
             trace_stops=[fn for boundary, fn in stops if boundary is Trace],
@@ -280,8 +279,8 @@ class Rollout:
             request_stops=[fn for boundary, fn in stops if boundary is Request],
             response_stops=[fn for boundary, fn in stops if boundary is Response],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
-            tool_gate_can_deny=getattr(harness, "can_gate_tool", None),
-            check_tool_call=getattr(harness, "check_tool_call", None),
+            tool_gate_can_deny=harness.can_gate_tool,
+            check_tool_call=harness.check_tool_call,
         )
         self._memory = False
         """Whether this run can take memory snapshots: decided at `open`, once the box,
@@ -317,7 +316,6 @@ class Rollout:
         self._opened = False
         self._deployment_started = False
         self._closed = False
-        self._harness_cleaned = False
         self._endpoint: str | None = None
         self._relay: Relay | None = None
         """The relay a harness in a remote box reaches the interception server through."""
@@ -470,7 +468,10 @@ class Rollout:
                     if self._restore is not None
                     else None
                 )
-                split_restore = restored and harness_restore is not None
+                if restored and harness_restore is None:
+                    raise SandboxError(
+                        "split rollout restore requires a paired harness snapshot"
+                    )
                 self.deployment = runtime.backend.deploy(
                     spec=spec,
                     # Tool servers on Prime VMs of their own boot with the workspace.
@@ -488,19 +489,18 @@ class Rollout:
                     env=runtime.env,
                     config=self._deployment_config,
                     borrowed_runtime=self._borrowed_runtime,
-                    for_agent=not restored or split_restore,
+                    for_agent=True,
                     execution_network=self.runtime_config,
-                    harness_image=getattr(self.harness, "harness_image", None),
+                    harness_image=self.harness.harness_image,
                     harness_restore=harness_restore,
                 )
                 try:
                     await self.deployment.start()
                     self._deployment_started = True
                     runtime = self.runtime = self.deployment.workspace
-                    if self.deployment.harness_backend is not None:
-                        self.trace.agent.harness_runtime = (
-                            self.deployment._harness_runtime.info.model_copy()
-                        )
+                    self.trace.agent.harness_runtime = (
+                        self.deployment._harness_runtime.info.model_copy()
+                    )
                 finally:
                     # Providers may assign an ID before startup fails; retain it for diagnostics.
                     self.trace.agent.runtime = runtime.info.model_copy()
@@ -549,8 +549,7 @@ class Rollout:
                     self._agent_runtime = await resolve_agent_runtime(
                         runtime, self.task.data.agent_user, self.task.data.agent_home
                     )
-                    if not restored or split_restore:
-                        await self._setup_harness(restore=split_restore)
+                    await self._setup_harness(restore=restored)
                     # A harness in a remote box reaches the interception server through
                     # a relay in its box (so restored VMs reroute to the new URL + secret).
                     if not self._agent_runtime.is_local:
@@ -601,7 +600,10 @@ class Rollout:
                 # registers the session: a tunnel lost while the relay starts waits.
                 if (
                     self._relay is not None
-                    and not toolsets
+                    and not any(
+                        not isinstance(toolset, WorkspaceToolset)
+                        for toolset in toolsets
+                    )
                     and not self._shared_tools
                     and self.deployment.spec is None
                 ):
@@ -877,10 +879,10 @@ class Rollout:
             return
         await self._relay.wait_connected()
         upstream = base_url.rstrip("/")
-        # A restricted box must reach the new tunnel host before the relay uses it.
-        await self.deployment.prepare_execution(
-            [self._endpoint, upstream], state_route=f"{upstream}/state"
-        )
+        # A restricted harness box must reach the new tunnel host before the relay uses it.
+        assert self.deployment is not None
+        assert self._endpoint is not None
+        await self.deployment.update_harness_routes([self._endpoint, upstream])
         await self._relay.reroute(upstream)
 
     async def _setup_harness(self, *, restore: bool = False) -> None:
@@ -976,17 +978,6 @@ class Rollout:
                     assert self._session.aborted is not None
                     self.fail(self._session.aborted, stage="agent")
                     return False
-        except TimeoutError as e:
-            # An expired rollout deadline is the agent breaking its time budget: a
-            # timeout stop. A TimeoutError from the harness's own I/O with no
-            # expired deadline stays the raw failure.
-            if loss := await self._workspace_lost():
-                self._workspace_gone(loss)
-            elif self.deadline_at is not None and (loop.time() >= self.deadline_at):
-                self.timeout("agent")
-            else:
-                self.fail(e, stage="agent")
-            return False
         except Exception as e:  # noqa: BLE001 - harness boundary records every rollout failure
             if self._session.stopped:
                 return False
@@ -996,10 +987,14 @@ class Rollout:
             if loss := await self._workspace_lost():
                 self._workspace_gone(loss)
                 return False
-            # A runtime can report the cancellation the deadline caused as its own
-            # error (Prime's SDK raises one for a cancelled request); the expired
-            # deadline is still the outcome.
-            if deadline.expired():
+            # An expired rollout deadline is a timeout stop (even when a provider
+            # surfaces the cancellation as its own error); an unrelated TimeoutError
+            # from the harness's own I/O stays the raw failure.
+            if deadline.expired() or (
+                isinstance(e, TimeoutError)
+                and self.deadline_at is not None
+                and loop.time() >= self.deadline_at
+            ):
                 self.timeout("agent")
                 return False
             real = self._session.error
@@ -1400,7 +1395,7 @@ class Rollout:
                         return None
                     workspace_tools = {
                         name: [str(url), getattr(url, "mcp_secret", "")]
-                        for name, url in getattr(self, "_urls", {}).items()
+                        for name, url in self._urls.items()
                         if getattr(url, "harness_local", False)
                     }
                     data["live"] = {
@@ -1439,38 +1434,9 @@ class Rollout:
                         if not taken.done():
                             taken.set_result(checkpoint)
 
-                    deployment = getattr(self, "deployment", None)
-                    harness_backend = (
-                        deployment.harness_backend if deployment is not None else None
-                    )
-                    split_snapshot = (
-                        harness_backend is not None
-                        and harness_backend is not self.runtime.backend
-                    )
+                    assert self.deployment is not None
                     try:
-                        if split_snapshot:
-                            assert harness_backend is not None
-                            ws_snap, harness_snap = await asyncio.gather(
-                                self.runtime.backend.snapshot(),
-                                harness_backend.snapshot(),
-                            )
-                            # Keep peer stray tracking on the primary backend only so
-                            # wait_snapshot/teardown manages the whole pair together.
-                            harness_backend.stray_snapshots[:] = [
-                                s
-                                for s in harness_backend.stray_snapshots
-                                if s.id != harness_snap.id
-                            ]
-                            snapshot = Snapshot(
-                                id=ws_snap.id, peers={"harness": harness_snap}
-                            )
-                            self.runtime.backend.stray_snapshots[:] = [
-                                snapshot if s.id == ws_snap.id else s
-                                for s in self.runtime.backend.stray_snapshots
-                            ]
-                            on_taken(snapshot)
-                        else:
-                            snapshot = await self.runtime.backend.snapshot(on_taken)
+                        await self.deployment.snapshot(on_taken)
                     except Exception:
                         logger.warning(
                             "memory snapshot failed (rollout %s)",
@@ -1479,8 +1445,6 @@ class Rollout:
                         )
                         self._drop_capture(checkpoint)
                         return None
-                    if checkpoint is None:
-                        on_taken(snapshot)
                     assert checkpoint is not None
                 finally:
                     # Reattach every detached host->VM command_session stream so the
@@ -1629,45 +1593,21 @@ class Rollout:
             if task.done():
                 del self._durable[checkpoint_id]
 
-    async def _cleanup_harness(self, runtime: Runtime) -> None:
-        if self._harness_cleaned:
-            return
-        cleanup = getattr(self.harness, "cleanup", None)
-        if cleanup is not None:
-            try:
-                await cleanup(self.trace, runtime)
-            except Exception as e:
-                logger.warning(
-                    "Failed to clean up harness - %s: %s",
-                    type(e).__name__,
-                    e,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-        self._harness_cleaned = True
-
     def _abandon_workers(self) -> None:
-        target = self._agent_runtime or self.runtime
         if (
             self._borrowed_runtime is not None
-            or target is None
-            or target.type != "prime"
+            or self.runtime is None
+            or self.runtime.type != "prime"
         ):
             return
-        if self._session.execution_bridge is not None and hasattr(
-            self._session.execution_bridge, "_abandon_on_close"
-        ):
-            self._session.execution_bridge._abandon_on_close = True
+        if self._session.execution_bridge is not None:
+            self._session.execution_bridge.mark_abandon()
 
     def _stray_snapshots(self, runtime: Runtime | None = None) -> list[Snapshot]:
         rt = runtime if runtime is not None else self.runtime
         strays = list(rt.backend.stray_snapshots) if rt is not None else []
-        harness_backend = (
-            self.deployment.harness_backend if self.deployment is not None else None
-        )
-        if harness_backend is not None and (
-            rt is None or harness_backend is not rt.backend
-        ):
-            strays.extend(harness_backend.stray_snapshots)
+        if self.deployment is not None and self.deployment.harness_backend is not None:
+            strays.extend(self.deployment.harness_backend.stray_snapshots)
         return strays
 
     async def abort(self) -> None:
@@ -1679,11 +1619,7 @@ class Rollout:
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
         self._abandon_workers()
-        if self._harness_session is not None:
-            with contextlib.suppress(Exception):
-                await self._harness_session.close()
-        with contextlib.suppress(Exception):
-            await self._stack.aclose()
+        await self._close_harness()
         if self.deployment is not None:
             with contextlib.suppress(Exception):
                 await self.deployment.close()
@@ -2004,11 +1940,7 @@ class Rollout:
             self.fail(e, stage="scoring" if trace.timing.scoring.start else "finalize")
         finally:
             self._abandon_workers()
-            if self._harness_session is not None:
-                with contextlib.suppress(Exception):
-                    await self._harness_session.close()
-            with contextlib.suppress(Exception):
-                await self._stack.aclose()
+            await self._close_harness()
             trace.is_completed = True
             trace.ok = not self._failed
             now = time.time()
@@ -2021,8 +1953,6 @@ class Rollout:
             ):
                 if span.start and not span.end:
                     span.end = now
-            if runtime is not None:
-                await self._cleanup_harness(runtime)
             # A failed attempt's retry restores the newest snapshot, which must be
             # durable before the box goes.
             await self._settle_checkpoints(wait=not trace.ok)

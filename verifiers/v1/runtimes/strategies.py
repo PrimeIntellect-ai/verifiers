@@ -1,6 +1,7 @@
 """Split execution, local Compose, and native Prime service VMs."""
 
 import asyncio
+import weakref
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
@@ -22,16 +23,17 @@ from verifiers.v1.runtimes.private_network import (
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
-_DOCKER_IMAGE_LOCKS: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = {}
+_DOCKER_IMAGE_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 
 async def _ensure_docker_harness_image(image: str) -> str:
     """Use an existing local image, pull it, or build from `images/harness/Dockerfile`."""
     if not image.startswith(f"{DOCKER_HARNESS_IMAGE_PREFIX}-"):
         return image
-    lock = _DOCKER_IMAGE_LOCKS.setdefault(
-        (asyncio.get_running_loop(), image), asyncio.Lock()
-    )
+    loop_locks = _DOCKER_IMAGE_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    lock = loop_locks.setdefault(image, asyncio.Lock())
     async with lock:
         if (await docker_cli("docker", "image", "inspect", image)).exit_code == 0:
             return image
@@ -63,9 +65,11 @@ def _make_harness(d):
     """Place the harness beside the workspace using its dedicated image and resources."""
     workspace = d.execution_backend.config
     policy = d.execution_network
+    base = d.config.harness
+    explicit = base.model_fields_set
+    allow = policy.allow if isinstance(policy, NetworkPolicyConfig) else None
+    block = policy.block if isinstance(policy, NetworkPolicyConfig) else None
     if isinstance(workspace, PrimeConfig):
-        base = d.config.harness
-        explicit = base.model_fields_set
         default_image = (
             d.harness_image("prime") if d.harness_image is not None else HARNESS_IMAGE
         )
@@ -88,19 +92,13 @@ def _make_harness(d):
                     if "creates_per_min" in explicit
                     else workspace.creates_per_min
                 ),
-                "allow": policy.allow
-                if isinstance(policy, NetworkPolicyConfig)
-                else base.allow,
-                "block": policy.block
-                if isinstance(policy, NetworkPolicyConfig)
-                else base.block,
+                "allow": allow if allow is not None else base.allow,
+                "block": block if block is not None else base.block,
             }
         )
         if d.harness_restore is not None:
             config = PrimeBackend.restore_config(config, d.harness_restore)
     elif isinstance(workspace, DockerConfig):
-        base = d.config.harness
-        explicit = base.model_fields_set
         image = (
             base.image
             if "image" in explicit
@@ -115,8 +113,8 @@ def _make_harness(d):
             cpu=base.cpu if "cpu" in explicit else 2,
             memory=base.memory if "memory" in explicit else 4,
             workdir=workspace.workdir,
-            allow=policy.allow if isinstance(policy, NetworkPolicyConfig) else ["*"],
-            block=policy.block if isinstance(policy, NetworkPolicyConfig) else [],
+            allow=allow if allow is not None else ["*"],
+            block=block if block is not None else [],
         )
     else:
         updates = {}
@@ -134,7 +132,7 @@ async def _prepare_harness_backend(d):
 
 
 class _DirectDeployment(_DeploymentStrategy):
-    """Single-workspace or split (workspace + harness) deployment without a Prime LAN."""
+    """Split (workspace + harness) or standalone workspace deployment without a Prime LAN."""
 
     async def start(self, d):
         if d.borrowed_runtime is not None:
@@ -160,9 +158,7 @@ class _DirectDeployment(_DeploymentStrategy):
             )
             if b is not None
         ]
-        if len(to_start) == 1:
-            await d.own(to_start[0])
-        elif to_start:
+        if to_start:
             try:
                 async with asyncio.TaskGroup() as group:
                     for backend in to_start:
@@ -172,12 +168,10 @@ class _DirectDeployment(_DeploymentStrategy):
         d.target_backends = {"main": d.execution_backend}
 
     async def prepare_execution(self, d, routes, state_route=None):
-        if d.harness_backend is not None:
-            await d.harness_backend.prepare_execution(routes)
-            if isinstance(d.execution_network, NetworkPolicyConfig):
-                await _prepare_split_workspace(d)
-        else:
-            await d.execution_backend.prepare_execution(routes)
+        assert d.harness_backend is not None
+        await d.harness_backend.prepare_execution(routes)
+        if isinstance(d.execution_network, NetworkPolicyConfig):
+            await _prepare_split_workspace(d)
 
     async def stop_execution(self, d):
         owned = [
@@ -226,10 +220,8 @@ class _ContainerDeployment(_DeploymentStrategy):
             d.harness_backend = await d.own(await _prepare_harness_backend(d))
 
     async def prepare_execution(self, d, routes, state_route=None):
-        if d.harness_backend is not None:
-            await d.harness_backend.prepare_execution(routes)
-        if d.execution_backend.network_restricted:
-            await _prepare_split_workspace(d)
+        assert d.harness_backend is not None
+        await d.harness_backend.prepare_execution(routes)
 
     async def stop_execution(self, d):
         if d.harness_backend is not None:
@@ -284,13 +276,11 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             d.hosts["main"] = lan_host(d.execution_backend)
 
     async def prepare_execution(self, d, routes, state_route=None):
-        calls = []
+        assert d.harness_backend is not None
+        calls = [d.harness_backend.prepare_execution(routes)]
         for name, backend in d.target_backends.items():
             if name == "main":
-                if d.harness_backend is not None:
-                    calls.append(_prepare_split_workspace(d))
-                else:
-                    calls.append(backend.prepare_execution(routes))
+                calls.append(_prepare_split_workspace(d))
             else:
                 own = (
                     [backend.host_url(state_route)]
@@ -298,8 +288,6 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                     else []
                 )
                 calls.append(backend.prepare_execution(own))
-        if d.harness_backend is not None:
-            calls.append(d.harness_backend.prepare_execution(routes))
         await asyncio.gather(*calls)
 
     async def stop_execution(self, d):
@@ -389,7 +377,7 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         await super().close(deployment)
 
 
-def _deployment_strategy(config, backend, spec, tool_vms=None):
+def _deployment_strategy(backend, spec, tool_vms=None):
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")

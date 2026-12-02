@@ -128,22 +128,22 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                     },
                 }
             )
-        if tool_interception_url is not None:
-            gate_dir = f"{root}/config/tool-gate"
-            ready_file = f"{gate_dir}/ready"
-            await runtime.write(f"{gate_dir}/index.js", TOOL_GATE)
-            permissions.append({"action": "execute", "resource": "*", "effect": "deny"})
-            plugins.append(
-                {
-                    "package": gate_dir,
-                    "options": {
-                        "url": tool_interception_url,
-                        "secret": secret,
-                        "nativeTools": sorted(native_tool_names("opencode")),
-                        "readyFile": ready_file,
-                    },
-                }
-            )
+        gate_url = self._require_tool_gate(tool_interception_url)
+        gate_dir = f"{root}/config/tool-gate"
+        ready_file = f"{gate_dir}/ready"
+        await runtime.write(f"{gate_dir}/index.js", TOOL_GATE)
+        permissions.append({"action": "execute", "resource": "*", "effect": "deny"})
+        plugins.append(
+            {
+                "package": gate_dir,
+                "options": {
+                    "url": gate_url,
+                    "secret": secret,
+                    "nativeTools": sorted(native_tool_names("opencode")),
+                    "readyFile": ready_file,
+                },
+            }
+        )
         settings = {
             "model": "intercept/model",
             "providers": {

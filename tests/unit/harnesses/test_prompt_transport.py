@@ -149,3 +149,28 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
+
+
+@pytest.mark.parametrize("name", HARNESSES)
+async def test_tool_gated_harnesses_refuse_missing_tool_gate_url(name):
+    harness_cls, config_cls = HARNESSES[name]
+    if not harness_cls.SUPPORTS_TOOL_INTERCEPTION:
+        return
+    harness = harness_cls(config_cls())
+    runtime = RecordingRuntime()
+    data = vf.TaskData(idx=0, prompt=TASK, system_prompt=SYSTEM)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+    with pytest.raises(vf.HarnessError, match="tool interception URL"):
+        await harness.session(
+            ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+        )
+
+
+def test_harness_image_can_be_overridden_via_config():
+    harness = CodexHarness(CodexHarnessConfig(image="custom/codex:dev"))
+    assert harness.harness_image("prime") == "custom/codex:dev"
+    assert harness.harness_image("docker") == "custom/codex:dev"

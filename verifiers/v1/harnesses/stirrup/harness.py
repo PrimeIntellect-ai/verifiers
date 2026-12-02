@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shlex
 from pathlib import Path
@@ -48,13 +49,10 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
 
     async def _prepare_runner(self, runtime: Runtime) -> list[str]:
         source = self._source()
-        if getattr(runtime, "type", self.config.id) not in ("docker", "prime"):
-            return await runtime.prepare_uv_script(
-                source, self.config.resolved_env, activate=False
-            )
         ver_q = shlex.quote(self.config.version)
         dir_q = shlex.quote(STIRRUP_DIR)
-        script_path = f"{STIRRUP_DIR}/program-{self.config.version}.py"
+        digest = hashlib.sha256(source.encode()).hexdigest()[:16]
+        script_path = f"{STIRRUP_DIR}/program-{self.config.version}-{digest}.py"
         install = (
             f"set -e; {_ENSURE_UV}; "
             f"UV_PYTHON_INSTALL_DIR={dir_q}/python uv venv --allow-existing --python 3.13 {dir_q}/venv -q; "
@@ -77,10 +75,9 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 label="Stirrup",
             )
         script_key = f"stirrup-script:{script_path}"
-        root_rt = runtime.with_user(None) if hasattr(runtime, "with_user") else runtime
         if cache is None or script_key not in cache.installed:
-            await root_rt.write(script_path, source.encode())
-            await root_rt.run(["chmod", "644", script_path], {})
+            await runtime.write(script_path, source.encode())
+            await runtime.run(["chmod", "644", script_path], {})
             if cache is not None:
                 cache.installed.add(script_key)
         return [f"{STIRRUP_DIR}/venv/bin/python", "-P", "-u", script_path]
@@ -105,7 +102,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         skills_dir = f"{state_dir}/skills"
         system_prompt_args = []
         if system_prompt:
-            # Kept until cleanup, not deleted on read, so a restarted bridge finds it.
+            # Not deleted on read so a restarted bridge still finds it.
             path = f"{state_dir}/system-prompt.txt"
             await runtime.write(path, system_prompt.encode())
             system_prompt_args.append(f"--system-prompt-file={path}")
@@ -120,9 +117,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 "could not prepare the Stirrup supervisor working directory"
             )
         await self.install_skills(runtime, skills_dir, mirror_to=bridge.runtime)
-        gate_url = (
-            tool_interception_url or f"{endpoint.removesuffix('/v1').rstrip('/')}/tool"
-        )
+        gate_url = self._require_tool_gate(tool_interception_url)
         return ACPConfig(
             env=self.config.resolved_env,
             cwd=cwd,

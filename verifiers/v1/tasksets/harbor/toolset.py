@@ -63,7 +63,7 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
         frontend = type(self)(
             HarborMCPConfig(
                 server={
-                    "name": name,
+                    "name": self.server_name,
                     "transport": "stdio",
                     "command": command[0],
                     "args": command[1:],
@@ -81,6 +81,7 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
         # Discovery first happens after task egress is locked. The shared connection
         # then owns the same upstream session across downstream HTTP reconnects.
         self.upstream = MCPConnection(self.config.server, connect=_harbor_client)
+        self._tool_names: set[str] | None = None
         self._exit_stack.push_async_callback(self.upstream.aclose)
 
     def register(self, mcp: MCPServer) -> None:
@@ -99,6 +100,7 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
             tools.extend(page.tools)
             cursor = page.next_cursor
             if cursor is None:
+                self._tool_names = {tool.name for tool in tools}
                 return tools
             if cursor in seen_cursors:
                 raise ValueError("MCP tools pagination returned a repeated cursor")
@@ -107,7 +109,9 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None
     ) -> CallToolResult:
-        if name not in {tool.name for tool in await self.list_tools()}:
+        if self._tool_names is None or name not in self._tool_names:
+            await self.list_tools()
+        if not self._tool_names or name not in self._tool_names:
             raise ToolError(
                 f"MCP tool {name!r} is not listed by server {self.server_name!r}"
             )

@@ -84,11 +84,8 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
         config_dir = f"{CLAUDE_CONFIG_ROOT}/{trace.id}"
-        permissions = (
-            {**CLAUDE_PERMISSIONS, "ask": ["*"]}
-            if tool_interception_url is not None
-            else CLAUDE_PERMISSIONS
-        )
+        self._require_tool_gate(tool_interception_url)
+        permissions = {**CLAUDE_PERMISSIONS, "ask": ["*"]}
         await runtime.write(
             f"{config_dir}/settings.json",
             json.dumps({"permissions": permissions}).encode(),

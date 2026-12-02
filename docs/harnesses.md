@@ -82,7 +82,7 @@ class MyHarness(Harness[MyHarnessConfig]):
         return await runtime.run(["<HARNESS_BINARY>", str(prompt or "")], env)
 ```
 
-Replace the placeholder installation command, binary, and environment variable names with the ones your program expects. Every model call must be routed through the interception server at `endpoint` (authenticated with `secret`) so verifiers can record the conversation and build the `Trace` from the returned `ProgramResult`. Merging `self.config.resolved_env` into the process environment ensures any variables configured via `env` and `forward_env` are passed through. When a task sets `agent_user`, `setup` runs as that user too, so install the harness into a writable path and leave system package installation to the container image or task `setup`.
+Replace the placeholder installation command, binary, and environment variable names with the ones your program expects. Every model call must be routed through the interception server at `endpoint` (authenticated with `secret`) so verifiers can record the conversation and build the `Trace` from the returned `ProgramResult`. Merging `self.config.resolved_env` into the process environment ensures any variables configured via `env` and `forward_env` are passed through. The harness runs in its own sandbox (as root); `agent_user` applies only to commands in the workspace sandbox.
 
 Class-level capability flags declare which optional features your harness implements:
 
@@ -93,6 +93,6 @@ Class-level capability flags declare which optional features your harness implem
 - `SUPPORTS_SKILLS`: indicates that the harness calls `install_skills` to copy configured skills into the directory where the program discovers them.
 - `SUPPORTS_TOOL_INTERCEPTION`: indicates that the harness checks tool calls against the rollout's tool gate (`tool_interception_url`) before executing them.
 
-To bind model-controlled execution to the worker sandbox, override `remote_tools(runtime, data)` (returning a `RemoteToolsSpec` executed on the host against the worker sandbox `Runtime`) or `setup_execution(runtime, connection)` (registering native worker-sandbox processes with `ExecutionConnection`).
+To bind model-controlled execution to the worker sandbox, override `remote_tools(runtime, data)` (returning an async callable `(ToolCall) -> ToolMessage` executed on the host against the worker sandbox `Runtime`, such as `NativeRemoteTools`) or `setup_execution(runtime, connection)` (registering native worker-sandbox processes with `ExecutionConnection`).
 
 For programs that speak the Agent Client Protocol (ACP), you can subclass `vf.ACPHarness` in [`acp/__init__.py`](../verifiers/v1/acp/__init__.py). If a harness deterministically reformats earlier messages when re-sending conversation history (for example, dropping whitespace-only text blocks), override `replay_view(message, dialect)` so replayed turns match the existing trace branch rather than forking the message graph.

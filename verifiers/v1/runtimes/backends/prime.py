@@ -174,7 +174,9 @@ async def _send_input_rpc(
     )
 
 
-_ATTACH_LOCK: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+_ATTACH_LOCK: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 async def _attach_process_at(

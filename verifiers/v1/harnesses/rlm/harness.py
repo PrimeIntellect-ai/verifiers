@@ -400,6 +400,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if runtime._execution_bridge is None:
             raise RuntimeError("RLM requires an execution bridge")
         workspace = runtime._execution_bridge.runtime
+        gate_url = self._require_tool_gate(tool_interception_url)
         root = endpoint.removesuffix("/v1").rstrip("/")
         worker_command = await prepare_remote_bridge(
             runtime,
@@ -407,7 +408,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             secret,
             "rlm",
             protocol="rlm",
-            tool_url=f"{root}/tool",
+            tool_url=gate_url,
         )
         return ACPConfig(
             env={**self.config.resolved_env, "RLM_HOME": rlm_home},

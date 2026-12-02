@@ -2,7 +2,6 @@ from typing import Literal
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import Harness
 from verifiers.v1.harnesses.utils.launch import (
     CHAT_PROGRAM_SOURCE,
@@ -66,8 +65,7 @@ class BashHarness(Harness[BashHarnessConfig]):
         data: TaskData,
         tool_interception_url: str | None = None,
     ) -> ProgramResult:
-        if not tool_interception_url:
-            raise HarnessError("bash harness requires a remote tool gate")
+        gate_url = self._require_tool_gate(tool_interception_url)
         system_prompt, prompt = self.resolve_prompt(data)
         fragments = [BASH_SYSTEM_PROMPT]
         if self.config.edit:
@@ -88,7 +86,7 @@ class BashHarness(Harness[BashHarnessConfig]):
             system_prompt = None
         args = [
             "--bash",
-            f"--tool-interception-url={tool_interception_url}",
+            f"--tool-interception-url={gate_url}",
             *compaction_args(self.config.compaction),
         ]
         if self.config.edit:

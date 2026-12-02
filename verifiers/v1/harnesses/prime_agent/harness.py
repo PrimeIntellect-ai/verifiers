@@ -318,7 +318,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             args += ["--skill", skill_destination(skill, skills_dir)]
         if system_prompt:
             # prime-agent reads a path argument as the file's contents when it
-            # builds a session, so the file stays until cleanup.
+            # builds a session, so the file stays for the rollout.
             path = f"{agent_dir}/system-prompt.md"
             await runtime.write(path, system_prompt.encode())
             args += ["--append-system-prompt", path]
@@ -343,7 +343,6 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         if created.exit_code:
             raise RuntimeError("could not prepare Prime Agent supervisor cwd")
         mcp_configs = None
-        bridge_mcp_urls = mcp_urls
         if mcp_urls:
             mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
             mcp_configs = {
@@ -355,8 +354,6 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 }
                 for name, url in mcp_urls.items()
             }
-            # Forward MCP configs directly to the split bridge in A instead of B.
-            bridge_mcp_urls = {}
         command = await prepare_remote_bridge(
             runtime,
             f"{endpoint.removesuffix('/v1')}/execution",
@@ -399,7 +396,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 *args,
             ],
             prompt=prompt,
-            mcp_urls=bridge_mcp_urls,
+            mcp_urls={},
         )
 
     def _bin(self) -> str:
@@ -422,7 +419,5 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             KEY_VAR: secret,
             ENV_AGENT_DIR: f"{root}/agent",
             "TMPDIR": f"{root}/tmp",
-            # Sessions use the installed interpreter without writing to the shared venv.
-            "PRIME_AGENT_KERNEL_PYTHON": f"{self._kernel_venv()}/bin/python",
             "PRIME_AGENT_TELEMETRY": "0",
         }

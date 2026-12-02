@@ -4,6 +4,7 @@ from typing import Literal
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import Harness
 from verifiers.v1.harnesses.utils.launch import stage_text
 from verifiers.v1.harnesses.utils.remote_runtime import (
@@ -102,13 +103,14 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "-c",
             f"model.model_kwargs.api_key={secret}",
         ]
-        if not tool_interception_url or runtime._execution_bridge is None:
-            raise ValueError("mini-swe-agent requires a remote tool gate")
+        gate_url = self._require_tool_gate(tool_interception_url)
+        if runtime._execution_bridge is None:
+            raise HarnessError("mini-swe-agent requires an execution bridge")
         env = {
             **self.config.resolved_env,
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
-            "VF_REMOTE_TOOL_URL": tool_interception_url,
+            "VF_REMOTE_TOOL_URL": gate_url,
             "VF_REMOTE_TOOL_SECRET": secret,
             "VF_EXECUTION_CWD": runtime._execution_bridge.runtime.info.workdir,
         }

@@ -45,10 +45,12 @@ class NullHarness(Harness[NullHarnessConfig]):
         data: TaskData,
         tool_interception_url: str | None = None,
     ) -> ProgramResult:
+        gate_url = self._require_tool_gate(tool_interception_url)
         system_prompt, prompt = self.resolve_prompt(data)
-        args = compaction_args(self.config.compaction)
-        if tool_interception_url:
-            args.append(f"--tool-interception-url={tool_interception_url}")
+        args = [
+            *compaction_args(self.config.compaction),
+            f"--tool-interception-url={gate_url}",
+        ]
         # Null has no local execution tools. Allowed MCP calls must reach their
         # separate server after the gate; they cannot produce a workspace result.
         return await launch_chat_program(

@@ -104,17 +104,17 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
                     },
                 }
             )
-        if tool_interception_url is not None:
-            gate_path = f"{home}/gate.mjs"
-            await runtime.write(gate_path, GATE)
-            patches.append(
-                {
-                    "insert": [
-                        {"id": "vf-approval", "name": "@deepseek-ai/dsh-user-approval"},
-                        {"id": "vf-tool-gate", "name": gate_path},
-                    ]
-                }
-            )
+        self._require_tool_gate(tool_interception_url)
+        gate_path = f"{home}/gate.mjs"
+        await runtime.write(gate_path, GATE)
+        patches.append(
+            {
+                "insert": [
+                    {"id": "vf-approval", "name": "@deepseek-ai/dsh-user-approval"},
+                    {"id": "vf-tool-gate", "name": gate_path},
+                ]
+            }
+        )
         patch_path = f"{home}/acp.patch.json"
         # JSON is valid YAML and preserves arbitrary task prompt text verbatim.
         await runtime.write(patch_path, json.dumps(patches).encode())

@@ -277,10 +277,7 @@ class Runtime:
         path = f"{directory}/{digest}.py"
         ready_path = f"{path}.ready"
         if path not in self.backend.cache.uv_interpreters:
-            async with (
-                self.backend.cache.setup_lock,
-                self.backend.cache.uv_locks.setdefault(path, asyncio.Lock()),
-            ):
+            async with self.backend.cache.uv_locks.setdefault(path, asyncio.Lock()):
                 if path not in self.backend.cache.uv_interpreters:
                     path_q = shlex.quote(path)
                     ready_q = shlex.quote(ready_path)

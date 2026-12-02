@@ -211,10 +211,10 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             path = f"{agent_dir}/system-prompt.md"
             await runtime.write(path, system_prompt.encode())
             pi_args += ["--append-system-prompt", path]
-        if tool_interception_url is not None:
-            gate_path = f"{agent_dir}/gate.mjs"
-            await runtime.write(gate_path, GATE_EXTENSION.encode())
-            pi_args += ["--extension", gate_path]
+        self._require_tool_gate(tool_interception_url)
+        gate_path = f"{agent_dir}/gate.mjs"
+        await runtime.write(gate_path, GATE_EXTENSION.encode())
+        pi_args += ["--extension", gate_path]
         pi_wrapper = f"{agent_dir}/pi"
         await runtime.write(
             pi_wrapper,

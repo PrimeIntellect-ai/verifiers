@@ -247,12 +247,6 @@ async def _cached_package(src: Path) -> tuple[str, bytes]:
             del _PACKAGE_BUILD_STATES[key]
 
 
-async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str:
-    return await install_in_runtime(
-        type(server), agent_runtime, label=f"server {server.server_name!r}"
-    )
-
-
 async def install_in_runtime(
     cls: Callable, agent_runtime: Runtime, *, label: str
 ) -> str:
@@ -396,7 +390,9 @@ async def serve_in_runtime(
         env["MCP_PORT_FILE"] = port_file
     python = sys.executable
     if runtime.type != "subprocess":
-        python = await _install_in_sandbox(server, runtime)
+        python = await install_in_runtime(
+            type(server), runtime, label=f"server {server.server_name!r}"
+        )
     command = [python, "-m", type(server).__module__]
     if runtime.type != "subprocess":
         # Providers may invoke uv after the install shell exits, so preserve its PATH.
@@ -759,14 +755,11 @@ async def serve_tools(
                         restored_url, restored_secret, harness_local=True
                     )
                     continue
-                exec_root = execution_base or state_base
-                if not exec_root or not model_secret:
+                if not execution_base or not model_secret:
                     raise ToolsetError(
                         "workspace tool servers require an authenticated execution endpoint"
                     )
-                endpoint = harness_runtime.host_url(
-                    f"{exec_root.rstrip('/')}/execution"
-                )
+                endpoint = f"{execution_base.rstrip('/')}/execution"
                 server = toolset.serve_workspace(
                     harness_runtime, endpoint, model_secret
                 )

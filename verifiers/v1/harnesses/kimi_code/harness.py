@@ -102,8 +102,8 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             }
             for tool in self.config.disabled_tools or []
         ]
-        if tool_interception_url is not None:
-            rules.append({"decision": "ask", "scope": "user", "pattern": "*"})
+        self._require_tool_gate(tool_interception_url)
+        rules.append({"decision": "ask", "scope": "user", "pattern": "*"})
         config = {
             "extra_skill_dirs": [skills_dir] if self.config.skills else [],
             **({"permission": {"rules": rules}} if rules else {}),

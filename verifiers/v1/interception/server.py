@@ -678,8 +678,8 @@ class InterceptionServer(Interception):
         # Tool servers use a state-only capability; the model bearer cannot reach these.
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
-        app.router.add_post("/tool", self.handle_tool_request)
-        app.router.add_post("/execution", self.handle_tool_request)
+        app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
@@ -785,8 +785,9 @@ class InterceptionServer(Interception):
         session.adopt(asyncio.current_task())
         return session
 
-    async def handle_tool_request(self, request: web.Request) -> web.Response:
-        """Authorize tool decisions and workspace process I/O with the rollout bearer."""
+    async def _read_authorized_json(
+        self, request: web.Request
+    ) -> tuple[RolloutSession, dict] | web.Response:
         session = self._authorized_tool_session(request)
         if session is None:
             return web.json_response({"error": "unauthorized"}, status=401)
@@ -800,22 +801,16 @@ class InterceptionServer(Interception):
             )
         if not isinstance(body, dict):
             return web.json_response({"error": "expected an object"}, status=400)
+        return session, body
+
+    async def handle_tool(self, request: web.Request) -> web.Response:
+        """Authorize and execute a split tool decision with the rollout bearer."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
         await session.flowing.wait()
         try:
-            if request.path == "/execution":
-                if session.execution_bridge is None:
-                    return web.json_response(
-                        {"error": "execution unavailable"}, status=409
-                    )
-                result = await session.execution_bridge.handle(body)
-                await session.flowing.wait()
-                response = web.json_response(result)
-                await response.prepare(request)
-                await response.write_eof()
-                req_id = body.get("request_id")
-                if isinstance(req_id, str):
-                    session.execution_bridge.mark_sent(req_id)
-                return response
             with session.committing():
                 result = await session.decide_tool(
                     str(body.get("tool_call_id", "")),
@@ -824,6 +819,29 @@ class InterceptionServer(Interception):
                 )
             await session.flowing.wait()
             return web.json_response(result)
+        except RolloutError as error:
+            session.error = error
+            return web.json_response({"error": str(error)}, status=400)
+
+    async def handle_execution(self, request: web.Request) -> web.Response:
+        """Proxy registered workspace process control RPCs with the rollout bearer."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
+        if session.execution_bridge is None:
+            return web.json_response({"error": "execution unavailable"}, status=409)
+        await session.flowing.wait()
+        try:
+            result = await session.execution_bridge.handle(body)
+            await session.flowing.wait()
+            response = web.json_response(result)
+            await response.prepare(request)
+            await response.write_eof()
+            req_id = body.get("request_id")
+            if isinstance(req_id, str):
+                session.execution_bridge.mark_sent(req_id)
+            return response
         except RolloutError as error:
             session.error = error
             return web.json_response({"error": str(error)}, status=400)
@@ -851,10 +869,7 @@ class InterceptionServer(Interception):
         await session.flowing.wait()
         response = web.StreamResponse(
             status=200,
-            headers={
-                "Content-Type": "application/octet-stream",
-                SERVER_HEADER: "1",
-            },
+            headers={"Content-Type": "application/octet-stream"},
         )
         await response.prepare(request)
         # Flush an initial zero-length keepalive/ack frame (seq=0, len=0 is EOF,

@@ -98,7 +98,7 @@ trap cleanup EXIT
 trap 'exit 143' HUP INT TERM
 gateway_attempt=0
 while [ "$gateway_attempt" -lt 5 ]; do
-    [ -z "${AGENT_OPENCLAW_GATE_READY:-}" ] || rm -f "$AGENT_OPENCLAW_GATE_READY"
+    rm -f "$AGENT_OPENCLAW_GATE_READY"
     port=$(node -e 'const net=require("node:net");const server=net.createServer();server.listen(0,"127.0.0.1",()=>{process.stdout.write(String(server.address().port));server.close();});')
     export OPENCLAW_GATEWAY_PORT="$port"
     # OpenClaw respawns Node; separate groups let the trap reap both process trees.
@@ -124,18 +124,16 @@ if [ -z "$gateway_pid" ]; then
     tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
     exit 1
 fi
-if [ -n "${AGENT_OPENCLAW_GATE_READY:-}" ]; then
-    attempt=0
-    while [ ! -f "$AGENT_OPENCLAW_GATE_READY" ]; do
-        attempt=$((attempt + 1))
-        if [ "$attempt" -gt 30 ] || ! kill -0 "$gateway_pid" 2>/dev/null; then
-            echo "OpenClaw execution gate did not register" >&2
-            tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
-            exit 1
-        fi
-        sleep 1
-    done
-fi
+attempt=0
+while [ ! -f "$AGENT_OPENCLAW_GATE_READY" ]; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 30 ] || ! kill -0 "$gateway_pid" 2>/dev/null; then
+        echo "OpenClaw execution gate did not register" >&2
+        tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
 setsid "$VF_OPENCLAW_BIN" acp --verbose --session "agent:main:acp-bridge:$OPENCLAW_GATEWAY_TOKEN" --no-prefix-cwd <&3 >&1 &
 acp_pid=$!
 wait "$acp_pid"
@@ -175,8 +173,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
         logger.debug("Ensuring OpenClaw %s is installed", self.config.version)
-        # Borrowed runtimes can share this cache, so one filesystem lock owns both
-        # installation and the transcript adjustment.
+        # The harness runs in its own sandbox (as root); `agent_user` only applies to workspace tools.
         await ensure_installed(
             runtime,
             directory=directory,
@@ -297,14 +294,13 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         if not self.config.use_bundled_skill:
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
-        if tool_interception_url is None:
-            raise RuntimeError("OpenClaw requires a tool interception URL")
+        gate_url = self._require_tool_gate(tool_interception_url)
         gate_dir = f"{state_dir}/execution-gate"
         gate_ready = f"{gate_dir}/ready"
         native = sorted(OpenClawRemoteTools.native_tools)
         await runtime.write(
             f"{gate_dir}/index.mjs",
-            GATE_SOURCE.replace("__URL__", json.dumps(tool_interception_url))
+            GATE_SOURCE.replace("__URL__", json.dumps(gate_url))
             .replace("__SECRET__", json.dumps(secret))
             .replace("__NATIVE_TOOLS__", json.dumps(native))
             .replace("__READY__", json.dumps(gate_ready))

@@ -163,17 +163,15 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             await runtime.write(f"{home}/.no-bundled-skills", b"")
         await self.install_skills(runtime, f"{home}/skills")
 
+        gate_url = self._require_tool_gate(tool_interception_url)
         env = {
             **self.config.resolved_env,
             "HERMES_HOME": home,
             "HERMES_INFERENCE_MODEL": ctx.model,
+            "VF_TOOL_GATE_URL": gate_url,
+            "VF_TOOL_GATE_SECRET": secret,
+            "VF_NATIVE_TOOLS": json.dumps(sorted(native_tool_names("hermes_agent"))),
         }
-        if tool_interception_url is not None:
-            env["VF_TOOL_GATE_URL"] = tool_interception_url
-            env["VF_TOOL_GATE_SECRET"] = secret
-            env["VF_NATIVE_TOOLS"] = json.dumps(
-                sorted(native_tool_names("hermes_agent"))
-            )
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(
             env=env,

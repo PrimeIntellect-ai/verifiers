@@ -524,11 +524,11 @@ class RuntimeBackend(ABC):
         if not routes:
             raise SandboxError("workspace has no control-plane routes")
         key = object()
-        original_policy: NetworkPolicyConfig | None = None
+        previous_policy: NetworkPolicyConfig | None = None
         try:
             async with self._workspace_network_lock:
-                if borrowed and not self._workspace_routes:
-                    original_policy = NetworkPolicyConfig(
+                if borrowed:
+                    previous_policy = NetworkPolicyConfig(
                         allow=list(self.config.allow),
                         block=list(self.config.block),
                     )
@@ -539,12 +539,9 @@ class RuntimeBackend(ABC):
             async with self._workspace_network_lock:
                 self._workspace_routes.pop(key, None)
                 if borrowed and not self.stopped:
-                    restore_policy = original_policy or NetworkPolicyConfig(
-                        allow=list(self.config.allow),
-                        block=list(self.config.block),
-                    )
+                    assert previous_policy is not None
                     try:
-                        await self._apply_workspace_network(restore_policy)
+                        await self._apply_workspace_network(previous_policy)
                     except Exception:
                         logger.warning(
                             "Failed to restore borrowed workspace egress",

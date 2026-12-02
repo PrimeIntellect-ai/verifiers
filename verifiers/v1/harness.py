@@ -67,19 +67,19 @@ class Harness(ABC, Generic[ConfigT]):
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
     EXECUTES_CODE: ClassVar[bool] = True
-    """Whether the program hands the model local execution in the runtime — true for
-    every real harness; the tool-less chat loops (`null`) override to False. Read
-    where model-directed execution changes the rules: the subprocess-on-host
-    warning, the judge env's sandbox requirement."""
+    """Whether the program hands the model workspace execution — true for every
+    real harness; the tool-less chat loops (`null`) override to False. Read where
+    model-directed execution changes the rules: the subprocess-on-host warning,
+    the judge env's sandbox requirement."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring
     `skills` on a harness without support is rejected up front."""
     NEEDS_CONTAINER: ClassVar[bool] = True
     """Whether the program must run in a container runtime: True for every harness
-    that installs and drives a third-party program — on the host (subprocess) it
-    leaks host state (auth, config, processes) both ways. Only the minimal
-    in-house loops (`bash`, `null`) override to False."""
+    that drives a third-party program — on the host (`subprocess`) it leaks host
+    state (auth, config, processes). Only the minimal in-house loops (`bash`,
+    `null`) override to False."""
 
     SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
     """Whether a box restored from a memory snapshot continues this harness: its
@@ -108,6 +108,8 @@ class Harness(ABC, Generic[ConfigT]):
 
     def harness_image(self, runtime_type: str = "prime") -> str:
         """Prepared container image for this harness's dedicated sandbox."""
+        if self.config.image is not None:
+            return self.config.image
         prefix = (
             DOCKER_HARNESS_IMAGE_PREFIX
             if runtime_type == "docker"
@@ -229,8 +231,9 @@ class Harness(ABC, Generic[ConfigT]):
             target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
                 if bridge is None:
-                    await copy_in_place(runtime, skill["runtime"], target_dir)
-                    continue
+                    raise HarnessError(
+                        "installing workspace skills requires a split execution bridge"
+                    )
                 archived = await bridge.runtime.run(
                     [
                         "sh",
@@ -289,9 +292,6 @@ class Harness(ABC, Generic[ConfigT]):
                 if executables:
                     await rt.run(["chmod", "+x", *executables], {})
 
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        """Clean up rollout-scoped harness files before teardown."""
-
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult
     ) -> None:
@@ -321,6 +321,14 @@ class Harness(ABC, Generic[ConfigT]):
             f"harness {self.config.id!r} exited {result.exit_code}: {detail}"
         )
 
+    def _require_tool_gate(self, tool_interception_url: str | None) -> str:
+        """Enforce fail-closed gating for harnesses that require a `/tool` gate."""
+        if not tool_interception_url:
+            raise HarnessError(
+                f"harness {self.config.id!r} requires a tool interception URL"
+            )
+        return tool_interception_url
+
     async def session(
         self,
         ctx: ModelContext,
@@ -335,6 +343,8 @@ class Harness(ABC, Generic[ConfigT]):
         restoring: bool = False,
     ) -> HarnessSession:
         """Create the rollout-scoped handle that drives this harness."""
+        if self.SUPPORTS_TOOL_INTERCEPTION:
+            tool_interception_url = self._require_tool_gate(tool_interception_url)
         return HarnessSession(
             self,
             ctx,

@@ -61,21 +61,19 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
 def test_the_deployment_joins_tool_vms_over_a_private_network():
     monkey_prime = PrimeBackend.__new__(PrimeBackend)
     assert isinstance(
-        _deployment_strategy(None, monkey_prime, None, {"atlas": ATLAS}),
+        _deployment_strategy(monkey_prime, None, {"atlas": ATLAS}),
         _PrivateNetworkDeployment,
     )
     assert isinstance(
-        _deployment_strategy(None, monkey_prime, None, {}),
+        _deployment_strategy(monkey_prime, None, {}),
         _DirectDeployment,
     )
     assert isinstance(
-        _deployment_strategy(None, DockerBackend, None, {}),
+        _deployment_strategy(DockerBackend, None, {}),
         _DirectDeployment,
     )
     spec = vf.ComposeSpec("task")
-    assert isinstance(
-        _deployment_strategy(None, DockerBackend, spec), _ContainerDeployment
-    )
+    assert isinstance(_deployment_strategy(DockerBackend, spec), _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
@@ -165,12 +163,30 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
         def host_url(url):
             return url.replace("http://127.0.0.1:9000", "https://tunnel.example")
 
-        return SimpleNamespace(prepare_execution=prepare_execution, host_url=host_url)
+        @asynccontextmanager
+        async def workspace_network(policy, routes, *, borrowed=False):
+            applied.append((f"{name}:workspace", routes))
+            yield
+
+        return SimpleNamespace(
+            prepare_execution=prepare_execution,
+            host_url=host_url,
+            workspace_network=workspace_network,
+        )
+
+    async def enter(cm):
+        return await cm.__aenter__()
 
     strategy = _PrivateNetworkDeployment()
+    main = backend("main")
     deployment = SimpleNamespace(
-        harness_backend=None,
-        target_backends={"main": backend("main"), "forth": backend("forth")},
+        harness_backend=backend("harness"),
+        execution_backend=main,
+        execution_network=PrimeConfig(),
+        control_routes=["https://tunnel.example"],
+        borrowed_runtime=None,
+        enter=enter,
+        target_backends={"main": main, "forth": backend("forth")},
     )
     # The harness reaches the model and a remote tool server; the tool VM needs neither.
     routes = ["https://tunnel.example/v1", "https://tools.example/mcp"]
@@ -181,7 +197,8 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
     )
     assert sorted(applied) == [
         ("forth", ["https://tunnel.example/state"]),
-        ("main", routes),
+        ("harness", routes),
+        ("main:workspace", ["https://tunnel.example"]),
     ]
 
 

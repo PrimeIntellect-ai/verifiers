@@ -223,6 +223,17 @@ def make_rollout(
     run = Rollout.__new__(Rollout)
     run.trace = make_trace()  # one turn so far
     run.runtime = SimpleNamespace(backend=backend)  # type: ignore[assignment]
+    harness_backend = SlowBackend()
+    harness_backend.running.set()
+    deployment = SimpleNamespace(
+        execution_backend=backend,
+        harness_backend=harness_backend,
+    )
+    deployment.snapshot = lambda on_taken=None: vf.Deployment.snapshot(
+        deployment, on_taken
+    )
+    run.deployment = deployment  # type: ignore[assignment]
+    run._urls = {}
     session = RolloutSession(
         route=ModelRoute(ModelContext(model="m", client=EvalClientConfig())),
         trace=run.trace,
@@ -364,7 +375,9 @@ async def test_a_snapshot_that_fails_after_it_was_named_is_freed_with_the_box():
     backend.running.set()
     await asyncio.gather(*run._captures)
     assert not run.trace.checkpoints and run._durable == {}
-    assert backend.stray_snapshots == [vf.Snapshot(id="ck1")]
+    assert backend.stray_snapshots == [
+        vf.Snapshot(id="ck1", peers={"harness": vf.Snapshot(id="ck1")})
+    ]
     assert not session.flowing.is_set()
     run.release()
     assert session.flowing.is_set()
@@ -559,10 +572,13 @@ async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     assert run._relay.rerouted == []
     backend.running.set()
     checkpoint = await capture
+    await asyncio.gather(*run._captures)
     assert session.flowing.is_set()
     # The stop killed the box's connections: its relay opens new ones.
     assert run._relay.rerouted == ["https://tunnel.example"]
-    assert checkpoint.snapshot == vf.Snapshot(id="ck1")
+    assert checkpoint.snapshot == vf.Snapshot(
+        id="ck1", peers={"harness": vf.Snapshot(id="ck1")}
+    )
     assert checkpoint.node == len(run.trace.nodes) - 1
     assert checkpoint.session is not None
     assert checkpoint.session["live"] == {
@@ -616,7 +632,10 @@ async def test_save_returns_a_trace_another_process_can_continue():
     run.trace.request_rewrites.append(InterceptRecord(handler="after"))
     saved = pickle.loads(pickle.dumps(restorable(run.trace, checkpoint)))
     assert saved["id"] == run.trace.id
-    assert restore_entry(saved)["snapshot"] == {"id": "ck1"}
+    assert restore_entry(saved)["snapshot"] == {
+        "id": "ck1",
+        "peers": {"harness": {"id": "ck1"}},
+    }
     task = vf.Task(vf.TaskData(idx=0, prompt="q"))
     trace, restored = open_restore(saved, task)
     assert trace.id == run.trace.id and trace.num_turns == run.trace.num_turns
@@ -681,6 +700,7 @@ async def test_a_held_save_answers_the_box_only_after_release():
     assert not session.flowing.is_set()
     # A checkpoint of the run's own under the hold does not end it.
     await run._checkpoint()
+    await asyncio.gather(*run._captures)
     assert not session.flowing.is_set()
     run.release()
     assert session.flowing.is_set() and run._release_timer is None
@@ -754,6 +774,7 @@ async def test_a_release_does_not_answer_a_box_that_another_snapshot_stops():
     assert not session.flowing.is_set()
     backend.running.set()
     assert await capture is not None
+    await asyncio.gather(*run._captures)
     assert session.flowing.is_set()
 
 
@@ -841,8 +862,7 @@ async def test_a_save_whose_program_ended_is_skipped():
     assert await run.save(hold=True) is None
     assert run.save_skipped == "its harness program ended during the save"
     await asyncio.gather(*run._captures)
-    (checkpoint,) = run.trace.checkpoints
-    assert not checkpoint.pinned
+    assert not run.trace.checkpoints
     assert session.flowing.is_set() and run._hold_id is None
 
 
@@ -861,7 +881,7 @@ async def test_a_snapshot_dropped_before_the_save_resumes_is_no_restore_point():
     assert await run.save(hold=True) is None
     assert run.save_skipped == "its memory snapshot failed"
     assert not run.trace.checkpoints and backend.stray_snapshots == [
-        vf.Snapshot(id="ck1")
+        vf.Snapshot(id="ck1", peers={"harness": vf.Snapshot(id="ck1")})
     ]
     assert session.flowing.is_set() and run._hold_id is None
 
@@ -875,7 +895,9 @@ async def test_a_timed_snapshot_whose_program_ends_while_the_box_stops_is_droppe
     backend.running.set()
     await asyncio.gather(*run._captures)
     assert not run.trace.checkpoints and run._durable == {}
-    assert backend.stray_snapshots == [vf.Snapshot(id="ck1")]
+    assert backend.stray_snapshots == [
+        vf.Snapshot(id="ck1", peers={"harness": vf.Snapshot(id="ck1")})
+    ]
     assert session.flowing.is_set()
 
 
@@ -1088,14 +1110,34 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
         replay_view = None
         config = SimpleNamespace(id="bash", name="bash")
 
+        def harness_image(self, runtime_type: str = "prime") -> str:
+            return "prime/primeintellect/verifiers-harness-base:v1"
+
+        def can_gate_tool(self, call) -> bool:
+            return False
+
+        def check_tool_call(self, call, *, intercepted: bool) -> None:
+            return None
+
+        async def remote_tools(self, runtime, data):
+            return None
+
+        async def setup(self, runtime) -> None:
+            return None
+
+        async def setup_execution(self, runtime, connection) -> None:
+            return None
+
         async def session(self, *args, **kwargs):
             return SimpleNamespace(memory=False, close=lambda: asyncio.sleep(0))
 
-        async def cleanup(self, *args):
-            return None
+    import verifiers.v1.runtimes.strategies as strategies_module
 
     monkeypatch.setattr(rollout_module, "backend_cls", lambda cfg: FakeBackend)
     monkeypatch.setattr(rollout_module, "make_backend", lambda cfg, name: FakeBackend())
+    monkeypatch.setattr(
+        strategies_module, "make_backend", lambda cfg, name: FakeBackend()
+    )
     monkeypatch.setattr(rollout_module, "Relay", FakeRelayClient)
     monkeypatch.setattr(rollout_module, "serve_interception", fake_serve_interception)
     monkeypatch.setattr(rollout_module, "serve_tools", fake_serve_tools)
@@ -1106,7 +1148,7 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
     trace = make_trace()
     ckpt = Checkpoint(
         id="ck1",
-        snapshot=vf.Snapshot(id="ck1"),
+        snapshot=vf.Snapshot(id="ck1", peers={"harness": vf.Snapshot(id="ck1-h")}),
         node=1,
         time=TimeSpan(start=1.0, end=2.0),
         session={
@@ -1147,6 +1189,7 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
 
     assert events == [
         "prepare_execution:['http://127.0.0.1:4000/v1', 'https://new-tunnel.example']",
+        "prepare_execution:[]",
         "relay.connect:https://new-tunnel.example",
     ]
 

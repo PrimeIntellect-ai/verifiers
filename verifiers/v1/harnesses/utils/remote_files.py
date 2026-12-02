@@ -2,15 +2,24 @@
 
 import asyncio
 import fnmatch
+import shlex
 from functools import cache
 from pathlib import PurePosixPath
 
 from verifiers.v1.harnesses.utils import remote_search
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import collect_process
+from verifiers.v1.runtimes.base import RuntimeProcess, collect_process
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 TRUNCATED = "\n[Output truncated; narrow the query or read a smaller range]"
+
+
+async def write_chunks(
+    process: RuntimeProcess, data: bytes, *, chunk_size: int = 65536
+) -> None:
+    """Write `data` to `process` stdin in bounded chunks."""
+    for offset in range(0, len(data), chunk_size):
+        await process.write(data[offset : offset + chunk_size])
 
 
 async def _exec_with_stdin(
@@ -19,8 +28,7 @@ async def _exec_with_stdin(
     process = await runtime.exec(argv, env)
     drain = asyncio.create_task(collect_process(process))
     try:
-        for offset in range(0, len(data), 65536):
-            await process.write(data[offset : offset + 65536])
+        await write_chunks(process, data)
         return await drain
     finally:
         if not drain.done():
@@ -28,10 +36,39 @@ async def _exec_with_stdin(
             await asyncio.gather(drain, return_exceptions=True)
 
 
+def _with_cwd(command: str, cwd: str | None) -> str:
+    return f"cd -- {shlex.quote(cwd)} && {command}" if cwd else command
+
+
+async def start_shell(
+    runtime: Runtime,
+    command: str,
+    env: dict[str, str],
+    *,
+    shell: str = "bash",
+    cwd: str | None = None,
+) -> RuntimeProcess:
+    """Start a shell process, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    command = _with_cwd(command, cwd)
+    data = command.encode()
+    if len(data) <= 65536:
+        return await runtime.exec([shell, "-c", command], env)
+    process = await runtime.exec([shell, "-s"], env)
+    payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
+    await write_chunks(process, payload)
+    return process
+
+
 async def run_shell(
-    runtime: Runtime, command: str, env: dict[str, str], *, shell: str = "bash"
+    runtime: Runtime,
+    command: str,
+    env: dict[str, str],
+    *,
+    shell: str = "bash",
+    cwd: str | None = None,
 ):
     """Run a shell command, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    command = _with_cwd(command, cwd)
     data = command.encode()
     if len(data) <= 65536:
         return await runtime.run([shell, "-c", command], env)
@@ -48,10 +85,14 @@ async def _command(runtime, *argv):
     return result.stdout
 
 
-async def read_text(runtime, path, *, normalize=False):
+def _norm_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+async def _read_text(runtime, path, *, normalize=False):
     data = await runtime.read(str(path), max_bytes=MAX_FILE_BYTES)
     text = data.decode(errors="replace")
-    return text.replace("\r\n", "\n").replace("\r", "\n") if normalize else text
+    return _norm_newlines(text) if normalize else text
 
 
 async def _append(runtime, path, data):
@@ -154,7 +195,7 @@ async def _patch(runtime, cwd, patch):
             original = (
                 pending[path]
                 if path in pending
-                else await read_text(runtime, cwd / path, normalize=True)
+                else await _read_text(runtime, cwd / path, normalize=True)
             )
             if original is None:
                 raise ValueError(f"file was already deleted: {path}")
@@ -222,9 +263,7 @@ async def _read_lines(runtime, target, args):
     # directory listing or windowed `sed` only when `read()` reports a directory
     # or exceeds the 16 MiB bound.
     try:
-        data = await runtime.read(target, max_bytes=MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            raise ValueError("read stream exceeded its byte limit")
+        data = await runtime.read(target, max_bytes=MAX_FILE_BYTES)
     except Exception as error:
         msg = str(error).lower()
         if "directory" in msg:
@@ -259,21 +298,12 @@ async def _read_lines(runtime, target, args):
                 target,
                 str(budget),
             )
-            lines = (
-                selected.replace("\r\n", "\n")
-                .replace("\r", "\n")
-                .splitlines(keepends=True)
-            )
+            lines = _norm_newlines(selected).splitlines(keepends=True)
             return _numbered(lines, args, offset - 1)
         else:
             raise
     else:
-        lines = (
-            data.decode(errors="replace")
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-            .splitlines(keepends=True)
-        )
+        lines = _norm_newlines(data.decode(errors="replace")).splitlines(keepends=True)
     start = max(0, offset - 1 if offset > 0 else len(lines) + offset)
     return _numbered(lines[start : start + args["limit"]], args, start)
 
@@ -300,7 +330,7 @@ async def file_tool(runtime: Runtime, operation: str, args: dict, cwd: str):
             await runtime.write(target, data)
         result = f"Wrote {len(data)} bytes to {path}"
     elif operation == "edit":
-        original = await read_text(runtime, target)
+        original = await _read_text(runtime, target)
         crlf = "\r\n" in original and "\n" not in original.replace("\r\n", "")
         content = original.replace("\r\n", "\n") if crlf else original
         count = content.count(args["old"])
