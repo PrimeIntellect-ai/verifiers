@@ -1553,9 +1553,11 @@ class Rollout:
             try:
                 await rejoin([backend, *vms.values()])
             except SandboxError as e:
-                # A VM off the network fails every later tool call: end the rollout
-                # with the reason rather than let its harness fail on them.
+                # A VM off the network fails every later tool call: end the segment
+                # with the reason (`abort`), and seal the session (`release`) so a
+                # request the snapshot parked never writes the trace after it.
                 self._session.abort(e)
+                self._session.release()
                 raise
             return results
 
