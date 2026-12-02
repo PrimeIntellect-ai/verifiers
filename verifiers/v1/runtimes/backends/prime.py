@@ -56,6 +56,8 @@ _snapshot_slots: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
 _DEAD_STATUSES = ("ERROR", "TERMINATED", "TIMEOUT")
+_NOT_PAUSED = ("RUNNING", "GONE", *_DEAD_STATUSES)
+"""Statuses of a box that needs no resume; `GONE` is a 404."""
 _PAUSE_SETTLE_SECONDS = 120
 """How long a pause or a resume gets to take effect. With 10,000 boxes paused together
 (2026-11-23), the platform paused them in about 28 s at the median."""
@@ -397,10 +399,13 @@ class PrimeBackend(RuntimeBackend):
                         snapshots = [Snapshot(id=ids[m.info.id]) for m in members]
                 except BaseException:
                     # The platform may have accepted a pause whose answer was lost:
-                    # each member must run again. One that runs, died or is gone is
-                    # left as it is, so a dead box costs no resume retries.
+                    # each member must run again. A network pause freezes its members
+                    # seconds after it is accepted, so only its checkpoint shows it.
                     with contextlib.suppress(Exception):
-                        if await self._any_paused(members):
+                        if (
+                            network is not None
+                            or (await self._statuses([self]))[0] not in _NOT_PAUSED
+                        ):
                             await self._resume(peers, resume)
                     raise
                 # Kept whatever comes next: a pause that was not seen to finish can
@@ -446,19 +451,19 @@ class PrimeBackend(RuntimeBackend):
                 )
             await asyncio.sleep(1)
 
-    async def _any_paused(self, members: list[PrimeBackend]) -> bool:
-        """Whether a member may be paused. A lookup that fails otherwise than with a
-        404 (a 429) may hide a pause."""
-        for member in members:
+    async def _statuses(self, members: list[PrimeBackend]) -> list[str]:
+        """Each member's status: `GONE` for a 404, `UNKNOWN` for another failed
+        lookup."""
+
+        async def status(member: PrimeBackend) -> str:
             try:
-                status = (await self._client.get(member.info.id)).status
+                return (await self._client.get(member.info.id)).status
             except Exception as e:  # noqa: BLE001 - decides only the resume
                 if "HTTP 404" in str(e) or "not found" in str(e).lower():
-                    continue
-                return True
-            if status not in ("RUNNING", *_DEAD_STATUSES):
-                return True
-        return False
+                    return "GONE"
+                return "UNKNOWN"
+
+        return list(await asyncio.gather(*(status(member) for member in members)))
 
     @asynccontextmanager
     async def snapshot_pace(self, vms: int = 1) -> AsyncIterator[None]:
@@ -489,22 +494,34 @@ class PrimeBackend(RuntimeBackend):
         delay = 1.0
         while True:
             try:
+                if peers and network_checkpoint is None:
+                    # The pause's answer was lost: it is the newest, if any.
+                    assert self.lan is not None
+                    latest = await self._client.list_lan_network_checkpoints(
+                        self.lan[0]
+                    )
+                    if not latest:
+                        return
+                    network_checkpoint = latest[0].id
+                    if latest[0].status == "PENDING":
+                        # Its members may still freeze: resume them after.
+                        await self._wait_network_pause(self.lan[0], network_checkpoint)
                 # An earlier request may have taken effect after it was given up on.
-                statuses = await asyncio.gather(
-                    *(self._client.get(member.info.id) for member in members)
-                )
-                if all(status.status == "RUNNING" for status in statuses):
+                # A member that died or is gone is left as it is.
+                statuses = await self._statuses(members)
+                if "UNKNOWN" in statuses:
+                    raise SandboxError("a member's status lookup failed")
+                paused = [
+                    member
+                    for member, status in zip(members, statuses)
+                    if status not in _NOT_PAUSED
+                ]
+                if not paused:
                     return
                 if not peers:
                     await self._client.resume(self.info.id)
                 else:
-                    assert self.lan is not None
-                    if network_checkpoint is None:
-                        # The pause's answer was lost: it is the newest.
-                        latest = await self._client.list_lan_network_checkpoints(
-                            self.lan[0]
-                        )
-                        network_checkpoint = latest[0].id
+                    assert self.lan is not None and network_checkpoint is not None
                     await self._client.resume_lan_network(
                         self.lan[0], network_checkpoint
                     )
@@ -513,7 +530,7 @@ class PrimeBackend(RuntimeBackend):
                         self._client.wait_for_resume(
                             member.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
                         )
-                        for member in members
+                        for member in paused
                     )
                 )
                 return

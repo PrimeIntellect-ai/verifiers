@@ -108,6 +108,47 @@ async def test_a_lost_network_pause_resumes_the_newest_network_checkpoint(
     assert box._awake.is_set() and vm._awake.is_set()
 
 
+async def test_a_lost_network_pause_that_freezes_later_is_resumed(monkeypatch):
+    """The platform freezes the members seconds after it accepts a network pause:
+    they still run when its lost answer is noticed."""
+
+    class Late(Network):
+        async def pause_lan_network(self, network):
+            self.calls.append("pause")
+            raise RuntimeError("connection lost")
+
+        async def list_lan_network_checkpoints(self, network):
+            return [self.checkpoint("PENDING", id="n-latest")]
+
+        async def get_lan_network_checkpoint(self, network, checkpoint_id):
+            self.running = {"a": False, "b": False}
+            self.calls.append("FROZEN")
+            return self.checkpoint("FROZEN", id=checkpoint_id)
+
+    client = Late()
+    box, vm = members(monkeypatch, client)
+    with pytest.raises(SandboxError, match="connection lost"):
+        await box.snapshot_network([vm])
+    assert client.calls == ["pause", "FROZEN", "resume:n-latest"]
+    assert all(client.running.values())
+
+
+async def test_a_gone_member_does_not_block_the_others_resume(monkeypatch):
+    class Gone(Network):
+        async def get(self, sandbox_id):
+            if sandbox_id == "b":
+                raise RuntimeError("HTTP 404: sandbox not found")
+            return await super().get(sandbox_id)
+
+        async def wait_for_resume(self, sandbox_id, timeout_seconds):
+            self.calls.append(f"wait:{sandbox_id}")
+
+    client = Gone()
+    box, vm = members(monkeypatch, client)
+    await box.snapshot_network([vm])
+    assert client.calls == ["pause", "FROZEN", "resume:n1", "wait:a"]
+
+
 async def test_a_cancelled_network_snapshot_still_resumes_and_keeps_its_parts(
     monkeypatch,
 ):
