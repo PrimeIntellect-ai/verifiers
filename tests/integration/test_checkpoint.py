@@ -265,11 +265,11 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
     assert trace.has_restored and trace.attempt == 2
     assert sum(node.parent is None for node in trace.nodes) == 1
     # The owner holds the snapshot: no rollout deleted it.
-    (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
-    assert snapshot_id == restore_entry(point)["id"]
+    (snapshot,) = [c.snapshot for c in trace.checkpoints if c.pinned]
+    assert snapshot.id == restore_entry(point)["id"]
     async with AsyncSandboxClient() as client:
-        assert (await client.get_checkpoint(snapshot_id)).state == "DURABLE"
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        assert (await client.get_checkpoint(snapshot.id)).state == "DURABLE"
+    assert await PrimeBackend.discard([snapshot]) == [snapshot.id]
     await assert_no_leaks(taken)
 
 
@@ -294,8 +294,8 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     )
 
     slot, point = await saved_rollout(config, ctx)
-    snapshot = restore_entry(point)["snapshot"]
-    snapshot_id, snapshot["id"] = snapshot["id"], "no-such-checkpoint"
+    saved_snapshot = Snapshot.model_validate(restore_entry(point)["snapshot"])
+    restore_entry(point)["snapshot"]["id"] = "no-such-checkpoint"
 
     second = load_environment(config.env)
     (task,) = list(second.taskset)
@@ -308,9 +308,13 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     assert trace.attempt == 3
 
     async with AsyncSandboxClient() as client, asyncio.timeout(300):
-        while (await client.get_checkpoint(snapshot_id)).state != "DURABLE":
-            await asyncio.sleep(2)
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+        for snap_id in [
+            saved_snapshot.id,
+            *(p.id for p in saved_snapshot.peers.values()),
+        ]:
+            while (await client.get_checkpoint(snap_id)).state != "DURABLE":
+                await asyncio.sleep(2)
+    assert await PrimeBackend.discard([saved_snapshot]) == [saved_snapshot.id]
     await assert_no_leaks(taken)
 
 
@@ -355,8 +359,8 @@ async def test_another_owner_continues_running_sub_agents(
         assert [turn for turn in turns if turn >= saved], name
     # The coordinator and each sub-agent started once: three conversations.
     assert sum(node.parent is None for node in trace.nodes) == 3
-    (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
+    (snapshot,) = [c.snapshot for c in trace.checkpoints if c.pinned]
+    assert await PrimeBackend.discard([snapshot]) == [snapshot.id]
     await assert_no_leaks(taken)
 
 
@@ -426,7 +430,9 @@ async def test_every_saved_turn_continues_to_the_same_result(
         assert trace.reward == 1.0
         assert sum(node.parent is None for node in trace.nodes) == 1
         assert messages(trace) == messages(reference)
-    snapshots = [Snapshot(id=restore_entry(point)["id"]) for point in points]
+    snapshots = [
+        Snapshot.model_validate(restore_entry(point)["snapshot"]) for point in points
+    ]
     assert sorted(await PrimeBackend.discard(snapshots)) == sorted(
         snapshot.id for snapshot in snapshots
     )
@@ -528,7 +534,7 @@ async def test_held_save_inside_rlm_cell(
             before = taken.copy()
             (point,) = await save_all(hold=True)
             entry = restore_entry(point)
-            owned.append(Snapshot(id=entry["id"]))
+            owned.append(Snapshot.model_validate(entry["snapshot"]))
             assert entry["pinned"] and entry["id"] == recent[-1].id
             assert taken == before
             if already_owned:
@@ -537,15 +543,21 @@ async def test_held_save_inside_rlm_cell(
                 release_all()
                 (point,) = await save_all(hold=True)
                 entry = restore_entry(point)
-                owned.append(Snapshot(id=entry["id"]))
-                assert entry["pinned"] and taken == [*before, entry["id"]]
+                second_snap = Snapshot.model_validate(entry["snapshot"])
+                owned.append(second_snap)
+                expected_new = [
+                    second_snap.id,
+                    *(p.id for p in second_snap.peers.values()),
+                ]
+                assert entry["pinned"] and set(taken) == {*before, *expected_new}
                 assert entry["id"] != recent[-1].id
                 async with AsyncSandboxClient() as client:
                     # A save returns before the upload; it becomes durable after.
-                    durable = await client.wait_for_checkpoint(
-                        entry["id"], timeout_seconds=600
-                    )
-                    assert durable.state == "DURABLE"
+                    for snap_id in expected_new:
+                        durable = await client.wait_for_checkpoint(
+                            snap_id, timeout_seconds=600
+                        )
+                        assert durable.state == "DURABLE"
 
         second = load_environment(config.env)
         (task,) = list(second.taskset)

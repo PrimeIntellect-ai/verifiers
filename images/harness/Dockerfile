@@ -102,11 +102,13 @@ RUN uv pip install --system --no-cache "mini-swe-agent==${VERSION}" "litellm[pro
 
 FROM base AS openclaw
 ARG VERSION=2026.11.5
-RUN dir="/var/tmp/vf-openclaw-${VERSION}" \
- && npm install --prefix "$dir" --no-audit --no-fund --omit=dev "openclaw@${VERSION}" \
- && file=$(find "$dir/node_modules/openclaw/dist" -type f -name 'session-accessor.sqlite-transcript-store-*.mjs') \
- && [ -n "$file" ] \
- && node - "$file" <<'NODE'
+RUN <<'SH'
+set -eu
+dir="/var/tmp/vf-openclaw-${VERSION}"
+npm install --prefix "$dir" --no-audit --no-fund --omit=dev "openclaw@${VERSION}"
+file=$(find "$dir/node_modules/openclaw/dist" -type f -name 'session-accessor.sqlite-transcript-store-*.mjs')
+[ -n "$file" ]
+node - "$file" <<'NODE'
 const fs = require("node:fs");
 const file = process.argv[2];
 const source = fs.readFileSync(file, "utf8");
@@ -126,9 +128,10 @@ if (!patches.every(([, after]) => patched.includes(after))) {
 }
 fs.writeFileSync(file, patched);
 NODE
- && touch "$dir/.ready" \
- && npm cache clean --force \
- && chmod -R a+rX "$dir"
+touch "$dir/.ready"
+npm cache clean --force
+chmod -R a+rX "$dir"
+SH
 
 FROM base AS opencode
 ARG VERSION=2.3.2
