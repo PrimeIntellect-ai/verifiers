@@ -408,15 +408,26 @@ def min_new_input_tokens(calls: Iterable[ModelCall]) -> Iterator[tuple[ModelCall
         prev_total = call.usage.total_tokens
 
 
+WORKSPACE = "workspace"
+"""The key of the box's own snapshot in `Checkpoint.snapshots`."""
+
+
+def tool_snapshot_key(server: str) -> str:
+    """The key of a tool server VM's snapshot in `Checkpoint.snapshots`."""
+    return f"tool:{server}"
+
+
 class Checkpoint(BaseModel):
-    """A snapshot of the rollout's running box, memory included: the box holds the
-    effects of `node`'s conversation and still runs the harness program. A retry
-    restores it (`Trace.rewind`) into a new box that continues every process."""
+    """Snapshots of the rollout's running VMs, memory included, taken in one stop: the
+    box holds the effects of `node`'s conversation and still runs the harness program.
+    A retry restores it (`Trace.rewind`) into new VMs that continue every process."""
 
     id: str
-    """The snapshot's id."""
-    snapshot: Snapshot
-    """The box's snapshot (`RuntimeBackend.snapshot`) a retry continues a new box from."""
+    """The id of the box's snapshot, which names the checkpoint."""
+    snapshots: dict[str, Snapshot]
+    """Each VM's snapshot (`RuntimeBackend.snapshot`), by the VM's role: the box's under
+    `WORKSPACE`, each tool server VM's under `tool_snapshot_key`. A restore needs all
+    of them, and whoever deletes the checkpoint deletes each."""
     node: int | None = None
     """The last committed node when the snapshot was taken; None before the first
     turn. The restored box asks again for whatever was open after it."""
@@ -449,6 +460,29 @@ class Checkpoint(BaseModel):
     deleted: bool = False
     """Whether the snapshot was deleted (by `RolloutCheckpointConfig.keep`, or once the
     run is final): it can no longer be restored."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_snapshot(cls, data: Any) -> Any:
+        # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
+        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
+            data = {**data, "snapshots": {WORKSPACE: data["snapshot"]}}
+            del data["snapshot"]
+        return data
+
+    @property
+    def workspace(self) -> Snapshot:
+        """The box's snapshot."""
+        return self.snapshots[WORKSPACE]
+
+    def tool_snapshots(self) -> dict[str, Snapshot]:
+        """The tool server VMs' snapshots, by server name."""
+        prefix = tool_snapshot_key("")
+        return {
+            key.removeprefix(prefix): snapshot
+            for key, snapshot in self.snapshots.items()
+            if key.startswith(prefix)
+        }
 
 
 def _concat(parts: list[list | np.ndarray], dtype: type[np.generic]) -> np.ndarray:
@@ -1129,7 +1163,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         position = ids.index(checkpoint.id) + 1
         rewound = self.checkpoints[position:]
         del self.checkpoints[position:]
-        dropped = [c.snapshot for c in rewound if not c.pinned]
+        dropped = [s for c in rewound if not c.pinned for s in c.snapshots.values()]
         self.rewards = {}
         self.metrics = {}
         self.dropped = None

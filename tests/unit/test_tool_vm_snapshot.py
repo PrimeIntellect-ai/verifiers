@@ -12,6 +12,7 @@ from verifiers.v1.rollout import Rollout
 from verifiers.v1.runtimes import private_network
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
 from verifiers.v1.runtimes.base import Snapshot
+from verifiers.v1.trace import Checkpoint
 
 
 class VM:
@@ -39,7 +40,7 @@ def make_rollout(box: VM, vms: dict[str, VM]) -> Rollout:
     return run
 
 
-async def test_snapshot_carries_the_tool_vms_and_leaves_only_it_to_free(monkeypatch):
+async def test_snapshot_names_each_vm_and_leaves_every_part_to_the_box(monkeypatch):
     rejoined: list = []
 
     async def rejoin(backends):
@@ -47,11 +48,32 @@ async def test_snapshot_carries_the_tool_vms_and_leaves_only_it_to_free(monkeypa
 
     monkeypatch.setattr(rollout_module, "rejoin", rejoin)
     box, tool = VM("s-box"), VM("s-tool")
-    taken: list[Snapshot] = []
-    snapshot = await make_rollout(box, {"t": tool})._snapshot(taken.append)
-    assert snapshot.peers == {"t": Snapshot(id="s-tool")}
-    assert taken == [snapshot] and box.stray_snapshots == [snapshot]
-    assert tool.stray_snapshots == [] and rejoined == [[box, tool]]
+    taken: list[dict[str, Snapshot]] = []
+    snapshots = await make_rollout(box, {"t": tool})._snapshot(taken.append)
+    assert snapshots == {
+        "workspace": Snapshot(id="s-box"),
+        "tool:t": Snapshot(id="s-tool"),
+    }
+    assert taken == [snapshots] and rejoined == [[box, tool]]
+    # Until they are durable, the box's teardown frees both.
+    assert (
+        box.stray_snapshots == list(snapshots.values()) and tool.stray_snapshots == []
+    )
+
+
+def test_a_checkpoint_from_before_snapshots_loads_as_the_box_alone():
+    checkpoint = Checkpoint.model_validate({"id": "s-box", "snapshot": {"id": "s-box"}})
+    assert checkpoint.snapshots == {"workspace": Snapshot(id="s-box")}
+    assert (
+        checkpoint.workspace == Snapshot(id="s-box")
+        and checkpoint.tool_snapshots() == {}
+    )
+    split = Checkpoint(
+        id="s-box",
+        snapshots={"workspace": Snapshot(id="s-box"), "tool:t": Snapshot(id="s-tool")},
+    )
+    assert split.tool_snapshots() == {"t": Snapshot(id="s-tool")}
+    assert Checkpoint.model_validate(split.model_dump()) == split
 
 
 async def test_a_failed_tool_vm_snapshot_is_freed_with_the_box(monkeypatch):

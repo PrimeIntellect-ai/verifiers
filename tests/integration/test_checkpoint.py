@@ -295,7 +295,7 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     )
 
     slot, point = await saved_rollout(config, ctx)
-    snapshot = restore_entry(point)["snapshot"]
+    snapshot = restore_entry(point)["snapshots"]["workspace"]
     snapshot_id, snapshot["id"] = snapshot["id"], "no-such-checkpoint"
 
     second = load_environment(config.env)
@@ -488,8 +488,8 @@ async def test_another_owner_continues_a_tool_server_vm(
     entry = restore_entry(point)
     # The save waited for the second call to finish: box and server agree on it.
     assert entry["session"]["state"]["ticks"] == TICKS[:2]
-    snapshot = Snapshot.model_validate(entry["snapshot"])
-    assert list(snapshot.peers) == ["ticker"]
+    snapshots = [Snapshot.model_validate(s) for s in entry["snapshots"].values()]
+    assert list(entry["snapshots"]) == ["workspace", "tool:ticker"]
     point = pickle.loads(pickle.dumps(point))
 
     second = load_environment(config.env)
@@ -502,8 +502,8 @@ async def test_another_owner_continues_a_tool_server_vm(
     assert sum(node.parent is None for node in trace.nodes) == 1
     assert trace.state.ticks == TICKS
     assert trace.reward == 1.0
-    # The owner deletes the box's snapshot and its server's together.
-    assert await PrimeBackend.discard([snapshot]) == [snapshot.id]
+    # The owner deletes the box's snapshot and its server's.
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
     await assert_no_leaks(taken)
 
 

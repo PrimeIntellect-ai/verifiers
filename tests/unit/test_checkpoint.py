@@ -68,7 +68,7 @@ def test_rewind_restores_info_with_state():
     trace = make_trace()
     checkpoint = Checkpoint(
         id="ck",
-        snapshot=vf.Snapshot(id="ck"),
+        snapshots={"workspace": vf.Snapshot(id="ck")},
         node=1,
         session=held(trace, info={"setup": "nonce"}),
     )
@@ -80,7 +80,9 @@ def test_rewind_restores_info_with_state():
 
 def test_rewind_keeps_the_dropped_turns_calls():
     trace = make_trace()
-    checkpoint = Checkpoint(id="ck", snapshot=vf.Snapshot(id="ck"), node=0)
+    checkpoint = Checkpoint(
+        id="ck", snapshots={"workspace": vf.Snapshot(id="ck")}, node=0
+    )
     trace.checkpoints.append(checkpoint)
     trace.rewind(checkpoint)
     assert len(trace.nodes) == 1
@@ -91,7 +93,10 @@ def test_rewind_drops_the_rewrite_records_of_the_turns_it_cuts():
     trace = make_trace()
     trace.request_rewrites.append(InterceptRecord(handler="before"))
     checkpoint = Checkpoint(
-        id="ck1", snapshot=vf.Snapshot(id="ck1"), node=1, session=held(trace)
+        id="ck1",
+        snapshots={"workspace": vf.Snapshot(id="ck1")},
+        node=1,
+        session=held(trace),
     )
     trace.checkpoints.append(checkpoint)
     trace.request_rewrites.append(InterceptRecord(handler="after"))
@@ -103,9 +108,15 @@ def test_rewind_drops_the_rewrite_records_of_the_turns_it_cuts():
 
 def test_rewind_drops_the_later_checkpoints_at_the_same_node():
     trace = make_trace()
-    older = Checkpoint(id="older", node=1, snapshot=vf.Snapshot(id="older"))
-    target = Checkpoint(id="target", node=1, snapshot=vf.Snapshot(id="target"))
-    later = Checkpoint(id="later", node=1, snapshot=vf.Snapshot(id="later"))
+    older = Checkpoint(
+        id="older", node=1, snapshots={"workspace": vf.Snapshot(id="older")}
+    )
+    target = Checkpoint(
+        id="target", node=1, snapshots={"workspace": vf.Snapshot(id="target")}
+    )
+    later = Checkpoint(
+        id="later", node=1, snapshots={"workspace": vf.Snapshot(id="later")}
+    )
     trace.checkpoints.extend([older, target, later])
     assert trace.rewind(target) == [vf.Snapshot(id="later")]
     assert [c.id for c in trace.checkpoints] == ["older", "target"]
@@ -127,7 +138,7 @@ def test_agent_time_splits_off_the_checkpoint_hold():
     trace.checkpoints += [
         Checkpoint(
             id="old",
-            snapshot=vf.Snapshot(id="old"),
+            snapshots={"workspace": vf.Snapshot(id="old")},
             time=TimeSpan(start=87.0),
             captured=88.0,
             held=3.0,
@@ -135,7 +146,7 @@ def test_agent_time_splits_off_the_checkpoint_hold():
         # Named at 105.8, while the box was held from 105.5 until it ran again at 107.
         Checkpoint(
             id="new",
-            snapshot=vf.Snapshot(id="new"),
+            snapshots={"workspace": vf.Snapshot(id="new")},
             time=TimeSpan(start=105.5),
             captured=105.8,
             held=1.5,
@@ -314,7 +325,7 @@ async def test_a_failed_upload_leaves_the_owners_snapshot_to_the_owner():
     backend.fail = True
     saved = await run.save(hold=True)
     assert saved is not None
-    snapshot = restore_entry(saved)["snapshot"]
+    snapshot = restore_entry(saved)["snapshots"]["workspace"]
     run.release()
     backend.durable.set()
     await run._settle_checkpoints(wait=False)
@@ -447,7 +458,7 @@ def durable(*ids: str, deleted: tuple[str, ...] = ()) -> list[Checkpoint]:
     return [
         Checkpoint(
             id=i,
-            snapshot=vf.Snapshot(id=i),
+            snapshots={"workspace": vf.Snapshot(id=i)},
             time=TimeSpan(start=1.0, end=2.0),
             deleted=i in deleted,
         )
@@ -464,7 +475,7 @@ def test_keep_policies():
     # Deleted and not yet durable snapshots are never kept.
     pending = [
         *durable("a", "b", deleted=("a",)),
-        Checkpoint(id="c", snapshot=vf.Snapshot(id="c")),
+        Checkpoint(id="c", snapshots={"workspace": vf.Snapshot(id="c")}),
     ]
     assert kept(pending, 1) == {"b"}
 
@@ -565,7 +576,7 @@ async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     assert session.flowing.is_set()
     # The stop killed the box's connections: its relay opens new ones.
     assert run._relay.rerouted == ["https://tunnel.example"]
-    assert checkpoint.snapshot == vf.Snapshot(id="ck1")
+    assert checkpoint.workspace == vf.Snapshot(id="ck1")
     assert checkpoint.node == len(run.trace.nodes) - 1
     assert checkpoint.session is not None
     assert checkpoint.session["live"] == {
@@ -619,7 +630,7 @@ async def test_save_returns_a_trace_another_process_can_continue():
     run.trace.request_rewrites.append(InterceptRecord(handler="after"))
     saved = pickle.loads(pickle.dumps(restorable(run.trace, checkpoint)))
     assert saved["id"] == run.trace.id
-    assert restore_entry(saved)["snapshot"] == {"id": "ck1"}
+    assert restore_entry(saved)["snapshots"] == {"workspace": {"id": "ck1"}}
     task = vf.Task(vf.TaskData(idx=0, prompt="q"))
     trace, restored = open_restore(saved, task)
     assert trace.id == run.trace.id and trace.num_turns == run.trace.num_turns
@@ -1109,7 +1120,7 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
     trace = make_trace()
     ckpt = Checkpoint(
         id="ck1",
-        snapshot=vf.Snapshot(id="ck1"),
+        snapshots={"workspace": vf.Snapshot(id="ck1")},
         node=1,
         time=TimeSpan(start=1.0, end=2.0),
         session={

@@ -50,7 +50,15 @@ from verifiers.v1.session import (
 )
 from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
-from verifiers.v1.trace import AgentInfo, Checkpoint, TimeSpan, Trace, TraceTask
+from verifiers.v1.trace import (
+    WORKSPACE,
+    AgentInfo,
+    Checkpoint,
+    TimeSpan,
+    Trace,
+    TraceTask,
+    tool_snapshot_key,
+)
 from verifiers.v1.types import Messages, Request, Response, SystemMessage, UserMessage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import collect
@@ -392,7 +400,7 @@ class Rollout:
                 # box an earlier attempt or process left behind.
                 name = f"{self.trace.id}-{uuid.uuid4().hex[:8]}"
                 config = backend_cls(config).restore_config(
-                    config, self._restore.snapshot
+                    config, self._restore.workspace
                 )
             self.runtime = make_backend(config, name=name).bind()
         elif (
@@ -457,15 +465,15 @@ class Rollout:
                 )
                 if self._restore is not None:
                     # Each continues its snapshot from the box's stop, still serving.
-                    peers = self._restore.snapshot.peers
-                    if set(peers) != set(vms):
+                    saved = self._restore.tool_snapshots()
+                    if set(saved) != set(vms):
                         raise SandboxError(
                             "the rollout cannot continue from its memory snapshot: "
-                            f"it holds tool server VMs {sorted(peers)}, the task "
+                            f"it holds tool server VMs {sorted(saved)}, the task "
                             f"runs {sorted(vms)}"
                         )
                     vms = {
-                        name: backend_cls(config).restore_config(config, peers[name])
+                        name: backend_cls(config).restore_config(config, saved[name])
                         for name, config in vms.items()
                     }
                 self.deployment = runtime.backend.deploy(
@@ -1209,18 +1217,22 @@ class Rollout:
     def disown(self, saved: dict[str, Any]) -> None:
         """Give back a `save` whose owner never got it: the rollout goes on, and its
         teardown deletes the snapshot."""
-        snapshot_id = restore_entry(saved)["snapshot"]["id"]
+        saved_checkpoint = Checkpoint.model_validate(restore_entry(saved))
         found = False
         for checkpoint in self.trace.checkpoints:
-            if checkpoint.snapshot.id == snapshot_id:
+            if checkpoint.id == saved_checkpoint.id:
                 checkpoint.pinned = False
                 found = True
         if not found and self.runtime is not None:
             # Its durable wait failed and dropped it: the box's teardown frees it.
             stray = self.runtime.backend.stray_snapshots
-            if all(snapshot.id != snapshot_id for snapshot in stray):
-                stray.append(Snapshot.model_validate(restore_entry(saved)["snapshot"]))
-        self._release_hold(snapshot_id)
+            held = {snapshot.id for snapshot in stray}
+            stray.extend(
+                snapshot
+                for snapshot in saved_checkpoint.snapshots.values()
+                if snapshot.id not in held
+            )
+        self._release_hold(saved_checkpoint.id)
 
     def _release_hold(self, hold_id: str | None) -> None:
         if hold_id is not None and self._hold_id == hold_id:
@@ -1332,15 +1344,15 @@ class Rollout:
                     }
                 started = time.time()
 
-                def on_taken(snapshot: Snapshot) -> None:
+                def on_taken(snapshots: dict[str, Snapshot]) -> None:
                     nonlocal checkpoint
                     self._last_capture = loop.time()
                     checkpoint = Checkpoint(
-                        id=snapshot.id,
+                        id=snapshots[WORKSPACE].id,
                         node=node,
                         session=data,
                         agent_time=self._agent_time_spent + self._segment_agent_time(),
-                        snapshot=snapshot,
+                        snapshots=snapshots,
                         time=TimeSpan(start=started),
                         captured=time.time(),
                         pinned=pinned,
@@ -1350,7 +1362,7 @@ class Rollout:
                         taken.set_result(checkpoint)
 
                 try:
-                    snapshot = await self._snapshot(on_taken)
+                    snapshots = await self._snapshot(on_taken)
                 except Exception:
                     logger.warning(
                         "memory snapshot failed (rollout %s)",
@@ -1360,7 +1372,7 @@ class Rollout:
                     self._drop_capture(checkpoint)
                     return None
                 if checkpoint is None:
-                    on_taken(snapshot)
+                    on_taken(snapshots)
                 assert checkpoint is not None
                 if not checkpoint.pinned and (
                     self._harness_session is None
@@ -1426,26 +1438,27 @@ class Rollout:
                     wait.cancel()
         return True
 
-    async def _snapshot(self, taken: Callable[[Snapshot], None]) -> Snapshot:
-        """Snapshot the box, and its tool server VMs in the same stop (`Snapshot.peers`).
-        With tool server VMs, `taken` gets the snapshot once every one is named."""
+    async def _snapshot(
+        self, taken: Callable[[dict[str, Snapshot]], None]
+    ) -> dict[str, Snapshot]:
+        """Snapshot the box, and its tool server VMs in the same stop, by role
+        (`Checkpoint.snapshots`). With tool server VMs, `taken` gets them once every
+        one is named. Every part stays with the box's strays until it is durable."""
         backend = self.runtime.backend
         vms = {
             name: self.deployment.target_backends[name]
             for name in self.deployment.tool_vms
         }
         if not vms:
-            return await backend.snapshot(taken)
+            snapshot = await backend.snapshot(
+                lambda snapshot: taken({WORKSPACE: snapshot})
+            )
+            return {WORKSPACE: snapshot}
         main, *named = await asyncio.gather(
             backend.snapshot(),
             *(vm.snapshot() for vm in vms.values()),
             return_exceptions=True,
         )
-        peers = {
-            name: snapshot
-            for name, snapshot in zip(vms, named)
-            if isinstance(snapshot, Snapshot)
-        }
         # Only the box's teardown frees what nothing restores, a VM's failed
         # snapshots too.
         stray = backend.stray_snapshots
@@ -1458,13 +1471,12 @@ class Rollout:
         failed = [e for e in (main, *named) if isinstance(e, BaseException)]
         if failed:
             raise failed[0]
-        for peer in peers.values():
-            stray.remove(peer)
-        stray.remove(main)
-        snapshot = main.model_copy(update={"peers": peers})
-        stray.append(snapshot)
-        taken(snapshot)
-        return snapshot
+        snapshots = {
+            WORKSPACE: main,
+            **{tool_snapshot_key(name): s for name, s in zip(vms, named)},
+        }
+        taken(snapshots)
+        return snapshots
 
     def _drop_capture(self, checkpoint: Checkpoint | None) -> None:
         """Drop a snapshot that failed after `_take_snapshot` handed it out. No retry
@@ -1479,15 +1491,25 @@ class Rollout:
             self.trace.checkpoints.remove(checkpoint)
         checkpoint.pinned = False
         stray = self.runtime.backend.stray_snapshots
-        if checkpoint.snapshot not in stray:
-            stray.append(checkpoint.snapshot)
+        stray.extend(s for s in checkpoint.snapshots.values() if s not in stray)
 
     async def _make_durable(self, checkpoint: Checkpoint) -> None:
         assert self.runtime is not None
+        backend = self.runtime.backend
+        parts = list(checkpoint.snapshots.values())
         try:
-            checkpoint.bytes = await self.runtime.backend.wait_snapshot(
-                checkpoint.snapshot
+            sizes = await asyncio.gather(
+                *(backend.wait_snapshot(part) for part in parts),
+                return_exceptions=True,
             )
+            if failed := [e for e in sizes if isinstance(e, BaseException)]:
+                # A part that became durable left the strays: it goes back, since
+                # nothing restores a checkpoint with a part missing.
+                backend.stray_snapshots.extend(
+                    p for p in parts if p not in backend.stray_snapshots
+                )
+                raise failed[0]
+            checkpoint.bytes = None if None in sizes else sum(sizes)
         except Exception:
             # Not restorable: no retry may pick it. The backend still holds it as
             # stray and frees it with the box, unless an owner holds it: the owner
@@ -1499,8 +1521,9 @@ class Rollout:
                 exc_info=True,
             )
             if checkpoint.pinned:
-                with contextlib.suppress(ValueError):
-                    self.runtime.backend.stray_snapshots.remove(checkpoint.snapshot)
+                for part in parts:
+                    with contextlib.suppress(ValueError):
+                        backend.stray_snapshots.remove(part)
             with contextlib.suppress(ValueError):
                 self.trace.checkpoints.remove(checkpoint)
         else:
@@ -1518,12 +1541,14 @@ class Rollout:
             keep = kept(self.trace.checkpoints, self._checkpointing.keep)
             drop = [
                 *(
-                    c.snapshot
+                    s
                     for c in self.trace.checkpoints
                     if c.time.end
                     and not c.deleted
                     and not c.pinned
                     and c.id not in keep
+                    for s in c.snapshots.values()
+                    if s.id not in self.deleted_snapshots
                 ),
                 *(
                     s
@@ -1535,10 +1560,13 @@ class Rollout:
                 self.record_deleted(await self.runtime.backend.discard_snapshots(drop))
 
     def record_deleted(self, ids: list[str]) -> None:
-        """Mark the snapshots with these ids deleted."""
+        """Mark the snapshots with these ids deleted, and a checkpoint deleted once all
+        of its snapshots are."""
         self.deleted_snapshots.update(ids)
         for checkpoint in self.trace.checkpoints:
-            if checkpoint.id in self.deleted_snapshots:
+            if all(
+                s.id in self.deleted_snapshots for s in checkpoint.snapshots.values()
+            ):
                 checkpoint.deleted = True
 
     async def _settle_checkpoints(self, *, wait: bool) -> None:
@@ -1612,9 +1640,11 @@ class Rollout:
                         [
                             *self.rewound_snapshots,
                             *(
-                                c.snapshot
+                                s
                                 for c in self.trace.checkpoints
                                 if not c.deleted and not c.pinned
+                                for s in c.snapshots.values()
+                                if s.id not in self.deleted_snapshots
                             ),
                             *self.runtime.backend.stray_snapshots,
                         ]

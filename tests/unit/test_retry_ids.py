@@ -93,7 +93,7 @@ async def test_a_restore_that_leads_nowhere_is_not_picked_again(monkeypatch):
                 self.trace.checkpoints.append(
                     vf.Checkpoint(
                         id="c1",
-                        snapshot=vf.Snapshot(id="c1"),
+                        snapshots={"workspace": vf.Snapshot(id="c1")},
                         time=vf.TimeSpan(start=1.0, end=2.0),
                     )
                 )
