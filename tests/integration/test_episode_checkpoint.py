@@ -28,7 +28,10 @@ from dataclasses import dataclass, field
 
 import pytest
 from conftest import _eval_config
-from test_checkpoint import assert_no_leaks, taken  # noqa: F401 - `taken` is a fixture
+from test_rollout_checkpoint import (  # noqa: F401 - `taken` is a fixture
+    assert_no_leaks,
+    taken,
+)
 from tick_restore import COMMAND, LOG, TURNS
 
 from verifiers.v1.clients import ModelContext

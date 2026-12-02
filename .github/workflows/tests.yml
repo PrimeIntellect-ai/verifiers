@@ -84,10 +84,10 @@ jobs:
           # The checkpoint tests mostly wait on the provider: more workers per job.
           # First, so that `max-parallel` never queues the longest jobs.
           - behavior: Checkpoint Retry
-            tests: tests/integration/test_checkpoint.py -k test_retry_restores_checkpoint
+            tests: tests/integration/test_rollout_checkpoint.py -k test_retry_restores_checkpoint
             workers: 16
           - behavior: Checkpoint Save
-            tests: tests/integration/test_checkpoint.py -k "not test_retry_restores_checkpoint"
+            tests: tests/integration/test_rollout_checkpoint.py -k "not test_retry_restores_checkpoint"
             workers: 16
           - behavior: Episode Checkpoint
             tests: tests/integration/test_episode_checkpoint.py
