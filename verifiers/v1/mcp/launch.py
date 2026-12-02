@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import math
 import secrets
 import shlex
@@ -22,10 +21,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
+from verifiers.v1.interception.relay import write_route
 from verifiers.v1.interception.tunnel import PrimeTunnel
 from verifiers.v1.mcp.server import (
     STATE_ROUTE_PARAM,
     STATE_SIGNATURE_PARAM,
+    STATE_TOKEN,
     STATE_URL_PARAM,
     ServerBase,
     state_signature,
@@ -343,16 +344,9 @@ async def _read_back_port(runtime: Runtime, path: str, deadline: float) -> int:
         await asyncio.sleep(min(1, remaining))
 
 
-def state_channel_path(server: ServerBase) -> str:
-    """Where a server on a VM of its own reads its state channel (`write_state_channel`)."""
-    return f"/tmp/vf-state-channel-{server.server_name}.json"
-
-
-async def write_state_channel(
-    runtime: Runtime, path: str, url: str | None, secret: str
-) -> None:
-    """Point the server that reads `path` at the state channel `url`."""
-    await runtime.write(path, json.dumps({"url": url, "secret": secret}).encode())
+def state_route_path(server: ServerBase) -> str:
+    """Where a server on a VM of its own reads its state channel, as a route config."""
+    return f"/tmp/vf-state-route-{server.server_name}.json"
 
 
 async def serve_in_runtime(
@@ -381,7 +375,9 @@ async def serve_in_runtime(
         "VF_STATE_SECRET": state_secret,
     }
     if state_file is not None:
-        await write_state_channel(runtime, state_file, state_url, state_secret)
+        await write_route(
+            runtime, state_file, state_url or "", {STATE_TOKEN: state_secret}
+        )
         env["VF_STATE_FILE"] = state_file
     if runtime.type == "subprocess":
         # Keep provider temp files in the runtime workdir so cleanup removes them.
@@ -533,8 +529,11 @@ async def _serve(
         if own_vm is not None and server.server_name in (restored or {}):
             # The VM continues a memory snapshot and still runs the server: move it to
             # this rollout's state channel, and keep the URL its harness already holds.
-            await write_state_channel(
-                runtime, state_channel_path(server), state_url, state_secret
+            await write_route(
+                runtime,
+                state_route_path(server),
+                state_url or "",
+                {STATE_TOKEN: state_secret},
             )
             yield _ServedServer(restored[server.server_name], runtime)
             return
@@ -545,7 +544,7 @@ async def _serve(
             listen_all=host is not None,
             state_url=state_url,
             state_secret=state_secret,
-            state_file=state_channel_path(server) if own_vm is not None else None,
+            state_file=state_route_path(server) if own_vm is not None else None,
         )
         if host is not None:
             yield _ServedServer(f"http://{host}:{port}/mcp", runtime)

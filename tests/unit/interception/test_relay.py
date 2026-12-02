@@ -20,7 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from verifiers.v1.interception.relay import RELAY_SOURCE, relay_config
+from verifiers.v1.errors import RelayError
+from verifiers.v1.interception.relay import (
+    RELAY_SOURCE,
+    read_route,
+    route_config,
+    write_route,
+)
 from verifiers.v1.interception.server import SERVER_HEADER
 
 TIMEOUT = 5
@@ -148,7 +154,7 @@ class Relay:
         self.port = int(wait_for(lambda: ready.exists() and ready.read_text()))
 
     def write(self, upstream: str, tokens: dict[str, str]) -> None:
-        self.config.write_bytes(relay_config(upstream, tokens))
+        self.config.write_bytes(route_config(upstream, tokens))
 
     def reload(self, upstream: str, tokens: dict[str, str]) -> None:
         self.write(upstream, tokens)
@@ -651,3 +657,46 @@ def test_server_keepalive_events_are_not_response_data():
     # did not come yet: real Responses events have the keepalives' names.
     assert scanned(first[:12]).data
     assert scanned(b"event: response.created\n").data
+
+
+class LocalRuntime:
+    """Writes and runs on this machine, as a box's runtime would in the box."""
+
+    async def write(self, path, data):
+        Path(path).write_bytes(data)
+
+    async def run(self, argv, env):
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+        return SimpleNamespace(
+            exit_code=process.returncode, stdout=stdout.decode(), stderr=stderr.decode()
+        )
+
+
+async def test_a_moved_route_reads_back_whole_and_runs_its_reload(tmp_path):
+    path = str(tmp_path / "route.json")
+    reloaded = tmp_path / "reloaded"
+    await write_route(LocalRuntime(), path, "https://old/base", {"state": "s1"})
+    assert read_route(path) == ("https://old/base", {"state": "s1"})
+    await write_route(
+        LocalRuntime(),
+        path,
+        "https://new/base",
+        {"state": "s2"},
+        then=f"touch {reloaded}",
+    )
+    assert read_route(path) == ("https://new/base", {"state": "s2"})
+    assert reloaded.exists() and not Path(f"{path}.next").exists()
+
+
+async def test_a_route_whose_reload_fails_raises(tmp_path):
+    with pytest.raises(RelayError, match="did not move"):
+        await write_route(
+            LocalRuntime(),
+            str(tmp_path / "route.json"),
+            "https://new/base",
+            {},
+            then="false",
+        )

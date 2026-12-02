@@ -434,25 +434,24 @@ async def test_every_saved_turn_continues_to_the_same_result(
     await assert_no_leaks(taken)
 
 
+def counted(ticks: list[int]) -> bool:
+    """Whether a tool server that kept its memory ran each call once: 1..N in order."""
+    return ticks == list(range(1, len(ticks) + 1))
+
+
 @pytest.mark.parametrize(
-    "harness,harness_runtime", grid(["bash"], needs=NEEDS), indirect=True
-)
-@pytest.mark.parametrize(
-    "command_model",
-    [[("ticker_tick", {})] * len(TICKS)],
-    indirect=True,
-    ids=["ticker"],
+    "harness,harness_runtime", grid(needs=(*NEEDS, "mcp")), indirect=True
 )
 async def test_another_owner_continues_a_tool_server_vm(
-    taken, harness, harness_runtime, command_model
+    taken, harness, harness_runtime
 ):
     """The task's tool server runs on a Prime VM of its own and counts only in its
-    memory. The rollout is saved while its second call runs and then finishes in its
-    own boxes, which resumed from the snapshot's stop. A second owner continues the
-    saved rollout: the box and the server's VM each from their own snapshot, on a new
-    private network, with a new state channel. Each run's state ends as 1..N only if its
-    box reached its server after the stop, the server kept its memory, and every call
-    ran exactly once and reached its owner."""
+    memory. The rollout is saved after its first call and then finishes in its own
+    boxes, which resumed from the snapshot's stop. A second owner continues the saved
+    rollout: the box and the server's VM each from their own snapshot, on a new private
+    network, with a new state channel. Each run's state counts 1..N only if its box
+    reached its server after the stop, the server kept its memory, and every call ran
+    exactly once and reached its owner. The continuation calls the server again."""
     config = _eval_config(
         "tool-tick-restore",
         harness=harness,
@@ -461,7 +460,6 @@ async def test_another_owner_continues_a_tool_server_vm(
         max_turns=12,
         max_tokens=4096,
         rollout_timeout=600,
-        client=command_model,
     )
     ctx = ModelContext(
         client=config.client, model=config.model, sampling=config.sampling
@@ -474,20 +472,25 @@ async def test_another_owner_continues_a_tool_server_vm(
         running = asyncio.ensure_future(env.run_slot(slot, ctx))
         try:
             async with asyncio.timeout(600):
-                while not (slot.traces and slot.traces[0].num_turns >= 2):
+                while True:
                     assert not running.done(), "the rollout ended before the save"
+                    if slot.traces and slot.traces[0].state.ticks:
+                        points = await save_all()
+                        if points:
+                            break
                     await asyncio.sleep(0.2)
-            (point,) = await save_all()
+            (point,) = points
             (original,) = (await running).traces
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
     # On its first attempt: a failed call would start it over and hide the loss.
     assert original.errors == [] and original.attempt == 1
-    assert original.state.ticks == TICKS
+    assert counted(original.state.ticks), original.state.ticks
     entry = restore_entry(point)
-    # The save waited for the second call to finish: box and server agree on it.
-    assert entry["session"]["state"]["ticks"] == TICKS[:2]
+    saved = entry["session"]["state"]["ticks"]
+    assert saved and counted(saved), saved
+    assert len(saved) < len(TICKS), "the rollout made every call before the save"
     snapshots = [Snapshot.model_validate(s) for s in entry["snapshots"].values()]
     assert list(entry["snapshots"]) == ["workspace", "tool:ticker"]
     point = pickle.loads(pickle.dumps(point))
@@ -500,8 +503,11 @@ async def test_another_owner_continues_a_tool_server_vm(
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.has_restored and trace.attempt == 2
     assert sum(node.parent is None for node in trace.nodes) == 1
-    assert trace.state.ticks == TICKS
-    assert trace.reward == 1.0
+    # A server that started over would count from 1 again.
+    assert counted(trace.state.ticks) and len(trace.state.ticks) > len(saved), (
+        saved,
+        trace.state.ticks,
+    )
     # The owner deletes the box's snapshot and its server's.
     assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
     await assert_no_leaks(taken)

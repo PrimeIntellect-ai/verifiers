@@ -31,10 +31,39 @@ RELAY_START_SECONDS = 60
 """How long a launched relay gets to accept connections."""
 
 
-def relay_config(upstream: str, tokens: dict[str, str]) -> bytes:
-    """A relay's config file: the upstream base URL, and the harness's tokens mapped to
-    the upstream's."""
+def route_config(upstream: str, tokens: dict[str, str]) -> bytes:
+    """Where a process in a VM reaches the host: the upstream base URL, and named
+    tokens for it. A relay maps the harness's tokens to the upstream's."""
     return json.dumps({"upstream": upstream, "tokens": tokens}).encode()
+
+
+def read_route(path: str) -> tuple[str, dict[str, str]]:
+    """The upstream and tokens of a route config (`route_config`)."""
+    with open(path) as f:
+        route = json.load(f)
+    return route["upstream"], route["tokens"]
+
+
+async def write_route(
+    runtime: Runtime,
+    path: str,
+    upstream: str,
+    tokens: dict[str, str],
+    *,
+    then: str = "",
+) -> None:
+    """Move whatever in `runtime` reads the route config at `path` to `upstream`, as
+    after the host moved: a relay, or a tool server that reads it on each call. Written
+    whole, then moved, so a reader never sees a partial config; `then` runs after the
+    move in the same call (a relay's reload)."""
+    staged = f"{path}.next"
+    await runtime.write(staged, route_config(upstream, tokens))
+    move = f"mv {shlex.quote(staged)} {shlex.quote(path)}"
+    result = await runtime.run(["sh", "-c", f"{move} && {then}" if then else move], {})
+    if result.exit_code:
+        raise RelayError(
+            f"the route at {path} did not move: {result.stderr.strip()[-500:]}"
+        )
 
 
 class Relay:
@@ -89,7 +118,7 @@ class Relay:
         ready = f"{self.dir}/port-{uuid.uuid4().hex}"
         # The gateway creates the directory. Nothing listens on port 9 (discard).
         await self.runtime.write(
-            self.config_path, relay_config("http://127.0.0.1:9", {})
+            self.config_path, route_config("http://127.0.0.1:9", {})
         )
         program = await self.runtime.prepare_uv_script(RELAY_SOURCE, activate=False)
         self._installed.set()
@@ -158,16 +187,17 @@ class Relay:
             await self._write_config(upstream, tokens)
 
     async def _write_config(self, upstream: str, tokens: dict[str, str]) -> None:
-        # Written whole, then moved: the relay must never read a partial config.
-        staged = f"{self.config_path}.next"
-        await self.runtime.write(staged, relay_config(upstream, tokens))
-        config, pid = shlex.quote(self.config_path), shlex.quote(self.pid_path)
-        reload = f'mv {shlex.quote(staged)} {config} && kill -HUP "$(cat {pid})"'
-        result = await self.runtime.run(["sh", "-c", reload], {})
-        if result.exit_code:
-            raise RelayError(
-                f"the relay did not reload: {result.stderr.strip()[-500:]}"
+        pid = shlex.quote(self.pid_path)
+        try:
+            await write_route(
+                self.runtime,
+                self.config_path,
+                upstream,
+                tokens,
+                then=f'kill -HUP "$(cat {pid})"',
             )
+        except RelayError as e:
+            raise RelayError(f"the relay did not reload: {e}") from e
         self.upstream, self.tokens = upstream, tokens
 
     async def failure(self) -> RelayError | None:
