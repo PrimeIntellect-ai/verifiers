@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import io
 import math
-import random
 import shlex
 import tempfile
 import time
@@ -116,20 +115,12 @@ async def _release_client(client: Any) -> None:
 
 
 async def _wait_durable(client: Any, checkpoint_id: str) -> Any:
-    deadline = time.monotonic() + _CHECKPOINT_DURABLE_SECONDS
-    while True:
-        try:
-            return await client.wait_for_checkpoint(
-                checkpoint_id,
-                timeout_seconds=max(1.0, deadline - time.monotonic()),
-            )
-        except Exception as e:
-            # The SDK gives up on a rate-limited lookup while the upload goes on.
-            # Spread the next waits out: thousands of boxes wait at once.
-            if "HTTP 429" in str(e) and time.monotonic() < deadline:
-                await asyncio.sleep(random.uniform(5, 15))
-                continue
-            raise SandboxError(f"prime checkpoint {checkpoint_id}: {e}") from e
+    try:
+        return await client.wait_for_checkpoint(
+            checkpoint_id, timeout_seconds=_CHECKPOINT_DURABLE_SECONDS
+        )
+    except Exception as e:
+        raise SandboxError(f"prime checkpoint {checkpoint_id}: {e}") from e
 
 
 @asynccontextmanager
