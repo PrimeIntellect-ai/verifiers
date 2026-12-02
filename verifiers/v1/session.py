@@ -104,6 +104,22 @@ def unpack_hook(result: object, expected: type[HookT]) -> tuple[HookT, dict[str,
     return value, copy.deepcopy(dict(info))
 
 
+def _hook_copy(response: Response) -> Response:
+    """The response a response hook receives: its own deep copy, except the token carrier
+    (`tokens`: O(context) id arrays and MoE routing), which it shares. A hook can only
+    replace the message, so copying the carrier for every hook on every turn is wasted work."""
+    shared = response.model_copy(update={"tokens": None}).model_copy(deep=True)
+    return shared.model_copy(update={"tokens": response.tokens})
+
+
+def _outside_message(response: Response) -> Response:
+    """The part of a response an interceptor must hand back unchanged. The token carrier is
+    left out: its numpy arrays don't compare with `==`, and only the message is taken."""
+    return response.model_copy(
+        update={"message": None, "finish_reason": None, "tokens": None}
+    )
+
+
 def _tool_calls(messages: Iterable[Message]) -> dict[str, ToolCall]:
     calls: dict[str, ToolCall] = {}
     for msg in messages:
@@ -926,23 +942,20 @@ class RolloutSession:
         records: list[InterceptRecord] = []
         try:
             for handler in self.response_interceptors:
-                candidate = response.model_copy(deep=True)
+                candidate = _hook_copy(response)
                 raw = await call_hook(handler, {Response: candidate, Trace: self.trace})
                 if raw is None:
                     continue
                 result, info = unpack_hook(raw, Response)
-                if result == response:
-                    continue
-                unchanged = result.model_copy(
-                    update={
-                        "message": response.message,
-                        "finish_reason": response.finish_reason,
-                    }
-                )
-                if unchanged != response:
+                if _outside_message(result) != _outside_message(response):
                     raise ValueError(
                         "response interceptors can only replace the assistant message"
                     )
+                if (
+                    result.message == response.message
+                    and result.finish_reason == response.finish_reason
+                ):
+                    continue
                 if (
                     result.message.reasoning_content
                     or result.message.tool_calls
@@ -951,11 +964,14 @@ class RolloutSession:
                     raise ValueError(
                         "response interceptors must return an inert text-only message"
                     )
-                response = result.model_copy(update={"finish_reason": "stop"})
+                # Only the message is taken: the response keeps its own token carrier.
+                response = response.model_copy(
+                    update={"message": result.message, "finish_reason": "stop"}
+                )
                 records.append(InterceptRecord(handler=handler.__name__, info=info))
 
             for stop in self.response_stops:
-                candidate = response.model_copy(deep=True)
+                candidate = _hook_copy(response)
                 triggered, info = unpack_hook(
                     await call_hook(stop, {Response: candidate, Trace: self.trace}),
                     bool,

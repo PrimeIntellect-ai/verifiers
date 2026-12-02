@@ -123,6 +123,8 @@ jobs:
             tests: tests/integration/test_skills.py
           - behavior: Limits
             tests: tests/integration/test_limits.py
+          - behavior: Train Client
+            tests: tests/integration/test_train_client.py
           - behavior: Rubric Judge
             tests: tests/integration/test_rubric_judge.py
           - behavior: Agentic Judge
