@@ -912,9 +912,16 @@ def _project_prompt_attribution(
     return projected_spans, projected_is_content
 
 
-def _advance_cursor(cursor: int, span: tuple[int, int] | None) -> int:
-    """A renderer may place a later message's tokens before a span already consumed."""
-    return max(cursor, span[1]) if span is not None else cursor
+def _check_span_order(spans: list[tuple[int, int] | None] | None) -> None:
+    """Nodes chain each message's tokens after the previous message's. A template that
+    renders messages out of order needs the request in its order (`Client.order_request`)."""
+    end = 0
+    for span in spans or ():
+        if span is None:
+            continue
+        if span[0] < end:
+            raise ValueError("renderer message spans are not in prompt order")
+        end = span[1]
 
 
 def _commit_turn(turn: PendingTurn, response: Response) -> int:
@@ -981,6 +988,8 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_spans,
         renderer_is_content,
     )
+    _check_span_order(renderer_spans)
+    _check_span_order(spans)
     has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved
@@ -992,11 +1001,11 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     while len(prefix) < len(prompt):
         i = len(prefix)
         span = spans[i] if spans and i < len(spans) else None
-        end = _advance_cursor(path_len, span)
+        end = span[1] if span else path_len
         renderer_span = (
             renderer_spans[i] if renderer_spans and i < len(renderer_spans) else None
         )
-        renderer_end = _advance_cursor(renderer_path_len, renderer_span)
+        renderer_end = renderer_span[1] if renderer_span else renderer_path_len
         parent = prefix[-1] if prefix else None
         if tokens is not None and span is None:
             next_start = next(
@@ -1060,7 +1069,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     for i, msg in enumerate(prompt[num_reused:], start=num_reused):
         start = path_len if cursor is None else cursor
         span = spans[i] if spans and i < len(spans) else None
-        end = _advance_cursor(start, span)
+        end = span[1] if span else start
         # Each node copies its slice: a view would retain the turn's full-context array.
         node_tokens = prompt_ids[start:end].copy()
         renderer_start = (
@@ -1069,7 +1078,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_span = (
             renderer_spans[i] if renderer_spans and i < len(renderer_spans) else None
         )
-        renderer_end = _advance_cursor(renderer_start, renderer_span)
+        renderer_end = renderer_span[1] if renderer_span else renderer_start
         trace.nodes.append(
             MessageNode.model_construct(
                 parent=parent,

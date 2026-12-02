@@ -93,31 +93,23 @@ def test_routed_experts_attributed_and_aligned_across_turns():
     )
 
 
-def test_reordered_tool_results_preserve_tokens_and_routing():
+def test_out_of_order_message_spans_are_rejected():
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
     )
     # Results arrived as B, C, A. The renderer tokenized them as A, B, C.
     messages = [vf.ToolMessage(content=k, tool_call_id=k) for k in ("B", "C", "A")]
-    turns = [graph.prepare_turn(trace, messages) for _ in range(2)]
-    for i, turn in enumerate(turns):
-        response = _response(vf.AssistantMessage(content=str(i)))
-        response.tokens = TurnTokens(
-            prompt_ids=[10, 20, 30, 40],
-            message_spans=[(1, 2), (2, 3), (0, 1)],
-            completion_ids=[50 + i],
-            routed_experts=_routed_payload(5, 0, 0),
-        )
-        turn.commit(response)
+    response = _response(vf.AssistantMessage(content="0"))
+    response.tokens = TurnTokens(
+        prompt_ids=[10, 20, 30, 40],
+        message_spans=[(1, 2), (2, 3), (0, 1)],
+        completion_ids=[50],
+    )
 
-    # The second commit reuses the first commit's prompt nodes.
-    assert len(trace.nodes) == len(messages) + len(turns)
-    for i, branch in enumerate(trace.branches):
-        assert branch.token_ids.tolist() == [10, 20, 30, 40, 50 + i]
-        np.testing.assert_array_equal(
-            branch.routed_experts, np.arange(10).reshape(5, 2, 1)
-        )
+    with pytest.raises(ValueError, match="not in prompt order"):
+        graph.prepare_turn(trace, messages).commit(response)
+    assert trace.nodes == []
 
 
 def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():

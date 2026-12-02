@@ -874,6 +874,8 @@ class InterceptionServer(Interception):
         body = dialect.apply_overrides(
             body, model, ctx.sampling, authoritative=not session.judge_only
         )
+        # Before parsing: rewrites, replay and the trace all address messages by position.
+        body = await client.order_request(dialect, body, ctx.sampling)
         streaming = dialect.streaming(body)
         # A streamed request is served whole once its turn commits: the eval client's
         # provider stream is read to the end, and the train client generates the response.
