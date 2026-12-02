@@ -12,8 +12,8 @@ RESERVE_TOKENS = 16_384
 """Compact when this many tokens remain below the model context window."""
 
 COMPACTION_ATTEMPTS = 3
-"""Checkpoint attempts before compaction fails: a rejected request falls back to the
-last good snapshot; an empty or tool-calling reply is resampled."""
+"""Default summary replies per compaction before it fails: an empty, cut-off or
+tool-calling reply is resampled."""
 
 TOOL_OUTPUT_MAX_BYTES = 20_000
 """Middle-out truncation budget for one tool result before it enters the conversation."""
@@ -70,6 +70,10 @@ CONTEXT_WINDOW_FIELDS = (
 
 class CompactionFailed(Exception):
     """Every checkpoint attempt failed - the caller ends the run cleanly instead."""
+
+
+class CompactionFormatViolation(CompactionFailed):
+    """The model answered every checkpoint attempt, but never with a usable summary."""
 
 
 def is_context_overflow(error: APIStatusError) -> bool:
@@ -155,12 +159,13 @@ def context_tokens(completion) -> int:
 class Compactor:
     """Compact once and retry once when a model turn exhausts its context."""
 
-    def __init__(self, client, model, tools, enabled, threshold):
+    def __init__(self, client, model, tools, enabled, threshold, attempts):
         self.client = client
         self.model = model
         self.tools = tools
         self.enabled = enabled
         self.threshold = threshold
+        self.attempts = attempts
         self.compacted = False
         self.last_good = 0
         """Message count of the newest state that passed a threshold check - by
@@ -217,12 +222,13 @@ class Compactor:
         return completion, messages
 
     async def compact(self, messages: list[dict]) -> list[dict]:
-        # A rejected checkpoint falls back to the last good snapshot (which has a
-        # full reserve of room, so it fits); an empty or tool-calling reply is
-        # resampled. Reasoning is never part of the summary.
+        # A rejected checkpoint falls back once to the last good snapshot (which has a
+        # full reserve of room, so it fits); an empty, cut-off or tool-calling reply is
+        # resampled, up to `attempts` replies. Reasoning is never part of the summary.
         system = [message for message in messages if message.get("role") == "system"]
         base = messages
-        for _ in range(COMPACTION_ATTEMPTS):
+        replies = 0
+        while replies < self.attempts:
             checkpoint = [
                 *base,
                 {"role": "user", "content": CHECKPOINT_COMPACTION_PROMPT},
@@ -238,19 +244,25 @@ class Compactor:
             except APIStatusError as error:
                 if not is_context_overflow(error):
                     raise
+                if len(base) == self.last_good:
+                    raise CompactionFailed(
+                        "the checkpoint over the last good snapshot still overflows"
+                    ) from error
                 base = messages[: self.last_good]
                 continue
-            message = completion.choices[0].message
+            replies += 1
+            choice = completion.choices[0]
+            message = choice.message
             # Reasoning never enters the summary: only the reply's final text
             # counts, so a reply that lives entirely in the reasoning channel
-            # is resampled like an empty one.
+            # is resampled like an empty one, and so is one the length limit cut off.
             text = (message.content or "").strip()
-            if not message.tool_calls and text:
+            if choice.finish_reason == "stop" and not message.tool_calls and text:
                 framed = POST_COMPACTION_FRAMING + "\n\n" + text
                 rebuilt = [*system, {"role": "user", "content": framed}]
                 self.note_good(rebuilt)
                 self.compacted = True
                 return rebuilt
-        raise CompactionFailed(
-            f"no usable summary after {COMPACTION_ATTEMPTS} attempts"
+        raise CompactionFormatViolation(
+            f"no usable summary after {self.attempts} attempts"
         )
