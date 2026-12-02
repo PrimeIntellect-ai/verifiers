@@ -4,6 +4,7 @@ import hashlib
 import re
 import secrets
 import shlex
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import (
@@ -20,7 +21,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import (
+    download_and_extract_tar_gz,
+    ensure_installed,
+    install_python_worker_bundle,
+)
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
@@ -36,6 +41,8 @@ BuiltinTool = Literal["bash", "edit", "fetch", "ipython"]
 
 RLM_TARBALL_URL = "https://codeload.github.com/PrimeIntellect-ai/nano-rlm/tar.gz"
 RLM_CACHE_DIR = "/var/tmp/vf-rlm"
+EXECUTOR_DIR = "/var/tmp/agent-tools/rlm-worker-{digest}"
+WORKER_PYTHON_VERSION = "3.14"
 RLM_STATE_DIR = "/tmp/vf-rlm-state"
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
@@ -202,12 +209,18 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
 
     async def setup(self, runtime: Runtime) -> None:
         self._ensure_skills_dir(runtime)
+        if self.config.skills:
+            await self.install_skills(
+                runtime,
+                f"{self._skills_home()}/skills",
+                mirror_to=runtime._execution_bridge.runtime
+                if runtime._execution_bridge is not None
+                else None,
+            )
         await self._install(runtime, self.config.resolved_env)
         await super().setup(runtime)
 
     async def _install(self, runtime: Runtime, install_env: dict[str, str]) -> None:
-        if self.config.skills:
-            await self.install_skills(runtime, f"{self._skills_home()}/skills")
         directory = self._install_dir()
         binary = f"{directory}/bin/rlm"
         checkout = f"{directory}/checkout"
@@ -252,6 +265,30 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             label="rlm",
         )
 
+    def _python_skill_packages(self) -> list[Path]:
+        """Host-side skill folders that define a Python package (`pyproject.toml`)."""
+        packages: list[Path] = []
+        for skill in self.config.skills:
+            if isinstance(skill, Path):
+                resolved = skill.resolve()
+                if (resolved / "pyproject.toml").is_file():
+                    packages.append(resolved)
+        return packages
+
+    def _worker_cache_id(self, skill_packages: list[Path]) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(f"rlm:{self.config.version}\0".encode())
+        for pkg in skill_packages:
+            hasher.update(f"skill:{pkg.name}\0".encode())
+            for file in sorted(pkg.rglob("*")):
+                if not file.is_file():
+                    continue
+                hasher.update(file.relative_to(pkg).as_posix().encode())
+                hasher.update(b"\0")
+                hasher.update(file.read_bytes())
+                hasher.update(b"\0")
+        return hasher.hexdigest()[:24]
+
     async def setup_execution(
         self, runtime: Runtime, connection: ExecutionConnection
     ) -> None:
@@ -259,9 +296,31 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         # connection; keeping the listener apart from that session lets detached
         # jobs survive until grading on every runtime.
         self._ensure_skills_dir(runtime)
-        await self._install(connection.runtime, {})
+        target_root = connection.runtime.with_user(None)
+        skill_packages = self._python_skill_packages()
+        digest = self._worker_cache_id(skill_packages)
+        directory = EXECUTOR_DIR.format(digest=digest)
+        archive_url = f"{RLM_TARBALL_URL}/{self.config.version}"
+
+        def prepare_requirements(sources_dir: Path) -> list[str]:
+            checkout = sources_dir / "nano-rlm"
+            download_and_extract_tar_gz(
+                archive_url,
+                checkout,
+                strip_components=1,
+                label="rlm worker",
+            )
+            return [str(checkout), "mcp~=1.28", *(str(p) for p in skill_packages)]
+
+        python = await install_python_worker_bundle(
+            target_root,
+            directory=directory,
+            cache_id=f"rlm:{digest}",
+            python_version=WORKER_PYTHON_VERSION,
+            prepare_requirements=prepare_requirements,
+            label="rlm",
+        )
         token = secrets.token_urlsafe(32)
-        python = f"{self._install_dir()}/tools/rlm/bin/python"
         home = self._skills_home()
         port = await connection.serve(
             connection.runtime,

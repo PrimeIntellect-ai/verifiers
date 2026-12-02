@@ -3,12 +3,17 @@
 import hashlib
 import json
 import shlex
+from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import (
+    download_and_extract_tar_gz,
+    ensure_installed,
+    install_python_worker_bundle,
+)
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -29,6 +34,30 @@ PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
 )
 PRIME_AGENT_VERSION = "0.10.7"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
+EXECUTOR_DIR = "/var/tmp/agent-tools/prime-agent-worker-{commit}"
+WORKER_PYTHON_VERSION = "3.11"
+# Platform-independent release tarball used on the host only to extract
+# `prime-agent-runtime` and bundled Python `skills/` when building the worker bundle.
+_RELEASE_SOURCE_TARBALL = f"prime-agent-{PRIME_AGENT_VERSION}-linux-x64.tar.gz"
+_RELEASE_SOURCE_SHA256 = (
+    "a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600"
+)
+_KERNEL_EXTRA_PACKAGES = (
+    "dill",
+    "requests",
+    "httpx",
+    "pyyaml",
+    "tomli",
+    "python-dotenv",
+    "pandas",
+    "numpy",
+    "scipy",
+    "beautifulsoup4",
+    "lxml",
+    "pydantic",
+    "tyro",
+    "pillow",
+)
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
 KEY_VAR = "PRIME_AGENT_INTERCEPT_KEY"
@@ -179,11 +208,45 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     async def setup_execution(
         self, runtime: Runtime, connection: ExecutionConnection
     ) -> None:
-        await self._install(connection.runtime, {})
+        """Stage a host-built relocatable kernel bundle in the worker sandbox without uv or Python."""
+        target_root = connection.runtime.with_user(None)
+        directory = EXECUTOR_DIR.format(commit=self.config.commit)
+        release_url = (
+            f"{GITHUB_RELEASE_URL}/v{PRIME_AGENT_VERSION}/{_RELEASE_SOURCE_TARBALL}"
+        )
+
+        def prepare_requirements(sources_dir: Path) -> list[str]:
+            extract_dir = sources_dir / "prime-agent"
+            download_and_extract_tar_gz(
+                release_url,
+                extract_dir,
+                expected_sha256=_RELEASE_SOURCE_SHA256,
+                label="prime-agent worker",
+            )
+            skills = [
+                str(pyproject.parent)
+                for pyproject in sorted(
+                    (extract_dir / "skills").glob("*/pyproject.toml")
+                )
+            ]
+            return [
+                str(extract_dir / "prime-agent-runtime"),
+                *_KERNEL_EXTRA_PACKAGES,
+                *skills,
+            ]
+
+        python = await install_python_worker_bundle(
+            target_root,
+            directory=directory,
+            cache_id=f"prime-agent:{self.config.commit}:{PRIME_AGENT_VERSION}",
+            python_version=WORKER_PYTHON_VERSION,
+            prepare_requirements=prepare_requirements,
+            label="prime-agent",
+        )
         connection.register(
             "prime_agent",
             [
-                f"{self._kernel_venv()}/bin/python",
+                python,
                 "-P",
                 "-s",
                 "-u",

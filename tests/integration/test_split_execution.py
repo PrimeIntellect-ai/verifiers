@@ -118,8 +118,8 @@ async def test_split_execution(run, harness, harness_runtime):
     """The agent loop runs on the harness's VM; its tools act on the workspace's files,
     working directory and environment through the evaluator relay."""
     runtime = {**harness_runtime, "workdir": "/workspace"}
-    if harness.id in {"claude-code", "codex", "pi"}:
-        # Exercise the worker adapters on an image that ships neither Python nor tar.
+    if harness.id in {"claude-code", "codex", "pi", "rlm", "prime-agent"}:
+        # Exercise the worker adapters and prebuilt worker bundles on an image that ships neither Python nor tar.
         runtime["image"] = "rockylinux/rockylinux:9-minimal"
     (episode,) = await run(
         "split-execution-v1",
