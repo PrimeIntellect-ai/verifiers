@@ -412,3 +412,80 @@ async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
     time_remaining = 0.02
     timed_out = await agent.run(SlowTask(data))
     assert timed_out.stop_condition == "agent_timeout" and not timed_out.errors
+
+
+async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
+    executed: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def remote_handler(call: vf.ToolCall) -> vf.ToolMessage:
+        executed.append(call.id)
+        started.set()
+        await release.wait()
+        return vf.ToolMessage(tool_call_id=call.id, name=call.name, content="ran-ok")
+
+    remote_handler.native_tools = frozenset({"bash"})  # type: ignore[attr-defined]
+
+    def block_first(request: vf.Request) -> vf.Request | None:
+        tool = request.messages[-1]
+        if isinstance(tool, vf.ToolMessage) and tool.tool_call_id == "blocked":
+            tool.content = "POLICY_BLOCKED"
+            return request
+        return None
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        request_interceptors=[block_first],
+        gates_tools=True,
+        remote_tool_handler=remote_handler,
+    )
+    msg = AssistantMessage(
+        content="",
+        tool_calls=[
+            vf.ToolCall(id="blocked", name="bash", arguments='{"command": "rm -rf /"}'),
+            vf.ToolCall(id="allowed", name="bash", arguments='{"command": "ls"}'),
+            vf.ToolCall(id="second", name="bash", arguments='{"command": "pwd"}'),
+        ],
+    )
+    turn = graph.prepare_turn(
+        trace, [vf.UserMessage(content="go")], dialect="chat_completions"
+    )
+    node = turn.commit(
+        vf.Response(
+            id="", created=0, model="test", message=msg, finish_reason="tool_calls"
+        )
+    )
+    assert await session.gate_tool_calls(node, "chat_completions") is None
+
+    # Pre-execution skips the blocked call and starts ONLY the first approved native call.
+    session.pre_execute_approved_tool(node)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    assert executed == ["allowed"]
+    # Session is unsettled while pre-execution is running (blocks snapshot pause mid-exec).
+    assert not session.settled.is_set()
+
+    # Blocked call returns its policy replacement without executing.
+    blocked_decision = await session.decide_tool(
+        "blocked", "bash", {"command": "rm -rf /"}
+    )
+    assert blocked_decision == {
+        "action": "deny",
+        "message": {
+            "role": "tool",
+            "tool_call_id": "blocked",
+            "name": "bash",
+            "content": "POLICY_BLOCKED",
+        },
+    }
+    assert executed == ["allowed"]
+
+    # Completing pre-exec lets decide_tool join the cached receipt without re-running.
+    release.set()
+    allowed_decision = await session.decide_tool("allowed", "bash", {"command": "ls"})
+    assert allowed_decision["action"] == "deny"
+    assert allowed_decision["message"]["content"] == "ran-ok"
+    assert executed == ["allowed"]
+    assert session.settled.is_set()

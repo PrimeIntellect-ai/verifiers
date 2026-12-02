@@ -1,7 +1,10 @@
 import { Effect, Schema } from "effect";
 import { writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+
+const httpAgent = new HttpAgent({ keepAlive: true, noDelay: true });
+const httpsAgent = new HttpsAgent({ keepAlive: true, noDelay: true });
 
 // The plugin runtime exposes Effect, but not the private schema package.
 // Native hooks identify this recoverable error by its public Tool.Error tag.
@@ -15,8 +18,10 @@ export default {
     const gate = (id, name, input) => Effect.tryPromise(() => new Promise((resolve, reject) => {
       // Native fetch has a header deadline. The host answers after executing B's
       // tool, so the rollout and tool deadlines must own the wait instead.
-      const request = (ctx.options.url.startsWith("https:") ? httpsRequest : httpRequest)(ctx.options.url, {
+      const isHttps = ctx.options.url.startsWith("https:");
+      const request = (isHttps ? httpsRequest : httpRequest)(ctx.options.url, {
         method: "POST",
+        agent: isHttps ? httpsAgent : httpAgent,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${ctx.options.secret}`,

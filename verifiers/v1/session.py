@@ -1108,6 +1108,49 @@ class RolloutSession:
                 self._tool_receipts.pop(key, None)
             raise
 
+    def pre_execute_approved_tool(self, node: int) -> None:
+        """Start the first policy-approved native tool call in the background while
+        the model response travels over the tunnel to the harness sandbox.
+
+        Runs only after `gate_tool_calls()` has approved the call (`tool_decisions[key]
+        is None`). Blocked calls never enter here. When the harness's `/tool` request
+        arrives, `_tool_once()` joins the already-running or finished receipt task.
+        """
+        if self.stopped or not self.flowing.is_set():
+            return
+        handler = self.remote_tool_handler
+        if handler is None or getattr(handler, "defer_until_gate", False):
+            return
+        assistant = self.trace.nodes[node].message
+        if not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
+            return
+        native_tools: frozenset[str] | None = getattr(handler, "native_tools", None)
+        for call in assistant.tool_calls:
+            key: ToolResultKey = (node, call.id)
+            if (
+                self.tool_decisions.get(key) is not None
+                or key not in self.tool_decisions
+            ):
+                continue
+            if native_tools is not None and call.name not in native_tools:
+                # Non-native (e.g. MCP) call comes first; don't run a later native call ahead of it.
+                return
+            if key in self._tool_receipts:
+                return
+
+            async def _run_pre_exec(
+                leaf: int = node, target_call: ToolCall = call
+            ) -> dict:
+                with self.committing():
+                    return await self._execute_sampled_tool(leaf, target_call)
+
+            task = asyncio.create_task(_run_pre_exec())
+            # Suppress unhandled-exception warnings if the rollout aborts before `/tool` joins.
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self.adopt(task)
+            self._tool_receipts[key] = (call, task)
+            return
+
     async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
         verdict = await self._run_remote_tool(call)
         key = (leaf, call.id)

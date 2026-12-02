@@ -6,7 +6,6 @@
 
 import json
 import os
-import urllib.request
 
 from hermes_cli.models import detect_provider_for_model
 from hermes_cli.providers import determine_api_mode
@@ -14,6 +13,8 @@ from hermes_cli.providers import determine_api_mode
 model = os.environ["HERMES_INFERENCE_MODEL"].rsplit("/", 1)[-1]
 provider, _ = detect_provider_for_model(model, "auto") or ("auto", model)
 os.environ.setdefault("HERMES_INTERCEPT_TRANSPORT", determine_api_mode(provider))
+
+# REMOTE_TOOL_CLIENT
 
 # Hermes' plugin pre-tool hooks intentionally fail open. Wrap its common native
 # dispatcher instead: both sequential and concurrent execution pass this point,
@@ -27,18 +28,9 @@ native_tools = set(json.loads(os.environ.get("VF_NATIVE_TOOLS", "[]")))
 
 
 def gated_dispatch(agent, state, ref, **kwargs):
-    request = urllib.request.Request(
-        gate_url,
-        data=json.dumps(
-            {"tool_call_id": ref.call_id, "name": ref.name, "arguments": ref.args}
-        ).encode(),
-        headers={
-            "Authorization": f"Bearer {gate_secret}",
-            "Content-Type": "application/json",
-        },
+    verdict = remote_tool_decision(  # noqa: F821 - injected shared client
+        gate_url, gate_secret, ref.name, ref.args, ref.call_id
     )
-    with urllib.request.urlopen(request, timeout=None) as response:
-        verdict = json.load(response)
     if verdict["action"] == "deny":
         if kwargs.get("begin_execution") is not None:
             kwargs["begin_execution"]()

@@ -1,15 +1,20 @@
 import { writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+
+const httpAgent = new HttpAgent({ keepAlive: true, noDelay: true });
+const httpsAgent = new HttpsAgent({ keepAlive: true, noDelay: true });
 
 // Native fetch has a 300s header deadline; the host answers after executing B's
 // tool, so the rollout and tool deadlines must own the wait instead.
 const postJson = (url, secret, payload) =>
   new Promise((resolve, reject) => {
-    const request = (url.startsWith("https:") ? httpsRequest : httpRequest)(
+    const isHttps = url.startsWith("https:");
+    const request = (isHttps ? httpsRequest : httpRequest)(
       url,
       {
         method: "POST",
+        agent: isHttps ? httpsAgent : httpAgent,
         headers: {
           Authorization: "Bearer " + secret,
           "Content-Type": "application/json",
