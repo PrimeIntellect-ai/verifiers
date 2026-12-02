@@ -527,15 +527,17 @@ async def _serve(
             runtime.host_url(f"{state_base.rstrip('/')}/state") if state_base else None
         )
         if own_vm is not None and server.server_name in (restored or {}):
-            # The VM continues a memory snapshot and still runs the server: move it to
-            # this rollout's state channel, and keep the URL its harness already holds.
+            # The VM continues a memory snapshot and still runs the server, on its
+            # first port: move it to this rollout's state channel.
             await write_route(
                 runtime,
                 state_route_path(server),
                 state_url or "",
                 {STATE_TOKEN: state_secret},
             )
-            yield _ServedServer(restored[server.server_name], runtime)
+            first = urlsplit(restored[server.server_name])
+            url = first._replace(netloc=f"{host}:{first.port}").geturl()
+            yield _ServedServer(url, runtime)
             return
         port = await serve_in_runtime(
             server,
@@ -717,8 +719,9 @@ async def serve_tools(
     `state_secret` is private to task-scoped servers; shared servers keep an
     eval-level service secret and receive only signed `state_route` coordinates.
     `state_base` is universally reachable from either placement. `restored` maps the
-    servers whose VMs continue a memory snapshot to the URL their harness holds: they
-    still run, so they only move to this rollout's state channel."""
+    servers whose VMs continue a memory snapshot to the URL they were first served at:
+    they still run, so they only move to this rollout's state channel, and are served
+    at their new VM's name."""
     urls: dict[str, str] = {}
     async with contextlib.AsyncExitStack() as stack:
         for name, server in (shared or {}).items():

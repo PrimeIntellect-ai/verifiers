@@ -137,6 +137,7 @@ class Relay:
         upstream: str,
         tokens: dict[str, str],
         source: str,
+        direct: bool = False,
     ) -> None:
         script = tmp_path / "relay_server.py"
         script.write_text(source)
@@ -148,7 +149,8 @@ class Relay:
         self.process = subprocess.Popen(
             [sys.executable, str(script), "--config", str(self.config)]
             + ["--port", "0", "--ready", str(ready)]
-            + ["--failures", str(self.failures)],
+            + ["--failures", str(self.failures)]
+            + (["--direct"] if direct else []),
             stderr=self.stderr,
         )
         self.port = int(wait_for(lambda: ready.exists() and ready.read_text()))
@@ -205,8 +207,9 @@ def make_relay(tmp_path) -> Iterator[Callable[..., Relay]]:
         upstream: str,
         tokens: dict[str, str] | None = None,
         source: str = RELAY_SOURCE,
+        direct: bool = False,
     ) -> Relay:
-        relays.append(Relay(tmp_path, upstream, tokens or {}, source))
+        relays.append(Relay(tmp_path, upstream, tokens or {}, source, direct))
         return relays[-1]
 
     yield make
@@ -590,6 +593,52 @@ def test_body_cut_short_after_data_is_a_relay_failure(upstreams, make_relay):
             and "cut short" in relay.failures.read_text().splitlines()[-1]
         )
     )
+
+
+def test_a_direct_upstreams_error_pages_are_its_answer(upstreams, make_relay):
+    """A tool server's 404 (an MCP session it no longer knows) is its answer: the
+    client starts a new session rather than wait on a retry."""
+    a, _ = upstreams
+    a.respond = edge_page(404)
+    connection = make_relay(a.url, direct=True).connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    response = connection.getresponse()
+    assert response.status == 404
+    assert response.read() == b"<html>Tunnel Not Found</html>"
+    assert a.requests.qsize() == 1
+
+
+def test_a_direct_request_that_broke_is_not_sent_again(upstreams, make_relay):
+    """A tool call may have run when its connection broke: the relay answers 502
+    rather than run it again."""
+    a, _ = upstreams
+
+    def respond(handler) -> None:
+        handler.close_connection = True
+
+    a.respond = respond
+    relay = make_relay(a.url, direct=True)
+    connection = relay.connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    response = connection.getresponse()
+    assert response.status == 502
+    assert b"broke before its response" in response.read()
+    assert a.requests.qsize() == 1
+
+
+def test_a_direct_relay_waits_for_an_upstream_it_cannot_reach(upstreams, make_relay):
+    """A tool server VM that is not reachable yet (its private network still joins)
+    never got the request: the relay sends it once the VM answers."""
+    _, b = upstreams
+    b.respond = lambda handler: reply(handler, 200, {"ok": True})
+    relay = make_relay("http://127.0.0.1:1", direct=True)
+    connection = relay.connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    time.sleep(1)
+    relay.reload(b.url, {})
+    response = connection.getresponse()
+    assert response.status == 200
+    assert json.loads(response.read()) == {"ok": True}
 
 
 class FakeRuntime:

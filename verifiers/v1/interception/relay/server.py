@@ -19,8 +19,13 @@ request for up to `RETRY_SECONDS`, so the harness does not see a tunnel that is
 reconnecting or being replaced. A retry is marked as one (`x-stainless-retry-count`),
 so the interception server joins it to the request it already serves.
 
+With `--direct` the upstream is a server the box reaches without a tunnel (a tool
+server VM on the box's private network), which answers its own errors and does not
+join retries: the relay forwards every status as the answer, and retries a request
+only before it was sent or when a reload aborted it.
+
 Usage: relay_server.py --config <path> --port <port> [--ready <path>] [--pid <path>]
-                       [--failures <path>]
+                       [--failures <path>] [--direct]
 
 The config file is JSON: `{"upstream": "https://host/base", "tokens": {"<box token>":
 "<upstream token>"}}`. Once listening, the relay writes its port to `--ready` and its
@@ -180,8 +185,11 @@ def shutdown(sock: socket.socket) -> None:
 
 
 class Relay:
-    def __init__(self, path: str, failures: str | None = None) -> None:
+    def __init__(
+        self, path: str, failures: str | None = None, direct: bool = False
+    ) -> None:
         self.path = path
+        self.direct = direct
         self.failures = failures
         self.failures_lock = threading.Lock()
         self.failed = False
@@ -418,6 +426,9 @@ class Handler(BaseHTTPRequestHandler):
                 if upstream.aborted:
                     self.retries += 1
                     log(f"{self.command} {self.label}: aborted, retrying")
+                elif relay.direct:
+                    self.fail("the upstream response broke")
+                    return
                 else:
                     if time.monotonic() - opened > BACKOFF_CAP_SECONDS:
                         # The response was up a while: this is a new outage.
@@ -469,6 +480,7 @@ class Handler(BaseHTTPRequestHandler):
         while True:
             upstream, config = relay.begin()
             connection = config.connection()
+            requested = False
             try:
                 connection.connect()
                 assert connection.sock is not None
@@ -484,6 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.body or None,
                     self.upstream_headers(config),
                 )
+                requested = True
                 self.sent += 1
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException) as error:
@@ -493,9 +506,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.retries += 1
                     log(f"{self.command} {self.label}: aborted, retrying")
                     continue
+                if requested and relay.direct:
+                    raise UpstreamError(
+                        f"the upstream broke before its response: {error!r}"
+                    )
                 self.unreachable(config, f"{error!r}")
                 continue
-            if is_edge_error(response):
+            if not relay.direct and is_edge_error(response):
                 # Not read: an edge that stalls its page must not block the retry.
                 self.sent -= 1
                 relay.end(upstream)
@@ -715,8 +732,9 @@ def main() -> None:
     parser.add_argument("--ready")
     parser.add_argument("--pid")
     parser.add_argument("--failures")
+    parser.add_argument("--direct", action="store_true")
     args = parser.parse_args()
-    relay = Relay(args.config, args.failures)
+    relay = Relay(args.config, args.failures, direct=args.direct)
     # Blocked before any thread starts, so threads inherit the mask and only the
     # `sigwait` below takes SIGHUP: a reload then never interrupts a handler.
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})

@@ -271,6 +271,7 @@ def make_rollout(
     run._tools_busy = False
     run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
     run._urls = {}
+    run._tool_relays = {}
     run._pruning = asyncio.Lock()
     run.deleted_snapshots = set()
     run.rewound_snapshots = []

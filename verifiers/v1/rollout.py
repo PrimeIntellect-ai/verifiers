@@ -42,7 +42,7 @@ from verifiers.v1.runtimes import (
     backend_cls,
     make_backend,
 )
-from verifiers.v1.runtimes.private_network import alias_hosts, rejoin, tool_vms
+from verifiers.v1.runtimes.private_network import rejoin, tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
     RolloutSession,
@@ -96,6 +96,11 @@ HOLD_SECONDS = 120
 TOOLS_REST_SECONDS = 60
 """How long a snapshot of a box with tool server VMs waits for the box to ask for a
 model turn or a tool verdict, when no tool call is under way between them."""
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def _unpin(taken: asyncio.Future[Checkpoint]) -> None:
@@ -331,6 +336,8 @@ class Rollout:
         self._relay: Relay | None = None
         """The relay a harness in a remote box reaches the interception server through."""
         self._urls: dict[str, str] = {}
+        self._tool_relays: dict[str, tuple[Relay, str]] = {}
+        """Each tool server VM's relay in the box, with the URL it forwards to."""
         self._harness_session: HarnessSession | None = None
         self._agent_runtime: Runtime | None = None
         self.deadline_at: float | None = None
@@ -631,7 +638,7 @@ class Rollout:
                     if self.deployment.spec is not None
                     else {}
                 )
-                # The URLs the restored harness holds for its tool server VMs.
+                # The relays the restored harness reaches its tool server VMs by.
                 held = (
                     self._restore.session["live"].get("tools", {}) if restored else {}
                 )
@@ -652,19 +659,32 @@ class Rollout:
                             name: self.deployment.target(name)
                             for name in self.deployment.tool_vms
                         },
-                        restored=held,
+                        restored={name: live["url"] for name, live in held.items()},
                     )
                 )
-                if held:
-                    # The harness reaches each server at the LAN name of the VM it
-                    # first ran on: resolve that name to the VM that continues it.
-                    await alias_hosts(
-                        runtime,
-                        {
-                            urlsplit(url).hostname: self.deployment.hosts[name]
-                            for name, url in held.items()
-                        },
-                    )
+                if self._memory:
+                    # The harness reaches each tool server VM through a relay in the
+                    # box: its connections then end in the box and survive a restore,
+                    # which moves only the relay to the VM that continues the server.
+                    for name in self.deployment.tool_vms:
+                        relay = Relay(
+                            runtime,
+                            f"{self.trace.id}-{name}",
+                            running=held[name]["relay"] if restored else None,
+                            direct=True,
+                        )
+                        self._stack.push_async_callback(relay.stop)
+                        self._tool_relays[name] = relay, self._urls[name]
+                    if not restored:
+                        async with boundary(RelayError, "starting the tool relays"):
+                            await asyncio.gather(
+                                *(
+                                    relay.connect(_origin(url), {})
+                                    for relay, url in self._tool_relays.values()
+                                )
+                            )
+                    for name, (relay, url) in self._tool_relays.items():
+                        self._urls[name] = relay.url + url.removeprefix(_origin(url))
                 logger.debug(
                     "Started interception and tool servers in %s",
                     format_time(time.perf_counter() - started),
@@ -673,11 +693,7 @@ class Rollout:
                 # execution policy while preserving the framework routes the agent uses.
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
-                internal = {
-                    *services,
-                    *self.deployment.hosts.values(),
-                    *(urlsplit(url).hostname for url in held.values()),
-                }
+                internal = {*services, *self.deployment.hosts.values()}
                 await self.deployment.prepare_execution(
                     [
                         url
@@ -694,8 +710,12 @@ class Rollout:
                     # A restored relay already runs and resends the harness's open
                     # call: move it to the new tunnel only once the box may reach it.
                     async with boundary(RelayError, "starting the relay"):
-                        await self._relay.connect(
-                            upstream, {self._secret: model_secret}
+                        await asyncio.gather(
+                            self._relay.connect(upstream, {self._secret: model_secret}),
+                            *(
+                                relay.connect(_origin(url), {})
+                                for relay, url in self._tool_relays.values()
+                            ),
                         )
                 async with (
                     boundary(HarnessError, "opening harness session"),
@@ -1338,9 +1358,10 @@ class Rollout:
                     "relay": self._relay.state,
                     "secret": self._secret,
                 }
-                if self.deployment.tool_vms:
+                if self._tool_relays:
                     data["live"]["tools"] = {
-                        name: self._urls[name] for name in self.deployment.tool_vms
+                        name: {"relay": relay.state, "url": url}
+                        for name, (relay, url) in self._tool_relays.items()
                     }
                 started = time.time()
 

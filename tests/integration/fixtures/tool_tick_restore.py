@@ -64,7 +64,11 @@ class ToolTickTaskset(vf.Taskset[ToolTickTask, ToolTickConfig]):
                     idx=0,
                     prompt=(
                         f"Call the `tick` tool from the `ticker` MCP server {TURNS} "
-                        "times, one call per turn."
+                        "times in a row. Make each call a tool call of its own, and "
+                        "never put two calls in one tool call or code block: wait for "
+                        "each result before the next call. Do not stop or ask anything "
+                        f"until you have called it {TURNS} times, then reply with the "
+                        "last result."
                     ),
                 ),
                 self.config.task,

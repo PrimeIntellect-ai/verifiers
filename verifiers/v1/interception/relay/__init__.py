@@ -6,7 +6,9 @@ swaps the harness's bearer tokens for the upstream's, so the host can move the h
 to a new URL or new secrets without the harness noticing: `Relay.reroute`.
 
 Each rollout runs its own relay, under `RELAY_ROOT/<name>` and on a port of its own, so
-rollouts that share a box never share one.
+rollouts that share a box never share one. A rollout that can continue from a memory
+snapshot also reaches each tool server VM through a relay of its own (`direct`): the
+harness's connections then end in the box, and a restore moves only the relay.
 """
 
 from __future__ import annotations
@@ -73,11 +75,19 @@ class Relay:
     `stop` ends it."""
 
     def __init__(
-        self, runtime: Runtime, name: str, *, running: dict[str, str] | None = None
+        self,
+        runtime: Runtime,
+        name: str,
+        *,
+        running: dict[str, str] | None = None,
+        direct: bool = False,
     ) -> None:
         """`running` is the `state` of a relay the box already runs (a box restored
-        from a memory snapshot): nothing is launched, and `connect` moves that relay."""
+        from a memory snapshot): nothing is launched, and `connect` moves that relay.
+        `direct` launches one for an upstream the box reaches without a tunnel
+        (`server.py`)."""
         self.runtime = runtime
+        self.direct = direct
         self.dir = f"{RELAY_ROOT}/{name}" if running is None else running["dir"]
         self.url = "" if running is None else running["url"]
         """The base URL the harness reaches the interception server at, once launched."""
@@ -124,6 +134,8 @@ class Relay:
         self._installed.set()
         args = ["--config", self.config_path, "--port", "0", "--ready", ready]
         args += ["--failures", self.failures_path]
+        if self.direct:
+            args.append("--direct")
         await self.runtime.run_background(
             [*program, *args, "--pid", self.pid_path], {}, log=f"{self.dir}/relay.log"
         )
