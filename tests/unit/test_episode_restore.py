@@ -353,8 +353,9 @@ async def test_a_call_that_starts_over_runs_the_calls_of_its_scoring_fresh(monke
     calls.start("solver", task("solve"), None)
     calls.start("judge", task("judge solve"), ("solver", 0), borrowed=True)
     calls.start("helper", task("help"), ("judge", 0))
-    for key in [("solver", 0), ("judge", 0), ("helper", 0)]:
-        calls.minted(key, in_box(new_trace(key[0]), "box-1"))
+    for key, box in [(("solver", 0), "box-1"), (("judge", 0), "box-1")]:
+        calls.minted(key, in_box(new_trace(key[0]), box))
+    calls.minted(("helper", 0), in_box(new_trace("helper"), "box-2"))
     saved = [saved_trace(calls.calls[k].trace) for k in [("judge", 0), ("helper", 0)]]
     point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), saved)
     assert reason is None
