@@ -82,7 +82,7 @@ async def test_a_network_snapshot_names_every_member_and_resumes_them(monkeypatc
     assert snapshots == [Snapshot(id="s-a"), Snapshot(id="s-b")]
     # Named once the pause is accepted, before the members stopped.
     assert named == [(snapshots, ["pause"])]
-    assert client.calls == ["pause", "FROZEN", "resume:n1"]
+    assert client.calls == ["pause", "FROZEN", "FROZEN", "resume:n1"]
     # Until they are durable, the box's teardown frees both.
     assert box.stray_snapshots == snapshots and vm.stray_snapshots == []
     assert box._awake.is_set() and vm._awake.is_set()
@@ -93,7 +93,7 @@ async def test_a_failed_network_pause_still_resumes_every_member(monkeypatch):
     box, vm = members(monkeypatch, client)
     with pytest.raises(SandboxError, match="disk full"):
         await box.snapshot_network([vm])
-    assert client.calls == ["pause", "FAILED", "resume:n1"]
+    assert client.calls == ["pause", "FAILED", "FAILED", "resume:n1"]
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
@@ -104,13 +104,16 @@ async def test_a_lost_network_pause_resumes_the_newest_network_checkpoint(
     box, vm = members(monkeypatch, client)
     with pytest.raises(SandboxError, match="connection lost"):
         await box.snapshot_network([vm])
-    assert client.calls == ["pause", "resume:n-latest"]
+    assert client.calls == ["pause", "FROZEN", "resume:n-latest"]
+    # No one owns the lost pause's snapshots: the box's teardown frees them.
+    assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
     assert box._awake.is_set() and vm._awake.is_set()
 
 
 async def test_a_lost_network_pause_that_freezes_later_is_resumed(monkeypatch):
     """The platform freezes the members seconds after it accepts a network pause:
-    they still run when its lost answer is noticed."""
+    they still run when its lost answer is noticed, and still when a lookup of the
+    pause fails."""
 
     class Late(Network):
         async def pause_lan_network(self, network):
@@ -121,6 +124,9 @@ async def test_a_lost_network_pause_that_freezes_later_is_resumed(monkeypatch):
             return [self.checkpoint("PENDING", id="n-latest")]
 
         async def get_lan_network_checkpoint(self, network, checkpoint_id):
+            if "429" not in self.calls:
+                self.calls.append("429")
+                raise RuntimeError("HTTP 429")
             self.running = {"a": False, "b": False}
             self.calls.append("FROZEN")
             return self.checkpoint("FROZEN", id=checkpoint_id)
@@ -129,8 +135,31 @@ async def test_a_lost_network_pause_that_freezes_later_is_resumed(monkeypatch):
     box, vm = members(monkeypatch, client)
     with pytest.raises(SandboxError, match="connection lost"):
         await box.snapshot_network([vm])
-    assert client.calls == ["pause", "FROZEN", "resume:n-latest"]
+    assert client.calls == ["pause", "429", "FROZEN", "resume:n-latest"]
     assert all(client.running.values())
+
+
+async def test_a_pause_that_never_reached_the_platform_resumes_nothing(
+    monkeypatch,
+):
+    """The newest network checkpoint is then an earlier pause of the box."""
+
+    class Unsent(Network):
+        async def pause_lan_network(self, network):
+            if "pause" in self.calls:
+                raise RuntimeError("connection refused")
+            return await super().pause_lan_network(network)
+
+        async def list_lan_network_checkpoints(self, network):
+            return [self.checkpoint("DURABLE")]
+
+    client = Unsent()
+    box, vm = members(monkeypatch, client)
+    await box.snapshot_network([vm])
+    with pytest.raises(SandboxError, match="connection refused"):
+        await box.snapshot_network([vm])
+    assert client.calls == ["pause", "FROZEN", "FROZEN", "resume:n1"]
+    assert len(box.stray_snapshots) == 2
 
 
 async def test_a_gone_member_does_not_block_the_others_resume(monkeypatch):
@@ -146,7 +175,7 @@ async def test_a_gone_member_does_not_block_the_others_resume(monkeypatch):
     client = Gone()
     box, vm = members(monkeypatch, client)
     await box.snapshot_network([vm])
-    assert client.calls == ["pause", "FROZEN", "resume:n1", "wait:a"]
+    assert client.calls == ["pause", "FROZEN", "FROZEN", "resume:n1", "wait:a"]
 
 
 async def test_a_cancelled_network_snapshot_still_resumes_and_keeps_its_parts(

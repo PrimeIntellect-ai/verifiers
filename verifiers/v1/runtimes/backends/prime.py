@@ -192,6 +192,8 @@ class PrimeBackend(RuntimeBackend):
         self._awake.set()
         self._snapshots = 0
         """Memory snapshots taken of this box. Each one ended the open streams into it."""
+        self._network_pauses: set[str] = set()
+        """Network checkpoints of this box's pauses: a lost pause answer is a newer one."""
 
     @property
     def published_port(self) -> int:
@@ -395,6 +397,7 @@ class PrimeBackend(RuntimeBackend):
                     else:
                         paused = await self._client.pause_lan_network(network)
                         resume = paused.id
+                        self._network_pauses.add(paused.id)
                         ids = {m.sandbox_id: m.checkpoint_id for m in paused.members}
                         snapshots = [Snapshot(id=ids[m.info.id]) for m in members]
                 except BaseException:
@@ -494,18 +497,32 @@ class PrimeBackend(RuntimeBackend):
         delay = 1.0
         while True:
             try:
-                if peers and network_checkpoint is None:
-                    # The pause's answer was lost: it is the newest, if any.
+                if peers:
                     assert self.lan is not None
-                    latest = await self._client.list_lan_network_checkpoints(
-                        self.lan[0]
-                    )
-                    if not latest:
-                        return
-                    network_checkpoint = latest[0].id
-                    if latest[0].status == "PENDING":
-                        # Its members may still freeze: resume them after.
-                        await self._wait_network_pause(self.lan[0], network_checkpoint)
+                    network = self.lan[0]
+                    if network_checkpoint is None:
+                        # The pause's answer was lost: it is the newest, unless that
+                        # is an earlier pause of this box.
+                        latest = await self._client.list_lan_network_checkpoints(
+                            network
+                        )
+                        if not latest or latest[0].id in self._network_pauses:
+                            return
+                        network_checkpoint = latest[0].id
+                        self._network_pauses.add(network_checkpoint)
+                        # No one owns its snapshots: the box's teardown frees them.
+                        self.stray_snapshots.extend(
+                            Snapshot(id=m.checkpoint_id) for m in latest[0].members
+                        )
+                    # The members of a pending pause may still freeze: resume after.
+                    while (
+                        await self._client.get_lan_network_checkpoint(
+                            network, network_checkpoint
+                        )
+                    ).status == "PENDING":
+                        if time.monotonic() > deadline:
+                            raise SandboxError(f"network {network} did not pause")
+                        await asyncio.sleep(1)
                 # An earlier request may have taken effect after it was given up on.
                 # A member that died or is gone is left as it is.
                 statuses = await self._statuses(members)
@@ -521,10 +538,8 @@ class PrimeBackend(RuntimeBackend):
                 if not peers:
                     await self._client.resume(self.info.id)
                 else:
-                    assert self.lan is not None and network_checkpoint is not None
-                    await self._client.resume_lan_network(
-                        self.lan[0], network_checkpoint
-                    )
+                    assert network_checkpoint is not None
+                    await self._client.resume_lan_network(network, network_checkpoint)
                 await asyncio.gather(
                     *(
                         self._client.wait_for_resume(
