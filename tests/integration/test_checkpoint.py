@@ -44,17 +44,17 @@ async def taken(monkeypatch) -> AsyncIterator[list[str]]:
     recorded once the platform names the snapshot, since a save returns then. Every
     one is deleted after the test, also after a failed one."""
     snapshots: list[str] = []
-    snapshot = PrimeBackend.snapshot
+    snapshot_network = PrimeBackend.snapshot_network
 
-    async def recording(self, named=None):
-        def record(result):
-            snapshots.append(result.id)
+    async def recording(self, peers, named=None):
+        def record(results):
+            snapshots.extend(result.id for result in results)
             if named is not None:
-                named(result)
+                named(results)
 
-        return await snapshot(self, record)
+        return await snapshot_network(self, peers, record)
 
-    monkeypatch.setattr(PrimeBackend, "snapshot", recording)
+    monkeypatch.setattr(PrimeBackend, "snapshot_network", recording)
     yield snapshots
     await PrimeBackend.discard([Snapshot(id=snapshot_id) for snapshot_id in snapshots])
 
