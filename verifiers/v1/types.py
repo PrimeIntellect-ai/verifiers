@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NotRequired
 
 import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer
@@ -247,11 +247,12 @@ class Usage(BaseModel):
 
 
 class RoutedExperts(TypedDict):
-    """Base64 uint8 `[tokens, layers, top_k]` routing and its prompt offset."""
+    """Base64 integer `[tokens, layers, top_k]` routing and its prompt offset."""
 
     data: Any
     shape: list[int]
     start: int
+    dtype: NotRequired[str]
 
 
 class WeightVersionSpan(BaseModel):
