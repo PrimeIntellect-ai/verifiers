@@ -198,11 +198,11 @@ class MessageNode(BaseModel):
     loss_weights: dict[str, FloatStream] | None = None
     """Named loss-weight streams aligned to `token_ids`, consumer-stamped."""
     routed_experts: SkipJsonSchema[np.ndarray | None] = None
-    """This node's slice of the MoE expert-routing array — uint8 `[len(token_ids), layers,
-    top_k]`, the expert ids inference selected for exactly this node's tokens. Attributed from
-    the turn's `generate` payload by `_attribute_routed_experts`; `Branch.routed_experts`
-    concatenates these along the path into the trainer's router-replay input. Rides the wire as
-    a raw-bytes `__nd__` dict; kept off disk by the dump-site `exclude` in prime-rl."""
+    """The creating call's expert IDs for this node's tokens, shaped [tokens, layers, top_k]."""
+    routing_offset: int = 0
+    routing_override: SkipJsonSchema[np.ndarray | None] = None
+    """This response's observed prefix rows that differ from the node-owned routes,
+    starting at the absolute token position routing_offset."""
     sampler_support: SkipJsonSchema[SamplerSupport | None] = None
     """The sampler's support for this node's sampled tokens, one row each: the replayed
     sampling mask of truncated sampling or a head of the sampler's distribution. Assistant
@@ -262,12 +262,12 @@ class MessageNode(BaseModel):
             for name, values in streams.items()
         }
 
-    @field_serializer("routed_experts")
+    @field_serializer("routed_experts", "routing_override")
     def serialize_ndarray_field(self, arr: np.ndarray | None) -> dict | None:
         """Integer array -> raw-bytes `__nd__` dict so it rides the wire (numpy can't JSON)."""
         return None if arr is None else encode_ndarray(arr)
 
-    @field_validator("routed_experts", mode="before")
+    @field_validator("routed_experts", "routing_override", mode="before")
     @classmethod
     def deserialize_ndarray_field(cls, value: Any) -> np.ndarray | None:
         if value is None or isinstance(value, np.ndarray):
@@ -762,36 +762,30 @@ def prepare_turn(
     )
 
 
-def _replace_placeholder_routing_row(
-    trace: Trace, prefix_node_ids: list[int], arr: np.ndarray, off: int
+def _record_prefix_routes(
+    trace: Trace, prefix: list[int], response: MessageNode, rows: np.ndarray, start: int
 ) -> None:
-    """Replace the prefix's placeholder routing row with the one this turn's prefill forwarded."""
-    if not 1 <= off <= arr.shape[0]:
-        return
-    # Only assistant (`sampled`) nodes are affected: the model forward isn't run on  the final
-    # generated token for such turns, meaning its routing decisions are fundamentally unavailable.
-    # But, because routing needs one row per token, that row instead receives an inaccurate
-    # placeholder, attempt to fix up below.
-    node_with_placeholder = None
-    for nid in reversed(prefix_node_ids):
-        if len(trace.nodes[nid].token_ids):
-            node_with_placeholder = trace.nodes[nid]
-            break
-    if node_with_placeholder is None or not node_with_placeholder.sampled:
-        return
-    node_rows = node_with_placeholder.routed_experts
-    if (
-        node_rows is None
-        or node_rows.shape[0] == 0
-        or node_rows.shape[1:] != arr.shape[1:]
-    ):
-        return
-    # Row `i` of this turn's array is sequence position `start + i`, so the prefix's final position
-    # is `arr[off - 1]`. Concatenating widens the node when this turn serialized `uint16`, where an
-    # in-place write would truncate.
-    node_with_placeholder.routed_experts = np.concatenate(
-        [node_rows[:-1], arr[off - 1 : off]], axis=0
-    )
+    """Retain the smallest contiguous span covering this call's changed prefix rows."""
+    first = last = None
+    pos = 0
+    for nid in prefix:
+        node = trace.nodes[nid]
+        end = pos + len(node.token_ids)
+        lo, hi = max(pos, start), min(end, start + len(rows))
+        if lo < hi and node.routed_experts is not None:
+            old = node.routed_experts[lo - pos : hi - pos]
+            new = rows[lo - start : hi - start]
+            if old.shape != new.shape:
+                raise ValueError("Incompatible routed-expert shapes in shared prompt")
+            if not np.array_equal(old, new):
+                changed = np.flatnonzero(np.any(old != new, axis=(1, 2)))
+                if first is None:
+                    first = lo + int(changed[0])
+                last = lo + int(changed[-1]) + 1
+        pos = end
+    if first is not None:
+        response.routing_offset = first
+        response.routing_override = rows[first - start : last - start].copy()
 
 
 def _attribute_routed_experts(
@@ -801,22 +795,18 @@ def _attribute_routed_experts(
     path_len: int,
     payload: Any,
 ) -> None:
-    """Attach each new node's slice of this turn's MoE expert-routing array. The `generate`
-    payload's array covers the turn's prompt+completion from `payload["start"]` (0 = from token
-    0); the nodes created this turn tile sequence positions `[path_len:]` in creation order, so
-    we hand each node `arr[off : off+len(node.token_ids)]` and advance. Reused-prefix nodes keep
-    the routing attributed when they were first created, except for the one position this turn
-    corrects (see `_replace_placeholder_routing_row`). A node whose slice falls outside the
-    array (a `start` past `path_len`, e.g. an unexpected prefix-cache delta) is left unset — the
-    branch then reports no routing rather than misaligning."""
+    """Store new tokens' routes on their nodes and prefix corrections on the response."""
     if payload is None:
         return
     raw = binascii.a2b_base64(payload["data"])
     arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
         payload["shape"]
     )
-    off = path_len - int(payload.get("start", 0) or 0)
-    _replace_placeholder_routing_row(trace, prefix_node_ids, arr, off)
+    start = int(payload.get("start", 0) or 0)
+    off = path_len - start
+    _record_prefix_routes(
+        trace, prefix_node_ids, trace.nodes[new_node_ids[-1]], arr, start
+    )
     needed = off + sum(len(trace.nodes[nid].token_ids) for nid in new_node_ids)
     for nid in new_node_ids:
         n = len(trace.nodes[nid].token_ids)
@@ -1118,7 +1108,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
 
     # Attribute this turn's expert-routing array onto the nodes created this turn (new input
     # nodes in creation order, then the assistant node), each getting the routing for its tokens.
-    # The prefix goes in too, so the position the previous turn could only pad can be corrected.
+    # Keep corrections to a reused prefix with the response that observed them.
     _attribute_routed_experts(
         trace, prefix, new_node_ids, path_len, tokens.routed_experts if tokens else None
     )

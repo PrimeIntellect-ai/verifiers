@@ -54,6 +54,8 @@ EXCLUDE_FIELDS: dict = {
     "nodes": {
         "__all__": {
             "routed_experts",
+            "routing_offset",
+            "routing_override",
             "sampler_support",
         }
     }
@@ -494,14 +496,70 @@ class Branch(BaseModel):
         return token_types if token_types.any() else None
 
     @property
-    def routed_experts(self) -> np.ndarray | None:
-        """uint8 `[tokens, layers, top_k]` routing; partial data returns None."""
+    def node_routed_experts(self) -> np.ndarray | None:
+        """First producer's routing for each node on the path."""
         nodes = [n for n in self.nodes if len(n.token_ids)]
         if not nodes or any(n.routed_experts is None for n in nodes):
             return None
         merged = np.concatenate([n.routed_experts for n in nodes], axis=0)
         total = sum(len(n.token_ids) for n in nodes)
         return merged if merged.shape[0] == total else None
+
+    @property
+    def routed_experts(self) -> np.ndarray | None:
+        """Route history for the last response on this path."""
+        rows = self.node_routed_experts
+        last = next((n for n in reversed(self.nodes) if n.sampled), None)
+        if rows is not None and last is not None and last.routing_override is not None:
+            patch = last.routing_override
+            rows = rows.astype(np.result_type(rows.dtype, patch.dtype), copy=False)
+            rows[last.routing_offset : last.routing_offset + len(patch)] = patch
+        return rows
+
+    def routing_segments(
+        self, base: np.ndarray
+    ) -> Iterator[tuple[int, int, np.ndarray | None]]:
+        """Yield (document end, override offset, override rows) for compatible responses."""
+        if not any(node.routing_override is not None for node in self.nodes):
+            yield len(base), 0, None
+            return
+
+        def history(node: MessageNode, lo: int, hi: int) -> np.ndarray:
+            patch = node.routing_override
+            if patch is None:
+                return base[lo:hi]
+            offset = node.routing_offset
+            a, b = max(lo, offset), min(hi, offset + len(patch))
+            if a >= b:
+                return base[lo:hi]
+            return np.concatenate(
+                (base[lo:a], patch[a - offset : b - offset], base[b:hi])
+            )
+
+        pos = prior_end = 0
+        prior = None
+        for node in self.nodes:
+            pos += len(node.token_ids)
+            if not node.sampled:
+                continue
+            if prior is not None:
+                patches = [n for n in (prior, node) if n.routing_override is not None]
+                if patches:
+                    lo = min(n.routing_offset for n in patches)
+                    # The final sampled token's own forward never scored that response.
+                    hi = min(
+                        prior_end - 1,
+                        max(
+                            n.routing_offset + len(n.routing_override) for n in patches
+                        ),
+                    )
+                    if lo < hi and not np.array_equal(
+                        history(prior, lo, hi), history(node, lo, hi)
+                    ):
+                        yield prior_end, prior.routing_offset, prior.routing_override
+            prior, prior_end = node, pos
+        if prior is not None:
+            yield len(base), prior.routing_offset, prior.routing_override
 
     @property
     def sampler_support(self) -> SamplerSupport | None:

@@ -44,7 +44,9 @@ SCALAR_FIELDS = tuple(
 )
 """Every other serialized field, derived values included: re-sent whole whenever its value changes."""
 
-TRAINING_ARRAY_FIELDS = frozenset({"routed_experts", "sampler_support"})
+TRAINING_ARRAY_FIELDS = frozenset(
+    {"routed_experts", "routing_override", "routing_offset", "sampler_support"}
+)
 """Node fields holding per-token training arrays; never streamed."""
 
 
