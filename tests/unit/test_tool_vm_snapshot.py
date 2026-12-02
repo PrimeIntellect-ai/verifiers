@@ -191,3 +191,20 @@ async def test_a_relay_release_is_retried(monkeypatch):
     relay = relay_module.Relay(Runtime(), "t", running={"dir": "/r", "url": ""})
     await relay.release()
     assert len(attempts) == 3
+
+
+async def test_a_failed_rejoin_ends_the_rollout(monkeypatch):
+    """A VM left off the network fails every later tool call: the segment ends with
+    the rejoin's error instead."""
+    error = SandboxError("rejoining the private network failed: gone")
+
+    async def rejoin(backends):
+        raise error
+
+    monkeypatch.setattr(rollout_module, "rejoin", rejoin)
+    aborted: list = []
+    run = make_rollout(VM("s-box"), {"t": VM("s-tool")})
+    run._session = SimpleNamespace(abort=aborted.append)  # type: ignore[assignment]
+    with pytest.raises(SandboxError):
+        await run._snapshot(lambda named: None)
+    assert aborted == [error]

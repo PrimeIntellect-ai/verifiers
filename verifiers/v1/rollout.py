@@ -1555,8 +1555,7 @@ class Rollout:
             except SandboxError as e:
                 # A VM off the network fails every later tool call: end the rollout
                 # with the reason rather than let its harness fail on them.
-                self._session.error = e
-                self._session.release()
+                self._session.abort(e)
                 raise
             return results
 
