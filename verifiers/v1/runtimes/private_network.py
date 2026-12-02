@@ -15,7 +15,6 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
     PrimeBackend,
     PrimeConfig,
@@ -29,8 +28,6 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 WORKSPACE_TAG = "vf-workspace"
-REJOIN_ATTEMPTS = 3
-"""Attempts of each step of `rejoin`, 1 s apart and doubling."""
 
 
 def tool_vms(
@@ -60,47 +57,6 @@ def tool_vms(
 def lan_host(backend: RuntimeBackend) -> str:
     """The name a LAN member resolves a VM by."""
     return f"{backend.info.id}.sandbox.internal"
-
-
-async def rejoin(backends: list[RuntimeBackend]) -> None:
-    """Join each VM to its LAN network again after a memory snapshot. A VM that resumes in
-    place reaches no LAN peer, by name or address, though the network still lists it as
-    a synced member; leaving and joining again restores its routes and names. Each step
-    is retried (`REJOIN_ATTEMPTS`): a VM left off the network reaches no peer again."""
-    joined = [
-        backend
-        for backend in backends
-        if isinstance(backend, PrimeBackend) and backend.lan is not None
-    ]
-    errors: list[Exception] = []
-    left: list[PrimeBackend] = []
-
-    async def retried(step: Callable[..., Awaitable[object]], *args: object) -> bool:
-        delay = 1.0
-        for attempt in range(REJOIN_ATTEMPTS):
-            try:
-                await step(*args)
-                return True
-            except Exception as e:  # noqa: BLE001 - raised once every VM is back
-                if attempt + 1 == REJOIN_ATTEMPTS:
-                    errors.append(e)
-                    return False
-                await asyncio.sleep(delay)
-                delay *= 2
-        return False
-
-    async with leased_client() as client:
-        # Each VM leaves before any joins again; one that left joins again whatever
-        # becomes of the others.
-        for backend in joined:
-            network, sandbox = backend.lan[0], backend.info.id
-            if await retried(client.remove_lan_member, network, sandbox):
-                left.append(backend)
-        for backend in left:
-            network, sandbox, tags = backend.lan[0], backend.info.id, backend.lan[1]
-            await retried(client._join_lan, network, sandbox, tags)
-    if errors:
-        raise SandboxError(f"rejoining the private network failed: {errors[0]}")
 
 
 def _tag(index: int) -> str:

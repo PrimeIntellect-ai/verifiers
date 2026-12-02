@@ -357,57 +357,108 @@ class PrimeBackend(RuntimeBackend):
     async def snapshot(
         self, taken: Callable[[Snapshot], None] | None = None
     ) -> Snapshot:
+        [snapshot] = await self.snapshot_network(
+            [], None if taken is None else lambda named: taken(named[0])
+        )
+        return snapshot
+
+    async def snapshot_network(
+        self,
+        peers: list[PrimeBackend],
+        taken: Callable[[list[Snapshot]], None] | None = None,
+    ) -> list[Snapshot]:
+        """Snapshot this box and its LAN peers in one stop, in the order
+        `[self, *peers]`. With peers, the stop is a network pause: the platform pauses
+        every member or none, and its network resume brings each one back with its
+        LAN routes."""
         # A pause is the platform's memory snapshot: it stops the box, and the resume
         # continues it. The platform uploads the snapshot after the pause. Until it is
         # durable the snapshot is stray: the platform refuses to delete it while this
-        # box lives, so teardown frees it after.
-        async def create() -> Snapshot:
-            # Shielded as one: a box left paused never runs its rollout again.
-            self._awake.clear()
-            self._snapshots += 1
+        # box lives, so the box's teardown frees it after, a peer's too.
+        members = [self, *peers]
+        network = self.lan[0] if peers and self.lan is not None else None
+        assert network is not None or not peers
+
+        async def create() -> list[Snapshot]:
+            # Shielded as one: a member left paused never runs its rollout again.
+            for member in members:
+                member._awake.clear()
+                member._snapshots += 1
+            resume: str | None = None
             try:
                 try:
-                    paused = await self._client.pause(self.info.id)
+                    if network is None:
+                        paused = await self._client.pause(self.info.id)
+                        snapshots = [Snapshot(id=paused.checkpoint_id)]
+                    else:
+                        paused = await self._client.pause_lan_network(network)
+                        resume = paused.id
+                        ids = {m.sandbox_id: m.checkpoint_id for m in paused.members}
+                        snapshots = [Snapshot(id=ids[m.info.id]) for m in members]
                 except BaseException:
                     # The platform may have accepted a pause whose answer was lost:
-                    # such a box must run again. One that runs, died or is gone is
-                    # left as it is, so a dead box costs no resume retries. A lookup
-                    # that fails otherwise (a 429) may hide a pause: resume, which
-                    # asks again.
-                    try:
-                        status = (await self._client.get(self.info.id)).status
-                    except Exception as e:  # noqa: BLE001 - decides only the resume
-                        gone = "HTTP 404" in str(e) or "not found" in str(e).lower()
-                        status = None if gone else "UNKNOWN"
-                    if status is not None and status not in (
-                        "RUNNING",
-                        *_DEAD_STATUSES,
-                    ):
-                        with contextlib.suppress(Exception):
-                            await self._resume()
+                    # each member must run again. One that runs, died or is gone is
+                    # left as it is, so a dead box costs no resume retries.
+                    with contextlib.suppress(Exception):
+                        if await self._any_paused(members):
+                            await self._resume(peers, resume)
                     raise
-                snapshot = Snapshot(id=paused.checkpoint_id)
                 # Kept whatever comes next: a pause that was not seen to finish can
                 # still have made the snapshot.
-                self.stray_snapshots.append(snapshot)
+                self.stray_snapshots.extend(snapshots)
                 try:
                     if taken is not None:
-                        taken(snapshot)
-                    await self._client.wait_for_pause(
-                        self.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
-                    )
+                        taken(snapshots)
+                    if network is None:
+                        await self._client.wait_for_pause(
+                            self.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
+                        )
+                    else:
+                        await self._wait_network_pause(network, paused.id)
                 finally:
-                    # The pause was accepted, so the box stops or has stopped. It must
-                    # run again also when the wait for it failed.
-                    await self._resume()
+                    # The pause was accepted, so every member stops or has stopped.
+                    # Each must run again also when the wait for it failed.
+                    await self._resume(peers, resume)
             finally:
-                self._awake.set()
-            return snapshot
+                for member in members:
+                    member._awake.set()
+            return snapshots
 
         try:
             return await run_shielded(create())
         except Exception as e:
             raise SandboxError(f"prime checkpoint failed: {e}") from e
+
+    async def _wait_network_pause(self, network: str, checkpoint_id: str) -> None:
+        deadline = time.monotonic() + _PAUSE_SETTLE_SECONDS
+        while True:
+            paused = await self._client.get_lan_network_checkpoint(
+                network, checkpoint_id
+            )
+            if paused.status == "FAILED":
+                errors = [m.error for m in paused.members if m.error]
+                raise SandboxError(f"network {network} pause failed: {errors}")
+            if paused.status != "PENDING":
+                return
+            if time.monotonic() > deadline:
+                raise SandboxError(
+                    f"network {network} did not pause in {_PAUSE_SETTLE_SECONDS}s"
+                )
+            await asyncio.sleep(1)
+
+    async def _any_paused(self, members: list[PrimeBackend]) -> bool:
+        """Whether a member may be paused. A lookup that fails otherwise than with a
+        404 (a 429) may hide a pause."""
+        for member in members:
+            try:
+                status = (await self._client.get(member.info.id)).status
+            except Exception as e:  # noqa: BLE001 - decides only the resume
+                if "HTTP 404" in str(e) or "not found" in str(e).lower():
+                    continue
+                return True
+            if status not in ("RUNNING", *_DEAD_STATUSES):
+                return True
+        return False
 
     @asynccontextmanager
     async def snapshot_pace(self, vms: int = 1) -> AsyncIterator[None]:
@@ -425,20 +476,45 @@ class PrimeBackend(RuntimeBackend):
         async with slots:
             yield
 
-    async def _resume(self) -> None:
-        """Resume the paused box. The pause freed its memory on its node, which another
-        box may have taken: the platform then refuses the resume until there is room
-        again, so ask until it runs or `_RESUME_RETRY_SECONDS` passed."""
+    async def _resume(
+        self, peers: list[PrimeBackend], network_checkpoint: str | None
+    ) -> None:
+        """Resume the paused box, and its peers from their network pause. The pause
+        freed their memory on their nodes, which other boxes may have taken: the
+        platform then refuses a resume until there is room again, so ask until every
+        one runs or `_RESUME_RETRY_SECONDS` passed. A network resume that is refused
+        for one member still resumes the others."""
+        members = [self, *peers]
         deadline = time.monotonic() + _RESUME_RETRY_SECONDS
         delay = 1.0
         while True:
             try:
                 # An earlier request may have taken effect after it was given up on.
-                if (await self._client.get(self.info.id)).status == "RUNNING":
+                statuses = await asyncio.gather(
+                    *(self._client.get(member.info.id) for member in members)
+                )
+                if all(status.status == "RUNNING" for status in statuses):
                     return
-                await self._client.resume(self.info.id)
-                await self._client.wait_for_resume(
-                    self.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
+                if not peers:
+                    await self._client.resume(self.info.id)
+                else:
+                    assert self.lan is not None
+                    if network_checkpoint is None:
+                        # The pause's answer was lost: it is the newest.
+                        latest = await self._client.list_lan_network_checkpoints(
+                            self.lan[0]
+                        )
+                        network_checkpoint = latest[0].id
+                    await self._client.resume_lan_network(
+                        self.lan[0], network_checkpoint
+                    )
+                await asyncio.gather(
+                    *(
+                        self._client.wait_for_resume(
+                            member.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
+                        )
+                        for member in members
+                    )
                 )
                 return
             except Exception as e:
