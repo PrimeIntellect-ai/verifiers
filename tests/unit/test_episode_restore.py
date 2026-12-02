@@ -205,42 +205,11 @@ async def test_a_call_asked_for_another_task_stops_the_replay(monkeypatch):
     assert calls.diverged is not None
 
 
-def test_a_running_call_without_a_saved_trace_runs_fresh_only_before_its_first_turn():
-    calls = EpisodeCalls()
-    calls.start("a", task("x"), None)
-    calls.minted(("a", 0), SimpleNamespace(id="t-a", num_turns=0))
-    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert reason is None
-    assert [(c["seat"], c["n"], c["state"]) for c in point["calls"]] == [
-        ("a", 0, "fresh")
-    ]
-
-    calls.calls[("a", 0)].trace = SimpleNamespace(id="t-a", num_turns=2)
-    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert point is None and reason == "a call 0: it took no memory snapshot"
-
-
-def test_an_episode_with_an_interaction_or_a_run_inside_scoring_has_no_restore_point():
+def test_an_episode_with_an_interaction_has_no_restore_point():
     calls = EpisodeCalls()
     calls.start("user", task("x"), None, interaction=True)
     point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
     assert point is None and "it is an interaction" in reason
-
-    calls = EpisodeCalls()
-    calls.start("solver", task("solve"), None)
-    calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
-    calls.minted(
-        ("solver", 0),
-        SimpleNamespace(
-            id="t-s", num_turns=3, agent=SimpleNamespace(runtime=None), checkpoints=[]
-        ),
-    )
-    calls.minted(
-        ("judge", 0),
-        SimpleNamespace(id="t-j", num_turns=1, agent=SimpleNamespace(runtime=None)),
-    )
-    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert point is None and "inside another run's scoring" in reason
 
 
 def test_a_single_saved_rollout_continues_the_first_call_of_its_seat():
@@ -321,46 +290,59 @@ def test_a_run_in_scoring_with_tool_server_vms_has_no_restore_point():
 def test_a_run_in_scoring_continues_from_the_box_its_judge_saved():
     """An agentic judge runs in the solver's box during the solver's scoring: the
     judge's snapshot of that box continues both, the solver by scoring again."""
+    from verifiers.v1 import grading
+
     calls = EpisodeCalls()
     calls.start("solver", task("solve"), None)
     calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
     solver = in_box(new_trace("solve"), "box-1")
     solver.stop("agent_completed")
     solver.timing.finalize.end = 1.0
+    solver.is_timeout, solver.root_reply = True, "#### 4"
     judge = in_box(new_trace("judge"), "box-1")
     calls.minted(("solver", 0), solver)
     calls.minted(("judge", 0), judge)
 
-    point, reason = episode_restore_point(
-        SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
-    )
+    def solver_checkpoint() -> dict:
+        point, reason = episode_restore_point(
+            SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
+        )
+        assert reason is None
+        point = pickle.loads(pickle.dumps(point))
+        # One box: both calls continue from the same snapshot.
+        assert point["snapshots"] == [{"id": f"s-{judge.id}"}]
+        (entry,) = [c for c in point["calls"] if c["seat"] == "solver"]
+        (checkpoint,) = entry["trace"]["checkpoints"]
+        assert checkpoint["snapshots"] == {"workspace": {"id": f"s-{judge.id}"}}
+        return checkpoint["session"]
 
-    assert reason is None
-    point = pickle.loads(pickle.dumps(point))
-    by_seat = {c["seat"]: c for c in point["calls"]}
-    assert by_seat["judge"]["parent"] == ["solver", 0]
-    (checkpoint,) = by_seat["solver"]["trace"]["checkpoints"]
-    assert checkpoint["snapshots"] == {"workspace": {"id": f"s-{judge.id}"}}
-    assert (
-        checkpoint["session"]["stage"] == "scoring"
-        and checkpoint["session"]["finalized"]
-    )
-    assert checkpoint["session"]["stop"][0] == "agent_completed"
-    # One box: both calls continue from the same snapshot.
-    assert point["snapshots"] == [{"id": f"s-{judge.id}"}]
+    session = solver_checkpoint()
+    assert session["stage"] == "scoring" and session["box"] == "own"
+    # What the rewind to the snapshot clears, the session gives back.
+    assert session["finalized"] and session["stop"][0] == "agent_completed"
+    assert session["timeout"] is True and session["root_reply"] == "#### 4"
 
-    assert checkpoint["session"]["box"] == "own"
-
-    # Isolated scoring: the judge runs in the grading box, which its snapshot restores.
+    # Isolated scoring: the judge runs in the grading box, which its snapshot holds,
+    # with the state that staging gave the graded copy.
     in_box(judge, "grading-box")
+    staged = solver.model_copy(deep=True)
+    staged.state.artifacts = {"/app/answer.txt": b"42"}
+    grader = task("solve")
+    grader.verifier_staged = True
+    grading._grading[id(solver)] = (staged, grader, task("solve"))
+    try:
+        session = solver_checkpoint()
+    finally:
+        grading._grading.pop(id(solver))
+    assert session["box"] == "grading" and session["grading_state"]["artifacts"]
+    assert session["grading_task"] == {"verifier_staged": True}
+
+    # A judge in a box of its own holds nothing of the solver's scoring.
+    calls.calls[("judge", 0)].borrowed = False
     point, reason = episode_restore_point(
         SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
     )
-    assert reason is None
-    (solver_entry,) = [c for c in point["calls"] if c["seat"] == "solver"]
-    (checkpoint,) = solver_entry["trace"]["checkpoints"]
-    assert checkpoint["session"]["box"] == "grading"
-    assert checkpoint["snapshots"] == {"workspace": {"id": f"s-{judge.id}"}}
+    assert point is None and "inside another run's scoring" in reason
 
 
 @pytest.mark.asyncio
@@ -437,23 +419,6 @@ def test_a_replay_brings_back_nested_calls_at_any_depth_in_the_order_they_finish
     assert type(nested[0].state) is vf.State
 
 
-def test_a_continued_call_waiting_for_its_turn_keeps_its_saved_trace():
-    running = new_trace("x")
-    calls = EpisodeCalls()
-    calls.start("a", task("x"), None)
-    calls.minted(("a", 0), running)
-    point, _ = episode_restore_point(
-        SimpleNamespace(id="e1", calls=calls), [saved_trace(running)]
-    )
-
-    # Continued, but not yet minted: the call waits for its agent permit.
-    calls = EpisodeCalls.continuing(point)
-    calls.start("a", task("x"), None)
-    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert reason is None and again["calls"] == point["calls"]
-    assert again["snapshots"] == point["snapshots"]
-
-
 @pytest.mark.asyncio
 async def test_a_diverged_attempt_stops_its_calls_that_still_run():
     calls = EpisodeCalls()
@@ -472,32 +437,6 @@ async def test_a_diverged_attempt_stops_its_calls_that_still_run():
     assert stopped.is_set() and running.cancelled()
 
 
-def test_a_scoring_point_keeps_the_outcome_a_rewind_clears_and_needs_a_borrowed_box():
-    calls = EpisodeCalls()
-    calls.start("solver", task("solve"), None)
-    calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
-    solver = in_box(new_trace("solve"), "box-1")
-    solver.stop("agent_completed")
-    solver.is_timeout = True
-    solver.root_reply = "#### 4"
-    judge = in_box(new_trace("judge"), "box-1")
-    calls.minted(("solver", 0), solver)
-    calls.minted(("judge", 0), judge)
-    point, _ = episode_restore_point(
-        SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
-    )
-    (entry,) = [c for c in point["calls"] if c["seat"] == "solver"]
-    session = entry["trace"]["checkpoints"][0]["session"]
-    assert session["timeout"] is True and session["root_reply"] == "#### 4"
-
-    # A judge in a box of its own holds nothing of the solver's scoring.
-    calls.calls[("judge", 0)].borrowed = False
-    point, reason = episode_restore_point(
-        SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
-    )
-    assert point is None and "inside another run's scoring" in reason
-
-
 def scoring_episode():
     """A solver in scoring whose judge runs in the solver's box, saved."""
     calls = EpisodeCalls()
@@ -513,63 +452,59 @@ def scoring_episode():
     return point
 
 
-def test_a_scoring_retry_from_the_saved_snapshot_offers_its_nested_calls_again():
-    calls = EpisodeCalls.continuing(scoring_episode())
-    calls.start("solver", task("solve"), None)
-    key, first = calls.start("judge", task("judge"), ("solver", 0))
-    assert first is not None
-    # The solver's scoring failed and retries from the same snapshot: so does the judge.
-    calls.retry_nested(("solver", 0), from_saved=True)
-    assert calls.start("judge", task("judge"), ("solver", 0)) == (key, first)
-    # The solver starts over in a new box: the judge runs fresh.
-    calls.retry_nested(("solver", 0), from_saved=False)
-    assert calls.start("judge", task("judge"), ("solver", 0))[1] is None
-
-
-def test_saved_calls_the_replay_has_not_reached_stay_in_a_later_save():
+def test_a_save_during_a_replay_keeps_the_saved_calls():
+    """A save before the replay reaches a saved call, while the solver's box restores,
+    or while the judge waits for its agent permit still holds both calls."""
     point = scoring_episode()
     calls = EpisodeCalls.continuing(point)
-    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert reason is None
-    assert sorted((c["seat"], c["n"]) for c in again["calls"]) == [
-        ("judge", 0),
-        ("solver", 0),
-    ]
-    assert again["snapshots"] == point["snapshots"]
+
+    def saved_again() -> None:
+        again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+        assert reason is None and again["snapshots"] == point["snapshots"]
+        assert sorted((c["seat"], c["n"]) for c in again["calls"]) == [
+            ("judge", 0),
+            ("solver", 0),
+        ]
+
+    saved_again()
+    key, saved = calls.start("solver", task("solve"), None)
+    calls.minted(key, vf.Trace.model_validate(saved["trace"]))
+    saved_again()
+    calls.start("judge", task("judge"), ("solver", 0))
+    saved_again()
+
+
+def test_running_calls_in_one_box_have_no_restore_point():
+    """Each judge snapshots the shared box at its own moment: no restore continues
+    both from one box."""
+    calls = EpisodeCalls()
+    calls.start("solver", task("solve"), None)
+    judges = []
+    for prompt in ("judge a", "judge b"):
+        key, _ = calls.start("judge", task(prompt), ("solver", 0), borrowed=True)
+        judges.append(in_box(new_trace(prompt), "box-1"))
+        calls.minted(key, judges[-1])
+    calls.minted(("solver", 0), in_box(new_trace("solve"), "box-1"))
+    point, reason = episode_restore_point(
+        SimpleNamespace(id="e1", calls=calls), [saved_trace(j) for j in judges]
+    )
+    assert point is None and reason.endswith("they run in one box")
+
+
+def test_a_saved_point_lost_in_a_borrowed_box_stops_the_replay():
+    calls = EpisodeCalls.continuing(scoring_episode())
+    calls.start("solver", task("solve"), None)
+    key, _ = calls.start("judge", task("judge"), ("solver", 0))
+    calls.lost(key)
+    assert "led nowhere in a borrowed box" in calls.diverged
+    with pytest.raises(ReplayDiverged):
+        calls.start("judge", task("judge"), ("solver", 0))
 
 
 def test_a_trace_the_caller_hands_over_is_logged_but_not_replayed():
     calls = EpisodeCalls.continuing(scoring_episode())
     key, saved = calls.start("solver", task("solve"), None, replay=False)
     assert key == ("solver", 0) and saved is None and ("solver", 0) not in calls.memo
-
-
-def test_an_isolated_scoring_point_keeps_the_state_grading_staged():
-    from verifiers.v1 import grading
-
-    calls = EpisodeCalls()
-    calls.start("solver", task("solve"), None)
-    calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
-    solver = in_box(new_trace("solve"), "box-1")
-    judge = in_box(new_trace("judge"), "grading-box")
-    calls.minted(("solver", 0), solver)
-    calls.minted(("judge", 0), judge)
-    staged = solver.model_copy(deep=True)
-    staged.state.artifacts = {"/app/answer.txt": b"42"}
-    grader, original = task("solve"), task("solve")
-    grader.verifier_staged = True
-    grading._grading[id(solver)] = (staged, grader, original)
-    try:
-        point, _ = episode_restore_point(
-            SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
-        )
-    finally:
-        grading._grading.pop(id(solver))
-    (entry,) = [c for c in point["calls"] if c["seat"] == "solver"]
-    session = entry["trace"]["checkpoints"][0]["session"]
-    assert session["box"] == "grading" and session["grading_state"]["artifacts"]
-    # What staging set on the grader task, which a restored grading box gets back.
-    assert session["grading_task"] == {"verifier_staged": True}
 
 
 def test_a_scoring_retry_offers_again_the_nested_calls_not_reached_or_replayed():
@@ -595,35 +530,6 @@ def test_a_scoring_retry_offers_again_the_nested_calls_not_reached_or_replayed()
     assert sorted(calls.memo) == [("helper", 0), ("judge", 0)]
 
 
-def test_a_scoring_retry_keeps_the_keys_other_calls_hold():
-    calls = EpisodeCalls.continuing(scoring_episode())
-    calls.start("solver", task("solve"), None)
-    calls.start("judge", task("judge"), ("solver", 0))
-    # Another solver's judge took the next judge key meanwhile.
-    calls.start("judge", task("other"), ("solver", 1))
-    calls.retry_nested(("solver", 0), from_saved=True)
-    # The judge takes its saved point again; the other judge keeps its key.
-    assert calls.start("judge", task("judge"), ("solver", 0))[0] == ("judge", 0)
-    assert ("judge", 1) in calls.calls
-    assert calls.start("judge", task("next"), None)[0] == ("judge", 2)
-
-
-def test_a_save_while_a_continued_run_restores_its_scoring_box_keeps_the_point():
-    """The solver's scoring-stage trace is minted while its box restores, before its
-    judge took its saved point: a save then still holds both."""
-    point = scoring_episode()
-    calls = EpisodeCalls.continuing(point)
-    key, saved = calls.start("solver", task("solve"), None)
-    calls.minted(key, vf.Trace.model_validate(saved["trace"]))
-    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert reason is None
-    assert sorted((c["seat"], c["n"]) for c in again["calls"]) == [
-        ("judge", 0),
-        ("solver", 0),
-    ]
-    assert again["snapshots"] == point["snapshots"]
-
-
 def test_a_grading_retry_offers_the_nested_saved_calls_again():
     calls = EpisodeCalls.continuing(scoring_episode())
     seats = agents(calls, [], "solver", "judge")
@@ -640,13 +546,18 @@ def test_a_grading_retry_offers_the_nested_saved_calls_again():
 
 
 def test_a_call_that_runs_fresh_keeps_its_key_for_later_calls_of_its_seat():
-    """Call 0 had not started its trace at the save, call 1 had. On replay, call 0
-    runs fresh under its own key and call 1 still finds its saved point."""
+    """Call 0 had not started its trace at the save, call 1 had: call 0 is saved as
+    fresh. On replay, call 0 runs fresh under its own key and call 1 still finds its
+    saved point."""
     calls = EpisodeCalls()
     calls.start("a", task("x"), None)
     calls.start("a", task("y"), None)
     point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
     assert reason is None
+    assert [(c["n"], c["state"]) for c in point["calls"]] == [
+        (0, "fresh"),
+        (1, "fresh"),
+    ]
     later = {**point["calls"][1], "state": "running", "trace": {}}
     calls = EpisodeCalls.continuing({**point, "calls": [point["calls"][0], later]})
     assert calls.start("a", task("x"), None) == (("a", 0), None)
@@ -655,6 +566,13 @@ def test_a_call_that_runs_fresh_keeps_its_key_for_later_calls_of_its_seat():
     calls = EpisodeCalls.continuing(point)
     with pytest.raises(ReplayDiverged):
         calls.start("a", task("y"), None)
+
+    # Once it made a turn, a call without a saved trace leaves no restore point.
+    calls = EpisodeCalls()
+    calls.start("a", task("x"), None)
+    calls.minted(("a", 0), SimpleNamespace(id="t-a", num_turns=2))
+    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert point is None and reason == "a call 0: it took no memory snapshot"
 
 
 def test_a_scoring_retry_offers_a_fresh_nested_call_its_key_again():
@@ -676,27 +594,6 @@ def test_a_scoring_retry_offers_a_fresh_nested_call_its_key_again():
         calls.retry_nested(("solver", 0), from_saved=True)
 
 
-def test_a_new_call_skips_keys_a_replayed_call_took():
-    calls = EpisodeCalls()
-    calls.calls[("judge", 0)] = SimpleNamespace(parent=None)
-    assert calls.start("judge", task("x"), None)[0] == ("judge", 1)
-
-
-def test_a_save_while_a_nested_call_waits_for_its_permit_keeps_the_point():
-    point = scoring_episode()
-    calls = EpisodeCalls.continuing(point)
-    key, saved = calls.start("solver", task("solve"), None)
-    calls.minted(key, vf.Trace.model_validate(saved["trace"]))
-    # The judge took its saved point but waits for its agent permit.
-    calls.start("judge", task("judge"), ("solver", 0))
-    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert reason is None
-    assert sorted((c["seat"], c["n"]) for c in again["calls"]) == [
-        ("judge", 0),
-        ("solver", 0),
-    ]
-
-
 def test_a_saved_call_of_another_calls_scoring_keeps_its_key():
     """Solver 0's scoring retries and rewinds the judge counter. Meanwhile solver 1's
     judge starts: it skips the key of solver 0's saved judge, which still takes it."""
@@ -708,3 +605,4 @@ def test_a_saved_call_of_another_calls_scoring_keeps_its_key():
     assert other == ("judge", 1) and saved is None
     key, saved = calls.start("judge", task("judge"), ("solver", 0))
     assert key == ("judge", 0) and saved is not None
+    assert calls.start("judge", task("next"), None)[0] == ("judge", 2)
