@@ -854,6 +854,7 @@ class Agent:
         route: ModelRoute | None = None,
         restore: dict[str, Any] | None = None,
         on_retry: Callable[[bool], None] | None = None,
+        on_lost: Callable[[], None] | None = None,
     ) -> Trace:
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
@@ -958,6 +959,18 @@ class Agent:
                         and target.id == offered
                         and target.id in failed_restores
                     ):
+                        if runtime is not None:
+                            # A borrowed box holds what the lost attempt did: a run
+                            # that starts over there would build on it. The owner
+                            # starts over instead (`on_lost`).
+                            logger.warning(
+                                "Not starting rollout over on a borrowed box: saved "
+                                "trace %s led nowhere",
+                                target.id,
+                            )
+                            if on_lost is not None:
+                                on_lost()
+                            break
                         # The owner's saved trace is an offer, not an attempt of
                         # this run: without it the rollout would have started over,
                         # so it does that now and keeps its retries.
@@ -1442,6 +1455,11 @@ class _EpisodeAgent(Agent):
                 # run fresh when it starts over.
                 on_retry=(
                     (lambda from_saved: self._calls.retry_nested(key, from_saved))
+                    if self._calls is not None and key is not None
+                    else None
+                ),
+                on_lost=(
+                    (lambda: self._calls.lost(key))
                     if self._calls is not None and key is not None
                     else None
                 ),

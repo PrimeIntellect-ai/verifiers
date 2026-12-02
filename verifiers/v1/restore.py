@@ -97,7 +97,8 @@ class EpisodeCalls:
     calls: dict[CallKey, _Call] = field(default_factory=dict)
     counts: Counter[str] = field(default_factory=Counter)
     diverged: str | None = None
-    """Why the replay stopped, once a call did not match the saved one."""
+    """Why the replay stopped: a call did not match the saved one, or a saved point led
+    nowhere in a borrowed box (`lost`)."""
     finishes: int = 0
     consumed: dict[CallKey, dict[str, Any]] = field(default_factory=dict)
     """The saved calls this attempt took out of `memo`, to offer again to a call whose
@@ -143,6 +144,8 @@ class EpisodeCalls:
         Raises `ReplayDiverged` when the saved call was asked to do something else. An
         `interaction` is keyed and recorded, but never saved, so it replays nothing;
         nor does a call that continues a trace its caller gave it (`replay=False`)."""
+        if self.diverged is not None:
+            raise ReplayDiverged(self.diverged)
         key = self._next_key(seat, parent, replay=not interaction)
         state = state_cls(type(task))
         call = _Call(
@@ -180,6 +183,14 @@ class EpisodeCalls:
             return key, None
         call.pending = saved
         return key, saved
+
+    def lost(self, key: CallKey) -> None:
+        """`key`'s saved point led nowhere in a box it borrowed, which it cannot start
+        over in. The replay stops, and the episode starts over."""
+        seat, n = key
+        self.diverged = (
+            f"{seat} call {n}: its saved point led nowhere in a borrowed box"
+        )
 
     def retry_nested(self, key: CallKey, from_saved: bool) -> None:
         """`key`'s run starts another attempt. From its saved snapshot (`from_saved`),
@@ -407,6 +418,19 @@ def episode_restore_point(
                 workspace = _snapshots(restore_entry(saved_child))[WORKSPACE]
                 return workspace, runtime.id == box
         return None
+
+    # Calls that run in one box at once each snapshot it at their own moment: no
+    # restore continues all of them from one box.
+    boxes: dict[str, list[_Call]] = {}
+    for call in calls.calls.values():
+        if call.finished or call.trace is None or call.trace.id not in by_trace:
+            continue
+        if (runtime := call.trace.agent.runtime) is not None:
+            boxes.setdefault(runtime.id, []).append(call)
+    for shared in boxes.values():
+        if len(shared) > 1:
+            names = ", ".join(f"{c.seat} call {c.n}" for c in shared)
+            return None, f"{names}: they run in one box"
 
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
