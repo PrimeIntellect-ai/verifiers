@@ -135,7 +135,7 @@ def test_a_lost_pause_resumes_only_a_box_that_may_be_paused(
                 raise lookup
             return SimpleNamespace(status=lookup)
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     async def scenario():
@@ -166,7 +166,7 @@ def test_a_snapshot_is_named_before_the_box_stops(monkeypatch, taken_fails):
         async def wait_for_pause(self, sandbox_id, timeout_seconds):
             calls.append("paused")
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     def taken(snapshot):
