@@ -1,6 +1,7 @@
 """A rollout snapshots its tool server VMs with its box, and its teardown frees every
 snapshot nothing restores."""
 
+import asyncio
 import contextlib
 from types import SimpleNamespace
 
@@ -119,3 +120,63 @@ async def test_rejoin_brings_back_every_vm_that_left_though_one_fails(monkeypatc
     with pytest.raises(SandboxError):
         await private_network.rejoin(backends)
     assert calls == ["leave:a", "leave:b", "leave:c", "join:a", "join:c"]
+
+
+async def test_a_cancelled_snapshot_still_leaves_every_part_to_the_box(monkeypatch):
+    """A pause goes on when its caller is cancelled: the VM's snapshot must still reach
+    the box's strays, which its teardown frees."""
+    rejoined = asyncio.Event()
+
+    async def rejoin(backends):
+        rejoined.set()
+
+    monkeypatch.setattr(rollout_module, "rejoin", rejoin)
+
+    class SlowVM(VM):
+        async def snapshot(self, taken=None) -> Snapshot:
+            await asyncio.sleep(0.2)
+            return await super().snapshot(taken)
+
+    box, tool = VM("s-box"), SlowVM("s-tool")
+    capture = asyncio.create_task(
+        make_rollout(box, {"t": tool})._snapshot(lambda named: None)
+    )
+    await asyncio.sleep(0.05)
+    capture.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await capture
+    await asyncio.wait_for(rejoined.wait(), 1)
+    assert {s.id for s in box.stray_snapshots} == {"s-box", "s-tool"}
+    assert tool.stray_snapshots == []
+
+
+def test_a_checkpoint_missing_any_snapshot_restores_no_more():
+    run = Rollout.__new__(Rollout)
+    checkpoint = Checkpoint(
+        id="s-box",
+        snapshots={"workspace": Snapshot(id="s-box"), "tool:t": Snapshot(id="s-tool")},
+    )
+    run.trace = SimpleNamespace(checkpoints=[checkpoint])  # type: ignore[assignment]
+    run.deleted_snapshots = set()
+    run.record_deleted(["s-box"])
+    assert checkpoint.deleted and checkpoint.session is None
+
+
+async def test_a_relay_release_is_retried(monkeypatch):
+    from verifiers.v1.interception import relay as relay_module
+
+    attempts: list[int] = []
+
+    class Runtime:
+        async def run(self, argv, env):
+            attempts.append(1)
+            failed = len(attempts) < 3
+            return SimpleNamespace(exit_code=int(failed), stderr="busy", stdout="")
+
+    async def sleep(seconds):
+        return None
+
+    monkeypatch.setattr(relay_module.asyncio, "sleep", sleep)
+    relay = relay_module.Relay(Runtime(), "t", running={"dir": "/r", "url": ""})
+    await relay.release()
+    assert len(attempts) == 3

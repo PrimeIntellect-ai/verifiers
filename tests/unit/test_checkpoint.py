@@ -175,7 +175,7 @@ class SlowBackend:
         self.deleted: list[str] = []
         self.stray_snapshots: list[vf.Snapshot] = []
 
-    def snapshot_pace(self):
+    def snapshot_pace(self, vms=1):
         return contextlib.nullcontext()
 
     async def snapshot(self, taken=None) -> vf.Snapshot:

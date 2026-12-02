@@ -717,6 +717,13 @@ class Rollout:
                                 for relay, url in self._tool_relays.values()
                             ),
                         )
+                        # The snapshot held the tool relays (`_capture`).
+                        await asyncio.gather(
+                            *(
+                                relay.release()
+                                for relay, _ in self._tool_relays.values()
+                            )
+                        )
                 async with (
                     boundary(HarnessError, "opening harness session"),
                 ):
@@ -1308,25 +1315,63 @@ class Rollout:
         self._tools_busy = False
         deadline = loop.time() + TOOLS_REST_SECONDS
         # The pace is waited for before the box is held, not while, and so is the rest
-        # of its tool calls: a busy box keeps no snapshot slot. The hold follows the
-        # rest without a yield, so the box takes the slot again until it is at rest.
+        # of its tool calls: a busy box keeps no snapshot slot. The tool relays' drain
+        # below makes the stop safe if a call started meanwhile.
+        if not await self._tools_rest(deadline):
+            self._tools_busy = not self._closed
+            return None
         held = AsyncExitStack()
-        while True:
-            if not await self._tools_rest(deadline):
-                self._tools_busy = not self._closed
-                return None
-            try:
-                await held.enter_async_context(self.runtime.backend.snapshot_pace())
-                await held.enter_async_context(self._capturing)
-            except BaseException:
-                await held.aclose()
-                raise
-            if not self.deployment.tool_vms or session.asking.is_set():
-                break
+        try:
+            await held.enter_async_context(
+                self.runtime.backend.snapshot_pace(1 + len(self.deployment.tool_vms))
+            )
+            await held.enter_async_context(self._capturing)
+        except BaseException:
             await held.aclose()
+            raise
         async with held:
             if self._closed:
                 return None
+            relays = [relay for relay, _ in self._tool_relays.values()]
+            if relays:
+                # `asking` does not rule out a call that a harness runs beside its
+                # model call or another tool's verdict. The relays send no new call,
+                # and the snapshot waits for the open ones. Before the box is held: a
+                # call may need the host to end (`/state`).
+                async def release() -> None:
+                    if self._closed:
+                        return  # its teardown stops the relays
+                    # Shielded: a relay left held never sends the rollout's calls.
+                    results = await asyncio.shield(
+                        asyncio.gather(
+                            *(relay.release() for relay in relays),
+                            return_exceptions=True,
+                        )
+                    )
+                    for error in results:
+                        if isinstance(error, BaseException):
+                            # Its tool calls now wait until the agent's deadline.
+                            logger.error(
+                                "tool relay held after a memory snapshot "
+                                "(rollout %s): %s",
+                                self.trace.id,
+                                error,
+                            )
+
+                held.push_async_callback(release)
+                left = max(deadline - loop.time(), 1.0)
+                try:
+                    drained = await asyncio.gather(
+                        *(relay.hold(left) for relay in relays)
+                    )
+                except RelayError as e:
+                    logger.warning(
+                        "rollout %s took no memory snapshot: %s", self.trace.id, e
+                    )
+                    return None
+                if not all(drained):
+                    self._tools_busy = not self._closed
+                    return None
             session.hold()
             try:
                 # Another commit can begin after the previous one wakes this waiter.
@@ -1484,20 +1529,27 @@ class Rollout:
 
         if not vms:
             return {WORKSPACE: await backend.snapshot(name(WORKSPACE))}
-        main, *named = await asyncio.gather(
-            backend.snapshot(name(WORKSPACE)),
-            *(vm.snapshot(name(role)) for role, vm in vms.items()),
-            return_exceptions=True,
-        )
-        # Only the box's teardown frees what nothing restores, a VM's failed
-        # snapshots too.
-        stray = backend.stray_snapshots
-        for vm in vms.values():
-            stray.extend(vm.stray_snapshots)
-            vm.stray_snapshots.clear()
-        # Before the box gets a reply: its next tool call needs the LAN. Shielded: a
-        # VM that a cancelled rejoin left off the network reaches no peer again.
-        await asyncio.shield(rejoin([backend, *vms.values()]))
+
+        async def stop() -> list[Snapshot | BaseException]:
+            results = await asyncio.gather(
+                backend.snapshot(name(WORKSPACE)),
+                *(vm.snapshot(name(role)) for role, vm in vms.items()),
+                return_exceptions=True,
+            )
+            # Only the box's teardown frees what nothing restores, a VM's failed
+            # snapshots too.
+            stray = backend.stray_snapshots
+            for vm in vms.values():
+                stray.extend(vm.stray_snapshots)
+                vm.stray_snapshots.clear()
+            # Before the box gets a reply: its next tool call needs the LAN.
+            await rejoin([backend, *vms.values()])
+            return results
+
+        # Shielded: each pause goes on when cancelled, and so must the move of its
+        # snapshot to the box's strays and the rejoin, or a VM that left the network
+        # reaches no peer again.
+        main, *named = await asyncio.shield(stop())
         failed = [e for e in (main, *named) if isinstance(e, BaseException)]
         if failed:
             raise failed[0]
@@ -1568,10 +1620,7 @@ class Rollout:
                 *(
                     s
                     for c in self.trace.checkpoints
-                    if c.time.end
-                    and not c.deleted
-                    and not c.pinned
-                    and c.id not in keep
+                    if c.time.end and not c.pinned and c.id not in keep
                     for s in c.snapshots.values()
                     if s.id not in self.deleted_snapshots
                 ),
@@ -1585,11 +1634,12 @@ class Rollout:
                 self.record_deleted(await self.runtime.backend.discard_snapshots(drop))
 
     def record_deleted(self, ids: list[str]) -> None:
-        """Mark the snapshots with these ids deleted, and a checkpoint deleted once all
-        of its snapshots are."""
+        """Mark the snapshots with these ids deleted, and a checkpoint deleted once any
+        of its snapshots is: it restores no more, though its other snapshots may still
+        wait to be deleted."""
         self.deleted_snapshots.update(ids)
         for checkpoint in self.trace.checkpoints:
-            if all(
+            if any(
                 s.id in self.deleted_snapshots for s in checkpoint.snapshots.values()
             ):
                 checkpoint.deleted = True
@@ -1668,7 +1718,7 @@ class Rollout:
                             *(
                                 s
                                 for c in self.trace.checkpoints
-                                if not c.deleted and not c.pinned
+                                if not c.pinned
                                 for s in c.snapshots.values()
                                 if s.id not in self.deleted_snapshots
                             ),

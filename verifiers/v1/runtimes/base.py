@@ -291,10 +291,11 @@ class RuntimeBackend(ABC):
         here. The snapshot becomes restorable only later (`wait_snapshot`)."""
         raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
 
-    def snapshot_pace(self) -> AbstractAsyncContextManager[Any]:
+    def snapshot_pace(self, vms: int = 1) -> AbstractAsyncContextManager[Any]:
         """Entered around a snapshot and what holds the box for it: a backend that
         paces snapshots (`snapshots_per_min`) waits for its turn here, before the box
-        is held."""
+        is held. `vms` counts the VMs that stop together (the box and its tool server
+        VMs), each one snapshot of the pace."""
         return contextlib.nullcontext()
 
     async def attach(

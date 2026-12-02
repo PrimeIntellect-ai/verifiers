@@ -458,8 +458,9 @@ class Checkpoint(BaseModel):
     """Whether the rollout's owner holds the snapshot (`save_all`): no rollout deletes
     it, the owner does."""
     deleted: bool = False
-    """Whether the snapshot was deleted (by `RolloutCheckpointConfig.keep`, or once the
-    run is final): it can no longer be restored."""
+    """Whether a snapshot of the checkpoint was deleted (by
+    `RolloutCheckpointConfig.keep`, or once the run is final): it can no longer be
+    restored."""
 
     @model_validator(mode="before")
     @classmethod

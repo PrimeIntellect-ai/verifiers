@@ -8,7 +8,8 @@ to a new URL or new secrets without the harness noticing: `Relay.reroute`.
 Each rollout runs its own relay, under `RELAY_ROOT/<name>` and on a port of its own, so
 rollouts that share a box never share one. A rollout that can continue from a memory
 snapshot also reaches each tool server VM through a relay of its own (`direct`): the
-harness's connections then end in the box, and a restore moves only the relay.
+harness's connections then end in the box, and a restore moves only the relay. The host
+holds those relays while it snapshots the box with its tool server VMs (`Relay.hold`).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import shlex
 import time
 import uuid
@@ -31,6 +33,8 @@ RELAY_SOURCE = (Path(__file__).resolve().parent / "server.py").read_text()
 RELAY_ROOT = "/tmp/vf-relay"
 RELAY_START_SECONDS = 60
 """How long a launched relay gets to accept connections."""
+RELEASE_ATTEMPTS = 5
+"""Attempts to end a relay's hold, 1 s apart and doubling: about 15 s in all."""
 
 
 def route_config(upstream: str, tokens: dict[str, str]) -> bytes:
@@ -122,6 +126,11 @@ class Relay:
         """Where the relay appends the reason for each request it gives up on."""
         return f"{self.dir}/failures"
 
+    @property
+    def drained_path(self) -> str:
+        """Present while the relay is held and has no request open."""
+        return f"{self.dir}/drained"
+
     async def _start(self) -> None:
         # Each launch reads its port from a file of its own: a relay an earlier attempt
         # left in the box can never answer for this one.
@@ -135,7 +144,7 @@ class Relay:
         args = ["--config", self.config_path, "--port", "0", "--ready", ready]
         args += ["--failures", self.failures_path]
         if self.direct:
-            args.append("--direct")
+            args += ["--direct", "--drained", self.drained_path]
         await self.runtime.run_background(
             [*program, *args, "--pid", self.pid_path], {}, log=f"{self.dir}/relay.log"
         )
@@ -211,6 +220,42 @@ class Relay:
         except RelayError as e:
             raise RelayError(f"the relay did not reload: {e}") from e
         self.upstream, self.tokens = upstream, tokens
+
+    async def hold(self, timeout: float) -> bool:
+        """Make the relay send no new request upstream, and wait up to `timeout`
+        seconds until no tool call is open. False when one still is. The relay stays held
+        until `release`, also in a box that a snapshot taken meanwhile restores."""
+        pid, drained = shlex.quote(self.pid_path), shlex.quote(self.drained_path)
+        script = (
+            f'kill -USR1 "$(cat {pid})" || exit 2; '
+            f"end=$(($(date +%s) + {math.ceil(timeout)})); "
+            f"until [ -e {drained} ]; do "
+            '[ "$(date +%s)" -ge "$end" ] && exit 1; sleep 0.05; done'
+        )
+        result = await self.runtime.run(["sh", "-c", script], {})
+        if result.exit_code == 2:
+            raise RelayError(f"the relay did not hold: {result.stderr.strip()[-500:]}")
+        return result.exit_code == 0
+
+    async def release(self) -> None:
+        """End a `hold`. Retried: a relay left held sends none of the harness's calls
+        again."""
+        pid = shlex.quote(self.pid_path)
+        delay = 1.0
+        for attempt in range(RELEASE_ATTEMPTS):
+            try:
+                result = await self.runtime.run(
+                    ["sh", "-c", f'kill -USR2 "$(cat {pid})"'], {}
+                )
+                if not result.exit_code:
+                    return
+                error = result.stderr.strip()[-500:]
+            except Exception as e:  # noqa: BLE001 - raised after the last attempt
+                error = repr(e)
+            if attempt + 1 < RELEASE_ATTEMPTS:
+                await asyncio.sleep(delay)
+                delay *= 2
+        raise RelayError(f"the relay did not release: {error}")
 
     async def failure(self) -> RelayError | None:
         """The relay's failure, if it gave up on a request or exited; for a harness that

@@ -30,6 +30,9 @@ from verifiers.v1.interception.relay import (
 from verifiers.v1.interception.server import SERVER_HEADER
 
 TIMEOUT = 5
+TOOL_CALL = json.dumps(
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tick"}}
+).encode()
 
 
 class FakeUpstream:
@@ -145,12 +148,13 @@ class Relay:
         self.write(upstream, tokens)
         ready = tmp_path / "port"
         self.failures = tmp_path / "failures"
+        self.drained = tmp_path / "drained"
         self.stderr = (tmp_path / "relay.log").open("w+")
         self.process = subprocess.Popen(
             [sys.executable, str(script), "--config", str(self.config)]
             + ["--port", "0", "--ready", str(ready)]
             + ["--failures", str(self.failures)]
-            + (["--direct"] if direct else []),
+            + (["--direct", "--drained", str(self.drained)] if direct else []),
             stderr=self.stderr,
         )
         self.port = int(wait_for(lambda: ready.exists() and ready.read_text()))
@@ -639,6 +643,91 @@ def test_a_direct_relay_waits_for_an_upstream_it_cannot_reach(upstreams, make_re
     response = connection.getresponse()
     assert response.status == 200
     assert json.loads(response.read()) == {"ok": True}
+
+
+def test_a_held_relay_sends_nothing_new_and_drains(upstreams, make_relay):
+    """While the host snapshots the box with a tool server VM, the relay sends no new
+    call, and it marks when the open ones ended."""
+    a, _ = upstreams
+    go = threading.Event()
+
+    def respond(handler) -> None:
+        go.wait(TIMEOUT)
+        reply(handler, 200, {"ok": True})
+
+    a.respond = respond
+    relay = make_relay(a.url, direct=True)
+    first = relay.connect()
+    first.request("POST", "/mcp", TOOL_CALL, {})
+    wait_for(lambda: a.requests.qsize() == 1)
+    os.kill(relay.process.pid, signal.SIGUSR1)
+    wait_for(lambda: "held, 1 tool calls open" in Path(relay.stderr.name).read_text())
+    assert not relay.drained.exists()
+
+    second = relay.connect()
+    results: queue.Queue[int] = queue.Queue()
+
+    def call() -> None:
+        second.request("POST", "/mcp", TOOL_CALL, {})
+        results.put(second.getresponse().status)
+
+    threading.Thread(target=call, daemon=True).start()
+    go.set()
+    assert first.getresponse().status == 200
+    wait_for(relay.drained.exists)
+    time.sleep(0.3)
+    assert a.requests.qsize() == 1 and results.empty()
+
+    os.kill(relay.process.pid, signal.SIGUSR2)
+    assert results.get(timeout=TIMEOUT) == 200
+    assert a.requests.qsize() == 2 and not relay.drained.exists()
+
+
+def test_an_open_notification_stream_does_not_keep_a_relay_from_draining(
+    upstreams, make_relay
+):
+    """An MCP client keeps a stream of server notifications open for good (a GET, or a
+    `subscriptions/listen` POST): it is no tool call, so a snapshot need not wait for
+    it."""
+    a, _ = upstreams
+    a.respond = keepalives(a)
+    relay = make_relay(a.url, direct=True)
+    stream = relay.connect()
+    stream.request("GET", "/mcp", headers={"Accept": "text/event-stream"})
+    assert stream.getresponse().status == 200
+    listen = relay.connect()
+    body = {"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
+    listen.request("POST", "/mcp", json.dumps(body).encode(), {})
+    assert listen.getresponse().status == 200
+    os.kill(relay.process.pid, signal.SIGUSR1)
+    wait_for(relay.drained.exists)
+
+
+async def test_the_host_holds_a_relay_until_its_calls_end(
+    tmp_path, upstreams, make_relay
+):
+    from verifiers.v1.interception.relay import Relay as HostRelay
+
+    a, _ = upstreams
+    go = threading.Event()
+
+    def respond(handler) -> None:
+        go.wait(TIMEOUT)
+        reply(handler, 200, {"ok": True})
+
+    a.respond = respond
+    relay = make_relay(a.url, direct=True)
+    (tmp_path / "pid").write_text(f"{relay.process.pid}\n")
+    host = HostRelay(LocalRuntime(), "t", running={"dir": str(tmp_path), "url": ""})
+    connection = relay.connect()
+    connection.request("POST", "/mcp", TOOL_CALL, {})
+    wait_for(lambda: a.requests.qsize() == 1)
+    assert not await host.hold(1)
+    go.set()
+    assert connection.getresponse().status == 200
+    assert await host.hold(5)
+    await host.release()
+    wait_for(lambda: not relay.drained.exists())
 
 
 class FakeRuntime:

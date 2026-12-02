@@ -410,13 +410,14 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"prime checkpoint failed: {e}") from e
 
     @asynccontextmanager
-    async def snapshot_pace(self) -> AsyncIterator[None]:
+    async def snapshot_pace(self, vms: int = 1) -> AsyncIterator[None]:
         limiter = creation_limiter(
             (self.config.snapshots_per_min or 0) / 60, "prime-snapshot", run_scope()
         )
         if limiter is not None:
-            async with limiter:
-                pass
+            for _ in range(vms):
+                async with limiter:
+                    pass
         loop = asyncio.get_running_loop()
         slots = _snapshot_slots.get(loop)
         if slots is None:
