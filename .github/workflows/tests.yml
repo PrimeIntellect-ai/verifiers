@@ -81,6 +81,14 @@ jobs:
       max-parallel: 16
       matrix:
         include:
+          # The checkpoint tests mostly wait on the provider: more workers per job.
+          # First, so that `max-parallel` never queues the longest jobs.
+          - behavior: Checkpoint Retry
+            tests: tests/integration/test_checkpoint.py -k test_retry_restores_checkpoint
+            workers: 16
+          - behavior: Checkpoint Save
+            tests: tests/integration/test_checkpoint.py -k "not test_retry_restores_checkpoint"
+            workers: 16
           - behavior: Single-Turn
             tests: tests/integration/test_single_turn.py
           - behavior: Multi-Turn
@@ -97,8 +105,6 @@ jobs:
             tests: tests/integration/test_user_echo.py
           - behavior: Resume Tool
             tests: tests/integration/test_resume_tool.py
-          - behavior: Checkpoint Restore
-            tests: tests/integration/test_checkpoint.py
           - behavior: User Sim
             tests: tests/integration/test_user_sim.py
           - behavior: Agent User
@@ -182,7 +188,7 @@ jobs:
 
       - name: Run integration tests
         run: |
-          uv run pytest ${{ matrix.tests }} -vv -n 8 --dist worksteal --durations=25 --junitxml=test-results.xml
+          uv run pytest ${{ matrix.tests }} -vv -n ${{ matrix.workers || 8 }} --dist worksteal --durations=25 --junitxml=test-results.xml
 
       - name: Upload test results
         if: always()
