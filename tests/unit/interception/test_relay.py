@@ -148,13 +148,24 @@ class Relay:
         self.write(upstream, tokens)
         ready = tmp_path / "port"
         self.failures = tmp_path / "failures"
+        self.hold_file = tmp_path / "hold"
         self.drained = tmp_path / "drained"
         self.stderr = (tmp_path / "relay.log").open("w+")
         self.process = subprocess.Popen(
             [sys.executable, str(script), "--config", str(self.config)]
             + ["--port", "0", "--ready", str(ready)]
             + ["--failures", str(self.failures)]
-            + (["--direct", "--drained", str(self.drained)] if direct else []),
+            + (
+                [
+                    "--direct",
+                    "--hold",
+                    str(self.hold_file),
+                    "--drained",
+                    str(self.drained),
+                ]
+                if direct
+                else []
+            ),
             stderr=self.stderr,
         )
         self.port = int(wait_for(lambda: ready.exists() and ready.read_text()))
@@ -168,6 +179,14 @@ class Relay:
 
     def connect(self) -> http.client.HTTPConnection:
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=TIMEOUT)
+
+    def hold(self) -> None:
+        self.hold_file.touch()
+        os.kill(self.process.pid, signal.SIGUSR1)
+
+    def release(self) -> None:
+        self.hold_file.unlink(missing_ok=True)
+        os.kill(self.process.pid, signal.SIGUSR1)
 
     def close(self) -> str:
         self.process.kill()
@@ -660,7 +679,7 @@ def test_a_held_relay_sends_nothing_new_and_drains(upstreams, make_relay):
     first = relay.connect()
     first.request("POST", "/mcp", TOOL_CALL, {})
     wait_for(lambda: a.requests.qsize() == 1)
-    os.kill(relay.process.pid, signal.SIGUSR1)
+    relay.hold()
     wait_for(lambda: "held, 1 tool calls open" in Path(relay.stderr.name).read_text())
     assert not relay.drained.exists()
 
@@ -678,9 +697,32 @@ def test_a_held_relay_sends_nothing_new_and_drains(upstreams, make_relay):
     time.sleep(0.3)
     assert a.requests.qsize() == 1 and results.empty()
 
-    os.kill(relay.process.pid, signal.SIGUSR2)
+    relay.release()
     assert results.get(timeout=TIMEOUT) == 200
     assert a.requests.qsize() == 2 and not relay.drained.exists()
+
+
+def test_a_relay_follows_the_hold_file_whatever_order_signals_arrive(
+    upstreams, make_relay
+):
+    """A release and the next hold can both be pending: the relay ends in the state
+    the file names, not in the one the last signal's kind would."""
+    a, _ = upstreams
+    a.respond = lambda handler: reply(handler, 200, {"ok": True})
+    relay = make_relay(a.url, direct=True)
+    relay.hold()
+    wait_for(relay.drained.exists)
+    relay.hold_file.unlink()
+    relay.hold_file.touch()
+    for _ in range(2):
+        os.kill(relay.process.pid, signal.SIGUSR1)
+    time.sleep(0.3)
+    assert relay.drained.exists()
+    relay.release()
+    wait_for(lambda: not relay.drained.exists())
+    connection = relay.connect()
+    connection.request("POST", "/mcp", TOOL_CALL, {})
+    assert connection.getresponse().status == 200
 
 
 def test_an_open_notification_stream_does_not_keep_a_relay_from_draining(
@@ -699,7 +741,7 @@ def test_an_open_notification_stream_does_not_keep_a_relay_from_draining(
     body = {"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
     listen.request("POST", "/mcp", json.dumps(body).encode(), {})
     assert listen.getresponse().status == 200
-    os.kill(relay.process.pid, signal.SIGUSR1)
+    relay.hold()
     wait_for(relay.drained.exists)
 
 

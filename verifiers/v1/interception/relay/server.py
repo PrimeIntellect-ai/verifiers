@@ -24,14 +24,16 @@ server VM on the box's private network), which answers its own errors and does n
 join retries: the relay forwards every status as the answer, and retries a request
 only before it was sent or when a reload aborted it.
 
-On SIGUSR1 the relay holds: it sends no new request upstream, and once no MCP tool call
-(`tools/call`) is open it creates the `--drained` file. Only a tool call counts: an MCP
-client keeps a stream of server notifications open for good (a GET, or a
-`subscriptions/listen` POST). SIGUSR2 ends the hold. The host holds the relay to a tool
+While the `--hold` file exists the relay holds: it sends no new request upstream, and
+once no MCP tool call (`tools/call`) is open it creates the `--drained` file. Only a tool
+call counts: an MCP client keeps a stream of server notifications open for good (a GET,
+or a `subscriptions/listen` POST). The relay checks the file on SIGUSR1, so the host
+creates or removes it and then signals, and signals that arrive out of order do no
+harm. The host holds the relay to a tool
 server VM while it snapshots the box and the VM, so no call between them spans the stop.
 
 Usage: relay_server.py --config <path> --port <port> [--ready <path>] [--pid <path>]
-                       [--failures <path>] [--direct] [--drained <path>]
+                       [--failures <path>] [--direct] [--hold <path> --drained <path>]
 
 The config file is JSON: `{"upstream": "https://host/base", "tokens": {"<box token>":
 "<upstream token>"}}`. Once listening, the relay writes its port to `--ready` and its
@@ -197,10 +199,12 @@ class Relay:
         path: str,
         failures: str | None = None,
         direct: bool = False,
+        hold: str | None = None,
         drained: str | None = None,
     ) -> None:
         self.path = path
         self.direct = direct
+        self.hold_path = hold
         self.drained = drained
         self.held = False
         self.failures = failures
@@ -246,20 +250,22 @@ class Relay:
             self.upstreams.discard(upstream)
             self.mark_drained()
 
-    def hold(self) -> None:
+    def sync_hold(self) -> None:
+        """Hold while the `--hold` file exists, and release once it is gone."""
+        held = self.hold_path is not None and os.path.exists(self.hold_path)
         with self.changed:
-            self.held = True
-            self.mark_drained()
-        log(f"held, {self.open_calls()} tool calls open")
-
-    def unhold(self) -> None:
-        with self.changed:
-            self.held = False
-            if self.drained is not None:
-                with contextlib.suppress(OSError):
-                    os.remove(self.drained)
-            self.changed.notify_all()
-        log("released")
+            if held == self.held:
+                return
+            self.held = held
+            if held:
+                self.mark_drained()
+                open_calls = self.open_calls()
+            else:
+                if self.drained is not None:
+                    with contextlib.suppress(OSError):
+                        os.remove(self.drained)
+                self.changed.notify_all()
+        log(f"held, {open_calls} tool calls open" if held else "released")
 
     def open_calls(self) -> int:
         return sum(upstream.call for upstream in self.upstreams)
@@ -485,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         """Whether the request carries an MCP tool call (a JSON-RPC message or batch)."""
         try:
             body = json.loads(self.body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False
         messages = body if isinstance(body, list) else [body]
         return any(
@@ -541,13 +547,14 @@ class Handler(BaseHTTPRequestHandler):
                 connection.sock.settimeout(
                     SILENT_UPSTREAM_SECONDS if self.keeps_client_alive else None
                 )
+                # Set first: a request that broke while it was sent may have arrived.
+                requested = True
                 connection.request(
                     self.command,
                     config.prefix + self.target,
                     self.body or None,
                     self.upstream_headers(config),
                 )
-                requested = True
                 self.sent += 1
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException) as error:
@@ -784,14 +791,17 @@ def main() -> None:
     parser.add_argument("--pid")
     parser.add_argument("--failures")
     parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--hold")
     parser.add_argument("--drained")
     args = parser.parse_args()
-    relay = Relay(args.config, args.failures, direct=args.direct, drained=args.drained)
-    actions = {
-        signal.SIGHUP: relay.reload,
-        signal.SIGUSR1: relay.hold,
-        signal.SIGUSR2: relay.unhold,
-    }
+    relay = Relay(
+        args.config,
+        args.failures,
+        direct=args.direct,
+        hold=args.hold,
+        drained=args.drained,
+    )
+    actions = {signal.SIGHUP: relay.reload, signal.SIGUSR1: relay.sync_hold}
     # Blocked before any thread starts, so threads inherit the mask and only the
     # `sigwait` below takes them: a signal then never interrupts a handler.
     signal.pthread_sigmask(signal.SIG_BLOCK, set(actions))

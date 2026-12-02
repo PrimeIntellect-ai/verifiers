@@ -32,7 +32,7 @@ from verifiers.v1.grading import (
 )
 from verifiers.v1.harness import Harness, HarnessSession
 from verifiers.v1.interception import Interception, serve_interception
-from verifiers.v1.interception.relay import Relay
+from verifiers.v1.interception.relay import RELEASE_ATTEMPTS, Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
 from verifiers.v1.restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1.runtimes import (
@@ -1339,17 +1339,19 @@ class Rollout:
                 # and the snapshot waits for the open ones. Before the box is held: a
                 # call may need the host to end (`/state`).
                 async def release() -> None:
-                    if self._closed:
-                        return  # its teardown stops the relays
+                    # A closing rollout may stop its relays meanwhile: one attempt,
+                    # and no error for a relay that is gone.
+                    closing = self._closed
+                    attempts = 1 if closing else RELEASE_ATTEMPTS
                     # Shielded: a relay left held never sends the rollout's calls.
-                    results = await asyncio.shield(
+                    results = await run_shielded(
                         asyncio.gather(
-                            *(relay.release() for relay in relays),
+                            *(relay.release(attempts=attempts) for relay in relays),
                             return_exceptions=True,
                         )
                     )
                     for error in results:
-                        if isinstance(error, BaseException):
+                        if isinstance(error, BaseException) and not closing:
                             # Its tool calls now wait until the agent's deadline.
                             logger.error(
                                 "tool relay held after a memory snapshot "
@@ -1360,13 +1362,18 @@ class Rollout:
 
                 held.push_async_callback(release)
                 left = max(deadline - loop.time(), 1.0)
-                try:
-                    drained = await asyncio.gather(
-                        *(relay.hold(left) for relay in relays)
-                    )
-                except RelayError as e:
+                # Waits for every hold, also after one failed: a release that ran
+                # before a hold landed would leave that relay held.
+                drained = await asyncio.gather(
+                    *(relay.hold(left) for relay in relays), return_exceptions=True
+                )
+                if errors := [e for e in drained if isinstance(e, BaseException)]:
+                    if not isinstance(errors[0], RelayError):
+                        raise errors[0]
                     logger.warning(
-                        "rollout %s took no memory snapshot: %s", self.trace.id, e
+                        "rollout %s took no memory snapshot: %s",
+                        self.trace.id,
+                        errors[0],
                     )
                     return None
                 if not all(drained):
@@ -1543,13 +1550,19 @@ class Rollout:
                 stray.extend(vm.stray_snapshots)
                 vm.stray_snapshots.clear()
             # Before the box gets a reply: its next tool call needs the LAN.
-            await rejoin([backend, *vms.values()])
+            try:
+                await rejoin([backend, *vms.values()])
+            except SandboxError as e:
+                # A VM off the network fails every later tool call: end the rollout
+                # with the reason rather than let its harness fail on them.
+                self._session.error = e
+                self._session.release()
+                raise
             return results
 
-        # Shielded: each pause goes on when cancelled, and so must the move of its
-        # snapshot to the box's strays and the rejoin, or a VM that left the network
-        # reaches no peer again.
-        main, *named = await asyncio.shield(stop())
+        # Each pause goes on when cancelled, and so must the move of its snapshot to
+        # the box's strays and the rejoin: teardown must not run before them.
+        main, *named = await run_shielded(stop())
         failed = [e for e in (main, *named) if isinstance(e, BaseException)]
         if failed:
             raise failed[0]

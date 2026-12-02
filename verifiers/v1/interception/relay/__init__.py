@@ -127,6 +127,11 @@ class Relay:
         return f"{self.dir}/failures"
 
     @property
+    def hold_path(self) -> str:
+        """Present while the host holds the relay (`hold`)."""
+        return f"{self.dir}/hold"
+
+    @property
     def drained_path(self) -> str:
         """Present while the relay is held and has no request open."""
         return f"{self.dir}/drained"
@@ -144,7 +149,8 @@ class Relay:
         args = ["--config", self.config_path, "--port", "0", "--ready", ready]
         args += ["--failures", self.failures_path]
         if self.direct:
-            args += ["--direct", "--drained", self.drained_path]
+            args += ["--direct", "--hold", self.hold_path]
+            args += ["--drained", self.drained_path]
         await self.runtime.run_background(
             [*program, *args, "--pid", self.pid_path], {}, log=f"{self.dir}/relay.log"
         )
@@ -227,6 +233,7 @@ class Relay:
         until `release`, also in a box that a snapshot taken meanwhile restores."""
         pid, drained = shlex.quote(self.pid_path), shlex.quote(self.drained_path)
         script = (
+            f"touch {shlex.quote(self.hold_path)} || exit 2; "
             f'kill -USR1 "$(cat {pid})" || exit 2; '
             f"end=$(($(date +%s) + {math.ceil(timeout)})); "
             f"until [ -e {drained} ]; do "
@@ -237,22 +244,22 @@ class Relay:
             raise RelayError(f"the relay did not hold: {result.stderr.strip()[-500:]}")
         return result.exit_code == 0
 
-    async def release(self) -> None:
+    async def release(self, *, attempts: int = RELEASE_ATTEMPTS) -> None:
         """End a `hold`. Retried: a relay left held sends none of the harness's calls
         again."""
-        pid = shlex.quote(self.pid_path)
+        pid, hold = shlex.quote(self.pid_path), shlex.quote(self.hold_path)
         delay = 1.0
-        for attempt in range(RELEASE_ATTEMPTS):
+        for attempt in range(attempts):
             try:
                 result = await self.runtime.run(
-                    ["sh", "-c", f'kill -USR2 "$(cat {pid})"'], {}
+                    ["sh", "-c", f'rm -f {hold} && kill -USR1 "$(cat {pid})"'], {}
                 )
                 if not result.exit_code:
                     return
                 error = result.stderr.strip()[-500:]
             except Exception as e:  # noqa: BLE001 - raised after the last attempt
                 error = repr(e)
-            if attempt + 1 < RELEASE_ATTEMPTS:
+            if attempt + 1 < attempts:
                 await asyncio.sleep(delay)
                 delay *= 2
         raise RelayError(f"the relay did not release: {error}")

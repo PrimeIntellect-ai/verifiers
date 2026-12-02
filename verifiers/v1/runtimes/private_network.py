@@ -29,6 +29,8 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 WORKSPACE_TAG = "vf-workspace"
+REJOIN_ATTEMPTS = 3
+"""Attempts of each step of `rejoin`, 1 s apart and doubling."""
 
 
 def tool_vms(
@@ -63,7 +65,8 @@ def lan_host(backend: RuntimeBackend) -> str:
 async def rejoin(backends: list[RuntimeBackend]) -> None:
     """Join each VM to its LAN network again after a memory snapshot. A VM that resumes in
     place reaches no LAN peer, by name or address, though the network still lists it as
-    a synced member; leaving and joining again restores its routes and names."""
+    a synced member; leaving and joining again restores its routes and names. Each step
+    is retried (`REJOIN_ATTEMPTS`): a VM left off the network reaches no peer again."""
     joined = [
         backend
         for backend in backends
@@ -71,20 +74,31 @@ async def rejoin(backends: list[RuntimeBackend]) -> None:
     ]
     errors: list[Exception] = []
     left: list[PrimeBackend] = []
+
+    async def retried(step: Callable[..., Awaitable[object]], *args: object) -> bool:
+        delay = 1.0
+        for attempt in range(REJOIN_ATTEMPTS):
+            try:
+                await step(*args)
+                return True
+            except Exception as e:  # noqa: BLE001 - raised once every VM is back
+                if attempt + 1 == REJOIN_ATTEMPTS:
+                    errors.append(e)
+                    return False
+                await asyncio.sleep(delay)
+                delay *= 2
+        return False
+
     async with leased_client() as client:
         # Each VM leaves before any joins again; one that left joins again whatever
         # becomes of the others.
         for backend in joined:
-            try:
-                await client.remove_lan_member(backend.lan[0], backend.info.id)
+            network, sandbox = backend.lan[0], backend.info.id
+            if await retried(client.remove_lan_member, network, sandbox):
                 left.append(backend)
-            except Exception as e:  # noqa: BLE001 - raised once every VM is back
-                errors.append(e)
         for backend in left:
-            try:
-                await client._join_lan(backend.lan[0], backend.info.id, backend.lan[1])
-            except Exception as e:  # noqa: BLE001 - raised once every VM is back
-                errors.append(e)
+            network, sandbox, tags = backend.lan[0], backend.info.id, backend.lan[1]
+            await retried(client._join_lan, network, sandbox, tags)
     if errors:
         raise SandboxError(f"rejoining the private network failed: {errors[0]}")
 

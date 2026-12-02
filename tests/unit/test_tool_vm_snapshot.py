@@ -110,7 +110,11 @@ async def test_rejoin_brings_back_every_vm_that_left_though_one_fails(monkeypatc
     async def leased_client():
         yield Client()
 
+    async def sleep(seconds):
+        return None
+
     monkeypatch.setattr(private_network, "leased_client", leased_client)
+    monkeypatch.setattr(private_network.asyncio, "sleep", sleep)
     backends = []
     for sandbox in "abc":
         backend = PrimeBackend.__new__(PrimeBackend)
@@ -119,7 +123,14 @@ async def test_rejoin_brings_back_every_vm_that_left_though_one_fails(monkeypatc
         backends.append(backend)
     with pytest.raises(SandboxError):
         await private_network.rejoin(backends)
-    assert calls == ["leave:a", "leave:b", "leave:c", "join:a", "join:c"]
+    # Each step is retried before it counts as failed.
+    assert calls == [
+        "leave:a",
+        *["leave:b"] * private_network.REJOIN_ATTEMPTS,
+        "leave:c",
+        "join:a",
+        "join:c",
+    ]
 
 
 async def test_a_cancelled_snapshot_still_leaves_every_part_to_the_box(monkeypatch):

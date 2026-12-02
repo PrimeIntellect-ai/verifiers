@@ -790,6 +790,7 @@ class InterceptionServer(Interception):
                     )
             except RolloutError as error:
                 session.error = error
+                await session.flowing.wait()
                 return web.json_response({"error": str(error)}, status=400)
             await session.flowing.wait()
             return web.json_response(verdict)
