@@ -405,7 +405,7 @@ async def saved_episode(case: Case, config, models: ScriptedModels):
     # The owner deletes what it saved but the point does not continue from, once the
     # boxes are gone: Prime refuses the newest snapshot of a box that still runs.
     kept = {s["id"] for s in point["snapshots"]} if point is not None else set()
-    unused = [restore_entry(p)["snapshot"] for p in points]
+    unused = [s for p in points for s in restore_entry(p)["snapshots"].values()]
     unused = [Snapshot.model_validate(s) for s in unused if s["id"] not in kept]
     if unused:
         assert len(await PrimeBackend.discard(unused)) == len(unused)
