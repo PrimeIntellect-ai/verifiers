@@ -139,6 +139,30 @@ async def test_a_lost_network_pause_that_freezes_later_is_resumed(monkeypatch):
     assert all(client.running.values())
 
 
+async def test_a_lost_network_pause_not_listed_yet_is_resumed(monkeypatch):
+    """The platform may still be taking a pause whose request the client gave up on."""
+
+    class Slow(Network):
+        async def pause_lan_network(self, network):
+            self.calls.append("pause")
+            self.running = {"a": False, "b": False}
+            raise RuntimeError("read timeout")
+
+        async def list_lan_network_checkpoints(self, network):
+            self.calls.append("list")
+            if self.calls.count("list") == 1:
+                return [self.checkpoint("DURABLE", id="n0")]
+            return [self.checkpoint("FROZEN", id="n-latest")]
+
+    client = Slow()
+    box, vm = members(monkeypatch, client)
+    box._network_pauses.add("n0")
+    with pytest.raises(SandboxError, match="read timeout"):
+        await box.snapshot_network([vm])
+    assert client.calls == ["pause", "list", "list", "FROZEN", "resume:n-latest"]
+    assert all(client.running.values())
+
+
 async def test_a_pause_that_never_reached_the_platform_resumes_nothing(
     monkeypatch,
 ):
@@ -155,6 +179,7 @@ async def test_a_pause_that_never_reached_the_platform_resumes_nothing(
 
     client = Unsent()
     box, vm = members(monkeypatch, client)
+    monkeypatch.setattr(prime, "_LOST_PAUSE_SECONDS", 0)
     await box.snapshot_network([vm])
     with pytest.raises(SandboxError, match="connection refused"):
         await box.snapshot_network([vm])

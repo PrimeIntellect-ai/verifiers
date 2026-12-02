@@ -66,6 +66,9 @@ _FORK_ATTEMPTS = 3
 _RESUME_RETRY_SECONDS = 600
 """How long a refused resume is asked again: the pause freed the box's memory on its
 node, and the node may have no room until other boxes leave."""
+_LOST_PAUSE_SECONDS = 30
+"""How long a lost network pause answer is looked for: the platform may still be taking
+the request that the client gave up on."""
 _OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
 """Maximum retained bytes per command output stream."""
 _PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
@@ -494,6 +497,7 @@ class PrimeBackend(RuntimeBackend):
         for one member still resumes the others."""
         members = [self, *peers]
         deadline = time.monotonic() + _RESUME_RETRY_SECONDS
+        lost_deadline = time.monotonic() + _LOST_PAUSE_SECONDS
         delay = 1.0
         while True:
             try:
@@ -507,7 +511,9 @@ class PrimeBackend(RuntimeBackend):
                             network
                         )
                         if not latest or latest[0].id in self._network_pauses:
-                            return
+                            if time.monotonic() > lost_deadline:
+                                return
+                            raise SandboxError(f"no new pause of network {network} yet")
                         network_checkpoint = latest[0].id
                         self._network_pauses.add(network_checkpoint)
                         # No one owns its snapshots: the box's teardown frees them.
