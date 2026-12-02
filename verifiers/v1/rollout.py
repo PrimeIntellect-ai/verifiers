@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from verifiers.v1.clients import ModelRoute
@@ -36,13 +36,14 @@ from verifiers.v1.interception.relay import RELEASE_ATTEMPTS, Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
 from verifiers.v1.restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1.runtimes import (
+    PrimeBackend,
     Runtime,
     RuntimeConfig,
     Snapshot,
     backend_cls,
     make_backend,
 )
-from verifiers.v1.runtimes.private_network import rejoin, tool_vms
+from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
     RolloutSession,
@@ -1514,60 +1515,24 @@ class Rollout:
     async def _snapshot(
         self, taken: Callable[[dict[str, Snapshot]], None]
     ) -> dict[str, Snapshot]:
-        """Snapshot the box, and its tool server VMs in the same stop, by role
-        (`Checkpoint.snapshots`). `taken` gets them once the provider named every one,
-        before the stop ends. Every part stays with the box's strays until it is
+        """Snapshot the box, and its tool server VMs in the same network pause, by
+        role (`Checkpoint.snapshots`). `taken` gets them once the provider named every
+        one, before the stop ends. Every part stays with the box's strays until it is
         durable."""
         backend = self.runtime.backend
+        if not self.deployment.tool_vms:
+            snapshot = await backend.snapshot(lambda s: taken({WORKSPACE: s}))
+            return {WORKSPACE: snapshot}
         vms = {
             tool_snapshot_key(name): self.deployment.target_backends[name]
             for name in self.deployment.tool_vms
         }
         roles = [WORKSPACE, *vms]
-        names: dict[str, Snapshot] = {}
-
-        def name(role: str) -> Callable[[Snapshot], None]:
-            def on_named(snapshot: Snapshot) -> None:
-                names[role] = snapshot
-                if len(names) == len(roles):
-                    taken({role: names[role] for role in roles})
-
-            return on_named
-
-        if not vms:
-            return {WORKSPACE: await backend.snapshot(name(WORKSPACE))}
-
-        async def stop() -> list[Snapshot | BaseException]:
-            results = await asyncio.gather(
-                backend.snapshot(name(WORKSPACE)),
-                *(vm.snapshot(name(role)) for role, vm in vms.items()),
-                return_exceptions=True,
-            )
-            # Only the box's teardown frees what nothing restores, a VM's failed
-            # snapshots too.
-            stray = backend.stray_snapshots
-            for vm in vms.values():
-                stray.extend(vm.stray_snapshots)
-                vm.stray_snapshots.clear()
-            # Before the box gets a reply: its next tool call needs the LAN.
-            try:
-                await rejoin([backend, *vms.values()])
-            except SandboxError as e:
-                # A VM off the network fails every later tool call: end the segment
-                # with the reason (`abort`), and seal the session (`release`) so a
-                # request the snapshot parked never writes the trace after it.
-                self._session.abort(e)
-                self._session.release()
-                raise
-            return results
-
-        # Each pause goes on when cancelled, and so must the move of its snapshot to
-        # the box's strays and the rejoin: teardown must not run before them.
-        main, *named = await run_shielded(stop())
-        failed = [e for e in (main, *named) if isinstance(e, BaseException)]
-        if failed:
-            raise failed[0]
-        return dict(zip(roles, (main, *named)))
+        snapshots = await cast(PrimeBackend, backend).snapshot_network(
+            cast(list[PrimeBackend], list(vms.values())),
+            lambda named: taken(dict(zip(roles, named))),
+        )
+        return dict(zip(roles, snapshots))
 
     def _drop_capture(self, checkpoint: Checkpoint | None) -> None:
         """Drop a snapshot that failed after `_take_snapshot` handed it out. No retry
