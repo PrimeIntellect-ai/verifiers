@@ -13,6 +13,7 @@ import asyncio
 import json
 import pickle
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import pytest
@@ -38,9 +39,10 @@ SUB_AGENTS = {"id": "rlm", "delegation_prompt": True}
 
 
 @pytest.fixture
-def taken(monkeypatch) -> list[str]:
+async def taken(monkeypatch) -> AsyncIterator[list[str]]:
     """The id of every snapshot the run's boxes take, in every attempt. Each id is
-    recorded once the platform names the snapshot, since a save returns then."""
+    recorded once the platform names the snapshot, since a save returns then. Every
+    one is deleted after the test, also after a failed one."""
     snapshots: list[str] = []
     snapshot = PrimeBackend.snapshot
 
@@ -53,7 +55,8 @@ def taken(monkeypatch) -> list[str]:
         return await snapshot(self, record)
 
     monkeypatch.setattr(PrimeBackend, "snapshot", recording)
-    return snapshots
+    yield snapshots
+    await PrimeBackend.discard([Snapshot(id=snapshot_id) for snapshot_id in snapshots])
 
 
 @pytest.fixture
