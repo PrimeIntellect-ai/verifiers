@@ -1463,21 +1463,30 @@ class Rollout:
         self, taken: Callable[[dict[str, Snapshot]], None]
     ) -> dict[str, Snapshot]:
         """Snapshot the box, and its tool server VMs in the same stop, by role
-        (`Checkpoint.snapshots`). With tool server VMs, `taken` gets them once every
-        one is named. Every part stays with the box's strays until it is durable."""
+        (`Checkpoint.snapshots`). `taken` gets them once the provider named every one,
+        before the stop ends. Every part stays with the box's strays until it is
+        durable."""
         backend = self.runtime.backend
         vms = {
-            name: self.deployment.target_backends[name]
+            tool_snapshot_key(name): self.deployment.target_backends[name]
             for name in self.deployment.tool_vms
         }
+        roles = [WORKSPACE, *vms]
+        names: dict[str, Snapshot] = {}
+
+        def name(role: str) -> Callable[[Snapshot], None]:
+            def on_named(snapshot: Snapshot) -> None:
+                names[role] = snapshot
+                if len(names) == len(roles):
+                    taken({role: names[role] for role in roles})
+
+            return on_named
+
         if not vms:
-            snapshot = await backend.snapshot(
-                lambda snapshot: taken({WORKSPACE: snapshot})
-            )
-            return {WORKSPACE: snapshot}
+            return {WORKSPACE: await backend.snapshot(name(WORKSPACE))}
         main, *named = await asyncio.gather(
-            backend.snapshot(),
-            *(vm.snapshot() for vm in vms.values()),
+            backend.snapshot(name(WORKSPACE)),
+            *(vm.snapshot(name(role)) for role, vm in vms.items()),
             return_exceptions=True,
         )
         # Only the box's teardown frees what nothing restores, a VM's failed
@@ -1492,12 +1501,7 @@ class Rollout:
         failed = [e for e in (main, *named) if isinstance(e, BaseException)]
         if failed:
             raise failed[0]
-        snapshots = {
-            WORKSPACE: main,
-            **{tool_snapshot_key(name): s for name, s in zip(vms, named)},
-        }
-        taken(snapshots)
-        return snapshots
+        return dict(zip(roles, (main, *named)))
 
     def _drop_capture(self, checkpoint: Checkpoint | None) -> None:
         """Drop a snapshot that failed after `_take_snapshot` handed it out. No retry

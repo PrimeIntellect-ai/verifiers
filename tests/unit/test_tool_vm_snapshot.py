@@ -26,6 +26,8 @@ class VM:
     async def snapshot(self, taken=None) -> Snapshot:
         snapshot = Snapshot(id=self.snapshot_id)
         self.stray_snapshots.append(snapshot)
+        if taken is not None:
+            taken(snapshot)
         if self.fails:
             raise SandboxError("resume failed")
         return snapshot
@@ -41,20 +43,22 @@ def make_rollout(box: VM, vms: dict[str, VM]) -> Rollout:
 
 
 async def test_snapshot_names_each_vm_and_leaves_every_part_to_the_box(monkeypatch):
-    rejoined: list = []
+    events: list = []
 
     async def rejoin(backends):
-        rejoined.append(backends)
+        events.append(("rejoin", backends))
 
     monkeypatch.setattr(rollout_module, "rejoin", rejoin)
     box, tool = VM("s-box"), VM("s-tool")
-    taken: list[dict[str, Snapshot]] = []
-    snapshots = await make_rollout(box, {"t": tool})._snapshot(taken.append)
+    snapshots = await make_rollout(box, {"t": tool})._snapshot(
+        lambda named: events.append(("taken", named))
+    )
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
         "tool:t": Snapshot(id="s-tool"),
     }
-    assert taken == [snapshots] and rejoined == [[box, tool]]
+    # The owner's save ends once every part is named, before the VMs rejoin.
+    assert events == [("taken", snapshots), ("rejoin", [box, tool])]
     # Until they are durable, the box's teardown frees both.
     assert (
         box.stray_snapshots == list(snapshots.values()) and tool.stray_snapshots == []
