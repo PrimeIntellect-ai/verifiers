@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from verifiers.v1.state import state_cls
-from verifiers.v1.trace import Checkpoint, Trace
+from verifiers.v1.trace import WORKSPACE, Checkpoint, Trace
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -355,7 +355,7 @@ def scoring_point(
     data["checkpoints"] = [
         {
             "id": snapshot["id"],
-            "snapshot": snapshot,
+            "snapshots": {WORKSPACE: snapshot},
             "node": len(trace.nodes) - 1 if trace.nodes else None,
             "session": session,
             "captured": time.time(),
@@ -404,11 +404,18 @@ def episode_restore_point(
                 and saved_child is not None
                 and runtime is not None
             ):
-                return restore_entry(saved_child)["snapshot"], runtime.id == box
+                workspace = _snapshots(restore_entry(saved_child))[WORKSPACE]
+                return workspace, runtime.id == box
         return None
 
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
+
+    def keep(point: dict[str, Any]) -> None:
+        for snapshot in _snapshots(restore_entry(point)).values():
+            if all(s["id"] != snapshot["id"] for s in snapshots):
+                snapshots.append(snapshot)
+
     for order, (key, call) in enumerate(calls.calls.items()):
         trace = call.trace
         if call.interaction:
@@ -426,9 +433,7 @@ def episode_restore_point(
             if call.pending is not None:
                 # A continued call that waits for its turn still continues its saved trace.
                 entries.append(call.pending)
-                snapshot = restore_entry(call.pending["trace"])["snapshot"]
-                if all(s["id"] != snapshot["id"] for s in snapshots):
-                    snapshots.append(snapshot)
+                keep(call.pending["trace"])
             else:
                 # Its key stays taken, so later calls of its seat keep theirs.
                 entries.append({**entry, "state": "fresh"})
@@ -462,6 +467,14 @@ def episode_restore_point(
             # It continues its scoring from its saved point, and the calls of its
             # scoring have not taken theirs yet: the point still holds.
             point = continued["trace"]
+        if (
+            point is None
+            and key in nested
+            and any(c.tool_snapshots() for c in trace.checkpoints)
+        ):
+            # A run of its scoring snapshots only the box, not its tool server VMs.
+            reason = "it is in scoring, and its tool server VMs have no snapshot there"
+            return None, f"{call.seat} call {call.n}: {reason}"
         if point is None and key in nested and (box := scoring_box(key, trace)):
             try:
                 point = scoring_point(trace, box[0], own_box=box[1])
@@ -479,17 +492,13 @@ def episode_restore_point(
                 continue
             return None, f"{call.seat} call {call.n}: {_skip_reason(trace.id)}"
         entries.append({**entry, "state": "running", "trace": point})
-        snapshot = restore_entry(point)["snapshot"]
         # A call in scoring continues from the snapshot its scoring's call took.
-        if all(s["id"] != snapshot["id"] for s in snapshots):
-            snapshots.append(snapshot)
+        keep(point)
     # Saved calls the replay has not reached yet still continue later.
     for unreached in calls.memo.values():
         entries.append(unreached)
         if unreached["state"] == "running":
-            snapshot = restore_entry(unreached["trace"])["snapshot"]
-            if all(s["id"] != snapshot["id"] for s in snapshots):
-                snapshots.append(snapshot)
+            keep(unreached["trace"])
     point = {
         "episode_point": EPISODE_POINT_VERSION,
         "episode_id": slot.id,
@@ -511,6 +520,13 @@ def restorable(trace: Trace, checkpoint: Checkpoint) -> dict[str, Any]:
     data["checkpoints"] = [entry]
     entry["session"] = checkpoint.session
     return data
+
+
+def _snapshots(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """A checkpoint entry's snapshots by role (`Checkpoint.snapshots`)."""
+    if "snapshots" in entry:
+        return entry["snapshots"]
+    return {WORKSPACE: entry["snapshot"]}
 
 
 def restore_entry(trace: dict[str, Any]) -> dict[str, Any]:

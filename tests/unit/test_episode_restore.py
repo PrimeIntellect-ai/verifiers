@@ -39,7 +39,11 @@ def saved_trace(trace: vf.Trace) -> dict:
     """`trace` as `save_all` returns it: its dump, with the checkpoint it continues from."""
     data = trace.model_dump(context={"token_arrays": True})
     data["checkpoints"] = [
-        {"id": f"c-{trace.id}", "snapshot": {"id": f"s-{trace.id}"}, "session": {}}
+        {
+            "id": f"c-{trace.id}",
+            "snapshots": {"workspace": {"id": f"s-{trace.id}"}},
+            "session": {},
+        }
     ]
     return data
 
@@ -227,7 +231,9 @@ def test_an_episode_with_an_interaction_or_a_run_inside_scoring_has_no_restore_p
     calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
     calls.minted(
         ("solver", 0),
-        SimpleNamespace(id="t-s", num_turns=3, agent=SimpleNamespace(runtime=None)),
+        SimpleNamespace(
+            id="t-s", num_turns=3, agent=SimpleNamespace(runtime=None), checkpoints=[]
+        ),
     )
     calls.minted(
         ("judge", 0),
@@ -296,6 +302,22 @@ def in_box(trace: vf.Trace, box: str) -> vf.Trace:
     return trace
 
 
+def test_a_run_in_scoring_with_tool_server_vms_has_no_restore_point():
+    """A judge's snapshot holds the box, not the solver's tool server VMs."""
+    calls = EpisodeCalls()
+    calls.start("solver", task("solve"), None)
+    calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
+    vm = SimpleNamespace(tool_snapshots=lambda: {"ticker": {"id": "s-vm"}})
+    calls.minted(
+        ("solver", 0),
+        SimpleNamespace(
+            id="t-s", num_turns=3, agent=SimpleNamespace(runtime=None), checkpoints=[vm]
+        ),
+    )
+    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert point is None and "tool server VMs have no snapshot" in reason
+
+
 def test_a_run_in_scoring_continues_from_the_box_its_judge_saved():
     """An agentic judge runs in the solver's box during the solver's scoring: the
     judge's snapshot of that box continues both, the solver by scoring again."""
@@ -318,7 +340,7 @@ def test_a_run_in_scoring_continues_from_the_box_its_judge_saved():
     by_seat = {c["seat"]: c for c in point["calls"]}
     assert by_seat["judge"]["parent"] == ["solver", 0]
     (checkpoint,) = by_seat["solver"]["trace"]["checkpoints"]
-    assert checkpoint["snapshot"] == {"id": f"s-{judge.id}"}
+    assert checkpoint["snapshots"] == {"workspace": {"id": f"s-{judge.id}"}}
     assert (
         checkpoint["session"]["stage"] == "scoring"
         and checkpoint["session"]["finalized"]
@@ -338,7 +360,7 @@ def test_a_run_in_scoring_continues_from_the_box_its_judge_saved():
     (solver_entry,) = [c for c in point["calls"] if c["seat"] == "solver"]
     (checkpoint,) = solver_entry["trace"]["checkpoints"]
     assert checkpoint["session"]["box"] == "grading"
-    assert checkpoint["snapshot"] == {"id": f"s-{judge.id}"}
+    assert checkpoint["snapshots"] == {"workspace": {"id": f"s-{judge.id}"}}
 
 
 @pytest.mark.asyncio

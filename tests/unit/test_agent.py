@@ -313,6 +313,7 @@ async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
         ok, fail, timeout = Rollout.ok, Rollout.fail, Rollout.timeout
         runtime, deployment = object(), None
         _borrowed_runtime, _attempt, rewound_snapshots = None, 1, ()
+        resumes_scoring = False
 
         def __init__(self, *, task, **_kwargs):
             self.task, self.trace = task, make_trace()
