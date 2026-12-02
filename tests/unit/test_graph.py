@@ -37,10 +37,7 @@ def _routed_payload(
 
 
 def test_routed_experts_attributed_and_aligned_across_turns():
-    """Each turn's full routing (start=0) is attributed to the nodes it created; the new turn's
-    nodes get this turn's slice and reused nodes keep theirs, so `Branch.routed_experts`
-    concatenates back to a `[tokens, layers, top_k]` array aligned 1:1 with `branch.token_ids` —
-    and survives the base64 wire round-trip."""
+    """Each response recovers its own full routing after a trace wire round-trip."""
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
@@ -82,7 +79,10 @@ def test_routed_experts_attributed_and_aligned_across_turns():
     branch = trace.branches[-1]
     re = branch.routed_experts
     assert re is not None
-    assert re.shape[0] == len(branch.token_ids)
+    np.testing.assert_array_equal(re.ravel(), np.arange(100, 118))
+    assert [
+        end for end, _, _ in branch.routing_segments(branch.node_routed_experts)
+    ] == [5, 9]
 
     restored = type(trace).model_validate(trace.model_dump())
     re2 = restored.branches[-1].routed_experts
@@ -153,20 +153,15 @@ def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
         )
     )
 
-    recovered = sampled_node.routed_experts
-    assert recovered is not None
-    # Did the first turn's final placeholder get corrected?
-    assert bool((recovered[-1] == true_row).all()), (
-        f"expected turn 1's final position to hold {true_row.tolist()}, "
-        f"got {recovered[-1].tolist()}"
-    )
-    assert bool((recovered[:-1] == forwarded_rows).all()), (
-        "only the fabricated final row may change"
-    )
-    assert recovered.flags.owndata
+    # The later call owns the correction. The first response keeps its original rows.
+    np.testing.assert_array_equal(sampled_node.routed_experts[:-1], forwarded_rows)
     branch = trace.branches[-1]
-    assert branch.routed_experts is not None
+    np.testing.assert_array_equal(branch.routed_experts[4], true_row)
     assert branch.routed_experts.shape[0] == len(branch.token_ids)
+    # Updating only the unforwarded last row lets both responses share a forward.
+    assert [
+        end for end, _, _ in branch.routing_segments(branch.node_routed_experts)
+    ] == [9]
 
 
 def test_routed_experts_none_when_absent():

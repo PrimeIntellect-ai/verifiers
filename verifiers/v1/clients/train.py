@@ -135,6 +135,18 @@ def response_from_generate(
     # The renderer tokenizes into lists; the turn's streams hold one array each from here on.
     prompt_ids = np.asarray(result.get("prompt_ids") or (), dtype=np.int32)
     completion_ids = np.asarray(result.get("completion_ids") or (), dtype=np.int32)
+    routes = result.get("routed_experts")
+    if routes is not None and (
+        routes.get("start", 0) != 0
+        or routes["shape"][0]
+        not in (
+            len(prompt_ids) + len(completion_ids) - 1,
+            len(prompt_ids) + len(completion_ids),
+        )
+    ):
+        raise ValueError(
+            "Router replay requires the current call's full routed-expert history"
+        )
     renderer_prompt_ids = result.get("renderer_prompt_ids")
     completion_logprobs = result.get("completion_logprobs")
     # Per-message token spans (the renderer's attribution) let the trace graph store each
@@ -186,7 +198,7 @@ def response_from_generate(
             else None,
             mm_placeholders=mm_placeholders,
             mm_token_type_id_map=mm_token_type_id_map,
-            routed_experts=result.get("routed_experts"),
+            routed_experts=routes,
             sampler_support=SamplerSupport.from_response(support)
             if (support := result.get("sampler_support")) is not None
             else None,
@@ -400,6 +412,8 @@ class TrainClient(Client):
             "top_k": -1,
             "min_p": 0.0,
             **sampling.model_dump(exclude_none=True),
+            # Even a bridged prompt can be recomputed with different experts.
+            "routed_experts_prompt_start": 0,
         }
         chat_template_kwargs = sampling_params.pop("chat_template_kwargs", None)
         cache_salt = sampling_params.pop("cache_salt", None)
@@ -452,9 +466,6 @@ class TrainClient(Client):
                     prompt_ids = bridged.token_ids
                     prompt_attribution = bridged
                     bridged_turn = turn
-                    sampling_params["routed_experts_prompt_start"] = max(
-                        turn.path_len - 1, 0
-                    )
 
             # Render here (encode-side, so through the slot) rather than inside `generate`:
             # handed prebuilt prompt_ids, generate's own renderer touches are decode-side
