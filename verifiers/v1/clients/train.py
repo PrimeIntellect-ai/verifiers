@@ -11,7 +11,13 @@ from typing import Any, ClassVar, TypeVar
 import numpy as np
 from openai import OpenAIError
 from openai.types import CompletionUsage
-from renderers import OverlongPromptError, RenderedTokens, Renderer, RendererConfig
+from renderers import (
+    OverlongPromptError,
+    RenderedTokens,
+    Renderer,
+    RendererConfig,
+    render_order,
+)
 from renderers.base import ToolCallParseStatus, is_multimodal
 
 from verifiers.v1.clients.base import build_async_openai
@@ -357,6 +363,33 @@ class TrainClient(Client):
                 multiplex=config.multiplex,
             ).warm()
 
+    def _renderer_pool(
+        self, model: str, chat_template_kwargs: Mapping[str, Any] | None
+    ) -> ElasticRendererPool:
+        return ElasticRendererPool(
+            self.config.renderer_model_name or model,
+            self.config.renderer,
+            chat_template_kwargs=chat_template_kwargs,
+            multiplex=self.config.multiplex,
+        )
+
+    async def order_request(
+        self, dialect: Dialect, body: dict, sampling: SamplingConfig
+    ) -> dict:
+        messages = body.get("messages")
+        if not isinstance(dialect, ChatDialect) or not isinstance(messages, list):
+            return body
+        chat_template_kwargs = sampling.model_dump(exclude_none=True).get(
+            "chat_template_kwargs"
+        )
+        async with self._renderer_pool(
+            body["model"], chat_template_kwargs
+        ).acquire() as slot:
+            order = render_order(slot.renderer, messages)
+        if order is None or order == sorted(order):
+            return body
+        return {**body, "messages": [messages[i] for i in order]}
+
     async def get_response(
         self,
         dialect: Dialect,
@@ -403,12 +436,7 @@ class TrainClient(Client):
         }
         chat_template_kwargs = sampling_params.pop("chat_template_kwargs", None)
         cache_salt = sampling_params.pop("cache_salt", None)
-        pool = ElasticRendererPool(
-            self.config.renderer_model_name or model,
-            self.config.renderer,
-            chat_template_kwargs=chat_template_kwargs,
-            multiplex=self.config.multiplex,
-        )
+        pool = self._renderer_pool(model, chat_template_kwargs)
         bridged_turn: PendingTurn | None = None
 
         async with pool.acquire() as slot:

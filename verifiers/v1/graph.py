@@ -912,6 +912,18 @@ def _project_prompt_attribution(
     return projected_spans, projected_is_content
 
 
+def _check_span_order(spans: list[tuple[int, int] | None] | None) -> None:
+    """Nodes chain each message's tokens after the previous message's. A template that
+    renders messages out of order needs the request in its order (`Client.order_request`)."""
+    end = 0
+    for span in spans or ():
+        if span is None:
+            continue
+        if span[0] < end:
+            raise ValueError("renderer message spans are not in prompt order")
+        end = span[1]
+
+
 def _commit_turn(turn: PendingTurn, response: Response) -> int:
     trace = turn.trace
     prompt = turn.prompt
@@ -976,6 +988,8 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_spans,
         renderer_is_content,
     )
+    _check_span_order(renderer_spans)
+    _check_span_order(spans)
     has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved

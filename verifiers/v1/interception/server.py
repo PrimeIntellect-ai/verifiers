@@ -98,7 +98,7 @@ the server (a 404 for an unknown path) from the error page of a tunnel edge that
 not reach it (`relay/server.py`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
-IDEMPOTENCY_CACHE_MAX_COMPLETED = 64
+IDEMPOTENCY_CACHE_MAX_COMPLETED = 16
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -881,6 +881,8 @@ class InterceptionServer(Interception):
         body = dialect.apply_overrides(
             body, model, ctx.sampling, authoritative=not session.judge_only
         )
+        # Before parsing: rewrites, replay and the trace all address messages by position.
+        body = await client.order_request(dialect, body, ctx.sampling)
         streaming = dialect.streaming(body)
         # A streamed request is served whole once its turn commits: the eval client's
         # provider stream is read to the end, and the train client generates the response.

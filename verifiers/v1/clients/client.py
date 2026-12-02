@@ -47,6 +47,14 @@ class Client(ABC):
         `session_id` is the rollout's trace id (sent as `SESSION_ID_HEADER`); `turn` is the
         graph-resolved prompt prefix, used by train clients for renderer bridging."""
 
+    async def order_request(
+        self, dialect: Dialect, body: dict, sampling: SamplingConfig
+    ) -> dict:
+        """Return `body` with its messages in the order the model's prompt tokens put them.
+        The trace graph attributes token spans to messages in sequence, so a client that
+        renders a template which reorders messages must reorder the request to match."""
+        return body
+
     async def relay(
         self,
         dialect: Dialect,

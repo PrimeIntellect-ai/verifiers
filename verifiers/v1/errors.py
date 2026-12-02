@@ -46,6 +46,14 @@ MODEL_TRANSPORT_ERROR_EXIT_CODE = 97
 """Reserved harness exit code for an exhausted model transport failure.
 `Harness._check_result` maps it to `InterceptionError`."""
 
+COMPACTION_FAILED_EXIT_CODE = 98
+"""Reserved harness exit code for a compaction that could not make the conversation fit.
+`Harness._check_result` stops the trace as `compaction_failed`."""
+
+COMPACTION_FORMAT_VIOLATION_EXIT_CODE = 99
+"""Reserved harness exit code for a compaction whose every summary attempt was unusable.
+`Harness._check_result` stops the trace as `format_violation`."""
+
 
 class HarnessError(RolloutError):
     """The harness failed to install or launch, or its agent process exited unsuccessfully."""

@@ -1056,7 +1056,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         response: JudgeResponse | Response,
     ) -> None:
         """Record one complete judge request/response exchange."""
-        response_record = response.model_dump()
+        response_record = response.model_dump(
+            exclude={"tokens"} if isinstance(response, Response) else None
+        )
         if not isinstance(response, Response):
             message = AssistantMessage(content=response_record.pop("text"))
             response_record = {"message": message.model_dump(), **response_record}

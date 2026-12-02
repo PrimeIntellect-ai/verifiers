@@ -6,8 +6,11 @@ import logging
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
 
+import numpy as np
+
 from verifiers.v1.configs.scoring import ScoringConfig
 from verifiers.v1.errors import TaskError, boundary
+from verifiers.v1.graph import MessageNode
 from verifiers.v1.runtimes import (
     NetworkPolicyConfig,
     PrimeConfig,
@@ -207,6 +210,48 @@ async def stage_verifier(task: Task, trace: Trace, runtime: Runtime) -> None:
         await invoke(task.stage_verifier, {"trace": trace, "runtime": runtime})
 
 
+def _copy_grading_nodes(nodes: list[MessageNode]) -> list[MessageNode]:
+    """Copy messages and node metadata, sharing read-only views of the training arrays."""
+    memo = {}
+    for node in nodes:
+        values = list(vars(node).values())
+        if node.loss_weights:
+            values.extend(node.loss_weights.values())
+        if node.sampler_support is not None:
+            values.extend(vars(node.sampler_support).values())
+        for value in values:
+            if isinstance(value, np.ndarray) and id(value) not in memo:
+                view = value.view()
+                view.flags.writeable = False
+                memo[id(value)] = view
+    return copy.deepcopy(nodes, memo)
+
+
+def _copy_trace_for_grading(trace: Trace) -> Trace:
+    """Give each attempt its own scoring state and editable message graph."""
+    result = trace.model_copy(
+        update={
+            "state": copy.deepcopy(trace.state),
+            "rewards": copy.deepcopy(trace.rewards),
+            "metrics": copy.deepcopy(trace.metrics),
+            "info": copy.deepcopy(trace.info),
+            "extra_usage": list(trace.extra_usage),
+            "stop_info": copy.deepcopy(trace.stop_info),
+            "errors": list(trace.errors),
+            "nodes": _copy_grading_nodes(trace.nodes),
+            "calls": list(trace.calls),
+            "tools": list(trace.tools),
+            "checkpoints": list(trace.checkpoints),
+            "request_rewrites": list(trace.request_rewrites),
+            "response_rewrites": list(trace.response_rewrites),
+        }
+    )
+    result._on_change = None
+    result._pending = {}
+    result._head_index = {}
+    return result
+
+
 async def grade_task(
     task: Task,
     trace: Trace,
@@ -236,7 +281,7 @@ async def grade_task(
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("scoring budget exhausted")
             async with AsyncExitStack() as stack:
-                grader, result = copy.deepcopy(task), copy.deepcopy(trace)
+                grader, result = copy.deepcopy(task), _copy_trace_for_grading(trace)
                 async with (
                     asyncio.timeout_at(deadline),
                     asyncio.timeout(timeouts.setup),
