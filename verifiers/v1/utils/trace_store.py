@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from verifiers.v1.delta import TRAINING_ARRAY_FIELDS
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.state import StateT
 from verifiers.v1.task import DataT
@@ -17,6 +18,8 @@ from verifiers.v1.utils.artifacts import save_artifacts
 
 TRACES_FILE = "traces.jsonl"
 type_adapter = cache(TypeAdapter)
+# Training arrays serialize as raw bytes for a binary wire, which JSON can't hold.
+RECORD_EXCLUDE = {"traces": {"__all__": {"nodes": {"__all__": TRAINING_ARRAY_FIELDS}}}}
 
 
 def write_episode(
@@ -24,7 +27,9 @@ def write_episode(
 ) -> None:
     """Serialize and append one rollout episode in the worker thread."""
     # Preserve fields declared by typed Trace subclasses nested in the episode.
-    data = type_adapter(type(episode)).dump_json(episode, exclude_none=True)
+    data = type_adapter(type(episode)).dump_json(
+        episode, exclude_none=True, exclude=RECORD_EXCLUDE
+    )
     for trace in episode.traces:
         if trace.state.artifacts:
             if trace.id == ".." or Path(trace.id).parts != (trace.id,):

@@ -202,7 +202,8 @@ class MessageNode(BaseModel):
     top_k]`, the expert ids inference selected for exactly this node's tokens. Attributed from
     the turn's `generate` payload by `_attribute_routed_experts`; `Branch.routed_experts`
     concatenates these along the path into the trainer's router-replay input. Rides the wire as
-    a raw-bytes `__nd__` dict; kept off disk by the dump-site `exclude` in prime-rl."""
+    a raw-bytes `__nd__` dict; kept off disk (`trace_store.RECORD_EXCLUDE`, and prime-rl's own
+    dump-site `exclude`)."""
     sampler_support: SkipJsonSchema[SamplerSupport | None] = None
     """The sampler's support for this node's sampled tokens, one row each: the replayed
     sampling mask of truncated sampling or a head of the sampler's distribution. Assistant
