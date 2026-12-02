@@ -52,12 +52,13 @@ class FakeUpstream:
 
             def handle_request(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
+                self.body = self.rfile.read(length)
                 upstream.requests.put(
                     {
                         "method": self.command,
                         "path": self.path,
                         "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": self.rfile.read(length),
+                        "body": self.body,
                     }
                 )
                 try:
@@ -618,35 +619,29 @@ def test_body_cut_short_after_data_is_a_relay_failure(upstreams, make_relay):
     )
 
 
-def test_a_direct_upstreams_error_pages_are_its_answer(upstreams, make_relay):
-    """A tool server's 404 (an MCP session it no longer knows) is its answer: the
-    client starts a new session rather than wait on a retry."""
+def test_a_direct_upstreams_answer_is_final(upstreams, make_relay):
+    """A tool server answers its own errors: its 404 (an MCP session it no longer
+    knows) is its answer, and a call whose connection broke may have run, so the relay
+    answers 502 rather than send it again."""
     a, _ = upstreams
+    relay = make_relay(a.url, direct=True)
     a.respond = edge_page(404)
-    connection = make_relay(a.url, direct=True).connect()
+    connection = relay.connect()
     connection.request("POST", "/mcp", b"{}", {})
     response = connection.getresponse()
     assert response.status == 404
     assert response.read() == b"<html>Tunnel Not Found</html>"
-    assert a.requests.qsize() == 1
 
-
-def test_a_direct_request_that_broke_is_not_sent_again(upstreams, make_relay):
-    """A tool call may have run when its connection broke: the relay answers 502
-    rather than run it again."""
-    a, _ = upstreams
-
-    def respond(handler) -> None:
+    def broken(handler) -> None:
         handler.close_connection = True
 
-    a.respond = respond
-    relay = make_relay(a.url, direct=True)
+    a.respond = broken
     connection = relay.connect()
     connection.request("POST", "/mcp", b"{}", {})
     response = connection.getresponse()
     assert response.status == 502
     assert b"broke before its response" in response.read()
-    assert a.requests.qsize() == 1
+    assert a.requests.qsize() == 2
 
 
 def test_a_direct_relay_waits_for_an_upstream_it_cannot_reach(upstreams, make_relay):
@@ -664,24 +659,37 @@ def test_a_direct_relay_waits_for_an_upstream_it_cannot_reach(upstreams, make_re
     assert json.loads(response.read()) == {"ok": True}
 
 
-def test_a_held_relay_sends_nothing_new_and_drains(upstreams, make_relay):
+async def test_the_host_holds_a_relay_until_its_tool_calls_end(
+    tmp_path, upstreams, make_relay
+):
     """While the host snapshots the box with a tool server VM, the relay sends no new
-    call, and it marks when the open ones ended."""
+    request and reports once no tool call is open. Streams of server notifications
+    (a GET, a `subscriptions/listen` POST) stay open for good and do not count."""
+    from verifiers.v1.interception.relay import Relay as HostRelay
+
     a, _ = upstreams
     go = threading.Event()
 
     def respond(handler) -> None:
+        if handler.command == "GET" or b"subscriptions/listen" in handler.body:
+            keepalives(a)(handler)
+            return
         go.wait(TIMEOUT)
         reply(handler, 200, {"ok": True})
 
     a.respond = respond
     relay = make_relay(a.url, direct=True)
-    first = relay.connect()
+    (tmp_path / "pid").write_text(f"{relay.process.pid}\n")
+    host = HostRelay(LocalRuntime(), "t", running={"dir": str(tmp_path), "url": ""})
+    stream, listen, first = relay.connect(), relay.connect(), relay.connect()
+    stream.request("GET", "/mcp", headers={"Accept": "text/event-stream"})
+    assert stream.getresponse().status == 200
+    body = {"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
+    listen.request("POST", "/mcp", json.dumps(body).encode(), {})
+    assert listen.getresponse().status == 200
     first.request("POST", "/mcp", TOOL_CALL, {})
-    wait_for(lambda: a.requests.qsize() == 1)
-    relay.hold()
-    wait_for(lambda: "held, 1 tool calls open" in Path(relay.stderr.name).read_text())
-    assert not relay.drained.exists()
+    wait_for(lambda: a.requests.qsize() == 3)
+    assert not await host.hold(1)
 
     second = relay.connect()
     results: queue.Queue[int] = queue.Queue()
@@ -693,13 +701,11 @@ def test_a_held_relay_sends_nothing_new_and_drains(upstreams, make_relay):
     threading.Thread(target=call, daemon=True).start()
     go.set()
     assert first.getresponse().status == 200
-    wait_for(relay.drained.exists)
-    time.sleep(0.3)
-    assert a.requests.qsize() == 1 and results.empty()
-
-    relay.release()
+    assert await host.hold(5)
+    assert a.requests.qsize() == 3 and results.empty()
+    await host.release()
     assert results.get(timeout=TIMEOUT) == 200
-    assert a.requests.qsize() == 2 and not relay.drained.exists()
+    assert a.requests.qsize() == 4 and not relay.drained.exists()
 
 
 def test_a_relay_follows_the_hold_file_whatever_order_signals_arrive(
@@ -708,7 +714,6 @@ def test_a_relay_follows_the_hold_file_whatever_order_signals_arrive(
     """A release and the next hold can both be pending: the relay ends in the state
     the file names, not in the one the last signal's kind would."""
     a, _ = upstreams
-    a.respond = lambda handler: reply(handler, 200, {"ok": True})
     relay = make_relay(a.url, direct=True)
     relay.hold()
     wait_for(relay.drained.exists)
@@ -719,56 +724,6 @@ def test_a_relay_follows_the_hold_file_whatever_order_signals_arrive(
     time.sleep(0.3)
     assert relay.drained.exists()
     relay.release()
-    wait_for(lambda: not relay.drained.exists())
-    connection = relay.connect()
-    connection.request("POST", "/mcp", TOOL_CALL, {})
-    assert connection.getresponse().status == 200
-
-
-def test_an_open_notification_stream_does_not_keep_a_relay_from_draining(
-    upstreams, make_relay
-):
-    """An MCP client keeps a stream of server notifications open for good (a GET, or a
-    `subscriptions/listen` POST): it is no tool call, so a snapshot need not wait for
-    it."""
-    a, _ = upstreams
-    a.respond = keepalives(a)
-    relay = make_relay(a.url, direct=True)
-    stream = relay.connect()
-    stream.request("GET", "/mcp", headers={"Accept": "text/event-stream"})
-    assert stream.getresponse().status == 200
-    listen = relay.connect()
-    body = {"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
-    listen.request("POST", "/mcp", json.dumps(body).encode(), {})
-    assert listen.getresponse().status == 200
-    relay.hold()
-    wait_for(relay.drained.exists)
-
-
-async def test_the_host_holds_a_relay_until_its_calls_end(
-    tmp_path, upstreams, make_relay
-):
-    from verifiers.v1.interception.relay import Relay as HostRelay
-
-    a, _ = upstreams
-    go = threading.Event()
-
-    def respond(handler) -> None:
-        go.wait(TIMEOUT)
-        reply(handler, 200, {"ok": True})
-
-    a.respond = respond
-    relay = make_relay(a.url, direct=True)
-    (tmp_path / "pid").write_text(f"{relay.process.pid}\n")
-    host = HostRelay(LocalRuntime(), "t", running={"dir": str(tmp_path), "url": ""})
-    connection = relay.connect()
-    connection.request("POST", "/mcp", TOOL_CALL, {})
-    wait_for(lambda: a.requests.qsize() == 1)
-    assert not await host.hold(1)
-    go.set()
-    assert connection.getresponse().status == 200
-    assert await host.hold(5)
-    await host.release()
     wait_for(lambda: not relay.drained.exists())
 
 
@@ -860,23 +815,9 @@ async def test_a_moved_route_reads_back_whole_and_runs_its_reload(tmp_path):
     reloaded = tmp_path / "reloaded"
     await write_route(LocalRuntime(), path, "https://old/base", {"state": "s1"})
     assert read_route(path) == ("https://old/base", {"state": "s1"})
-    await write_route(
-        LocalRuntime(),
-        path,
-        "https://new/base",
-        {"state": "s2"},
-        then=f"touch {reloaded}",
-    )
-    assert read_route(path) == ("https://new/base", {"state": "s2"})
+    move = f"touch {reloaded}"
+    await write_route(LocalRuntime(), path, "https://new/base", {"s": "2"}, then=move)
+    assert read_route(path) == ("https://new/base", {"s": "2"})
     assert reloaded.exists() and not Path(f"{path}.next").exists()
-
-
-async def test_a_route_whose_reload_fails_raises(tmp_path):
     with pytest.raises(RelayError, match="did not move"):
-        await write_route(
-            LocalRuntime(),
-            str(tmp_path / "route.json"),
-            "https://new/base",
-            {},
-            then="false",
-        )
+        await write_route(LocalRuntime(), path, "https://x/base", {}, then="false")
