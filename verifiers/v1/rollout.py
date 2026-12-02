@@ -597,6 +597,11 @@ class Rollout:
                     if self._has_user
                     else "its agent takes no checkpoints"
                     if self._checkpointing is None
+                    # A pause of one LAN member drops its routes: only the owner's
+                    # network pause stops a box that its tool server VMs reach.
+                    else "it borrows a box on a private network"
+                    if self._borrowed_runtime is not None
+                    and getattr(self._borrowed_runtime.backend, "lan", None) is not None
                     # Everything the box reaches must follow it to a new box: the
                     # relay does, and so do tool servers on VMs of their own, which
                     # stop and restore with the box. Other tool servers and services
