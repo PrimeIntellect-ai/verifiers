@@ -131,7 +131,6 @@ class OpenClawHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2026.11.5"
     """OpenClaw release to install, pinned for reproducibility."""
     dialect: Literal["auto"] = "auto"
-    """OpenClaw takes the transport from its model catalog."""
     use_bundled_skill: bool = True
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 

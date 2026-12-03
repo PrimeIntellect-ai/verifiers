@@ -939,8 +939,6 @@ class NativeProcesses:
                 checked_at = time.monotonic()
                 try:
                     async with asyncio.timeout(timeout):
-                        # The base implementation kills a timed-out check; Prime's job API
-                        # deliberately leaves ordinary background jobs running on cancellation.
                         result = await RuntimeBackend.run(
                             runtime.backend,
                             runtime,

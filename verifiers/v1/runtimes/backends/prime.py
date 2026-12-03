@@ -209,7 +209,7 @@ class PrimeBackend(RuntimeBackend):
     @property
     def published_port(self) -> int:
         # Any port can be exposed, but the public URL reaches only servers bound to
-        # 0.0.0.0, which `launch` arranges for a fixed published port.
+        # 0.0.0.0, which `serve_in_runtime` arranges for a fixed published port.
         return SERVICE_PORT
 
     def bind(self, *, env: Mapping[str, str] | None = None) -> Runtime:
@@ -389,7 +389,7 @@ class PrimeBackend(RuntimeBackend):
         # A pause is the platform's memory snapshot: it stops the box, and the resume
         # continues it. The platform uploads the snapshot after the pause. Until it is
         # durable the snapshot is stray: the platform refuses to delete it while this
-        # box lives, so the box's teardown frees it after, a peer's too.
+        # box lives, so the rollout discards it after the box stops.
         members = [self, *peers]
         network = self.lan[0] if peers and self.lan is not None else None
         assert network is not None or not peers
@@ -524,7 +524,6 @@ class PrimeBackend(RuntimeBackend):
                             raise SandboxError(f"no new pause of network {network} yet")
                         network_checkpoint = latest[0].id
                         self._network_pauses.add(network_checkpoint)
-                        # No one owns its snapshots: the box's teardown frees them.
                         self.stray_snapshots.extend(
                             Snapshot(id=m.checkpoint_id) for m in latest[0].members
                         )
@@ -745,7 +744,7 @@ class PrimeBackend(RuntimeBackend):
     async def _collect(self, process: Any) -> ProgramResult:
         """Wait for `process` and keep the tail of each output stream. A memory
         snapshot stops the box, which ends the stream but not the process: attach to
-        it again when the box runs. The output of that gap can be missing."""
+        it again when the box runs."""
 
         async def collect(stream: AsyncIterator[bytes], tail: bytearray) -> None:
             async for chunk in stream:
@@ -863,8 +862,7 @@ class PrimeBackend(RuntimeBackend):
         if max_bytes is not None or runtime.user is not None:
             reader = "cat" if max_bytes is None else f"head -c {max_bytes}"
             try:
-                # Stream binary output: execute_command buffers base64 text for the
-                # entire file. Bound the source read and the host buffer independently.
+                # Stream binary output and bound the source read and host buffer independently.
                 process = await self._client.open_process(
                     self.info.id,
                     f"{reader} -- {shlex.quote(path)}",
@@ -891,7 +889,6 @@ class PrimeBackend(RuntimeBackend):
                         return data.getvalue()
             except Exception as exc:
                 raise SandboxError(f"read {path!r}: {exc}") from exc
-        # Avoid background-job log limits and base64 overhead by downloading binary data directly.
         # The temporary file is removed on every exit, and its byte read stays off the event loop.
         target = (
             path
