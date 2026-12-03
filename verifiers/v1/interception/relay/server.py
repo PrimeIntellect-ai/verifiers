@@ -581,6 +581,7 @@ class Handler(BaseHTTPRequestHandler):
             reused = pooled is not None
             connection = pooled if pooled is not None else config.connection()
             requested = False
+            counted = False
             try:
                 if connection.sock is None:
                     connection.connect()
@@ -604,13 +605,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.upstream_headers(config),
                 )
                 self.sent += 1
+                counted = True
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException) as error:
                 relay.end(upstream)
                 connection.close()
                 if reused and not upstream.aborted:
                     # Stale keep-alive socket closed by upstream; retry immediately on a fresh one.
-                    self.sent -= 1
+                    if counted:
+                        self.sent -= 1
                     continue
                 if upstream.aborted:
                     self.retries += 1

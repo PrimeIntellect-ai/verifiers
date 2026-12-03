@@ -860,7 +860,8 @@ class InterceptionServer(Interception):
         """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
 
         Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
-        terminated by a zero-length frame `(seq=0, len=0)` on clean EOF.
+        terminated by `(seq=0, len=0)` on clean EOF, `(seq=1<<63, len=0)` for ready/ack,
+        or `(seq=(1<<64)-1, len=len(msg))` + UTF-8 error message on terminal error.
         """
         session = self._authorized_tool_session(request)
         if session is None:
@@ -896,8 +897,19 @@ class InterceptionServer(Interception):
                 await response.write(header + chunk)
             await response.write((0).to_bytes(12, "big"))
             await response.write_eof()
-        except (ConnectionResetError, asyncio.CancelledError, RolloutError):
+        except RolloutError as error:
+            msg = str(error).encode("utf-8", errors="replace")[:4096]
+            with contextlib.suppress(ConnectionResetError, RuntimeError):
+                await response.write(
+                    ((1 << 64) - 1).to_bytes(8, "big")
+                    + len(msg).to_bytes(4, "big")
+                    + msg
+                )
+                await response.write_eof()
+        except ConnectionResetError:
             pass
+        except asyncio.CancelledError:
+            raise
         return response
 
     def record_call(

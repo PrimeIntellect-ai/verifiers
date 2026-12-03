@@ -338,7 +338,9 @@ class PrimeProcess(RuntimeProcess):
                     return
                 target.put_nowait(SandboxError(f"prime process I/O failed: {error}"))
 
-        async def pump_exit() -> None:
+        async def pump_exit(
+            stream_tasks: tuple[asyncio.Task[None], asyncio.Task[None]],
+        ) -> None:
             try:
                 code = await proc.wait()
             except asyncio.CancelledError:
@@ -348,17 +350,27 @@ class PrimeProcess(RuntimeProcess):
                     return
                 if self._backend._stopped_by_snapshot(error):
                     return
+                await asyncio.gather(*stream_tasks, return_exceptions=True)
+                if self._detached or self._closed:
+                    return
                 self._finish(error=SandboxError(f"prime process I/O failed: {error}"))
                 return
+            if self._detached or self._closed:
+                return
+            # Wait for both stream pumps to drain every chunk queued before EOF
+            # so `_finish()` does not enqueue the EOF sentinel ahead of trailing output.
+            await asyncio.gather(*stream_tasks, return_exceptions=True)
             if self._detached or self._closed:
                 return
             self._exit_code = code
             self._finish(code=code)
 
+        stdout_task = asyncio.create_task(pump_stream(proc.stdout, self._stdout_q))
+        stderr_task = asyncio.create_task(pump_stream(proc.stderr, self._stderr_q))
         self._pump_tasks = [
-            asyncio.create_task(pump_stream(proc.stdout, self._stdout_q)),
-            asyncio.create_task(pump_stream(proc.stderr, self._stderr_q)),
-            asyncio.create_task(pump_exit()),
+            stdout_task,
+            stderr_task,
+            asyncio.create_task(pump_exit((stdout_task, stderr_task))),
         ]
 
     @staticmethod

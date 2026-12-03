@@ -481,20 +481,23 @@ def copy_output(stream, output):
                     if response.status in (502, 503, 504):
                         raise OSError(f"execution stream returned HTTP {response.status}")
                     raise RuntimeError(f"execution stream returned HTTP {response.status}")
-                retries = 0
                 while True:
                     hdr = _read_exact(response, 12)
                     if hdr is None:
-                        time.sleep(0.1)
-                        break
+                        raise OSError("execution stream closed before EOF frame")
                     seq, size = struct.unpack("!QI", hdr)
                     if seq == 0 and size == 0:
                         return
+                    if seq == (1 << 64) - 1:
+                        err = _read_exact(response, size) if size else b""
+                        detail = (err or b"stream error").decode("utf-8", errors="replace")
+                        raise RuntimeError(f"execution stream error: {detail}")
                     if size == 0:
                         continue
                     data = _read_exact(response, size)
                     if data is None:
-                        break
+                        raise OSError("execution stream truncated mid-frame")
+                    retries = 0
                     cursor = seq
                     _deliver_output(stream, output, pending, data)
             except (OSError, http.client.HTTPException):
