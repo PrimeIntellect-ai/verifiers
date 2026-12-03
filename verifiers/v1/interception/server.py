@@ -803,6 +803,7 @@ class InterceptionServer(Interception):
         started: float,
         *,
         node: int | None = None,
+        streaming: bool = False,
         finish_reason: "FinishReason" = None,
         usage: "Usage | None" = None,
         error: BaseException | None = None,
@@ -829,7 +830,11 @@ class InterceptionServer(Interception):
             node=node,
             model=request.get("model") if request is not None else None,
             sampling=sampling,
-            endpoint=dialect.upstream_path,
+            endpoint=dialect.resolve_upstream_path(
+                str(request.get("model") or ""), streaming=streaming
+            )
+            if request is not None
+            else dialect.upstream_path,
             finish_reason=finish_reason,
             usage=usage,
             time=TimeSpan(start=started, end=time.time()),
@@ -876,7 +881,7 @@ class InterceptionServer(Interception):
         ctx = session.ctx
         session.route.dialect = dialect
         session.client = client = self._client(ctx.client)
-        model = ctx.model or body.get("model")
+        model = ctx.model or dialect.request_model(request, body)
         if not isinstance(model, str) or not model:
             return _error_response(dialect, "model is required", status=400)
         body = dialect.apply_overrides(
@@ -884,7 +889,7 @@ class InterceptionServer(Interception):
         )
         # Before parsing: rewrites, replay and the trace all address messages by position.
         body = await client.order_request(dialect, body, ctx.sampling)
-        streaming = dialect.streaming(body)
+        streaming = dialect.streaming(body, request.path)
         # A streamed request is served whole once its turn commits: the eval client's
         # provider stream is read to the end, and the train client generates the response.
         relay = streaming and not isinstance(ctx.client, TrainClientConfig)
@@ -1087,7 +1092,9 @@ class InterceptionServer(Interception):
                         ).setdefault("judge", []).append(
                             {
                                 "model": body["model"],
-                                "endpoint": dialect.upstream_path,
+                                "endpoint": dialect.resolve_upstream_path(
+                                    str(body.get("model") or ""), streaming=streaming
+                                ),
                                 "duration": time.time() - started,
                                 "policy_paths": policy_paths,
                                 "error": str(error) if error is not None else None,
@@ -1275,6 +1282,7 @@ class InterceptionServer(Interception):
                     body,
                     started,
                     node=node,
+                    streaming=streaming,
                     finish_reason=call_response.finish_reason
                     if call_response
                     else None,
@@ -1312,12 +1320,13 @@ class InterceptionServer(Interception):
         try:
             body = await request.json()
             ctx = session.ctx
+            model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
             body = self.mediate_capabilities(session, dialect, body)[0]
             result = await self._client(ctx.client).relay_aux(
                 dialect,
-                route.removeprefix("/v1") if route.startswith("/v1/v1/") else route,
+                dialect.resolve_upstream_path(model, route=route),
                 body,
                 headers=request.headers,
             )

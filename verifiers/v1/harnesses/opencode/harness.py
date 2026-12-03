@@ -88,14 +88,21 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "chat_completions": "openai-compatible",
             "responses": "openai-compatible/responses",
             "anthropic_messages": "anthropic-compatible",
+            "gemini_interactions": "google/interactions",
+            "gemini_generate_content": "google",
         }[self.config.dialect]
+        base_url = (
+            endpoint.removesuffix("/v1")
+            if self.config.dialect in ("gemini_interactions", "gemini_generate_content")
+            else endpoint
+        )
         settings = {
             "model": "intercept/model",
             "providers": {
                 "intercept": {
                     "env": [KEY_VAR],
                     "package": f"@opencode/ai/providers/{package}",
-                    "settings": {"baseURL": endpoint},
+                    "settings": {"baseURL": base_url},
                     "models": {"model": {"modelID": ctx.model}},
                 }
             },
