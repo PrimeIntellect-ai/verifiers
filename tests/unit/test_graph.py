@@ -80,13 +80,17 @@ def test_routed_experts_attributed_and_aligned_across_turns():
     re = branch.routed_experts
     assert re is not None
     np.testing.assert_array_equal(re.ravel(), np.arange(100, 118))
-    assert [
-        end for end, _, _ in branch.routing_segments(branch.node_routed_experts)
-    ] == [5, 9]
-
     restored = type(trace).model_validate(trace.model_dump())
-    re2 = restored.branches[-1].routed_experts
-    assert re2 is not None and re2.shape == re.shape and bool((re2 == re).all())
+    branch = restored.branches[-1]
+    base = branch.node_routed_experts
+    first, second = branch.routing_segments(base)
+
+    # Answer 1 keeps its original rows. Answer 2 overrides the same five prompt tokens.
+    assert first[:2] == (5, 0) and first[2] is None
+    np.testing.assert_array_equal(base[:5].ravel(), np.arange(10))
+    assert second[:2] == (9, 0)
+    np.testing.assert_array_equal(second[2].ravel(), np.arange(100, 110))
+    np.testing.assert_array_equal(branch.routed_experts, re)
     assert all(
         node.routed_experts is None or node.routed_experts.flags.owndata
         for node in trace.nodes
