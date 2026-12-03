@@ -293,6 +293,9 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 remote = f"{root}/{name}"
                 await run_shielded(runtime.write(remote, data))
                 setup += f"uv pip install --python {venv_q} {shlex.quote(remote)}; "
+            # Mark unshared before mutating the venv so a failed partial install
+            # still forces a re-chmod on the next non-root server launch.
+            runtime_cache.mcp_shared = False
             result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
             if result.exit_code != 0:
                 raise ToolsetError(
@@ -300,7 +303,6 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     f"{(result.stderr or result.stdout).strip()[-2000:]}"
                 )
             runtime_cache.mcp_sources.update(pending)
-            runtime_cache.mcp_shared = False
         if needs_share and not runtime_cache.mcp_shared:
             # Root's uv lives in its home; copy it into the venv, open to the agent.
             python_q = shlex.quote(python_dir)
