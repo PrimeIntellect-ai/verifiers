@@ -149,7 +149,6 @@ class GeminiInteraction(BaseModel):
     agent: str | None = None
     created: str | int | None = None
     steps: list[dict[str, Any]] | None = None
-    outputs: list[dict[str, Any]] | None = None
     usage: GeminiInteractionUsage | None = None
     errors: list[dict[str, Any]] | None = None
 
@@ -312,9 +311,6 @@ def fold_assistant(steps: list[dict] | None) -> AssistantMessage:
                 for part in raw:
                     if isinstance(part, dict) and part.get("type") == "text":
                         content.append(part.get("text", ""))
-        elif kind == "text":
-            # Legacy beta `outputs` array uses bare Content items.
-            content.append(step.get("text", ""))
         elif kind == "thought":
             state.append(step)
             summary = step.get("summary")
@@ -458,8 +454,7 @@ def response_from_wire(interaction: GeminiInteraction) -> Response:
             f"upstream Interactions request did not complete: {detail}",
             status_code=status_code,
         )
-    steps = interaction.steps if interaction.steps is not None else interaction.outputs
-    message = fold_assistant(steps)
+    message = fold_assistant(interaction.steps)
     finish: FinishReason = (
         "length"
         if status in ("incomplete", "requires_continuation")
@@ -895,7 +890,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
                 for part in step.get("content") or []:
                     if isinstance(part, dict) and part.get("type") == "text":
                         text += part.get("text", "")
-        meta = {k: v for k, v in raw.items() if k not in ("steps", "outputs", "usage")}
+        meta = {k: v for k, v in raw.items() if k not in ("steps", "usage")}
         created = {**meta, "status": "in_progress", "object": "interaction"}
         completed = {
             **meta,

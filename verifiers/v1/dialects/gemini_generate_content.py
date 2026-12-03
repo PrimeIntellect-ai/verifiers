@@ -964,11 +964,18 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
 
         thinking = dict(_get(gen_config, "thinkingConfig", "thinking_config") or {})
         if authoritative:
-            thinking.pop("thinkingLevel", None)
-            thinking.pop("thinking_level", None)
+            for key in (
+                "thinkingLevel",
+                "thinking_level",
+                "thinkingBudget",
+                "thinking_budget",
+            ):
+                thinking.pop(key, None)
         if isinstance(sampling_thinking, dict):
             thinking.update(sampling_thinking)
         if reasoning_effort is not None and reasoning_effort.lower() != "none":
+            thinking.pop("thinkingBudget", None)
+            thinking.pop("thinking_budget", None)
             thinking["thinkingLevel"] = reasoning_effort.upper()
         if thinking:
             gen_config.pop("thinking_config", None)

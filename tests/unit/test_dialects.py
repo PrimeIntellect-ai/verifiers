@@ -795,11 +795,30 @@ def test_gemini_generate_content_request_response_and_stream():
     assert blocked_err.value.status_code == 400
 
     no_thinking = dialect.apply_overrides(
-        {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}},
+        {
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingLevel": "HIGH",
+                    "thinkingBudget": 1024,
+                    "includeThoughts": True,
+                }
+            }
+        },
         "gemini-3.8-flash",
         SamplingConfig(reasoning_effort="none"),
     )
-    assert "thinkingConfig" not in (no_thinking.get("generationConfig") or {})
+    assert no_thinking["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": True
+    }
+    override_budget = dialect.apply_overrides(
+        {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}},
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="low"),
+        authoritative=False,
+    )
+    assert override_budget["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "LOW"
+    }
 
     # Error SSE chunk fails with mapped status.
     failing = dialect.stream_parser()
