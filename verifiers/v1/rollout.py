@@ -1724,6 +1724,9 @@ class Rollout:
         without tool server VMs."""
         if not self.deployment.tool_vms:
             return True
+        if self._has_user and self._ready and self._segment_start is None:
+            # Between an interaction's segments no harness program runs.
+            return True
         session = self._session
         loop = asyncio.get_running_loop()
         while not session.asking.is_set():

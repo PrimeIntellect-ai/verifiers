@@ -45,7 +45,7 @@ from verifiers.v1.restore import episode_restore_point, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.utils.loaders import load_environment
 
-SUPPORTED = 2
+SUPPORTED = 3
 """The highest phase this branch implements:
 1. Agent runs in boxes of their own: fan-out and pipelines (`tick-duet`, `tick-pipeline`),
    and an agentic judge's solver before its scoring starts.

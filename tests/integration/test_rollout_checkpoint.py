@@ -855,7 +855,7 @@ async def test_interaction_corrupted_restore_starts_over(
         slot, point = await saved_rollout(
             config, ctx, ready=lambda trace: trace.num_turns >= 3
         )
-        snapshot = restore_entry(point)["snapshot"]
+        snapshot = restore_entry(point)["snapshots"]["workspace"]
         snapshot_id, snapshot["id"] = snapshot["id"], "no-such-checkpoint"
 
         second = load_environment(config.env)

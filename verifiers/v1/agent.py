@@ -40,7 +40,13 @@ from verifiers.v1.errors import RolloutError, TaskError, boundary
 from verifiers.v1.harness import Harness
 from verifiers.v1.interception import Interception, InterceptionServer
 from verifiers.v1.mcp import SharedToolServer
-from verifiers.v1.restore import CallKey, EpisodeCalls, open_restore, unsaveable
+from verifiers.v1.restore import (
+    CallKey,
+    EpisodeCalls,
+    ReplayDiverged,
+    open_restore,
+    unsaveable,
+)
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.runtimes import (
     Runtime,
@@ -308,6 +314,24 @@ def _segment_from_nodes(
     return Segment(messages=segment_messages, root_reply=root_reply)
 
 
+def _record_snapshots(
+    run: "Rollout", snapshots: dict[str, Snapshot], deleted: set[str]
+) -> None:
+    """Add the snapshots `run` took that its agent deletes to `snapshots`, and the ones
+    already deleted to `deleted`. An owner's snapshots (`save_all`) are the owner's to
+    delete."""
+    checkpoints = run.trace.checkpoints
+    snapshots.update((s.id, s) for s in run.rewound_snapshots)
+    snapshots.update(
+        (s.id, s) for c in checkpoints if not c.pinned for s in c.snapshots.values()
+    )
+    for c in checkpoints:
+        if c.pinned:
+            for s in c.snapshots.values():
+                snapshots.pop(s.id, None)
+    deleted.update(run.deleted_snapshots)
+
+
 class Interaction:
     """An agent's rollout, held open turn-by-turn: the caller IS the run's user.
 
@@ -328,9 +352,11 @@ class Interaction:
         gate: asyncio.Semaphore | None = None,
         *,
         replay: dict[str, Any] | None = None,
+        on_diverged: Callable[[str], None] | None = None,
     ) -> None:
         self._run = run
         self._gate = gate
+        self._on_diverged = on_diverged
         self._over = False  # a terminated segment was already delivered
         self._started = False  # a segment has run (the exchange is under way)
         self._replay_segments: list[dict[str, Any]] = (
@@ -645,11 +671,7 @@ class Interaction:
         digest = _messages_digest(messages)
         if self._replay_segments:
             saved = self._replay_segments.pop(0)
-            if digest != saved["input"]:
-                raise RuntimeError(
-                    f"cannot replay restored interaction segment {self._replay_index}: "
-                    "caller sent a different user message than the checkpointed run"
-                )
+            self._check_replayed(digest, saved)
             self._started = True
             self._replay_index += 1
             self._run.apply_segment_deltas(saved)
@@ -666,11 +688,7 @@ class Interaction:
             )
         if self._replay_active is not None:
             active, self._replay_active = self._replay_active, None
-            if digest != active["input"]:
-                raise RuntimeError(
-                    f"cannot continue restored interaction segment {self._replay_index}: "
-                    "caller sent a different user message than the checkpointed run"
-                )
+            self._check_replayed(digest, active)
             self._started = True
             self._replay_index += 1
             turns_before = active["turns_before"]
@@ -702,6 +720,18 @@ class Interaction:
             )
         self._over = True
         return Segment(messages=[], terminated=True)
+
+    def _check_replayed(self, digest: str | None, saved: dict[str, Any]) -> None:
+        """Raise `ReplayDiverged` unless the caller sent the saved segment's input."""
+        if digest == saved["input"]:
+            return
+        reason = (
+            f"interaction segment {self._replay_index} got another user message than "
+            "at the save"
+        )
+        if self._on_diverged is not None:
+            self._on_diverged(reason)
+        raise ReplayDiverged(reason)
 
     async def close(self) -> Trace:
         """End the exchange and finish the rollout (idempotent): scoring and hooks
@@ -980,6 +1010,8 @@ class Agent:
                         opened_trace.id,
                         opened_target.id,
                     )
+                    if on_retry is not None:
+                        on_retry(False)
                 else:
                     trace, target = opened_trace, opened_target
                     offered = target.id
@@ -1027,19 +1059,7 @@ class Agent:
                         checkpoint=checkpointing,
                     )
                     trace = run.trace
-                    snapshots.update((s.id, s) for s in run.rewound_snapshots)
-                    # An owner's snapshots (`save_all`) are the owner's to delete.
-                    snapshots.update(
-                        (s.id, s)
-                        for c in trace.checkpoints
-                        if not c.pinned
-                        for s in c.snapshots.values()
-                    )
-                    for c in trace.checkpoints:
-                        if c.pinned:
-                            for s in c.snapshots.values():
-                                snapshots.pop(s.id, None)
-                    deleted.update(run.deleted_snapshots)
+                    _record_snapshots(run, snapshots, deleted)
                     # A run that continues its scoring makes no turns: only a box that
                     # never came back means its restore led nowhere.
                     if target is not None and (
@@ -1295,6 +1315,32 @@ class Agent:
         segments replay from the saved trace, and the checkpointed segment (or the
         next segment if saved between segments) continues in a new box from its
         memory snapshot."""
+        async with self._interaction(
+            task,
+            runtime=runtime,
+            tools=tools,
+            on_trace=on_trace,
+            collect_artifacts=collect_artifacts,
+            route=route,
+            restore=restore,
+        ) as interaction:
+            yield interaction
+
+    @asynccontextmanager
+    async def _interaction(
+        self,
+        task: Task,
+        *,
+        runtime: Runtime | None = None,
+        tools: Mapping[str, SharedToolServer] | None = None,
+        on_trace: Callable[[Trace], None] | None = None,
+        collect_artifacts: bool = False,
+        route: ModelRoute | None = None,
+        restore: dict[str, Any] | None = None,
+        on_retry: Callable[[bool], None] | None = None,
+        on_lost: Callable[[], None] | None = None,
+        on_diverged: Callable[[str], None] | None = None,
+    ) -> AsyncIterator[Interaction]:
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
         self._check_resume_support()
@@ -1306,9 +1352,6 @@ class Agent:
         replay: dict[str, Any] | None = None
         first_attempt = 0
         offered: str | None = None
-        pending = restoring.get()
-        if restore is None and pending:
-            restore = pending.pop()
         if restore is not None:
             if checkpointing is None:
                 logger.warning(
@@ -1316,6 +1359,8 @@ class Agent:
                     "cannot continue from its saved trace",
                     restore.get("id"),
                 )
+                if on_retry is not None:
+                    on_retry(False)
             else:
                 opened_trace, opened_target = open_restore(restore, task)
                 live = (opened_target.session or {}).get("live") or {}
@@ -1327,6 +1372,8 @@ class Agent:
                         opened_trace.id,
                         opened_target.id,
                     )
+                    if on_retry is not None:
+                        on_retry(False)
                 else:
                     restored_trace, target = opened_trace, opened_target
                     replay = interaction_live
@@ -1338,18 +1385,6 @@ class Agent:
         snapshots: dict[str, Snapshot] = {}
         deleted: set[str] = set()
         run: Rollout | None = None
-
-        def record_snapshots(current: Rollout) -> None:
-            snapshots.update((s.id, s) for s in current.rewound_snapshots)
-            snapshots.update(
-                (c.snapshot.id, c.snapshot)
-                for c in current.trace.checkpoints
-                if not c.pinned
-            )
-            for c in current.trace.checkpoints:
-                if c.pinned:
-                    snapshots.pop(c.id, None)
-            deleted.update(current.deleted_snapshots)
 
         with scope(trace=short_id(trace_id), agent=self._log_name):
             params = self._rollout_params(
@@ -1378,7 +1413,7 @@ class Agent:
                     opened = await run.open()
                     if not opened and offered is not None:
                         failed_trace = await run.close()
-                        record_snapshots(run)
+                        _record_snapshots(run, snapshots, deleted)
                         logger.warning(
                             "Starting rollout over: saved trace %s led nowhere - %s",
                             offered,
@@ -1389,6 +1424,8 @@ class Agent:
                         history.extend(failed_trace.errors)
                         offered = None
                         replay = None
+                        if on_retry is not None:
+                            on_retry(False)
                         run = Rollout(
                             task=task,
                             has_user=True,
@@ -1407,7 +1444,9 @@ class Agent:
                         if trace.agent.runtime is not None:
                             trace.agent.runtime.borrowed = runtime is not None
                         raise failure
-                interaction = Interaction(run, gate=self._gate, replay=replay)
+                interaction = Interaction(
+                    run, gate=self._gate, replay=replay, on_diverged=on_diverged
+                )
                 try:
                     yield interaction
                 except Exception as e:
@@ -1422,17 +1461,20 @@ class Agent:
                     if history:
                         trace.errors = history + trace.errors
                     if (
-                        offered is not None
+                        on_lost is not None
+                        and offered is not None
                         and not trace.ok
                         and run.restored_turns is not None
                         and trace.num_turns <= run.restored_turns
                     ):
-                        trace._restore_failed = True
+                        # The caller's turns replayed onto this trace: a fresh rollout
+                        # cannot take them back.
+                        on_lost()
                     if trace.agent.runtime is not None:
                         trace.agent.runtime.borrowed = runtime is not None
             finally:
                 if run is not None:
-                    record_snapshots(run)
+                    _record_snapshots(run, snapshots, deleted)
                     drop = [
                         snapshot
                         for snapshot_id, snapshot in sorted(snapshots.items())
@@ -1715,12 +1757,20 @@ class _EpisodeAgent(Agent):
         its caller, so peer interactions still interleave where an episode plays one
         agent at a time."""
         trace: Trace | None = None
-        key = (
-            self._calls.start(self._name, task, _scoring_call.get(), interaction=True)[
-                0
-            ]
-            if self._calls is not None
-            else None
+        calls = self._calls
+        # Keyed before the first await, as `_run` is. A trace the caller hands over is
+        # continued as given, not replayed.
+        key, saved = (
+            calls.start(
+                self._name,
+                task,
+                _scoring_call.get(),
+                interaction=True,
+                borrowed=runtime is not None,
+                replay=restore is None,
+            )
+            if calls is not None
+            else (None, None)
         )
 
         def remember(current: Trace) -> None:
@@ -1733,20 +1783,37 @@ class _EpisodeAgent(Agent):
                 on_trace(current)
 
         try:
-            async with super().interaction(
+            async with super()._interaction(
                 task,
                 runtime=runtime,
                 tools=tools if tools is not None else self._shared_for(task),
                 on_trace=self._watch(remember),
                 collect_artifacts=collect_artifacts,
                 route=route,
-                restore=restore,
+                restore=saved["trace"] if saved is not None else restore,
+                on_retry=(
+                    (lambda from_saved: calls.retry_nested(key, from_saved))
+                    if calls is not None and key is not None
+                    else None
+                ),
+                on_lost=(
+                    (lambda: calls.lost(key, "after its turns replayed"))
+                    if calls is not None and key is not None
+                    else None
+                ),
+                on_diverged=(
+                    (lambda reason: calls.diverge(f"{key[0]} call {key[1]}: {reason}"))
+                    if calls is not None and key is not None
+                    else None
+                ),
             ) as interaction:
                 yield interaction
         finally:
             # `Agent.interaction()` may fail before yielding (e.g. task/harness setup).
             # Its trace is minted first, so retain that failed rollout in the episode.
             if trace is not None and trace.is_completed:
+                if calls is not None and key is not None:
+                    calls.finished(key, trace)
                 self._completed.append(trace)
 
 

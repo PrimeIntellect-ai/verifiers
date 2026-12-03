@@ -14,7 +14,13 @@ from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.configs.agent import RolloutCheckpointConfig
 from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.restore import open_restore, restorable, restore_entry, unsaveable
+from verifiers.v1.restore import (
+    ReplayDiverged,
+    open_restore,
+    restorable,
+    restore_entry,
+    unsaveable,
+)
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
 from verifiers.v1.runtimes.base import Program
@@ -1316,7 +1322,7 @@ async def test_interaction_replay_reattach_and_trace_deltas():
     run._initial_state = run._dump_state()
     run._agent_time_remaining = None
     run._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
-    run.deployment = SimpleNamespace()  # type: ignore[assignment]
+    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
     run.deadline_at = None
 
     # Simulate segment 0 completed with a hook mutation + env mutation, then mid-segment 1.
@@ -1385,7 +1391,7 @@ async def test_interaction_replay_reattach_and_trace_deltas():
     run2.trace.state = ListState.model_validate(run2._initial_state)
     run2._agent_time_remaining = None
     run2._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
-    run2.deployment = SimpleNamespace()  # type: ignore[assignment]
+    run2.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
     run2.deadline_at = None
 
     harness_calls: list[str] = []
@@ -1491,9 +1497,13 @@ async def test_interaction_replay_rejects_divergent_user_message():
         ],
         "active": None,
     }
-    interaction = Interaction(run, replay=replay)
-    with pytest.raises(RuntimeError, match="different user message"):
+    diverged: list[str] = []
+    interaction = Interaction(run, replay=replay, on_diverged=diverged.append)
+    with pytest.raises(ReplayDiverged, match="another user message"):
         await interaction.turn("divergent")
+    assert diverged == [
+        "interaction segment 0 got another user message than at the save"
+    ]
 
 
 def test_acp_idle_memory_state_and_reattach():
@@ -1578,7 +1588,7 @@ async def test_step_delta_failure_fails_rollout_and_clears_segment_start():
     run._active_segment = None
     run._agent_time_remaining = None
     run._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
-    run.deployment = SimpleNamespace()  # type: ignore[assignment]
+    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
     run.deadline_at = None
     run._relay = None
     run._borrowed_runtime = None

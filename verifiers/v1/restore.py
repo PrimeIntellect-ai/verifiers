@@ -142,12 +142,12 @@ class EpisodeCalls:
         replay: bool = True,
     ) -> tuple[CallKey, dict[str, Any] | None]:
         """Key a new call of `seat` and return what the restore point holds for it.
-        Raises `ReplayDiverged` when the saved call was asked to do something else. An
-        `interaction` is keyed and recorded, but never saved, so it replays nothing;
-        nor does a call that continues a trace its caller gave it (`replay=False`)."""
+        Raises `ReplayDiverged` when the saved call was asked to do something else. A
+        call that continues a trace its caller gave it (`replay=False`) replays
+        nothing."""
         if self.diverged is not None:
             raise ReplayDiverged(self.diverged)
-        key = self._next_key(seat, parent, replay=not interaction)
+        key = self._next_key(seat, parent)
         state = state_cls(type(task))
         call = _Call(
             seat,
@@ -165,7 +165,7 @@ class EpisodeCalls:
             current = None
         if current is not None:
             self.tasks.add(current)
-        saved = None if interaction else self.memo.pop(key, None)
+        saved = self.memo.pop(key, None)
         if not replay:
             # The caller continues this call from a trace of its own.
             saved = None
@@ -185,13 +185,15 @@ class EpisodeCalls:
         call.pending = saved
         return key, saved
 
-    def lost(self, key: CallKey) -> None:
-        """`key`'s saved point led nowhere in a box it borrowed, which it cannot start
-        over in. The replay stops, and the episode starts over."""
+    def lost(self, key: CallKey, where: str = "in a borrowed box") -> None:
+        """`key`'s saved point led nowhere, and the call cannot start over (`where`
+        says why). The replay stops, and the episode starts over."""
         seat, n = key
-        self.diverged = (
-            f"{seat} call {n}: its saved point led nowhere in a borrowed box"
-        )
+        self.diverged = f"{seat} call {n}: its saved point led nowhere {where}"
+
+    def diverge(self, reason: str) -> None:
+        """The replay stops for `reason`, and the episode starts over."""
+        self.diverged = self.diverged or reason
 
     def retry_nested(self, key: CallKey, from_saved: bool) -> None:
         """`key`'s run starts another attempt. From its saved snapshot (`from_saved`),
@@ -232,7 +234,7 @@ class EpisodeCalls:
                     frontier.append(child)
         return found
 
-    def _next_key(self, seat: str, parent: CallKey | None, *, replay: bool) -> CallKey:
+    def _next_key(self, seat: str, parent: CallKey | None) -> CallKey:
         """The key of a new call of `seat` made inside `parent`'s scoring (or at the top
         level). It takes the first saved key of that scoring that no call holds, so the
         saved calls of a scoring go to the calls made there, whatever ran in between.
@@ -244,7 +246,7 @@ class EpisodeCalls:
             for (s, n), c in self.memo.items()
             if s == seat and c["parent"] == owner and (s, n) not in self.calls
         )
-        if replay and saved:
+        if saved:
             n = saved[0]
         else:
             n = self.counts[seat]
@@ -473,8 +475,10 @@ def episode_restore_point(
 
     for order, (key, call) in enumerate(calls.calls.items()):
         trace = call.trace
-        if call.interaction:
-            reason = "it is an interaction, which no checkpoint can continue"
+        if call.interaction and call.finished:
+            # A replay sends the caller's turns again, and a finished interaction
+            # keeps no record of its segments to answer them from.
+            reason = "it is a finished interaction, which no replay continues"
             return None, f"{call.seat} call {call.n}: {reason}"
         entry: dict[str, Any] = {
             "seat": call.seat,

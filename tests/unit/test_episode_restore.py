@@ -6,6 +6,7 @@ runs fresh."""
 import asyncio
 import pickle
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -205,11 +206,80 @@ async def test_a_call_asked_for_another_task_stops_the_replay(monkeypatch):
     assert calls.diverged is not None
 
 
-def test_an_episode_with_an_interaction_has_no_restore_point():
+def test_an_episode_with_a_finished_interaction_has_no_restore_point():
     calls = EpisodeCalls()
-    calls.start("user", task("x"), None, interaction=True)
+    key, _ = calls.start("user", task("x"), None, interaction=True)
+    calls.finished(key, new_trace("x"))
     point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert point is None and "it is an interaction" in reason
+    assert point is None and "it is a finished interaction" in reason
+
+
+class Interactions:
+    """Stands in for the base agent's interactions: each mints a trace (the saved one
+    when it restores), records the hooks it got, and completes when its context ends."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.restores: list[dict | None] = []
+        self.hooks: list[dict] = []
+        interactions = self
+
+        @asynccontextmanager
+        async def interaction(self, task, *, on_trace=None, restore=None, **hooks):
+            trace = (
+                vf.Trace.model_validate(restore)
+                if restore is not None
+                else new_trace(task.data.prompt_text)
+            )
+            interactions.restores.append(restore)
+            interactions.hooks.append(hooks)
+            on_trace(trace)
+            yield SimpleNamespace(trace=trace)
+            trace.is_completed = trace.ok = True
+
+        monkeypatch.setattr(Agent, "_interaction", interaction)
+
+
+@pytest.mark.asyncio
+async def test_a_running_interaction_continues_from_its_saved_trace(monkeypatch):
+    fake = Interactions(monkeypatch)
+    calls = EpisodeCalls()
+    async with agents(calls, [], "user")["user"].interaction(task("x")) as running:
+        point, reason = episode_restore_point(
+            SimpleNamespace(id="e1", calls=calls), [saved_trace(running.trace)]
+        )
+    assert point is not None, reason
+    (entry,) = point["calls"]
+    assert entry["state"] == "running" and entry["trace"]["id"] == running.trace.id
+    assert [s["id"] for s in point["snapshots"]] == [f"s-{running.trace.id}"]
+
+    calls = EpisodeCalls.continuing(pickle.loads(pickle.dumps(point)))
+    completed: list[vf.Trace] = []
+    async with agents(calls, completed, "user")["user"].interaction(task("x")):
+        pass
+    assert fake.restores[-1] == entry["trace"]
+    assert [t.id for t in completed] == [running.trace.id]
+    assert calls.calls[("user", 0)].finished
+
+
+@pytest.mark.asyncio
+async def test_an_interaction_that_diverges_or_leads_nowhere_stops_the_replay(
+    monkeypatch,
+):
+    fake = Interactions(monkeypatch)
+    for hook, reason in [
+        ("on_diverged", "user call 0: segment 1 changed"),
+        (
+            "on_lost",
+            "user call 0: its saved point led nowhere after its turns replayed",
+        ),
+    ]:
+        calls = EpisodeCalls()
+        async with agents(calls, [], "user")["user"].interaction(task("x")):
+            callback = fake.hooks[-1][hook]
+            callback("segment 1 changed") if hook == "on_diverged" else callback()
+        assert calls.diverged == reason
+        with pytest.raises(ReplayDiverged):
+            calls.start("user", task("y"), None, interaction=True)
 
 
 def test_a_single_saved_rollout_continues_the_first_call_of_its_seat():
