@@ -487,9 +487,11 @@ def test_a_continued_call_whose_box_still_restores_keeps_its_saved_point():
     again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
     assert reason is None and again["snapshots"] == point["snapshots"]
 
+    # It starts over in a new box: no saved point of it holds anymore.
     calls.retry_nested(key, from_saved=False)
     again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
-    assert again is None
+    assert reason is None and again["snapshots"] == []
+    assert [(c["seat"], c["state"]) for c in again["calls"]] == [("solver", "fresh")]
 
 
 def test_a_call_in_a_box_the_env_lent_leaves_no_restore_point():
