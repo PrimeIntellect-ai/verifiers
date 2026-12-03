@@ -68,8 +68,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
-    # Pi's project skill discovery is trust-gated (a prompt print mode can't answer),
-    # so the installed skills are passed explicitly via `--skill` at launch.
     SUPPORTS_SKILLS = True
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and

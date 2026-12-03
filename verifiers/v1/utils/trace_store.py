@@ -53,7 +53,7 @@ def _append_line(results_dir: Path, line: bytes) -> None:
 def write_episode(
     results_dir: Path, episode: Episode[DataT, StateT, AgentConfigT]
 ) -> None:
-    """Serialize and append one rollout episode in the worker thread."""
+    """Serialize and append one rollout episode."""
     _append_line(results_dir, _prepare_episode(results_dir, episode))
 
 

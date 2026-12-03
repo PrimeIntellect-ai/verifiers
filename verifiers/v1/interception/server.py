@@ -1,10 +1,4 @@
-"""The interception server: harness chat-completions, caught and proxied.
-
-Every rollout runs an harness program whose OpenAI-style calls are caught here: a small
-localhost server routes each `POST /v1/chat/completions` to our `Client`, records the turn
-into the trace's message graph, and returns the result in OpenAI shape. We inject
-`OPENAI_BASE_URL`/`OPENAI_API_KEY` so the program's SDK talks to us. Both non-streaming and
-SSE requests are supported.
+"""The interception server: harness model and tool traffic, caught and proxied.
 
 One server multiplexes many rollouts: each rollout registers separate model and state
 capabilities, and the server routes each to the right session. So N rollouts need one
@@ -1185,8 +1179,6 @@ class InterceptionServer(Interception):
             started = time.time()
             try:
                 try:
-                    # What actually goes upstream: the native body with the rollout's model +
-                    # sampling imposed — recorded raw on the trace, per call.
                     call_response, events = await call_upstream(body, turn)
                     usage = call_response.usage
                     logger.debug(

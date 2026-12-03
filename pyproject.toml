@@ -197,6 +197,19 @@ Documentation = "https://github.com/primeintellect-ai/verifiers"
 Repository = "https://github.com/primeintellect-ai/verifiers.git"
 Issues = "https://github.com/primeintellect-ai/verifiers/issues"
 
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"logging.getLogger".msg = "Use verifiers.v1.utils.logging.get_logger(__name__) so logs carry episode/trace scope prefixes."
+
+[tool.ruff.lint.per-file-ignores]
+"verifiers/v1/__init__.py" = ["TID251"]
+"verifiers/v1/utils/logging.py" = ["TID251"]
+"verifiers/v1/interception/tunnel/prime.py" = ["TID251"]
+"verifiers/v1/harnesses/utils/core.py" = ["TID251"]
+"tests/**" = ["TID251"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["verifiers"]
 
@@ -224,6 +237,7 @@ markers = [
     "bash: integration cells on the bash harness",
     "claude_code: integration cells on the claude-code harness",
     "openclaw: integration cells on the OpenClaw harness",
+    "opencode: integration cells on the OpenCode harness",
     "hermes_agent: integration cells on the hermes-agent harness",
     "stirrup: integration cells on the Stirrup harness",
     "deepseek: integration cells on the DeepSeek minimal harness",

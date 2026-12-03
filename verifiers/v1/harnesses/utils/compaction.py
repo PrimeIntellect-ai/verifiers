@@ -121,7 +121,7 @@ def compactable(messages: list[dict]) -> bool:
 
 
 def bound_tool_message(message: dict) -> dict:
-    """Bound a tool message before it enters the conversation - rewrites included."""
+    """Bound a tool message before it enters the conversation."""
     content = message.get("content")
     if isinstance(content, str):
         return {**message, "content": truncate_tool_output(content)}

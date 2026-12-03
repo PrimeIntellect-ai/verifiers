@@ -332,8 +332,6 @@ class ServerBase(Generic[ConfigT, StateT]):
                         # See HEALTH_PATH.
                         return PlainTextResponse("ok", headers={"Connection": "close"})
 
-                    # Modern HTTP is inherently sessionless. Keep the legacy leg stateless too so
-                    # older agent clients can use the same reconnect-per-call endpoint.
                     mcp_app = mcp.streamable_http_app(
                         json_response=True,
                         stateless_http=True,

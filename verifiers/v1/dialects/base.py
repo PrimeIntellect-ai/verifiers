@@ -333,11 +333,9 @@ class Dialect(ABC, Generic[RespT]):
         return body
 
     def is_terminal_event(self, chunk: bytes) -> bool:
-        """Whether this complete SSE event ends the model's turn for the client. The
-        interception server withholds the terminal event (and anything after it) until the
-        turn is recorded, so a client that ends its turn on it can't race ahead to scoring
-        with the turn still uncommitted. Defaults to the `[DONE]` sentinel; a dialect whose
-        client ends on an earlier event (e.g. Responses' `response.completed`) overrides this."""
+        """Whether this complete SSE event ends the model's turn for the client.
+        Defaults to the `[DONE]` sentinel; a dialect whose client ends on an earlier
+        event (e.g. Responses' `response.completed`) overrides this."""
         return is_sse_done_event(chunk)
 
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
@@ -426,7 +424,4 @@ class Dialect(ABC, Generic[RespT]):
         *,
         authoritative: bool = True,
     ) -> RawRequest:
-        """Return `body` with `model` + `sampling` imposed in this protocol's shape.
-        When `authoritative` is true (eval rollouts), the program's sampling keys are
-        dropped and replaced by `sampling`; when false (packaged graders), unset
-        sampling keys in `sampling` preserve the caller's request."""
+        """Return `body` with `model` + `sampling` imposed in this protocol's shape."""

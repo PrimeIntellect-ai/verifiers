@@ -184,8 +184,7 @@ class EvalClient(Client):
         session_id: str | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> RelayReply:
-        # Relay complete SSE events so the interception server can safely insert keepalives
-        # between them. Error responses are mapped before any event is handed back.
+        # Error responses are mapped before any event is handed back.
         body = maybe_add_prompt_cache_control(
             dialect, body, self.base_url, self.cache_retention
         )

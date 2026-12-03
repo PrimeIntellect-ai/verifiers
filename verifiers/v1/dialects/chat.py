@@ -1,9 +1,8 @@
 """The OpenAI chat-completions dialect.
 
 Translates the OpenAI chat-completions wire format into vf types: requests (`parse_request`)
-and responses (`parse_response`). Reasoning extraction mirrors the v0 chat client's
-`parse_reasoning_content` — providers expose the model's reasoning under different keys, so
-read them in the same precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
+and responses (`parse_response`). Providers expose the model's reasoning under different keys,
+read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
 import json
@@ -106,9 +105,8 @@ class ChatRequestFilter(RequestFilter):
         return None
 
 
-# Providers name the model's reasoning differently; read them in the v0 client's precedence.
-# `reasoning` (vLLM / Together / OpenRouter), `reasoning_content` (DeepSeek / Qwen / SGLang /
-# Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
+# Providers name the model's reasoning differently: `reasoning` (vLLM / Together / OpenRouter),
+# `reasoning_content` (DeepSeek / Qwen / SGLang / Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
 REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
@@ -198,9 +196,7 @@ def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
     return tools or None
 
 
-# --- vf -> chat wire ----------------------------------------------------------
-# `message_to_wire` (chat-only): used by the bash harness (a Messages prompt) and the train
-# client (its generate request). The proxy preserves its parsed native JSON independently and
+# `message_to_wire` (chat-only): the proxy preserves its parsed native JSON independently and
 # does not use this serializer.
 
 

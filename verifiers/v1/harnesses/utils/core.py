@@ -597,7 +597,6 @@ async def run_chat_loop(
                 else:
                     content = f"error: unknown tool {name!r}"
             tool_message["content"] = content
-            # Results are rewritten at the model boundary, not here.
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message["content"]))

@@ -57,6 +57,13 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
     _ordered: bool = True
     """Whether the view still yields tasks in `load()` order (no shuffle yet)."""
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "__init__" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} must not override Taskset.__init__; implement load() instead"
+            )
+
     def __init__(self, config: TasksetConfigT) -> None:
         self.config = config
         override = config.system_prompt

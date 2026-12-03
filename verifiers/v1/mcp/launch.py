@@ -615,8 +615,7 @@ class SharedToolServer:
     `/state` channel (see `Env._requires_tunnel`). `runtime` is retained for translating
     that channel into the server's network. An `external` server (a
     config-`url` endpoint) was not launched by the framework and sits outside its state
-    machinery entirely: rollouts get its URL bare — no state tag (and no per-rollout
-    secret sent to a third party)."""
+    machinery entirely: rollouts get its URL bare — no state query parameters."""
 
     url: str
     local: bool
@@ -731,8 +730,7 @@ async def serve_tools(
         for name, server in (shared or {}).items():
             if server.external:
                 # Not ours: a pre-existing endpoint with no vf state channel. Pass the URL
-                # through bare — a state tag would be useless, and the per-rollout secret
-                # must not ride the query string to a third-party host.
+                # through bare without attaching state query parameters.
                 urls[name] = harness_runtime.host_url(server.url)
                 logger.debug("Using external tool server %s url=%s", name, server.url)
                 continue
