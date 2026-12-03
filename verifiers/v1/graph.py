@@ -799,12 +799,27 @@ def _replace_placeholder_routing_row(
     )
 
 
+def _decode_routed_experts(payload: Any) -> tuple[np.ndarray, int] | None:
+    """Decode and validate a `generate` payload's MoE expert-routing array before mutating the
+    graph, so a malformed payload cannot leave partial turn nodes behind."""
+    if payload is None:
+        return None
+    raw = binascii.a2b_base64(payload["data"])
+    arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
+        payload["shape"]
+    )
+    if arr.ndim < 1:
+        raise ValueError("routed_experts payload must have at least 1 dimension")
+    start = int(payload.get("start", 0) or 0)
+    return arr, start
+
+
 def _attribute_routed_experts(
     trace: Trace,
     prefix_node_ids: list[int],
     new_node_ids: list[int],
     path_len: int,
-    payload: Any,
+    routed_experts: tuple[np.ndarray, int] | None,
 ) -> None:
     """Attach each new node's slice of this turn's MoE expert-routing array. The `generate`
     payload's array covers the turn's prompt+completion from `payload["start"]` (0 = from token
@@ -814,13 +829,10 @@ def _attribute_routed_experts(
     corrects (see `_replace_placeholder_routing_row`). A node whose slice falls outside the
     array (a `start` past `path_len`, e.g. an unexpected prefix-cache delta) is left unset — the
     branch then reports no routing rather than misaligning."""
-    if payload is None:
+    if routed_experts is None:
         return
-    raw = binascii.a2b_base64(payload["data"])
-    arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
-        payload["shape"]
-    )
-    off = path_len - int(payload.get("start", 0) or 0)
+    arr, start = routed_experts
+    off = path_len - start
     _replace_placeholder_routing_row(trace, prefix_node_ids, arr, off)
     needed = off + sum(len(trace.nodes[nid].token_ids) for nid in new_node_ids)
     for nid in new_node_ids:
@@ -932,6 +944,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     # Checked before the turn writes any node, so a rejected response leaves the graph as it was.
     if tokens is not None and tokens.sampler_support is not None:
         _check_sampler_support(tokens.sampler_support, len(tokens.completion_ids))
+    routed_experts = (
+        _decode_routed_experts(tokens.routed_experts) if tokens is not None else None
+    )
     # Constant per renderer, so re-stamping every turn is idempotent.
     if tokens is not None and tokens.mm_token_type_id_map:
         trace.mm_token_type_id_map = tokens.mm_token_type_id_map
@@ -1138,9 +1153,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     # Attribute this turn's expert-routing array onto the nodes created this turn (new input
     # nodes in creation order, then the assistant node), each getting the routing for its tokens.
     # The prefix goes in too, so the position the previous turn could only pad can be corrected.
-    _attribute_routed_experts(
-        trace, prefix, new_node_ids, path_len, tokens.routed_experts if tokens else None
-    )
+    _attribute_routed_experts(trace, prefix, new_node_ids, path_len, routed_experts)
 
     # The sampler support is completion-aligned, so only the sampled node carries it.
     if tokens is not None:
