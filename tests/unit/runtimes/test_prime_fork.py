@@ -208,7 +208,7 @@ def test_a_box_kept_stopped_runs_again_only_on_wake(monkeypatch, settles):
                 raise TimeoutError("still pausing")
             calls.append("paused")
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     async def scenario():
@@ -246,7 +246,7 @@ def test_a_cancelled_snapshot_that_keeps_the_box_stopped_wakes_it(monkeypatch):
             await asyncio.sleep(0.05)
             calls.append("paused")
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     async def scenario():
