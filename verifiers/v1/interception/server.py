@@ -637,8 +637,10 @@ class InterceptionServer(Interception):
         selects the wire format (see `dialects.DIALECTS`)."""
 
         async def handler(request: web.Request) -> web.StreamResponse:
+            session = self.sessions.get(dialect.secret(request.headers))
             try:
-                response = await self.handle_request(request, dialect)
+                with session.waits() if session else contextlib.nullcontext():
+                    response = await self.handle_request(request, dialect)
             except BaseException:
                 _finish_idempotent_attempt(request, None)
                 raise
@@ -809,19 +811,24 @@ class InterceptionServer(Interception):
         if isinstance(parsed, web.Response):
             return parsed
         session, body = parsed
-        await session.flowing.wait()
-        try:
-            with session.committing():
-                result = await session.decide_tool(
-                    str(body.get("tool_call_id", "")),
-                    body.get("name"),
-                    body.get("arguments"),
-                )
+        with session.waits():
             await session.flowing.wait()
-            return web.json_response(result)
-        except RolloutError as error:
-            session.error = error
-            return web.json_response({"error": str(error)}, status=400)
+            try:
+                # A verdict's request hooks can write to the trace while a snapshot
+                # begins: it records the trace only once they are done, and the box
+                # gets the verdict only once it runs again.
+                with session.committing():
+                    verdict = await session.decide_tool(
+                        str(body.get("tool_call_id", "")),
+                        body.get("name"),
+                        body.get("arguments"),
+                    )
+            except RolloutError as error:
+                session.error = error
+                await session.flowing.wait()
+                return web.json_response({"error": str(error)}, status=400)
+            await session.flowing.wait()
+            return web.json_response(verdict)
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Proxy registered workspace process control RPCs with the rollout bearer."""

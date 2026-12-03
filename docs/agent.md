@@ -112,7 +112,15 @@ A rollout takes snapshots only when all of these hold. Otherwise a retry starts 
 - The runtime takes memory snapshots (`SUPPORTS_MEMORY_SNAPSHOTS`: prime).
 - The harness runs detached from the host (`SUPPORTS_MEMORY_RESTORE`: every built-in harness but browser-use).
 - The rollout runs in a box of its own, not in a borrowed one.
-- The rollout has no tool servers, no shared tools and no services of its own. They reach the host at an address that does not follow the box to its restore.
+- Each of the rollout's tool servers runs on a Prime VM of its own (a Prime `runtime` on its toolset, beside a Prime box), or the rollout has none. The rollout has no shared tools and no services of its own: they reach the host at an address that does not follow the box to its restore.
+
+A tool server on a VM of its own is snapshotted with the box in one pause of their private network, and restored beside it with its memory. The harness reaches each tool server VM through a relay in the box at `127.0.0.1`, so its connections survive a restore. The snapshot waits until no call between the box and a tool server VM is open, for at most 60 s, and the relays send no new call until the stop ends. These limits remain:
+
+- A tool server that changes its state on its own (a timer, a background job) can change it while the box and its VMs stop one after the other.
+- A restore does not undo what a tool server or the box did outside: a write to an outside service before the restore stays.
+- After a restore, a tool server VM has a new address: its own connections to outside services break, and it must open new ones.
+- After a restore, the clocks of the box and its VMs jump forward: a session or token that expires by time may have expired.
+- Traffic from the box to a tool server VM that bypasses the relay (a shell command that calls the VM by its LAN name) is not held, and after a restore that name reaches no VM.
 
 A retry also starts over when a restore fails before the restored attempt's first new turn. Every snapshot is deleted once the run is final. Set `--no-env.agent.checkpoint` to turn it off.
 

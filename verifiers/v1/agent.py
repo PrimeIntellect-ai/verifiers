@@ -924,13 +924,15 @@ class Agent:
                     snapshots.update((s.id, s) for s in run.rewound_snapshots)
                     # An owner's snapshots (`save_all`) are the owner's to delete.
                     snapshots.update(
-                        (c.snapshot.id, c.snapshot)
+                        (s.id, s)
                         for c in trace.checkpoints
                         if not c.pinned
+                        for s in c.snapshots.values()
                     )
                     for c in trace.checkpoints:
                         if c.pinned:
-                            snapshots.pop(c.id, None)
+                            for s in c.snapshots.values():
+                                snapshots.pop(s.id, None)
                     deleted.update(run.deleted_snapshots)
                     if target is not None and (
                         any(error.stage == "setup" for error in trace.errors[seen:])

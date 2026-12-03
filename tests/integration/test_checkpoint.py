@@ -13,6 +13,7 @@ import asyncio
 import json
 import pickle
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import pytest
@@ -21,6 +22,7 @@ from grid import grid
 from prime_sandboxes import AsyncSandboxClient
 from subagent_restore import sub_agent_turns
 from tick_restore import COMMAND, TURNS
+from tool_tick_restore import EXPECTED as TICKS
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.dialects.chat import ChatDialect
@@ -37,22 +39,24 @@ SUB_AGENTS = {"id": "rlm", "delegation_prompt": True}
 
 
 @pytest.fixture
-def taken(monkeypatch) -> list[str]:
+async def taken(monkeypatch) -> AsyncIterator[list[str]]:
     """The id of every snapshot the run's boxes take, in every attempt. Each id is
-    recorded once the platform names the snapshot, since a save returns then."""
+    recorded once the platform names the snapshot, since a save returns then. Every
+    one is deleted after the test, also after a failed one."""
     snapshots: list[str] = []
-    snapshot = PrimeBackend.snapshot
+    snapshot_network = PrimeBackend.snapshot_network
 
-    async def recording(self, named=None):
-        def record(result):
-            snapshots.append(result.id)
+    async def recording(self, peers, named=None):
+        def record(results):
+            snapshots.extend(result.id for result in results)
             if named is not None:
-                named(result)
+                named(results)
 
-        return await snapshot(self, record)
+        return await snapshot_network(self, peers, record)
 
-    monkeypatch.setattr(PrimeBackend, "snapshot", recording)
-    return snapshots
+    monkeypatch.setattr(PrimeBackend, "snapshot_network", recording)
+    yield snapshots
+    await PrimeBackend.discard([Snapshot(id=snapshot_id) for snapshot_id in snapshots])
 
 
 @pytest.fixture
@@ -265,11 +269,13 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
     assert trace.has_restored and trace.attempt == 2
     assert sum(node.parent is None for node in trace.nodes) == 1
     # The owner holds the snapshot: no rollout deleted it.
-    (snapshot,) = [c.snapshot for c in trace.checkpoints if c.pinned]
-    assert snapshot.id == restore_entry(point)["id"]
+    (checkpoint,) = [c for c in trace.checkpoints if c.pinned]
+    snapshots = list(checkpoint.snapshots.values())
+    assert checkpoint.id == restore_entry(point)["id"]
     async with AsyncSandboxClient() as client:
-        assert (await client.get_checkpoint(snapshot.id)).state == "DURABLE"
-    assert await PrimeBackend.discard([snapshot]) == [snapshot.id]
+        for snapshot in snapshots:
+            assert (await client.get_checkpoint(snapshot.id)).state == "DURABLE"
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
     await assert_no_leaks(taken)
 
 
@@ -294,8 +300,10 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     )
 
     slot, point = await saved_rollout(config, ctx)
-    saved_snapshot = Snapshot.model_validate(restore_entry(point)["snapshot"])
-    restore_entry(point)["snapshot"]["id"] = "no-such-checkpoint"
+    saved_snapshots = [
+        Snapshot.model_validate(s) for s in restore_entry(point)["snapshots"].values()
+    ]
+    restore_entry(point)["snapshots"]["workspace"]["id"] = "no-such-checkpoint"
 
     second = load_environment(config.env)
     (task,) = list(second.taskset)
@@ -308,13 +316,12 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     assert trace.attempt == 3
 
     async with AsyncSandboxClient() as client, asyncio.timeout(300):
-        for snap_id in [
-            saved_snapshot.id,
-            *(p.id for p in saved_snapshot.peers.values()),
-        ]:
-            while (await client.get_checkpoint(snap_id)).state != "DURABLE":
+        for snap in saved_snapshots:
+            while (await client.get_checkpoint(snap.id)).state != "DURABLE":
                 await asyncio.sleep(2)
-    assert await PrimeBackend.discard([saved_snapshot]) == [saved_snapshot.id]
+    assert await PrimeBackend.discard(saved_snapshots) == [
+        s.id for s in saved_snapshots
+    ]
     await assert_no_leaks(taken)
 
 
@@ -359,8 +366,9 @@ async def test_another_owner_continues_running_sub_agents(
         assert [turn for turn in turns if turn >= saved], name
     # The coordinator and each sub-agent started once: three conversations.
     assert sum(node.parent is None for node in trace.nodes) == 3
-    (snapshot,) = [c.snapshot for c in trace.checkpoints if c.pinned]
-    assert await PrimeBackend.discard([snapshot]) == [snapshot.id]
+    (checkpoint,) = [c for c in trace.checkpoints if c.pinned]
+    snapshots = list(checkpoint.snapshots.values())
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
     await assert_no_leaks(taken)
 
 
@@ -431,11 +439,92 @@ async def test_every_saved_turn_continues_to_the_same_result(
         assert sum(node.parent is None for node in trace.nodes) == 1
         assert messages(trace) == messages(reference)
     snapshots = [
-        Snapshot.model_validate(restore_entry(point)["snapshot"]) for point in points
+        Snapshot.model_validate(s)
+        for point in points
+        for s in restore_entry(point)["snapshots"].values()
     ]
     assert sorted(await PrimeBackend.discard(snapshots)) == sorted(
         snapshot.id for snapshot in snapshots
     )
+    await assert_no_leaks(taken)
+
+
+def counted(ticks: list[int]) -> bool:
+    """Whether a tool server that kept its memory ran each call once: 1..N in order."""
+    return ticks == list(range(1, len(ticks) + 1))
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(needs=(*NEEDS, "mcp")), indirect=True
+)
+async def test_another_owner_continues_a_tool_server_vm(
+    taken, harness, harness_runtime
+):
+    """The task's tool server runs on a Prime VM of its own and counts only in its
+    memory. The rollout is saved after its first call and then finishes in its own
+    boxes, which resumed from the snapshot's stop. A second owner continues the saved
+    rollout: the box and the server's VM each from their own snapshot, on a new private
+    network, with a new state channel. Each run's state counts 1..N only if its box
+    reached its server after the stop, the server kept its memory, and every call ran
+    exactly once and reached its owner. The continuation calls the server again."""
+    config = _eval_config(
+        "tool-tick-restore",
+        harness=harness,
+        runtime=harness_runtime,
+        taskset_overrides={"task": {"tools": {"runtime": {"type": "prime"}}}},
+        max_turns=12,
+        max_tokens=4096,
+        rollout_timeout=600,
+    )
+    ctx = ModelContext(
+        client=config.client, model=config.model, sampling=config.sampling
+    )
+
+    env = load_environment(config.env)
+    (task,) = list(env.taskset)
+    async with env.serving():
+        (slot,) = env.slots(task)
+        running = asyncio.ensure_future(env.run_slot(slot, ctx))
+        try:
+            async with asyncio.timeout(600):
+                while True:
+                    assert not running.done(), "the rollout ended before the save"
+                    if slot.traces and slot.traces[0].state.ticks:
+                        points = await save_all()
+                        if points:
+                            break
+                    await asyncio.sleep(0.2)
+            (point,) = points
+            (original,) = (await running).traces
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+    # On its first attempt: a failed call would start it over and hide the loss.
+    assert original.errors == [] and original.attempt == 1
+    assert counted(original.state.ticks), original.state.ticks
+    entry = restore_entry(point)
+    saved = entry["session"]["state"]["ticks"]
+    assert saved and counted(saved), saved
+    assert len(saved) < len(TICKS), "the rollout made every call before the save"
+    snapshots = [Snapshot.model_validate(s) for s in entry["snapshots"].values()]
+    assert list(entry["snapshots"]) == ["workspace", "harness", "tool:ticker"]
+    point = pickle.loads(pickle.dumps(point))
+
+    second = load_environment(config.env)
+    (task,) = list(second.taskset)
+    async with second.serving():
+        episode = await second.run_slot(RunSlot(task, id=slot.id, restore=point), ctx)
+    (trace,) = episode.traces
+    assert trace.ok, [error.message for error in trace.errors]
+    assert trace.has_restored and trace.attempt == 2
+    assert sum(node.parent is None for node in trace.nodes) == 1
+    # A server that started over would count from 1 again.
+    assert counted(trace.state.ticks) and len(trace.state.ticks) > len(saved), (
+        saved,
+        trace.state.ticks,
+    )
+    # The owner deletes the box's snapshot and its server's.
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
     await assert_no_leaks(taken)
 
 
@@ -534,7 +623,9 @@ async def test_held_save_inside_rlm_cell(
             before = taken.copy()
             (point,) = await save_all(hold=True)
             entry = restore_entry(point)
-            owned.append(Snapshot.model_validate(entry["snapshot"]))
+            owned.extend(
+                Snapshot.model_validate(s) for s in entry["snapshots"].values()
+            )
             assert entry["pinned"] and entry["id"] == recent[-1].id
             assert taken == before
             if already_owned:
@@ -543,12 +634,11 @@ async def test_held_save_inside_rlm_cell(
                 release_all()
                 (point,) = await save_all(hold=True)
                 entry = restore_entry(point)
-                second_snap = Snapshot.model_validate(entry["snapshot"])
-                owned.append(second_snap)
-                expected_new = [
-                    second_snap.id,
-                    *(p.id for p in second_snap.peers.values()),
+                second_snaps = [
+                    Snapshot.model_validate(s) for s in entry["snapshots"].values()
                 ]
+                owned.extend(second_snaps)
+                expected_new = [s.id for s in second_snaps]
                 assert entry["pinned"] and set(taken) == {*before, *expected_new}
                 assert entry["id"] != recent[-1].id
                 async with AsyncSandboxClient() as client:

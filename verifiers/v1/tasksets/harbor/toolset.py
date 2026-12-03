@@ -5,9 +5,10 @@ import os
 import secrets
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, cast
+from urllib.parse import urlparse, urlunparse
 
 from mcp import Client
 from mcp.client.sse import sse_client
@@ -38,23 +39,52 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
 
     @asynccontextmanager
     async def serve_workspace(
-        self, harness: Runtime, endpoint: str, secret: str
+        self,
+        harness: Runtime,
+        endpoint: str,
+        secret: str,
+        *,
+        hosts: Mapping[str, str] | None = None,
     ) -> AsyncIterator[str]:
         connection = harness._execution_bridge
         if connection is None:
             raise RuntimeError("Harbor MCP requires a workspace execution connection")
         workspace = connection.runtime
-        spec = self.config.server
+        config = self.config
+        spec = config.server
         if spec["transport"] == "stdio":
             worker = [spec["command"], *spec.get("args", [])]
         else:
+            # A service-backed declaration dials its LAN hostname, not the compose-era
+            # service name, when running as a native Prime service VM.
+            upstream = spec.get("url")
+            if upstream and hosts:
+                parsed = urlparse(upstream)
+                lan = hosts.get(parsed.hostname or "")
+                if lan:
+                    netloc = lan
+                    if parsed.port is not None:
+                        netloc = f"{netloc}:{parsed.port}"
+                    if parsed.username is not None:
+                        cred = parsed.username
+                        if parsed.password is not None:
+                            cred = f"{cred}:{parsed.password}"
+                        netloc = f"{cred}@{netloc}"
+                    config = config.model_copy(
+                        update={
+                            "server": {
+                                **spec,
+                                "url": urlunparse(parsed._replace(netloc=netloc)),
+                            }
+                        }
+                    )
             # Task-local HTTP and SSE URLs must resolve inside the workspace.
             python = (
                 sys.executable
                 if workspace.type == "subprocess"
                 else await install_in_runtime(type(self), workspace, label="Harbor MCP")
             )
-            worker = [python, "-m", __name__, "--stdio", self.config.model_dump_json()]
+            worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
         name = f"harbor-{uuid.uuid4().hex}"
         connection.register(name, worker, {})
         command = await prepare_remote_bridge(harness, endpoint, secret, name)

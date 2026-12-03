@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -89,6 +89,11 @@ class WorkspaceToolset(Toolset[ConfigT, StateT]):
     """A task-local MCP server whose declared command runs in the workspace."""
 
     def serve_workspace(
-        self, harness: Runtime, endpoint: str, secret: str
+        self,
+        harness: Runtime,
+        endpoint: str,
+        secret: str,
+        *,
+        hosts: Mapping[str, str] | None = None,
     ) -> AbstractAsyncContextManager[str]:
         raise NotImplementedError

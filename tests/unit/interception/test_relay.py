@@ -20,10 +20,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from verifiers.v1.interception.relay import RELAY_SOURCE, relay_config
+from verifiers.v1.errors import RelayError
+from verifiers.v1.interception.relay import (
+    RELAY_SOURCE,
+    read_route,
+    route_config,
+    write_route,
+)
 from verifiers.v1.interception.server import SERVER_HEADER
 
 TIMEOUT = 5
+TOOL_CALL = json.dumps(
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tick"}}
+).encode()
 
 
 class FakeUpstream:
@@ -43,12 +52,13 @@ class FakeUpstream:
 
             def handle_request(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
+                self.body = self.rfile.read(length)
                 upstream.requests.put(
                     {
                         "method": self.command,
                         "path": self.path,
                         "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": self.rfile.read(length),
+                        "body": self.body,
                     }
                 )
                 try:
@@ -131,6 +141,7 @@ class Relay:
         upstream: str,
         tokens: dict[str, str],
         source: str,
+        direct: bool = False,
     ) -> None:
         script = tmp_path / "relay_server.py"
         script.write_text(source)
@@ -138,17 +149,30 @@ class Relay:
         self.write(upstream, tokens)
         ready = tmp_path / "port"
         self.failures = tmp_path / "failures"
+        self.hold_file = tmp_path / "hold"
+        self.drained = tmp_path / "drained"
         self.stderr = (tmp_path / "relay.log").open("w+")
         self.process = subprocess.Popen(
             [sys.executable, str(script), "--config", str(self.config)]
             + ["--port", "0", "--ready", str(ready)]
-            + ["--failures", str(self.failures)],
+            + ["--failures", str(self.failures)]
+            + (
+                [
+                    "--direct",
+                    "--hold",
+                    str(self.hold_file),
+                    "--drained",
+                    str(self.drained),
+                ]
+                if direct
+                else []
+            ),
             stderr=self.stderr,
         )
         self.port = int(wait_for(lambda: ready.exists() and ready.read_text()))
 
     def write(self, upstream: str, tokens: dict[str, str]) -> None:
-        self.config.write_bytes(relay_config(upstream, tokens))
+        self.config.write_bytes(route_config(upstream, tokens))
 
     def reload(self, upstream: str, tokens: dict[str, str]) -> None:
         self.write(upstream, tokens)
@@ -156,6 +180,14 @@ class Relay:
 
     def connect(self) -> http.client.HTTPConnection:
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=TIMEOUT)
+
+    def hold(self) -> None:
+        self.hold_file.touch()
+        os.kill(self.process.pid, signal.SIGUSR1)
+
+    def release(self) -> None:
+        self.hold_file.unlink(missing_ok=True)
+        os.kill(self.process.pid, signal.SIGUSR1)
 
     def close(self) -> str:
         self.process.kill()
@@ -199,8 +231,9 @@ def make_relay(tmp_path) -> Iterator[Callable[..., Relay]]:
         upstream: str,
         tokens: dict[str, str] | None = None,
         source: str = RELAY_SOURCE,
+        direct: bool = False,
     ) -> Relay:
-        relays.append(Relay(tmp_path, upstream, tokens or {}, source))
+        relays.append(Relay(tmp_path, upstream, tokens or {}, source, direct))
         return relays[-1]
 
     yield make
@@ -586,6 +619,114 @@ def test_body_cut_short_after_data_is_a_relay_failure(upstreams, make_relay):
     )
 
 
+def test_a_direct_upstreams_answer_is_final(upstreams, make_relay):
+    """A tool server answers its own errors: its 404 (an MCP session it no longer
+    knows) is its answer, and a call whose connection broke may have run, so the relay
+    answers 502 rather than send it again."""
+    a, _ = upstreams
+    relay = make_relay(a.url, direct=True)
+    a.respond = edge_page(404)
+    connection = relay.connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    response = connection.getresponse()
+    assert response.status == 404
+    assert response.read() == b"<html>Tunnel Not Found</html>"
+
+    def broken(handler) -> None:
+        handler.close_connection = True
+
+    a.respond = broken
+    connection = relay.connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    response = connection.getresponse()
+    assert response.status == 502
+    assert b"broke before its response" in response.read()
+    assert a.requests.qsize() == 2
+
+
+def test_a_direct_relay_waits_for_an_upstream_it_cannot_reach(upstreams, make_relay):
+    """A tool server VM that is not reachable yet (its private network still joins)
+    never got the request: the relay sends it once the VM answers."""
+    _, b = upstreams
+    b.respond = lambda handler: reply(handler, 200, {"ok": True})
+    relay = make_relay("http://127.0.0.1:1", direct=True)
+    connection = relay.connect()
+    connection.request("POST", "/mcp", b"{}", {})
+    time.sleep(1)
+    relay.reload(b.url, {})
+    response = connection.getresponse()
+    assert response.status == 200
+    assert json.loads(response.read()) == {"ok": True}
+
+
+async def test_the_host_holds_a_relay_until_its_tool_calls_end(
+    tmp_path, upstreams, make_relay
+):
+    """While the host snapshots the box with a tool server VM, the relay sends no new
+    request and reports once no tool call is open. Streams of server notifications
+    (a GET, a `subscriptions/listen` POST) stay open for good and do not count."""
+    from verifiers.v1.interception.relay import Relay as HostRelay
+
+    a, _ = upstreams
+    go = threading.Event()
+
+    def respond(handler) -> None:
+        if handler.command == "GET" or b"subscriptions/listen" in handler.body:
+            keepalives(a)(handler)
+            return
+        go.wait(TIMEOUT)
+        reply(handler, 200, {"ok": True})
+
+    a.respond = respond
+    relay = make_relay(a.url, direct=True)
+    (tmp_path / "pid").write_text(f"{relay.process.pid}\n")
+    host = HostRelay(LocalRuntime(), "t", running={"dir": str(tmp_path), "url": ""})
+    stream, listen, first = relay.connect(), relay.connect(), relay.connect()
+    stream.request("GET", "/mcp", headers={"Accept": "text/event-stream"})
+    assert stream.getresponse().status == 200
+    body = {"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
+    listen.request("POST", "/mcp", json.dumps(body).encode(), {})
+    assert listen.getresponse().status == 200
+    first.request("POST", "/mcp", TOOL_CALL, {})
+    wait_for(lambda: a.requests.qsize() == 3)
+    assert not await host.hold(1)
+
+    second = relay.connect()
+    results: queue.Queue[int] = queue.Queue()
+
+    def call() -> None:
+        second.request("POST", "/mcp", TOOL_CALL, {})
+        results.put(second.getresponse().status)
+
+    threading.Thread(target=call, daemon=True).start()
+    go.set()
+    assert first.getresponse().status == 200
+    assert await host.hold(5)
+    assert a.requests.qsize() == 3 and results.empty()
+    await host.release()
+    assert results.get(timeout=TIMEOUT) == 200
+    assert a.requests.qsize() == 4 and not relay.drained.exists()
+
+
+def test_a_relay_follows_the_hold_file_whatever_order_signals_arrive(
+    upstreams, make_relay
+):
+    """A release and the next hold can both be pending: the relay ends in the state
+    the file names, not in the one the last signal's kind would."""
+    a, _ = upstreams
+    relay = make_relay(a.url, direct=True)
+    relay.hold()
+    wait_for(relay.drained.exists)
+    relay.hold_file.unlink()
+    relay.hold_file.touch()
+    for _ in range(2):
+        os.kill(relay.process.pid, signal.SIGUSR1)
+    time.sleep(0.3)
+    assert relay.drained.exists()
+    relay.release()
+    wait_for(lambda: not relay.drained.exists())
+
+
 class FakeRuntime:
     """Answers the relay's failure check with a fixed stdout."""
 
@@ -651,3 +792,32 @@ def test_server_keepalive_events_are_not_response_data():
     # did not come yet: real Responses events have the keepalives' names.
     assert scanned(first[:12]).data
     assert scanned(b"event: response.created\n").data
+
+
+class LocalRuntime:
+    """Writes and runs on this machine, as a box's runtime would in the box."""
+
+    async def write(self, path, data):
+        Path(path).write_bytes(data)
+
+    async def run(self, argv, env):
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+        return SimpleNamespace(
+            exit_code=process.returncode, stdout=stdout.decode(), stderr=stderr.decode()
+        )
+
+
+async def test_a_moved_route_reads_back_whole_and_runs_its_reload(tmp_path):
+    path = str(tmp_path / "route.json")
+    reloaded = tmp_path / "reloaded"
+    await write_route(LocalRuntime(), path, "https://old/base", {"state": "s1"})
+    assert read_route(path) == ("https://old/base", {"state": "s1"})
+    move = f"touch {reloaded}"
+    await write_route(LocalRuntime(), path, "https://new/base", {"s": "2"}, then=move)
+    assert read_route(path) == ("https://new/base", {"s": "2"})
+    assert reloaded.exists() and not Path(f"{path}.next").exists()
+    with pytest.raises(RelayError, match="did not move"):
+        await write_route(LocalRuntime(), path, "https://x/base", {}, then="false")
