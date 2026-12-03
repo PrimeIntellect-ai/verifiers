@@ -194,6 +194,50 @@ async def test_execution_connection_reattach_resumes_waiting_stream():
     await conn.abandon()
 
 
+async def test_execution_connection_backpressure_does_not_drop_unread_bytes(
+    monkeypatch,
+):
+    """A lagging consumer near the buffer cap pauses the pump instead of losing bytes."""
+    import verifiers.v1.runtimes.execution as exec_mod
+
+    monkeypatch.setattr(exec_mod, "_MAX_STREAM_BUF_BYTES", 10)
+    proc = _StubProcess("sess-bp")
+
+    class FakeRuntime:
+        async def exec(self, argv, env):
+            return proc
+
+    conn = ExecutionConnection(FakeRuntime())  # type: ignore[arg-type]
+    conn.register("codex", ["codex", "exec-server"], {})
+    await conn.handle(
+        {"operation": "open", "worker": "codex", "process_id": "p1", "request_id": "o1"}
+    )
+
+    # First two chunks fit under cap (8 < 10); third chunk (6 bytes) would exceed cap
+    # and must block in the pump until the consumer reads and trims, rather than
+    # evicting unread chunk 1. Fourth chunk (12 bytes > cap) also must deliver intact.
+    proc.push("stdout", b"aaaa")
+    proc.push("stdout", b"bbbb")
+    proc.push("stdout", b"cccccc")
+    proc.push("stdout", b"d" * 12)
+    proc.push("stdout", None)
+
+    stream = conn.iter_stream("p1", "stdout", after_seq=0)
+    first = await asyncio.wait_for(anext(stream), timeout=2.0)
+    # Give pump a chance to ingest subsequent chunks while consumer lags behind.
+    await asyncio.sleep(0.02)
+    rest = [item async for item in stream]
+    await asyncio.wait_for(asyncio.sleep(0), timeout=1.0)
+
+    assert [first, *rest] == [
+        (1, b"aaaa"),
+        (2, b"bbbb"),
+        (3, b"cccccc"),
+        (4, b"d" * 12),
+    ]
+    await conn.abandon()
+
+
 def test_snapshot_peers_serializes_cleanly():
     plain = Snapshot(id="ck-main")
     assert plain.model_dump() == {"id": "ck-main"}

@@ -142,6 +142,7 @@ class _StreamBuffer:
     chunks: list[tuple[int, bytes]] = field(default_factory=list)
     total_bytes: int = 0
     dropped_seq: int = 0
+    waiting_bytes: int = 0
     eof: bool = False
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     pump: asyncio.Task[None] | None = None
@@ -150,7 +151,9 @@ class _StreamBuffer:
         self.seq += 1
         self.chunks.append((self.seq, chunk))
         self.total_bytes += len(chunk)
-        while self.total_bytes > _MAX_STREAM_BUF_BYTES and len(self.chunks) > 1:
+
+    def trim_through(self, cursor: int) -> None:
+        while self.chunks and self.chunks[0][0] <= cursor:
             seq, dropped = self.chunks.pop(0)
             self.dropped_seq = max(self.dropped_seq, seq)
             self.total_bytes -= len(dropped)
@@ -254,11 +257,19 @@ class ExecutionConnection:
                     async with buf.cond:
                         # Apply backpressure instead of silently discarding unread bytes
                         # when a consumer lags behind or is held during a snapshot.
-                        await buf.cond.wait_for(
-                            lambda: (
-                                buf.total_bytes < _MAX_STREAM_BUF_BYTES or self.closed
+                        chunk_len = len(chunk)
+                        buf.waiting_bytes = chunk_len
+                        buf.cond.notify_all()
+                        try:
+                            await buf.cond.wait_for(
+                                lambda size=chunk_len: (
+                                    buf.total_bytes + size <= _MAX_STREAM_BUF_BYTES
+                                    or buf.total_bytes == 0
+                                    or self.closed
+                                )
                             )
-                        )
+                        finally:
+                            buf.waiting_bytes = 0
                         if self.closed:
                             break
                         buf.append(chunk)
@@ -308,6 +319,12 @@ class ExecutionConnection:
                     if batch:
                         cursor = batch[-1][0]
                         break
+                    if (
+                        buf.waiting_bytes > 0
+                        and buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES
+                    ):
+                        buf.trim_through(cursor)
+                        buf.cond.notify_all()
                     if buf.eof or self.closed:
                         done = True
                         break
@@ -315,13 +332,14 @@ class ExecutionConnection:
             for item in batch:
                 yield item
             async with buf.cond:
-                # Trim delivered chunks once the buffer is under pressure so the pump
-                # resumes while still retaining recent chunks for short reconnects.
-                if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2:
-                    while len(buf.chunks) > 1 and buf.chunks[0][0] <= cursor:
-                        seq, dropped = buf.chunks.pop(0)
-                        buf.dropped_seq = max(buf.dropped_seq, seq)
-                        buf.total_bytes -= len(dropped)
+                # Trim delivered chunks once the buffer is under pressure (or the pump is
+                # blocked waiting for room for a large incoming chunk) while retaining
+                # recent chunks for short reconnects during normal flow.
+                if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2 or (
+                    buf.waiting_bytes > 0
+                    and buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES
+                ):
+                    buf.trim_through(cursor)
                     buf.cond.notify_all()
             if done:
                 return
