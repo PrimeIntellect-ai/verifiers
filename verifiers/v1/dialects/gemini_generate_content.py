@@ -945,11 +945,30 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         tool_config = s.pop("toolConfig", None) or s.pop("tool_config", None)
 
         gen_config = dict(_get(body, "generationConfig", "generation_config") or {})
+        thinking = dict(_get(gen_config, "thinkingConfig", "thinking_config") or {})
         if authoritative:
             for key in _SAMPLING_CONFIG_KEYS:
                 gen_config.pop(key, None)
+            for key in (
+                "thinkingLevel",
+                "thinking_level",
+                "thinkingBudget",
+                "thinking_budget",
+            ):
+                thinking.pop(key, None)
         if isinstance(sampling_gen_config, dict):
-            gen_config.update(sampling_gen_config)
+            sampling_nested_thinking = _get(
+                sampling_gen_config, "thinkingConfig", "thinking_config"
+            )
+            gen_config.update(
+                {
+                    k: v
+                    for k, v in sampling_gen_config.items()
+                    if k not in ("thinkingConfig", "thinking_config")
+                }
+            )
+            if isinstance(sampling_nested_thinking, dict):
+                thinking.update(sampling_nested_thinking)
         gen_config.update(s)
         if temperature is not None:
             gen_config["temperature"] = temperature
@@ -962,15 +981,6 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         if max_tokens is not None:
             gen_config["maxOutputTokens"] = max_tokens
 
-        thinking = dict(_get(gen_config, "thinkingConfig", "thinking_config") or {})
-        if authoritative:
-            for key in (
-                "thinkingLevel",
-                "thinking_level",
-                "thinkingBudget",
-                "thinking_budget",
-            ):
-                thinking.pop(key, None)
         if isinstance(sampling_thinking, dict):
             thinking.update(sampling_thinking)
         if reasoning_effort is not None and reasoning_effort.lower() != "none":

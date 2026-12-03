@@ -819,6 +819,16 @@ def test_gemini_generate_content_request_response_and_stream():
     assert override_budget["generationConfig"]["thinkingConfig"] == {
         "thinkingLevel": "LOW"
     }
+    nested_sampling = dialect.apply_overrides(
+        {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}},
+        "gemini-3.8-flash",
+        SamplingConfig(
+            generationConfig={"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
+        ),
+    )
+    assert nested_sampling["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "MEDIUM"
+    }
 
     # Error SSE chunk fails with mapped status.
     failing = dialect.stream_parser()
