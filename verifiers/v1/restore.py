@@ -84,8 +84,8 @@ class _Call:
     """Its task's `State` class, which a replay rebuilds its trace's state with."""
     finish_order: int | None = None
     pending: dict[str, Any] | None = None
-    """What the restore point held for it, until its continued trace is minted: a
-    save before then keeps it."""
+    """What the restore point held for it, until it finishes or starts over: a save
+    that takes no newer point of it keeps this one."""
 
 
 @dataclass
@@ -197,6 +197,8 @@ class EpisodeCalls:
         the calls of its scoring run again from theirs: what they took out of `memo`
         goes back, under the same keys. Otherwise the run starts over in a new box, and
         they run fresh."""
+        if not from_saved and (own := self.calls.get(key)) is not None:
+            own.pending = None
         nested = self._nested(key)
         for child in nested:
             # A saved call no attempt reached yet is still in `memo`.
@@ -251,8 +253,9 @@ class EpisodeCalls:
         return seat, n
 
     def minted(self, key: CallKey, trace: Trace) -> None:
-        call = self.calls[key]
-        call.trace, call.pending = trace, None
+        # A continued call keeps its saved point (`pending`) until it finishes or starts
+        # over: its box restores after the trace is minted, and a save meanwhile skips it.
+        self.calls[key].trace = trace
 
     def finished(self, key: CallKey, trace: Trace) -> None:
         call = self.calls[key]
@@ -431,6 +434,11 @@ def episode_restore_point(
         if len(shared) > 1:
             names = ", ".join(f"{c.seat} call {c.n}" for c in shared)
             return None, f"{names}: they run in one box"
+    # A box the env lends a call (`agent.provision()`) holds what its calls did, and a
+    # continued episode gets a new, empty one.
+    for call in calls.calls.values():
+        if call.parent is None and call.borrowed:
+            return None, f"{call.seat} call {call.n}: it runs in a box the env lent it"
 
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
@@ -482,15 +490,6 @@ def episode_restore_point(
             )
             continue
         point = by_trace.get(trace.id)
-        # A call of its scoring that waits for its agent permit has left `memo` but
-        # holds its saved point until its trace is minted.
-        waiting = any(c["parent"] == [*key] for c in calls.memo.values()) or any(
-            c.parent == key and c.pending is not None for c in calls.calls.values()
-        )
-        if point is None and waiting and (continued := calls.consumed.get(key)):
-            # It continues its scoring from its saved point, and the calls of its
-            # scoring have not taken theirs yet: the point still holds.
-            point = continued["trace"]
         if (
             point is None
             and key in nested
@@ -505,6 +504,10 @@ def episode_restore_point(
             except Exception:  # noqa: BLE001 - the state's values decide it
                 reason = "its task state cannot be serialized"
                 return None, f"{call.seat} call {call.n}: {reason}"
+        if point is None and call.pending is not None:
+            # A continued call that took no newer point (its box still restores, or the
+            # calls of its scoring have not taken theirs) continues from its saved one.
+            point = call.pending["trace"]
         if point is None:
             if call.parent is not None or key in nested:
                 return (

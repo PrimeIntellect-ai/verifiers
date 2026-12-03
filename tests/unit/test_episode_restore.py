@@ -475,6 +475,34 @@ def test_a_save_during_a_replay_keeps_the_saved_calls():
     saved_again()
 
 
+def test_a_continued_call_whose_box_still_restores_keeps_its_saved_point():
+    """Its trace is minted before its box restores, so a save then has no newer point
+    of it: the episode keeps the one it continues from, until the call starts over."""
+    point = scoring_episode()
+    calls = EpisodeCalls.continuing(point)
+    key, saved = calls.start("solver", task("solve"), None)
+    calls.minted(key, vf.Trace.model_validate(saved["trace"]))
+    judge, judged = calls.start("judge", task("judge"), ("solver", 0))
+    calls.minted(judge, vf.Trace.model_validate(judged["trace"]))
+    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert reason is None and again["snapshots"] == point["snapshots"]
+
+    calls.retry_nested(key, from_saved=False)
+    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert again is None
+
+
+def test_a_call_in_a_box_the_env_lent_leaves_no_restore_point():
+    """A replayed call does not touch the new box the env lends: the calls after it
+    would run on a box without its work."""
+    calls = EpisodeCalls()
+    finished_call(calls, "a", "x")
+    calls.calls[("a", 0)].borrowed = True
+    calls.start("b", task("y"), None, borrowed=True)
+    point, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert point is None and reason == "a call 0: it runs in a box the env lent it"
+
+
 def test_running_calls_in_one_box_have_no_restore_point():
     """Each judge snapshots the shared box at its own moment: no restore continues
     both from one box."""
