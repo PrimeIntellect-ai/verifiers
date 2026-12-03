@@ -825,6 +825,7 @@ def test_gemini_generate_content_request_response_and_stream():
         SamplingConfig(
             generationConfig={"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
         ),
+        authoritative=False,
     )
     assert nested_sampling["generationConfig"]["thinkingConfig"] == {
         "thinkingLevel": "MEDIUM"

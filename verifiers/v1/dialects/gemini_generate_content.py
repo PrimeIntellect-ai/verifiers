@@ -956,6 +956,16 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
                 "thinking_budget",
             ):
                 thinking.pop(key, None)
+
+        def merge_thinking(overlay: dict[str, Any]) -> None:
+            if "thinkingLevel" in overlay or "thinking_level" in overlay:
+                thinking.pop("thinkingBudget", None)
+                thinking.pop("thinking_budget", None)
+            if "thinkingBudget" in overlay or "thinking_budget" in overlay:
+                thinking.pop("thinkingLevel", None)
+                thinking.pop("thinking_level", None)
+            thinking.update(overlay)
+
         if isinstance(sampling_gen_config, dict):
             sampling_nested_thinking = _get(
                 sampling_gen_config, "thinkingConfig", "thinking_config"
@@ -968,7 +978,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
                 }
             )
             if isinstance(sampling_nested_thinking, dict):
-                thinking.update(sampling_nested_thinking)
+                merge_thinking(sampling_nested_thinking)
         gen_config.update(s)
         if temperature is not None:
             gen_config["temperature"] = temperature
@@ -982,11 +992,9 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             gen_config["maxOutputTokens"] = max_tokens
 
         if isinstance(sampling_thinking, dict):
-            thinking.update(sampling_thinking)
+            merge_thinking(sampling_thinking)
         if reasoning_effort is not None and reasoning_effort.lower() != "none":
-            thinking.pop("thinkingBudget", None)
-            thinking.pop("thinking_budget", None)
-            thinking["thinkingLevel"] = reasoning_effort.upper()
+            merge_thinking({"thinkingLevel": reasoning_effort.upper()})
         if thinking:
             gen_config.pop("thinking_config", None)
             gen_config["thinkingConfig"] = thinking
