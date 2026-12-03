@@ -172,15 +172,15 @@ class RuntimeSessionAgent(SessionAgent):
             arguments,
             tool_call.tool_call_id,
         )
-        if decision["action"] != "allow":
+        if decision["action"] in ("result", "deny"):
             content = decision["message"]["content"]
             return ToolMessage(
                 content=content if isinstance(content, str) else json.dumps(content),
                 tool_call_id=tool_call.tool_call_id,
                 name=tool_call.name,
-                success=tool_call.name == "code_exec",
+                success=decision["action"] == "result",
             )
-        if tool_call.name == "code_exec":
+        if decision["action"] != "allow" or tool_call.name == "code_exec":
             raise RuntimeError("Tool gate did not return a remote result for code_exec")
         return await super().run_tool(tool_call, run_metadata)
 

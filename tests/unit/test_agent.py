@@ -196,17 +196,21 @@ async def test_retried_tool_call_shares_execution_after_the_first_request_is_can
     call = vf.ToolCall(id="lookup", name="read", arguments="{}")
     result = vf.ToolMessage(tool_call_id=call.id, name=call.name, content="found")
 
-    async def execute(proposed: vf.ToolCall) -> vf.ToolMessage:
-        executed.append(proposed)
-        started.set()
-        await finish.wait()
-        return result
+    class _FakeRemoteTools:
+        native_tools: frozenset[str] | None = None
+        defer_until_gate: bool = False
+
+        async def __call__(self, proposed: vf.ToolCall) -> vf.ToolMessage:
+            executed.append(proposed)
+            started.set()
+            await finish.wait()
+            return result
 
     trace = make_trace()
     session = RolloutSession(
         ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
         trace,
-        remote_tool_handler=execute,
+        remote_tool_handler=_FakeRemoteTools(),
         gates_tools=True,
     )
     node = graph.prepare_turn(trace, [vf.UserMessage(content="go")]).commit(
@@ -231,7 +235,7 @@ async def test_retried_tool_call_shares_execution_after_the_first_request_is_can
         assert await session.decide_tool(call.id, call.name, {}) == decision
     assert executed == [call]
     assert decision == {
-        "action": "deny",
+        "action": "result",
         "message": result.model_dump(exclude_none=True),
     }
     assert session.pinned_tool_results[node, call.id] == result
@@ -420,13 +424,19 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def remote_handler(call: vf.ToolCall) -> vf.ToolMessage:
-        executed.append(call.id)
-        started.set()
-        await release.wait()
-        return vf.ToolMessage(tool_call_id=call.id, name=call.name, content="ran-ok")
+    class _FakeRemoteTools:
+        native_tools: frozenset[str] | None = frozenset({"bash"})
+        defer_until_gate: bool = False
 
-    remote_handler.native_tools = frozenset({"bash"})  # type: ignore[attr-defined]
+        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
+            executed.append(call.id)
+            started.set()
+            await release.wait()
+            return vf.ToolMessage(
+                tool_call_id=call.id, name=call.name, content="ran-ok"
+            )
+
+    remote_handler = _FakeRemoteTools()
 
     def block_first(request: vf.Request) -> vf.Request | None:
         tool = request.messages[-1]
@@ -486,7 +496,85 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     # Completing pre-exec lets decide_tool join the cached receipt without re-running.
     release.set()
     allowed_decision = await session.decide_tool("allowed", "bash", {"command": "ls"})
-    assert allowed_decision["action"] == "deny"
+    assert allowed_decision["action"] == "result"
     assert allowed_decision["message"]["content"] == "ran-ok"
+    # Repeat calls after pre-exec and policy blocks preserve their distinct actions.
+    assert (
+        await session.decide_tool("allowed", "bash", {"command": "ls"})
+        == allowed_decision
+    )
+    assert (
+        await session.decide_tool("blocked", "bash", {"command": "rm -rf /"})
+        == blocked_decision
+    )
     assert executed == ["allowed"]
     assert session.settled.is_set()
+
+    # Checkpoint / restore preserves `"result"` vs `"deny"` verdicts.
+    snap = session.checkpoint()
+    restored = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        gates_tools=True,
+        remote_tool_handler=remote_handler,
+    )
+    restored.restore(snap)
+    assert (
+        await restored.decide_tool("allowed", "bash", {"command": "ls"})
+        == allowed_decision
+    )
+    assert (
+        await restored.decide_tool("blocked", "bash", {"command": "rm -rf /"})
+        == blocked_decision
+    )
+
+
+async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
+    executed: list[str] = []
+
+    class _DeferredRemoteTools:
+        native_tools: frozenset[str] | None = None
+        defer_until_gate: bool = True
+
+        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
+            executed.append(call.id)
+            return vf.ToolMessage(tool_call_id=call.id, name=call.name, content="ran")
+
+    remote_handler = _DeferredRemoteTools()
+
+    def block_secret(request: vf.Request) -> vf.Request | None:
+        tool = request.messages[-1]
+        if isinstance(tool, vf.ToolMessage) and tool.tool_call_id == "blocked":
+            tool.content = "BLOCKED"
+            return request
+        return None
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        request_interceptors=[block_secret],
+        gates_tools=True,
+        remote_tool_handler=remote_handler,
+    )
+    ok = await session.decide_tool("ok", "bash", {"command": "echo hi"})
+    blocked = await session.decide_tool("blocked", "bash", {"command": "cat secret"})
+    assert ok == {
+        "action": "result",
+        "message": {
+            "role": "tool",
+            "tool_call_id": "ok",
+            "name": "bash",
+            "content": "ran",
+        },
+    }
+    assert blocked == {
+        "action": "deny",
+        "message": {
+            "role": "tool",
+            "tool_call_id": "blocked",
+            "name": "bash",
+            "content": "BLOCKED",
+        },
+    }
+    assert executed == ["ok"]

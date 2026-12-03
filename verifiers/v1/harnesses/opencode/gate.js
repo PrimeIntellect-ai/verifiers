@@ -1,60 +1,10 @@
 import { Effect, Schema } from "effect";
 import { writeFileSync } from "node:fs";
-import { Agent as HttpAgent, request as httpRequest } from "node:http";
-import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
-
-const httpAgent = new HttpAgent({ keepAlive: true, noDelay: true });
-const httpsAgent = new HttpsAgent({ keepAlive: true, noDelay: true });
+import { postGate } from "./gate-client.mjs";
 
 // The plugin runtime exposes Effect, but not the private schema package.
 // Native hooks identify this recoverable error by its public Tool.Error tag.
 class ToolError extends Schema.TaggedError()("Tool.Error", { message: Schema.String }) {}
-
-const postGate = (url, secret, payload) => {
-  const attempt = (retrying) =>
-    new Promise((resolve, reject) => {
-      // Native fetch has a header deadline. The host answers after executing B's
-      // tool, so the rollout and tool deadlines must own the wait instead.
-      const isHttps = url.startsWith("https:");
-      const request = (isHttps ? httpsRequest : httpRequest)(
-        url,
-        {
-          method: "POST",
-          agent: isHttps ? httpsAgent : httpAgent,
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${secret}`,
-          },
-        },
-        (response) => {
-          if (response.statusCode !== 200) {
-            response.resume();
-            reject(new Error(`Tool gate failed (${response.statusCode})`));
-            return;
-          }
-          const chunks = [];
-          response.on("data", (chunk) => chunks.push(chunk));
-          response.on("error", reject);
-          response.on("end", () => {
-            try {
-              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-            } catch (error) {
-              reject(error);
-            }
-          });
-        },
-      );
-      request.on("error", (error) => {
-        if (!retrying && request.reusedSocket) {
-          resolve(attempt(true));
-          return;
-        }
-        reject(error);
-      });
-      request.end(JSON.stringify(payload));
-    });
-  return attempt(false);
-};
 
 // A transform replaces every executor, including subsequently registered MCP
 // tools. A split rollout never delegates an allowed call back to the local tool.
@@ -87,7 +37,7 @@ export default {
               return yield* execute(input, context);
             }
             const verdict = yield* gate(context.id, registered.id, input);
-            if (verdict.action === "deny") {
+            if (verdict.action === "result" || verdict.action === "deny") {
               const content = verdict.message?.content;
               if (typeof content !== "string") {
                 return { content: (content ?? []).map((part) => part.type === "text"
@@ -115,12 +65,15 @@ export default {
         return;
       }
       const verdict = yield* gate(event.id, event.tool, event.input);
-      if (verdict.action === "deny") {
+      if (verdict.action === "result") {
         // Native tools return rich results from wrapped tool.execute (not ToolError);
-        // let wrapped execute return them if still installed, otherwise fail via hook.
+        // let wrapped execute return them if still installed, otherwise surface via hook.
         if (native.has(event.tool) && wrappedExecutors.has(event.tool) && event.execute === undefined) {
           return;
         }
+        return yield* failResult(verdict);
+      }
+      if (verdict.action === "deny") {
         return yield* failResult(verdict);
       }
       if (verdict.action === "allow" && native.size > 0 && !native.has(event.tool)) {

@@ -69,22 +69,13 @@ HARNESSES = {
 class RecordingRuntime:
     """Accepts every command and records each argv and written file."""
 
-    def __init__(self, *, with_bridge: bool = True) -> None:
+    def __init__(self) -> None:
         self.config = SimpleNamespace(type="docker", workdir="/app")
         self.info = SimpleNamespace(type="docker", workdir="/app", id="rec-1")
         self.env: dict[str, str] = {}
         self.user = None
         self.argvs: list[list[str]] = []
         self.files: dict[str, bytes] = {}
-        if with_bridge:
-            workspace = RecordingRuntime(with_bridge=False)
-            self._execution_bridge = SimpleNamespace(
-                runtime=workspace,
-                commands={},
-                register=lambda *args, **kwargs: None,
-            )
-        else:
-            self._execution_bridge = None
 
     temp_path = vf.Runtime.temp_path
 
@@ -111,6 +102,26 @@ class RecordingRuntime:
         return self.files.get(path, b"")
 
 
+def make_exec_env(
+    runtime: RecordingRuntime | None = None,
+    *,
+    gate_url: str = "http://127.0.0.1:1/tool",
+) -> vf.ExecutionEnv:
+    harness = runtime or RecordingRuntime()
+    workspace = RecordingRuntime()
+    bridge = SimpleNamespace(
+        runtime=workspace,
+        commands={},
+        register=lambda *args, **kwargs: None,
+    )
+    return vf.ExecutionEnv(
+        harness=harness,  # type: ignore[arg-type]
+        workspace=workspace,  # type: ignore[arg-type]
+        bridge=bridge,  # type: ignore[arg-type]
+        gate_url=gate_url,
+    )
+
+
 @pytest.mark.parametrize("name", HARNESSES)
 async def test_prompt_text_stays_off_argv(name):
     harness_cls, config_cls = HARNESSES[name]
@@ -125,12 +136,10 @@ async def test_prompt_text_stays_off_argv(name):
     session = await harness.session(
         ctx,
         trace,
-        runtime,
+        make_exec_env(runtime),
         "http://127.0.0.1:1/v1",
         "secret",
-        {},
         data,
-        tool_interception_url="http://127.0.0.1:1/tool",
     )
     protocol = ""
     if isinstance(harness, ACPHarness):
@@ -149,25 +158,6 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
-
-
-@pytest.mark.parametrize("name", HARNESSES)
-async def test_tool_gated_harnesses_refuse_missing_tool_gate_url(name):
-    harness_cls, config_cls = HARNESSES[name]
-    if not harness_cls.SUPPORTS_TOOL_INTERCEPTION:
-        return
-    harness = harness_cls(config_cls())
-    runtime = RecordingRuntime()
-    data = vf.TaskData(idx=0, prompt=TASK, system_prompt=SYSTEM)
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
-    with pytest.raises(vf.HarnessError, match="tool interception URL"):
-        await harness.session(
-            ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
-        )
 
 
 def test_harness_image_can_be_overridden_via_config():

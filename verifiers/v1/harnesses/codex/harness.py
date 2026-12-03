@@ -12,6 +12,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
     ensure_installed,
     install_archive_binaries,
@@ -178,38 +179,32 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         if data.system_prompt is not None and not isinstance(data.prompt, str):
             system_prompt, prompt = data.system_prompt, data.prompt
         else:
             system_prompt, prompt = self.resolve_prompt(data)
-        env = await self.build_env(
+        process_env = await self.build_env(
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
-            tool_interception_url=tool_interception_url,
         )
-        if runtime._execution_bridge is None:
-            raise HarnessError("Codex requires an execution bridge")
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=[
                 "node",
                 ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
             ],
             prompt=prompt,
-            cwd=runtime._execution_bridge.runtime.info.workdir,
+            cwd=env.workspace.info.workdir,
             # Codex reads MCP servers from the config written by build_env().
-            mcp_urls={},
+            mcp={},
             system_prompt=system_prompt,
             # An untitled session starts a separate model turn to generate a UI title.
             session_title=f"Verifiers rollout {trace.id}",
@@ -233,21 +228,14 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
-        *,
-        tool_interception_url: str | None = None,
     ) -> dict[str, str]:
         home = self.trace_home(trace)
-        if runtime._execution_bridge is None:
-            raise HarnessError("Codex requires an execution bridge")
-        await self.install_skills(
-            runtime, f"{home}/skills", mirror_to=runtime._execution_bridge.runtime
-        )
+        await self.install_skills(env, f"{home}/skills", mirror=True)
         command = await prepare_remote_bridge(
-            runtime,
+            env.harness,
             f"{endpoint.removesuffix('/v1')}/execution",
             secret,
             "codex",
@@ -264,11 +252,11 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             ],
         }
         writes = [
-            runtime.write(
+            env.harness.write(
                 f"{home}/environments.toml", tomli_w.dumps(environments).encode()
             )
         ]
-        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config_path = f"{home}/config.toml"
         # The app server and its ACP sessions must start with the same provider.
         settings: dict[str, object] = {
@@ -286,17 +274,16 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             "web_search": self.config.web_search,
             "mcp_servers": {
                 name: {
-                    "url": str(url),
+                    "url": ep.url,
                     "required": True,
                     "http_headers": mcp_headers.get(name, {}),
                     "omit_tools_from": ["deferred", "code_mode"],
                     "startup_timeout_sec": 60.0,
                     "tool_timeout_sec": self.config.tool_timeout,
                 }
-                for name, url in mcp_urls.items()
+                for name, ep in env.mcp.items()
             },
         }
-        gate_url = self._require_tool_gate(tool_interception_url)
         # Codex asks its ACP client only when a command escapes the sandbox, and never in
         # full access, so the gate is a PreToolUse hook instead.
         identity = {"event_name": "pre_tool_use", "hooks": [GATE_HANDLER]}
@@ -310,14 +297,14 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             },
         }
         writes.append(
-            runtime.write(
+            env.harness.write(
                 f"{home}/tool-gate.mjs",
-                GATE_HOOK.replace("__URL__", json.dumps(gate_url))
+                GATE_HOOK.replace("__URL__", json.dumps(env.gate_url))
                 .replace("__SECRET__", json.dumps(secret))
                 .encode(),
             )
         )
-        writes.append(runtime.write(config_path, tomli_w.dumps(settings).encode()))
+        writes.append(env.harness.write(config_path, tomli_w.dumps(settings).encode()))
         await asyncio.gather(*writes)
         disabled = set(self.config.disabled_tools or ())
         features: dict[str, object] = {

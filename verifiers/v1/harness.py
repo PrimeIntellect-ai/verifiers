@@ -5,7 +5,16 @@ import base64
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.deployment import (
@@ -26,8 +35,9 @@ from verifiers.v1.errors import (
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes.lifecycle import Checkpointable
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Message, Messages, ToolCall
+from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
@@ -37,8 +47,9 @@ from verifiers.v1.utils.decorators import (
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    # Annotation-only: `Trace` appears in signatures only, so this module stays
-    # importable below the trace record.
+    # Annotation-only: `Trace`, `MCPEndpoint`, and `ExecutionConnection` appear in
+    # signatures only, keeping this module free of interception/mcp import cycles.
+    from verifiers.v1.mcp.auth import MCPEndpoint
     from verifiers.v1.runtimes.deployment import ExecutionConnection
     from verifiers.v1.trace import Trace
 
@@ -50,6 +61,30 @@ config, so it fires once per process, not once per rollout."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
+
+
+@runtime_checkable
+class RemoteToolHandler(Checkpointable, Protocol):
+    """Host-side native tool executor for split harnesses."""
+
+    @property
+    def native_tools(self) -> frozenset[str] | None: ...
+
+    @property
+    def defer_until_gate(self) -> bool: ...
+
+    async def __call__(self, call: ToolCall) -> ToolMessage: ...
+
+
+@dataclass(frozen=True)
+class ExecutionEnv:
+    """Typed rollout execution environment passed to harness launch/session hooks."""
+
+    harness: Runtime
+    workspace: Runtime
+    bridge: ExecutionConnection
+    gate_url: str
+    mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -169,16 +204,18 @@ class Harness(ABC, Generic[ConfigT]):
     async def setup(self, runtime: Runtime) -> None:
         """Provision this harness through `runtime` before its execution timeout starts."""
 
-    async def remote_tools(self, runtime: Runtime, data: TaskData) -> Any:
+    async def remote_tools(
+        self, runtime: Runtime, data: TaskData
+    ) -> RemoteToolHandler | None:
         """Prepare an adapter to run in A against B. Native workers return None and register
         their workspace commands with the connection in setup_execution()."""
         from verifiers.v1.harnesses.utils.remote import (
-            _NATIVE_NAMES,
+            _HARNESS_SPECS,
             NativeRemoteTools,
         )
 
         key = (self.HARNESS_TARGET or "").replace("-", "_")
-        if key in _NATIVE_NAMES:
+        if key in _HARNESS_SPECS:
             return NativeRemoteTools(
                 runtime, key, tuple(self.config.disabled_tools or ())
             )
@@ -200,11 +237,27 @@ class Harness(ABC, Generic[ConfigT]):
         # Adapters bind through remote_tools(); native workers override this hook.
 
     async def install_skills(
-        self, runtime: Runtime, dest: str, *, mirror_to: Runtime | None = None
+        self,
+        env: ExecutionEnv,
+        dest: str,
+        *,
+        mirror: bool = False,
     ) -> None:
         """Install `config.skills` in the program's discovery directory.
-        Runtime roots are copied in place (or bridged from the workspace);
-        host skill folders are uploaded."""
+        Runtime roots are bridged from `env.workspace`; host skill folders are uploaded.
+        When `mirror=True`, skills are also copied into `env.workspace`."""
+        await self._install_skills_between(
+            env.harness, env.workspace, dest, mirror=mirror
+        )
+
+    async def _install_skills_between(
+        self,
+        harness: Runtime,
+        workspace: Runtime,
+        dest: str,
+        *,
+        mirror: bool = False,
+    ) -> None:
         copy_script = (
             '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
             'mkdir -p -- "$2" && '
@@ -226,15 +279,10 @@ class Harness(ABC, Generic[ConfigT]):
                     f"installing runtime skills from {src!r} failed: {copied.stderr}"
                 )
 
-        bridge = getattr(runtime, "_execution_bridge", None)
         for skill in self.config.skills:
             target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
-                if bridge is None:
-                    raise HarnessError(
-                        "installing workspace skills requires a split execution bridge"
-                    )
-                archived = await bridge.runtime.run(
+                archived = await workspace.run(
                     [
                         "sh",
                         "-e",
@@ -266,9 +314,9 @@ class Harness(ABC, Generic[ConfigT]):
                         uploads.append((target, base64.b64decode(b64)))
                         if mode == "1":
                             executables.append(target)
-                if mirror_to is not None and skill["runtime"] != target_dir:
-                    await copy_in_place(mirror_to, skill["runtime"], target_dir)
-                targets = (runtime,)
+                if mirror and skill["runtime"] != target_dir:
+                    await copy_in_place(workspace, skill["runtime"], target_dir)
+                targets: tuple[Runtime, ...] = (harness,)
             else:
                 # Resolve so `.`/`..` entries get their real folder name (and can't
                 # place files outside `dest`).
@@ -284,7 +332,7 @@ class Harness(ABC, Generic[ConfigT]):
                     uploads.append((target, file.read_bytes()))
                     if os.access(file, os.X_OK):
                         executables.append(target)
-                targets = (runtime, mirror_to) if mirror_to is not None else (runtime,)
+                targets = (harness, workspace) if mirror else (harness,)
             for rt in targets:
                 await asyncio.gather(
                     *(rt.write(target, data) for target, data in uploads)
@@ -321,41 +369,41 @@ class Harness(ABC, Generic[ConfigT]):
             f"harness {self.config.id!r} exited {result.exit_code}: {detail}"
         )
 
-    def _require_tool_gate(self, tool_interception_url: str | None) -> str:
-        """Enforce fail-closed gating for harnesses that require a `/tool` gate."""
-        if not tool_interception_url:
-            raise HarnessError(
-                f"harness {self.config.id!r} requires a tool interception URL"
-            )
-        return tool_interception_url
-
     async def session(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
-        *,
-        restoring: bool = False,
     ) -> HarnessSession:
         """Create the rollout-scoped handle that drives this harness."""
-        if self.SUPPORTS_TOOL_INTERCEPTION:
-            tool_interception_url = self._require_tool_gate(tool_interception_url)
         return HarnessSession(
             self,
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
             data,
-            tool_interception_url,
         )
+
+    async def restore_session(
+        self,
+        ctx: ModelContext,
+        trace: Trace,
+        env: ExecutionEnv,
+        endpoint: str,
+        secret: str,
+        data: TaskData,
+    ) -> HarnessSession:
+        """Create a session handle for a rollout restored from a memory snapshot.
+
+        Defaults to `session()` for harnesses whose session setup has no side effects
+        on the restored VM. Stateful harnesses (such as `ACPHarness`) override this to
+        reattach without running initial setup against the already-running VM."""
+        return await self.session(ctx, trace, env, endpoint, secret, data)
 
     async def score(self, trace: Trace, runtime: Runtime) -> None:
         """Run this harness's `@metric` methods over the finished trace, recording
@@ -381,13 +429,11 @@ class Harness(ABC, Generic[ConfigT]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
         messages: Messages,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         """Run the next segment of an exchange this trace already carries: the user
         spoke (`messages`), the program answers — with the whole conversation behind
@@ -411,20 +457,13 @@ class Harness(ABC, Generic[ConfigT]):
             *(m for m in branch if m.role != "system" or data.system_prompt is None),
             *messages,
         ]
-        kwargs = (
-            {"tool_interception_url": tool_interception_url}
-            if self.SUPPORTS_TOOL_INTERCEPTION
-            else {}
-        )
         return await self.launch(
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
             data.model_copy(update={"prompt": conversation}),
-            **kwargs,
         )
 
     @abstractmethod
@@ -432,18 +471,17 @@ class Harness(ABC, Generic[ConfigT]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
-        """Run the harness program through `runtime` to completion and return its result.
+        """Run the harness program through `env.harness` to completion and return its result.
         `data` is this segment's wire view of the task (`resolve_prompt(data)` — for
         a resumed exchange its prompt is the accreted conversation, and it may
         differ from `trace.task.data`, the run's recorded view); model calls must
         reach the interception server at `endpoint` (bearer token `secret`);
-        `mcp_urls` are the task's tool servers to wire in. Each harness owns the
+        `env.mcp` holds the task's tool servers to wire in. Each harness owns the
         env its program needs (the compact harness sets OPENAI_*).
 
         The interception is the contract, not the process: a harness may run its
@@ -465,22 +503,19 @@ class HarnessSession:
         harness: Harness,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> None:
         self.harness = harness
         self.ctx = ctx
         self.trace = trace
-        self.runtime = runtime
+        self.env = env
+        self.runtime = env.harness
         self.endpoint = endpoint
         self.secret = secret
-        self.mcp_urls = mcp_urls
         self.data = data
-        self.tool_interception_url = tool_interception_url
         self._closed = False
         self.program = Program()
         """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
@@ -532,31 +567,22 @@ class HarnessSession:
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
         if messages is None:
-            kwargs = (
-                {"tool_interception_url": self.tool_interception_url}
-                if self.harness.SUPPORTS_TOOL_INTERCEPTION
-                else {}
-            )
             return await self.harness.launch(
                 self.ctx,
                 self.trace,
-                self.runtime,
+                self.env,
                 self.endpoint,
                 self.secret,
-                self.mcp_urls,
                 self.data,
-                **kwargs,
             )
         return await self.harness.resume(
             self.ctx,
             self.trace,
-            self.runtime,
+            self.env,
             self.endpoint,
             self.secret,
-            self.mcp_urls,
             self.data,
             messages,
-            self.tool_interception_url,
         )
 
     async def close(self) -> None:

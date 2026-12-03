@@ -183,7 +183,6 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
         harness_backend=backend("harness"),
         execution_backend=main,
         execution_network=PrimeConfig(),
-        control_routes=["https://tunnel.example"],
         borrowed_runtime=None,
         enter=enter,
         target_backends={"main": main, "forth": backend("forth")},
@@ -192,7 +191,10 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
     routes = ["https://tunnel.example/v1", "https://tools.example/mcp"]
     asyncio.run(
         strategy.prepare_execution(
-            deployment, routes, state_route="http://127.0.0.1:9000/state"
+            deployment,
+            routes,
+            state_route="http://127.0.0.1:9000/state",
+            control_routes=["https://tunnel.example"],
         )
     )
     assert sorted(applied) == [
@@ -203,6 +205,8 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
 
 
 def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
+    from verifiers.v1.runtimes.deployment import Deployment
+
     events = []
 
     async def stop():
@@ -214,19 +218,19 @@ def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
 
     strategy = _PrivateNetworkDeployment()
     strategy._services = SimpleNamespace(aclose=aclose)
-    deployment = SimpleNamespace(
-        borrowed_runtime=None,
-        harness_backend=None,
-        execution_backend=SimpleNamespace(stop=stop),
-    )
+    deployment = Deployment.__new__(Deployment)
+    deployment._strategy = strategy
+    deployment.borrowed_runtime = None
+    deployment.harness_backend = None
+    deployment.execution_backend = SimpleNamespace(stop=stop)  # type: ignore[assignment]
 
     # As Compose stops its workspace, before finalize_services reads the targets.
-    asyncio.run(strategy.stop_execution(deployment))
+    asyncio.run(deployment.stop_execution())
     assert events == ["workspace stopped"]
 
     # A failed tool VM or network release neither skips the workspace's nor raises.
     events.clear()
-    asyncio.run(strategy.prepare_verifier(deployment))
+    asyncio.run(deployment.prepare_verifier())
     assert events == ["tool VMs released"]
 
 

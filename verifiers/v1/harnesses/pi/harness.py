@@ -12,6 +12,7 @@ from verifiers.v1.configs.harness import (
     PinnedVersion,
     skill_destination,
 )
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -101,22 +102,16 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
-        if runtime._execution_bridge is None:
-            raise RuntimeError("Pi requires an execution bridge")
         agent_dir = f"{STATE_ROOT}/{trace.id}"
         skills_dir = f"{agent_dir}/skills"
         # Pi puts skill file paths in its system prompt for the model to `read` in B.
-        await self.install_skills(
-            runtime, skills_dir, mirror_to=runtime._execution_bridge.runtime
-        )
+        await self.install_skills(env, skills_dir, mirror=True)
         reasoning = ctx.sampling.reasoning_effort not in (
             None,
             "none",
@@ -166,23 +161,23 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
                 }
             }
         }
-        await runtime.write(f"{agent_dir}/models.json", json.dumps(models).encode())
+        await env.harness.write(f"{agent_dir}/models.json", json.dumps(models).encode())
 
-        if mcp_urls:
-            mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        if env.mcp:
+            mcp_headers = self.config.resolve_mcp_headers(env.mcp)
             mcp = {
                 "mcpServers": {
                     name: {
-                        "url": url,
+                        "url": ep.url,
                         "headers": mcp_headers.get(name, {}),
                         "exposure": "direct",
                     }
-                    for name, url in mcp_urls.items()
+                    for name, ep in env.mcp.items()
                 }
             }
-            await runtime.write(f"{agent_dir}/mcp.json", json.dumps(mcp).encode())
+            await env.harness.write(f"{agent_dir}/mcp.json", json.dumps(mcp).encode())
 
-        env = {
+        process_env = {
             **self.config.resolved_env,
             KEY_VAR: secret,
             "PI_CODING_AGENT_DIR": agent_dir,
@@ -209,23 +204,22 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             # Pi reads a path argument as the file's contents, and rereads it on
             # resource reloads, so the file stays for the rollout.
             path = f"{agent_dir}/system-prompt.md"
-            await runtime.write(path, system_prompt.encode())
+            await env.harness.write(path, system_prompt.encode())
             pi_args += ["--append-system-prompt", path]
-        self._require_tool_gate(tool_interception_url)
         gate_path = f"{agent_dir}/gate.mjs"
-        await runtime.write(gate_path, GATE_EXTENSION.encode())
+        await env.harness.write(gate_path, GATE_EXTENSION.encode())
         pi_args += ["--extension", gate_path]
         pi_wrapper = f"{agent_dir}/pi"
-        await runtime.write(
+        await env.harness.write(
             pi_wrapper,
             f'#!/bin/sh\nexec node {shlex.join(pi_args)} "$@"\n'.encode(),
         )
-        await runtime.run(["chmod", "+x", pi_wrapper], {})
-        env["PI_ACP_PI_COMMAND"] = pi_wrapper
+        await env.harness.run(["chmod", "+x", pi_wrapper], {})
+        process_env["PI_ACP_PI_COMMAND"] = pi_wrapper
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=ACP_COMMAND,
             prompt=prompt,
             # Pi reads the task-scoped MCP configuration from its agent directory.
-            mcp_urls={},
+            mcp={},
         )

@@ -243,3 +243,230 @@ def test_snapshot_peers_serializes_cleanly():
     assert plain.model_dump() == {"id": "ck-main"}
     paired = Snapshot(id="ck-ws", peers={"harness": Snapshot(id="ck-h")})
     assert Snapshot.model_validate(paired.model_dump()) == paired
+
+
+async def test_deployment_snapshot_pairs_workspace_and_harness_and_syncs_strays():
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    class _FakeSnapBackend:
+        def __init__(self, snap_id: str) -> None:
+            self.snap_id = snap_id
+            self.stray_snapshots: list[Snapshot] = []
+
+        async def snapshot(self, on_taken=None) -> Snapshot:
+            snap = Snapshot(id=self.snap_id)
+            self.stray_snapshots.append(snap)
+            if on_taken is not None:
+                on_taken(snap)
+            return snap
+
+    ws = _FakeSnapBackend("ck-ws")
+    harness = _FakeSnapBackend("ck-h")
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = ws  # type: ignore[assignment]
+    deployment.harness_backend = harness  # type: ignore[assignment]
+    deployment.tool_vms = {}
+    deployment.target_backends = {"main": ws}  # type: ignore[assignment]
+
+    notified: list[dict[str, Snapshot]] = []
+    snaps = await deployment.snapshot(notified.append)
+
+    expected = {"workspace": Snapshot(id="ck-ws"), "harness": Snapshot(id="ck-h")}
+    assert snaps == expected
+    assert notified == [expected]
+    # Harness stray is moved onto workspace strays; stray_snapshots() deduplicates.
+    assert harness.stray_snapshots == []
+    assert [s.id for s in ws.stray_snapshots] == ["ck-ws", "ck-h"]
+    assert [s.id for s in deployment.stray_snapshots()] == ["ck-ws", "ck-h"]
+
+    # Stray snapshots on tool VMs and harness backends are collected without duplicates.
+    extra = Snapshot(id="ck-tool-stray")
+    tool_backend = _FakeSnapBackend("ck-t")
+    tool_backend.stray_snapshots.append(extra)
+    harness.stray_snapshots.append(Snapshot(id="ck-h-orphan"))
+    deployment.tool_vms = {"tool": None}  # type: ignore[dict-item]
+    deployment.target_backends = {"main": ws, "tool": tool_backend}  # type: ignore[dict-item]
+    assert [s.id for s in deployment.stray_snapshots()] == [
+        "ck-ws",
+        "ck-h",
+        "ck-h-orphan",
+        "ck-tool-stray",
+    ]
+
+
+def test_harness_runtime_config_and_harness_spec_derivation():
+    from verifiers.v1.configs.deployment import (
+        DEFAULT_HARNESS_CPU,
+        DEFAULT_HARNESS_MEMORY,
+        DeploymentConfig,
+        HarnessRuntimeConfig,
+    )
+    from verifiers.v1.configs.runtime import (
+        DockerConfig,
+        NetworkPolicyConfig,
+        PrimeConfig,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.deployment import HarnessSpec
+
+    # Default DeploymentConfig uses HarnessRuntimeConfig with unset optional overrides.
+    dc = DeploymentConfig()
+    assert isinstance(dc.harness, HarnessRuntimeConfig)
+    assert dc.harness.image is None and dc.harness.cpu is None
+
+    # Dict and PrimeConfig coercion both stay ergonomic.
+    dc_dict = DeploymentConfig(harness={"image": "custom:1", "cpu": 4.0})
+    assert dc_dict.harness.image == "custom:1" and dc_dict.harness.cpu == 4.0
+    dc_prime = DeploymentConfig(
+        harness=PrimeConfig(image="custom:2", memory=8.0, region="us-east")
+    )
+    assert dc_prime.harness.image == "custom:2"
+    assert dc_prime.harness.memory == 8.0
+    assert dc_prime.harness.region == "us-east"
+    assert dc_prime.harness.cpu is None  # unset on PrimeConfig, so still defaults
+
+    # PrimeConfig.harness_runtime_config inherits workspace placement and task network.
+    ws_prime = PrimeConfig(
+        image="task:1",
+        workdir="/work",
+        region="eu-west",
+        labels=["team:eval"],
+        idle_timeout=1800,
+        creates_per_min=30,
+    )
+    derived_prime = ws_prime.harness_runtime_config(
+        dc.harness,
+        network=NetworkPolicyConfig(allow=[]),
+        default_image=lambda rt: f"prepared/{rt}:v1",
+    )
+    assert isinstance(derived_prime, PrimeConfig)
+    assert derived_prime.image == "prepared/prime:v1"
+    assert derived_prime.cpu == DEFAULT_HARNESS_CPU
+    assert derived_prime.memory == DEFAULT_HARNESS_MEMORY
+    assert derived_prime.workdir == "/work"
+    assert derived_prime.region == "eu-west"
+    assert derived_prime.labels == ["team:eval"]
+    assert derived_prime.idle_timeout == 1800
+    assert derived_prime.creates_per_min == 30
+    assert derived_prime.allow == []
+
+    # DockerConfig.harness_runtime_config applies defaults and explicit overrides.
+    ws_docker = DockerConfig(image="task:1", workdir="/app")
+    derived_docker = ws_docker.harness_runtime_config(
+        HarnessRuntimeConfig(cpu=3.0),
+        default_image=lambda rt: f"prepared/{rt}:v1",
+    )
+    assert isinstance(derived_docker, DockerConfig)
+    assert derived_docker.image == "prepared/docker:v1"
+    assert derived_docker.cpu == 3.0
+    assert derived_docker.memory == DEFAULT_HARNESS_MEMORY
+    assert derived_docker.workdir == "/app"
+
+    # SubprocessConfig inherits the base default implementation.
+    ws_sub = SubprocessConfig()
+    assert ws_sub.harness_runtime_config(dc.harness) == ws_sub
+
+    # HarnessSpec is frozen and defaults to optional fields.
+    spec = HarnessSpec(image=lambda rt: f"img/{rt}", restore=Snapshot(id="ck-h"))
+    assert spec.image is not None and spec.image("prime") == "img/prime"
+    assert spec.restore == Snapshot(id="ck-h")
+    assert spec.network is None
+
+
+def test_live_state_round_trip():
+    from verifiers.v1.rollout import EndpointState, LiveState
+
+    state = LiveState(
+        program={"job": {"session": "s1"}},
+        relay={"dir": "/tmp/vf-relay/r1", "url": "http://127.0.0.1:4000"},
+        secret="sec-1",
+        components={
+            "execution": {"commands": {}, "workers": {}},
+            "remote_tools": {"cwd": "/app"},
+        },
+        workspace_tools={
+            "local_mcp": EndpointState(url="http://127.0.0.1:9001", secret="ws-sec")
+        },
+        tools={
+            "tool_vm": EndpointState(
+                url="http://10.0.0.2:8000/mcp",
+                secret="t-sec",
+                relay={"dir": "/tmp/vf-relay/t1", "url": "http://127.0.0.1:4001"},
+            )
+        },
+    )
+    dumped = state.model_dump(exclude_defaults=True)
+    restored = LiveState.model_validate(dumped)
+    assert restored == state
+    assert restored.workspace_tools["local_mcp"].relay is None
+    assert restored.tools["tool_vm"].relay == {
+        "dir": "/tmp/vf-relay/t1",
+        "url": "http://127.0.0.1:4001",
+    }
+
+    minimal = LiveState(
+        program={"job": {"id": "j1"}},
+        relay={"dir": "/r", "url": "http://127.0.0.1:4000"},
+        secret="s",
+    )
+    assert minimal.model_dump(exclude_defaults=True) == {
+        "program": {"job": {"id": "j1"}},
+        "relay": {"dir": "/r", "url": "http://127.0.0.1:4000"},
+        "secret": "s",
+    }
+
+
+async def test_checkpointable_components_protocol_and_rollout_iteration():
+    from verifiers.v1.harnesses.browser_use.harness import _BrowserRemoteTools
+    from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
+    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
+    from verifiers.v1.harnesses.utils.remote_runtime import _RemoteShellTools
+    from verifiers.v1.runtimes.lifecycle import Checkpointable
+
+    class _DummyRuntime:
+        pass
+
+    rt: Any = _DummyRuntime()
+    for obj in (
+        ExecutionConnection(rt),
+        NativeRemoteTools(rt, "claude_code"),
+        OpenClawRemoteTools(rt),
+        _RemoteShellTools(rt),
+        _BrowserRemoteTools(rt, ["python"], {}),
+    ):
+        assert isinstance(obj, Checkpointable)
+
+    events: list[str] = []
+
+    class _RecordingComponent:
+        def __init__(self, name: str, payload: dict[str, Any] | None) -> None:
+            self.name = name
+            self.payload = payload
+
+        async def checkpoint(self) -> dict[str, Any] | None:
+            events.append(f"checkpoint:{self.name}")
+            return self.payload
+
+        async def reattach(self) -> None:
+            events.append(f"reattach:{self.name}")
+
+        async def restore(self, state: dict[str, Any]) -> None:
+            events.append(f"restore:{self.name}:{state['v']}")
+
+        async def aclose(self, *, abandon: bool = False) -> None:
+            events.append(f"aclose:{self.name}:abandon={abandon}")
+
+    from verifiers.v1.rollout import Rollout
+
+    c1 = _RecordingComponent("c1", {"v": 1})
+    c2 = _RecordingComponent("c2", None)
+    assert isinstance(c1, Checkpointable) and isinstance(c2, Checkpointable)
+
+    run = Rollout.__new__(Rollout)
+    run._harness_session = None
+    run._stack = type("_S", (), {"aclose": staticmethod(lambda: asyncio.sleep(0))})()  # type: ignore[assignment]
+    run._components = [("c1", c1), ("c2", c2)]
+    await run._close_harness(abandon=True)
+    # Closed in reverse registration order with abandon propagated.
+    assert events == ["aclose:c2:abandon=True", "aclose:c1:abandon=True"]
+    assert run._components == []

@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+from dataclasses import dataclass
+from typing import Any
 
+from verifiers.v1.harness import RemoteToolHandler
 from verifiers.v1.harnesses.utils.remote_files import run_shell
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.types import ToolCall, ToolMessage
@@ -87,8 +90,8 @@ def remote_tool_decision(url, secret, name, arguments, call_id=None):
 
 def remote_tool(url, secret, name, arguments, call_id=None):
     decision = remote_tool_decision(url, secret, name, arguments, call_id)
-    if decision["action"] == "allow":
-        raise RuntimeError("Remote tool gate permitted local execution")
+    if decision["action"] not in ("result", "deny"):
+        raise RuntimeError(f"Remote tool gate returned unexpected action: {decision['action']!r}")
     return decision["message"]["content"]
 
 def remote_shell_result(content):
@@ -107,10 +110,27 @@ def remote_shell_result(content):
 )
 
 
-def remote_shell_tools(runtime: Runtime):
+@dataclass
+class _RemoteShellTools:
     """Preserve native environment result fields for shell-only harnesses."""
 
-    async def execute(call: ToolCall) -> ToolMessage:
+    runtime: Runtime
+    native_tools: frozenset[str] | None = None
+    defer_until_gate: bool = True
+
+    async def checkpoint(self) -> dict[str, Any] | None:
+        return None
+
+    async def reattach(self) -> None:
+        return None
+
+    async def restore(self, state: dict[str, Any]) -> None:
+        return None
+
+    async def aclose(self, *, abandon: bool = False) -> None:
+        return None
+
+    async def __call__(self, call: ToolCall) -> ToolMessage:
         args = json.loads(call.arguments or "{}")
         if call.name != "bash" or not isinstance(args.get("command"), str):
             raise ValueError("remote environment requires a bash command")
@@ -125,7 +145,7 @@ def remote_shell_tools(runtime: Runtime):
         try:
             async with asyncio.timeout(args.get("timeout") or 86400):
                 result = await run_shell(
-                    runtime, command, env, shell="sh", cwd=args.get("cwd") or None
+                    self.runtime, command, env, shell="sh", cwd=args.get("cwd") or None
                 )
             output = {
                 "stdout": result.stdout,
@@ -146,8 +166,10 @@ def remote_shell_tools(runtime: Runtime):
             content=json.dumps({"_vf_shell_result": True, **output}),
         )
 
-    execute.defer_until_gate = True  # type: ignore[attr-defined]
-    return execute
+
+def remote_shell_tools(runtime: Runtime) -> RemoteToolHandler:
+    """Preserve native environment result fields for shell-only harnesses."""
+    return _RemoteShellTools(runtime)
 
 
 _BRIDGE_CORE_HEAD = (
@@ -386,6 +408,8 @@ def rlm_input(packet):
     decision = _vf_post_json(_tool_parts, _tool_path, execution_secret, body, slot="tool", retries=2, timeout=3600)
     if decision["action"] == "allow":
         return packet
+    if decision["action"] not in ("result", "deny", "stop"):
+        raise RuntimeError(f"Tool gate returned unexpected action: {decision['action']!r}")
     content = decision.get("reason") if decision["action"] == "stop" else decision.get("message", {}).get("content", "")
     if not isinstance(content, str):
         content = json.dumps(content)

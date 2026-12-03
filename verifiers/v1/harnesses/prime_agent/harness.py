@@ -9,6 +9,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
     download_and_extract_tar_gz,
     ensure_installed,
@@ -298,12 +299,10 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError(
@@ -314,7 +313,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         root = self._root(trace)
         agent_dir = f"{root}/agent"
         skills_dir = f"{agent_dir}/skills"
-        created = await runtime.run(
+        created = await env.harness.run(
             [
                 "mkdir",
                 "-p",
@@ -330,12 +329,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             raise RuntimeError(
                 f"prime-agent state directory failed: {created.stderr.strip()[-500:]}"
             )
-        if runtime._execution_bridge is None:
-            raise RuntimeError("Prime Agent requires an execution bridge")
         # Prime Agent puts skill file paths in its system prompt for the kernel to read.
-        await self.install_skills(
-            runtime, skills_dir, mirror_to=runtime._execution_bridge.runtime
-        )
+        await self.install_skills(env, skills_dir, mirror=True)
         reasoning = ctx.sampling.reasoning_effort not in (
             None,
             "none",
@@ -363,8 +358,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             }
         }
         models_path = f"{agent_dir}/models.json"
-        await runtime.write(models_path, json.dumps(models).encode())
-        secured = await runtime.run(["chmod", "600", models_path], {})
+        await env.harness.write(models_path, json.dumps(models).encode())
+        secured = await env.harness.run(["chmod", "600", models_path], {})
         if secured.exit_code != 0:
             raise RuntimeError(
                 f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
@@ -392,14 +387,14 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             # prime-agent reads a path argument as the file's contents when it
             # builds a session, so the file stays for the rollout.
             path = f"{agent_dir}/system-prompt.md"
-            await runtime.write(path, system_prompt.encode())
+            await env.harness.write(path, system_prompt.encode())
             args += ["--append-system-prompt", path]
-        if mcp_urls:
+        if env.mcp:
             # ACP servers need discovery guidance; importing the SDK shadows the REPL helper.
             args += [
                 "--append-system-prompt",
                 (
-                    f"Connected MCP servers: {json.dumps(list(mcp_urls))}. "
+                    f"Connected MCP servers: {json.dumps(list(env.mcp))}. "
                     "Use the pre-imported `mcp` helper in `ipython`, or `from rlm import mcp`. "
                     "Do not `import mcp`: that loads the unrelated SDK and overwrites the helper. "
                     "Discover tools with `print(await mcp.list_tools(server))`, then call them "
@@ -407,27 +402,27 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 ),
             ]
 
-        env = self._env(trace, secret)
-        cwd = runtime._execution_bridge.runtime.info.workdir
+        process_env = self._env(trace, secret)
+        cwd = env.workspace.info.workdir
         # The supervisor launches its interpreter with the session cwd.
         # Keep only the directory in A; all task content lives in B.
-        created = await runtime.run(["mkdir", "-p", cwd], {})
+        created = await env.harness.run(["mkdir", "-p", cwd], {})
         if created.exit_code:
             raise RuntimeError("could not prepare Prime Agent supervisor cwd")
         mcp_configs = None
-        if mcp_urls:
-            mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        if env.mcp:
+            mcp_headers = self.config.resolve_mcp_headers(env.mcp)
             mcp_configs = {
                 name: {
                     "type": "http",
-                    "url": str(url),
+                    "url": ep.url,
                     "headers": mcp_headers.get(name, {}),
                     "credentialSource": "acp",
                 }
-                for name, url in mcp_urls.items()
+                for name, ep in env.mcp.items()
             }
         command = await prepare_remote_bridge(
-            runtime,
+            env.harness,
             f"{endpoint.removesuffix('/v1')}/execution",
             secret,
             "prime_agent",
@@ -450,13 +445,13 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             "done\n"
             f'exec {shlex.quote(self._kernel_venv() + "/bin/python")} "$@"\n'
         )
-        await runtime.write(wrapper, source.encode())
-        result = await runtime.run(["chmod", "700", wrapper], {})
+        await env.harness.write(wrapper, source.encode())
+        result = await env.harness.run(["chmod", "700", wrapper], {})
         if result.exit_code:
             raise RuntimeError("could not install Prime Agent execution bridge")
-        env["PRIME_AGENT_KERNEL_PYTHON"] = wrapper
+        process_env["PRIME_AGENT_KERNEL_PYTHON"] = wrapper
         return ACPConfig(
-            env=env,
+            env=process_env,
             cwd=cwd,
             # Expand the sandbox's PATH while keeping every agent argument literal.
             command=[
@@ -468,7 +463,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 *args,
             ],
             prompt=prompt,
-            mcp_urls={},
+            mcp={},
         )
 
     def _bin(self) -> str:

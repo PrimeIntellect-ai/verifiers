@@ -280,10 +280,10 @@ async def main() -> None:
                 decision = response.json()
                 if decision["action"] == "stop":
                     raise RuntimeError(decision["reason"])
-                if decision["action"] == "deny":
+                if decision["action"] in ("result", "deny"):
                     messages.append(decision["message"])
                     continue
-                if name not in dispatch:
+                if decision["action"] != "allow" or name not in dispatch:
                     raise RuntimeError("browser tool gate allowed local execution")
                 try:
                     tool_args = json.loads(call.function.arguments or "{}")

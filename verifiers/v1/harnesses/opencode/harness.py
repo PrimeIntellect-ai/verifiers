@@ -7,6 +7,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.remote import native_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -20,6 +21,7 @@ STATE_ROOT = "/tmp/vf-opencode-runs"
 KEY_VAR = "VF_OPENCODE_API_KEY"
 HERE = Path(__file__).resolve().parent
 MCP_READY = (HERE / "mcp-ready.js").read_bytes()
+GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
 TOOL_GATE = (HERE / "gate.js").read_bytes()
 UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
@@ -83,19 +85,17 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         root = f"{STATE_ROOT}/{trace.id}"
         config_dir = f"{root}/config/opencode"
-        await self.install_skills(runtime, f"{config_dir}/skills")
+        await self.install_skills(env, f"{config_dir}/skills")
         system_prompt, prompt = self.resolve_prompt(data)
         if system_prompt:
-            await runtime.write(f"{config_dir}/AGENTS.md", system_prompt.encode())
+            await env.harness.write(f"{config_dir}/AGENTS.md", system_prompt.encode())
 
         package = {
             "chat_completions": "openai-compatible",
@@ -115,7 +115,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         # (e.g. DeepSeek) return unsigned thinking. Recheck on version bumps:
         # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L922-L927
         thinking_dir = f"{root}/unsigned-thinking"
-        await runtime.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING)
+        await env.harness.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING)
         plugins: list[dict] = [
             {
                 "package": thinking_dir,
@@ -123,28 +123,28 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             }
         ]
         ready_file = None
-        if mcp_urls:
+        if env.mcp:
             plugin_dir = f"{root}/mcp-ready"
-            await runtime.write(f"{plugin_dir}/index.js", MCP_READY)
+            await env.harness.write(f"{plugin_dir}/index.js", MCP_READY)
             plugins.append(
                 {
                     "package": plugin_dir,
                     "options": {
-                        "servers": list(mcp_urls),
+                        "servers": list(env.mcp),
                         "timeout": int(self.config.tool_timeout * 1000),
                     },
                 }
             )
-        gate_url = self._require_tool_gate(tool_interception_url)
         gate_dir = f"{root}/config/tool-gate"
         ready_file = f"{gate_dir}/ready"
-        await runtime.write(f"{gate_dir}/index.js", TOOL_GATE)
+        await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
+        await env.harness.write(f"{gate_dir}/index.js", TOOL_GATE)
         permissions.append({"action": "execute", "resource": "*", "effect": "deny"})
         plugins.append(
             {
                 "package": gate_dir,
                 "options": {
-                    "url": gate_url,
+                    "url": env.gate_url,
                     "secret": secret,
                     "nativeTools": sorted(native_tool_names("opencode")),
                     "readyFile": ready_file,

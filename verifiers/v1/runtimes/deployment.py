@@ -6,11 +6,12 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.runtimes import (
     DockerBackend,
+    PrimeBackend,
     PrimeConfig,
     Runtime,
     RuntimeBackend,
@@ -20,12 +21,28 @@ from verifiers.v1.runtimes import (
 from verifiers.v1.runtimes.base import Snapshot, register
 from verifiers.v1.runtimes.compose import ComposeSpec
 from verifiers.v1.runtimes.execution import ExecutionConnection, WorkerGroup
+from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
-__all__ = ["Deployment", "ExecutionConnection", "ServicesSpec", "WorkerGroup"]
+__all__ = [
+    "Deployment",
+    "ExecutionConnection",
+    "HarnessSpec",
+    "ServicesSpec",
+    "WorkerGroup",
+]
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    """Split-execution harness specification passed to `Deployment`."""
+
+    image: Callable[[str], str] | None = None
+    restore: Any = None
+    network: RuntimeConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +64,11 @@ class _DeploymentStrategy:
         raise NotImplementedError
 
     async def prepare_execution(
-        self, deployment: Deployment, routes: list[str], state_route: str | None = None
+        self,
+        deployment: Deployment,
+        routes: list[str],
+        state_route: str | None = None,
+        control_routes: list[str] | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -86,10 +107,7 @@ class Deployment:
         env: dict[str, str] | None = None,
         config: DeploymentConfig | None = None,
         borrowed_runtime: Runtime | None = None,
-        for_agent: bool = False,
-        execution_network: RuntimeConfig | None = None,
-        harness_image: Callable[[str], str] | None = None,
-        harness_restore: Any = None,
+        harness: HarnessSpec | None = None,
     ):
         self.backend = backend
         self.spec = spec
@@ -101,11 +119,12 @@ class Deployment:
         self.env = dict(env or {})
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
-        self.execution_network = execution_network or backend.config
-        self.harness_image = harness_image
-        self.harness_restore = harness_restore
-        self.for_agent = for_agent
-        self.control_routes: list[str] = []
+        self.harness = harness
+        self.execution_network = (
+            harness.network
+            if harness is not None and harness.network is not None
+            else backend.config
+        )
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
         self._strategy = _deployment_strategy(backend, spec, self.tool_vms)
@@ -117,6 +136,21 @@ class Deployment:
         self._stack = AsyncExitStack()
         self._owned: set[int] = set()
         self._close_task: asyncio.Task[None] | None = None
+
+    @property
+    def has_harness(self) -> bool:
+        """Whether this deployment provisions a dedicated harness runtime for an agent."""
+        return self.harness is not None
+
+    @property
+    def destroys_workspace_on_close(self) -> bool:
+        """Whether closing this deployment deletes the workspace VM outright (so
+        host-side worker cleanup can be skipped on shutdown)."""
+        return (
+            self.borrowed_runtime is None
+            and self.execution_backend is not None
+            and self.execution_backend.type == "prime"
+        )
 
     async def own(self, backend: RuntimeBackend) -> RuntimeBackend:
         """Acquire a target; register cleanup before startup can partially fail."""
@@ -137,7 +171,7 @@ class Deployment:
             # Only an owned Docker workspace needs filtering support at creation.
             # Prime applies policies dynamically; local Compose owns its networks.
             if (
-                self.for_agent
+                self.has_harness
                 and self.borrowed_runtime is None
                 and self.spec is None
                 and isinstance(self.backend, DockerBackend)
@@ -145,7 +179,7 @@ class Deployment:
                 self.backend.filter_workspace = True
             await self._strategy.start(self)
             if self.execution_backend is None or (
-                self.for_agent and self.harness_backend is None
+                self.has_harness and self.harness_backend is None
             ):
                 raise ValueError(
                     "deployment strategy must bind execution and harness roles"
@@ -208,17 +242,49 @@ class Deployment:
 
         Finish cleanup even if the caller is cancelled, then propagate cancellation.
         """
-        await run_shielded(self._strategy.prepare_verifier(self))
+
+        async def _release() -> None:
+            try:
+                await self._strategy.prepare_verifier(self)
+            except Exception:
+                logger.warning(
+                    "Failed to tear down solver runtimes before grading",
+                    exc_info=True,
+                )
+            if self.harness_backend is not None and not self.harness_backend.stopped:
+                try:
+                    await self.harness_backend.stop()
+                except Exception:
+                    logger.warning(
+                        "Failed to tear down the harness before grading",
+                        exc_info=True,
+                    )
+
+        await run_shielded(_release())
 
     async def stop_execution(self) -> None:
-        await self._strategy.stop_execution(self)
+        """Stop the harness and solver workspace while keeping service targets alive."""
+        tasks = [self._strategy.stop_execution(self)]
+        if self.harness_backend is not None and not self.harness_backend.stopped:
+            tasks.append(self.harness_backend.stop())
+        await asyncio.gather(*tasks)
 
     async def prepare_execution(
-        self, routes: list[str], *, state_route: str | None = None
+        self,
+        routes: list[str],
+        *,
+        state_route: str | None = None,
+        control_routes: list[str] | None = None,
     ) -> None:
-        """Apply each target's execution policy: the harness's keeps `routes`, and a tool
-        server's own VM keeps only `state_route`, its state channel."""
-        await self._strategy.prepare_execution(self, routes, state_route)
+        """Apply each target's execution policy: the harness's keeps `routes`, the
+        workspace keeps `control_routes`, and a tool server's own VM keeps only
+        `state_route`, its state channel."""
+        await self._strategy.prepare_execution(
+            self,
+            routes,
+            state_route=state_route,
+            control_routes=control_routes,
+        )
 
     async def update_harness_routes(self, routes: list[str]) -> None:
         """Update only the harness runtime's egress routes (e.g. after tunnel reroute)."""
@@ -226,54 +292,102 @@ class Deployment:
         await self.harness_backend.prepare_execution(routes)
 
     async def snapshot(
-        self, on_taken: Callable[[Snapshot], None] | None = None
-    ) -> Snapshot:
-        """Snapshot the workspace and harness runtimes together as a paired Snapshot."""
-        assert self.execution_backend is not None and self.harness_backend is not None
-        ws_snap: Snapshot | None = None
-        harness_snap: Snapshot | None = None
-        notified = False
+        self, on_taken: Callable[[dict[str, Snapshot]], None] | None = None
+    ) -> dict[str, Snapshot]:
+        """Snapshot the workspace, harness, and any tool server VMs by role
+        (`Checkpoint.snapshots`).
 
-        def pair_strays(ws: Snapshot, harness: Snapshot) -> Snapshot:
-            paired = Snapshot(id=ws.id, peers={"harness": harness})
-            self.harness_backend.stray_snapshots[:] = [
-                s for s in self.harness_backend.stray_snapshots if s.id != harness.id
-            ]
-            self.execution_backend.stray_snapshots[:] = [
-                paired if s.id == ws.id else s
-                for s in self.execution_backend.stray_snapshots
-            ]
-            return paired
+        `on_taken` receives the complete role->Snapshot map once the provider has
+        named every VM's snapshot, before the stop ends. Every part stays with the
+        workspace's strays until it becomes durable.
+        """
+        assert self.execution_backend is not None
+        backend = self.execution_backend
+        harness_backend = self.harness_backend
 
-        def maybe_notify() -> None:
-            nonlocal notified
-            if (
-                not notified
-                and on_taken is not None
-                and ws_snap is not None
-                and harness_snap is not None
-            ):
-                notified = True
-                on_taken(pair_strays(ws_snap, harness_snap))
+        if not self.tool_vms:
+            if harness_backend is None:
+                snap = await backend.snapshot(
+                    (lambda s: on_taken({WORKSPACE: s}))
+                    if on_taken is not None
+                    else None
+                )
+                return {WORKSPACE: snap}
 
-        def on_ws(snap: Snapshot) -> None:
-            nonlocal ws_snap
-            ws_snap = snap
-            maybe_notify()
+            ws_snap: Snapshot | None = None
+            harness_snap: Snapshot | None = None
+            notified = False
 
-        def on_harness(snap: Snapshot) -> None:
-            nonlocal harness_snap
-            harness_snap = snap
-            maybe_notify()
+            def sync_strays(ws: Snapshot, harness: Snapshot) -> dict[str, Snapshot]:
+                harness_backend.stray_snapshots[:] = [
+                    s for s in harness_backend.stray_snapshots if s.id != harness.id
+                ]
+                if all(s.id != harness.id for s in backend.stray_snapshots):
+                    backend.stray_snapshots.append(harness)
+                return {WORKSPACE: ws, HARNESS: harness}
 
-        ws_done, harness_done = await asyncio.gather(
-            self.execution_backend.snapshot(on_ws),
-            self.harness_backend.snapshot(on_harness),
+            def maybe_notify() -> None:
+                nonlocal notified
+                if (
+                    not notified
+                    and on_taken is not None
+                    and ws_snap is not None
+                    and harness_snap is not None
+                ):
+                    notified = True
+                    on_taken(sync_strays(ws_snap, harness_snap))
+
+            def on_ws(snap: Snapshot) -> None:
+                nonlocal ws_snap
+                ws_snap = snap
+                maybe_notify()
+
+            def on_harness(snap: Snapshot) -> None:
+                nonlocal harness_snap
+                harness_snap = snap
+                maybe_notify()
+
+            ws_done, harness_done = await asyncio.gather(
+                backend.snapshot(on_ws),
+                harness_backend.snapshot(on_harness),
+            )
+            result = sync_strays(ws_done, harness_done)
+            if not notified and on_taken is not None:
+                on_taken(result)
+            return result
+
+        peers: dict[str, RuntimeBackend] = {}
+        if harness_backend is not None:
+            peers[HARNESS] = harness_backend
+        for name in self.tool_vms:
+            peers[tool_snapshot_key(name)] = self.target_backends[name]
+        roles = [WORKSPACE, *peers]
+        snapshots = await cast(PrimeBackend, backend).snapshot_network(
+            cast(list[PrimeBackend], list(peers.values())),
+            (lambda named: on_taken(dict(zip(roles, named))))
+            if on_taken is not None
+            else None,
         )
-        paired = pair_strays(ws_done, harness_done)
-        if not notified and on_taken is not None:
-            on_taken(paired)
-        return paired
+        return dict(zip(roles, snapshots))
+
+    def stray_snapshots(self) -> list[Snapshot]:
+        """Collect all stray snapshots across workspace, harness, and tool VMs."""
+        strays: list[Snapshot] = []
+        seen: set[str] = set()
+        backends: list[RuntimeBackend] = []
+        if self.execution_backend is not None:
+            backends.append(self.execution_backend)
+        if self.harness_backend is not None:
+            backends.append(self.harness_backend)
+        for name in self.tool_vms:
+            if (tool_backend := self.target_backends.get(name)) is not None:
+                backends.append(tool_backend)
+        for backend in backends:
+            for snap in backend.stray_snapshots:
+                if snap.id not in seen:
+                    seen.add(snap.id)
+                    strays.append(snap)
+        return strays
 
     async def close(self) -> None:
         async def release():

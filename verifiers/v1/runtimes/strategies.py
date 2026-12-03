@@ -5,14 +5,16 @@ import weakref
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from verifiers.v1.configs.deployment import (
-    DOCKER_HARNESS_IMAGE,
-    DOCKER_HARNESS_IMAGE_PREFIX,
-    HARNESS_IMAGE,
-)
-from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
+from verifiers.v1.configs.deployment import DOCKER_HARNESS_IMAGE_PREFIX
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import DockerBackend, PrimeBackend, PrimeConfig, make_backend
+from verifiers.v1.runtimes import (
+    DockerBackend,
+    PrimeBackend,
+    PrimeConfig,
+    backend_cls,
+    make_backend,
+)
 from verifiers.v1.runtimes.backends.docker import cli as docker_cli
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
@@ -65,63 +67,18 @@ async def _ensure_docker_harness_image(image: str) -> str:
 def _make_harness(d):
     """Place the harness beside the workspace using its dedicated image and resources."""
     workspace = d.execution_backend.config
-    policy = d.execution_network
-    base = d.config.harness
-    explicit = base.model_fields_set
-    allow = policy.allow if isinstance(policy, NetworkPolicyConfig) else None
-    block = policy.block if isinstance(policy, NetworkPolicyConfig) else None
-    if isinstance(workspace, PrimeConfig):
-        default_image = (
-            d.harness_image("prime") if d.harness_image is not None else HARNESS_IMAGE
-        )
-        config = base.model_copy(
-            update={
-                "image": base.image
-                if "image" in explicit or base.checkpoint
-                else default_image,
-                "workdir": workspace.workdir,
-                "mounts": {},
-                "region": base.region if "region" in explicit else workspace.region,
-                "labels": list(dict.fromkeys([*workspace.labels, *base.labels])),
-                "idle_timeout": (
-                    base.idle_timeout
-                    if "idle_timeout" in explicit
-                    else workspace.idle_timeout
-                ),
-                "creates_per_min": (
-                    base.creates_per_min
-                    if "creates_per_min" in explicit
-                    else workspace.creates_per_min
-                ),
-                "allow": allow if allow is not None else base.allow,
-                "block": block if block is not None else base.block,
-            }
-        )
-        if d.harness_restore is not None:
-            config = PrimeBackend.restore_config(config, d.harness_restore)
-    elif isinstance(workspace, DockerConfig):
-        image = (
-            base.image
-            if "image" in explicit
-            else (
-                d.harness_image("docker")
-                if d.harness_image is not None
-                else DOCKER_HARNESS_IMAGE
-            )
-        )
-        config = DockerConfig(
-            image=image,
-            cpu=base.cpu if "cpu" in explicit else 2,
-            memory=base.memory if "memory" in explicit else 4,
-            workdir=workspace.workdir,
-            allow=allow if allow is not None else ["*"],
-            block=block if block is not None else [],
-        )
-    else:
-        updates = {}
-        if "mounts" in type(workspace).model_fields:
-            updates["mounts"] = {}
-        config = workspace.model_copy(update=updates) if updates else workspace
+    policy = (
+        d.execution_network
+        if isinstance(d.execution_network, NetworkPolicyConfig)
+        else None
+    )
+    config = workspace.harness_runtime_config(
+        d.config.harness,
+        network=policy,
+        default_image=d.harness.image if d.harness is not None else None,
+    )
+    if d.harness is not None and d.harness.restore is not None:
+        config = backend_cls(config).restore_config(config, d.harness.restore)
     return make_backend(config, name=f"{d.execution_backend.name}-harness")
 
 
@@ -139,7 +96,7 @@ class _DirectDeployment(_DeploymentStrategy):
         if d.borrowed_runtime is not None:
             d.execution_backend = d.borrowed_runtime.backend
             if (
-                d.for_agent
+                d.has_harness
                 and isinstance(d.execution_backend, DockerBackend)
                 and not d.execution_backend._restricted
             ):
@@ -149,7 +106,7 @@ class _DirectDeployment(_DeploymentStrategy):
         else:
             d.execution_backend = d.backend
             d.backend.env = d.env
-        if d.for_agent:
+        if d.has_harness:
             d.harness_backend = await _prepare_harness_backend(d)
         to_start = [
             b
@@ -166,44 +123,31 @@ class _DirectDeployment(_DeploymentStrategy):
                         group.create_task(d.own(backend))
             except ExceptionGroup as failed:
                 raise failed.exceptions[0]
-            if d.for_agent:
+            if d.has_harness:
                 for backend in to_start:
                     if isinstance(backend, PrimeBackend):
                         await d.enter(keepalive(backend))
         d.target_backends = {"main": d.execution_backend}
 
-    async def prepare_execution(self, d, routes, state_route=None):
+    async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
         assert d.harness_backend is not None
         await d.harness_backend.prepare_execution(routes)
         if isinstance(d.execution_network, NetworkPolicyConfig):
-            await _prepare_split_workspace(d)
+            await _prepare_split_workspace(d, control_routes or [])
 
     async def stop_execution(self, d):
-        owned = [
-            b
-            for b in (
-                d.harness_backend,
-                None if d.borrowed_runtime is not None else d.execution_backend,
-            )
-            if b is not None
-        ]
-        if owned:
-            await asyncio.gather(*(backend.stop() for backend in owned))
+        if d.borrowed_runtime is None and d.execution_backend is not None:
+            await d.execution_backend.stop()
 
     async def prepare_verifier(self, d):
-        try:
-            await self.stop_execution(d)
-        except Exception:
-            logger.warning(
-                "Failed to tear down solver runtimes before grading", exc_info=True
-            )
+        await self.stop_execution(d)
 
 
-async def _prepare_split_workspace(d):
+async def _prepare_split_workspace(d, control_routes: list[str]):
     await d.enter(
         d.execution_backend.workspace_network(
             d.execution_network,
-            d.control_routes,
+            control_routes,
             borrowed=d.borrowed_runtime is not None,
         )
     )
@@ -221,32 +165,18 @@ class _ContainerDeployment(_DeploymentStrategy):
         )
         d.target_backends = dict(services)
         d.execution_backend = services[d.spec.workspace]
-        if d.for_agent:
+        if d.has_harness:
             d.harness_backend = await d.own(await _prepare_harness_backend(d))
 
-    async def prepare_execution(self, d, routes, state_route=None):
+    async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
         assert d.harness_backend is not None
         await d.harness_backend.prepare_execution(routes)
 
     async def stop_execution(self, d):
-        if d.harness_backend is not None:
-            await d.harness_backend.stop()
         await self._stop_main()
 
     async def prepare_verifier(self, deployment):
-        try:
-            await self._services.aclose()
-        except Exception:
-            logger.warning(
-                "Failed to tear down solver services before grading", exc_info=True
-            )
-        if deployment.harness_backend is not None:
-            try:
-                await deployment.harness_backend.stop()
-            except Exception:
-                logger.warning(
-                    "Failed to tear down the harness before grading", exc_info=True
-                )
+        await self._services.aclose()
 
 
 class _PrivateNetworkDeployment(_DeploymentStrategy):
@@ -262,7 +192,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
         members = d.spec.services if native else d.tool_vms
         d.backend.env = d.env
         d.execution_backend = d.backend
-        if d.for_agent:
+        if d.has_harness:
             d.harness_backend = _make_harness(d)
         self._services = await d.enter(AsyncExitStack())
         vms = await self._services.enter_async_context(
@@ -280,12 +210,12 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
         if native:
             d.hosts["main"] = lan_host(d.execution_backend)
 
-    async def prepare_execution(self, d, routes, state_route=None):
+    async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
         assert d.harness_backend is not None
         calls = [d.harness_backend.prepare_execution(routes)]
         for name, backend in d.target_backends.items():
             if name == "main":
-                calls.append(_prepare_split_workspace(d))
+                calls.append(_prepare_split_workspace(d, control_routes or []))
             else:
                 own = (
                     [backend.host_url(state_route)]
@@ -296,18 +226,11 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
         await asyncio.gather(*calls)
 
     async def stop_execution(self, d):
-        vms = [d.execution_backend]
-        if d.harness_backend is not None:
-            vms.append(d.harness_backend)
-        await asyncio.gather(*(vm.stop() for vm in vms))
+        if d.execution_backend is not None:
+            await d.execution_backend.stop()
 
     async def prepare_verifier(self, deployment):
-        try:
-            await self._services.aclose()
-        except Exception:
-            logger.warning(
-                "Failed to tear down service VMs before grading", exc_info=True
-            )
+        await self._services.aclose()
 
 
 class _NativeComposeDeployment(_PrivateNetworkDeployment):

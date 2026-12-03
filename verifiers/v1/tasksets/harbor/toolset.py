@@ -21,10 +21,11 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.harnesses.utils.mcp import MCPConnection
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
-from verifiers.v1.mcp.auth import MCPURL
+from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.launch import install_in_runtime, serve_in_runtime
 from verifiers.v1.mcp.toolset import WorkspaceToolset
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 
 
 class HarborMCPConfig(BaseConfig):
@@ -41,14 +42,12 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
     async def serve_workspace(
         self,
         harness: Runtime,
+        connection: ExecutionConnection,
         endpoint: str,
         secret: str,
         *,
         hosts: Mapping[str, str] | None = None,
-    ) -> AsyncIterator[str]:
-        connection = harness._execution_bridge
-        if connection is None:
-            raise RuntimeError("Harbor MCP requires a workspace execution connection")
+    ) -> AsyncIterator[MCPEndpoint]:
         workspace = connection.runtime
         config = self.config
         spec = config.server
@@ -105,7 +104,7 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
             port = await serve_in_runtime(
                 frontend, harness, stack=stack, exposed=False, mcp_secret=token
             )
-            yield MCPURL(f"http://127.0.0.1:{port}/mcp", token, harness_local=True)
+            yield MCPEndpoint(f"http://127.0.0.1:{port}/mcp", token, harness_local=True)
 
     async def setup(self) -> None:
         # Discovery first happens after task egress is locked. The shared connection

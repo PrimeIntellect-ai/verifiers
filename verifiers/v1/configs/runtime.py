@@ -1,5 +1,6 @@
 """Runtime provider configs and the execution-time network policy they share."""
 
+from collections.abc import Callable
 from fnmatch import fnmatchcase
 from glob import has_magic
 from itertools import product
@@ -9,6 +10,13 @@ from typing import Annotated, Any, Literal, Self, TypeVar
 from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from pydantic_config import BaseConfig
 
+from verifiers.v1.configs.deployment import (
+    DEFAULT_HARNESS_CPU,
+    DEFAULT_HARNESS_MEMORY,
+    DOCKER_HARNESS_IMAGE,
+    HARNESS_IMAGE,
+    HarnessRuntimeConfig,
+)
 from verifiers.v1.utils.network import (
     network_rule_matches,
     parse_network_rule,
@@ -152,11 +160,28 @@ class NetworkPolicyConfig(BaseConfig):
         return type(self).model_validate({**values, "allow": allow, "block": block})
 
 
-class SubprocessConfig(BaseConfig):
+class _RuntimeConfigBase(BaseConfig):
+    """Shared base for concrete runtime config models."""
+
+    def harness_runtime_config(
+        self,
+        overrides: HarnessRuntimeConfig,
+        *,
+        network: NetworkPolicyConfig | None = None,
+        default_image: Callable[[str], str] | None = None,
+    ) -> Any:
+        """Derive the sibling harness runtime config from this workspace config."""
+        updates: dict[str, Any] = {}
+        if "mounts" in type(self).model_fields:
+            updates["mounts"] = {}
+        return self.model_copy(update=updates) if updates else self
+
+
+class SubprocessConfig(_RuntimeConfigBase):
     type: Literal["subprocess"] = "subprocess"
 
 
-class DockerConfig(NetworkPolicyConfig):
+class DockerConfig(NetworkPolicyConfig, _RuntimeConfigBase):
     type: Literal["docker"] = "docker"
     image: str = "python:3.11-slim"
     workdir: str | None = None
@@ -181,6 +206,43 @@ class DockerConfig(NetworkPolicyConfig):
 
     _validate_mounts = field_validator("mounts")(validate_mounts)
 
+    def harness_runtime_config(
+        self,
+        overrides: HarnessRuntimeConfig,
+        *,
+        network: NetworkPolicyConfig | None = None,
+        default_image: Callable[[str], str] | None = None,
+    ) -> "DockerConfig":
+        image = (
+            overrides.image
+            if overrides.image is not None
+            else (
+                default_image("docker")
+                if default_image is not None
+                else DOCKER_HARNESS_IMAGE
+            )
+        )
+        return DockerConfig(
+            image=image,
+            cpu=overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
+            memory=(
+                overrides.memory
+                if overrides.memory is not None
+                else DEFAULT_HARNESS_MEMORY
+            ),
+            workdir=self.workdir,
+            allow=(
+                network.allow
+                if network is not None
+                else (overrides.allow if overrides.allow is not None else ["*"])
+            ),
+            block=(
+                network.block
+                if network is not None
+                else (overrides.block if overrides.block is not None else [])
+            ),
+        )
+
 
 class PrimeVolume(BaseConfig):
     """A named volume, created if missing in the SDK client's personal or team scope."""
@@ -189,7 +251,7 @@ class PrimeVolume(BaseConfig):
     read_only: bool = True
 
 
-class PrimeConfig(NetworkPolicyConfig):
+class PrimeConfig(NetworkPolicyConfig, _RuntimeConfigBase):
     type: Literal["prime"] = "prime"
     image: str = "python:3.11-slim"
     """Docker image to run. Any pullable ref works: on the first use of an image, the
@@ -252,8 +314,63 @@ class PrimeConfig(NetworkPolicyConfig):
         )
         return self
 
+    def harness_runtime_config(
+        self,
+        overrides: HarnessRuntimeConfig,
+        *,
+        network: NetworkPolicyConfig | None = None,
+        default_image: Callable[[str], str] | None = None,
+    ) -> "PrimeConfig":
+        fallback_image = (
+            default_image("prime") if default_image is not None else HARNESS_IMAGE
+        )
+        image = (
+            overrides.image
+            if overrides.image is not None
+            else (HARNESS_IMAGE if overrides.checkpoint else fallback_image)
+        )
+        explicit = overrides.model_fields_set
+        updates: dict[str, Any] = {
+            "image": image,
+            "workdir": self.workdir,
+            "mounts": {},
+            "cpu": overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
+            "memory": (
+                overrides.memory
+                if overrides.memory is not None
+                else DEFAULT_HARNESS_MEMORY
+            ),
+            "region": overrides.region if "region" in explicit else self.region,
+            "labels": list(dict.fromkeys([*self.labels, *overrides.labels])),
+            "idle_timeout": (
+                overrides.idle_timeout
+                if "idle_timeout" in explicit
+                else self.idle_timeout
+            ),
+            "creates_per_min": (
+                overrides.creates_per_min
+                if "creates_per_min" in explicit
+                else self.creates_per_min
+            ),
+            "allow": (
+                network.allow
+                if network is not None
+                else (overrides.allow if overrides.allow is not None else ["*"])
+            ),
+            "block": (
+                network.block
+                if network is not None
+                else (overrides.block if overrides.block is not None else [])
+            ),
+        }
+        for opt in ("gpu", "disk", "checkpoint", "restore_memory", "snapshots_per_min"):
+            val = getattr(overrides, opt)
+            if val is not None:
+                updates[opt] = val
+        return PrimeConfig(**updates)
 
-class CustomRuntimeConfig(BaseConfig):
+
+class CustomRuntimeConfig(_RuntimeConfigBase):
     type: Literal["custom"] = "custom"
     import_path: str
     """Dotted path to a `RuntimeBackend` subclass, e.g. `my_package.runtime.MyBackend`."""

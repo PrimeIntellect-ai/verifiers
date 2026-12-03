@@ -12,7 +12,7 @@ import verifiers.v1 as vf
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.runtimes import ProgramResult, Runtime
 
 __all__ = ["AgentUserTaskset", "ScriptedAgentUserHarness"]
@@ -45,15 +45,12 @@ class ScriptedAgentUserHarness(Harness[HarnessConfig]):
         self,
         ctx: ModelContext,
         trace: vf.Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: vf.TaskData,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
-        assert runtime._execution_bridge is not None
-        workspace = runtime._execution_bridge.runtime
+        workspace = env.workspace
         script = await workspace.prepare_uv_script(UV_SCRIPT)
         uv_user, uv_python = (await workspace.run(script, {})).stdout.split()
         await workspace.write(WRITTEN, b"written by the agent user")

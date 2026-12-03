@@ -6,6 +6,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.runtimes import Runtime
@@ -75,22 +76,19 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
         config_dir = f"{CLAUDE_CONFIG_ROOT}/{trace.id}"
-        self._require_tool_gate(tool_interception_url)
         permissions = {**CLAUDE_PERMISSIONS, "ask": ["*"]}
-        await runtime.write(
+        await env.harness.write(
             f"{config_dir}/settings.json",
             json.dumps({"permissions": permissions}).encode(),
         )
-        await self.install_skills(runtime, f"{config_dir}/skills")
+        await self.install_skills(env, f"{config_dir}/skills")
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         session_meta = {
             "claudeCode": {
@@ -105,7 +103,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             },
             **({"systemPrompt": {"append": system_prompt}} if system_prompt else {}),
         }
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "ANTHROPIC_BASE_URL": endpoint.removesuffix("/v1"),
             "ANTHROPIC_API_KEY": secret,
@@ -119,7 +117,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             "IS_SANDBOX": "1",
         }
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=["node", ACP_BIN.format(**versions)],
             prompt=prompt or "",
             session_meta=session_meta,

@@ -3,8 +3,9 @@ import inspect
 import json
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
@@ -18,6 +19,9 @@ from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils.logging import clip, get_logger
+
+if TYPE_CHECKING:
+    from verifiers.v1.mcp.auth import MCPEndpoint
 
 logger = get_logger(__name__)
 
@@ -97,7 +101,7 @@ async def launch_chat_program(
     runtime: Runtime,
     endpoint: str,
     secret: str,
-    mcp_urls: dict[str, str],
+    mcp_endpoints: Mapping[str, "MCPEndpoint"],
     system_prompt: str | None,
     prompt: str | Messages | None,
     *,
@@ -115,19 +119,19 @@ async def launch_chat_program(
     process_env = env if env is not None else {**config.resolved_env}
     prompt_files: list[str] = []
     try:
-        if mcp_urls:
-            mcp_headers = config.resolve_mcp_headers(mcp_urls)
+        if mcp_endpoints:
+            mcp_headers = config.resolve_mcp_headers(mcp_endpoints)
             args.append(
                 "--mcp-config="
                 + json.dumps(
                     {
                         "mcpServers": {
                             name: {
-                                "url": url,
+                                "url": ep.url,
                                 "headers": mcp_headers.get(name, {}),
                                 "timeout": config.tool_timeout,
                             }
-                            for name, url in mcp_urls.items()
+                            for name, ep in mcp_endpoints.items()
                         }
                     }
                 )

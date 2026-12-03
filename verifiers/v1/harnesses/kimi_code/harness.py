@@ -5,6 +5,7 @@ import tomli_w
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -73,16 +74,14 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         kimi_home = f"{KIMI_HOME}/{trace.id}"
         skills_dir = f"{kimi_home}/skills"
-        await self.install_skills(runtime, skills_dir)
+        await self.install_skills(env, skills_dir)
         provider_type = {
             "chat_completions": "openai",
             "responses": "openai_responses",
@@ -102,13 +101,14 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             }
             for tool in self.config.disabled_tools or []
         ]
-        self._require_tool_gate(tool_interception_url)
         rules.append({"decision": "ask", "scope": "user", "pattern": "*"})
         config = {
             "extra_skill_dirs": [skills_dir] if self.config.skills else [],
             **({"permission": {"rules": rules}} if rules else {}),
         }
-        await runtime.write(f"{kimi_home}/config.toml", tomli_w.dumps(config).encode())
+        await env.harness.write(
+            f"{kimi_home}/config.toml", tomli_w.dumps(config).encode()
+        )
 
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(

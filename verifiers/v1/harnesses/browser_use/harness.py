@@ -10,7 +10,7 @@ from pydantic import model_validator
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import mcp
 from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
 from verifiers.v1.runtimes import ProgramResult, Runtime
@@ -25,6 +25,19 @@ class _BrowserRemoteTools:
     program: list[str]
     env: dict[str, str]
     native_tools: frozenset[str] = frozenset({"browser"})
+    defer_until_gate: bool = False
+
+    async def checkpoint(self) -> dict | None:
+        return None
+
+    async def reattach(self) -> None:
+        return None
+
+    async def restore(self, state: dict) -> None:
+        return None
+
+    async def aclose(self, *, abandon: bool = False) -> None:
+        return None
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if call.name != "browser":
@@ -141,12 +154,10 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
         system_prompt = "\n\n".join(
@@ -163,20 +174,19 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
                 for message in prompt
             )
         )
-        gate_url = self._require_tool_gate(tool_interception_url)
-        env = {**self.config.resolved_env}
-        args = [f"--tool-interception-url={gate_url}"]
+        process_env = {**self.config.resolved_env}
+        args = [f"--tool-interception-url={env.gate_url}"]
         return await launch_chat_program(
             self._source(),
             self.config,
             ctx,
             trace,
-            runtime,
+            env.harness,
             endpoint,
             secret,
-            mcp_urls,
+            env.mcp,
             None if replaying_browser_prompt else system_prompt,
             prompt,
             extra_args=args,
-            env=env,
+            env=process_env,
         )

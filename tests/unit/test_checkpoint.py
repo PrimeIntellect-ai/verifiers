@@ -18,6 +18,7 @@ from verifiers.v1.restore import open_restore, restorable, restore_entry, unsave
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
 from verifiers.v1.runtimes.base import Program
+from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
 from verifiers.v1.trace import (
     Checkpoint,
@@ -270,7 +271,13 @@ def make_rollout(
     run._capturing = asyncio.Lock()
     run._state_unsaved = None
     run._tools_busy = False
-    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = backend  # type: ignore[assignment]
+    deployment.harness_backend = None
+    deployment.tool_vms = {}
+    deployment.target_backends = {"main": backend}  # type: ignore[assignment]
+    run.deployment = deployment
+    run._components = []
     run._urls = {}
     run._tool_relays = {}
     run._pruning = asyncio.Lock()
@@ -1127,6 +1134,9 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
 
         async def session(self, *args, **kwargs):
             return SimpleNamespace(memory=False, close=lambda: asyncio.sleep(0))
+
+        async def restore_session(self, *args, **kwargs):
+            return await self.session(*args, **kwargs)
 
     import verifiers.v1.runtimes.strategies as strategies_module
 

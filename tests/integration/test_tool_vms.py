@@ -48,10 +48,10 @@ json.dump(
 class ProbeHarness(vf.Harness):
     SUPPORTS_MCP = True
 
-    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
-        trace.info["url"] = mcp_urls["fetch"]
-        return await runtime._execution_bridge.runtime.run(
-            ["python", "-c", PROBE, mcp_urls["fetch"]], {}
+    async def launch(self, ctx, trace, env, endpoint, secret, data):
+        trace.info["url"] = env.mcp["fetch"].url
+        return await env.workspace.run(
+            ["python", "-c", PROBE, env.mcp["fetch"].url], {}
         )
 
 

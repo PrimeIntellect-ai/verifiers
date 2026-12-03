@@ -7,6 +7,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -56,12 +57,10 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError("DeepSeek minimal ACP does not support disabling tools")
@@ -104,9 +103,8 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
                     },
                 }
             )
-        self._require_tool_gate(tool_interception_url)
         gate_path = f"{home}/gate.mjs"
-        await runtime.write(gate_path, GATE)
+        await env.harness.write(gate_path, GATE)
         patches.append(
             {
                 "insert": [
@@ -117,9 +115,9 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
         )
         patch_path = f"{home}/acp.patch.json"
         # JSON is valid YAML and preserves arbitrary task prompt text verbatim.
-        await runtime.write(patch_path, json.dumps(patches).encode())
+        await env.harness.write(patch_path, json.dumps(patches).encode())
         usage_path = f"{home}/usage.mjs"
-        await runtime.write(usage_path, USAGE_COMPAT)
+        await env.harness.write(usage_path, USAGE_COMPAT)
         return ACPConfig(
             command=[
                 "node",

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import cached_property
 from itertools import chain
-from typing import Any, TypeVar, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_origin, get_type_hints
 
 from pydantic import TypeAdapter
 
@@ -59,6 +59,9 @@ from verifiers.v1.utils.logging import (
     enter_scope,
     get_logger,
 )
+
+if TYPE_CHECKING:
+    from verifiers.v1.harness import RemoteToolHandler
 
 logger = get_logger(__name__)
 
@@ -408,8 +411,11 @@ class RolloutSession:
         default_factory=dict
     )
     """The pre-execution verdict per proposed call occurrence: None to run it, else the result
-    the policy put in its place — that call must not execute."""
-    remote_tool_handler: Callable[[ToolCall], Awaitable[ToolMessage]] | None = None
+    to return in place of local execution (a policy replacement or a remote execution result)."""
+    remote_tool_results: set[ToolResultKey] = field(default_factory=set)
+    """Keys in `tool_decisions` whose stored message came from remote execution (`"result"`)
+    rather than a policy replacement (`"deny"`)."""
+    remote_tool_handler: "RemoteToolHandler | None" = None
     execution_bridge: ExecutionConnection | None = None
     tool_gate_can_deny: Callable[[ToolCall], bool] | None = None
     check_tool_call: Callable | None = None
@@ -526,6 +532,7 @@ class RolloutSession:
                 )
                 for (prefix, call_id), verdict in self.tool_decisions.items()
             ],
+            "remote_results": sorted(self.remote_tool_results),
             "gated": sorted(self.gated_tools),
             # A pin is keyed by the node that issued its call; requests that do not name
             # their path reach that node only through these.
@@ -576,6 +583,9 @@ class RolloutSession:
                 )
                 for prefix, call_id, verdict in data["decisions"]
             }
+        )
+        self.remote_tool_results.update(
+            (prefix, call_id) for prefix, call_id in data.get("remote_results", ())
         )
         self.gated_tools.update((prefix, call_id) for prefix, call_id in data["gated"])
         for prefix, call_id, nodes in data.get("issuers", []):
@@ -1101,10 +1111,12 @@ class RolloutSession:
         return None
 
     @staticmethod
-    def _decision_payload(verdict: ToolMessage | None) -> dict:
+    def _decision_payload(
+        verdict: ToolMessage | None, *, action: Literal["deny", "result"] = "deny"
+    ) -> dict:
         if verdict is None:
             return {"action": "allow"}
-        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
+        return {"action": action, "message": verdict.model_dump(exclude_none=True)}
 
     async def _run_remote_tool(self, call: ToolCall) -> ToolMessage:
         assert self.remote_tool_handler is not None
@@ -1152,12 +1164,12 @@ class RolloutSession:
         if self.stopped or not self.flowing.is_set():
             return
         handler = self.remote_tool_handler
-        if handler is None or getattr(handler, "defer_until_gate", False):
+        if handler is None or handler.defer_until_gate:
             return
         assistant = self.trace.nodes[node].message
         if not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
             return
-        native_tools: frozenset[str] | None = getattr(handler, "native_tools", None)
+        native_tools = handler.native_tools
         for call in assistant.tool_calls:
             key: ToolResultKey = (node, call.id)
             if (
@@ -1197,8 +1209,9 @@ class RolloutSession:
         verdict = await self._run_remote_tool(call)
         key = (leaf, call.id)
         self.tool_decisions[key] = verdict
+        self.remote_tool_results.add(key)
         self.pinned_tool_results[key] = verdict
-        return self._decision_payload(verdict)
+        return self._decision_payload(verdict, action="result")
 
     async def decide_tool(
         self, tool_call_id: str, name: str | None = None, arguments: object = None
@@ -1248,11 +1261,12 @@ class RolloutSession:
                 if (name is None or call.name == name)
                 and same_arguments(call, arguments)
             ] or matches
-        deferred = getattr(self.remote_tool_handler, "defer_until_gate", False)
+        handler = self.remote_tool_handler
+        deferred = handler.defer_until_gate if handler is not None else False
         if len(matches) == 1:
             leaf, call = matches[0]
             if (
-                self.remote_tool_handler is not None
+                handler is not None
                 and not deferred
                 and name is not None
                 and name != call.name
@@ -1261,18 +1275,20 @@ class RolloutSession:
             key: ToolResultKey = (leaf, call.id)
             self.gated_tools.add(key)
             verdict = self.tool_decisions.get(key)
-            if verdict is None and self.remote_tool_handler is not None:
+            if verdict is None and handler is not None:
                 if deferred:
                     return await self._decide_native_tool(
                         leaf, tool_call_id, name or call.name, arguments
                     )
-                native_tools: frozenset[str] | None = getattr(
-                    self.remote_tool_handler, "native_tools", None
-                )
+                native_tools = handler.native_tools
                 if native_tools is None or call.name in native_tools:
                     if key not in self.tool_decisions:
                         raise HarnessError("split tool gate has no policy decision")
                     return await self._tool_once(leaf, call, self._execute_sampled_tool)
+            action: Literal["deny", "result"] = (
+                "result" if key in self.remote_tool_results else "deny"
+            )
+            return self._decision_payload(verdict, action=action)
         elif matches or not name:
             raise HarnessError(
                 f"tool gate asked about {tool_call_id!r}, which matches "
@@ -1303,7 +1319,6 @@ class RolloutSession:
             return await self._decide_native_tool(
                 target_leaf, tool_call_id, name, arguments
             )
-        return self._decision_payload(verdict)
 
     async def _decide_native_tool(
         self, leaf: int, tool_call_id: str, name: str, arguments: object
@@ -1364,12 +1379,14 @@ class RolloutSession:
             verdict = request.messages[-1]
             assert isinstance(verdict, ToolMessage)
             if verdict == probe:
-                verdict = (
-                    await self._run_remote_tool(call)
-                    if self.remote_tool_handler is not None
-                    else None
-                )
-            decision = self._decision_payload(verdict)
+                if self.remote_tool_handler is not None:
+                    decision = self._decision_payload(
+                        await self._run_remote_tool(call), action="result"
+                    )
+                else:
+                    decision = self._decision_payload(None)
+            else:
+                decision = self._decision_payload(verdict, action="deny")
         return decision
 
     @cached_property

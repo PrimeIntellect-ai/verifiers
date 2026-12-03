@@ -280,14 +280,14 @@ async def run_chat_loop(
                 decision = await gate_tool_call(
                     tool_client, args.tool_interception_url, args.api_key, call
                 )
-                if decision["action"] == "deny":
-                    denied = bound_tool_message(decision["message"])
-                    messages.append(denied)
+                if decision["action"] in ("deny", "result"):
+                    resolved = bound_tool_message(decision["message"])
+                    messages.append(resolved)
                     tool_result_tokens += estimated_tokens(
-                        str(denied.get("content", ""))
+                        str(resolved.get("content", ""))
                     )
                     continue
-                if name not in dispatch:
+                if decision["action"] != "allow" or name not in dispatch:
                     raise RuntimeError("remote tool gate allowed local execution")
             elif name not in dispatch:
                 raise RuntimeError("tool call has no gate")

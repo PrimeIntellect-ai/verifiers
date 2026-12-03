@@ -194,12 +194,7 @@ class ExecutionConnection:
         self.closed = False
         self._workers = WorkerGroup()
         self._stdio_marker: dict[str, str] | None = None
-        self._abandon_on_close = False
         self._active_mutations: set[asyncio.Task[Any]] = set()
-
-    def mark_abandon(self) -> None:
-        """Skip killing worker processes on close because the sandbox is being deleted."""
-        self._abandon_on_close = True
 
     def _evict_receipts(self) -> None:
         """Drop delivered receipts past the checkpoint window to keep memory bounded."""
@@ -585,12 +580,12 @@ class ExecutionConnection:
         raise SandboxError(f"execution worker did not start: {output[-2000:]}")
 
     async def abandon(self) -> None:
-        await self._shutdown(abandon=True)
+        await self.aclose(abandon=True)
 
     async def close(self) -> None:
-        await self._shutdown(abandon=self._abandon_on_close)
+        await self.aclose(abandon=False)
 
-    async def _shutdown(self, *, abandon: bool) -> None:
+    async def aclose(self, *, abandon: bool = False) -> None:
         if self.closed:
             return
         self.closed = True

@@ -1,21 +1,22 @@
 """Private credentials for framework-managed MCP endpoints."""
 
+from __future__ import annotations
+
 import hmac
 from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 
 
-class MCPURL(str):
-    """A URL with a separate bearer credential for harness MCP clients.
+@dataclass(frozen=True)
+class MCPEndpoint:
+    """One MCP server URL plus its optional framework-minted bearer credential."""
 
-    String behavior keeps the existing harness URL interface; serialization of the URL
-    alone never grants access to the endpoint.
-    """
+    url: str
+    secret: str = field(default="", repr=False)
+    harness_local: bool = False
 
-    def __new__(cls, url: str, secret: str, *, harness_local: bool = False):
-        value = super().__new__(cls, url)
-        value.mcp_secret = secret
-        value.harness_local = harness_local
-        return value
+    def with_url(self, url: str) -> MCPEndpoint:
+        return replace(self, url=url)
 
 
 def authorized(headers: Mapping[str, str], secret: str) -> bool:

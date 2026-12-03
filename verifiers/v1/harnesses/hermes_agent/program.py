@@ -31,10 +31,10 @@ def gated_dispatch(agent, state, ref, **kwargs):
     verdict = remote_tool_decision(  # noqa: F821 - injected shared client
         gate_url, gate_secret, ref.name, ref.args, ref.call_id
     )
-    if verdict["action"] == "deny":
+    if verdict["action"] in ("result", "deny"):
         if kwargs.get("begin_execution") is not None:
             kwargs["begin_execution"]()
-        state.blocked = False
+        state.blocked = verdict["action"] == "deny"
         state.dispatched = True
         content = verdict["message"]["content"]
         return content if isinstance(content, str) else json.dumps(content)

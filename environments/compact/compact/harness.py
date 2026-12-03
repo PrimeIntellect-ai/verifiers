@@ -10,7 +10,7 @@ from pathlib import Path
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -35,31 +35,30 @@ class CompactingHarness(Harness[CompactingHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
         _, prompt = self.resolve_text_prompt(data)
         if prompt is None:
             raise ValueError("Compacting harness requires a string task prompt")
-        env = {
+        process_env = {
             "OPENAI_BASE_URL": endpoint,
             "OPENAI_API_KEY": secret,
             "OPENAI_MODEL": ctx.model,
         }
-        if mcp_urls:
+        if env.mcp:
             # The program connects to the tool servers over HTTP; hand it a standard
             # `mcpServers` URL config (the `mcp` client itself comes from the uv deps).
-            headers = self.config.resolve_mcp_headers(mcp_urls)
-            env["MCP_CONFIG"] = json.dumps(
+            headers = self.config.resolve_mcp_headers(env.mcp)
+            process_env["MCP_CONFIG"] = json.dumps(
                 {
                     "mcpServers": {
-                        name: {"url": url, "headers": headers.get(name, {})}
-                        for name, url in mcp_urls.items()
+                        name: {"url": ep.url, "headers": headers.get(name, {})}
+                        for name, ep in env.mcp.items()
                     }
                 }
             )
-        program = await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.env)
-        return await runtime.run([*program, prompt], env)
+        program = await env.harness.prepare_uv_script(PROGRAM_SOURCE, self.config.env)
+        return await env.harness.run([*program, prompt], process_env)

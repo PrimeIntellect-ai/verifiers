@@ -11,6 +11,7 @@ import json
 import mimetypes
 import shlex
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -189,73 +190,123 @@ class _Job:
                 await self.wait_for(wait)
 
 
-_NATIVE_NAMES: dict[str, frozenset[str]] = {
-    "bash": frozenset({"bash", "edit"}),
-    "claude_code": frozenset(
-        {
-            "Bash",
-            "Read",
-            "Write",
-            "Edit",
-            "Glob",
-            "Grep",
-            "TaskOutput",
-            "TaskStop",
-            "TaskList",
-            "KillShell",
-            "TodoWrite",
-            "TodoRead",
-            "EnterPlanMode",
-            "ExitPlanMode",
-        }
+@dataclass(frozen=True)
+class _HarnessToolSpec:
+    native_tools: frozenset[str]
+    timeout_unit_ms: bool = False
+    default_timeout: float | None = None
+    allow_cwd: bool = True
+    allow_background: bool = True
+    persistent_shell: bool = False
+    exit_code_format: Literal["none", "bracket", "prefix"] = "bracket"
+    timeout_noun: str = "command"
+    permission_aliases: Mapping[str, str] = field(default_factory=dict)
+    default_grep_output_mode: Literal["files_with_matches", "content"] = (
+        "files_with_matches"
+    )
+    patch_allows_edit_args: bool = False
+
+
+_HARNESS_SPECS: dict[str, _HarnessToolSpec] = {
+    "bash": _HarnessToolSpec(
+        native_tools=frozenset({"bash", "edit"}),
+        default_timeout=3600.0,
+        allow_cwd=False,
+        allow_background=False,
+        exit_code_format="none",
+        timeout_noun="tool",
     ),
-    "kimi_code": frozenset(
-        {
-            "Bash",
-            "Read",
-            "Write",
-            "Edit",
-            "Glob",
-            "Grep",
-            "ReadMediaFile",
-            "TaskOutput",
-            "TaskStop",
-            "TaskList",
-            "WaitFor",
-        }
+    "claude_code": _HarnessToolSpec(
+        native_tools=frozenset(
+            {
+                "Bash",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "TaskOutput",
+                "TaskStop",
+                "TaskList",
+                "KillShell",
+                "TodoWrite",
+                "TodoRead",
+                "EnterPlanMode",
+                "ExitPlanMode",
+            }
+        ),
+        timeout_unit_ms=True,
     ),
-    "pi": frozenset({"bash", "read", "write", "edit", "grep", "find", "ls"}),
-    "deepseek": frozenset({"bash", "read_image", "working_directory"}),
-    "opencode": frozenset(
-        {
-            "shell",
-            "read",
-            "write",
-            "edit",
-            "glob",
-            "grep",
-            "patch",
-            "todowrite",
-        }
+    "kimi_code": _HarnessToolSpec(
+        native_tools=frozenset(
+            {
+                "Bash",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ReadMediaFile",
+                "TaskOutput",
+                "TaskStop",
+                "TaskList",
+                "WaitFor",
+            }
+        ),
     ),
-    "openclaw": frozenset({"read", "write", "edit", "apply_patch"}),
-    "hermes_agent": frozenset(
-        {
-            "terminal",
-            "process",
-            "process_manage",
-            "read_file",
-            "write_file",
-            "patch",
-            "search_files",
-            "todo",
-            "todo_list",
-            "todo_write",
-            "todo_read",
-            "read_image",
-        }
+    "pi": _HarnessToolSpec(
+        native_tools=frozenset({"bash", "read", "write", "edit", "grep", "find", "ls"}),
+        default_grep_output_mode="content",
     ),
-    "stirrup": frozenset({"code_exec"}),
+    "deepseek": _HarnessToolSpec(
+        native_tools=frozenset({"bash", "read_image", "working_directory"}),
+        persistent_shell=True,
+    ),
+    "opencode": _HarnessToolSpec(
+        native_tools=frozenset(
+            {
+                "shell",
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "patch",
+                "todowrite",
+            }
+        ),
+        timeout_unit_ms=True,
+        permission_aliases={"write": "edit", "patch": "edit"},
+        default_grep_output_mode="content",
+    ),
+    "openclaw": _HarnessToolSpec(
+        native_tools=frozenset({"read", "write", "edit", "apply_patch"}),
+    ),
+    "hermes_agent": _HarnessToolSpec(
+        native_tools=frozenset(
+            {
+                "terminal",
+                "process",
+                "process_manage",
+                "read_file",
+                "write_file",
+                "patch",
+                "search_files",
+                "todo",
+                "todo_list",
+                "todo_write",
+                "todo_read",
+                "read_image",
+            }
+        ),
+        persistent_shell=True,
+        default_grep_output_mode="content",
+        patch_allows_edit_args=True,
+    ),
+    "stirrup": _HarnessToolSpec(
+        native_tools=frozenset({"code_exec"}),
+        exit_code_format="prefix",
+    ),
 }
 
 
@@ -298,7 +349,7 @@ _OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
 
 
 def native_tool_names(harness: str) -> frozenset[str]:
-    return _NATIVE_NAMES[harness]
+    return _HARNESS_SPECS[harness].native_tools
 
 
 @dataclass
@@ -313,6 +364,8 @@ class NativeRemoteTools:
     harness: str
     disabled_tools: tuple[str, ...] = ()
     native_tools: frozenset[str] = field(default=frozenset())
+    defer_until_gate: bool = False
+    _spec: _HarnessToolSpec = field(init=False, repr=False)
     _cwd: str = ""
     _pending_cwd: str | None = None
     _shell: RuntimeProcess | None = None
@@ -322,10 +375,11 @@ class NativeRemoteTools:
     _todos: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        self._spec = _HARNESS_SPECS[self.harness]
         if not self.native_tools:
-            self.native_tools = _NATIVE_NAMES[self.harness]
+            self.native_tools = self._spec.native_tools
 
-    async def detach(self) -> dict[str, Any]:
+    async def checkpoint(self) -> dict[str, Any]:
         """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
         async with self._shell_lock:
             shell_state = (
@@ -481,13 +535,19 @@ class NativeRemoteTools:
         self._jobs[task_id] = job
         return task_id, job
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, abandon: bool = False) -> None:
         if self._shell is not None:
-            await self._shell.terminate()
+            if abandon:
+                await self._shell.abandon()
+            else:
+                await self._shell.terminate()
             self._shell = None
         for job in self._jobs.values():
             if job.status is None and job.process is not None:
-                await job.process.terminate()
+                if abandon:
+                    await job.process.abandon()
+                else:
+                    await job.process.terminate()
             if job.done is not None:
                 job.done.cancel()
         await asyncio.gather(
@@ -562,49 +622,41 @@ class NativeRemoteTools:
                 return "error: persistent shell stopped or timed out; the next call starts a fresh shell"
 
     def _is_disabled(self, call_name: str) -> bool:
-        permission = (
-            "edit"
-            if self.harness == "opencode" and call_name in {"write", "patch"}
-            else call_name
-        )
+        permission = self._spec.permission_aliases.get(call_name, call_name)
         return any(
             fnmatch.fnmatchcase(permission, pattern) for pattern in self.disabled_tools
         )
 
     async def _exec_bash(self, args: _Shell) -> str:
-        # Claude/OpenCode pass milliseconds; Pi and Kimi use seconds; bash uses a 1h cap.
-        timeout = (
-            3600.0
-            if self.harness == "bash"
-            else args.timeoutMs / 1000
-            if args.timeoutMs is not None
-            else args.timeout
-            / (
-                1000
-                if self.harness in {"claude_code", "opencode"}
-                and "timeout" in args.model_fields_set
-                else 1
-            )
-        )
-        cwd = (None if self.harness == "bash" else args.cwd) or self._cwd or None
-        if args.run_in_background and self.harness != "bash":
+        spec = self._spec
+        if spec.default_timeout is not None:
+            timeout = spec.default_timeout
+        elif args.timeoutMs is not None:
+            timeout = args.timeoutMs / 1000
+        elif spec.timeout_unit_ms and "timeout" in args.model_fields_set:
+            timeout = args.timeout / 1000
+        else:
+            timeout = args.timeout
+        cwd = (args.cwd if spec.allow_cwd else None) or self._cwd or None
+        if args.run_in_background and spec.allow_background:
             return await self._background(args.command, timeout, cwd=cwd)
-        if self.harness in {"deepseek", "hermes_agent"}:
-            return await self._persistent_bash(args.command, timeout or None, args.cwd)
+        if spec.persistent_shell:
+            return await self._persistent_bash(
+                args.command, timeout or None, args.cwd if spec.allow_cwd else None
+            )
         try:
             async with asyncio.timeout(timeout or None):
                 result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
             content = result.stdout + result.stderr
-            if result.exit_code and self.harness != "bash":
-                if self.harness == "stirrup":
+            if result.exit_code and spec.exit_code_format != "none":
+                if spec.exit_code_format == "prefix":
                     return f"exit_code: {result.exit_code}\n{content}"
                 return (
                     f"{content}\n[Command finished with exit code {result.exit_code}]"
                 )
             return content
         except TimeoutError:
-            noun = "tool" if self.harness == "bash" else "command"
-            return f"error: {noun} timed out after {timeout:g} seconds"
+            return f"error: {spec.timeout_noun} timed out after {timeout:g} seconds"
 
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
         if args.action == "list":
@@ -693,7 +745,7 @@ class NativeRemoteTools:
                 content=f"error: split {self.harness} has no remote implementation for tool {call.name!r}",
             )
         model, operation = _OPERATIONS[name]
-        if name == "patch" and self.harness == "hermes_agent":
+        if name == "patch" and self._spec.patch_allows_edit_args:
             try:
                 raw_parsed = json.loads(call.arguments or "{}")
             except json.JSONDecodeError:
@@ -794,11 +846,8 @@ class NativeRemoteTools:
                         args.pattern = "**/" + args.pattern
                     if args.caseSensitive is not None:
                         args.ignore_case = not args.caseSensitive
-                    if (
-                        self.harness in {"pi", "opencode", "hermes_agent"}
-                        and "output_mode" not in args.model_fields_set
-                    ):
-                        args.output_mode = "content"
+                    if "output_mode" not in args.model_fields_set:
+                        args.output_mode = self._spec.default_grep_output_mode
                 try:
                     content = await file_tool(
                         self.runtime, operation, args.model_dump(), self._cwd

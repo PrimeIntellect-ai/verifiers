@@ -10,7 +10,7 @@ from pydantic import PositiveInt
 import verifiers.v1 as vf
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
     CHAT_PROGRAM_SOURCE,
     launch_chat_program,
@@ -37,12 +37,10 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: vf.Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: vf.TaskData,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
 
@@ -56,10 +54,10 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
                     self.config,
                     ctx,
                     trace,
-                    runtime,
+                    env.harness,
                     endpoint,
                     secret,
-                    mcp_urls,
+                    env.mcp,
                     system_prompt,
                     copy_prompt(i),
                 )

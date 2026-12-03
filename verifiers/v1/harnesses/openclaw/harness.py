@@ -7,6 +7,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.runtimes import Runtime
@@ -15,7 +16,9 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
-GATE_SOURCE = (Path(__file__).parent / "gate.mjs").read_text()
+HERE = Path(__file__).resolve().parent
+GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
+GATE_SOURCE = (HERE / "gate.mjs").read_text()
 
 # OpenClaw exceeds the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
@@ -210,12 +213,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
         provider, _, model_id = ctx.model.partition("/")
@@ -227,12 +228,12 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "apiKey": "${OPENCLAW_INTERCEPT_KEY}",
             "request": {"allowPrivateNetwork": True},
         }
-        if not await self._in_catalog(runtime, ctx.model, state_dir):
+        if not await self._in_catalog(env.harness, ctx.model, state_dir):
             # Catalog models keep OpenClaw's defaults. Others need a declared model, and
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
-        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config = {
             "gateway": {
                 "mode": "local",
@@ -279,13 +280,13 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "mcp": {
                 "servers": {
                     name: {
-                        "url": url,
+                        "url": ep.url,
                         "headers": mcp_headers.get(name, {}),
                         "transport": "streamable-http",
                         "connectionTimeoutMs": 60_000,
                         "requestTimeoutMs": int(self.config.tool_timeout * 1000),
                     }
-                    for name, url in mcp_urls.items()
+                    for name, ep in env.mcp.items()
                 }
             },
         }
@@ -294,19 +295,19 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         if not self.config.use_bundled_skill:
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
-        gate_url = self._require_tool_gate(tool_interception_url)
         gate_dir = f"{state_dir}/execution-gate"
         gate_ready = f"{gate_dir}/ready"
         native = sorted(OpenClawRemoteTools.native_tools)
-        await runtime.write(
+        await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
+        await env.harness.write(
             f"{gate_dir}/index.mjs",
-            GATE_SOURCE.replace("__URL__", json.dumps(gate_url))
+            GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
             .replace("__SECRET__", json.dumps(secret))
             .replace("__NATIVE_TOOLS__", json.dumps(native))
             .replace("__READY__", json.dumps(gate_ready))
             .encode(),
         )
-        await runtime.write(
+        await env.harness.write(
             f"{gate_dir}/package.json",
             json.dumps(
                 {
@@ -316,7 +317,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 }
             ).encode(),
         )
-        await runtime.write(
+        await env.harness.write(
             f"{gate_dir}/openclaw.plugin.json",
             json.dumps(
                 {
@@ -333,15 +334,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "load": {"paths": [gate_dir]},
             "entries": {"execution-gate": {"enabled": True}},
         }
-        await runtime.write(config_path, json.dumps(config).encode())
-        mirror_to = (
-            runtime._execution_bridge.runtime
-            if runtime._execution_bridge is not None
-            else None
-        )
-        await self.install_skills(runtime, skills_dir, mirror_to=mirror_to)
+        await env.harness.write(config_path, json.dumps(config).encode())
+        await self.install_skills(env, skills_dir, mirror=True)
 
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "OPENCLAW_CONFIG_PATH": config_path,
             "OPENCLAW_STATE_DIR": state_dir,
@@ -356,9 +352,9 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=OPENCLAW_COMMAND,
             prompt=prompt,
-            mcp_urls={},
+            mcp={},
             system_prompt=system_prompt,
         )

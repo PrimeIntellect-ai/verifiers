@@ -10,6 +10,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.runtimes import Runtime
@@ -90,12 +91,10 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_text_prompt(data)
         state_dir = f"/tmp/vf-stirrup-{trace.id}"
@@ -104,20 +103,16 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         if system_prompt:
             # Not deleted on read so a restarted bridge still finds it.
             path = f"{state_dir}/system-prompt.txt"
-            await runtime.write(path, system_prompt.encode())
+            await env.harness.write(path, system_prompt.encode())
             system_prompt_args.append(f"--system-prompt-file={path}")
-        program = await self._prepare_runner(runtime)
-        bridge = runtime._execution_bridge
-        if bridge is None:
-            raise HarnessError("Stirrup requires an execution bridge")
-        cwd = bridge.runtime.info.workdir
-        created = await runtime.run(["mkdir", "-p", "--", cwd], {})
+        program = await self._prepare_runner(env.harness)
+        cwd = env.workspace.info.workdir
+        created = await env.harness.run(["mkdir", "-p", "--", cwd], {})
         if created.exit_code:
             raise HarnessError(
                 "could not prepare the Stirrup supervisor working directory"
             )
-        await self.install_skills(runtime, skills_dir, mirror_to=bridge.runtime)
-        gate_url = self._require_tool_gate(tool_interception_url)
+        await self.install_skills(env, skills_dir, mirror=True)
         return ACPConfig(
             env=self.config.resolved_env,
             cwd=cwd,
@@ -131,7 +126,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--skills-dir={skills_dir}",
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-                f"--tool-interception-url={gate_url}",
+                f"--tool-interception-url={env.gate_url}",
                 *system_prompt_args,
             ],
             prompt=prompt,

@@ -4,8 +4,7 @@ from typing import Literal
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.errors import HarnessError
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import stage_text
 from verifiers.v1.harnesses.utils.remote_runtime import (
     REMOTE_TOOL_CLIENT_SOURCE,
@@ -61,12 +60,10 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         if self.config.disabled_tools:
             raise ValueError("mini-swe-agent does not support disabling tools")
@@ -81,7 +78,7 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "litellm",
             "--task-file",
             await stage_text(
-                runtime, trace, "task.txt", prompt, env=self.config.resolved_env
+                env.harness, trace, "task.txt", prompt, env=self.config.resolved_env
             ),
             "--exit-immediately",
             "--yolo",
@@ -103,16 +100,15 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "-c",
             f"model.model_kwargs.api_key={secret}",
         ]
-        gate_url = self._require_tool_gate(tool_interception_url)
-        if runtime._execution_bridge is None:
-            raise HarnessError("mini-swe-agent requires an execution bridge")
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
-            "VF_REMOTE_TOOL_URL": gate_url,
+            "VF_REMOTE_TOOL_URL": env.gate_url,
             "VF_REMOTE_TOOL_SECRET": secret,
-            "VF_EXECUTION_CWD": runtime._execution_bridge.runtime.info.workdir,
+            "VF_EXECUTION_CWD": env.workspace.info.workdir,
         }
-        program = await runtime.prepare_uv_script(source, self.config.resolved_env)
-        return await runtime.run([*program, *args], env, program=current_program.get())
+        program = await env.harness.prepare_uv_script(source, self.config.resolved_env)
+        return await env.harness.run(
+            [*program, *args], process_env, program=current_program.get()
+        )

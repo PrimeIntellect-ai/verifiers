@@ -23,7 +23,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.relay import write_route
 from verifiers.v1.interception.tunnel import PrimeTunnel
-from verifiers.v1.mcp.auth import MCPURL
+from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.server import (
     STATE_ROUTE_PARAM,
     STATE_SIGNATURE_PARAM,
@@ -49,6 +49,7 @@ from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.mcp.toolset import Toolset
+    from verifiers.v1.runtimes.deployment import ExecutionConnection
     from verifiers.v1.session import MCPProxy
 
 logger = get_logger(__name__)
@@ -640,7 +641,7 @@ async def serve(
         placements=placements,
         restored=restored,
     ) as served:
-        yield MCPURL(served.url, served.mcp_secret)
+        yield MCPEndpoint(served.url, served.mcp_secret)
 
 
 @dataclass(frozen=True)
@@ -722,10 +723,10 @@ def _shared_url_for_rollout(
     visible_url: str,
     state_base: str | None,
     state_route: str,
-) -> str:
+) -> MCPEndpoint:
     """Attach signed state coordinates; the shared server keeps its bearer private."""
     if not state_base or not server.state_secret:
-        return MCPURL(visible_url, server.mcp_secret)
+        return MCPEndpoint(visible_url, server.mcp_secret)
     state_url = f"{state_base.rstrip('/')}/state"
     if server.runtime is not None:
         state_url = server.runtime.host_url(state_url)
@@ -736,7 +737,9 @@ def _shared_url_for_rollout(
     query[STATE_SIGNATURE_PARAM] = state_signature(
         server.state_secret, state_url, state_route
     )
-    return MCPURL(urlunsplit(parts._replace(query=urlencode(query))), server.mcp_secret)
+    return MCPEndpoint(
+        urlunsplit(parts._replace(query=urlencode(query))), server.mcp_secret
+    )
 
 
 @contextlib.asynccontextmanager
@@ -745,6 +748,7 @@ async def serve_tools(
     harness_runtime: Runtime,
     shared: dict[str, SharedToolServer] | None = None,
     *,
+    execution_bridge: ExecutionConnection | None = None,
     model_secret: str = "",
     state_secret: str = "",
     state_route: str = "",
@@ -756,8 +760,8 @@ async def serve_tools(
     placements: Mapping[str, Runtime] | None = None,
     restored: Mapping[str, tuple[str, str]] | None = None,
     restored_workspace_tools: Mapping[str, tuple[str, str]] | None = None,
-):
-    """Bring up a rollout's tool servers and yield `{name: url}` the harness reaches: the
+) -> AsyncIterator[dict[str, MCPEndpoint]]:
+    """Bring up a rollout's tool servers and yield `{name: endpoint}` the harness reaches: the
     task-scoped `toolsets` own their connections through `Toolset.serve`, and
     taskset-scoped `shared` servers, already running eval-level (see `serve_shared`),
     join under their per-rollout state tag.
@@ -768,22 +772,24 @@ async def serve_tools(
     the servers whose VMs continue a memory snapshot to `(url, mcp_secret)` they were first
     served with: they still run, so they only move to this rollout's state channel, and are
     served at their new VM's name."""
-    urls: dict[str, str] = {}
+    endpoints: dict[str, MCPEndpoint] = {}
     async with contextlib.AsyncExitStack() as stack:
         for name, server in (shared or {}).items():
             if server.external:
                 # Not ours: a pre-existing endpoint with no vf state channel. Pass the URL
                 # through bare — a state tag would be useless, and the per-rollout secret
                 # must not ride the query string to a third-party host.
-                urls[name] = harness_runtime.host_url(server.url)
+                endpoints[name] = MCPEndpoint(harness_runtime.host_url(server.url))
                 logger.debug("Using external tool server %s url=%s", name, server.url)
                 continue
             url = harness_runtime.host_url(server.url) if server.local else server.url
-            urls[name] = _shared_url_for_rollout(server, url, state_base, state_route)
+            endpoints[name] = _shared_url_for_rollout(
+                server, url, state_base, state_route
+            )
             logger.debug("Using shared tool server %s url=%s", name, server.url)
         for toolset in toolsets:
             name = toolset.server_name
-            if name in urls:
+            if name in endpoints:
                 raise ToolsetError(
                     f"tool server name '{name}' is declared both taskset-scoped (shared) "
                     f"and task-scoped — pick one scope, or give one a distinct TOOL_PREFIX"
@@ -791,7 +797,7 @@ async def serve_tools(
             if isinstance(toolset, WorkspaceToolset):
                 if restored_workspace_tools and name in restored_workspace_tools:
                     restored_url, restored_secret = restored_workspace_tools[name]
-                    urls[name] = MCPURL(
+                    endpoints[name] = MCPEndpoint(
                         restored_url, restored_secret, harness_local=True
                     )
                     continue
@@ -799,9 +805,17 @@ async def serve_tools(
                     raise ToolsetError(
                         "workspace tool servers require an authenticated execution endpoint"
                     )
+                if execution_bridge is None:
+                    raise ToolsetError(
+                        "workspace tool servers require a workspace execution connection"
+                    )
                 endpoint = f"{execution_base.rstrip('/')}/execution"
                 server = toolset.serve_workspace(
-                    harness_runtime, endpoint, model_secret, hosts=hosts
+                    harness_runtime,
+                    execution_bridge,
+                    endpoint,
+                    model_secret,
+                    hosts=hosts,
                 )
             else:
                 server = toolset.serve(
@@ -814,6 +828,6 @@ async def serve_tools(
                     placements=placements,
                     restored=restored,
                 )
-            urls[name] = await stack.enter_async_context(server)
+            endpoints[name] = await stack.enter_async_context(server)
             logger.debug("Connected tool server %s", name)
-        yield urls
+        yield endpoints

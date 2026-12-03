@@ -20,6 +20,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
     download_and_extract_tar_gz,
     ensure_installed,
@@ -258,16 +259,10 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             )
 
     async def setup(self, runtime: Runtime) -> None:
-        self._ensure_skills_dir(runtime)
-        if self.config.skills:
-            await self.install_skills(
-                runtime,
-                f"{self._skills_home()}/skills",
-                mirror_to=runtime._execution_bridge.runtime
-                if runtime._execution_bridge is not None
-                else None,
-            )
-        await self._install(runtime, self.config.resolved_env)
+        # When skills are configured, `setup_execution` stages them first (using
+        # the workspace runtime) and then runs `_install` so RLM picks them up.
+        if not self.config.skills:
+            await self._install(runtime, self.config.resolved_env)
         await super().setup(runtime)
 
     async def _install(self, runtime: Runtime, install_env: dict[str, str]) -> None:
@@ -346,6 +341,14 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         # connection; keeping the listener apart from that session lets detached
         # jobs survive until grading on every runtime.
         self._ensure_skills_dir(runtime)
+        if self.config.skills:
+            await self._install_skills_between(
+                runtime,
+                connection.runtime,
+                f"{self._skills_home()}/skills",
+                mirror=True,
+            )
+            await self._install(runtime, self.config.resolved_env)
         target_root = connection.runtime.with_user(None)
         skill_packages = self._python_skill_packages()
         digest = self._worker_cache_id(skill_packages)
@@ -531,33 +534,27 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
         rlm_home = self._home(trace)
-        result = await runtime.run(["mkdir", "-p", f"{rlm_home}/sessions"], {})
+        result = await env.harness.run(["mkdir", "-p", f"{rlm_home}/sessions"], {})
         if result.exit_code:
             raise RuntimeError(
                 "cannot prepare RLM session directory - "
                 + (clip(result.stderr or result.stdout) or "unknown error")
             )
-        if runtime._execution_bridge is None:
-            raise RuntimeError("RLM requires an execution bridge")
-        workspace = runtime._execution_bridge.runtime
-        gate_url = self._require_tool_gate(tool_interception_url)
         root = endpoint.removesuffix("/v1").rstrip("/")
         worker_command = await prepare_remote_bridge(
-            runtime,
+            env.harness,
             f"{root}/execution",
             secret,
             "rlm",
             protocol="rlm",
-            tool_url=gate_url,
+            tool_url=env.gate_url,
         )
         return ACPConfig(
             env={**self.config.resolved_env, "RLM_HOME": rlm_home},
@@ -567,12 +564,12 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             session_meta=self._runtime_metadata(
                 ctx,
                 trace,
-                runtime,
+                env.harness,
                 endpoint,
                 secret,
                 system_prompt,
                 worker_command,
-                workspace,
+                env.workspace,
             ),
         )
 

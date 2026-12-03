@@ -38,8 +38,8 @@ print(json.dumps(reachable))
 
 
 class IdleHarness(vf.Harness):
-    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
-        return await runtime.run(["true"], {})
+    async def launch(self, ctx, trace, env, endpoint, secret, data):
+        return await env.harness.run(["true"], {})
 
 
 class ProbeTask(vf.Task):

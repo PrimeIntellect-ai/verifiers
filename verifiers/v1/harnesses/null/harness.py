@@ -2,7 +2,7 @@ from typing import Literal
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
     CHAT_PROGRAM_SOURCE,
     CompactionConfig,
@@ -38,18 +38,15 @@ class NullHarness(Harness[NullHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
-        gate_url = self._require_tool_gate(tool_interception_url)
         system_prompt, prompt = self.resolve_prompt(data)
         args = [
             *compaction_args(self.config.compaction),
-            f"--tool-interception-url={gate_url}",
+            f"--tool-interception-url={env.gate_url}",
         ]
         # Null has no local execution tools. Allowed MCP calls must reach their
         # separate server after the gate; they cannot produce a workspace result.
@@ -58,10 +55,10 @@ class NullHarness(Harness[NullHarnessConfig]):
             self.config,
             ctx,
             trace,
-            runtime,
+            env.harness,
             endpoint,
             secret,
-            mcp_urls,
+            env.mcp,
             system_prompt,
             prompt,
             extra_args=args,

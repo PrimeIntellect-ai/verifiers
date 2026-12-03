@@ -7,6 +7,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.remote import native_tool_names
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
@@ -109,12 +110,10 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError("Hermes Agent ACP does not support disabling tools")
@@ -140,7 +139,7 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             provider["transport"] = self.config.dialect
         elif ctx.client.type == "eval":
             provider["transport"] = "${HERMES_INTERCEPT_TRANSPORT}"
-        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config = {
             "model": model,
             # The ACP client already approves tool requests. Avoid routing Hermes'
@@ -156,30 +155,29 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             "mcp_discovery_timeout": self.config.tool_timeout,
             "mcp_servers": {
                 name: {
-                    "url": url,
+                    "url": ep.url,
                     "headers": mcp_headers.get(name, {}),
                     "timeout": self.config.tool_timeout,
                 }
-                for name, url in mcp_urls.items()
+                for name, ep in env.mcp.items()
             },
         }
-        await runtime.write(f"{home}/config.yaml", json.dumps(config).encode())
+        await env.harness.write(f"{home}/config.yaml", json.dumps(config).encode())
         if not self.config.use_bundled_skill:
-            await runtime.write(f"{home}/.no-bundled-skills", b"")
-        await self.install_skills(runtime, f"{home}/skills")
+            await env.harness.write(f"{home}/.no-bundled-skills", b"")
+        await self.install_skills(env, f"{home}/skills")
 
-        gate_url = self._require_tool_gate(tool_interception_url)
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "HERMES_HOME": home,
             "HERMES_INFERENCE_MODEL": ctx.model,
-            "VF_TOOL_GATE_URL": gate_url,
+            "VF_TOOL_GATE_URL": env.gate_url,
             "VF_TOOL_GATE_SECRET": secret,
             "VF_NATIVE_TOOLS": json.dumps(sorted(native_tool_names("hermes_agent"))),
         }
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=[
                 f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
                 "-P",  # Keep task files from shadowing installed Hermes modules.
@@ -188,5 +186,5 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             ],
             prompt=prompt,
             system_prompt=system_prompt,
-            mcp_urls={},
+            mcp={},
         )
