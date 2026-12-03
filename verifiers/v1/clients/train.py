@@ -3,7 +3,6 @@
 import asyncio
 import json
 import threading
-import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -262,11 +261,9 @@ class ElasticRendererPool:
     loops and clients, so the shared state lives on the type — and needs no `start`/`stop`:
     a renderer is pure memory."""
 
-    _locks: ClassVar[
-        weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, asyncio.Lock]]
-    ] = weakref.WeakKeyDictionary()
+    _locks: ClassVar[dict[asyncio.AbstractEventLoop, dict[tuple, asyncio.Lock]]] = {}
     """Per-loop, per-key single-flight lock for `grow`: an asyncio lock binds to one loop,
-    while renderers outlive loops."""
+    while renderers outlive loops. Closed loops are evicted on miss."""
 
     def __init__(
         self,
@@ -297,7 +294,9 @@ class ElasticRendererPool:
         loop = asyncio.get_running_loop()
         locks = self._locks.get(loop)
         if locks is None:
-            locks = self._locks[loop] = {}
+            for stale in [k for k in list(self._locks) if k.is_closed()]:
+                self._locks.pop(stale, None)
+            locks = self._locks.setdefault(loop, {})
         lock = locks.get(self.key)
         if lock is None:
             lock = locks[self.key] = asyncio.Lock()
