@@ -372,6 +372,70 @@ def test_gemini_interactions_request_response_and_stream():
         streamed.usage.reasoning_tokens,
     ) == (60, 40, 40, 25)
 
+    # Regression checks: preserve full dict function_result, handle unhashable `type`,
+    # keep interleaved text/media order in SSE, and omit `thinking_level` for `none`.
+    extra_body = {
+        "model": "gemini-3.8-flash",
+        "input": [
+            {
+                "type": "function_result",
+                "call_id": "fc_extra",
+                "name": "tool",
+                "result": {"content": ["a"], "status": "ok", "retry": False},
+            },
+            {
+                "type": "function_result",
+                "call_id": "fc_unhashable",
+                "name": "tool",
+                "result": {"type": ["list", "value"], "ok": True},
+            },
+        ],
+    }
+    extra_parsed = dialect.parse_request(extra_body)
+    assert extra_parsed.messages == [
+        ToolMessage(
+            tool_call_id="fc_extra",
+            name="tool",
+            content='{"content": ["a"], "status": "ok", "retry": false}',
+        ),
+        ToolMessage(
+            tool_call_id="fc_unhashable",
+            name="tool",
+            content='{"type": ["list", "value"], "ok": true}',
+        ),
+    ]
+    _, extra_paths = dialect.mediate_external_capabilities(
+        extra_body, NetworkPolicyConfig(allow=[])
+    )
+    assert extra_paths == []
+
+    interleaved = dialect.stream_parser()
+    for chunk in [
+        b'event: interaction.created\ndata: {"event_type":"interaction.created","interaction":{"id":"int_m","model":"gemini-3.8-flash","status":"in_progress"}}\n\n',
+        b'event: step.start\ndata: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"before "}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"image"}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"image","mime_type":"image/png","data":"AA=="}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"after"}}\n\n',
+        b'event: step.stop\ndata: {"event_type":"step.stop","index":0}\n\n',
+        b'event: interaction.completed\ndata: {"event_type":"interaction.completed","interaction":{"id":"int_m","status":"completed"}}\n\n',
+    ]:
+        interleaved.feed(chunk)
+    interleaved_resp = interleaved.finish()
+    assert interleaved_resp.raw is not None
+    assert interleaved_resp.raw["steps"][0]["content"] == [
+        {"type": "text", "text": "before image"},
+        {"type": "image", "mime_type": "image/png", "data": "AA=="},
+        {"type": "text", "text": "after"},
+    ]
+
+    no_thinking = dialect.apply_overrides(
+        {"generation_config": {"thinking_level": "high"}},
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="none"),
+    )
+    assert "thinking_level" not in (no_thinking.get("generation_config") or {})
+
     # Error events fail the stream with the mapped status.
     failing = dialect.stream_parser()
     with pytest.raises(ProviderError) as raised:
@@ -647,6 +711,95 @@ def test_gemini_generate_content_request_response_and_stream():
         streamed.usage.completion_tokens,
         streamed.usage.reasoning_tokens,
     ) == (70, 30, 40, 25)
+
+    # Regression checks: explicit functionResponse id consumes its pending call id,
+    # distinct thoughtSignatures stay separate during streaming, prompt-blocked streams
+    # fail instead of committing empty replies, and reasoning_effort="none" omits thinkingLevel.
+    mixed_ids = dialect.parse_request(
+        {
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c1", "name": "f", "args": {}}},
+                        {"functionCall": {"id": "c2", "name": "f", "args": {}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "id": "c1",
+                                "name": "f",
+                                "response": {"output": "r1"},
+                            }
+                        },
+                        {
+                            "functionResponse": {
+                                "name": "f",
+                                "response": {"output": "r2"},
+                            }
+                        },
+                    ],
+                },
+            ]
+        }
+    )
+    assert [m.tool_call_id for m in mixed_ids.messages[1:]] == ["c1", "c2"]
+
+    sig_parser = dialect.stream_parser()
+    for chunk in [
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "A", "thoughtSignature": "sig-a"}],
+                        }
+                    }
+                ]
+            }
+        ),
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "B", "thoughtSignature": "sig-b"}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        ),
+    ]:
+        sig_parser.feed(chunk)
+    sig_resp = sig_parser.finish()
+    assert sig_resp.raw is not None
+    assert sig_resp.raw["candidates"][0]["content"]["parts"] == [
+        {"text": "A", "thoughtSignature": "sig-a"},
+        {"text": "B", "thoughtSignature": "sig-b"},
+    ]
+    assert sig_resp.message.provider_state == [
+        {"thoughtSignature": "sig-a"},
+        {"thoughtSignature": "sig-b"},
+    ]
+
+    blocked_parser = dialect.stream_parser()
+    blocked_parser.feed(sse({"promptFeedback": {"blockReason": "SAFETY"}}))
+    with pytest.raises(ProviderError, match="SAFETY") as blocked_err:
+        blocked_parser.finish()
+    assert blocked_err.value.status_code == 400
+
+    no_thinking = dialect.apply_overrides(
+        {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}},
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="none"),
+    )
+    assert "thinkingConfig" not in (no_thinking.get("generationConfig") or {})
 
     # Error SSE chunk fails with mapped status.
     failing = dialect.stream_parser()

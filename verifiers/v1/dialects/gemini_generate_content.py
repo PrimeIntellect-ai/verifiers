@@ -371,8 +371,13 @@ def parse_messages(body: dict[str, Any]) -> Messages:
             if isinstance(fn_resp, dict):
                 name = fn_resp.get("name")
                 call_id = fn_resp.get("id")
-                if not call_id and isinstance(name, str) and pending_ids.get(name):
-                    call_id = pending_ids[name].pop(0)
+                if isinstance(name, str) and pending_ids.get(name):
+                    if call_id:
+                        call_id_str = str(call_id)
+                        if call_id_str in pending_ids[name]:
+                            pending_ids[name].remove(call_id_str)
+                    else:
+                        call_id = pending_ids[name].pop(0)
                 prompt.append(
                     ToolMessage(
                         tool_call_id=str(call_id or ""),
@@ -499,6 +504,7 @@ class GeminiGenerateContentStreamParser(StreamParser):
     """Incrementally assemble `streamGenerateContent?alt=sse` response chunks."""
 
     parts: list[dict[str, Any]] = field(default_factory=list)
+    saw_candidate: bool = False
     finish_reason: str | None = None
     prompt_feedback: dict[str, Any] | None = None
     usage_metadata: dict[str, Any] | None = None
@@ -530,6 +536,7 @@ class GeminiGenerateContentStreamParser(StreamParser):
         candidates = chunk.get("candidates") or []
         if not candidates:
             return
+        self.saw_candidate = True
         candidate = candidates[0]
         if finish := candidate.get("finishReason"):
             self.finish_reason = str(finish)
@@ -555,20 +562,27 @@ class GeminiGenerateContentStreamParser(StreamParser):
             and "functionCall" not in part
         ):
             prev = self.parts[-1]
-            prev["text"] = f"{prev.get('text', '')}{part.get('text', '')}"
-            if sig := _get(part, "thoughtSignature", "thought_signature"):
-                prev["thoughtSignature"] = sig
-            return
+            prev_sig = _get(prev, "thoughtSignature", "thought_signature")
+            part_sig = _get(part, "thoughtSignature", "thought_signature")
+            if prev_sig is None or part_sig is None or prev_sig == part_sig:
+                prev["text"] = f"{prev.get('text', '')}{part.get('text', '')}"
+                if part_sig is not None:
+                    prev["thoughtSignature"] = part_sig
+                return
         self.parts.append(dict(part))
 
     def finish(self) -> Response:
-        candidate: dict[str, Any] = {
-            **self.candidate_extra,
-            "content": {"role": "model", "parts": self.parts},
-        }
-        if self.finish_reason is not None:
-            candidate["finishReason"] = self.finish_reason
-        raw: dict[str, Any] = {"candidates": [candidate]}
+        if self.saw_candidate:
+            candidate: dict[str, Any] = {
+                **self.candidate_extra,
+                "content": {"role": "model", "parts": self.parts},
+            }
+            if self.finish_reason is not None:
+                candidate["finishReason"] = self.finish_reason
+            candidates: list[dict[str, Any]] = [candidate]
+        else:
+            candidates = []
+        raw: dict[str, Any] = {"candidates": candidates}
         if self.prompt_feedback is not None:
             raw["promptFeedback"] = self.prompt_feedback
         if self.usage_metadata is not None:
@@ -954,7 +968,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             thinking.pop("thinking_level", None)
         if isinstance(sampling_thinking, dict):
             thinking.update(sampling_thinking)
-        if reasoning_effort is not None:
+        if reasoning_effort is not None and reasoning_effort.lower() != "none":
             thinking["thinkingLevel"] = reasoning_effort.upper()
         if thinking:
             gen_config.pop("thinking_config", None)

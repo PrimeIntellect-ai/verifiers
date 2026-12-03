@@ -154,6 +154,14 @@ class GeminiInteraction(BaseModel):
     errors: list[dict[str, Any]] | None = None
 
 
+def _is_content_block(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(kind := value.get("type"), str)
+        and kind in _CONTENT_TYPES
+    )
+
+
 def parse_content(content: object) -> str | list[ContentPart]:
     """Interactions content (string, single Content dict, or list of Content dicts) ->
     typed content parts."""
@@ -162,7 +170,7 @@ def parse_content(content: object) -> str | list[ContentPart]:
     if isinstance(content, str):
         return content
     if isinstance(content, dict):
-        if content.get("type") in _CONTENT_TYPES:
+        if _is_content_block(content):
             blocks: list[dict] = [content]
         else:
             return json.dumps(content)
@@ -244,7 +252,11 @@ def _append_interactions_notice(steps: list, *, blocked_urls: list[str]) -> list
 
 class GeminiInteractionsRequestFilter(RequestFilter):
     def tool(self, value, path: str) -> dict | None:
-        if isinstance(value, dict) and value.get("type") in _CLIENT_TOOL_TYPES:
+        if (
+            isinstance(value, dict)
+            and isinstance(kind := value.get("type"), str)
+            and kind in _CLIENT_TOOL_TYPES
+        ):
             return value
         self.capabilities.append(f"{path}.type")
         return None
@@ -270,7 +282,7 @@ class GeminiInteractionsRequestFilter(RequestFilter):
             result = value.get("result")
             if isinstance(result, list):
                 return self.blocked(result, f"{path}.result")
-            if isinstance(result, dict) and result.get("type") in _CONTENT_TYPES:
+            if _is_content_block(result):
                 return self.blocked(result, f"{path}.result")
             return None
         return f"{path}.type"
@@ -340,7 +352,11 @@ def _is_step_list(items: list) -> bool:
     return any(
         isinstance(item, dict)
         and (
-            item.get("type") in (_SAFE_STEP_TYPES | _MODEL_STEP_TYPES) or "role" in item
+            (
+                isinstance(kind := item.get("type"), str)
+                and kind in (_SAFE_STEP_TYPES | _MODEL_STEP_TYPES)
+            )
+            or "role" in item
         )
         for item in items
     )
@@ -364,6 +380,8 @@ def _step_from_turn_or_step(item: dict) -> list[dict]:
 
 def _is_model_step(step: dict) -> bool:
     kind = step.get("type")
+    if not isinstance(kind, str):
+        return False
     if kind in ("user_input", "function_result"):
         return False
     return kind in _MODEL_STEP_TYPES or kind not in _CONTENT_TYPES
@@ -381,7 +399,7 @@ def parse_messages(body: dict) -> Messages:
         prompt.append(UserMessage(content=raw_input))
         return prompt
     if isinstance(raw_input, dict):
-        if raw_input.get("type") in _CONTENT_TYPES:
+        if _is_content_block(raw_input):
             prompt.append(UserMessage(content=parse_content(raw_input)))
             return prompt
         items = [raw_input]
@@ -406,8 +424,6 @@ def parse_messages(body: dict) -> Messages:
                 run = []
             if step.get("type") == "function_result":
                 result = step.get("result")
-                if isinstance(result, dict) and isinstance(result.get("content"), list):
-                    result = result["content"]
                 prompt.append(
                     ToolMessage(
                         tool_call_id=step.get("call_id", ""),
@@ -486,9 +502,20 @@ class GeminiInteractionsStreamParser(StreamParser):
 
     interaction: dict[str, Any] = field(default_factory=dict)
     steps: dict[int, dict[str, Any]] = field(default_factory=dict)
-    text_parts: dict[int, list[str]] = field(default_factory=dict)
+    # Ordered content blocks for `model_output` steps: each entry is either a list of
+    # text fragments (joined on finish) or a non-text content dict (image/audio/document).
+    content_blocks: dict[int, list[list[str] | dict[str, Any]]] = field(
+        default_factory=dict
+    )
     thought_parts: dict[int, list[str]] = field(default_factory=dict)
     arg_parts: dict[int, list[str]] = field(default_factory=dict)
+
+    def _append_text(self, index: int, text: str) -> None:
+        blocks = self.content_blocks.setdefault(index, [])
+        if blocks and isinstance(blocks[-1], list):
+            blocks[-1].append(text)
+        else:
+            blocks.append([text])
 
     def feed(self, raw: bytes) -> None:
         event = parse_sse_event(raw)
@@ -516,13 +543,14 @@ class GeminiInteractionsStreamParser(StreamParser):
             step = dict(event.get("step") or {})
             self.steps[index] = step
             if step.get("type") == "model_output":
-                initial = [
-                    p.get("text", "")
-                    for p in step.get("content") or []
-                    if isinstance(p, dict) and p.get("type") == "text"
-                ]
-                if initial:
-                    self.text_parts[index] = initial
+                self.content_blocks.pop(index, None)
+                for part in step.get("content") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        self._append_text(index, str(part.get("text", "")))
+                    else:
+                        self.content_blocks.setdefault(index, []).append(dict(part))
             elif step.get("type") == "thought":
                 initial = [
                     p.get("text", "")
@@ -537,7 +565,7 @@ class GeminiInteractionsStreamParser(StreamParser):
             delta_type = delta.get("type")
             step = self.steps.setdefault(index, {})
             if delta_type == "text":
-                self.text_parts.setdefault(index, []).append(delta.get("text", ""))
+                self._append_text(index, str(delta.get("text", "")))
             elif delta_type == "thought_summary":
                 content = delta.get("content")
                 text = (
@@ -553,9 +581,7 @@ class GeminiInteractionsStreamParser(StreamParser):
             elif delta_type == "arguments_delta":
                 self.arg_parts.setdefault(index, []).append(delta.get("arguments", ""))
             elif delta_type in ("image", "audio", "document"):
-                content = list(step.get("content") or [])
-                content.append(dict(delta))
-                step["content"] = content
+                self.content_blocks.setdefault(index, []).append(dict(delta))
             elif isinstance(delta_type, str) and delta_type != "text_annotation_delta":
                 for key, value in delta.items():
                     if key != "type" and value is not None:
@@ -577,15 +603,12 @@ class GeminiInteractionsStreamParser(StreamParser):
         for index in sorted(self.steps):
             step = dict(self.steps[index])
             kind = step.get("type")
-            if index in self.text_parts:
-                other = [
-                    p
-                    for p in step.get("content") or []
-                    if not (isinstance(p, dict) and p.get("type") == "text")
-                ]
+            if index in self.content_blocks:
                 step["content"] = [
-                    {"type": "text", "text": "".join(self.text_parts[index])},
-                    *other,
+                    {"type": "text", "text": "".join(block)}
+                    if isinstance(block, list)
+                    else block
+                    for block in self.content_blocks[index]
                 ]
             if index in self.thought_parts:
                 step["summary"] = [
@@ -747,7 +770,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         elif isinstance(steps, dict):
             steps = (
                 [{"type": "user_input", "content": [steps]}]
-                if steps.get("type") in _CONTENT_TYPES
+                if _is_content_block(steps)
                 else [steps]
             )
         elif isinstance(steps, list) and steps and not _is_step_list(steps):
@@ -819,7 +842,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             replacement = content_to_wire(rewritten[0].content)
             body["input"] = replacement
             return
-        if isinstance(raw_input, dict) and raw_input.get("type") in _CONTENT_TYPES:
+        if _is_content_block(raw_input):
             body["input"] = content_to_wire(rewritten[0].content)
             return
         if isinstance(raw_input, list) and not _is_step_list(raw_input):
@@ -945,7 +968,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             gen_config["top_p"] = top_p
         if max_tokens is not None:
             gen_config["max_output_tokens"] = max_tokens
-        if reasoning_effort is not None:
+        if reasoning_effort is not None and reasoning_effort.lower() != "none":
             gen_config["thinking_level"] = reasoning_effort
 
         overrides: dict[str, Any] = {"model": model}
