@@ -9,7 +9,6 @@ import shutil
 import signal
 import stat
 import tempfile
-import weakref
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import ClassVar
@@ -82,13 +81,9 @@ class SubprocessProcess(RuntimeProcess):
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.
 _UV_INTERPRETERS: dict[str, str] = {}
-_UV_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
-] = weakref.WeakKeyDictionary()
+_UV_LOCKS: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = {}
 _UV_READY: set[str] = set()
-_UV_BOOTSTRAP_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, asyncio.Lock
-] = weakref.WeakKeyDictionary()
+_UV_BOOTSTRAP_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
 
 class SubprocessBackend(RuntimeBackend):
