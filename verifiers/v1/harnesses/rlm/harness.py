@@ -1,7 +1,6 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
-import re
 import secrets
 import shlex
 from pathlib import Path
@@ -44,21 +43,72 @@ RLM_CACHE_DIR = "/var/tmp/vf-rlm"
 EXECUTOR_DIR = "/var/tmp/agent-tools/rlm-worker-{digest}"
 WORKER_PYTHON_VERSION = "3.14"
 RLM_STATE_DIR = "/tmp/vf-rlm-state"
+_RLM_PRECOMPILE_MODULES = (
+    "rlm",
+    "openai",
+    "mcp",
+    "pydantic",
+    "yaml",
+    "httpx",
+    "httpcore",
+    "anyio",
+    "IPython",
+    "ipykernel",
+    "jupyter_client",
+    "jupyter_core",
+    "tornado",
+    "traitlets",
+    "zmq",
+    "nest_asyncio",
+)
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
+
+_WORKER_EXECUTION_SHIM = r"""
+import os, runpy, sys
+
+_venv_bin = os.path.dirname(os.path.abspath(sys.executable))
+_path = os.environ.get("PATH", "")
+if _venv_bin not in _path.split(os.pathsep):
+    os.environ["PATH"] = f"{_path}{os.pathsep}{_venv_bin}" if _path else _venv_bin
+os.environ.setdefault("VIRTUAL_ENV", os.path.dirname(_venv_bin))
+sys.argv = ["rlm.execution", *sys.argv[1:]]
+runpy.run_module("rlm.execution", run_name="__main__")
+"""
 
 _WORKER_CONNECTION = r"""
 import contextlib
 import os
+import re
 import socket
 import sys
 import threading
+import time
 
 from rlm.config import TcpExecutionConfig
 from rlm.execution_transport import TcpTransport
 
+def _read_port(arg):
+    if arg.isdigit():
+        return int(arg)
+    deadline = time.monotonic() + 60.0
+    pattern = re.compile(r"^listening on \S+:(\d+)$", re.MULTILINE)
+    while time.monotonic() < deadline:
+        try:
+            with open(arg, "r", errors="replace") as fh:
+                output = fh.read()
+        except OSError:
+            output = ""
+        match = pattern.search(output)
+        if match:
+            return int(match.group(1))
+        if "vf-exec: worker exited" in output:
+            raise RuntimeError(f"rlm execution listener exited: {output[-2000:]}")
+        time.sleep(0.05)
+    raise TimeoutError(f"rlm execution listener did not start: {output[-2000:]}")
+
 transport = TcpTransport(TcpExecutionConfig(
-    host="127.0.0.1", port=int(sys.argv[1]),
+    host="127.0.0.1", port=_read_port(sys.argv[1]),
     token=os.environ.pop("RLM_EXECUTION_TOKEN"),
 ))
 transport.connect()
@@ -318,30 +368,37 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             cache_id=f"rlm:{digest}",
             python_version=WORKER_PYTHON_VERSION,
             prepare_requirements=prepare_requirements,
+            precompile=_RLM_PRECOMPILE_MODULES,
+            include_uv=True,
             label="rlm",
         )
         token = secrets.token_urlsafe(32)
         home = self._skills_home()
-        port = await connection.serve(
+        # Start the listener in the background without blocking setup_execution on
+        # its import/bind time; _WORKER_CONNECTION reads the announced port locally.
+        log = await connection.start_background(
             connection.runtime,
             [
                 python,
-                "-m",
-                "rlm.execution",
+                "-c",
+                _WORKER_EXECUTION_SHIM,
                 "--listen",
                 "127.0.0.1",
                 "--port",
                 "0",
             ],
-            {"RLM_EXECUTION_TOKEN": token, **({"RLM_HOME": home} if home else {})},
-            re.compile(r"^listening on \S+:(\d+)$", re.MULTILINE),
+            {
+                "RLM_EXECUTION_TOKEN": token,
+                "VIRTUAL_ENV": f"{directory}/venv",
+                **({"RLM_HOME": home} if home else {}),
+            },
             # A session that closes stops what is still attached to its kernel; a
             # daemon the agent started outlives the harness.
             keep_detached=True,
         )
         connection.register(
             "rlm",
-            [python, "-u", "-c", _WORKER_CONNECTION, str(port)],
+            [python, "-u", "-c", _WORKER_CONNECTION, log],
             {"RLM_EXECUTION_TOKEN": token},
         )
 

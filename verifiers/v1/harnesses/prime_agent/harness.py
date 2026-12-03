@@ -59,12 +59,19 @@ _KERNEL_EXTRA_PACKAGES = (
     "pillow",
 )
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
+_PRIME_AGENT_PRECOMPILE_MODULES = ("rlm", "dill", "tyro", "edit")
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
 KEY_VAR = "PRIME_AGENT_INTERCEPT_KEY"
 ENV_AGENT_DIR = "PRIME_AGENT_CODING_AGENT_DIR"
 
 _SPLIT_KERNEL_SHIM = r"""
-import rlm, rlm.mcp as _mcp, rlm.repl as _repl
+import os, sys, rlm, rlm.mcp as _mcp, rlm.repl as _repl
+
+_venv_bin = os.path.dirname(os.path.abspath(sys.executable))
+_path = os.environ.get("PATH", "")
+if _venv_bin not in _path.split(os.pathsep):
+    os.environ["PATH"] = f"{_path}{os.pathsep}{_venv_bin}" if _path else _venv_bin
+os.environ.setdefault("VIRTUAL_ENV", os.path.dirname(_venv_bin))
 
 _mcp.list_tools = lambda server: rlm.host_request("mcp.tools", {"server": server})
 _mcp.call_tool = lambda server, tool, arguments=None: rlm.host_request(
@@ -241,6 +248,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             cache_id=f"prime-agent:{self.config.commit}:{PRIME_AGENT_VERSION}",
             python_version=WORKER_PYTHON_VERSION,
             prepare_requirements=prepare_requirements,
+            precompile=_PRIME_AGENT_PRECOMPILE_MODULES,
+            include_uv=True,
             label="prime-agent",
         )
         connection.register(
@@ -253,7 +262,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 "-c",
                 _SPLIT_KERNEL_SHIM,
             ],
-            {},
+            {"VIRTUAL_ENV": f"{directory}/venv"},
         )
 
     async def setup(self, runtime: Runtime) -> None:

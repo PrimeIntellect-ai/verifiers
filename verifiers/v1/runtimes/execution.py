@@ -498,6 +498,24 @@ class ExecutionConnection:
             return {"exit_code": await worker.process.wait()}
         raise HarnessError(f"unknown split execution operation {operation!r}")
 
+    async def start_background(
+        self,
+        runtime: Runtime,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        keep_detached: bool = False,
+    ) -> str:
+        """Start `argv` in the worker sandbox in the background and return its log path."""
+        marker = self._workers.mark(runtime, keep_detached=keep_detached)
+        log = runtime.temp_path(f"vf-exec-{marker[_MARK]}.log")
+        await runtime.run_background(
+            ["sh", "-c", _WRAPPER, "sh", *argv],
+            {**env, **marker},
+            log,
+        )
+        return log
+
     async def serve(
         self,
         runtime: Runtime,
@@ -508,12 +526,8 @@ class ExecutionConnection:
         keep_detached: bool = False,
     ) -> int:
         """Start `argv` in the worker sandbox and return the port it announces."""
-        marker = self._workers.mark(runtime, keep_detached=keep_detached)
-        log = runtime.temp_path(f"vf-exec-{marker[_MARK]}.log")
-        await runtime.run_background(
-            ["sh", "-c", _WRAPPER, "sh", *argv],
-            {**env, **marker},
-            log,
+        log = await self.start_background(
+            runtime, argv, env, keep_detached=keep_detached
         )
         output = ""
         with contextlib.suppress(TimeoutError):
