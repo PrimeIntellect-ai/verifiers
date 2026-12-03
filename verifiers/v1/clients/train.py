@@ -3,7 +3,6 @@
 import asyncio
 import json
 import threading
-import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -244,15 +243,17 @@ class RendererSlot:
     renderer: Renderer
     load: int = 0
     _thread_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    _locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = field(
-        default_factory=weakref.WeakKeyDictionary, repr=False
+    _locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=dict, repr=False
     )
 
     async def run(self, fn: Callable[[], T]) -> T:
         loop = asyncio.get_running_loop()
         lock = self._locks.get(loop)
         if lock is None:
-            lock = self._locks[loop] = asyncio.Lock()
+            for stale in [k for k in list(self._locks) if k.is_closed()]:
+                self._locks.pop(stale, None)
+            lock = self._locks.setdefault(loop, asyncio.Lock())
 
         def locked() -> T:
             with self._thread_lock:
