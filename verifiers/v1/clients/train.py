@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from verifiers.v1.types import (
     Usage,
     WeightVersionSpan,
 )
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger, isolated
 
 logger = get_logger(__name__)
@@ -235,19 +237,31 @@ def _has_multimodal_content(messages) -> bool:
 @dataclass
 class RendererSlot:
     """One renderer and the rollouts currently holding it. Encoding mutates a fast
-    tokenizer's state, so `run` serializes encode-side work (render, bridge) on a thread;
-    decode-side work is a pure read and needs neither the lock nor the hop."""
+    tokenizer's state, so `run` serializes encode-side work (render, bridge) before
+    entering the worker thread so waiters do not park executor threads; decode-side
+    work is a pure read and needs neither the lock nor the hop."""
 
     renderer: Renderer
     load: int = 0
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    _thread_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=weakref.WeakKeyDictionary, repr=False
+    )
 
     async def run(self, fn: Callable[[], T]) -> T:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = self._locks[loop] = asyncio.Lock()
+
         def locked() -> T:
-            with self.lock:
+            with self._thread_lock:
                 return fn()
 
-        return await asyncio.to_thread(locked)
+        async with lock:
+            # Wait for the worker thread before releasing `lock`: cancelling `to_thread`
+            # does not stop the running thread, which is still mutating the tokenizer.
+            return await run_shielded(asyncio.to_thread(locked))
 
 
 class ElasticRendererPool:
