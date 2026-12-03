@@ -357,6 +357,7 @@ class Interaction:
         self._run = run
         self._gate = gate
         self._on_diverged = on_diverged
+        self._diverged = False
         self._over = False  # a terminated segment was already delivered
         self._started = False  # a segment has run (the exchange is under way)
         self._replay_segments: list[dict[str, Any]] = (
@@ -729,6 +730,7 @@ class Interaction:
             f"interaction segment {self._replay_index} got another user message than "
             "at the save"
         )
+        self._diverged = True
         if self._on_diverged is not None:
             self._on_diverged(reason)
         raise ReplayDiverged(reason)
@@ -1462,6 +1464,7 @@ class Agent:
                         trace.errors = history + trace.errors
                     if (
                         on_lost is not None
+                        and not interaction._diverged
                         and offered is not None
                         and not trace.ok
                         and run.restored_turns is not None

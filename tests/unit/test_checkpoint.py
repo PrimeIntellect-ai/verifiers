@@ -1528,6 +1528,25 @@ def test_acp_idle_memory_state_and_reattach():
     assert restored._attached is None
 
 
+async def test_save_skipped_after_the_caller_steers_an_interaction():
+    """A replay repeats only the caller's turns: once it steers a running segment, the
+    interaction takes no new snapshot, which would send the steer to the box again."""
+    run, backend, _ = make_rollout(running=True)
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+
+    async def steer(message, *, message_id=None):
+        return {"outcome": "injected"}
+
+    run._harness_session.steer = steer  # type: ignore[union-attr]
+    backend.durable.set()
+    assert await run.steer("faster") == {"outcome": "injected"}
+    assert await run.save() is None
+    assert run.save_skipped == "its caller steered a segment, which no replay repeats"
+    assert backend.taken == 0
+
+
 async def test_save_skipped_while_interaction_is_replaying():
     """A restored interaction refuses snapshots until replay finishes so a concurrent
     `save_all` cannot pair the restored box with partially replayed host segments."""

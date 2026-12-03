@@ -759,3 +759,25 @@ def test_a_saved_call_of_another_calls_scoring_keeps_its_key():
     key, saved = calls.start("judge", task("judge"), ("solver", 0))
     assert key == ("judge", 0) and saved is not None
     assert calls.start("judge", task("next"), None)[0] == ("judge", 2)
+
+
+def test_a_saved_call_continues_only_a_call_of_its_kind():
+    calls = EpisodeCalls()
+    key, _ = calls.start("user", task("x"), None, interaction=True)
+    calls.minted(key, new_trace("x"))
+    point, reason = episode_restore_point(
+        SimpleNamespace(id="e1", calls=calls), [saved_trace(calls.calls[key].trace)]
+    )
+    assert point is not None, reason
+    calls = EpisodeCalls.continuing(point)
+    with pytest.raises(ReplayDiverged, match="is a run, unlike at the save"):
+        calls.start("user", task("x"), None)
+
+
+def test_a_divergence_keeps_its_reason_over_a_later_lost_point():
+    calls = EpisodeCalls()
+    calls.diverge("user call 0: interaction segment 1 got another user message")
+    calls.lost(("user", 0), "after its turns replayed")
+    assert (
+        calls.diverged == "user call 0: interaction segment 1 got another user message"
+    )

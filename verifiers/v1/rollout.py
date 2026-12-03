@@ -168,6 +168,7 @@ class Rollout:
     _has_user: bool = False
     _ready: bool = False
     _replaying: bool = False
+    _steered: bool = False
     _active_segment: dict[str, Any] | None = None
     _initial_info: dict[str, Any] | None = None
     _initial_state: dict[str, Any] | None = None
@@ -362,6 +363,7 @@ class Rollout:
         self._opened = False
         self._ready = False
         self._replaying = False
+        self._steered = False
         self._completed_segments: list[dict[str, Any]] = []
         self._active_segment: dict[str, Any] | None = None
         self._initial_info: dict[str, Any] | None = None
@@ -758,6 +760,14 @@ class Rollout:
                     ],
                     state_route=f"{upstream}/state",
                 )
+                if (
+                    self._has_user
+                    and restored
+                    and (self._live("interaction") or {}).get("active") is not None
+                ):
+                    # The caller replays the earlier segments first: the box's open
+                    # call waits for `restore`, inside its segment's deadline.
+                    self._session.hold()
                 if self._relay is not None and restored:
                     # A restored relay already runs and resends the harness's open
                     # call: move it to the new tunnel only once the box may reach it.
@@ -960,7 +970,11 @@ class Rollout:
             raise RuntimeError("this rollout is closed or stopped")
         if self._harness_session is None:
             return {"outcome": "promptRequired", "reason": "noRunningTurn"}
-        return await self._harness_session.steer(message, message_id=message_id)
+        receipt = await self._harness_session.steer(message, message_id=message_id)
+        if self._has_user and receipt.get("outcome") == "injected":
+            # A replay repeats only the caller's turns, not what it steered into one.
+            self._steered = True
+        return receipt
 
     async def step(
         self,
@@ -994,9 +1008,9 @@ class Rollout:
                         return False
                     segment_start = self._segment_start = loop.time()
                     self._replaying = False
-                    if segment is not None:
+                    if segment is not None and self._memory:
                         info_before = copy.deepcopy(trace.info)
-                        state_before = self._dump_state() if self._memory else None
+                        state_before = self._dump_state()
                         self._active_segment = {
                             "nodes_before": segment["nodes_before"],
                             "turns_before": segment["turns_before"],
@@ -1183,6 +1197,7 @@ class Rollout:
         checkpoint = self._restore
         assert checkpoint is not None and self._harness_session is not None
         self._harness_session.reattach(self._live("program"))
+        self._session.resume()
         return await self.step(on_input=on_input, segment=segment)
 
     async def wait_released(self) -> None:
@@ -1245,7 +1260,7 @@ class Rollout:
         self._replaying = False
 
     def _live_program(self) -> tuple[bool, dict[str, Any] | None]:
-        if self._harness_session is None or self._replaying:
+        if self._harness_session is None or self._replaying or self._steered:
             return False, None
         program = self._harness_session.memory_state()
         if program is not None:
@@ -1381,6 +1396,8 @@ class Rollout:
             self.save_skipped = "it is finishing"
         elif not self._memory:
             self.save_skipped = self.unsaveable or "its box has no relay"
+        elif self._steered:
+            self.save_skipped = "its caller steered a segment, which no replay repeats"
         elif not self._live_program()[0]:
             self.save_skipped = "its harness program is not running (setup or scoring)"
         if self.save_skipped is not None:

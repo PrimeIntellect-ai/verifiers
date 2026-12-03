@@ -117,6 +117,7 @@ class EpisodeCalls:
             return cls()
         if "episode_point" not in point:
             seat = (point.get("agent") or {}).get("name") or "agent"
+            live = (restore_entry(point).get("session") or {}).get("live") or {}
             point = {
                 "calls": [
                     {
@@ -126,6 +127,7 @@ class EpisodeCalls:
                         "parent": None,
                         "state": "running",
                         "trace": point,
+                        "interaction": live.get("interaction") is not None,
                     }
                 ]
             }
@@ -179,6 +181,10 @@ class EpisodeCalls:
                 f"{seat} call {key[1]} was asked for another task than at the save"
             )
             raise ReplayDiverged(self.diverged)
+        if saved.get("interaction", False) != interaction:
+            kind = "an interaction" if interaction else "a run"
+            self.diverged = f"{seat} call {key[1]} is {kind}, unlike at the save"
+            raise ReplayDiverged(self.diverged)
         self.consumed[key] = saved
         if saved["state"] == "fresh":
             return key, None
@@ -189,7 +195,7 @@ class EpisodeCalls:
         """`key`'s saved point led nowhere, and the call cannot start over (`where`
         says why). The replay stops, and the episode starts over."""
         seat, n = key
-        self.diverged = f"{seat} call {n}: its saved point led nowhere {where}"
+        self.diverge(f"{seat} call {n}: its saved point led nowhere {where}")
 
     def diverge(self, reason: str) -> None:
         """The replay stops for `reason`, and the episode starts over."""
@@ -487,6 +493,7 @@ def episode_restore_point(
             "parent": None if call.parent is None else [*call.parent],
             "order": order if call.finish_order is None else call.finish_order,
             "state_class": call.state_class,
+            "interaction": call.interaction,
         }
         if trace is None:
             if call.pending is not None:
