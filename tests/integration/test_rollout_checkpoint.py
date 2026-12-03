@@ -46,13 +46,13 @@ async def taken(monkeypatch) -> AsyncIterator[list[str]]:
     snapshots: list[str] = []
     snapshot_network = PrimeBackend.snapshot_network
 
-    async def recording(self, peers, named=None):
+    async def recording(self, peers, named=None, **kwargs):
         def record(results):
             snapshots.extend(result.id for result in results)
             if named is not None:
                 named(results)
 
-        return await snapshot_network(self, peers, record)
+        return await snapshot_network(self, peers, record, **kwargs)
 
     monkeypatch.setattr(PrimeBackend, "snapshot_network", recording)
     yield snapshots

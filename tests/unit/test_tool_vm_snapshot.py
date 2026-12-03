@@ -88,6 +88,21 @@ async def test_a_network_snapshot_names_every_member_and_resumes_them(monkeypatc
     assert box._awake.is_set() and vm._awake.is_set()
 
 
+async def test_a_network_snapshot_kept_stopped_resumes_every_member_on_wake(
+    monkeypatch,
+):
+    client = Network()
+    box, vm = members(monkeypatch, client)
+    await box.snapshot_network([vm], stay_stopped=True)
+    assert client.calls == ["pause", "FROZEN", "FROZEN"]
+    assert client.running == {"a": False, "b": False}
+    assert not box._awake.is_set() and not vm._awake.is_set()
+    await box.wake()
+    assert client.calls[-1] == "resume:n1"
+    assert client.running == {"a": True, "b": True}
+    assert box._awake.is_set() and vm._awake.is_set()
+
+
 async def test_a_failed_network_pause_still_resumes_every_member(monkeypatch):
     client = Network(status="FAILED")
     box, vm = members(monkeypatch, client)
