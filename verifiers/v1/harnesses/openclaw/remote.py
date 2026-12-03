@@ -205,7 +205,7 @@ class OpenClawRemoteTools(NativeRemoteTools):
                 raise ValueError("session has exited")
             data = args.data.encode()
             if args.action == "submit":
-                data = (args.data + "\r").encode()
+                data = b"\r"
             elif args.action == "paste":
                 data = args.text.encode()
                 if args.bracketed:

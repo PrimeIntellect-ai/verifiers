@@ -99,11 +99,11 @@ def _read_port(arg):
                 output = fh.read()
         except OSError:
             output = ""
+        if "vf-exec: worker exited" in output:
+            raise RuntimeError(f"rlm execution listener exited: {output[-2000:]}")
         match = pattern.search(output)
         if match:
             return int(match.group(1))
-        if "vf-exec: worker exited" in output:
-            raise RuntimeError(f"rlm execution listener exited: {output[-2000:]}")
         time.sleep(0.05)
     raise TimeoutError(f"rlm execution listener did not start: {output[-2000:]}")
 
@@ -372,6 +372,39 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             include_uv=True,
             label="rlm",
         )
+        # Install any workspace-resident (`{runtime: path}`) Python skill packages
+        # into the staged worker venv using the bundled `uv` binary.
+        runtime_skills = [
+            skill["runtime"] for skill in self.config.skills if isinstance(skill, dict)
+        ]
+        if runtime_skills:
+            uv_bin = f"{directory}/venv/bin/uv"
+            install_script = (
+                "set -e\n"
+                'py="$1"; uv="$2"; shift 2\n'
+                'for sd in "$@"; do\n'
+                '  [ -f "$sd/pyproject.toml" ] || continue\n'
+                '  "$uv" pip install --python "$py" --editable "$sd"\n'
+                "done\n"
+                f"chmod -R a+rX {shlex.quote(directory)}\n"
+            )
+            res = await target_root.run(
+                [
+                    "sh",
+                    "-c",
+                    install_script,
+                    "vf-rlm-skills",
+                    python,
+                    uv_bin,
+                    *runtime_skills,
+                ],
+                {},
+            )
+            if res.exit_code:
+                raise RuntimeError(
+                    "failed to install workspace RLM skill packages - "
+                    + (clip(res.stderr or res.stdout) or "unknown error")
+                )
         token = secrets.token_urlsafe(32)
         home = self._skills_home()
         # Start the listener in the background without blocking setup_execution on

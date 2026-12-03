@@ -307,7 +307,6 @@ async def install_in_runtime(
                     f"{label} install failed in runtime: "
                     f"{(result.stderr or result.stdout).strip()[-2000:]}"
                 )
-            runtime.backend.cache.mcp_sources.update(pending)
             if agent_runtime.user is not None:
                 # Root's uv lives in its home; copy it into the venv, open to the agent.
                 python_q = shlex.quote(python_dir)
@@ -322,6 +321,7 @@ async def install_in_runtime(
                         f"{label} could not be shared with "
                         f"{agent_runtime.user!r}: {(result.stderr or result.stdout).strip()[-2000:]}"
                     )
+            runtime.backend.cache.mcp_sources.update(pending)
     return f"{venv}/bin/python"
 
 

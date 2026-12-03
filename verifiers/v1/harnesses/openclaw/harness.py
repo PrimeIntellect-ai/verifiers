@@ -334,7 +334,12 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "entries": {"execution-gate": {"enabled": True}},
         }
         await runtime.write(config_path, json.dumps(config).encode())
-        await self.install_skills(runtime, skills_dir)
+        mirror_to = (
+            runtime._execution_bridge.runtime
+            if runtime._execution_bridge is not None
+            else None
+        )
+        await self.install_skills(runtime, skills_dir, mirror_to=mirror_to)
 
         env = {
             **self.config.resolved_env,

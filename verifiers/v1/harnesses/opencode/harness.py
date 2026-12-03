@@ -6,6 +6,7 @@ from pathlib import Path
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.harnesses.utils.remote import native_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -47,6 +48,12 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
     def can_gate_tool(self, call: ToolCall) -> bool:
         # OpenCode builds its Code Mode wrapper after registry transforms.
         return call.name != "execute"
+
+    def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
+        if call.name == "execute":
+            raise HarnessError(
+                "OpenCode Code Mode (`execute`) is unavailable in split execution"
+            )
 
     # OpenCode drops whitespace-only assistant text on replay over Anthropic messages.
     # Recheck on version bumps:

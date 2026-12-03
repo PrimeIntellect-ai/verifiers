@@ -141,6 +141,7 @@ class _StreamBuffer:
     seq: int = 0
     chunks: list[tuple[int, bytes]] = field(default_factory=list)
     total_bytes: int = 0
+    dropped_seq: int = 0
     eof: bool = False
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     pump: asyncio.Task[None] | None = None
@@ -150,7 +151,8 @@ class _StreamBuffer:
         self.chunks.append((self.seq, chunk))
         self.total_bytes += len(chunk)
         while self.total_bytes > _MAX_STREAM_BUF_BYTES and len(self.chunks) > 1:
-            _, dropped = self.chunks.pop(0)
+            seq, dropped = self.chunks.pop(0)
+            self.dropped_seq = max(self.dropped_seq, seq)
             self.total_bytes -= len(dropped)
 
 
@@ -250,6 +252,15 @@ class ExecutionConnection:
                     if not chunk:
                         continue
                     async with buf.cond:
+                        # Apply backpressure instead of silently discarding unread bytes
+                        # when a consumer lags behind or is held during a snapshot.
+                        await buf.cond.wait_for(
+                            lambda: (
+                                buf.total_bytes < _MAX_STREAM_BUF_BYTES or self.closed
+                            )
+                        )
+                        if self.closed:
+                            break
                         buf.append(chunk)
                         buf.cond.notify_all()
                 async with buf.cond:
@@ -289,6 +300,10 @@ class ExecutionConnection:
             done = False
             async with buf.cond:
                 while True:
+                    if buf.dropped_seq > cursor:
+                        raise HarnessError(
+                            f"split execution {stream} buffer overflowed past sequence {cursor}"
+                        )
                     batch = [item for item in buf.chunks if item[0] > cursor]
                     if batch:
                         cursor = batch[-1][0]
@@ -299,6 +314,15 @@ class ExecutionConnection:
                     await buf.cond.wait()
             for item in batch:
                 yield item
+            async with buf.cond:
+                # Trim delivered chunks once the buffer is under pressure so the pump
+                # resumes while still retaining recent chunks for short reconnects.
+                if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2:
+                    while len(buf.chunks) > 1 and buf.chunks[0][0] <= cursor:
+                        seq, dropped = buf.chunks.pop(0)
+                        buf.dropped_seq = max(buf.dropped_seq, seq)
+                        buf.total_bytes -= len(dropped)
+                    buf.cond.notify_all()
             if done:
                 return
 

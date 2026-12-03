@@ -74,8 +74,8 @@ _BUNDLE_STDLIB_SKIP = frozenset(
 )
 
 _BUNDLE_PROBE = r"""
-target=$1; check=$2
-if [ -x "$target/$check" ]; then exit 0; fi
+target=$1; check=$2; extra_check=$3
+if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then exit 0; fi
 os_name=$(uname -s)
 arch=$(uname -m)
 libc=gnu
@@ -97,20 +97,21 @@ exit 42
 """
 
 _BUNDLE_EXTRACT_TAR = r"""
-stage=$1; target=$2; check=$3; scratch=$4; shift 4
+stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; shift 5
 mkdir -p "$stage"
 cat "$@" | tar -xz -C "$stage"
 chmod -R a+rX "$stage"
-if [ -x "$target/$check" ]; then
+if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then
     rm -rf "$scratch"
 else
-    mv -n "$stage" "$target" 2>/dev/null || test -x "$target/$check"
+    rm -rf "$target"
+    mv -n "$stage" "$target" 2>/dev/null || { test -x "$target/$check" && { [ -z "$extra_check" ] || test -x "$target/$extra_check"; }; }
     rm -rf "$scratch"
 fi
 """
 
 _BUNDLE_EXTRACT_PYTHON = r"""
-stage=$1; target=$2; check=$3; scratch=$4; boot_py=$5; shift 5
+stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; boot_py=$6; shift 6
 chmod 755 "$boot_py"
 mkdir -p "$stage"
 cat "$@" | "$boot_py" -S -c '
@@ -119,10 +120,11 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
     tf.extractall(sys.argv[1])
 ' "$stage"
 chmod -R a+rX "$stage"
-if [ -x "$target/$check" ]; then
+if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then
     rm -rf "$scratch"
 else
-    mv -n "$stage" "$target" 2>/dev/null || test -x "$target/$check"
+    rm -rf "$target"
+    mv -n "$stage" "$target" 2>/dev/null || { test -x "$target/$check" && { [ -z "$extra_check" ] || test -x "$target/$extra_check"; }; }
     rm -rf "$scratch"
 fi
 """
@@ -930,13 +932,15 @@ async def install_python_worker_bundle(
     """
     target = PurePosixPath(directory)
     check = "venv/bin/python"
+    extra_check = "venv/bin/uv" if include_uv else ""
+    precompile_key = ",".join(sorted(precompile))
     cache = runtime.backend.cache
-    key = f"pybundle:{target}:{cache_id}"
+    key = f"pybundle:{target}:{cache_id}:{python_version}:{precompile_key}:uv={int(include_uv)}"
     async with cache.setup_lock:
         if key in cache.installed:
             return str(target / check)
         probe = await runtime.run(
-            ["sh", "-c", _BUNDLE_PROBE, "vf-bundle", str(target), check],
+            ["sh", "-c", _BUNDLE_PROBE, "vf-bundle", str(target), check, extra_check],
             {},
         )
         if probe.exit_code == 0:
@@ -954,7 +958,6 @@ async def install_python_worker_bundle(
             )
         mode, os_name, raw_arch, libc = parts
         platform = _parse_worker_platform(os_name, raw_arch, libc)
-        precompile_key = ",".join(sorted(precompile))
         digest = hashlib.sha256(
             f"v2\0{cache_id}\0{python_version}\0{platform.key}\0{precompile_key}\0uv={int(include_uv)}".encode()
         ).hexdigest()[:24]
@@ -1024,6 +1027,7 @@ async def install_python_worker_bundle(
                         str(staged),
                         str(target),
                         check,
+                        extra_check,
                         str(scratch),
                         boot_py,
                         *remote_parts,
@@ -1041,6 +1045,7 @@ async def install_python_worker_bundle(
                         str(staged),
                         str(target),
                         check,
+                        extra_check,
                         str(scratch),
                         *remote_parts,
                     ],

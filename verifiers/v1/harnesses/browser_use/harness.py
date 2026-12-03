@@ -115,11 +115,11 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
         await runtime.prepare_uv_script(self._source(), self.config.resolved_env)
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
-        env = dict(self.config.resolved_env)
-        program = await runtime.prepare_uv_script(self._source(), env)
-        state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}", env=env)
+        # Keep harness-only credentials out of the untrusted workspace browser process.
+        program = await runtime.prepare_uv_script(self._source(), {})
+        state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}")
         args = await self._browser_args(runtime, state)
-        return _BrowserRemoteTools(runtime, [*program, *args], env)
+        return _BrowserRemoteTools(runtime, [*program, *args], {})
 
     async def _browser_args(self, runtime: Runtime, state: str) -> list[str]:
         args = [f"--browser={self.config.browser}", f"--state-dir={state}"]

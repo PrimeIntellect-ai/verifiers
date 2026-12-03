@@ -341,10 +341,11 @@ class NativeRemoteTools:
                     if job.status is None and job.process is not None
                     else None
                 )
+                has_timeout = bool(job.timeout and job.started_at)
                 remaining = (
                     max(0.0, job.timeout - (now - job.started_at))
-                    if job.timeout and job.started_at
-                    else 0.0
+                    if has_timeout
+                    else None
                 )
                 jobs_state[task_id] = {
                     "log": job.log,
@@ -372,7 +373,7 @@ class NativeRemoteTools:
             if job.status is None and job.process is not None:
                 await job.process.reattach()
 
-    def _start_job_collector(self, job: _Job, timeout: float) -> None:
+    def _start_job_collector(self, job: _Job, timeout: float | None) -> None:
         assert job.process is not None
         process = job.process
 
@@ -394,7 +395,7 @@ class NativeRemoteTools:
 
         async def complete() -> None:
             try:
-                async with asyncio.timeout(timeout or None):
+                async with asyncio.timeout(timeout):
                     await asyncio.gather(
                         collect(process.stdout), collect(process.stderr)
                     )
@@ -446,11 +447,12 @@ class NativeRemoteTools:
                 )
                 continue
             proc = await self.runtime.attach_exec(proc_state)
-            remaining = float(entry.get("remaining_timeout") or 0.0)
+            raw_remaining = entry.get("remaining_timeout")
+            remaining = float(raw_remaining) if raw_remaining is not None else None
             job = _Job(
                 proc,
                 status=entry.get("status"),
-                timeout=remaining,
+                timeout=remaining or 0.0,
                 started_at=now,
                 **common,
             )
@@ -475,7 +477,7 @@ class NativeRemoteTools:
             timeout=timeout,
             started_at=asyncio.get_running_loop().time(),
         )
-        self._start_job_collector(job, timeout)
+        self._start_job_collector(job, timeout if timeout > 0 else None)
         self._jobs[task_id] = job
         return task_id, job
 

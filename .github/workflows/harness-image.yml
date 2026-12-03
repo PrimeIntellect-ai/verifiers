@@ -8,6 +8,9 @@ on:
       - images/harness/Dockerfile
       - .github/workflows/harness-image.yml
 
+permissions:
+  contents: read
+
 jobs:
   targets:
     runs-on: ubuntu-latest

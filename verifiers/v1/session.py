@@ -1171,11 +1171,20 @@ class RolloutSession:
             if key in self._tool_receipts:
                 return
 
+            # Enter committing() synchronously before yielding to the event loop so
+            # no queued checkpoint can slip through settled.wait() while this tool runs.
+            self._committing += 1
+            self.settled.clear()
+
             async def _run_pre_exec(
                 leaf: int = node, target_call: ToolCall = call
             ) -> dict:
-                with self.committing():
+                try:
                     return await self._execute_sampled_tool(leaf, target_call)
+                finally:
+                    self._committing -= 1
+                    if not self._committing:
+                        self.settled.set()
 
             task = asyncio.create_task(_run_pre_exec())
             # Suppress unhandled-exception warnings if the rollout aborts before `/tool` joins.

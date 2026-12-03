@@ -89,9 +89,9 @@ def _norm_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-async def _read_text(runtime, path, *, normalize=False):
+async def _read_text(runtime, path, *, normalize=False, strict=False):
     data = await runtime.read(str(path), max_bytes=MAX_FILE_BYTES)
-    text = data.decode(errors="replace")
+    text = data.decode() if strict else data.decode(errors="replace")
     return _norm_newlines(text) if normalize else text
 
 
@@ -148,12 +148,22 @@ async def _glob(runtime, cwd, pattern):
 
     script = 'cd -- "$1" || exit 0; [[ -d $2 ]] || exit 0; find -L "$2" "${@:3}" -type f -print0 2>/dev/null || true'
     depth = [] if "**" in patterns else ["-maxdepth", str(len(patterns))]
-    root = str(prefix) if prefix.is_absolute() else "./" + str(prefix)
+    root = (
+        str(prefix)
+        if prefix.is_absolute()
+        else ("." if prefix == PurePosixPath(".") else "./" + str(prefix))
+    )
     names = await _names(runtime, script, cwd, root, *depth)
     result = []
     for name in names:
-        if matches(PurePosixPath(name).relative_to(prefix).parts, 0):
-            result.append(name)
+        candidate = PurePosixPath(name)
+        rel = (
+            candidate.parts
+            if prefix == PurePosixPath(".")
+            else candidate.relative_to(prefix).parts
+        )
+        if matches(rel, 0):
+            result.append(str(candidate))
         matches.cache_clear()
     return result
 
@@ -195,7 +205,7 @@ async def _patch(runtime, cwd, patch):
             original = (
                 pending[path]
                 if path in pending
-                else await _read_text(runtime, cwd / path, normalize=True)
+                else await _read_text(runtime, cwd / path, normalize=True, strict=True)
             )
             if original is None:
                 raise ValueError(f"file was already deleted: {path}")
@@ -266,7 +276,9 @@ async def _read_lines(runtime, target, args):
         data = await runtime.read(target, max_bytes=MAX_FILE_BYTES)
     except Exception as error:
         msg = str(error).lower()
-        if "directory" in msg:
+        if "is a directory" in msg or (
+            "directory" in msg and "no such file" not in msg and "not found" not in msg
+        ):
             names = await _names(runtime, _LIST, target)
             lines = [
                 name + "\n"
@@ -330,7 +342,7 @@ async def file_tool(runtime: Runtime, operation: str, args: dict, cwd: str):
             await runtime.write(target, data)
         result = f"Wrote {len(data)} bytes to {path}"
     elif operation == "edit":
-        original = await _read_text(runtime, target)
+        original = await _read_text(runtime, target, strict=True)
         crlf = "\r\n" in original and "\n" not in original.replace("\r\n", "")
         content = original.replace("\r\n", "\n") if crlf else original
         count = content.count(args["old"])

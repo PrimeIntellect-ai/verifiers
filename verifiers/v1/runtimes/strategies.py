@@ -17,6 +17,7 @@ from verifiers.v1.runtimes.backends.docker import cli as docker_cli
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
 from verifiers.v1.runtimes.private_network import (
+    keepalive,
     lan_host,
     private_network,
 )
@@ -165,6 +166,10 @@ class _DirectDeployment(_DeploymentStrategy):
                         group.create_task(d.own(backend))
             except ExceptionGroup as failed:
                 raise failed.exceptions[0]
+            if d.for_agent:
+                for backend in to_start:
+                    if isinstance(backend, PrimeBackend):
+                        await d.enter(keepalive(backend))
         d.target_backends = {"main": d.execution_backend}
 
     async def prepare_execution(self, d, routes, state_route=None):

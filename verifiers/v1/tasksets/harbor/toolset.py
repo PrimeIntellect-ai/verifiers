@@ -121,20 +121,22 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
         server.call_tool = self.call_tool
 
     async def list_tools(self) -> list[Tool]:
-        client = await self.upstream.client()
-        tools: list[Tool] = []
-        cursor = None
-        seen_cursors: set[str] = set()
-        while True:
-            page = await client.list_tools(cursor=cursor)
-            tools.extend(page.tools)
-            cursor = page.next_cursor
-            if cursor is None:
-                self._tool_names = {tool.name for tool in tools}
-                return tools
-            if cursor in seen_cursors:
-                raise ValueError("MCP tools pagination returned a repeated cursor")
-            seen_cursors.add(cursor)
+        async def _list(client: Client) -> list[Tool]:
+            tools: list[Tool] = []
+            cursor = None
+            seen_cursors: set[str] = set()
+            while True:
+                page = await client.list_tools(cursor=cursor)
+                tools.extend(page.tools)
+                cursor = page.next_cursor
+                if cursor is None:
+                    self._tool_names = {tool.name for tool in tools}
+                    return tools
+                if cursor in seen_cursors:
+                    raise ValueError("MCP tools pagination returned a repeated cursor")
+                seen_cursors.add(cursor)
+
+        return await self.upstream.run(_list)
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None
@@ -145,31 +147,33 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
             raise ToolError(
                 f"MCP tool {name!r} is not listed by server {self.server_name!r}"
             )
-        client = await self.upstream.client()
-        return await client.call_tool(name, arguments)
+        return await self.upstream.run(lambda client: client.call_tool(name, arguments))
 
 
 def _harbor_client(spec: dict) -> Client:
     match spec["transport"]:
         case "stdio":
-            # The trusted relay needs the harness's Docker callback proxy.
-            proxy = {
+            # Inherit runtime env (PATH, HOME, locale, SSL, proxy) minus wrapper controls.
+            env = {
                 k: v
                 for k, v in os.environ.items()
-                if k.lower()
-                in {
-                    "http_proxy",
-                    "https_proxy",
-                    "all_proxy",
-                    "no_proxy",
-                    "ssl_cert_file",
+                if k
+                not in {
+                    "VF_CONFIG",
+                    "VF_STATE_URL",
+                    "VF_STATE_SECRET",
+                    "VF_STATE_FILE",
+                    "TOOL_SERVICE_MCP_SECRET",
+                    "MCP_HOST",
+                    "MCP_PORT",
+                    "MCP_PORT_FILE",
                 }
             }
             transport = stdio_client(
                 StdioServerParameters(
                     command=spec["command"],
                     args=spec.get("args", []),
-                    env=proxy,
+                    env=env,
                 )
             )
         case "sse":

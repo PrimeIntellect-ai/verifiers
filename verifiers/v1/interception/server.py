@@ -1344,7 +1344,7 @@ class InterceptionServer(Interception):
                                 dialect, f"rollout stopped: {stop_name}", status=400
                             )
                         served = serve(call_response, events)
-                    session.pre_execute_approved_tool(node)
+                        session.pre_execute_approved_tool(node)
                 except RolloutError as e:
                     # Stash the real cause; the rollout re-raises it after the harness returns.
                     # Relay the provider's status so the harness SDK retries 5xx/429 and not 4xx.
