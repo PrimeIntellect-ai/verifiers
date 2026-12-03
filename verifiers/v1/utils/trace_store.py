@@ -22,10 +22,10 @@ type_adapter = cache(TypeAdapter)
 RECORD_EXCLUDE = {"traces": {"__all__": {"nodes": {"__all__": TRAINING_ARRAY_FIELDS}}}}
 
 
-def write_episode(
+def _prepare_episode(
     results_dir: Path, episode: Episode[DataT, StateT, AgentConfigT]
-) -> None:
-    """Serialize and append one rollout episode in the worker thread."""
+) -> bytes:
+    """Serialize one rollout episode and write its per-trace artifacts."""
     # Preserve fields declared by typed Trace subclasses nested in the episode.
     data = type_adapter(type(episode)).dump_json(
         episode, exclude_none=True, exclude=RECORD_EXCLUDE
@@ -42,8 +42,19 @@ def write_episode(
                 trace.task.data.artifacts,
                 workdir=getattr(trace.agent.runtime, "workdir", None) or "/",
             )
+    return data + b"\n"
+
+
+def _append_line(results_dir: Path, line: bytes) -> None:
     with (results_dir / TRACES_FILE).open("ab") as f:
-        f.write(data + b"\n")
+        f.write(line)
+
+
+def write_episode(
+    results_dir: Path, episode: Episode[DataT, StateT, AgentConfigT]
+) -> None:
+    """Serialize and append one rollout episode in the worker thread."""
+    _append_line(results_dir, _prepare_episode(results_dir, episode))
 
 
 async def append_episode(
@@ -51,16 +62,18 @@ async def append_episode(
     episode: Episode[DataT, StateT, AgentConfigT],
     lock: asyncio.Lock,
 ) -> None:
-    """Append one finished rollout episode without blocking the event loop. The run's
-    shared lock preserves whole-line ordering, and awaiting the worker preserves
-    per-episode durability."""
+    """Append one finished rollout episode without blocking the event loop. Serialization
+    and per-trace artifact writes run concurrently; the shared lock only serializes the
+    `traces.jsonl` append so whole lines stay intact."""
 
     async def persist() -> None:
+        line = await asyncio.to_thread(_prepare_episode, results_dir, episode)
         async with lock:
-            await asyncio.to_thread(write_episode, results_dir, episode)
+            await asyncio.to_thread(_append_line, results_dir, line)
 
-    # Run lock acquisition and the worker to completion even under cancellation, so
-    # finalized episodes are never lost mid-write (`run_shielded` re-raises the cancellation).
+    # Run preparation, lock acquisition, and the append to completion even under
+    # cancellation, so finalized episodes are never lost mid-write (`run_shielded`
+    # re-raises the cancellation).
     await run_shielded(persist())
 
 

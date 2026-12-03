@@ -35,6 +35,7 @@ async def test_agent_retries_keep_the_trace_id(monkeypatch):
 
     class FakeRollout:
         runtime = None
+        resumes_scoring = False
 
         def __init__(self, *, on_trace, trace_id, attempt, **_):
             self.rewound_snapshots: list[str] = []
@@ -75,6 +76,7 @@ async def test_a_restore_that_leads_nowhere_is_not_picked_again(monkeypatch):
 
     class FakeRollout:
         runtime = None
+        resumes_scoring = False
 
         def __init__(self, *, on_trace, trace_id, attempt, restore=None, **_):
             restores.append(None if restore is None else restore[1].id)
@@ -115,6 +117,56 @@ async def test_a_restore_that_leads_nowhere_is_not_picked_again(monkeypatch):
 
     assert restores == [None, "c1", None]
     assert trace.ok and trace.attempt == 3
+
+
+@pytest.mark.asyncio
+async def test_a_saved_trace_lost_in_a_borrowed_box_does_not_start_over(monkeypatch):
+    """The box holds what the lost attempt did: the run ends and tells its owner."""
+    restores: list[bool] = []
+    lost: list[bool] = []
+    saved = make_trace(attempt=1)
+    checkpoint = vf.Checkpoint(
+        id="c1",
+        snapshots={"workspace": vf.Snapshot(id="c1")},
+        time=vf.TimeSpan(start=1.0, end=2.0),
+        pinned=True,
+    )
+
+    class FakeRollout:
+        runtime = None
+        resumes_scoring = False
+
+        def __init__(self, *, on_trace, trace_id, attempt, restore=None, **_):
+            restores.append(restore is not None)
+            self.rewound_snapshots: list[vf.Snapshot] = []
+            self.deleted_snapshots: set[str] = set()
+            self.trace = restore[0] if restore else make_trace(id=trace_id)
+            self.restored_turns = self.trace.num_turns if restore else None
+
+        async def open(self) -> bool:
+            self.trace.errors.append(FAILURE)
+            return False
+
+        async def close(self) -> vf.Trace:
+            return self.trace
+
+    monkeypatch.setattr(agent_module, "Rollout", FakeRollout)
+    monkeypatch.setattr(
+        agent_module, "open_restore", lambda data, task: (saved, checkpoint)
+    )
+    agent = vf.Agent(vf.AgentConfig(model="test-model", retries=RETRIES))
+    monkeypatch.setattr(agent, "_rollout_params", lambda *args: {})
+    monkeypatch.setattr(agent, "_checkpointing", lambda: RolloutCheckpointConfig())
+
+    trace = await agent._run(
+        None,
+        vf.Task(vf.TaskData(idx=0, prompt=None)),
+        runtime=object(),
+        restore={"id": saved.id},
+        on_lost=lambda: lost.append(True),
+    )
+
+    assert restores == [True] and lost == [True] and not trace.ok
 
 
 @pytest.mark.asyncio
