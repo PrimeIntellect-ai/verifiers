@@ -898,7 +898,14 @@ class InterceptionServer(Interception):
             await response.write((0).to_bytes(12, "big"))
             await response.write_eof()
         except RolloutError as error:
-            msg = str(error).encode("utf-8", errors="replace")[:4096]
+            logger.warning(
+                "Execution stream failed process_id=%s stream=%s - %s: %s",
+                process_id,
+                stream_name,
+                type(error).__name__,
+                clip(str(error)),
+            )
+            msg = b"execution stream failed"
             with contextlib.suppress(ConnectionResetError, RuntimeError):
                 await response.write(
                     ((1 << 64) - 1).to_bytes(8, "big")
