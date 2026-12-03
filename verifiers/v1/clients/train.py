@@ -276,9 +276,9 @@ class ElasticRendererPool:
     loops and clients, so the shared state lives on the type — and needs no `start`/`stop`:
     a renderer is pure memory."""
 
-    _locks: ClassVar[dict[tuple, tuple[asyncio.AbstractEventLoop, asyncio.Lock]]] = {}
-    """Per-key single-flight lock for `grow`, minted fresh on a loop change: an asyncio
-    lock binds to the loop that first awaits it, while renderers outlive loops."""
+    _locks: ClassVar[dict[asyncio.AbstractEventLoop, dict[tuple, asyncio.Lock]]] = {}
+    """Per-loop, per-key single-flight lock for `grow`: an asyncio lock binds to one loop,
+    while renderers outlive loops. Closed loops are evicted on miss."""
 
     def __init__(
         self,
@@ -301,6 +301,45 @@ class ElasticRendererPool:
         )
         self.renderers = self._renderers.setdefault(self.key, [])
 
+    def _pick(self) -> RendererSlot | None:
+        available = [slot for slot in self.renderers if slot.load < self.multiplex]
+        return min(available, key=lambda slot: slot.load) if available else None
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        locks = self._locks.get(loop)
+        if locks is None:
+            for stale in [k for k in list(self._locks) if k.is_closed()]:
+                self._locks.pop(stale, None)
+            locks = self._locks.setdefault(loop, {})
+        lock = locks.get(self.key)
+        if lock is None:
+            lock = locks[self.key] = asyncio.Lock()
+        return lock
+
+    async def _grow_locked(self) -> RendererSlot:
+        if (slot := self._pick()) is not None:
+            return slot
+        from renderers import create_renderer
+        from renderers.base import load_tokenizer
+
+        def build():
+            return create_renderer(
+                load_tokenizer(self.renderer_model),
+                self.config,
+                chat_template_kwargs=self.chat_template_kwargs,
+            )
+
+        slot = RendererSlot(await asyncio.to_thread(build))
+        self.renderers.append(slot)
+        with isolated():
+            logger.info(
+                "Grew renderer pool to %d renderer(s) multiplex=%d",
+                len(self.renderers),
+                self.multiplex,
+            )
+        return slot
+
     def warm(self) -> None:
         """Start building the first renderer if none exists, so the tokenizer loads while
         the rollout provisions rather than in front of its first turn. A no-op off the
@@ -315,44 +354,26 @@ class ElasticRendererPool:
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
     async def grow(self) -> RendererSlot:
-        """A renderer with spare capacity — reuse one under `multiplex`, else load one
-        more tokenizer on a thread. Single-flight per key: concurrent cold acquires wait
-        for one build instead of stacking tokenizers."""
-        loop = asyncio.get_running_loop()
-        bound = self._locks.get(self.key)
-        if bound is None or bound[0] is not loop:
-            bound = self._locks[self.key] = (loop, asyncio.Lock())
-        async with bound[1]:
-            for slot in self.renderers:
-                if slot.load < self.multiplex:
-                    return slot
-            from renderers import create_renderer
-            from renderers.base import load_tokenizer
-
-            def build():
-                return create_renderer(
-                    load_tokenizer(self.renderer_model),
-                    self.config,
-                    chat_template_kwargs=self.chat_template_kwargs,
-                )
-
-            slot = RendererSlot(await asyncio.to_thread(build))
-            self.renderers.append(slot)
-            with isolated():
-                logger.info(
-                    "Grew renderer pool to %d renderer(s) multiplex=%d",
-                    len(self.renderers),
-                    self.multiplex,
-                )
+        """A renderer with spare capacity — reuse the least-loaded one under `multiplex`,
+        else load one more tokenizer on a thread. Single-flight per key: concurrent cold
+        acquires wait for one build instead of stacking tokenizers."""
+        if (slot := self._pick()) is not None:
             return slot
+        async with self._lock():
+            return await self._grow_locked()
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[RendererSlot]:
         """A renderer to render this turn with, growing the pool when every one already
         carries `multiplex` rollouts. The slot is held for the turn, so `load` counts
         rollouts in flight rather than renders in progress."""
-        slot = await self.grow()
-        slot.load += 1
+        slot = self._pick()
+        if slot is not None:
+            slot.load += 1
+        else:
+            async with self._lock():
+                slot = await self._grow_locked()
+                slot.load += 1
         try:
             yield slot
         finally:
