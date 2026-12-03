@@ -269,12 +269,12 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
     root_q, temp_q, cache_q, venv_q = map(shlex.quote, (root, temp, cache, venv))
     # Servers in the same service install into one physical environment.
     # Serialize its mutations and only remember sources after a successful install.
-    async with runtime.backend.cache.mcp_lock:
-        sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(type(server))))
+    sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(type(server))))
+    runtime_cache = runtime.backend.cache
+    needs_share = agent_runtime.user is not None
+    async with runtime_cache.mcp_lock:
         pending = [
-            source
-            for source in sources
-            if source not in runtime.backend.cache.mcp_sources
+            source for source in sources if source not in runtime_cache.mcp_sources
         ]
         if pending:
             setup = (
@@ -282,9 +282,9 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 f"export TMPDIR={temp_q} UV_CACHE_DIR={cache_q}; "
                 'export PATH="$HOME/.local/bin:$PATH"; '
             )
-            if agent_runtime.user is not None:
+            if needs_share:
                 setup += f"export UV_PYTHON_INSTALL_DIR={shlex.quote(python_dir)}; "
-            if not runtime.backend.cache.mcp_sources:
+            if not runtime_cache.mcp_sources:
                 # Failed installs can leave the venv behind; retain it when retrying.
                 setup += f"{_ENSURE_UV}; uv venv --allow-existing {venv_q}; "
             # Drain remote writes and installs before cancellation releases the lock.
@@ -293,14 +293,17 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 remote = f"{root}/{name}"
                 await run_shielded(runtime.write(remote, data))
                 setup += f"uv pip install --python {venv_q} {shlex.quote(remote)}; "
+            # Mark unshared before mutating the venv so a failed partial install
+            # still forces a re-chmod on the next non-root server launch.
+            runtime_cache.mcp_shared = False
             result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
             if result.exit_code != 0:
                 raise ToolsetError(
                     f"server {server.server_name!r} install failed in runtime: "
                     f"{(result.stderr or result.stdout).strip()[-2000:]}"
                 )
-            runtime.backend.cache.mcp_sources.update(pending)
-        if agent_runtime.user is not None:
+            runtime_cache.mcp_sources.update(pending)
+        if needs_share and not runtime_cache.mcp_shared:
             # Root's uv lives in its home; copy it into the venv, open to the agent.
             python_q = shlex.quote(python_dir)
             share = (
@@ -314,6 +317,7 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     f"server {server.server_name!r} could not be shared with "
                     f"{agent_runtime.user!r}: {(result.stderr or result.stdout).strip()[-2000:]}"
                 )
+            runtime_cache.mcp_shared = True
     return f"{venv}/bin/python"
 
 

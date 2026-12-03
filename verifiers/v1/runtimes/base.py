@@ -196,6 +196,7 @@ class RuntimeCache:
     (concurrent `pip install --user`, downloads to one path, apt's lock)."""
     curl_ready: bool = False
     mcp_sources: set[str] = field(default_factory=set)
+    mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def uv_lock(self, path: str) -> asyncio.Lock:
