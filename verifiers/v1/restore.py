@@ -443,7 +443,7 @@ def episode_restore_point(
     def unchanged(key: CallKey) -> bool:
         """Whether a continued call, and every call of its scoring, did nothing since
         it took its saved point: no new turn, and no call of its scoring that
-        finished or runs fresh."""
+        finished since or runs fresh."""
         call = calls.calls[key]
         if call.pending is None or call.finished:
             return False
@@ -452,8 +452,15 @@ def episode_restore_point(
         )
         if call.trace is not None and call.trace.num_turns > saved:
             return False
-        children = [k for k, c in calls.calls.items() if c.parent == key]
-        return all(unchanged(child) for child in children)
+        return all(
+            unchanged(k)
+            for k, c in calls.calls.items()
+            if c.parent == key
+            # A call that had finished at the save only replayed.
+            and not (
+                c.finished and calls.consumed.get(k, {}).get("state") == "finished"
+            )
+        )
 
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []

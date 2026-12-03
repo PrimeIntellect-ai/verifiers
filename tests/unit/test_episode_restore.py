@@ -499,6 +499,31 @@ def test_a_continued_call_whose_box_still_restores_keeps_its_saved_point():
     assert [(c["seat"], c["state"]) for c in again["calls"]] == [("solver", "fresh")]
 
 
+def test_a_call_of_its_scoring_that_only_replayed_keeps_the_saved_point():
+    """The helper had finished at the save and replays; the judge waits for its
+    permit: the solver did nothing since, and its point still holds."""
+    calls = EpisodeCalls()
+    calls.start("solver", task("solve"), None)
+    finished_call(calls, "helper", "help", ("solver", 0))
+    calls.start("judge", task("judge"), ("solver", 0), borrowed=True)
+    solver = in_box(new_trace("solve"), "box-1")
+    judge = in_box(new_trace("judge"), "box-1")
+    calls.minted(("solver", 0), solver)
+    calls.minted(("judge", 0), judge)
+    point, _ = episode_restore_point(
+        SimpleNamespace(id="e1", calls=calls), [saved_trace(judge)]
+    )
+
+    calls = EpisodeCalls.continuing(point)
+    key, saved = calls.start("solver", task("solve"), None)
+    calls.minted(key, vf.Trace.model_validate(saved["trace"]))
+    helper, replayed = calls.start("helper", task("help"), ("solver", 0))
+    calls.replay(helper, replayed, task("help"))
+    calls.start("judge", task("judge"), ("solver", 0))
+    again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert reason is None and again["snapshots"] == point["snapshots"]
+
+
 def test_a_continued_call_that_made_turns_since_keeps_no_older_point():
     """The call went on past the point it continued from, and a later save took no
     point of it: the old point would rewind it, so the episode has none."""
