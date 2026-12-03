@@ -1528,6 +1528,28 @@ def test_acp_idle_memory_state_and_reattach():
     assert restored._attached is None
 
 
+async def test_a_stopped_interaction_saves_until_its_caller_closes_it():
+    """A stop ends the exchange, but the caller still holds it open: a save between
+    segments keeps it, and a replay's next turn comes back terminated."""
+    run, backend, _ = make_rollout(running=False)
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._initial_info = {}
+    run._initial_state = {}
+    run._harness_session = SimpleNamespace(  # type: ignore[assignment]
+        memory_state=lambda: None,
+        idle_memory_state=lambda: None,
+    )
+    run.trace.stop("single_turn")
+    backend.durable.set()
+    assert not run.ok
+    assert await run.save() is not None
+    assert backend.taken == 1
+
+
 async def test_save_skipped_after_the_caller_steers_an_interaction():
     """A replay repeats only the caller's turns: once it steers a running segment, the
     interaction takes no new snapshot, which would send the steer to the box again."""

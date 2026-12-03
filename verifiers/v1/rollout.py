@@ -1269,7 +1269,9 @@ class Rollout:
             self._has_user
             and self._ready
             and not self._closed
-            and self.ok
+            # A stopped exchange the caller has not closed yet still continues: its
+            # next turn comes back terminated.
+            and not self._failed
             and self._segment_start is None
         ):
             return True, self._harness_session.idle_memory_state()
@@ -1441,7 +1443,7 @@ class Rollout:
                     (checkpoint.session or {}).get("live", {}).get("interaction")
                 )
                 if interaction_live is not None and interaction_live["active"] is None:
-                    ended = self._closed or not self.ok
+                    ended = self._closed or self._failed
                 else:
                     ended = (
                         self._harness_session is None
@@ -1693,7 +1695,7 @@ class Rollout:
                     on_taken(snapshots)
                 assert checkpoint is not None
                 if not checkpoint.pinned and (
-                    (self._closed or not self.ok)
+                    (self._closed or self._failed)
                     if is_idle
                     else (
                         self._harness_session is None

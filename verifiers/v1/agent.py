@@ -1413,7 +1413,9 @@ class Agent:
             try:
                 async with self._gate or nullcontext():
                     opened = await run.open()
-                    if not opened and offered is not None:
+                    # A restored exchange may have stopped already (`run.ok` is False
+                    # without a failure): only a failed open led nowhere.
+                    if not opened and offered is not None and run.failure is not None:
                         failed_trace = await run.close()
                         _record_snapshots(run, snapshots, deleted)
                         logger.warning(

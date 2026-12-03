@@ -329,7 +329,9 @@ CASES = [
         {"user": USER, "assistant": ASSISTANT},
         [("user", 2)],
         phase=3,
-        restored={"user": 2, "assistant": 3},
+        # The assistant's echo task stops after one turn: it replays it, and its next
+        # turn comes back terminated, as in the reference.
+        restored={"user": 2, "assistant": None},
         skip_reason="it is an interaction, which no checkpoint can continue",
     ),
 ]
