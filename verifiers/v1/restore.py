@@ -440,6 +440,21 @@ def episode_restore_point(
         if call.parent is None and call.borrowed:
             return None, f"{call.seat} call {call.n}: it runs in a box the env lent it"
 
+    def unchanged(key: CallKey) -> bool:
+        """Whether a continued call, and every call of its scoring, did nothing since
+        it took its saved point: no new turn, and no call of its scoring that
+        finished or runs fresh."""
+        call = calls.calls[key]
+        if call.pending is None or call.finished:
+            return False
+        saved = sum(
+            node.get("sampled", False) for node in call.pending["trace"]["nodes"]
+        )
+        if call.trace is not None and call.trace.num_turns > saved:
+            return False
+        children = [k for k, c in calls.calls.items() if c.parent == key]
+        return all(unchanged(child) for child in children)
+
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
 
@@ -504,9 +519,9 @@ def episode_restore_point(
             except Exception:  # noqa: BLE001 - the state's values decide it
                 reason = "its task state cannot be serialized"
                 return None, f"{call.seat} call {call.n}: {reason}"
-        if point is None and call.pending is not None:
-            # A continued call that took no newer point (its box still restores, or the
-            # calls of its scoring have not taken theirs) continues from its saved one.
+        if point is None and call.pending is not None and unchanged(key):
+            # Its box still restores, or the calls of its scoring wait: the point it
+            # continues from still holds.
             point = call.pending["trace"]
         if point is None:
             if call.parent is not None or key in nested:

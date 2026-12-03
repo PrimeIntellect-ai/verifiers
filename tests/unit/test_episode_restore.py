@@ -487,11 +487,38 @@ def test_a_continued_call_whose_box_still_restores_keeps_its_saved_point():
     again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
     assert reason is None and again["snapshots"] == point["snapshots"]
 
+    # Once its judge finished, the box holds the verdict the saved point lacks.
+    calls.finished(judge, calls.calls[judge].trace)
+    again, _ = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert again is None
+
     # It starts over in a new box: no saved point of it holds anymore.
     calls.retry_nested(key, from_saved=False)
     again, reason = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
     assert reason is None and again["snapshots"] == []
     assert [(c["seat"], c["state"]) for c in again["calls"]] == [("solver", "fresh")]
+
+
+def test_a_continued_call_that_made_turns_since_keeps_no_older_point():
+    """The call went on past the point it continued from, and a later save took no
+    point of it: the old point would rewind it, so the episode has none."""
+    running = new_trace("x")
+    calls = EpisodeCalls()
+    calls.start("a", task("x"), None)
+    calls.minted(("a", 0), running)
+    point, _ = episode_restore_point(
+        SimpleNamespace(id="e1", calls=calls), [saved_trace(running)]
+    )
+    calls = EpisodeCalls.continuing(point)
+    key, saved = calls.start("a", task("x"), None)
+    trace = vf.Trace.model_validate(saved["trace"])
+    calls.minted(key, trace)
+    assert episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])[0]
+    calls.calls[key].trace = SimpleNamespace(
+        id=trace.id, num_turns=trace.num_turns + 1, agent=trace.agent, checkpoints=[]
+    )
+    again, _ = episode_restore_point(SimpleNamespace(id="e1", calls=calls), [])
+    assert again is None
 
 
 def test_a_call_in_a_box_the_env_lent_leaves_no_restore_point():
