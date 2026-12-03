@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import hashlib
 import shlex
 import uuid
@@ -199,14 +197,9 @@ class Runtime:
         )
         path = f"{directory}/{digest}.py"
         if path not in self.backend.cache.uv_interpreters:
-            async with self.backend.cache.uv_locks.setdefault(path, asyncio.Lock()):
-                if self.user is not None and not self.backend.cache.curl_ready:
-                    # Only root can install a downloader for the user's uv bootstrap.
-                    curl = await self.with_user(None).run(
-                        ["sh", "-c", _INSTALL_CURL], {}
-                    )
-                    self.backend.cache.curl_ready = curl.exit_code == 0
-                if path not in self.backend.cache.uv_interpreters:
+            cache, user = self.backend.cache, self.user or ""
+            async with cache.uv_lock(path):
+                if path not in cache.uv_interpreters:
                     tmp = f"{path}.{uuid.uuid4().hex}.tmp"
                     await self.write(tmp, data)
                     command = (
@@ -218,27 +211,40 @@ class Runtime:
                     # Bootstrap dependencies before task networking is restricted;
                     # keep task offline settings on the returned program's processes.
                     # Scripts prepare in parallel once uv is there; until then one at
-                    # a time, so only one bootstraps it.
-                    cache, user = self.backend.cache, self.user or ""
-                    async with (
-                        contextlib.nullcontext()
-                        if user in cache.uv_ready
-                        else cache.uv_bootstrap_lock
-                    ):
+                    # a time, so only one bootstraps curl/uv.
+                    if user in cache.uv_ready:
                         result = await self.run(
                             ["sh", "-c", command],
                             {**(env or {}), "UV_OFFLINE": "false"},
                         )
-                    if result.exit_code == 0:
-                        cache.uv_ready.add(user)
+                    else:
+                        async with cache.uv_bootstrap_lock():
+                            if user not in cache.uv_ready:
+                                if self.user is not None and not cache.curl_ready:
+                                    # Only root can install a downloader for the user's uv bootstrap.
+                                    curl = await self.with_user(None).run(
+                                        ["sh", "-c", _INSTALL_CURL], {}
+                                    )
+                                    cache.curl_ready = curl.exit_code == 0
+                                result = await self.run(
+                                    ["sh", "-c", command],
+                                    {**(env or {}), "UV_OFFLINE": "false"},
+                                )
+                                if result.exit_code == 0:
+                                    cache.uv_ready.add(user)
+                            else:
+                                result = None
+                        if result is None:
+                            result = await self.run(
+                                ["sh", "-c", command],
+                                {**(env or {}), "UV_OFFLINE": "false"},
+                            )
                     if result.exit_code != 0:
                         raise RuntimeError(
                             "failed to prepare uv script: "
                             f"{result.stderr.strip()[-2000:]}"
                         )
-                    self.backend.cache.uv_interpreters[path] = (
-                        result.stdout.strip().splitlines()[-1]
-                    )
+                    cache.uv_interpreters[path] = result.stdout.strip().splitlines()[-1]
         interpreter = self.backend.cache.uv_interpreters[path]
         if not activate:
             return [interpreter, path]

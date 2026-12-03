@@ -81,7 +81,9 @@ class SubprocessProcess(RuntimeProcess):
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.
 _UV_INTERPRETERS: dict[str, str] = {}
-_UV_LOCKS: dict[str, asyncio.Lock] = {}
+_UV_LOCKS: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = {}
+_UV_READY: set[str] = set()
+_UV_BOOTSTRAP_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
 
 class SubprocessBackend(RuntimeBackend):
@@ -94,6 +96,8 @@ class SubprocessBackend(RuntimeBackend):
         super().__init__(name)
         self.cache.uv_interpreters = _UV_INTERPRETERS
         self.cache.uv_locks = _UV_LOCKS
+        self.cache.uv_ready = _UV_READY
+        self.cache.uv_bootstrap_locks = _UV_BOOTSTRAP_LOCKS
         self.config = config
         self.info = SubprocessRuntimeInfo(**config.model_dump())
         self.workdir: Path | None = None
