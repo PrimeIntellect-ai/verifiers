@@ -479,13 +479,14 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
 
         async def persist() -> None:
             async with write_lock:
-                await asyncio.to_thread(append_result, out, row)
+                summary = summarize([*rows, row], len(tasks), mode)
+
+                def flush() -> None:
+                    append_result(out, row)
+                    write_summary(out, summary)
+
+                await asyncio.to_thread(flush)
                 rows.append(row)
-                await asyncio.to_thread(
-                    write_summary,
-                    out,
-                    summarize(rows, len(tasks), mode),
-                )
 
         await run_shielded(persist())
         detail = f" - {note}" if (note := _describe(row)) else ""
