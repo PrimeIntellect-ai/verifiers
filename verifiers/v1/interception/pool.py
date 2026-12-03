@@ -99,12 +99,15 @@ class ElasticInterceptionPool(Interception):
 
     async def _free_retired(self) -> None:
         """Stop retired servers whose rollouts have left. A rollout still on one is using
-        its client, so that server waits for a later call. Shielded: an acquire cancelled
-        mid-stop would leave the listener open, with nothing left to close it."""
-        retired = [s for s in self.servers if not s.healthy and s.load == 0]
-        for server in retired:
+        its client, so that server waits for a later call. Claimed one at a time and
+        shielded: cancelling mid-stop finishes the claimed server without orphaning
+        the rest or racing concurrent acquires."""
+        while (
+            server := next(
+                (s for s in self.servers if not s.healthy and s.load == 0), None
+            )
+        ) is not None:
             self.servers.remove(server)
-        for server in retired:
             try:
                 await run_shielded(server.stop())
             except Exception:
