@@ -151,6 +151,15 @@ class Env(ABC, Generic[ConfigT]):
         self._interception: Interception | None = None
         # Resource warnings dedupe env-wide (agents are per-episode).
         self._warned_resources: set = set()
+        # Resolve and validate env-level hooks at construction, not mid-episode.
+        from verifiers.v1.session import hook_boundary
+
+        self._interceptors = self.hooks("intercept")
+        for fn in self._interceptors:
+            hook_boundary(fn, allow_trace=False)
+        self._stops = self.hooks("stop")
+        for fn in self._stops:
+            hook_boundary(fn, allow_trace=True)
 
     # --- the multi-agent surface (override these) ------------------------------
 
@@ -193,6 +202,28 @@ class Env(ABC, Generic[ConfigT]):
 
     # --- machinery (the base owns everything below) -----------------------------
 
+    def hooks(self, attr: str) -> list[Callable[..., Any]]:
+        """The env's `@vf.<attr>` methods merged with the config-plugged functions —
+        a plugged function replaces a decorated method with the same name (a `fn`-less
+        entry only overrides its metadata) — sorted by descending priority then name."""
+        from verifiers.v1.utils.decorators import discover_decorated
+        from verifiers.v1.utils.loaders import load_plugged_fn
+
+        plugged = {
+            "stop": self.config.stops,
+            "intercept": self.config.interceptors,
+        }[attr]
+        merged = {fn.__name__: fn for fn in discover_decorated(self, attr)}
+        merged |= {
+            name: load_plugged_fn(
+                name, spec, attr, decorated=merged.get(name), owner="env"
+            )
+            for name, spec in plugged.items()
+        }
+        fns = list(merged.values())
+        fns.sort(key=lambda fn: (-getattr(fn, f"{attr}_priority", 0), fn.__name__))
+        return fns
+
     def _agent_harness(self, agent: AgentConfig) -> HarnessConfig:
         """The role's harness config: its own pin, else the taskset's default."""
         return agent.harness if agent.harness is not None else self._default_harness
@@ -233,6 +264,8 @@ class Env(ABC, Generic[ConfigT]):
                 on_discard=on_discard,
                 warned_resources=self._warned_resources,
                 calls=calls,
+                interceptors=self._interceptors,
+                stops=self._stops,
             )
 
         agents = Agents(self.config, make)

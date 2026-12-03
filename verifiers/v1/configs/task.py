@@ -52,6 +52,10 @@ class TaskConfig(BaseConfig):
     """Typed `Request`, `Response`, or `Trace` stop predicates plugged by name and
     merged with the task's `@vf.stop` methods (a plugged function replaces a
     decorated one with the same name)."""
+    interceptors: dict[str, DecoratedFunctionConfig] = Field(default_factory=dict)
+    """Typed `Request` or `Response` interceptors plugged by name and merged with
+    the task's `@vf.intercept` methods (a plugged function replaces a decorated one
+    with the same name)."""
     metrics: dict[str, DecoratedFunctionConfig] = Field(default_factory=dict)
     """Metrics `(task, trace, runtime) -> float` plugged by name, merged with the
     task's `@vf.metric` methods."""

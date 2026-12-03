@@ -10,7 +10,14 @@ server; un-entered, each run brings its own."""
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -683,6 +690,8 @@ class Agent:
         self._entered = False
         self._server: InterceptionServer | None = None
         self._warned_resources: set[tuple[str, str]] = set()
+        self._interceptors: list[Callable[..., Any]] = []
+        self._stops: list[Callable[..., Any]] = []
 
     async def __aenter__(self) -> Self:
         if self._entered:
@@ -1269,6 +1278,8 @@ class Agent:
             "shared_tools": shared_tools,
             "interception": self._interception_for(run_is_local, task, shared_tools),
             "runtime": runtime,
+            "interceptors": self._interceptors,
+            "stops": self._stops,
         }
 
     @asynccontextmanager
@@ -1309,10 +1320,14 @@ class _EpisodeAgent(Agent):
         on_discard: Callable[[Trace], None] | None,
         warned_resources: set,
         calls: EpisodeCalls | None = None,
+        interceptors: Sequence[Callable[..., Any]] = (),
+        stops: Sequence[Callable[..., Any]] = (),
     ) -> None:
         super().__init__(config, interception=interception)
         # Resource warnings dedupe env-wide, not per episode.
         self._warned_resources = warned_resources
+        self._interceptors = list(interceptors)
+        self._stops = list(stops)
         self._name = name
         self._shared_tools = shared_tools
         self._task_cls = task_cls

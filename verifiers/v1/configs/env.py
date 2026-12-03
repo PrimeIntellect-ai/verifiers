@@ -18,6 +18,7 @@ from verifiers.v1.configs.interception import (
     InterceptionConfig,
 )
 from verifiers.v1.configs.retries import RetryConfig
+from verifiers.v1.configs.task import DecoratedFunctionConfig, StopFunctionConfig
 from verifiers.v1.configs.taskset import SharedTasksetConfig, TasksetConfig
 
 
@@ -56,6 +57,12 @@ class SharedEnvConfig(BaseConfig):
     `best-of-n` attempts together, so `-c` episodes carry `-c * n` live runs."""
     interception: InterceptionConfig = ElasticInterceptionPoolConfig()
     """The interception shape: `elastic` (default), `server`, or `static`."""
+    interceptors: dict[str, DecoratedFunctionConfig] = Field(default_factory=dict)
+    """Typed `Request` or `Response` interceptors plugged by name across every agent
+    run in the episode, merged with each task's `@vf.intercept` hooks."""
+    stops: dict[str, StopFunctionConfig] = Field(default_factory=dict)
+    """Typed `Request`, `Response`, or `Trace` stop predicates plugged by name across
+    every agent run in the episode, merged with each task's `@vf.stop` hooks."""
 
 
 class EnvConfig(SharedEnvConfig):

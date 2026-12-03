@@ -374,6 +374,7 @@ class Task(Generic[DataT, StateT, ConfigT]):
 
         plugged = {
             "stop": self.config.stops,
+            "intercept": self.config.interceptors,
             "metric": self.config.metrics,
             "reward": self.config.rewards,
         }[attr]

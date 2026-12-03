@@ -11,7 +11,10 @@ from verifiers.v1.rollout import Rollout
 from verifiers.v1.types import AssistantMessage, UserMessage
 
 PLUGGED_FNS_PY = """
-from verifiers.v1 import Trace
+from __future__ import annotations
+
+import verifiers.v1 as vf
+from verifiers.v1 import Request, Response, Trace
 
 
 async def reply_length(trace) -> float:
@@ -28,6 +31,22 @@ async def marker(trace) -> float:
 
 async def two_turns(trace: Trace) -> bool:
     return trace.num_turns >= 2
+
+
+def tag_request(request: vf.Request) -> vf.Request | None:
+    last = request.messages[-1]
+    if isinstance(last, vf.UserMessage) and isinstance(last.content, str):
+        updated = last.model_copy(update={"content": f"{last.content}:plugged"})
+        return request.model_copy(update={"messages": [*request.messages[:-1], updated]})
+    return None
+
+
+async def block_response(response: Response, trace: Trace) -> Response | None:
+    if response.message.content == "secret":
+        return response.model_copy(
+            update={"message": vf.AssistantMessage(content="blocked")}
+        )
+    return None
 """
 
 
@@ -43,6 +62,26 @@ class HookTask(vf.Task[HookData]):
     @vf.stop(skip_scoring=True)
     async def no_reply(self, trace: vf.Trace) -> bool:
         return trace.last_reply is None
+
+    @vf.intercept(priority=5)
+    def prefix_request(self, request: vf.Request) -> vf.Request | None:
+        last = request.messages[-1]
+        if isinstance(last, vf.UserMessage) and isinstance(last.content, str):
+            updated = last.model_copy(update={"content": f"orig:{last.content}"})
+            return request.model_copy(
+                update={"messages": [*request.messages[:-1], updated]}
+            )
+        return None
+
+    @vf.intercept
+    def suffix_request(self, request: vf.Request) -> vf.Request | None:
+        last = request.messages[-1]
+        if isinstance(last, vf.UserMessage) and isinstance(last.content, str):
+            updated = last.model_copy(update={"content": f"{last.content}:suffix"})
+            return request.model_copy(
+                update={"messages": [*request.messages[:-1], updated]}
+            )
+        return None
 
     @vf.reward
     async def lcs(self, trace: vf.Trace) -> float:
@@ -204,3 +243,229 @@ def test_skip_reason_per_limit(stop, skip, expected) -> None:
         trace=trace, _scoring_policy=ScoringConfig(skip=skip), _skip_scoring_stops={}
     )
     assert Rollout._scoring_skip(rollout) == expected
+
+
+async def test_plugged_interceptors_merge_override_and_wire_into_rollout(
+    tmp_path,
+) -> None:
+    from verifiers.v1.harnesses.null import NullHarness, NullHarnessConfig
+    from verifiers.v1.rollout import RolloutTimeouts
+    from verifiers.v1.session import RolloutLimits
+
+    fns = tmp_path / "fns.py"
+    fns.write_text(PLUGGED_FNS_PY)
+    config = vf.TaskConfig(
+        interceptors={
+            "prefix_request": vf.DecoratedFunctionConfig(
+                fn=f"{fns}:tag_request", priority=1
+            ),
+            "suffix_request": vf.DecoratedFunctionConfig(priority=10),
+            "guard": vf.DecoratedFunctionConfig(fn=f"{fns}:block_response"),
+        }
+    )
+    task = HookTask(HookData(idx=0, prompt="abc"), config)
+    agent_config = vf.AgentConfig(runtime=vf.SubprocessConfig())
+    route = vf.ModelRoute(
+        vf.ModelContext(
+            client=vf.EvalClientConfig(),
+            model="test-model",
+            sampling=vf.SamplingConfig(),
+        )
+    )
+    rollout = Rollout(
+        task=task,
+        agent_config=agent_config,
+        harness=NullHarness(NullHarnessConfig(id="null")),
+        route=route,
+        runtime_config=agent_config.runtime,
+        timeouts=RolloutTimeouts(),
+        limits=RolloutLimits(),
+    )
+
+    assert [fn.__name__ for fn in rollout._session.request_interceptors] == [
+        "suffix_request",
+        "prefix_request",
+    ]
+    assert [fn.__name__ for fn in rollout._session.response_interceptors] == ["guard"]
+
+    rewritten_req, req_records, req_stopped = await rollout._session.rewrite_request(
+        vf.Request(messages=[UserMessage(content="hi")])
+    )
+    assert req_stopped is None
+    assert rewritten_req.messages[-1].content == "hi:suffix:plugged"
+    assert [r.handler for _, r in req_records] == ["suffix_request", "prefix_request"]
+
+    (
+        rewritten_resp,
+        resp_records,
+        resp_stopped,
+    ) = await rollout._session.rewrite_response(
+        vf.Response(
+            id="resp_1",
+            created=0,
+            model="test-model",
+            finish_reason="stop",
+            message=AssistantMessage(content="secret"),
+        )
+    )
+    assert resp_stopped is None
+    assert rewritten_resp.message.content == "blocked"
+    assert [r.handler for r in resp_records] == ["guard"]
+
+    # a fn-less entry must name an existing decorated @vf.intercept method
+    missing = vf.TaskConfig(interceptors={"nope": vf.DecoratedFunctionConfig()})
+    with pytest.raises(ValueError, match="no @vf.intercept method named 'nope'"):
+        HookTask(HookData(idx=0, prompt="abc"), missing).hooks("intercept")
+
+    # a Trace-only hook is valid for @vf.stop, not for @vf.intercept
+    bad_boundary = vf.TaskConfig(
+        interceptors={"bad": vf.DecoratedFunctionConfig(fn=f"{fns}:two_turns")}
+    )
+    with pytest.raises(TypeError, match="Request or Response"):
+        Rollout(
+            task=HookTask(HookData(idx=0, prompt="abc"), bad_boundary),
+            agent_config=agent_config,
+            harness=NullHarness(NullHarnessConfig(id="null")),
+            route=route,
+            runtime_config=agent_config.runtime,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+
+
+async def test_env_level_interceptors_and_stops_apply_to_all_agents(
+    tmp_path,
+) -> None:
+    from verifiers.v1.harnesses.null import NullHarnessConfig
+
+    fns = tmp_path / "fns.py"
+    fns.write_text(PLUGGED_FNS_PY)
+
+    class MonitoredEnvConfig(vf.EnvConfig):
+        solver: vf.AgentConfig = vf.AgentConfig(
+            harness=NullHarnessConfig(id="null"),
+            runtime=vf.SubprocessConfig(),
+        )
+        helper: vf.AgentConfig = vf.AgentConfig(
+            harness=NullHarnessConfig(id="null"),
+            runtime=vf.SubprocessConfig(),
+        )
+
+    class MonitoredEnv(vf.Env[MonitoredEnvConfig]):
+        @vf.intercept(priority=2)
+        def env_prefix(self, request: vf.Request) -> vf.Request | None:
+            last = request.messages[-1]
+            if isinstance(last, vf.UserMessage) and isinstance(last.content, str):
+                updated = last.model_copy(update={"content": f"env:{last.content}"})
+                return request.model_copy(
+                    update={"messages": [*request.messages[:-1], updated]}
+                )
+            return None
+
+        @vf.stop(skip_scoring=True)
+        def env_stop(self, trace: vf.Trace) -> bool:
+            return trace.num_turns >= 3
+
+        async def run(self, task: vf.Task, agents: vf.Agents) -> None:
+            pass
+
+    cfg = MonitoredEnvConfig(
+        taskset=vf.TasksetConfig(id="gsm8k"),
+        interceptors={
+            "env_prefix": vf.DecoratedFunctionConfig(priority=20),
+            "prefix_request": vf.DecoratedFunctionConfig(
+                fn=f"{fns}:tag_request", priority=1
+            ),
+            "guard": vf.DecoratedFunctionConfig(fn=f"{fns}:block_response"),
+        },
+        stops={
+            "single_turn": vf.StopFunctionConfig(
+                fn=f"{fns}:two_turns", skip_scoring=-0.5
+            ),
+            "env_stop": vf.StopFunctionConfig(skip_scoring=False),
+        },
+    )
+    env = MonitoredEnv(cfg)
+    ctx = vf.ModelContext(
+        client=vf.EvalClientConfig(),
+        model="test-model",
+        sampling=vf.SamplingConfig(),
+    )
+    agents = env._episode_agents(ctx, [], None, None)
+
+    # Env hooks flow to every role, including on an env-minted plain Task.
+    plain_task = vf.Task(vf.TaskData(idx=0, prompt="hi"))
+    helper_params = agents.helper._rollout_params(
+        plain_task, None, {}, vf.ModelRoute(ctx)
+    )
+    helper_rollout = Rollout(task=plain_task, **helper_params)
+    assert [fn.__name__ for fn in helper_rollout._session.request_interceptors] == [
+        "env_prefix",
+        "prefix_request",
+    ]
+    assert [fn.__name__ for fn in helper_rollout._session.response_interceptors] == [
+        "guard"
+    ]
+    assert [fn.__name__ for fn in helper_rollout._session.trace_stops] == [
+        "env_stop",
+        "single_turn",
+    ]
+    assert helper_rollout._skip_scoring_stops == {"single_turn": -0.5}
+
+    # On a task with its own hooks, env hooks merge and win on name clash.
+    task = HookTask(HookData(idx=0, prompt="hi"))
+    solver_params = agents.solver._rollout_params(task, None, {}, vf.ModelRoute(ctx))
+    solver_rollout = Rollout(task=task, **solver_params)
+    assert [fn.__name__ for fn in solver_rollout._session.request_interceptors] == [
+        "env_prefix",
+        "prefix_request",
+        "suffix_request",
+    ]
+    rewritten, records, stopped = await solver_rollout._session.rewrite_request(
+        vf.Request(messages=[UserMessage(content="hi")])
+    )
+    assert stopped is None
+    assert rewritten.messages[-1].content == "env:hi:plugged:suffix"
+    assert [r.handler for _, r in records] == [
+        "env_prefix",
+        "prefix_request",
+        "suffix_request",
+    ]
+    # Env `single_turn` overrides HookTask's `single_turn` (and carries skip_scoring=-0.5).
+    assert solver_rollout._skip_scoring_stops == {
+        "no_reply": None,
+        "single_turn": -0.5,
+    }
+
+    # SharedEnvConfig propagates env-level interceptors and stops through merge_defaults.
+    shared = vf.SharedEnvConfig(
+        interceptors={"guard": vf.DecoratedFunctionConfig(fn=f"{fns}:block_response")},
+        stops={"limit": vf.StopFunctionConfig(fn=f"{fns}:two_turns")},
+    )
+    merged = vf.merge_defaults(shared, {"taskset": {"id": "gsm8k"}})
+    assert merged["interceptors"] == {
+        "guard": {"fn": f"{fns}:block_response", "priority": None}
+    }
+    assert merged["stops"] == {
+        "limit": {"fn": f"{fns}:two_turns", "priority": None, "skip_scoring": None}
+    }
+
+    # Invalid env-level interceptor boundary fails at Env construction.
+    with pytest.raises(TypeError, match="Request or Response"):
+        MonitoredEnv(
+            MonitoredEnvConfig(
+                taskset=vf.TasksetConfig(id="gsm8k"),
+                interceptors={"bad": vf.DecoratedFunctionConfig(fn=f"{fns}:two_turns")},
+            )
+        )
+
+    # A fn-less env entry must match an @vf.intercept / @vf.stop on the Env.
+    with pytest.raises(
+        ValueError, match="env has no @vf.intercept method named 'nope'"
+    ):
+        MonitoredEnv(
+            MonitoredEnvConfig(
+                taskset=vf.TasksetConfig(id="gsm8k"),
+                interceptors={"nope": vf.DecoratedFunctionConfig()},
+            )
+        )
