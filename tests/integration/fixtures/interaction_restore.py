@@ -49,6 +49,13 @@ class InteractionRestoreTask(vf.Task):
             ["sh", "-c", SERVER, "sh", nonce], {}, "server.log"
         )
 
+    @vf.stop
+    async def count_checks(self, trace: vf.Trace) -> bool:
+        """A host write inside each segment, before each model call: a replay does not
+        run it again, so a restore must bring its count back."""
+        trace.info["stop_checks"] = trace.info.get("stop_checks", 0) + 1
+        return False
+
     @vf.reward(weight=1.0)
     async def box_counter(self, trace: vf.Trace, runtime: Runtime) -> float:
         """The box recorded exactly nonce:1, nonce:2, nonce:3 — no duplicates, no skips."""

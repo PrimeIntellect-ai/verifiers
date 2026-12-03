@@ -767,7 +767,7 @@ class Rollout:
                 ):
                     # The caller replays the earlier segments first: the box's open
                     # call waits for `restore`, inside its segment's deadline.
-                    self._session.hold()
+                    self._session.admitted.clear()
                 if self._relay is not None and restored:
                     # A restored relay already runs and resends the harness's open
                     # call: move it to the new tunnel only once the box may reach it.
@@ -1008,6 +1008,8 @@ class Rollout:
                         return False
                     segment_start = self._segment_start = loop.time()
                     self._replaying = False
+                    # A restored box's open call waited for its segment to start.
+                    self._session.admitted.set()
                     if segment is not None and self._memory:
                         info_before = copy.deepcopy(trace.info)
                         state_before = self._dump_state()
@@ -1197,7 +1199,6 @@ class Rollout:
         checkpoint = self._restore
         assert checkpoint is not None and self._harness_session is not None
         self._harness_session.reattach(self._live("program"))
-        self._session.resume()
         return await self.step(on_input=on_input, segment=segment)
 
     async def wait_released(self) -> None:

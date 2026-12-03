@@ -809,10 +809,25 @@ async def test_interaction_mid_segment_and_idle_restore(
 
         second = load_environment(config.env)
         (task2,) = list(second.taskset)
-        async with second.serving():
-            resumed_ep = await second.run_slot(
-                RunSlot(task2, id=slot.id, restore=point), ctx
-            )
+        # The continued `Env.run` pauses after segment 0 replays, before the segment
+        # the save cut: the host holds the restored box's open call meanwhile.
+        entered, release_gate = asyncio.Event(), asyncio.Event()
+        set_idle_gate(entered, release_gate)
+        try:
+            async with second.serving():
+                slot2 = RunSlot(task2, id=slot.id, restore=point)
+                resuming = asyncio.ensure_future(second.run_slot(slot2, ctx))
+                try:
+                    async with asyncio.timeout(300):
+                        await entered.wait()
+                    restored_turns = slot2.traces[0].num_turns
+                    await asyncio.sleep(5)
+                    assert slot2.traces[0].num_turns == restored_turns
+                finally:
+                    release_gate.set()
+                resumed_ep = await resuming
+        finally:
+            set_idle_gate(None, None)
         (trace,) = resumed_ep.traces
         assert trace.ok, [error.message for error in trace.errors]
         assert trace.id == reference.id
@@ -821,6 +836,8 @@ async def test_interaction_mid_segment_and_idle_restore(
         assert trace.reward == 1.0
         assert trace.metrics["host_ledger"] == 1.0
         assert len(trace.info["interaction_replies"]) == 3
+        # The restored box asks its open call once more, which its stop check counts.
+        assert trace.info["stop_checks"] >= reference.info["stop_checks"]
         assert sum(node.parent is None for node in trace.nodes) == 1
 
         def messages(t):
