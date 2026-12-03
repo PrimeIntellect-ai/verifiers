@@ -766,30 +766,15 @@ def prepare_turn(
     )
 
 
-def _record_prefix_routes(
-    trace: Trace, prefix: list[int], response: MessageNode, rows: np.ndarray, start: int
-) -> None:
-    """Retain the smallest contiguous span covering this call's changed prefix rows."""
-    first = last = None
-    pos = 0
-    for nid in prefix:
-        node = trace.nodes[nid]
-        end = pos + len(node.token_ids)
-        lo, hi = max(pos, start), min(end, start + len(rows))
-        if lo < hi and node.routed_experts is not None:
-            old = node.routed_experts[lo - pos : hi - pos]
-            new = rows[lo - start : hi - start]
-            if old.shape != new.shape:
-                raise ValueError("Incompatible routed-expert shapes in shared prompt")
-            if not np.array_equal(old, new):
-                changed = np.flatnonzero(np.any(old != new, axis=(1, 2)))
-                if first is None:
-                    first = lo + int(changed[0])
-                last = lo + int(changed[-1]) + 1
-        pos = end
-    if first is not None:
-        response.routing_offset = first
-        response.routing_override = rows[first - start : last - start].copy()
+def _changed_routes(base, observed, offset):
+    """Return the absolute offset and smallest span covering the changed token rows."""
+    if base.shape != observed.shape:
+        raise ValueError("Incompatible routed-expert shapes in shared prompt")
+    changed = np.flatnonzero(np.any(base != observed, axis=(1, 2)))
+    if not changed.size:
+        return 0, None
+    first, last = int(changed[0]), int(changed[-1])
+    return offset + first, observed[first : last + 1]
 
 
 def _attribute_routed_experts(
@@ -799,32 +784,45 @@ def _attribute_routed_experts(
     path_len: int,
     payload: Any,
 ) -> None:
-    """Store new tokens' routes on their nodes and prefix corrections on the response."""
+    """Store new rows on their nodes and changed prefix rows on the response."""
     if payload is None:
         return
     raw = binascii.a2b_base64(payload["data"])
-    arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
+    rows = np.frombuffer(raw, dtype=payload.get("dtype", "uint8")).reshape(
         payload["shape"]
     )
+
+    # If any prefix tokens routed to different experts than already stored, save the
+    # routed experts from the changed span on the response node, instead of overwriting old nodes
     start = int(payload.get("start", 0) or 0)
-    off = path_len - start
-    _record_prefix_routes(
-        trace, prefix_node_ids, trace.nodes[new_node_ids[-1]], arr, start
-    )
-    needed = off + sum(len(trace.nodes[nid].token_ids) for nid in new_node_ids)
+    first, stop = len(rows), 0
+    end = -start  # Index of the node boundary in this call's payload.
+    for nid in prefix_node_ids:
+        node = trace.nodes[nid]
+        begin, end = end, end + len(node.token_ids)
+        lo, hi = max(0, begin), min(end, len(rows))
+        if node.routed_experts is None or lo >= hi:
+            continue
+        old = node.routed_experts[lo - begin : hi - begin]
+        offset, patch = _changed_routes(old, rows[lo:hi], lo)
+        if patch is not None:
+            first, stop = min(first, offset), offset + len(patch)
+    if first < stop:
+        response = trace.nodes[new_node_ids[-1]]
+        response.routing_offset = start + first
+        response.routing_override = rows[first:stop].copy()
+
+    # Slice the remaining routed experts onto each node created this turn.
+    end = path_len - start
+    last_token = end + sum(len(trace.nodes[i].token_ids) for i in new_node_ids)
     for nid in new_node_ids:
-        n = len(trace.nodes[nid].token_ids)
-        end = off + n
-        if n and 0 <= off and end <= arr.shape[0]:
-            # Own only this node's rows; a view would retain the turn's full-context array.
-            trace.nodes[nid].routed_experts = arr[off:end].copy()
-        elif n and arr.shape[0] and 0 <= off and end == needed == arr.shape[0] + 1:
-            # No forward pass follows the turn's final position, so it gets a placeholder: a
-            # copy of the previous row, appended to this node's slice of the array.
-            trace.nodes[nid].routed_experts = np.concatenate(
-                [arr[off:], arr[-1:]], axis=0
-            )
-        off = end
+        node = trace.nodes[nid]
+        begin, end = end, end + len(node.token_ids)
+        if 0 <= begin < end <= len(rows):
+            node.routed_experts = rows[begin:end].copy()
+        elif 0 <= begin < end == last_token == len(rows) + 1 and len(rows):
+            # The final token has no forward pass. Repeat its predecessor's row.
+            node.routed_experts = np.concatenate((rows[begin:], rows[-1:]))
 
 
 def _check_sampler_support(support: SamplerSupport, num_sampled: int) -> None:

@@ -136,13 +136,10 @@ def response_from_generate(
     prompt_ids = np.asarray(result.get("prompt_ids") or (), dtype=np.int32)
     completion_ids = np.asarray(result.get("completion_ids") or (), dtype=np.int32)
     routes = result.get("routed_experts")
+    token_count = len(prompt_ids) + len(completion_ids)
     if routes is not None and (
         routes.get("start", 0) != 0
-        or routes["shape"][0]
-        not in (
-            len(prompt_ids) + len(completion_ids) - 1,
-            len(prompt_ids) + len(completion_ids),
-        )
+        or routes["shape"][0] not in (token_count - 1, token_count)
     ):
         raise ValueError(
             "Router replay requires the current call's full routed-expert history"
