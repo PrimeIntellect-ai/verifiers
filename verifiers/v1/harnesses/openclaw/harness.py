@@ -141,11 +141,8 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
 
-    def __init__(self, config: OpenClawHarnessConfig) -> None:
-        super().__init__(config)
-        self._cataloged: dict[str, bool] = {}
-
     async def setup(self, runtime: Runtime) -> None:
+        self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
         logger.debug("Ensuring OpenClaw %s is installed", self.config.version)
@@ -168,7 +165,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
-        if model not in self._cataloged:
+        cataloged = getattr(self, "_cataloged", None)
+        if cataloged is None:
+            cataloged = self._cataloged = {}
+        if model not in cataloged:
             check_dir = f"{state_dir}/catalog-check"
             result = await runtime.run(
                 ["sh", "-c", CATALOG_CHECK],
@@ -180,8 +180,8 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                     "VF_OPENCLAW_MODEL": json.dumps(model),
                 },
             )
-            self._cataloged[model] = result.exit_code == 0
-        return self._cataloged[model]
+            cataloged[model] = result.exit_code == 0
+        return cataloged[model]
 
     async def prepare_acp(
         self,
