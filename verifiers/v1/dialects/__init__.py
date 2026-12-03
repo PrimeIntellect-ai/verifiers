@@ -6,8 +6,8 @@ from verifiers.v1.dialects.chat import (
     parse_message,
     parse_tools,
 )
-from verifiers.v1.dialects.gemini import GeminiInteractionsDialect
 from verifiers.v1.dialects.gemini_generate_content import GeminiGenerateContentDialect
+from verifiers.v1.dialects.gemini_interactions import GeminiInteractionsDialect
 from verifiers.v1.dialects.responses import ResponsesDialect
 
 DIALECTS: tuple[Dialect, ...] = (

@@ -208,10 +208,10 @@ async def scripted_model():
 
     from verifiers.v1.dialects.anthropic import AnthropicDialect
     from verifiers.v1.dialects.chat import ChatDialect
-    from verifiers.v1.dialects.gemini import GeminiInteractionsDialect
     from verifiers.v1.dialects.gemini_generate_content import (
         GeminiGenerateContentDialect,
     )
+    from verifiers.v1.dialects.gemini_interactions import GeminiInteractionsDialect
     from verifiers.v1.dialects.responses import ResponsesDialect
 
     def chat(model: str) -> dict:
