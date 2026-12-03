@@ -250,9 +250,11 @@ def load_plugged_fn(
     config: DecoratedFunctionConfig,
     attr: str,
     decorated: Callable[..., Any] | None = None,
+    *,
+    owner: str = "task",
 ) -> Callable[..., Any]:
-    """Build a task hook from a config entry: the imported async function — or, with
-    no `fn`, the task's `decorated` method it overrides — wrapped under the plugged
+    """Build a hook from a config entry: the imported function — or, with no `fn`,
+    the `owner`'s `decorated` method it overrides — wrapped under the plugged
     `name`, tagged like its `@vf.<attr>` equivalent. Unset metadata fields keep the
     wrapped function's tags."""
     if config.fn:
@@ -261,7 +263,7 @@ def load_plugged_fn(
         fn = decorated
     else:
         raise ValueError(
-            f"{attr} {name!r} plugs no `fn` and the task has no @vf.{attr} "
+            f"{attr} {name!r} plugs no `fn` and the {owner} has no @vf.{attr} "
             f"method named {name!r} to override"
         )
 

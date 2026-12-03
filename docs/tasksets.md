@@ -406,11 +406,14 @@ class JudgeTraceTaskset(vf.Taskset[JudgedTask, SetConfig]):
 
 ## Plugging hooks via config
 
-Stop conditions, metrics, and rewards can also be plugged into any task from config without touching the taskset's code. Each entry names a function by import path (`pkg.module:function` or `path/to/file.py:function`). Like decorated methods, scoring functions declare what they need by parameter name (`task`, `trace`, `runtime`), while a stop function's type annotation determines when it runs (see [stops and interception](#stops-and-interception)):
+Stop conditions, interceptors, metrics, and rewards can also be plugged into any task from config without touching the taskset's code. Each entry names a function by import path (`pkg.module:function` or `path/to/file.py:function`). Like decorated methods, scoring functions declare what they need by parameter name (`task`, `trace`, `runtime`), while a stop or interceptor function's type annotation determines when it runs (see [stops and interception](#stops-and-interception)):
 
 ```toml
 [env.taskset.task.stops]
 single_turn = { fn = "my_hooks.py:two_turns" }
+
+[env.taskset.task.interceptors]
+redact_tools = { fn = "my_hooks.py:redact_tools", priority = 10 }
 
 [env.taskset.task.metrics]
 reply_length = { fn = "my_hooks.py:reply_length", priority = 10 }
@@ -419,7 +422,7 @@ reply_length = { fn = "my_hooks.py:reply_length", priority = 10 }
 exact_match = { fn = "my_hooks.py:exact_match", weight = 0.5 }
 ```
 
-Plugged hooks merge with the task's decorated `@vf.stop`, `@vf.metric`, and `@vf.reward` methods; a plugged hook replaces a decorated method with the same name, making it easy to swap out an existing signal (such as `single_turn` above). Rewards accept a `weight`, stops accept `skip_scoring`, and every hook accepts a `priority`, while any omitted fields preserve the replaced method's existing settings.
+Plugged hooks merge with the task's decorated `@vf.stop`, `@vf.intercept`, `@vf.metric`, and `@vf.reward` methods; a plugged hook replaces a decorated method with the same name, making it easy to swap out an existing signal (such as `single_turn` above). Rewards accept a `weight`, stops accept `skip_scoring`, and every hook accepts a `priority`, while any omitted fields preserve the replaced method's existing settings. Interceptors and stops can also be plugged at the environment level (`[env.interceptors]` and `[env.stops]`, or via `@vf.intercept` / `@vf.stop` methods on an `Env` subclass) so they apply across every agent run in an episode, including tasks minted by multi-agent environments.
 
 Leaving `fn` out keeps the task's own decorated method and overrides only its metadata — for example, turning an existing zero-weight reward into an active training signal:
 
