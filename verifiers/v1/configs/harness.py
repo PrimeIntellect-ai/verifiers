@@ -12,7 +12,13 @@ from pydantic_config import BaseConfig
 ID = str
 """Plugin id: the name of an installed package exporting the plugin."""
 
-DialectName = Literal["chat_completions", "responses", "anthropic_messages"]
+DialectName = Literal[
+    "chat_completions",
+    "responses",
+    "anthropic_messages",
+    "gemini_interactions",
+    "gemini_generate_content",
+]
 """A model API wire format: a `Dialect.name`, and the values of the harness `dialect`
 setting."""
 

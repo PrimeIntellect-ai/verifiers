@@ -307,9 +307,30 @@ class Dialect(ABC, Generic[RespT]):
         (default: an `Authorization: Bearer` token; Anthropic uses `x-api-key`)."""
         return headers.get("Authorization", "").removeprefix("Bearer ")
 
-    def streaming(self, body: RawRequest) -> bool:
+    def request_model(self, request: Any, body: RawRequest) -> str | None:
+        """The model requested by the caller: usually `body['model']`, or extracted from
+        the URL path for dialects like Gemini `generateContent`."""
+        model = body.get("model")
+        return model if isinstance(model, str) and model else None
+
+    def streaming(self, body: RawRequest, path: str = "") -> bool:
         """Whether the request asks for a streamed (SSE) response."""
         return bool(body.get("stream"))
+
+    def resolve_upstream_path(
+        self, model: str, *, streaming: bool = False, route: str | None = None
+    ) -> str:
+        """The upstream provider path for this request. Defaults to `upstream_path`
+        (or `route` for an auxiliary request); dialects whose URL embeds the model or
+        streaming method override this."""
+        if route is not None:
+            return route.removeprefix("/v1") if route.startswith("/v1/v1/") else route
+        return self.upstream_path
+
+    def prepare_upstream_body(self, body: RawRequest) -> RawRequest:
+        """Return the JSON payload to send upstream. Defaults to `body`; dialects whose
+        routing metadata (e.g. `model`) lives in the URL rather than the body strip it here."""
+        return body
 
     def is_terminal_event(self, chunk: bytes) -> bool:
         """Whether this complete SSE event ends the model's turn for the client. The

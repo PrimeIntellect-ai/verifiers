@@ -153,7 +153,7 @@ class Config:
         )
 
     def swap(self, name: str, value: str) -> str:
-        if name == "x-api-key":
+        if name in ("x-api-key", "x-goog-api-key"):
             return self.tokens.get(value, value)
         scheme, _, token = value.partition(" ")
         token = token.strip()
@@ -521,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
         headers: dict[str, str] = {}
         for name, value in self.forwarded:
             lower = name.lower()
-            if lower in ("authorization", "x-api-key"):
+            if lower in ("authorization", "x-api-key", "x-goog-api-key"):
                 value = config.swap(lower, value)
             elif lower == RETRY_COUNT_HEADER and self.sent:
                 continue
