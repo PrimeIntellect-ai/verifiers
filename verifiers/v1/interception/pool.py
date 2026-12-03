@@ -99,9 +99,14 @@ class ElasticInterceptionPool(Interception):
 
     async def _free_retired(self) -> None:
         """Stop retired servers whose rollouts have left. A rollout still on one is using
-        its client, so that server waits for a later call. Shielded: an acquire cancelled
-        mid-stop would leave the listener open, with nothing left to close it."""
-        for server in [s for s in self.servers if not s.healthy and s.load == 0]:
+        its client, so that server waits for a later call. Claimed one at a time and
+        shielded: cancelling mid-stop finishes the claimed server without orphaning
+        the rest or racing concurrent acquires."""
+        while (
+            server := next(
+                (s for s in self.servers if not s.healthy and s.load == 0), None
+            )
+        ) is not None:
             self.servers.remove(server)
             try:
                 await run_shielded(server.stop())
@@ -110,14 +115,19 @@ class ElasticInterceptionPool(Interception):
                     "Failed to stop a retired interception server", exc_info=True
                 )
 
-    async def _server(self) -> InterceptionServer:
-        """A server with spare capacity — reuse one under `multiplex`, else bring up a new
-        one (its own tunnel, on `stack`, torn down with the pool). Acquires hold `_lock`;
-        the warm task runs before they reach this path."""
-        await self._free_retired()
+    def _pick(self) -> InterceptionServer | None:
         for server in self.servers:
             if server.healthy and server.load < self.config.multiplex:
                 return server
+        return None
+
+    async def _server(self) -> InterceptionServer:
+        """A server with spare capacity — reuse one under `multiplex`, else bring up a new
+        one (its own tunnel, on `stack`, torn down with the pool). Acquires hold `_lock`
+        only when growing; the warm task runs before they reach this path."""
+        await self._free_retired()
+        if (server := self._pick()) is not None:
+            return server
         # Pin prime explicitly — the only tunnel kind that can be minted on demand.
         server = InterceptionServer(
             InterceptionServerConfig(tunnel=PrimeTunnelConfig()),
@@ -142,10 +152,16 @@ class ElasticInterceptionPool(Interception):
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._warm_task)
             self._warm_task = None
-        # Register under the lock so concurrent acquires see each other's load.
-        async with self._lock:
-            server = await self._server()
+        await self._free_retired()
+        # Fast path: register synchronously on a healthy server with spare capacity,
+        # without waiting behind another rollout bringing up a new tunnel.
+        if (server := self._pick()) is not None:
             model_secret, state_secret = server.register(session)
+        else:
+            # Register under the lock so concurrent grows see each other's load.
+            async with self._lock:
+                server = await self._server()
+                model_secret, state_secret = server.register(session)
         try:
             yield server.base_url, model_secret, state_secret
         finally:
