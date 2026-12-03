@@ -438,7 +438,6 @@ class Handler(BaseHTTPRequestHandler):
         self.gave_up = False
         """Whether the relay gave up on this request (`fail`, `abandon`): it then never
         counts as one that went through."""
-        self.write_lock = threading.Lock()
         relay = self.server.relay
         try:
             while True:
@@ -710,24 +709,22 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, data: bytes) -> None:
         if not data:
             return
-        with self.write_lock:
-            self.scanner.feed(data)
-            if self.chunked:
-                data = b"%x\r\n%s\r\n" % (len(data), data)
-            try:
-                self.wfile.write(data)
-                self.wfile.flush()
-            except OSError as error:
-                raise ClientGone from error
+        self.scanner.feed(data)
+        if self.chunked:
+            data = b"%x\r\n%s\r\n" % (len(data), data)
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError as error:
+            raise ClientGone from error
 
     def finish_body(self) -> None:
         if self.chunked:
-            with self.write_lock:
-                try:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except OSError as error:
-                    raise ClientGone from error
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError as error:
+                raise ClientGone from error
 
     def fail(self, message: str) -> None:
         self.gave_up = True
