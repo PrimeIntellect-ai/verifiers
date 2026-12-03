@@ -274,12 +274,20 @@ class PrimeProcess(RuntimeProcess):
         self._detached = False
         self._closed = False
         self._pump_tasks: list[asyncio.Task[None]] = []
-        self.stdout = self._iter_queue(self._stdout_q)
-        self.stderr = self._iter_queue(self._stderr_q)
         if exit_code is not None:
             self._finish(code=exit_code)
         elif process is not None:
             self._start_pumps()
+
+    @property
+    def stdout(self) -> AsyncIterator[bytes]:
+        # Fresh async iterator per consumer so cancelling a pump across detach()
+        # does not permanently close the queue iterator for reattach().
+        return self._iter_queue(self._stdout_q)
+
+    @property
+    def stderr(self) -> AsyncIterator[bytes]:
+        return self._iter_queue(self._stderr_q)
 
     def _finish(
         self, *, code: int | None = None, error: BaseException | None = None
@@ -391,11 +399,15 @@ class PrimeProcess(RuntimeProcess):
             self._process = None
         pending_stdout = self._drain_queue(self._stdout_q)
         pending_stderr = self._drain_queue(self._stderr_q)
-        # Re-seed local queues so an in-place reattach keeps every unread chunk.
+        # Re-seed local queues so an in-place reattach keeps every unread chunk
+        # (and EOF sentinel if the process had already exited).
         for chunk in pending_stdout:
             self._stdout_q.put_nowait(chunk)
         for chunk in pending_stderr:
             self._stderr_q.put_nowait(chunk)
+        if self._exit_code is not None:
+            self._stdout_q.put_nowait(None)
+            self._stderr_q.put_nowait(None)
         return {
             "session_uuid": self.session_uuid,
             "after_sequence": self._after_sequence,

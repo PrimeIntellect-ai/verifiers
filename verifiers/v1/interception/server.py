@@ -843,8 +843,11 @@ class InterceptionServer(Interception):
             result = await session.execution_bridge.handle(body)
             await session.flowing.wait()
             response = web.json_response(result)
-            await response.prepare(request)
-            await response.write_eof()
+            try:
+                await response.prepare(request)
+                await response.write_eof()
+            except ConnectionResetError:
+                return response
             req_id = body.get("request_id")
             if isinstance(req_id, str):
                 session.execution_bridge.mark_sent(req_id)

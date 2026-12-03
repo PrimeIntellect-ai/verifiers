@@ -1281,20 +1281,27 @@ class RolloutSession:
         else:
             if self.remote_tool_handler is not None and not deferred:
                 raise HarnessError("split tool gate received an unsampled call")
+            # Non-matching native calls (e.g. RLM `jobs.start` / `services.start` or
+            # Codex Code Mode nested tools) have no single sampled model tool_call.
+            # When the trace has multiple active branches (e.g. RLM sub-agents),
+            # judge against the policy without requiring a single branch.
             native_worker = self.execution_bridge is not None
             native_leaves = (
                 graph.leaves(self.trace)
                 if deferred or native_worker
                 else [leaf for leaf, _ in leaves]
             )
-            if len(native_leaves) > 1 or (
-                not native_leaves and not (deferred or native_worker)
-            ):
+            if not native_leaves and not (deferred or native_worker):
                 raise HarnessError(
                     "native tool gate requires one active conversation branch"
                 )
+            if len(native_leaves) > 1 and not native_worker:
+                raise HarnessError(
+                    "native tool gate requires one active conversation branch"
+                )
+            target_leaf = native_leaves[0] if len(native_leaves) == 1 else -1
             return await self._decide_native_tool(
-                native_leaves[0] if native_leaves else -1, tool_call_id, name, arguments
+                target_leaf, tool_call_id, name, arguments
             )
         return self._decision_payload(verdict)
 

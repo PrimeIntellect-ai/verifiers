@@ -461,6 +461,10 @@ def copy_output(stream, output):
         cursor = 0
         retries = 0
         while True:
+            # Checkpoints freeze both VMs while `copy_output` is reading a live
+            # `/execution/stream`. A clean EOF on the relay socket must break out
+            # and reconnect at `cursor` (handled by `hdr is None`); wait briefly
+            # before reconnecting so a rapid drop doesn't spin.
             conn = _vf_make_conn(_exec_parts, timeout=3600)
             try:
                 query = urllib.parse.urlencode(
@@ -474,11 +478,14 @@ def copy_output(stream, output):
                 response = conn.getresponse()
                 if response.status != 200:
                     response.read()
+                    if response.status in (502, 503, 504):
+                        raise OSError(f"execution stream returned HTTP {response.status}")
                     raise RuntimeError(f"execution stream returned HTTP {response.status}")
                 retries = 0
                 while True:
                     hdr = _read_exact(response, 12)
                     if hdr is None:
+                        time.sleep(0.1)
                         break
                     seq, size = struct.unpack("!QI", hdr)
                     if seq == 0 and size == 0:
@@ -492,7 +499,7 @@ def copy_output(stream, output):
                     _deliver_output(stream, output, pending, data)
             except (OSError, http.client.HTTPException):
                 retries += 1
-                if retries > 10:
+                if retries > 60:
                     raise
                 time.sleep(min(0.2 * retries, 2.0))
             finally:

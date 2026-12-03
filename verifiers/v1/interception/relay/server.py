@@ -497,6 +497,15 @@ class Handler(BaseHTTPRequestHandler):
                         log(f"{self.command} {self.label} {self.sent_status}{retried}")
                     return
                 if self.scanner.data:
+                    if self.label.endswith("/execution/stream"):
+                        # Resumable binary stream: close cleanly so the bridge's
+                        # copy_output() loop reconnects at its last sequence cursor
+                        # without poisoning the relay's failures file.
+                        log(
+                            f"{self.command} {self.label}: aborted after data, closing for reconnect"
+                        )
+                        self.reset()
+                        return
                     log(f"{self.command} {self.label}: aborted after data, closing")
                     self.abandon("upstream changed after the response started")
                     return
@@ -695,6 +704,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.scanner.data:
                     # No body data went out: the retry can still answer.
                     return False
+                if self.label.endswith("/execution/stream"):
+                    self.reset()
+                    return True
                 self.abandon(f"upstream broke mid-body: {error!r}")
                 return True
             # Data read after the abort is dropped: the retry sends it again.
