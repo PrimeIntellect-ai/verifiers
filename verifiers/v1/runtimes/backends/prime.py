@@ -68,6 +68,16 @@ node, and the node may have no room until other boxes leave."""
 _LOST_PAUSE_SECONDS = 30
 """How long a lost network pause answer is looked for: the platform may still be taking
 the request that the client gave up on."""
+_BOOT_IDENTITY_ATTEMPTS = 5
+_BOOT_IDENTITY_INITIAL_SECONDS = 0.5
+_BOOT_IDENTITY_MAX_SECONDS = 3.0
+"""How a sandbox boot time is read after creation starts running. Restart detection
+compares every later observation with it, so a transient status failure is retried and
+a persistent one fails provisioning instead of leaving commands unwatched."""
+_WATCH_INITIAL_SECONDS = 0.5
+_WATCH_MAX_SECONDS = 3.0
+"""How often a running command checks that its sandbox is still the one it started on.
+Backs off from the first to the second, so a lost box is reported within seconds."""
 _OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
 """Maximum retained bytes per command output stream."""
 _PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
@@ -205,6 +215,11 @@ class PrimeBackend(RuntimeBackend):
         """Memory snapshots taken of this box. Each one ended the open streams into it."""
         self._network_pauses: set[str] = set()
         """Network checkpoints of this box's pauses: a lost pause answer is a newer one."""
+        # Provider boot time of the live sandbox. A later `get` with a different
+        # `started_at` means the box restarted under the same id and lost in-flight
+        # commands (see #2814). Captured before any command runs, so its absence is a
+        # provisioning failure rather than an unwatched command.
+        self._boot_started_at: Any | None = None
 
     @property
     def published_port(self) -> int:
@@ -342,6 +357,9 @@ class PrimeBackend(RuntimeBackend):
                     # Teardown deletes only the newest id.
                     with contextlib.suppress(Exception):
                         await self._client.delete(self.info.id)
+            # Capture boot identity after the sandbox is RUNNING, before any command
+            # runs, so a later restart under the same id is detectable.
+            self._boot_started_at = await self._capture_boot_started_at()
             logger.debug(
                 "Started prime runtime %s in %s image=%s%s",
                 self.info.id,
@@ -680,6 +698,95 @@ class PrimeBackend(RuntimeBackend):
             policy.get("deny"),
         )
 
+    async def _capture_boot_started_at(self) -> Any:
+        """Return the boot time of the sandbox, or fail provisioning.
+
+        A later `get` with a different `started_at` means the box restarted under the
+        same id and the command it was running is gone (#2814). Commands therefore
+        must not start without a baseline, and a transient status failure is retried
+        instead of silently disabling that check.
+        """
+        delay = _BOOT_IDENTITY_INITIAL_SECONDS
+        last_error: BaseException | None = None
+        for attempt in range(_BOOT_IDENTITY_ATTEMPTS):
+            try:
+                sandbox = await self._client.get(self.info.id)
+            except Exception as e:  # noqa: BLE001 - retried below, then fails the boot
+                last_error = e
+                logger.debug(
+                    "Could not read boot time of prime sandbox %s (attempt %d/%d) - %s",
+                    self.info.id,
+                    attempt + 1,
+                    _BOOT_IDENTITY_ATTEMPTS,
+                    e,
+                )
+            else:
+                if sandbox.started_at is not None:
+                    return sandbox.started_at
+                last_error = SandboxError(
+                    f"prime sandbox {self.info.id} reported no boot time"
+                )
+            if attempt + 1 < _BOOT_IDENTITY_ATTEMPTS:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _BOOT_IDENTITY_MAX_SECONDS)
+        raise SandboxError(
+            f"prime sandbox {self.info.id} boot identity unavailable; refusing to run "
+            f"an unwatched command: {last_error}"
+        ) from last_error
+
+    def _require_boot_identity(self) -> Any:
+        if self._boot_started_at is None:
+            raise SandboxError(
+                f"prime sandbox {self.info.id} has no boot identity; refusing to run "
+                "a command it cannot watch for a restart"
+            )
+        return self._boot_started_at
+
+    async def _watch_sandbox(self, boot_started_at: Any) -> None:
+        """Raise when the sandbox this command started on is gone or replaced.
+
+        A restarted box can stay API-`RUNNING` under the same id while the original
+        process and its exit state are gone. Without this watch, `process.wait()` can
+        poll forever when scoring has no deadline (`HarborConfig.ignore_timeouts`).
+        A failed status observation proves nothing and is ignored.
+        """
+        delay = _WATCH_INITIAL_SECONDS
+        snapshots = self._snapshots
+        while True:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WATCH_MAX_SECONDS)
+            if self._client is None or self.info.id is None:
+                # Teardown released the backend while the command was still running.
+                raise SandboxError(
+                    f"prime sandbox {self.info.id} was released during command"
+                )
+            try:
+                sandbox = await self._client.get(self.info.id)
+            except Exception as e:  # noqa: BLE001 - an unreachable provider is not a confirmed loss
+                logger.debug(
+                    "Ignoring failed status check on prime sandbox %s - %s",
+                    self.info.id,
+                    e,
+                )
+                continue
+            if sandbox.status in _DEAD_STATUSES:
+                raise SandboxError(
+                    f"prime sandbox {self.info.id} became {sandbox.status} during command"
+                )
+            if sandbox.status != "RUNNING":
+                continue
+            if self._snapshots != snapshots:
+                # A pause and resume keeps the same box; if the provider refreshes
+                # `started_at` on resume, adopt it rather than call the pause a restart.
+                snapshots = self._snapshots
+                if sandbox.started_at is not None:
+                    boot_started_at = sandbox.started_at
+                continue
+            if sandbox.started_at is not None and sandbox.started_at != boot_started_at:
+                raise SandboxError(
+                    f"prime sandbox {self.info.id} restarted during command"
+                )
+
     async def run(
         self,
         runtime: Runtime,
@@ -688,6 +795,7 @@ class PrimeBackend(RuntimeBackend):
         *,
         program: Program | None = None,
     ) -> ProgramResult:
+        self._require_boot_identity()
         await self._awake.wait()
         try:
             # Command sessions survive task cleanup of shared scratch directories.
@@ -719,6 +827,7 @@ class PrimeBackend(RuntimeBackend):
         *,
         program: Program | None = None,
     ) -> ProgramResult:
+        self._require_boot_identity()
         while True:
             await self._awake.wait()
             snapshots = self._snapshots
@@ -753,19 +862,38 @@ class PrimeBackend(RuntimeBackend):
                 del tail[:-_OUTPUT_TAIL_BYTES]
 
         stdout, stderr = bytearray(), bytearray()
+        watch: asyncio.Task[None] | None = None
         try:
+            watch = asyncio.create_task(
+                self._watch_sandbox(self._require_boot_identity())
+            )
             while True:
                 snapshots = self._snapshots
-                try:
-                    *_, exit_code = await asyncio.gather(
-                        collect(process.stdout, stdout),
-                        collect(process.stderr, stderr),
-                        process.wait(),
+
+                async def await_command(current=process):
+                    return await asyncio.gather(
+                        collect(current.stdout, stdout),
+                        collect(current.stderr, stderr),
+                        current.wait(),
                     )
+
+                wait = asyncio.create_task(await_command())
+                watched = False
+                try:
+                    done, _ = await asyncio.wait(
+                        {wait, watch}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    watched = wait not in done
+                    if watched:
+                        # The command cannot finish here: the sandbox was lost or
+                        # replaced.
+                        await watch
+                    *_, exit_code = await wait
                     break
                 except Exception as e:
-                    if snapshots == self._snapshots and not self._stopped_by_snapshot(
-                        e
+                    if watched or (
+                        snapshots == self._snapshots
+                        and not self._stopped_by_snapshot(e)
                     ):
                         raise
                     session = process.session_uuid
@@ -776,11 +904,20 @@ class PrimeBackend(RuntimeBackend):
                     # The new stream replays the output sandboxd kept from the start.
                     stdout.clear()
                     stderr.clear()
+                finally:
+                    if not wait.done():
+                        wait.cancel()
+                    await asyncio.gather(wait, return_exceptions=True)
+        except SandboxError:
+            raise
         except (
             Exception
         ) as e:  # a sandbox/API failure is one rollout's problem, not the eval's
             raise SandboxError(f"prime exec failed: {e}") from e
         finally:
+            if watch is not None:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
             # Closing signals and reaps a running process, then releases its stream.
             await run_shielded(process.aclose())
         return ProgramResult(
