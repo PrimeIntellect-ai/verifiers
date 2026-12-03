@@ -651,6 +651,22 @@ async def _mount(runtime, name: str, mounts: list[NativeMount]) -> None:
 async def _import_image(client, project, container: str, identity: str) -> str:
     """Cache a private VM image by its filesystem layers and container workdir."""
     name = "vf-compose-" + hashlib.sha256(identity.encode()).hexdigest()
+
+    async def lookup() -> list:
+        return [
+            image
+            for image in (await client.list(search=name)).data
+            if image.image_name == name
+            and image.image_tag == "v4"
+            and image.artifact_type == "VM_SANDBOX"
+        ]
+
+    # Fast path: avoid acquiring the cross-process build lock on a warm remote hit.
+    async with asyncio.timeout(1800):
+        for image in await lookup():
+            if image.status == "COMPLETED" and image.display_ref:
+                return image.display_ref
+
     locks = CACHE_DIR / "compose-images"
     locks.mkdir(parents=True, exist_ok=True)
     # Worker processes share the build cache; only one prepares a given image.
@@ -663,13 +679,7 @@ async def _import_image(client, project, container: str, identity: str) -> str:
                 await asyncio.sleep(1)
         async with asyncio.timeout(1800):
             while True:
-                existing = [
-                    image
-                    for image in (await client.list(search=name)).data
-                    if image.image_name == name
-                    and image.image_tag == "v4"
-                    and image.artifact_type == "VM_SANDBOX"
-                ]
+                existing = await lookup()
                 for image in existing:
                     if image.status == "COMPLETED" and image.display_ref:
                         return image.display_ref
