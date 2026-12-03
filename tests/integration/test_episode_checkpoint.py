@@ -28,7 +28,9 @@ from dataclasses import dataclass, field
 
 import pytest
 from conftest import _eval_config
+from grid import grid
 from test_rollout_checkpoint import (  # noqa: F401 - `taken` is a fixture
+    NEEDS,
     assert_no_leaks,
     taken,
 )
@@ -503,4 +505,92 @@ async def test_a_lost_snapshot_starts_only_its_call_over(models, taken):  # noqa
     assert_same_episode(continued, reference)
     assert models.turns("a") == []
     assert models.turns("b")[0] == 1
+    await assert_no_leaks(taken)
+
+
+JUDGE_POLICY = (
+    "Check EMPIRICALLY that the agent echoed the word back. Run at least three "
+    "separate shell commands to inspect the box before you write the verdict."
+)
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime", grid(needs=(*NEEDS, "shell")), indirect=True
+)
+async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
+    taken,  # noqa: F811
+    harness,
+    harness_runtime,
+):
+    """The solver and the judge run `harness` with the CI model, the judge in the
+    solver's box (shared scoring). The save takes the judge during its run. A second
+    env continues the episode: the solver restores the box the judge saved and scores
+    again, and the judge continues in that box, with the harness program it borrowed
+    the box for still running."""
+    if harness.id == "openclaw":
+        # Its gateway drops in a box it borrowed, with no checkpoint involved too.
+        pytest.skip("openclaw fails as an agentic judge in the solver's box")
+    seat = {"harness": harness.model_dump(mode="json", exclude_unset=True)}
+    config = _eval_config(
+        "echo",
+        harness=None,
+        env={
+            "id": "agentic-judge",
+            "solver": {
+                **seat,
+                "runtime": harness_runtime,
+                "scoring": {"mode": "shared"},
+                # The judge installs its harness in the box during the solver's scoring.
+                "timeout": {"scoring": 600},
+            },
+            "judge": {**seat, "max_output_tokens": 8192},
+            "task": {"prompt": JUDGE_POLICY},
+            "score": {"task_weight": 0.5},
+        },
+        max_turns=12,
+        rollout_timeout=600,
+    )
+    ctx = context(config)
+
+    env = load_environment(config.env)
+    task = next(iter(env.taskset))
+    saves: list[dict] = []
+    async with env.serving():
+        (slot,) = env.slots(task)
+        running = asyncio.ensure_future(env.run_slot(slot, ctx))
+        try:
+            async with asyncio.timeout(900):
+                while True:
+                    assert not running.done(), "the episode ended before the save"
+                    judge = [t for t in slot.traces if t.agent.name == "judge"]
+                    if judge and judge[0].num_turns >= 1:
+                        saves += await save_all()
+                        point, _ = episode_restore_point(slot, saves)
+                        if point is not None:
+                            break
+                    await asyncio.sleep(0.2)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+    # Saves that the point does not continue from, once the boxes are gone.
+    kept = {s["id"] for s in point["snapshots"]}
+    unused = [s for p in saves for s in restore_entry(p)["snapshots"].values()]
+    unused = [Snapshot.model_validate(s) for s in unused if s["id"] not in kept]
+    if unused:
+        await PrimeBackend.discard(unused)
+    point = pickle.loads(pickle.dumps(point))
+    (judge_entry,) = [c for c in point["calls"] if c["seat"] == "judge"]
+    judge_turns = sum(node["sampled"] for node in judge_entry["trace"]["nodes"])
+
+    second = load_environment(config.env)
+    async with second.serving():
+        episode = await second.run_slot(RunSlot(task, id=slot.id, restore=point), ctx)
+    traces = {t.agent.name: t for t in episode.traces}
+    solver, judge = traces["solver"], traces["judge"]
+    assert solver.ok and judge.ok, [e.message for t in episode.traces for e in t.errors]
+    assert judge.has_restored and solver.has_restored
+    assert judge.num_turns > judge_turns >= 1
+    assert solver.agent.runtime.id == judge.agent.runtime.id
+    assert isinstance(judge.info.get("verdict"), dict)
+    await discard_point(point)
     await assert_no_leaks(taken)
