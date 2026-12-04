@@ -88,6 +88,7 @@ class ExecutionEnv:
     bridge: ExecutionConnection
     gate_url: str
     mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
+    fuse_mounted: bool = False
 
 
 class Harness(ABC, Generic[ConfigT]):

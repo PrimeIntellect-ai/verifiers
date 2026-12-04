@@ -162,6 +162,17 @@ class Deployment:
         await backend.start()
         return backend
 
+    async def own_gang(self, backends: list[PrimeBackend]) -> list[PrimeBackend]:
+        """Acquire multiple Prime targets together on one physical node via gang scheduling."""
+        for backend in backends:
+            if id(backend) in self._owned:
+                raise ValueError("runtime already owned by this deployment")
+            self._owned.add(id(backend))
+            register(backend)
+            self._stack.push_async_callback(backend.stop)
+        await PrimeBackend.start_gang(backends)
+        return backends
+
     async def enter(self, resource):
         """Own a provider resource such as a network or composed service group."""
         return await self._stack.enter_async_context(resource)

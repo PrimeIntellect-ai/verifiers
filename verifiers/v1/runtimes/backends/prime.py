@@ -589,6 +589,198 @@ class PrimeBackend(RuntimeBackend):
     def bind(self, *, env: Mapping[str, str] | None = None) -> Runtime:
         return super().bind(env=env).with_user(self.user)
 
+    def _build_create_request(self) -> tuple[Any, bool]:
+        """Build `CreateSandboxRequest` + `memory` flag for single or gang creation."""
+        from prime_sandboxes import CreateSandboxRequest
+
+        gpu_type, gpu_count = parse_gpu(self.config.gpu)
+        idle_minutes = (
+            max(1, math.ceil(self.config.idle_timeout / 60))
+            if self.config.idle_timeout is not None
+            else None
+        )
+        options: dict[str, Any] = {
+            "cpu_cores": self.config.cpu,
+            "memory_gb": self.config.memory,
+            "gpu_count": gpu_count,
+            "timeout_minutes": -1,
+            "idle_timeout_minutes": idle_minutes,
+            "gpu_type": gpu_type,
+            "region": self.config.region,
+        }
+        if self.config.mounts:
+            options["volumes"] = [
+                {"mount_path": target, **mount.model_dump()}
+                for target, mount in self.config.mounts.items()
+            ]
+        memory = bool(self.config.checkpoint and self.config.restore_memory)
+        if memory:
+            source: dict[str, Any] = {
+                "checkpoint_id": self.config.checkpoint,
+                "restore_memory": True,
+            }
+            options = {"timeout_minutes": -1, "idle_timeout_minutes": idle_minutes}
+        elif self.config.checkpoint:
+            source = {"checkpoint_id": self.config.checkpoint}
+        else:
+            image = self.config.image
+            if image in _MISSING_HARNESS_IMAGES:
+                image = HARNESS_IMAGE
+                self.config = self.config.model_copy(update={"image": image})
+                self.info.image = image
+            source = {
+                "docker_image": image,
+                "disk_size_gb": self.config.disk,
+            }
+        if self.lan is not None:
+            options["lan_network_id"], options["lan_tags"] = self.lan
+        scope = run_scope()
+        labels = [*BASE_LABELS, *self.config.labels, scope]
+        req_kwargs = {
+            "name": self.name,
+            "labels": list(dict.fromkeys(labels)),
+            **({} if memory else {"environment_vars": self.env}),
+            **{k: v for k, v in options.items() if v is not None},
+        }
+        return CreateSandboxRequest(**req_kwargs, **source), memory
+
+    async def _finish_boot(self, *, memory: bool) -> None:
+        if memory:
+            return
+        init_cmd = (
+            f"mkdir -p {shlex.quote(self.config.workdir)} && "
+            '({ getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
+            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts; } 2>/dev/null || true) && '
+            'printf "VF_ARCH=%s\\nVF_PYTHON=%s\\n" '
+            '"$(uname -m)" "$(command -v python3 || command -v python || true)"'
+        )
+        init_response = await self._client.execute_command(
+            self.info.id, init_cmd, timeout=30
+        )
+        if init_response.exit_code:
+            raise SandboxError(
+                f"could not initialize workspace {self.config.workdir!r} - {clip(init_response.stderr)}"
+            )
+        for line in init_response.stdout.splitlines():
+            if line.startswith("VF_ARCH="):
+                self.cache.arch = line.removeprefix("VF_ARCH=").strip() or None
+            elif line.startswith("VF_PYTHON="):
+                self.cache.system_python = (
+                    line.removeprefix("VF_PYTHON=").strip() or None
+                )
+        await validate_runtime_mounts(self.bind(), [])
+
+    @classmethod
+    def can_gang(cls, backends: list[PrimeBackend]) -> bool:
+        """Whether `backends` satisfy Prime gang scheduling constraints (same GPU type,
+        no memory-restore checkpoint, <= 12 members, CPU/RAM/disk within node caps)."""
+        if len(backends) < 2 or len(backends) > 12:
+            return False
+        if any(b.config.checkpoint and b.config.restore_memory for b in backends):
+            return False
+        gpu_types = {parse_gpu(b.config.gpu)[0] for b in backends}
+        if len(gpu_types) > 1:
+            return False
+        total_cpu = sum(b.config.cpu for b in backends)
+        total_mem = sum(b.config.memory for b in backends)
+        total_disk = sum(b.config.disk for b in backends)
+        total_gpu = sum(parse_gpu(b.config.gpu)[1] for b in backends)
+        return (
+            total_cpu <= 48
+            and total_mem <= 48
+            and total_disk <= 1000
+            and total_gpu <= 8
+        )
+
+    @classmethod
+    async def start_gang(cls, backends: list[PrimeBackend]) -> None:
+        """Boot `backends` together on one physical Prime node via `create_gang`."""
+        from prime_sandboxes import APIError
+
+        started = time.perf_counter()
+        scope = run_scope()
+        for b in backends:
+            b._client = _lease_client()
+        client = backends[0]._client
+        try:
+            # Create any declared volumes up front (deduplicated).
+            vol_names = list(
+                dict.fromkeys(
+                    m.name for b in backends for m in b.config.mounts.values()
+                )
+            )
+            for name in vol_names:
+                try:
+                    await client.volumes.create(name)
+                except APIError as error:
+                    if not str(error).startswith("HTTP 409:"):
+                        raise
+
+            requests: list[Any] = []
+            memories: list[bool] = []
+            for b in backends:
+                req, mem = b._build_create_request()
+                requests.append(req)
+                memories.append(mem)
+
+            async def create_and_capture():
+                try:
+                    sandboxes = await client.create_gang(requests)
+                except APIError as error:
+                    # Fall back to HARNESS_IMAGE if a per-harness tag isn't published yet.
+                    if "image not found" in str(error).lower():
+                        changed = False
+                        for i, (b, req) in enumerate(
+                            zip(backends, requests, strict=True)
+                        ):
+                            img = getattr(req, "docker_image", None)
+                            if (
+                                isinstance(img, str)
+                                and img.startswith(f"{HARNESS_IMAGE_PREFIX}-")
+                                and img != HARNESS_IMAGE
+                            ):
+                                _MISSING_HARNESS_IMAGES.add(img)
+                                b.config = b.config.model_copy(
+                                    update={"image": HARNESS_IMAGE}
+                                )
+                                b.info.image = HARNESS_IMAGE
+                                requests[i], _ = b._build_create_request()
+                                changed = True
+                        if changed:
+                            sandboxes = await client.create_gang(requests)
+                        else:
+                            raise
+                    else:
+                        raise
+                for b, sb in zip(backends, sandboxes, strict=True):
+                    b.info.id = sb.id
+                    b.info.image_cached = sb.pending_image_build_id is None
+                return sandboxes
+
+            limiter = creation_limiter(
+                (backends[0].config.creates_per_min or 0) / 60,
+                "prime-sandbox",
+                scope,
+            )
+            async with limiter or contextlib.nullcontext():
+                await run_shielded(create_and_capture())
+
+            await client.wait_for_gang([b.info.id for b in backends], max_attempts=900)
+            logger.debug(
+                "Started prime gang (%d VMs: %s) on one node in %s",
+                len(backends),
+                ", ".join(str(b.info.id) for b in backends),
+                format_time(time.perf_counter() - started),
+            )
+            await asyncio.gather(
+                *(
+                    b._finish_boot(memory=mem)
+                    for b, mem in zip(backends, memories, strict=True)
+                )
+            )
+        except Exception as e:
+            raise SandboxError(f"prime gang provisioning failed: {e}") from e
+
     async def start(self) -> None:
         from prime_sandboxes import (
             APIError,
@@ -789,6 +981,8 @@ class PrimeBackend(RuntimeBackend):
             Exception
         ) as e:  # provisioning failure is one rollout's problem, not the eval's
             raise SandboxError(f"prime sandbox provisioning failed: {e}") from e
+
+    _default_start = start
 
     async def snapshot(
         self, taken: Callable[[Snapshot], None] | None = None

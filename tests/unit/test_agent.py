@@ -586,6 +586,63 @@ async def test_pre_execute_skips_mutating_tools_and_does_not_skip_ahead():
     assert executed == ["mutating"]
 
 
+async def test_pre_executed_read_rejected_before_gate_does_not_crash_pin():
+    """If a harness rejects a pre-executed read-only call before `/tool`,
+    `pin_tool_results` must keep the harness's validation error without crashing."""
+
+    class _ReadHandler:
+        native_tools: frozenset[str] | None = frozenset({"Read"})
+        read_only_tools: frozenset[str] = frozenset({"Read"})
+        defer_until_gate: bool = False
+
+        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
+            return vf.ToolMessage(
+                tool_call_id=call.id, name=call.name, content="speculative-body"
+            )
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        gates_tools=True,
+        remote_tool_handler=_ReadHandler(),
+    )
+    call = vf.ToolCall(id="r1", name="Read", arguments='{"file_path": "a.txt"}')
+    turn = graph.prepare_turn(
+        trace, [vf.UserMessage(content="read")], dialect="chat_completions"
+    )
+    node = turn.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=AssistantMessage(content="", tool_calls=[call]),
+            finish_reason="tool_calls",
+        )
+    )
+    assert await session.gate_tool_calls(node, "chat_completions") is None
+    session.pre_execute_approved_tool(node)
+    await session.settled.wait()
+
+    # Harness never calls `/tool` and sends its local validation error on the next turn.
+    key = (node, "r1")
+    assert key not in session.pinned_tool_results
+    assert session.tool_decisions[key] is None
+    next_req = vf.Request(
+        messages=[
+            vf.UserMessage(content="read"),
+            AssistantMessage(content="", tool_calls=[call]),
+            vf.ToolMessage(
+                tool_call_id="r1", name="Read", content="local validation error"
+            ),
+        ]
+    )
+    pinned = session.pin_tool_results(
+        next_req, "chat_completions", known_path=[0, node]
+    )
+    assert pinned.messages[-1].content == "local validation error"
+
+
 async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
     executed: list[str] = []
 

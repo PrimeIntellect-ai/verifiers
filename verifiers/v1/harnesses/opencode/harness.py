@@ -152,7 +152,9 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                 "options": {
                     "url": env.gate_url,
                     "secret": secret,
-                    "nativeTools": sorted(native_tool_names("opencode")),
+                    "nativeTools": sorted(
+                        native_tool_names("opencode", fuse_mounted=env.fuse_mounted)
+                    ),
                     "readyFile": ready_file,
                 },
             }

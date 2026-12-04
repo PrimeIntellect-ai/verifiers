@@ -681,6 +681,9 @@ class InterceptionServer(Interception):
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
         app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
+        from verifiers.v1.interception.gateway import register_gateway_routes
+
+        register_gateway_routes(self, app)
         # MCP paths are scoped capabilities, so do not write them to access logs.
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()

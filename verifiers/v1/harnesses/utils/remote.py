@@ -9,6 +9,7 @@ import contextlib
 import fnmatch
 import json
 import mimetypes
+import posixpath
 import shlex
 import uuid
 from collections.abc import Mapping
@@ -352,9 +353,114 @@ _READ_ONLY_OPERATIONS: frozenset[str] = frozenset(
     {"read", "glob", "grep", "ls", "image", "task_output", "task_list"}
 )
 
+# Operations handled natively by the harness itself when the workspace is mounted
+# via FUSE inside the Harness VM (only shell / process / job tools still execute
+# remotely on the Workspace VM).
+_FUSE_NATIVE_OPERATIONS: frozenset[str] = frozenset(
+    {"read", "write", "edit", "glob", "grep", "ls", "image", "patch", "todos", "plan"}
+)
 
-def native_tool_names(harness: str) -> frozenset[str]:
-    return _HARNESS_SPECS[harness].native_tools
+# Harnesses whose own built-in file/search/patch/media/PDF tools work directly on
+# a FUSE-mounted workspace when `/tool` returns `action="allow"`.
+_FUSE_LOCAL_HARNESSES: frozenset[str] = frozenset(
+    {
+        "claude_code",
+        "kimi_code",
+        "pi",
+        "opencode",
+        "openclaw",
+        "hermes_agent",
+        "deepseek",
+    }
+)
+
+
+def native_tool_names(harness: str, *, fuse_mounted: bool = False) -> frozenset[str]:
+    names = _HARNESS_SPECS[harness].native_tools
+    if not fuse_mounted or harness not in _FUSE_LOCAL_HARNESSES:
+        return names
+    return frozenset(
+        tool
+        for tool in names
+        if (op := _OPERATIONS.get(tool.lower())) is None
+        or op[1] not in _FUSE_NATIVE_OPERATIONS
+    )
+
+
+def fuse_local_tool_names(harness: str) -> frozenset[str]:
+    """Native harness tools that execute directly on the FUSE-mounted workspace."""
+    if harness not in _FUSE_LOCAL_HARNESSES:
+        return frozenset()
+    return frozenset(
+        tool
+        for tool in _HARNESS_SPECS[harness].native_tools
+        if (op := _OPERATIONS.get(tool.lower())) is not None
+        and op[1] in _FUSE_NATIVE_OPERATIONS
+    )
+
+
+# Guarded file tools when workspace is mounted via FUSE: check that any path
+# arguments passed to harness-local file tools stay within the workspace root
+# (preventing prompt-injected reads of Harness VM secrets like /proc or /tmp).
+_PATH_KEYS = (
+    "file_path",
+    "path",
+    "filePath",
+    "notebook_path",
+    "directory",
+    "dir",
+    "root",
+    "cwd",
+    "target",
+)
+
+
+def _path_within_workspace(raw_path: str, workspace_root: str) -> bool:
+    if not raw_path:
+        return True
+    norm = posixpath.normpath(
+        raw_path
+        if raw_path.startswith("/")
+        else posixpath.join(workspace_root, raw_path)
+    )
+    root = posixpath.normpath(workspace_root)
+    return norm == root or norm.startswith(root + "/")
+
+
+def validate_fuse_local_tool_paths(
+    arguments: object, workspace_root: str
+) -> str | None:
+    """Return an error reason if any path argument escapes `workspace_root`."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if not isinstance(arguments, dict):
+        return None
+    for key in _PATH_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and not _path_within_workspace(val, workspace_root):
+            return (
+                f"access denied: path {val!r} is outside workspace {workspace_root!r}"
+            )
+    # Also inspect Codex/OpenClaw/OpenCode unified patch headers (`*** Update File: ...`).
+    for patch_key in ("patch", "patchText", "input"):
+        patch = arguments.get(patch_key)
+        if not isinstance(patch, str) or "*** " not in patch:
+            continue
+        for line in patch.splitlines():
+            for prefix in (
+                "*** Add File: ",
+                "*** Update File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ):
+                if line.startswith(prefix):
+                    target = line[len(prefix) :].strip()
+                    if target and not _path_within_workspace(target, workspace_root):
+                        return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
+    return None
 
 
 @dataclass
@@ -370,6 +476,7 @@ class NativeRemoteTools:
     disabled_tools: tuple[str, ...] = ()
     native_tools: frozenset[str] = field(default=frozenset())
     defer_until_gate: bool = False
+    fuse_mounted: bool = False
     _spec: _HarnessToolSpec = field(init=False, repr=False)
     _cwd: str = ""
     _pending_cwd: str | None = None
@@ -382,7 +489,17 @@ class NativeRemoteTools:
     def __post_init__(self) -> None:
         self._spec = _HARNESS_SPECS[self.harness]
         if not self.native_tools:
-            self.native_tools = self._spec.native_tools
+            self.native_tools = native_tool_names(
+                self.harness, fuse_mounted=self.fuse_mounted
+            )
+
+    def enable_fuse_workspace(self) -> None:
+        """Delegate file/search/patch/media/PDF tools to the harness over FUSE."""
+        if self.harness not in _FUSE_LOCAL_HARNESSES:
+            return
+        self.fuse_mounted = True
+        fuse_local = fuse_local_tool_names(self.harness)
+        self.native_tools = frozenset(self.native_tools - fuse_local)
 
     @property
     def read_only_tools(self) -> frozenset[str]:

@@ -3,7 +3,7 @@ FROM docker.io/library/python:3.14-bookworm AS base
 COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /usr/local/bin/
-# Keep Dockerfile base lean with core ACP/chat runner packages.
+# Keep Dockerfile base lean with core ACP/chat runner and split session server packages.
 RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
@@ -18,7 +18,17 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "httpx2>=2.12.0" \
       "tenacity>=8.5.0" \
       "certifi" \
-      "packaging"
+      "packaging" \
+      "aiohttp>=3.14.1" \
+      "pydantic>=2.12.3" \
+      "prime-pydantic-config[toml]>=0.4.3" \
+      "prime-sandboxes>=0.5.20" \
+      "orjson>=3.10.0" \
+      "loguru>=0.7.0" \
+      "tomli-w>=1.0.0" \
+      "numpy>=2.1.0" \
+      "anthropic>=1.0.0" \
+      "renderers>=0.2.1.dev17"
 
 FROM base AS browser-use
 ARG VERSION=0.1.13

@@ -180,14 +180,23 @@ async def private_network(
 
         # Own every VM before startup so a cancelled or failed create still unwinds.
         stack.push_async_callback(stop_vms)
-        try:
-            async with asyncio.TaskGroup() as group:
-                for backend, member_tags in owned_targets:
-                    assert isinstance(backend, PrimeBackend)
-                    backend.lan = (network_id, member_tags)
-                    group.create_task(backend.start())
-        except ExceptionGroup as failed:
-            raise failed.exceptions[0]
+        prime_vms: list[PrimeBackend] = []
+        for backend, member_tags in owned_targets:
+            assert isinstance(backend, PrimeBackend)
+            backend.lan = (network_id, member_tags)
+            prime_vms.append(backend)
+        if (
+            PrimeBackend.can_gang(prime_vms)
+            and PrimeBackend.start is PrimeBackend._default_start
+        ):
+            await PrimeBackend.start_gang(prime_vms)
+        else:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for backend in prime_vms:
+                        group.create_task(backend.start())
+            except ExceptionGroup as failed:
+                raise failed.exceptions[0]
         for backend in backends.values():
             await stack.enter_async_context(keepalive(backend))
         if harness is not None:

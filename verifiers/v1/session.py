@@ -417,6 +417,11 @@ class RolloutSession:
     rather than a policy replacement (`"deny"`)."""
     remote_tool_handler: "RemoteToolHandler | None" = None
     execution_bridge: ExecutionConnection | None = None
+    workspace_auth_provider: Callable[[], Awaitable[dict[str, Any]]] | None = field(
+        default=None, repr=False
+    )
+    """Host callback that mints/refreshes a per-sandbox scoped gateway auth blob for the
+    rollout's workspace VM (`POST /gateway/workspace-auth`)."""
     tool_gate_can_deny: Callable[[ToolCall], bool] | None = None
     check_tool_call: Callable | None = None
     # Retries for one call await the same task. Independent calls can run in parallel.
@@ -1201,7 +1206,8 @@ class RolloutSession:
                 leaf: int = node, target_call: ToolCall = call
             ) -> dict:
                 try:
-                    return await self._execute_sampled_tool(leaf, target_call)
+                    verdict = await self._run_remote_tool(target_call)
+                    return self._decision_payload(verdict, action="result")
                 finally:
                     self._committing -= 1
                     if not self._committing:
@@ -1214,12 +1220,19 @@ class RolloutSession:
             self._tool_receipts[key] = (call, task)
             return
 
+    def _commit_remote_result(self, key: ToolResultKey, decision: dict) -> dict:
+        """Record a remote execution verdict once `/tool` has actually been consulted."""
+        if decision.get("action") == "result" and isinstance(
+            decision.get("message"), dict
+        ):
+            verdict = ToolMessage.model_validate(decision["message"])
+            self.tool_decisions[key] = verdict
+            self.remote_tool_results.add(key)
+            self.pinned_tool_results[key] = verdict
+        return decision
+
     async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
         verdict = await self._run_remote_tool(call)
-        key = (leaf, call.id)
-        self.tool_decisions[key] = verdict
-        self.remote_tool_results.add(key)
-        self.pinned_tool_results[key] = verdict
         return self._decision_payload(verdict, action="result")
 
     async def decide_tool(
@@ -1293,7 +1306,10 @@ class RolloutSession:
                 if native_tools is None or call.name in native_tools:
                     if key not in self.tool_decisions:
                         raise HarnessError("split tool gate has no policy decision")
-                    return await self._tool_once(leaf, call, self._execute_sampled_tool)
+                    decision = await self._tool_once(
+                        leaf, call, self._execute_sampled_tool
+                    )
+                    return self._commit_remote_result(key, decision)
             action: Literal["deny", "result"] = (
                 "result" if key in self.remote_tool_results else "deny"
             )

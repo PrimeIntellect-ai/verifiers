@@ -173,7 +173,9 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             "HERMES_INFERENCE_MODEL": ctx.model,
             "VF_TOOL_GATE_URL": env.gate_url,
             "VF_TOOL_GATE_SECRET": secret,
-            "VF_NATIVE_TOOLS": json.dumps(sorted(native_tool_names("hermes_agent"))),
+            "VF_NATIVE_TOOLS": json.dumps(
+                sorted(native_tool_names("hermes_agent", fuse_mounted=env.fuse_mounted))
+            ),
         }
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(

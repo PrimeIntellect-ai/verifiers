@@ -117,12 +117,20 @@ class _DirectDeployment(_DeploymentStrategy):
             if b is not None
         ]
         if to_start:
-            try:
-                async with asyncio.TaskGroup() as group:
-                    for backend in to_start:
-                        group.create_task(d.own(backend))
-            except ExceptionGroup as failed:
-                raise failed.exceptions[0]
+            prime_targets = [b for b in to_start if isinstance(b, PrimeBackend)]
+            if (
+                len(prime_targets) == len(to_start)
+                and PrimeBackend.can_gang(prime_targets)
+                and PrimeBackend.start is PrimeBackend._default_start
+            ):
+                await d.own_gang(prime_targets)
+            else:
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        for backend in to_start:
+                            group.create_task(d.own(backend))
+                except ExceptionGroup as failed:
+                    raise failed.exceptions[0]
             if d.has_harness:
                 for backend in to_start:
                     if isinstance(backend, PrimeBackend):
