@@ -543,7 +543,7 @@ async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
                 # The judge installs its harness in the box during the solver's scoring.
                 "timeout": {"scoring": 600},
             },
-            "judge": {**seat, "max_output_tokens": 8192},
+            "judge": {**seat, "max_turns": 20, "max_output_tokens": 8192},
             "task": {"prompt": JUDGE_POLICY},
             "score": {"task_weight": 0.5},
         },
