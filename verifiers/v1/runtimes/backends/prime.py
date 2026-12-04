@@ -205,6 +205,9 @@ class PrimeBackend(RuntimeBackend):
         """Memory snapshots taken of this box. Each one ended the open streams into it."""
         self._network_pauses: set[str] = set()
         """Network checkpoints of this box's pauses: a lost pause answer is a newer one."""
+        self._stopped: tuple[list[PrimeBackend], str | None] | None = None
+        """The peers and network checkpoint of a stop that `snapshot_network(...,
+        stay_stopped=True)` left in place, for `wake`."""
 
     @property
     def published_port(self) -> int:
@@ -370,10 +373,15 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"prime sandbox provisioning failed: {e}") from e
 
     async def snapshot(
-        self, taken: Callable[[Snapshot], None] | None = None
+        self,
+        taken: Callable[[Snapshot], None] | None = None,
+        *,
+        stay_stopped: bool = False,
     ) -> Snapshot:
         [snapshot] = await self.snapshot_network(
-            [], None if taken is None else lambda named: taken(named[0])
+            [],
+            None if taken is None else lambda named: taken(named[0]),
+            stay_stopped=stay_stopped,
         )
         return snapshot
 
@@ -381,11 +389,13 @@ class PrimeBackend(RuntimeBackend):
         self,
         peers: list[PrimeBackend],
         taken: Callable[[list[Snapshot]], None] | None = None,
+        *,
+        stay_stopped: bool = False,
     ) -> list[Snapshot]:
         """Snapshot this box and its LAN peers in one stop, in the order
         `[self, *peers]`. With peers, the stop is a network pause: the platform pauses
         every member or none, and its network resume brings each one back with its
-        LAN routes."""
+        LAN routes. With `stay_stopped`, every member stays stopped until `wake`."""
         # A pause is the platform's memory snapshot: it stops the box, and the resume
         # continues it. The platform uploads the snapshot after the pause. Until it is
         # durable the snapshot is stray: the platform refuses to delete it while this
@@ -400,6 +410,7 @@ class PrimeBackend(RuntimeBackend):
                 member._awake.clear()
                 member._snapshots += 1
             resume: str | None = None
+            stopped = False
             try:
                 try:
                     if network is None:
@@ -434,17 +445,27 @@ class PrimeBackend(RuntimeBackend):
                         )
                     else:
                         await self._wait_network_pause(network, paused.id)
+                    if stay_stopped:
+                        self._stopped = (peers, resume)
+                        stopped = True
                 finally:
                     # The pause was accepted, so every member stops or has stopped.
                     # Each must run again also when the wait for it failed.
-                    await self._resume(peers, resume)
+                    if not stopped:
+                        await self._resume(peers, resume)
             finally:
-                for member in members:
-                    member._awake.set()
+                if not stopped:
+                    for member in members:
+                        member._awake.set()
             return snapshots
 
         try:
             return await run_shielded(create())
+        except asyncio.CancelledError:
+            # The caller never learns of a box left stopped, so nothing would wake it.
+            if not self._awake.is_set():
+                await self.wake()
+            raise
         except Exception as e:
             raise SandboxError(f"prime checkpoint failed: {e}") from e
 
@@ -494,6 +515,16 @@ class PrimeBackend(RuntimeBackend):
             slots = _snapshot_slots[loop] = asyncio.Semaphore(_SNAPSHOTS_IN_FLIGHT)
         async with slots:
             yield
+
+    async def wake(self) -> None:
+        peers, network_checkpoint = self._stopped or ([], None)
+        self._stopped = None
+        try:
+            await run_shielded(self._resume(peers, network_checkpoint))
+        finally:
+            # A box that did not resume fails the calls that waited for it.
+            for member in [self, *peers]:
+                member._awake.set()
 
     async def _resume(
         self, peers: list[PrimeBackend], network_checkpoint: str | None

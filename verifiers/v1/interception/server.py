@@ -1178,6 +1178,14 @@ class InterceptionServer(Interception):
             error: Exception | None = None
             started = time.time()
             try:
+                if not session.running.is_set():
+                    # A paused episode sends nothing upstream until it resumes. A waiter
+                    # can wake after a resume that a new pause already undid.
+                    while not session.running.is_set():
+                        if session.on_paused_call is not None:
+                            session.on_paused_call()
+                        await session.running.wait()
+                    started = time.time()
                 try:
                     call_response, events = await call_upstream(body, turn)
                     usage = call_response.usage
