@@ -135,6 +135,11 @@ class _DirectDeployment(_DeploymentStrategy):
                 # Start the workspace container first so Docker populates the named
                 # volume from the task image's `workdir` before the harness mounts it.
                 await d.own(d.execution_backend)
+                if d.execution_backend.config.workdir:
+                    d.harness_backend.config = d.harness_backend.config.model_copy(
+                        update={"workdir": d.execution_backend.config.workdir}
+                    )
+                    d.harness_backend.info.workdir = d.execution_backend.config.workdir
                 await d.own(d.harness_backend)
             else:
                 try:

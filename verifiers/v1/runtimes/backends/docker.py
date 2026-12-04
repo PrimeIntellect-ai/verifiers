@@ -301,6 +301,32 @@ class DockerBackend(RuntimeBackend):
     def published_port(self) -> int:
         return SERVICE_PORT
 
+    async def _resolve_image_workdir(self) -> str:
+        """Resolve `config.workdir` before `docker run`, preserving image `WORKDIR`."""
+        if self.config.workdir:
+            return self.config.workdir
+        inspected = await cli(
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Config.WorkingDir}}",
+            self.config.image,
+        )
+        if inspected.exit_code != 0:
+            pulled = await cli("docker", "pull", self.config.image)
+            if pulled.exit_code == 0:
+                inspected = await cli(
+                    "docker",
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{.Config.WorkingDir}}",
+                    self.config.image,
+                )
+        workdir = inspected.stdout.strip() if inspected.exit_code == 0 else ""
+        return workdir or "/app"
+
     async def start(self) -> None:
         started = time.perf_counter()
         try:
@@ -365,10 +391,12 @@ class DockerBackend(RuntimeBackend):
             csv.writer(value).writerow(bind_options)
             options += ["--mount", value.getvalue().removesuffix("\r\n")]
         if self._workspace_volume is not None:
-            options += [
-                "--mount",
-                f"type=volume,source={self._workspace_volume},target={self.config.workdir}",
-            ]
+            vol_target = await self._resolve_image_workdir()
+            if vol_target not in getattr(self.config, "mounts", {}):
+                options += [
+                    "--mount",
+                    f"type=volume,source={self._workspace_volume},target={vol_target}",
+                ]
         run = await cli(
             "docker",
             "run",
