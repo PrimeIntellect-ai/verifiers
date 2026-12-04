@@ -929,6 +929,7 @@ class InterceptionServer(Interception):
         # The request's own key: the explicit one when the harness sent it.
         replay_key = keys[0]
 
+        await session.admitted.wait()
         now = time.monotonic()
         _prune_idempotent_requests(session, now)
         if idempotency_key:

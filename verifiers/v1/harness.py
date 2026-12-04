@@ -425,10 +425,15 @@ class HarnessSession:
             return None
         return {"job": dict(self.program.job)}
 
+    def idle_memory_state(self) -> dict[str, Any] | None:
+        """What `reattach` needs when a box is snapshotted between segments of an
+        interaction, or None when nothing persists across segments."""
+        return None
+
     def reattach(self, state: dict[str, Any]) -> None:
         """Prepare this new session for a box restored from a memory snapshot: its
         first `turn` waits for the segment the box still runs instead of starting
-        one. `state` is what `memory_state` returned when the snapshot was taken."""
+        one. `state` is what `memory_state` or `idle_memory_state` returned."""
         self._attached = state
 
     async def _continue(self, state: dict[str, Any]) -> ProgramResult:

@@ -445,6 +445,11 @@ class RolloutSession:
     asked for is answered or written until it is set again, so the box the snapshot
     stops has seen exactly what the trace held when the hold began."""
 
+    admitted: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    """Cleared while a restored interaction's caller replays the segments before the
+    one its box still runs: the box's model calls wait before anything is sampled or
+    recorded, so that segment runs inside its own deadline (`Rollout.step`)."""
+
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     """Cleared while a turn is between its commit and its reply being ready to send
     again (`committing`). A snapshot records the trace only when it is set: every
@@ -458,6 +463,7 @@ class RolloutSession:
 
     def __post_init__(self) -> None:
         self.flowing.set()
+        self.admitted.set()
         self.settled.set()
 
     @contextlib.contextmanager

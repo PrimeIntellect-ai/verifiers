@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import logging
 import time
 import uuid
@@ -10,6 +11,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter
 
 from verifiers.v1.clients import ModelRoute
 from verifiers.v1.configs.agent import AgentConfig, RolloutCheckpointConfig
@@ -161,6 +164,14 @@ def kept(checkpoints: list[Checkpoint], keep: Literal["last"] | int) -> set[str]
 
 class Rollout:
     """Manages one rollout's lifecycle (open, step, close)."""
+
+    _has_user: bool = False
+    _ready: bool = False
+    _replaying: bool = False
+    _steered: bool = False
+    _active_segment: dict[str, Any] | None = None
+    _initial_info: dict[str, Any] | None = None
+    _initial_state: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -347,6 +358,13 @@ class Rollout:
         self._failed = False
         self._failure: Exception | None = None
         self._opened = False
+        self._ready = False
+        self._replaying = False
+        self._steered = False
+        self._completed_segments: list[dict[str, Any]] = []
+        self._active_segment: dict[str, Any] | None = None
+        self._initial_info: dict[str, Any] | None = None
+        self._initial_state: dict[str, Any] | None = None
         self._deployment_started = False
         self._closed = False
         self._closing = asyncio.Event()
@@ -589,10 +607,7 @@ class Rollout:
                     if not restored:
                         await self.harness.setup(self._agent_runtime)
                 self.unsaveable = unsaveable(self.trace.agent.config, self.harness) or (
-                    # Only `Agent.run` continues a rollout from a checkpoint.
-                    "it is an interaction, which no checkpoint can continue"
-                    if self._has_user
-                    else "its agent takes no checkpoints"
+                    "its agent takes no checkpoints"
                     if self._checkpointing is None
                     # A pause of one LAN member drops its routes: only the owner's
                     # network pause stops a box that its tool server VMs reach.
@@ -742,6 +757,14 @@ class Rollout:
                     ],
                     state_route=f"{upstream}/state",
                 )
+                if (
+                    self._has_user
+                    and restored
+                    and (self._live("interaction") or {}).get("active") is not None
+                ):
+                    # The caller replays the earlier segments first: the box's open
+                    # call waits for `restore`, inside its segment's deadline.
+                    self._session.admitted.clear()
                 if self._relay is not None and restored:
                     # A restored relay already runs and resends the harness's open
                     # call: move it to the new tunnel only once the box may reach it.
@@ -868,6 +891,31 @@ class Rollout:
                             **session_kwargs,
                         )
                         self._harness_session.memory = self._memory
+                        if self._has_user and restored:
+                            self._replaying = True
+                            interaction_live = self._live("interaction")
+                            if "initial_info" in interaction_live:
+                                self._initial_info = copy.deepcopy(
+                                    interaction_live["initial_info"]
+                                )
+                                if self._initial_info is not None:
+                                    self.trace.info = copy.deepcopy(self._initial_info)
+                            if "initial_state" in interaction_live:
+                                self._initial_state = copy.deepcopy(
+                                    interaction_live["initial_state"]
+                                )
+                                if self._initial_state is not None:
+                                    self.trace.state = state_cls(
+                                        type(self.task)
+                                    ).model_validate(self._initial_state)
+                            if (
+                                interaction_live.get("active") is None
+                                and (program := self._live("program")) is not None
+                            ):
+                                self._harness_session.reattach(program)
+                        elif self._has_user and self._memory:
+                            self._initial_info = copy.deepcopy(self.trace.info)
+                            self._initial_state = self._dump_state()
         except TimeoutError as e:
             # Only our expired setup budget owns the timeout; a provider can
             # raise its own TimeoutError before the overall deadline.
@@ -893,6 +941,7 @@ class Rollout:
         now = time.time()
         self.trace.timing.setup.end = now
         self.trace.timing.agent.start = now
+        self._ready = True
         self.trace.notify()
         logger.debug("Starting agent")
         return not self._session.stopped
@@ -918,13 +967,18 @@ class Rollout:
             raise RuntimeError("this rollout is closed or stopped")
         if self._harness_session is None:
             return {"outcome": "promptRequired", "reason": "noRunningTurn"}
-        return await self._harness_session.steer(message, message_id=message_id)
+        receipt = await self._harness_session.steer(message, message_id=message_id)
+        if self._has_user and receipt.get("outcome") == "injected":
+            # A replay repeats only the caller's turns, not what it steered into one.
+            self._steered = True
+        return receipt
 
     async def step(
         self,
         messages: Messages | None = None,
         *,
         on_input: Callable[[], None] | None = None,
+        segment: dict[str, Any] | None = None,
     ) -> bool:
         """Run ONE segment: the harness program to its exit. With `messages`, the
         segment resumes the exchange with the user's turn(s) (`Harness.resume` —
@@ -940,7 +994,32 @@ class Rollout:
         root_reply_before = trace.root_reply
         trace.root_reply = None
         loop = asyncio.get_running_loop()
-        segment_start = self._segment_start = loop.time()
+        if getattr(self, "_has_user", False):
+            while True:
+                await self._unheld.wait()
+                async with self._capturing:
+                    if not self._unheld.is_set():
+                        continue
+                    if self._closed or not self.ok:
+                        trace.root_reply = root_reply_before
+                        return False
+                    segment_start = self._segment_start = loop.time()
+                    self._replaying = False
+                    # A restored box's open call waited for its segment to start.
+                    self._session.admitted.set()
+                    if segment is not None and self._memory:
+                        info_before = copy.deepcopy(trace.info)
+                        state_before = self._dump_state()
+                        self._active_segment = {
+                            "nodes_before": segment["nodes_before"],
+                            "turns_before": segment["turns_before"],
+                            "input": segment["input"],
+                            "info_before": info_before,
+                            "state_before": state_before,
+                        }
+                    break
+        else:
+            segment_start = self._segment_start = loop.time()
         if self._memory and self._checkpointing and self._checkpointing.interval:
             self._last_capture = self._last_capture or segment_start
             self._schedule_snapshot()
@@ -952,6 +1031,8 @@ class Rollout:
         # Prefer an intercepted model/tool error to the harness exit it caused.
         deadline = self._deadline = asyncio.timeout_at(self.deadline_at)
         try:
+            if segment is not None and getattr(self, "_has_user", False):
+                self.apply_segment_deltas(segment)
             async with deadline:
                 assert self._harness_session is not None
                 if messages is not None and self._session.request_interceptors:
@@ -997,12 +1078,25 @@ class Rollout:
             return False
         finally:
             self._session.on_turn_input = None
-            if trace.num_turns == turns_before:
+            if trace.num_turns == turns_before and trace.root_reply is None:
                 trace.root_reply = root_reply_before
             if self._snapshot_timer is not None:
                 self._snapshot_timer.cancel()
                 self._snapshot_timer = None
             spent = self._segment_agent_time()
+            if getattr(self, "_active_segment", None) is not None:
+                active, self._active_segment = self._active_segment, None
+                if not self._failed and trace.num_turns > active["turns_before"]:
+                    completed: dict[str, Any] = {
+                        "nodes_before": active["nodes_before"],
+                        "nodes_after": len(trace.nodes),
+                        "root_reply": trace.root_reply,
+                        "input": active["input"],
+                        **self._segment_deltas(
+                            active["info_before"], active["state_before"]
+                        ),
+                    }
+                    self._completed_segments.append(completed)
             self._segment_start = None
             self._deadline = self._hold_deadline = None
             self._held_time = 0.0
@@ -1090,14 +1184,115 @@ class Rollout:
                 self.deadline_at += held
         self._hold_deadline = None
 
-    async def restore(self) -> bool:
+    async def restore(
+        self,
+        *,
+        on_input: Callable[[], None] | None = None,
+        segment: dict[str, Any] | None = None,
+    ) -> bool:
         """Run the restored attempt's first segment: the box restored from the
         checkpoint still runs the harness program, so this waits for it
         (`HarnessSession.reattach`) instead of starting one."""
         checkpoint = self._restore
         assert checkpoint is not None and self._harness_session is not None
         self._harness_session.reattach(self._live("program"))
-        return await self.step()
+        return await self.step(on_input=on_input, segment=segment)
+
+    async def wait_released(self) -> None:
+        """Wait until any owner save hold (`save(hold=True)`) is released."""
+        await self._unheld.wait()
+
+    def _dump_state(self) -> dict[str, Any] | None:
+        try:
+            return TypeAdapter(type(self.trace.state)).dump_python(
+                self.trace.state, mode="json"
+            )
+        except Exception:  # noqa: BLE001 - unserializable states still skip cleanly on save
+            return None
+
+    def _segment_deltas(
+        self,
+        info_before: dict[str, Any],
+        state_before: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        deltas: dict[str, Any] = {}
+        info_after = self.trace.info
+        info_delta = {
+            k: copy.deepcopy(v)
+            for k, v in info_after.items()
+            if k not in info_before or info_before[k] != v
+        }
+        info_deleted = [k for k in info_before if k not in info_after]
+        if info_delta:
+            deltas["info_delta"] = info_delta
+        if info_deleted:
+            deltas["info_deleted"] = info_deleted
+        if state_before is not None and (state_after := self._dump_state()) is not None:
+            state_delta = {
+                k: copy.deepcopy(v)
+                for k, v in state_after.items()
+                if state_before.get(k) != v
+            }
+            if state_delta:
+                deltas["state_delta"] = state_delta
+        return deltas
+
+    def apply_segment_deltas(self, segment: dict[str, Any]) -> None:
+        for k in segment.get("info_deleted", ()):
+            self.trace.info.pop(k, None)
+        for k, v in segment.get("info_delta", {}).items():
+            self.trace.info[k] = copy.deepcopy(v)
+        if state_delta := segment.get("state_delta"):
+            adapter = TypeAdapter(type(self.trace.state))
+            current = adapter.dump_python(self.trace.state, mode="json")
+            current.update(state_delta)
+            validated = adapter.validate_python(current)
+            for k in state_delta:
+                setattr(self.trace.state, k, getattr(validated, k))
+
+    def record_replayed_segment(self, segment: dict[str, Any]) -> None:
+        self._completed_segments.append(copy.deepcopy(segment))
+
+    def finish_replay(self) -> None:
+        """Mark restored-segment replay complete so idle saves can run again."""
+        self._replaying = False
+
+    def _live_program(self) -> tuple[bool, dict[str, Any] | None]:
+        if self._harness_session is None or self._replaying or self._steered:
+            return False, None
+        program = self._harness_session.memory_state()
+        if program is not None:
+            return True, program
+        if (
+            self._has_user
+            and self._ready
+            and not self._closed
+            # A stopped exchange the caller has not closed yet still continues: its
+            # next turn comes back terminated.
+            and not self._failed
+            and self._segment_start is None
+        ):
+            return True, self._harness_session.idle_memory_state()
+        return False, None
+
+    def _interaction_checkpoint(self) -> dict[str, Any]:
+        active: dict[str, Any] | None = None
+        if self._active_segment is not None:
+            active = {
+                "nodes_before": self._active_segment["nodes_before"],
+                "turns_before": self._active_segment["turns_before"],
+                "input": self._active_segment["input"],
+                **self._segment_deltas(
+                    self._active_segment["info_before"],
+                    self._active_segment["state_before"],
+                ),
+            }
+        return {
+            "segments": copy.deepcopy(self._completed_segments),
+            "active": active,
+            "initial_info": copy.deepcopy(self._initial_info),
+            "initial_state": copy.deepcopy(self._initial_state),
+        }
 
     def _live(self, key: str) -> Any:
         """What continues the restored box (`Checkpoint.session`'s `live`)."""
@@ -1146,7 +1341,7 @@ class Rollout:
             self._last_capture = now
             return await self._take_snapshot()
 
-    async def _owner_checkpoint(self, *, hold: bool) -> Checkpoint | None:
+    async def _owner_checkpoint(self, *, hold: bool) -> tuple[Checkpoint | None, bool]:
         async with self._snapshot_request:
             if hold and self._checkpointing and self._checkpointing.interval:
                 max_age = self._checkpointing.interval
@@ -1173,8 +1368,8 @@ class Rollout:
                             and time.time() - point.captured <= max_age
                         ):
                             point.pinned = True
-                            return point
-            return await self._take_snapshot(pinned=True)
+                            return point, True
+            return await self._take_snapshot(pinned=True), False
 
     def _last_node(self) -> int | None:
         return len(self.trace.nodes) - 1 if self.trace.nodes else None
@@ -1201,9 +1396,9 @@ class Rollout:
             self.save_skipped = "it is finishing"
         elif not self._memory:
             self.save_skipped = self.unsaveable or "its box has no relay"
-        elif self._harness_session is None or (
-            self._harness_session.memory_state() is None
-        ):
+        elif self._steered:
+            self.save_skipped = "its caller steered a segment, which no replay repeats"
+        elif not self._live_program()[0]:
             self.save_skipped = "its harness program is not running (setup or scoring)"
         if self.save_skipped is not None:
             return None
@@ -1227,12 +1422,9 @@ class Rollout:
             self._begin_hold()
         checkpoint = None
         try:
-            checkpoint = await self._owner_checkpoint(hold=hold)
-            ended = (
-                self._harness_session is None
-                or self._harness_session.memory_state() is None
-            )
+            checkpoint, reused = await self._owner_checkpoint(hold=hold)
             if checkpoint is None:
+                ended = not self._live_program()[0]
                 self._release_hold(hold_id)
                 self.save_skipped = (
                     "its harness program ended during the save"
@@ -1242,6 +1434,19 @@ class Rollout:
                     else self._state_unsaved or "its memory snapshot failed"
                 )
                 return None
+            if reused:
+                ended = self._closed
+            else:
+                interaction_live = (
+                    (checkpoint.session or {}).get("live", {}).get("interaction")
+                )
+                if interaction_live is not None and interaction_live["active"] is None:
+                    ended = self._closed or self._failed
+                else:
+                    ended = (
+                        self._harness_session is None
+                        or self._harness_session.memory_state() is None
+                    )
             if ended:
                 # The program left before the snapshot was named: the snapshot may
                 # hold a box with nothing to continue.
@@ -1420,9 +1625,10 @@ class Rollout:
                 # Another commit can begin after the previous one wakes this waiter.
                 while not session.settled.is_set():
                     await session.settled.wait()
-                program = self._harness_session.memory_state()
-                if program is None:
+                can_save, program = self._live_program()
+                if not can_save:
                     return None
+                is_idle = self._has_user and self._segment_start is None
                 node = self._last_node()
                 try:
                     data = session.checkpoint()
@@ -1441,16 +1647,19 @@ class Rollout:
                         )
                     self._state_unsaved = "its task state cannot be serialized"
                     return None
-                data["live"] = {
+                live: dict[str, Any] = {
                     "program": program,
                     "relay": self._relay.state,
                     "secret": self._secret,
                 }
                 if self._tool_relays:
-                    data["live"]["tools"] = {
+                    live["tools"] = {
                         name: {"relay": relay.state, "url": url}
                         for name, (relay, url) in self._tool_relays.items()
                     }
+                if self._has_user:
+                    live["interaction"] = self._interaction_checkpoint()
+                data["live"] = live
                 started = time.time()
 
                 def on_taken(snapshots: dict[str, Snapshot]) -> None:
@@ -1484,8 +1693,12 @@ class Rollout:
                     on_taken(snapshots)
                 assert checkpoint is not None
                 if not checkpoint.pinned and (
-                    self._harness_session is None
-                    or self._harness_session.memory_state() is None
+                    (self._closed or self._failed)
+                    if is_idle
+                    else (
+                        self._harness_session is None
+                        or self._harness_session.memory_state() is None
+                    )
                 ):
                     # The program left while the box was being stopped: the snapshot
                     # may hold a box with nothing to continue. An owner's snapshot
@@ -1527,6 +1740,9 @@ class Rollout:
         when a call still runs at `deadline`, or the rollout closes; True at once
         without tool server VMs."""
         if not self.deployment.tool_vms:
+            return True
+        if self._has_user and self._ready and self._segment_start is None:
+            # Between an interaction's segments no harness program runs.
             return True
         session = self._session
         loop = asyncio.get_running_loop()
