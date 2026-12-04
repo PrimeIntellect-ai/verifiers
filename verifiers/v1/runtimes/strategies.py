@@ -86,6 +86,14 @@ async def _prepare_harness_backend(d):
     harness = _make_harness(d)
     if isinstance(harness, DockerBackend):
         await _ensure_docker_harness_image(harness.config.image)
+        if isinstance(d.execution_backend, DockerBackend):
+            if (
+                d.execution_backend._workspace_volume is None
+                and not d.execution_backend.info.borrowed
+            ):
+                d.execution_backend.ensure_workspace_volume()
+            if d.execution_backend._workspace_volume is not None:
+                harness._workspace_volume = d.execution_backend._workspace_volume
     return harness
 
 
@@ -124,6 +132,17 @@ class _DirectDeployment(_DeploymentStrategy):
                 and PrimeBackend.start is PrimeBackend._default_start
             ):
                 await d.own_gang(prime_targets)
+            elif (
+                d.has_harness
+                and d.borrowed_runtime is None
+                and isinstance(d.execution_backend, DockerBackend)
+                and isinstance(d.harness_backend, DockerBackend)
+                and d.execution_backend._workspace_volume is not None
+            ):
+                # Start the workspace container first so Docker populates the named
+                # volume from the task image's `workdir` before the harness mounts it.
+                await d.own(d.execution_backend)
+                await d.own(d.harness_backend)
             else:
                 try:
                     async with asyncio.TaskGroup() as group:

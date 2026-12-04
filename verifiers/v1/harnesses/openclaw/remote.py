@@ -7,10 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from verifiers.v1.harnesses.utils.remote import (
-    NativeRemoteTools,
+from verifiers.v1.harnesses.utils.remote_shell import (
+    WorkspaceShellTools,
     _Job,
-    native_tool_names,
 )
 from verifiers.v1.types import ToolCall, ToolMessage
 
@@ -117,11 +116,11 @@ def _session_result(job: _Job, session_id: str, *, log: _Process | None = None) 
     }
 
 
-_OPENCLAW_NATIVE = native_tool_names("openclaw") | {"exec", "process"}
+_OPENCLAW_NATIVE = frozenset({"exec", "process"})
 
 
 @dataclass
-class OpenClawRemoteTools(NativeRemoteTools):
+class OpenClawRemoteTools(WorkspaceShellTools):
     harness: str = "openclaw"
     native_tools: frozenset[str] = _OPENCLAW_NATIVE
     defer_until_gate: bool = False

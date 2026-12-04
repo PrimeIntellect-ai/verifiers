@@ -104,7 +104,7 @@ def validate_pairing(
             "skills (e.g. --env.agent.harness.id claude-code)."
         )
     container = backend_cls(runtime_config).SUPPORTS_TASK_IMAGES
-    if harness.NEEDS_CONTAINER and not container:
+    if (harness.NEEDS_CONTAINER or harness.EXECUTES_CODE) and not container:
         raise ValueError(
             f"Harness {harness.config.id!r} needs a container runtime "
             f"(NEEDS_CONTAINER), but this run resolves to the {runtime_config.type} "

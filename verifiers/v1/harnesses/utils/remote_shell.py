@@ -1,14 +1,17 @@
-"""Native coding tool adapters for the harness sandbox.
+"""Workspace shell/process execution for split harnesses.
 
-File access and commands use the bound workspace Runtime.
+Every file, search, patch, image, notebook, PDF, todo, and plan tool runs natively
+inside the Harness VM against the mounted workspace (FUSE on Prime, shared Docker
+volume on Docker). Only arbitrary shell / process / background-job tools execute
+remotely in the Workspace VM through `WorkspaceShellTools`.
 """
 
+from __future__ import annotations
+
 import asyncio
-import base64
 import contextlib
 import fnmatch
 import json
-import mimetypes
 import posixpath
 import shlex
 import uuid
@@ -18,21 +21,65 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
-from verifiers.v1.errors import SandboxError
-from verifiers.v1.harnesses.utils.remote_files import (
-    file_tool,
-    run_shell,
-    start_shell,
-    write_chunks,
-)
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import RuntimeProcess
-from verifiers.v1.types import (
-    ImageUrlContentPart,
-    ImageUrlSource,
-    ToolCall,
-    ToolMessage,
-)
+from verifiers.v1.runtimes.base import RuntimeProcess, collect_process
+from verifiers.v1.types import ToolCall, ToolMessage
+
+
+async def write_chunks(
+    process: RuntimeProcess, data: bytes, *, chunk_size: int = 65536
+) -> None:
+    """Write `data` to `process` stdin in bounded chunks."""
+    for offset in range(0, len(data), chunk_size):
+        await process.write(data[offset : offset + chunk_size])
+
+
+def _with_cwd(command: str, cwd: str | None) -> str:
+    return f"cd -- {shlex.quote(cwd)} && {command}" if cwd else command
+
+
+async def start_shell(
+    runtime: Runtime,
+    command: str,
+    env: dict[str, str],
+    *,
+    shell: str = "bash",
+    cwd: str | None = None,
+) -> RuntimeProcess:
+    """Start a shell process, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    command = _with_cwd(command, cwd)
+    data = command.encode()
+    if len(data) <= 65536:
+        return await runtime.exec([shell, "-c", command], env)
+    process = await runtime.exec([shell, "-s"], env)
+    payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
+    await write_chunks(process, payload)
+    return process
+
+
+async def run_shell(
+    runtime: Runtime,
+    command: str,
+    env: dict[str, str],
+    *,
+    shell: str = "bash",
+    cwd: str | None = None,
+):
+    """Run a shell command, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    command = _with_cwd(command, cwd)
+    data = command.encode()
+    if len(data) <= 65536:
+        return await runtime.run([shell, "-c", command], env)
+    process = await runtime.exec([shell, "-s"], env)
+    drain = asyncio.create_task(collect_process(process))
+    try:
+        payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
+        await write_chunks(process, payload)
+        return await drain
+    finally:
+        if not drain.done():
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
 
 
 class _Arguments(BaseModel):
@@ -51,71 +98,6 @@ class _Shell(_Arguments):
     )
 
 
-class _Path(_Arguments):
-    path: str = Field(validation_alias=AliasChoices("path", "file_path", "filePath"))
-
-
-class _Read(_Path):
-    offset: int = Field(
-        default=1, validation_alias=AliasChoices("offset", "line_offset")
-    )
-    limit: int = Field(
-        default=2000, gt=0, validation_alias=AliasChoices("limit", "n_lines")
-    )
-    column_offset: int = Field(default=0, ge=0)
-    max_chars: int = Field(default=100000, gt=0)
-
-
-class _Write(_Path):
-    content: str
-    mode: Literal["overwrite", "append"] = "overwrite"
-
-
-class _Edit(_Path):
-    old: str = Field(
-        min_length=1,
-        validation_alias=AliasChoices("old_string", "oldText", "oldString", "old_str"),
-    )
-    new: str = Field(
-        validation_alias=AliasChoices("new_string", "newText", "newString", "new_str")
-    )
-    replace_all: bool = Field(
-        default=False, validation_alias=AliasChoices("replace_all", "replaceAll")
-    )
-
-
-class _Search(_Arguments):
-    pattern: str
-    path: str = "."
-    target: Literal["content", "files"] = "content"
-    glob: str | None = Field(
-        default=None, validation_alias=AliasChoices("glob", "include", "file_glob")
-    )
-    caseSensitive: bool | None = None
-    output_mode: Literal[
-        "content", "files_with_matches", "files_only", "count", "count_matches"
-    ] = "files_with_matches"
-    ignore_case: bool = Field(
-        default=False, validation_alias=AliasChoices("-i", "ignoreCase", "ignore_case")
-    )
-    literal: bool = False
-    multiline: bool = False
-    context: int = Field(
-        default=0, ge=0, validation_alias=AliasChoices("-C", "context")
-    )
-    before: int = Field(default=0, ge=0, validation_alias="-B")
-    after: int = Field(default=0, ge=0, validation_alias="-A")
-    limit: int = Field(
-        default=250, ge=0, validation_alias=AliasChoices("head_limit", "limit")
-    )
-    offset: int = Field(default=0, ge=0)
-
-
-class _List(_Arguments):
-    path: str = "."
-    limit: int = Field(default=500, gt=0)
-
-
 class _Directory(_Arguments):
     cd: str | None = None
 
@@ -124,11 +106,6 @@ class _Task(_Arguments):
     task_id: str = Field(validation_alias=AliasChoices("task_id", "shell_id"))
     block: bool = False
     timeout: int = Field(default=30000, ge=0)
-
-
-class _Todos(_Arguments):
-    todos: list[dict] | None = None
-    merge: bool = False
 
 
 class _ProcessManage(_Arguments):
@@ -140,10 +117,6 @@ class _ProcessManage(_Arguments):
     timeout: int = Field(default=30, ge=0)
     offset: int | None = None
     limit: int = Field(default=200, ge=1)
-
-
-class _Patch(_Arguments):
-    patch: str = Field(validation_alias=AliasChoices("patchText", "patch", "input"))
 
 
 class _Wait(_Arguments):
@@ -192,8 +165,8 @@ class _Job:
 
 
 @dataclass(frozen=True)
-class _HarnessToolSpec:
-    native_tools: frozenset[str]
+class _ShellHarnessSpec:
+    shell_tools: frozenset[str]
     timeout_unit_ms: bool = False
     default_timeout: float | None = None
     allow_cwd: bool = True
@@ -202,132 +175,54 @@ class _HarnessToolSpec:
     exit_code_format: Literal["none", "bracket", "prefix"] = "bracket"
     timeout_noun: str = "command"
     permission_aliases: Mapping[str, str] = field(default_factory=dict)
-    default_grep_output_mode: Literal["files_with_matches", "content"] = (
-        "files_with_matches"
-    )
-    patch_allows_edit_args: bool = False
 
 
-_HARNESS_SPECS: dict[str, _HarnessToolSpec] = {
-    "bash": _HarnessToolSpec(
-        native_tools=frozenset({"bash", "edit"}),
+_SHELL_SPECS: dict[str, _ShellHarnessSpec] = {
+    "bash": _ShellHarnessSpec(
+        shell_tools=frozenset({"bash"}),
         default_timeout=3600.0,
         allow_cwd=False,
         allow_background=False,
         exit_code_format="none",
         timeout_noun="tool",
     ),
-    "claude_code": _HarnessToolSpec(
-        native_tools=frozenset(
-            {
-                "Bash",
-                "Read",
-                "Write",
-                "Edit",
-                "Glob",
-                "Grep",
-                "TaskOutput",
-                "TaskStop",
-                "TaskList",
-                "KillShell",
-                "TodoWrite",
-                "TodoRead",
-                "EnterPlanMode",
-                "ExitPlanMode",
-            }
+    "claude_code": _ShellHarnessSpec(
+        shell_tools=frozenset(
+            {"Bash", "TaskOutput", "TaskStop", "TaskList", "KillShell"}
         ),
         timeout_unit_ms=True,
     ),
-    "kimi_code": _HarnessToolSpec(
-        native_tools=frozenset(
-            {
-                "Bash",
-                "Read",
-                "Write",
-                "Edit",
-                "Glob",
-                "Grep",
-                "ReadMediaFile",
-                "TaskOutput",
-                "TaskStop",
-                "TaskList",
-                "WaitFor",
-            }
+    "kimi_code": _ShellHarnessSpec(
+        shell_tools=frozenset(
+            {"Bash", "TaskOutput", "TaskStop", "TaskList", "WaitFor"}
         ),
     ),
-    "pi": _HarnessToolSpec(
-        native_tools=frozenset({"bash", "read", "write", "edit", "grep", "find", "ls"}),
-        default_grep_output_mode="content",
-    ),
-    "deepseek": _HarnessToolSpec(
-        native_tools=frozenset({"bash", "read_image", "working_directory"}),
+    "pi": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
+    "deepseek": _ShellHarnessSpec(
+        shell_tools=frozenset({"bash", "working_directory"}),
         persistent_shell=True,
     ),
-    "opencode": _HarnessToolSpec(
-        native_tools=frozenset(
-            {
-                "shell",
-                "read",
-                "write",
-                "edit",
-                "glob",
-                "grep",
-                "patch",
-                "todowrite",
-            }
-        ),
+    "opencode": _ShellHarnessSpec(
+        shell_tools=frozenset({"shell"}),
         timeout_unit_ms=True,
-        permission_aliases={"write": "edit", "patch": "edit"},
-        default_grep_output_mode="content",
     ),
-    "openclaw": _HarnessToolSpec(
-        native_tools=frozenset({"read", "write", "edit", "apply_patch"}),
-    ),
-    "hermes_agent": _HarnessToolSpec(
-        native_tools=frozenset(
-            {
-                "terminal",
-                "process",
-                "process_manage",
-                "read_file",
-                "write_file",
-                "patch",
-                "search_files",
-                "todo",
-                "todo_list",
-                "todo_write",
-                "todo_read",
-                "read_image",
-            }
-        ),
+    "openclaw": _ShellHarnessSpec(shell_tools=frozenset()),
+    "hermes_agent": _ShellHarnessSpec(
+        shell_tools=frozenset({"terminal", "process", "process_manage"}),
         persistent_shell=True,
-        default_grep_output_mode="content",
-        patch_allows_edit_args=True,
     ),
-    "stirrup": _HarnessToolSpec(
-        native_tools=frozenset({"code_exec"}),
+    "stirrup": _ShellHarnessSpec(
+        shell_tools=frozenset({"code_exec"}),
         exit_code_format="prefix",
     ),
 }
 
 
-_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
+_SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "bash": (_Shell, "bash"),
     "shell": (_Shell, "bash"),
     "terminal": (_Shell, "bash"),
     "code_exec": (_Shell, "bash"),
-    "read": (_Read, "read"),
-    "read_file": (_Read, "read"),
-    "write": (_Write, "write"),
-    "write_file": (_Write, "write"),
-    "edit": (_Edit, "edit"),
-    "glob": (_Search, "glob"),
-    "find": (_Search, "glob"),
-    "grep": (_Search, "grep"),
-    "search_files": (_Search, "grep"),
-    "ls": (_List, "ls"),
-    "read_image": (_Path, "image"),
-    "readmediafile": (_Path, "image"),
     "working_directory": (_Directory, "directory"),
     "taskoutput": (_Task, "task_output"),
     "taskstop": (_Task, "task_stop"),
@@ -335,73 +230,19 @@ _OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "tasklist": (_Arguments, "task_list"),
     "process": (_ProcessManage, "process_manage"),
     "process_manage": (_ProcessManage, "process_manage"),
-    "todowrite": (_Todos, "todos"),
-    "todo": (_Todos, "todos"),
-    "todo_list": (_Todos, "todos"),
-    "todo_write": (_Todos, "todos"),
-    "todoread": (_Todos, "todos"),
-    "todo_read": (_Todos, "todos"),
-    "enterplanmode": (_Arguments, "plan"),
-    "exitplanmode": (_Arguments, "plan"),
-    "patch": (_Patch, "patch"),
-    "apply_patch": (_Patch, "patch"),
     "waitfor": (_Wait, "wait"),
 }
 
-
-_READ_ONLY_OPERATIONS: frozenset[str] = frozenset(
-    {"read", "glob", "grep", "ls", "image", "task_output", "task_list"}
-)
-
-# Operations handled natively by the harness itself when the workspace is mounted
-# via FUSE inside the Harness VM (only shell / process / job tools still execute
-# remotely on the Workspace VM).
-_FUSE_NATIVE_OPERATIONS: frozenset[str] = frozenset(
-    {"read", "write", "edit", "glob", "grep", "ls", "image", "patch", "todos", "plan"}
-)
-
-# Harnesses whose own built-in file/search/patch/media/PDF tools work directly on
-# a FUSE-mounted workspace when `/tool` returns `action="allow"`.
-_FUSE_LOCAL_HARNESSES: frozenset[str] = frozenset(
-    {
-        "claude_code",
-        "kimi_code",
-        "pi",
-        "opencode",
-        "openclaw",
-        "hermes_agent",
-        "deepseek",
-    }
-)
+_READ_ONLY_SHELL_OPS: frozenset[str] = frozenset({"task_output", "task_list"})
 
 
-def native_tool_names(harness: str, *, fuse_mounted: bool = False) -> frozenset[str]:
-    names = _HARNESS_SPECS[harness].native_tools
-    if not fuse_mounted or harness not in _FUSE_LOCAL_HARNESSES:
-        return names
-    return frozenset(
-        tool
-        for tool in names
-        if (op := _OPERATIONS.get(tool.lower())) is None
-        or op[1] not in _FUSE_NATIVE_OPERATIONS
-    )
+def shell_tool_names(harness: str) -> frozenset[str]:
+    """Tool names that must execute remotely inside the Workspace VM."""
+    return _SHELL_SPECS[harness].shell_tools
 
 
-def fuse_local_tool_names(harness: str) -> frozenset[str]:
-    """Native harness tools that execute directly on the FUSE-mounted workspace."""
-    if harness not in _FUSE_LOCAL_HARNESSES:
-        return frozenset()
-    return frozenset(
-        tool
-        for tool in _HARNESS_SPECS[harness].native_tools
-        if (op := _OPERATIONS.get(tool.lower())) is not None
-        and op[1] in _FUSE_NATIVE_OPERATIONS
-    )
-
-
-# Guarded file tools when workspace is mounted via FUSE: check that any path
-# arguments passed to harness-local file tools stay within the workspace root
-# (preventing prompt-injected reads of Harness VM secrets like /proc or /tmp).
+# Guard harness-local file/search/patch tools against path escapes outside the
+# mounted workspace (prevents reading Harness VM secrets like /proc or /tmp).
 _PATH_KEYS = (
     "file_path",
     "path",
@@ -427,9 +268,7 @@ def _path_within_workspace(raw_path: str, workspace_root: str) -> bool:
     return norm == root or norm.startswith(root + "/")
 
 
-def validate_fuse_local_tool_paths(
-    arguments: object, workspace_root: str
-) -> str | None:
+def validate_workspace_tool_paths(arguments: object, workspace_root: str) -> str | None:
     """Return an error reason if any path argument escapes `workspace_root`."""
     if isinstance(arguments, str):
         try:
@@ -444,7 +283,6 @@ def validate_fuse_local_tool_paths(
             return (
                 f"access denied: path {val!r} is outside workspace {workspace_root!r}"
             )
-    # Also inspect Codex/OpenClaw/OpenCode unified patch headers (`*** Update File: ...`).
     for patch_key in ("patch", "patchText", "input"):
         patch = arguments.get(patch_key)
         if not isinstance(patch, str) or "*** " not in patch:
@@ -464,50 +302,39 @@ def validate_fuse_local_tool_paths(
 
 
 @dataclass
-class NativeRemoteTools:
-    """Execution-side implementations of the core native coding tool vocabulary.
+class WorkspaceShellTools:
+    """Remote shell & background-job executor for split harnesses.
 
-    Unknown tools fail closed instead of granting the supervisor permission to
-    run them. Harness-specific model/orchestration tools require their own bridge.
+    File, search, patch, media, PDF, and todo tools are NOT re-implemented here:
+    the workspace filesystem is mounted into the Harness VM (via FUSE on Prime or
+    a shared volume on Docker) so every harness runs its own native file tools.
     """
 
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
-    native_tools: frozenset[str] = field(default=frozenset())
+    native_tools: frozenset[str] = field(default_factory=frozenset)
     defer_until_gate: bool = False
-    fuse_mounted: bool = False
-    _spec: _HarnessToolSpec = field(init=False, repr=False)
+    _spec: _ShellHarnessSpec = field(init=False, repr=False)
     _cwd: str = ""
     _pending_cwd: str | None = None
     _shell: RuntimeProcess | None = None
     _shell_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _shell_buffer: bytes = b""
     _jobs: dict[str, _Job] = field(default_factory=dict)
-    _todos: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self._spec = _HARNESS_SPECS[self.harness]
+        self._spec = _SHELL_SPECS[self.harness]
         if not self.native_tools:
-            self.native_tools = native_tool_names(
-                self.harness, fuse_mounted=self.fuse_mounted
-            )
-
-    def enable_fuse_workspace(self) -> None:
-        """Delegate file/search/patch/media/PDF tools to the harness over FUSE."""
-        if self.harness not in _FUSE_LOCAL_HARNESSES:
-            return
-        self.fuse_mounted = True
-        fuse_local = fuse_local_tool_names(self.harness)
-        self.native_tools = frozenset(self.native_tools - fuse_local)
+            self.native_tools = self._spec.shell_tools
 
     @property
     def read_only_tools(self) -> frozenset[str]:
         return frozenset(
             tool
             for tool in self.native_tools
-            if (op := _OPERATIONS.get(tool.lower())) is not None
-            and op[1] in _READ_ONLY_OPERATIONS
+            if (op := _SHELL_OPERATIONS.get(tool.lower())) is not None
+            and op[1] in _READ_ONLY_SHELL_OPS
         )
 
     async def checkpoint(self) -> dict[str, Any]:
@@ -525,11 +352,6 @@ class NativeRemoteTools:
                 if job.status is None and job.process is not None
                 else None
             )
-            # Capture output/cursor synchronously right after `detach()` returns:
-            # `collect()` extends `job.output` with zero `await` after receiving a
-            # chunk from the stream, so every byte already popped is in `job.output`
-            # and every remaining byte is in `proc_state["pending_*"]` (re-seeded
-            # on the local queue for in-place continuation).
             has_timeout = bool(job.timeout and job.started_at)
             remaining = (
                 max(0.0, job.timeout - (now - job.started_at)) if has_timeout else None
@@ -550,7 +372,6 @@ class NativeRemoteTools:
             "shell": shell_state,
             "shell_buffer": shell_buffer,
             "jobs": jobs_state,
-            "todos": list(self._todos),
         }
 
     async def reattach(self) -> None:
@@ -576,9 +397,6 @@ class NativeRemoteTools:
         async def collect(stream) -> None:
             last_flush = 0.0
             async for chunk in stream:
-                # Append synchronously with no `await` between receiving `chunk` and
-                # updating `job.output` so a concurrent `checkpoint()` can never observe
-                # a chunk popped from the process queue but missing from `job.output`.
                 job.output.extend(chunk)
                 if len(job.output) > job.max_bytes:
                     removed = len(job.output) - job.max_bytes
@@ -626,7 +444,6 @@ class NativeRemoteTools:
         self._cwd = str(data.get("cwd") or "")
         self._pending_cwd = data.get("pending_cwd")
         self._shell_buffer = bytes(data.get("shell_buffer") or b"")
-        self._todos = list(data.get("todos") or ())
         shell_state = data.get("shell")
         if shell_state is not None:
             self._shell = await self.runtime.attach_exec(shell_state)
@@ -703,9 +520,8 @@ class NativeRemoteTools:
     async def _background(
         self, command: str, timeout: float, cwd: str | None = None
     ) -> str:
+        log = self.runtime.temp_path(f"vf-bg-{uuid.uuid4().hex[:8]}.log")
         process = await start_shell(self.runtime, command, {}, cwd=cwd)
-        log = f"/tmp/verifiers-background-{uuid.uuid4().hex}.log"
-        await self.runtime.write(log, b"")
         task_id, job = self.start_job(
             process, command=command, log=log, timeout=timeout
         )
@@ -786,9 +602,7 @@ class NativeRemoteTools:
         if args.run_in_background and spec.allow_background:
             return await self._background(args.command, timeout, cwd=cwd)
         if spec.persistent_shell:
-            return await self._persistent_bash(
-                args.command, timeout or None, args.cwd if spec.allow_cwd else None
-            )
+            return await self._persistent_bash(args.command, timeout or None, args.cwd)
         try:
             async with asyncio.timeout(timeout or None):
                 result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
@@ -810,6 +624,7 @@ class NativeRemoteTools:
                     "sessions": [
                         {
                             "session_id": key,
+                            "command": job.command,
                             "status": job.state,
                             "exit_code": job.status,
                         }
@@ -817,63 +632,48 @@ class NativeRemoteTools:
                     ]
                 }
             )
-        if args.action == "handoff":
-            return "error: process handoff is not supported in split execution"
-        sid = next(
-            (
-                k
-                for k in self._jobs
-                if args.session_id and k.startswith(args.session_id)
-            ),
-            args.session_id or "",
-        )
-        job = self._jobs.get(sid)
+        job = self._jobs.get(args.session_id or "")
         if job is None:
-            return f"error: session {args.session_id!r} not found"
-        if args.action in {"kill", "close"}:
-            await job.stop()
-            if args.action == "close":
-                self._jobs.pop(sid, None)
+            return json.dumps({"error": f"session {args.session_id!r} not found"})
+        if args.action == "kill":
+            await job.stop(wait=5)
         elif args.action == "wait":
-            await job.wait_for(args.timeout)
-        elif (
-            args.action in {"write", "submit"}
-            and job.status is None
-            and job.process is not None
-        ):
-            payload = (args.data + ("\n" if args.action == "submit" else "")).encode()
-            await job.process.write(payload)
-        text_out = (
-            job.tail(args.offset, args.limit)
-            if args.action == "log"
-            else job.output.decode(errors="replace")
-        )
+            await job.wait_for(args.timeout or None)
+        elif args.action in {"write", "submit"} and job.process is not None:
+            payload = args.data + ("\n" if args.action == "submit" else "")
+            await write_chunks(job.process, payload.encode())
+        elif args.action == "close" and job.process is not None:
+            await job.process.kill()
+        if args.action == "poll":
+            new = job.output[job.cursor :].decode(errors="replace")
+            job.cursor = len(job.output)
+            return json.dumps(
+                {"status": job.state, "exit_code": job.status, "output": new}
+            )
         return json.dumps(
             {
-                "session_id": sid,
                 "status": job.state,
                 "exit_code": job.status,
-                "output": text_out,
+                "output": job.tail(args.offset, args.limit),
             }
         )
 
-    async def _exec_image(self, path: str) -> str | list[ImageUrlContentPart]:
-        if self._cwd and not path.startswith("/"):
-            path = f"{self._cwd}/{path}"
-        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        if not mime.startswith("image/"):
-            return "error: the requested file is not a supported image"
-        try:
-            data = await self.runtime.read(path, max_bytes=20 * 1024 * 1024)
-        except (OSError, SandboxError) as error:
-            return f"error: {error}"
-        return [
-            ImageUrlContentPart(
-                image_url=ImageUrlSource(
-                    url=f"data:{mime};base64,{base64.b64encode(data).decode()}"
-                )
-            )
-        ]
+    async def _exec_directory(self, args: _Directory) -> str:
+        if args.cd is None:
+            res = await run_shell(self.runtime, "pwd -P", {}, cwd=self._cwd or None)
+            return res.stdout.strip()
+        target = args.cd
+        res = await run_shell(
+            self.runtime,
+            f"cd -- {shlex.quote(target)} && pwd -P",
+            {},
+            cwd=self._cwd or None,
+        )
+        if res.exit_code != 0:
+            return f"error: {res.stderr.strip() or f'cannot cd to {target}'}"
+        self._cwd = res.stdout.strip()
+        self._pending_cwd = self._cwd
+        return self._cwd
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if self._is_disabled(call.name):
@@ -883,37 +683,26 @@ class NativeRemoteTools:
                 content=f"error: tool {call.name!r} is disabled",
             )
         name = call.name.lower()
-        if name not in _OPERATIONS or call.name not in self.native_tools:
+        entry = _SHELL_OPERATIONS.get(name)
+        if entry is None:
             return ToolMessage(
                 tool_call_id=call.id,
                 name=call.name,
-                content=f"error: split {self.harness} has no remote implementation for tool {call.name!r}",
+                content=f"error: no remote implementation for tool {call.name!r}",
             )
-        model, operation = _OPERATIONS[name]
-        if name == "patch" and self._spec.patch_allows_edit_args:
-            try:
-                raw_parsed = json.loads(call.arguments or "{}")
-            except json.JSONDecodeError:
-                raw_parsed = None
-            if isinstance(raw_parsed, dict) and "patch" not in raw_parsed:
-                model, operation = _Edit, "edit"
-        content: str | list[ImageUrlContentPart]
+        schema, operation = entry
+        content: str
         try:
-            args = model.model_validate_json(call.arguments or "{}")
+            args = schema.model_validate_json(call.arguments or "{}")
         except ValidationError as error:
-            content = (
-                f"error: invalid {call.name} arguments ({error.errors()[0]['msg']})"
-            )
+            content = f"error: invalid arguments for {call.name}: {error}"
         else:
-            if (
-                operation == "read"
-                and isinstance(args, _Read)
-                and (mimetypes.guess_type(args.path)[0] or "").startswith("image/")
-            ):
-                operation = "image"
             if operation == "bash":
                 assert isinstance(args, _Shell)
                 content = await self._exec_bash(args)
+            elif operation == "directory":
+                assert isinstance(args, _Directory)
+                content = await self._exec_directory(args)
             elif operation in {"task_output", "task_stop"}:
                 assert isinstance(args, _Task)
                 job = self._jobs.get(args.task_id)
@@ -952,62 +741,6 @@ class NativeRemoteTools:
             elif operation == "process_manage":
                 assert isinstance(args, _ProcessManage)
                 content = await self._exec_process_manage(args)
-            elif operation == "todos":
-                assert isinstance(args, _Todos)
-                if args.todos is not None:
-                    if args.merge:
-                        by_id = {
-                            item.get("id", i): item
-                            for i, item in enumerate(self._todos)
-                        }
-                        for item in args.todos:
-                            by_id[item.get("id", len(by_id))] = item
-                        self._todos = list(by_id.values())
-                    else:
-                        self._todos = args.todos
-                content = json.dumps(self._todos)
-            elif operation == "plan":
-                content = (
-                    "Plan mode enabled"
-                    if name == "enterplanmode"
-                    else "Plan mode finished"
-                )
-            elif operation == "image":
-                assert isinstance(args, _Path)
-                content = await self._exec_image(args.path)
             else:
-                if isinstance(args, _Search):
-                    if args.output_mode == "files_only":
-                        args.output_mode = "files_with_matches"
-                    elif args.output_mode == "count_matches":
-                        args.output_mode = "count"
-                    if name == "search_files" and args.target == "files":
-                        operation = "glob"
-                    if (
-                        name in {"find", "search_files"}
-                        and operation == "glob"
-                        and "/" not in args.pattern
-                    ):
-                        args.pattern = "**/" + args.pattern
-                    if args.caseSensitive is not None:
-                        args.ignore_case = not args.caseSensitive
-                    if "output_mode" not in args.model_fields_set:
-                        args.output_mode = self._spec.default_grep_output_mode
-                try:
-                    content = await file_tool(
-                        self.runtime, operation, args.model_dump(), self._cwd
-                    )
-                except (
-                    OSError,
-                    SandboxError,
-                    ValueError,
-                    IndexError,
-                    TypeError,
-                ) as error:
-                    content = f"error: {error}"
-                else:
-                    if operation == "directory":
-                        self._cwd = content
-                        if isinstance(args, _Directory) and args.cd is not None:
-                            self._pending_cwd = content
+                content = f"error: unsupported operation {operation!r}"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)

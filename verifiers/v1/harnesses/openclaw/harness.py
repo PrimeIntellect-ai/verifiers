@@ -296,11 +296,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
         gate_dir = f"{state_dir}/execution-gate"
         gate_ready = f"{gate_dir}/ready"
-        native = sorted(
-            {"exec", "process"}
-            if env.fuse_mounted
-            else OpenClawRemoteTools.native_tools
-        )
+        native = sorted(OpenClawRemoteTools.native_tools)
         await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
         await env.harness.write(
             f"{gate_dir}/index.mjs",

@@ -824,6 +824,24 @@ class InterceptionServer(Interception):
                 session.error = error
                 await session.flowing.wait()
                 return web.json_response({"error": str(error)}, status=400)
+            if verdict.get("action") == "allow" and session.workspace_root:
+                from verifiers.v1.harnesses.utils.remote_shell import (
+                    validate_workspace_tool_paths,
+                )
+
+                deny_reason = validate_workspace_tool_paths(
+                    body.get("arguments"), session.workspace_root
+                )
+                if deny_reason is not None:
+                    verdict = {
+                        "action": "deny",
+                        "message": {
+                            "role": "tool",
+                            "tool_call_id": str(body.get("tool_call_id", "")),
+                            "name": body.get("name"),
+                            "content": f"error: {deny_reason}",
+                        },
+                    }
             await session.flowing.wait()
             return web.json_response(verdict)
 

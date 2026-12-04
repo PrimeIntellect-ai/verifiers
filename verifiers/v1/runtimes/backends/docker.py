@@ -231,6 +231,20 @@ class DockerBackend(RuntimeBackend):
         self._cut = False
         # Borrowing an initially open workspace still requires a firewall during the run.
         self.filter_workspace = False
+        # Shared workspace volume for split Docker deployments: the workspace
+        # container seeds and owns this named Docker volume at `workdir`, and the
+        # sibling harness container mounts the same volume at `workdir` so harnesses
+        # run their own native file tools directly without FUSE or remote file clones.
+        self._workspace_volume: str | None = None
+        self._owns_workspace_volume: bool = False
+
+    def ensure_workspace_volume(self) -> str:
+        """Allocate a named Docker volume at `workdir` so a split harness container
+        can share the workspace filesystem natively without FUSE."""
+        if self._workspace_volume is None:
+            self._workspace_volume = f"vf-ws-{uuid.uuid4().hex[:16]}"
+            self._owns_workspace_volume = True
+        return self._workspace_volume
 
     @classmethod
     @contextlib.asynccontextmanager
@@ -355,6 +369,11 @@ class DockerBackend(RuntimeBackend):
             value = io.StringIO()
             csv.writer(value).writerow(bind_options)
             options += ["--mount", value.getvalue().removesuffix("\r\n")]
+        if self._workspace_volume is not None:
+            options += [
+                "--mount",
+                f"type=volume,source={self._workspace_volume},target={self.config.workdir}",
+            ]
         run = await cli(
             "docker",
             "run",
@@ -712,6 +731,15 @@ class DockerBackend(RuntimeBackend):
                 timeout=30,
                 check=False,
             )
+        if self._owns_workspace_volume and self._workspace_volume is not None:
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["docker", "volume", "rm", "--force", self._workspace_volume],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
 
     async def run(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]

@@ -697,14 +697,14 @@ class HarnessSessionServer:
                 session.error = error
                 await session.flowing.wait()
                 return web.json_response({"error": str(error)}, status=400)
-            # Guard harness-local FUSE file tools against path escapes outside the
+            # Guard harness-local file tools against path escapes outside the
             # mounted workspace (prevents reading Harness VM secrets like /proc or /tmp).
             if self.fuse_mount is not None and verdict.get("action") == "allow":
-                from verifiers.v1.harnesses.utils.remote import (
-                    validate_fuse_local_tool_paths,
+                from verifiers.v1.harnesses.utils.remote_shell import (
+                    validate_workspace_tool_paths,
                 )
 
-                deny_reason = validate_fuse_local_tool_paths(
+                deny_reason = validate_workspace_tool_paths(
                     body.get("arguments"), self.fuse_mount.mountpoint
                 )
                 if deny_reason is not None:
@@ -1122,23 +1122,10 @@ async def _build_daemon_session(
         from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
         mountpoint = str(ws_info.get("workdir") or "/app")
-        candidate = WorkspaceFuseMount(
+        fuse_mount = WorkspaceFuseMount(
             ws_runtime, remote_root=mountpoint, mountpoint=mountpoint
         )
-        try:
-            await candidate.mount()
-        except OSError as exc:
-            logger.warning(
-                "FUSE workspace mount at %s unavailable (%s); falling back to remote file tools",
-                mountpoint,
-                exc,
-            )
-        else:
-            fuse_mount = candidate
-            if remote_tool_handler is not None and hasattr(
-                remote_tool_handler, "enable_fuse_workspace"
-            ):
-                remote_tool_handler.enable_fuse_workspace()
+        await fuse_mount.mount()
 
     session = RolloutSession(
         route=model_route,

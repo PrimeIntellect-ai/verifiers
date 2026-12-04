@@ -12,11 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
-from verifiers.v1.harnesses.utils.remote import (
-    NativeRemoteTools,
-    fuse_local_tool_names,
-    native_tool_names,
-    validate_fuse_local_tool_paths,
+from verifiers.v1.harnesses.utils.remote_shell import (
+    WorkspaceShellTools,
+    shell_tool_names,
+    validate_workspace_tool_paths,
 )
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
 from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
@@ -121,59 +120,95 @@ async def test_fuse_mount_metadata_cache_and_invalidation():
 def test_fuse_tool_delegation_and_path_guard():
     dummy = SimpleNamespace()
     # Claude Code delegates Read/Write/Edit/Glob/Grep/Todos/Plan to FUSE, keeps Bash/Task*
-    claude = NativeRemoteTools(runtime=dummy, harness="claude_code")  # type: ignore[arg-type]
-    assert "Read" in claude.native_tools
-    assert "Bash" in claude.native_tools
-    claude.enable_fuse_workspace()
-    assert claude.fuse_mounted is True
+    claude = WorkspaceShellTools(runtime=dummy, harness="claude_code")  # type: ignore[arg-type]
     assert "Read" not in claude.native_tools
     assert "Edit" not in claude.native_tools
     assert "Glob" not in claude.native_tools
     assert "Grep" not in claude.native_tools
     assert "Bash" in claude.native_tools
     assert "TaskOutput" in claude.native_tools
-    assert claude.native_tools == native_tool_names("claude_code", fuse_mounted=True)
-    assert "Read" in fuse_local_tool_names("claude_code")
+    assert claude.native_tools == shell_tool_names("claude_code")
 
-    # OpenClaw delegates read/write/edit/apply_patch to FUSE, keeps exec/process
+    # OpenClaw delegates read/write/edit/apply_patch to mounted workspace, keeps exec/process
     oc = OpenClawRemoteTools(runtime=dummy)  # type: ignore[arg-type]
-    oc.enable_fuse_workspace()
     assert oc.native_tools == frozenset({"exec", "process"})
 
-    # Bash harness does not use FUSE local delegation (chat loop has no local file tools)
-    bash = NativeRemoteTools(runtime=dummy, harness="bash")  # type: ignore[arg-type]
-    bash.enable_fuse_workspace()
-    assert bash.fuse_mounted is False
-    assert bash.native_tools == frozenset({"bash", "edit"})
+    # Bash harness delegates edit to mounted workspace, keeps bash remote
+    bash = WorkspaceShellTools(runtime=dummy, harness="bash")  # type: ignore[arg-type]
+    assert bash.native_tools == frozenset({"bash"})
 
     # Path escape guard allows workspace paths & blocks harness-secret paths
     assert (
-        validate_fuse_local_tool_paths(
+        validate_workspace_tool_paths(
             {"file_path": "/workspace/src/a.py"}, "/workspace"
         )
         is None
     )
     assert (
-        validate_fuse_local_tool_paths({"path": "relative/file.pdf"}, "/workspace")
+        validate_workspace_tool_paths({"path": "relative/file.pdf"}, "/workspace")
         is None
     )
     assert (
-        validate_fuse_local_tool_paths({"file_path": "/workspace"}, "/workspace")
-        is None
+        validate_workspace_tool_paths({"file_path": "/workspace"}, "/workspace") is None
     )
     assert (
-        validate_fuse_local_tool_paths(
-            {"file_path": "/proc/self/environ"}, "/workspace"
-        )
+        validate_workspace_tool_paths({"file_path": "/proc/self/environ"}, "/workspace")
         is not None
     )
     assert (
-        validate_fuse_local_tool_paths(
+        validate_workspace_tool_paths(
             {"path": "/workspace/../tmp/vf-session/boot.json"}, "/workspace"
         )
         is not None
     )
-    assert validate_fuse_local_tool_paths({"cwd": "/etc"}, "/workspace") is not None
+    assert validate_workspace_tool_paths({"cwd": "/etc"}, "/workspace") is not None
+    assert (
+        validate_workspace_tool_paths(
+            {"patch": "*** Begin Patch\n*** Update File: /etc/passwd\n*** End Patch"},
+            "/workspace",
+        )
+        is not None
+    )
+
+
+def test_docker_split_shares_named_workspace_volume(monkeypatch):
+    """Split Docker deployments attach one named volume at `workdir` across both
+    workspace and harness containers and start the workspace first to seed it."""
+    from verifiers.v1.configs.runtime import DockerConfig
+    from verifiers.v1.runtimes import DockerBackend, strategies
+    from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec
+
+    started: list[tuple[str, str | None, bool]] = []
+
+    async def fake_ensure_image(image: str) -> str:
+        return image
+
+    async def fake_start(self: DockerBackend) -> None:
+        started.append((self.name, self._workspace_volume, self._owns_workspace_volume))
+
+    async def fake_stop(self: DockerBackend) -> None:
+        return
+
+    monkeypatch.setattr(strategies, "_ensure_docker_harness_image", fake_ensure_image)
+    monkeypatch.setattr(DockerBackend, "start", fake_start)
+    monkeypatch.setattr(DockerBackend, "stop", fake_stop)
+
+    async def run() -> None:
+        ws = DockerBackend(DockerConfig(workdir="/workspace"), name="ws")
+        dep = Deployment(ws, harness=HarnessSpec())
+        await dep.start()
+        try:
+            assert isinstance(dep.harness_backend, DockerBackend)
+            assert ws._workspace_volume is not None
+            assert ws._owns_workspace_volume is True
+            assert dep.harness_backend._workspace_volume == ws._workspace_volume
+            assert dep.harness_backend._owns_workspace_volume is False
+            # Workspace starts first to populate the volume from the task image.
+            assert [name for name, _, _ in started] == ["ws", "ws-harness"]
+        finally:
+            await dep.close()
+
+    asyncio.run(run())
 
 
 async def test_fuse_kernel_mount_end_to_end():

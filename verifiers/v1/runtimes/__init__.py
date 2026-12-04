@@ -73,6 +73,7 @@ async def provision_backend(
     backend = make_backend(config, name)
     if workspace and isinstance(backend, DockerBackend):
         backend.filter_workspace = True
+        backend.ensure_workspace_volume()
     backend.env = dict(env or {})
     try:
         await backend.start()

@@ -419,8 +419,8 @@ def test_live_state_round_trip():
 async def test_checkpointable_components_protocol_and_rollout_iteration():
     from verifiers.v1.harnesses.browser_use.harness import _BrowserRemoteTools
     from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
-    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
     from verifiers.v1.harnesses.utils.remote_runtime import _RemoteShellTools
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
     from verifiers.v1.runtimes.lifecycle import Checkpointable
 
     class _DummyRuntime:
@@ -429,7 +429,7 @@ async def test_checkpointable_components_protocol_and_rollout_iteration():
     rt: Any = _DummyRuntime()
     for obj in (
         ExecutionConnection(rt),
-        NativeRemoteTools(rt, "claude_code"),
+        WorkspaceShellTools(rt, "claude_code"),
         OpenClawRemoteTools(rt),
         _RemoteShellTools(rt),
         _BrowserRemoteTools(rt, ["python"], {}),
@@ -576,9 +576,9 @@ async def test_rollout_capture_persistent_reattach_failure_aborts_with_sandbox_e
     assert isinstance(run.failure, SandboxError)
 
 
-async def test_native_remote_tools_reattach_runs_all_targets_and_raises_first():
-    """`NativeRemoteTools.reattach()` reattaches every process even when one fails."""
-    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools, _Job
+async def test_workspace_shell_tools_reattach_runs_all_targets_and_raises_first():
+    """`WorkspaceShellTools.reattach()` reattaches every process even when one fails."""
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, _Job
 
     class _TrackedProcess(_StubProcess):
         def __init__(self, name: str, *, fail: bool = False) -> None:
@@ -592,7 +592,7 @@ async def test_native_remote_tools_reattach_runs_all_targets_and_raises_first():
                 raise RuntimeError(f"{self.session_uuid} failed")
             await super().reattach()
 
-    tools = NativeRemoteTools(object(), "claude_code")  # type: ignore[arg-type]
+    tools = WorkspaceShellTools(object(), "claude_code")  # type: ignore[arg-type]
     shell_proc = _TrackedProcess("shell", fail=True)
     job1_proc = _TrackedProcess("job1", fail=False)
     job2_proc = _TrackedProcess("job2", fail=True)
@@ -717,9 +717,9 @@ async def test_execution_connection_iter_stream_retains_recent_chunks_under_half
     await conn.abandon()
 
 
-async def test_native_remote_tools_checkpoint_preserves_in_flight_job_chunks():
-    """`NativeRemoteTools.checkpoint()` loses zero chunks between `collect()` and `detach()`."""
-    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
+async def test_workspace_shell_tools_checkpoint_preserves_in_flight_job_chunks():
+    """`WorkspaceShellTools.checkpoint()` loses zero chunks between `collect()` and `detach()`."""
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 
     class _FakeRuntime:
         async def write(self, path: str, content: bytes) -> None:
@@ -738,7 +738,7 @@ async def test_native_remote_tools_checkpoint_preserves_in_flight_job_chunks():
             return p
 
     rt = _FakeRuntime()
-    tools = NativeRemoteTools(rt, "claude_code")  # type: ignore[arg-type]
+    tools = WorkspaceShellTools(rt, "claude_code")  # type: ignore[arg-type]
     proc = _StubProcess("job-sess")
     task_id, _ = tools.start_job(proc, command="echo hi", log="/tmp/test.log")
 
@@ -751,7 +751,7 @@ async def test_native_remote_tools_checkpoint_preserves_in_flight_job_chunks():
     await asyncio.sleep(0)
 
     state = await tools.checkpoint()
-    restored = NativeRemoteTools(rt, "claude_code")  # type: ignore[arg-type]
+    restored = WorkspaceShellTools(rt, "claude_code")  # type: ignore[arg-type]
     await restored.restore(state)
     restored_job = restored._jobs[task_id]
     assert restored_job.done is not None

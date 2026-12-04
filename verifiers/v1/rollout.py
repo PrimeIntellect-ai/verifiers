@@ -1031,10 +1031,6 @@ class Rollout:
                             bridge=self._session.execution_bridge,
                             gate_url=f"{harness_base}/tool",
                             mcp=self._urls,
-                            fuse_mounted=bool(
-                                self._remote_session is not None
-                                and self._remote_session.fuse_mounted
-                            ),
                         )
                         if restored:
                             self._harness_session = await self.harness.restore_session(
@@ -1196,17 +1192,26 @@ class Rollout:
 
     async def _setup_harness(self, *, restore: bool = False) -> None:
         """Bind adapters and native workers to the workspace, with one lifecycle."""
-        from verifiers.v1.runtimes import PrimeBackend
+        from verifiers.v1.runtimes import DockerBackend, PrimeBackend
 
         assert self.deployment is not None
         assert self._agent_runtime is not None
         workspace = self._workspace_runtime = self._agent_runtime
+        if workspace.type == "subprocess" and self.harness.EXECUTES_CODE:
+            raise SandboxError(
+                f"Harness {self.harness.config.id!r} executes code and requires a "
+                "container runtime (docker or prime), not subprocess"
+            )
         if isinstance(workspace.backend, PrimeBackend):
             from verifiers.v1.runtimes.backends.scoped_prime import mint_workspace_auth
 
             ws_backend = workspace.backend
             self._session.workspace_auth_provider = lambda b=ws_backend: (
                 mint_workspace_auth(b)
+            )
+        elif isinstance(workspace.backend, DockerBackend):
+            self._session.workspace_root = (
+                getattr(workspace.info, "workdir", None) or "/app"
             )
         bridge = self._session.execution_bridge = self.deployment.connection(workspace)
         self._components = [("execution", bridge)]

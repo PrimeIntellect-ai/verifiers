@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from verifiers.v1.harness import RemoteToolHandler
-from verifiers.v1.harnesses.utils.remote_files import run_shell
+from verifiers.v1.harnesses.utils.remote_shell import run_shell
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.types import ToolCall, ToolMessage
 

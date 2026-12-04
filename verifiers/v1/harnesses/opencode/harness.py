@@ -9,7 +9,7 @@ from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersi
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote import native_tool_names
+from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -152,9 +152,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                 "options": {
                     "url": env.gate_url,
                     "secret": secret,
-                    "nativeTools": sorted(
-                        native_tool_names("opencode", fuse_mounted=env.fuse_mounted)
-                    ),
+                    "nativeTools": sorted(shell_tool_names("opencode")),
                     "readyFile": ready_file,
                 },
             }

@@ -88,7 +88,6 @@ class ExecutionEnv:
     bridge: ExecutionConnection
     gate_url: str
     mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
-    fuse_mounted: bool = False
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -220,14 +219,14 @@ class Harness(ABC, Generic[ConfigT]):
     ) -> RemoteToolHandler | None:
         """Prepare an adapter to run in A against B. Native workers return None and register
         their workspace commands with the connection in setup_execution()."""
-        from verifiers.v1.harnesses.utils.remote import (
-            _HARNESS_SPECS,
-            NativeRemoteTools,
+        from verifiers.v1.harnesses.utils.remote_shell import (
+            _SHELL_SPECS,
+            WorkspaceShellTools,
         )
 
         key = (self.HARNESS_TARGET or "").replace("-", "_")
-        if key in _HARNESS_SPECS:
-            return NativeRemoteTools(
+        if key in _SHELL_SPECS:
+            return WorkspaceShellTools(
                 runtime, key, tuple(self.config.disabled_tools or ())
             )
         return None

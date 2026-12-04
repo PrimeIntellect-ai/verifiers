@@ -1,4 +1,4 @@
-"""NativeRemoteTools execution against a real subprocess runtime."""
+"""WorkspaceShellTools execution against a real subprocess runtime."""
 
 import asyncio
 import json
@@ -26,7 +26,7 @@ from verifiers.v1.harnesses.utils.compaction import (
     TOOL_OUTPUT_MAX_BYTES,
     bound_tool_message,
 )
-from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, SubprocessConfig, provision_runtime
 from verifiers.v1.types import ToolCall
 
@@ -58,7 +58,7 @@ async def _pid_gone(pid: int, *, within: float = 3.0) -> bool:
 @asynccontextmanager
 async def make_tools(harness: str, *, disabled_tools: tuple[str, ...] = ()):
     async with provision_runtime(SubprocessConfig(), name=f"test-{harness}") as runtime:
-        tools = NativeRemoteTools(
+        tools = WorkspaceShellTools(
             runtime=runtime, harness=harness, disabled_tools=disabled_tools
         )
         try:
@@ -184,56 +184,15 @@ async def test_background_jobs_output_and_stop():
         assert "finished-bg" in str(waited.content)
 
 
-async def test_file_write_read_edit_glob_and_patch():
+async def test_file_tools_not_reimplemented_in_workspace_shell_tools():
+    """File/search/patch tools are delegated to the harness over the mounted workspace."""
     async with make_tools("opencode") as tools:
-        wrote = await tools(
-            call("write", {"path": "dir/hello.txt", "content": "alpha\nbeta\ngamma\n"})
-        )
-        assert "Wrote" in str(wrote.content)
-
-        read = await tools(
-            call("read", {"path": "dir/hello.txt", "offset": 2, "limit": 1})
-        )
-        assert read.content == "2\tbeta\n"
-
-        edited = await tools(
-            call(
-                "edit",
-                {"path": "dir/hello.txt", "old_string": "beta", "new_string": "BETA"},
+        for tool_name in ("read", "write", "edit", "glob", "grep", "patch"):
+            assert tool_name not in tools.native_tools
+            res = await tools(call(tool_name, {"path": "a.txt"}))
+            assert f"no remote implementation for tool {tool_name!r}" in str(
+                res.content
             )
-        )
-        assert edited.content == "Edited dir/hello.txt"
-
-        globbed = await tools(call("glob", {"pattern": "**/*.txt"}))
-        assert globbed.content == "dir/hello.txt"
-
-        patch_text = (
-            "*** Begin Patch\n"
-            "*** Update File: dir/hello.txt\n"
-            "@@\n"
-            " alpha\n"
-            "-BETA\n"
-            "+beta-patched\n"
-            " gamma\n"
-            "*** End Patch"
-        )
-        patched = await tools(call("patch", {"patchText": patch_text}))
-        assert "M dir/hello.txt" in str(patched.content)
-
-        final = await tools(call("read", {"path": "dir/hello.txt"}))
-        assert final.content == "1\talpha\n2\tbeta-patched\n3\tgamma\n"
-
-
-async def test_opencode_disabled_permission_aliases():
-    async with make_tools("opencode", disabled_tools=("edit",)) as tools:
-        write_res = await tools(call("write", {"path": "a.txt", "content": "x"}))
-        patch_res = await tools(
-            call("patch", {"patchText": "*** Begin Patch\n*** End Patch"})
-        )
-        read_res = await tools(call("read", {"path": "missing.txt"}))
-        assert "is disabled" in str(write_res.content)
-        assert "is disabled" in str(patch_res.content)
-        assert "is disabled" not in str(read_res.content)
 
 
 async def test_bash_background_job_with_closed_pipes_does_not_hang():
@@ -327,7 +286,7 @@ async def test_timeout_kills_process_tree_and_closes_pipes():
 
 async def test_aclose_reaps_background_jobs_and_persistent_shell():
     async with provision_runtime(SubprocessConfig(), name="test-aclose-bg") as runtime:
-        tools = NativeRemoteTools(runtime=runtime, harness="claude_code")
+        tools = WorkspaceShellTools(runtime=runtime, harness="claude_code")
         started = await tools(
             call(
                 "Bash",
@@ -356,7 +315,7 @@ async def test_aclose_reaps_background_jobs_and_persistent_shell():
     async with provision_runtime(
         SubprocessConfig(), name="test-aclose-shell"
     ) as runtime:
-        tools = NativeRemoteTools(runtime=runtime, harness="deepseek")
+        tools = WorkspaceShellTools(runtime=runtime, harness="deepseek")
         res = await tools(call("bash", {"command": "echo $$"}))
         shell_pid = int(str(res.content).splitlines()[0])
         assert _pid_alive(shell_pid)
@@ -387,25 +346,19 @@ def test_read_only_tools_classification():
     from verifiers.v1.harnesses.utils.remote_runtime import _RemoteShellTools
 
     dummy = object()
-    claude = NativeRemoteTools(runtime=dummy, harness="claude_code")  # type: ignore[arg-type]
+    claude = WorkspaceShellTools(runtime=dummy, harness="claude_code")  # type: ignore[arg-type]
     assert isinstance(claude, RemoteToolHandler)
-    assert claude.read_only_tools == frozenset(
-        {"Read", "Glob", "Grep", "TaskOutput", "TaskList"}
-    )
+    assert claude.read_only_tools == frozenset({"TaskOutput", "TaskList"})
 
-    deepseek = NativeRemoteTools(runtime=dummy, harness="deepseek")  # type: ignore[arg-type]
-    assert deepseek.read_only_tools == frozenset({"read_image"})
-    assert "working_directory" not in deepseek.read_only_tools
+    deepseek = WorkspaceShellTools(runtime=dummy, harness="deepseek")  # type: ignore[arg-type]
+    assert deepseek.read_only_tools == frozenset()
 
-    hermes = NativeRemoteTools(runtime=dummy, harness="hermes_agent")  # type: ignore[arg-type]
-    assert hermes.read_only_tools == frozenset(
-        {"read_file", "search_files", "read_image"}
-    )
-    assert "todo_read" not in hermes.read_only_tools
+    hermes = WorkspaceShellTools(runtime=dummy, harness="hermes_agent")  # type: ignore[arg-type]
+    assert hermes.read_only_tools == frozenset()
 
     openclaw = OpenClawRemoteTools(runtime=dummy)  # type: ignore[arg-type]
     assert isinstance(openclaw, RemoteToolHandler)
-    assert openclaw.read_only_tools == frozenset({"read"})
+    assert openclaw.read_only_tools == frozenset()
 
     shell = _RemoteShellTools(runtime=dummy)  # type: ignore[arg-type]
     assert isinstance(shell, RemoteToolHandler)

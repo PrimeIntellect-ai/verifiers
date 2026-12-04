@@ -16,7 +16,7 @@ from verifiers.v1.harnesses.utils.launch import (
     compaction_args,
     launch_chat_program,
 )
-from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -59,7 +59,7 @@ def _format_results(results: list[dict], query: str) -> str:
 
 
 @dataclass
-class _BashRemoteTools(NativeRemoteTools):
+class _BashRemoteTools(WorkspaceShellTools):
     harness: str = "bash"
     serper_key: str = field(default="", repr=False)
     search_block: tuple[str, ...] = ()
@@ -173,7 +173,7 @@ class BashHarness(Harness[BashHarnessConfig]):
     SUPPORTS_RESUME = True
     SUPPORTS_MEMORY_RESTORE = True
     SUPPORTS_TOOL_INTERCEPTION = True
-    NEEDS_CONTAINER = False
+    NEEDS_CONTAINER = True
 
     def _resolve_serper_key(self) -> str:
         # Prefer a key set in the harness env (harness config env / forward_env); fall back to the
@@ -191,8 +191,6 @@ class BashHarness(Harness[BashHarnessConfig]):
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
         tools = {"bash"}
-        if self.config.edit:
-            tools.add("edit")
         serper_key = ""
         search_block: tuple[str, ...] = ()
         if self.config.search:

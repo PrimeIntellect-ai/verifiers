@@ -9,8 +9,8 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote import native_tool_names
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
+from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
@@ -173,9 +173,7 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             "HERMES_INFERENCE_MODEL": ctx.model,
             "VF_TOOL_GATE_URL": env.gate_url,
             "VF_TOOL_GATE_SECRET": secret,
-            "VF_NATIVE_TOOLS": json.dumps(
-                sorted(native_tool_names("hermes_agent", fuse_mounted=env.fuse_mounted))
-            ),
+            "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("hermes_agent"))),
         }
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(

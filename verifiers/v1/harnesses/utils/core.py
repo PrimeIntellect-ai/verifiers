@@ -264,6 +264,32 @@ async def gate_tool_call(
     return decision
 
 
+def _run_edit(path: str, old_str: str, new_str: str) -> str:
+    if not isinstance(path, str) or not path:
+        return "error: 'path' is required"
+    if not isinstance(old_str, str) or not isinstance(new_str, str):
+        return "error: 'old_str' and 'new_str' must be strings"
+    if not old_str:
+        return "error: 'old_str' must be a non-empty string"
+    filepath = Path(path)
+    if not filepath.is_absolute():
+        filepath = Path.cwd() / filepath
+    if not filepath.exists():
+        return f"error: {path} not found"
+    try:
+        content = filepath.read_text()
+    except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
+        return f"error: could not read {path}: {e}"
+    count = content.count(old_str)
+    if count != 1:
+        return f"error: old_str must appear exactly once in {path} (found {count})"
+    try:
+        filepath.write_text(content.replace(old_str, new_str, 1))
+    except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
+        return f"error: could not write {path}: {e}"
+    return f"Edited {path}"
+
+
 async def run_chat_loop(
     args: argparse.Namespace,
     compactor: "Compactor",
@@ -310,9 +336,11 @@ async def run_chat_loop(
                         str(resolved.get("content", ""))
                     )
                     continue
-                if decision["action"] != "allow" or name not in dispatch:
+                if decision["action"] != "allow" or (
+                    name not in dispatch and not (args.edit and name == "edit")
+                ):
                     raise RuntimeError("remote tool gate allowed local execution")
-            elif name not in dispatch:
+            elif name not in dispatch and not (args.edit and name == "edit"):
                 raise RuntimeError("tool call has no gate")
             try:
                 tool_args = json.loads(call.function.arguments or "{}")
@@ -322,6 +350,12 @@ async def run_chat_loop(
                 # Valid JSON can still be a non-object (`[]`, `42`, `null`).
                 if not isinstance(tool_args, dict):
                     content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
+                elif args.edit and name == "edit":
+                    content = _run_edit(
+                        tool_args.get("path", ""),
+                        tool_args.get("old_str", ""),
+                        tool_args.get("new_str", ""),
+                    )
                 else:
                     content = await call_mcp(servers, dispatch, name, tool_args)
             tool_message["content"] = content
