@@ -234,6 +234,7 @@ markers = [
     "prime: integration cells touching the prime runtime (real sandbox + tunnel)",
     "service: integration cells with a tool server in a Compose service beside the harness",
     "null: integration cells on the null harness",
+    "antigravity: integration cells on the Antigravity harness",
     "bash: integration cells on the bash harness",
     "claude_code: integration cells on the claude-code harness",
     "openclaw: integration cells on the OpenClaw harness",

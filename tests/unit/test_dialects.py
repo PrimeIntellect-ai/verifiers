@@ -2,6 +2,7 @@
 harness's own values, and parses the same shape back for the trace."""
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import openai
@@ -563,9 +564,18 @@ def test_gemini_generate_content_request_response_and_stream():
     )
     assert (
         dialect.resolve_upstream_path(
-            "gemini-3.8-flash", route="/v1beta/models/{model:[^:]+}:countTokens"
+            "gemini-3.8-flash", route="/v1beta/models/{model:.+}:countTokens"
         )
         == "/v1beta/models/gemini-3.8-flash:countTokens"
+    )
+    assert (
+        dialect.request_model(
+            SimpleNamespace(
+                path="/v1beta/models/gemini-api://127.0.0.1:1/models/disabled:generateContent"
+            ),
+            {},
+        )
+        == "gemini-api://127.0.0.1:1/models/disabled"
     )
     assert "model" not in dialect.prepare_upstream_body(
         {"model": "gemini-3.8-flash", "contents": []}
