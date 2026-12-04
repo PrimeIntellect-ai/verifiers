@@ -1,6 +1,7 @@
 """Split deployment: the harness on a VM of its own, its tools in the workspace."""
 
 import asyncio
+import json
 import os
 import secrets
 import shlex
@@ -179,7 +180,8 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
 
     sentinel = f"VF_SPLIT_ENV_SENTINEL_{secrets.token_hex(16)}"
     marker = f"/tmp/vf-harness-{secrets.token_hex(12)}"
-    control_urls, backends, harness_ns = [], [], []
+    control_bases, rollout_secrets, backends, harness_ns = [], [], [], []
+    harness_probe_results: list[tuple[int, int]] = []
     orig_start, orig_setup, orig_serve = (
         Deployment.start,
         BashHarness.setup,
@@ -197,10 +199,35 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
         assert ns.exit_code == 0
         harness_ns.append(ns.stdout.strip())
 
+    harness_probe = (
+        "import json, sys, urllib.error, urllib.request\n"
+        "base = sys.argv[1].rstrip('/')\n"
+        "with urllib.request.urlopen(base + sys.argv[2], timeout=5) as r:\n"
+        "    health = r.status\n"
+        "req = urllib.request.Request(base + '/tool', data=b'{}', method='POST')\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=5) as r:\n"
+        "        tool = r.status\n"
+        "except urllib.error.HTTPError as e:\n"
+        "    tool = e.code\n"
+        "print(json.dumps([health, tool]))\n"
+    )
+
     @asynccontextmanager
     async def capture_serve(*args, **kwargs):
         async with orig_serve(*args, **kwargs) as slot:
-            control_urls.append(args[1].host_url(slot[0]).rstrip("/") + HEALTH_PATH)
+            harness_rt = args[1]
+            base_url = harness_rt.host_url(slot[0]).rstrip("/")
+            control_bases.append(base_url)
+            rollout_secrets.extend([s for s in slot[1:] if s])
+            # Positive control: prove the interception callback is live and reachable
+            # from the harness VM (200 on HEALTH_PATH, 401 on /tool without bearer).
+            checked = await harness_rt.run(
+                ["python3", "-c", harness_probe, base_url, HEALTH_PATH], {}
+            )
+            assert checked.exit_code == 0, checked.stderr
+            health_code, tool_code = json.loads(checked.stdout.strip())
+            harness_probe_results.append((health_code, tool_code))
             yield slot
 
     monkeypatch.setattr(Deployment, "start", capture_start)
@@ -208,12 +235,32 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     monkeypatch.setattr(rollout_module, "serve_interception", capture_serve)
 
     probe = (
-        "import sys, urllib.error, urllib.request\n"
-        "try: urllib.request.urlopen(sys.argv[1], timeout=3)\n"
-        "except urllib.error.HTTPError as e:\n"
-        "    if e.code != 403: raise\n"
-        "except OSError: pass\n"
-        "else: raise SystemExit('unexpected access to harness callback')"
+        "import glob, os, sys, urllib.error, urllib.request\n"
+        "base, health_path = sys.argv[1].rstrip('/'), sys.argv[2]\n"
+        "secrets_to_check = sys.argv[3:]\n"
+        "for path, method in ((health_path, 'GET'), ('/tool', 'POST'), ('/execution', 'POST')):\n"
+        "    req = urllib.request.Request(\n"
+        "        base + path, data=(b'{}' if method == 'POST' else None), method=method\n"
+        "    )\n"
+        "    try:\n"
+        "        with urllib.request.urlopen(req, timeout=3) as r:\n"
+        "            raise SystemExit(f'unexpected {r.status} on {path}')\n"
+        "    except urllib.error.HTTPError as e:\n"
+        "        if e.code != 403:\n"
+        "            raise SystemExit(f'unexpected HTTP {e.code} on {path}')\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "my_pid = str(os.getpid())\n"
+        "for env_path in glob.glob('/proc/*/environ'):\n"
+        "    if env_path.split('/')[2] == my_pid:\n"
+        "        continue\n"
+        "    try:\n"
+        "        raw = open(env_path, 'rb').read()\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    for secret in secrets_to_check:\n"
+        "        if secret.encode() in raw:\n"
+        "            raise SystemExit(f'leaked secret in {env_path}')\n"
     )
     turns = [
         ("bash", {"command": "touch blocked.txt"}),
@@ -226,12 +273,14 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
         if turn < len(turns):
             name, arguments = turns[turn]
         elif turn == len(turns):
+            secret_args = " ".join(shlex.quote(s) for s in [sentinel, *rollout_secrets])
             name, arguments = (
                 "bash",
                 {
                     "command": (
                         f'set -e; test ! -e {shlex.quote(marker)}; test -z "${{VF_SPLIT_ENV_SENTINEL:-}}"; '
-                        f"python3 -c {shlex.quote(probe)} {shlex.quote(control_urls[-1])}; "
+                        f"python3 -c {shlex.quote(probe)} {shlex.quote(control_bases[-1])} "
+                        f"{shlex.quote(HEALTH_PATH)} {secret_args}; "
                         f"echo WORKSPACE_NAMESPACE; {_NAMESPACE}"
                     )
                 },
@@ -266,12 +315,16 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     (trace,) = episode.traces
     assert trace.ok, [e.message for e in trace.errors]
     assert trace.reward == 1.0
+    assert harness_probe_results == [(200, 401)]
+    assert rollout_secrets
     results = [m for m in trace.messages if isinstance(m, ToolMessage)]
     assert [m.tool_call_id for m in results] == [f"split-{i}" for i in range(4)]
     assert results[0].content == "POLICY_BLOCKED"
     ws_ns = results[-1].content.split("WORKSPACE_NAMESPACE", 1)[1].strip()
     assert len(ws_ns.splitlines()) == 2 and ws_ns != harness_ns[-1]
     assert sentinel not in str(results)
+    for secret in rollout_secrets:
+        assert secret not in str(results)
     assert trace.agent.harness_runtime.id != trace.agent.runtime.id
     if provider == "docker":
         assert backends[-2].info.image == BashHarness(

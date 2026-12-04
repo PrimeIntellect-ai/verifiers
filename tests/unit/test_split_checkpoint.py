@@ -470,3 +470,293 @@ async def test_checkpointable_components_protocol_and_rollout_iteration():
     # Closed in reverse registration order with abandon propagated.
     assert events == ["aclose:c2:abandon=True", "aclose:c1:abandon=True"]
     assert run._components == []
+
+
+async def test_rollout_capture_reattach_retries_and_skips_succeeded(monkeypatch):
+    """Transient component reattach failure is retried without re-running healthy ones."""
+    import verifiers.v1.rollout as rollout_mod
+    from tests.unit.test_checkpoint import make_rollout
+
+    monkeypatch.setattr(rollout_mod, "REATTACH_BACKOFFS", (0.0, 0.0))
+
+    class _FlakyComponent:
+        def __init__(self, fail_times: int) -> None:
+            self.fail_times = fail_times
+            self.reattach_calls = 0
+
+        async def checkpoint(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def reattach(self) -> None:
+            self.reattach_calls += 1
+            if self.reattach_calls <= self.fail_times:
+                raise RuntimeError(f"transient-{self.reattach_calls}")
+
+        async def restore(self, state: dict[str, Any]) -> None:
+            pass
+
+        async def aclose(self, *, abandon: bool = False) -> None:
+            pass
+
+    run, backend, session = make_rollout()
+    backend.durable.set()
+    healthy = _FlakyComponent(fail_times=0)
+    flaky = _FlakyComponent(fail_times=2)
+    run._components = [("healthy", healthy), ("flaky", flaky)]
+
+    ck = await run._checkpoint()
+    assert ck is not None
+    await run._settle_checkpoints(wait=True)
+
+    assert healthy.reattach_calls == 1
+    assert flaky.reattach_calls == 3
+    assert session.aborted is None
+    assert not session.abort_event.is_set()
+
+
+async def test_rollout_capture_persistent_reattach_failure_aborts_with_sandbox_error(
+    monkeypatch,
+):
+    """A component that still fails to reattach after retries aborts the running turn."""
+    import verifiers.v1.rollout as rollout_mod
+    from tests.unit.test_checkpoint import make_rollout
+    from verifiers.v1.errors import SandboxError
+
+    monkeypatch.setattr(rollout_mod, "REATTACH_BACKOFFS", (0.0, 0.0))
+
+    class _BrokenComponent:
+        def __init__(self) -> None:
+            self.reattach_calls = 0
+
+        async def checkpoint(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def reattach(self) -> None:
+            self.reattach_calls += 1
+            raise RuntimeError("socket gone")
+
+        async def restore(self, state: dict[str, Any]) -> None:
+            pass
+
+        async def aclose(self, *, abandon: bool = False) -> None:
+            pass
+
+    run, backend, session = make_rollout()
+    backend.durable.set()
+    broken = _BrokenComponent()
+    run._components = [("execution", broken)]
+
+    # Simulate an active harness turn that would otherwise hang until agent timeout.
+    turn_started = asyncio.Event()
+
+    async def hanging_turn(_messages):
+        turn_started.set()
+        await asyncio.Future()
+
+    run._harness_session.turn = hanging_turn  # type: ignore[attr-defined]
+    run._borrowed_runtime = None
+    run._failed = False
+    run._failure = None
+    run._attempt = 0
+    run._agent_time_remaining = None
+    run._last_capture = asyncio.get_running_loop().time()
+
+    step_task = asyncio.create_task(run.step())
+    await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+
+    run._last_capture = -float("inf")
+    await run._checkpoint()
+    await run._settle_checkpoints(wait=True)
+
+    continued = await asyncio.wait_for(step_task, timeout=2.0)
+    assert continued is False
+    assert broken.reattach_calls == 3
+    assert isinstance(session.aborted, SandboxError)
+    assert "execution" in str(session.aborted)
+    assert isinstance(run.failure, SandboxError)
+
+
+async def test_native_remote_tools_reattach_runs_all_targets_and_raises_first():
+    """`NativeRemoteTools.reattach()` reattaches every process even when one fails."""
+    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools, _Job
+
+    class _TrackedProcess(_StubProcess):
+        def __init__(self, name: str, *, fail: bool = False) -> None:
+            super().__init__(name)
+            self.fail = fail
+            self.reattached = False
+
+        async def reattach(self) -> None:
+            self.reattached = True
+            if self.fail:
+                raise RuntimeError(f"{self.session_uuid} failed")
+            await super().reattach()
+
+    tools = NativeRemoteTools(object(), "claude_code")  # type: ignore[arg-type]
+    shell_proc = _TrackedProcess("shell", fail=True)
+    job1_proc = _TrackedProcess("job1", fail=False)
+    job2_proc = _TrackedProcess("job2", fail=True)
+    job3_proc = _TrackedProcess("job3", fail=False)
+    tools._shell = shell_proc
+    tools._jobs["j1"] = _Job(job1_proc, log="")
+    tools._jobs["j2"] = _Job(job2_proc, log="")
+    tools._jobs["j3"] = _Job(job3_proc, log="")
+
+    try:
+        await tools.reattach()
+    except RuntimeError as exc:
+        assert str(exc) == "shell failed"
+    else:
+        raise AssertionError("expected RuntimeError from failed reattach")
+
+    assert shell_proc.reattached
+    assert job1_proc.reattached
+    assert job2_proc.reattached
+    assert job3_proc.reattached
+
+
+async def test_execution_connection_checkpoint_preserves_backpressured_pump_chunk(
+    monkeypatch,
+):
+    """Cancelling a backpressured pump during `checkpoint()` must not drop its chunk."""
+    import verifiers.v1.runtimes.execution as exec_mod
+
+    monkeypatch.setattr(exec_mod, "_MAX_STREAM_BUF_BYTES", 8)
+    proc = _StubProcess("sess-cancel")
+
+    class FakeRuntime:
+        async def exec(self, argv, env):
+            return proc
+
+        async def attach_exec(self, state):
+            p = _StubProcess(
+                state["session_uuid"],
+                out=list(state["pending_stdout"]),
+                err=list(state["pending_stderr"]),
+            )
+            p.push("stdout", None)
+            p.push("stderr", None)
+            return p
+
+    rt = FakeRuntime()
+    conn1 = ExecutionConnection(rt)  # type: ignore[arg-type]
+    conn1.register("codex", ["codex", "exec-server"], {})
+    await conn1.handle(
+        {"operation": "open", "worker": "codex", "process_id": "p1", "request_id": "o1"}
+    )
+
+    # Fill the buffer to the cap (8 bytes) so the next chunk blocks in `wait_for(...)`.
+    proc.push("stdout", b"12345678")
+    proc.push("stdout", b"in-flight")
+    proc.push("stdout", b"queued-next")
+
+    worker = conn1.workers["p1"]
+    buf = worker.streams["stdout"]
+    conn1._ensure_stream_pump(worker, "stdout")
+
+    # Wait until the pump has popped `b"in-flight"` and is blocked on backpressure.
+    for _ in range(50):
+        if buf.waiting_bytes == len(b"in-flight"):
+            break
+        await asyncio.sleep(0.005)
+    assert buf.waiting_bytes == len(b"in-flight")
+
+    saved = await conn1.checkpoint()
+    conn2 = ExecutionConnection(rt)  # type: ignore[arg-type]
+    await conn2.restore(saved)
+
+    chunks = [
+        chunk async for _, chunk in conn2.iter_stream("p1", "stdout", after_seq=0)
+    ]
+    assert b"".join(chunks) == b"12345678in-flightqueued-next"
+    await conn1.abandon()
+    await conn2.abandon()
+
+
+async def test_execution_connection_iter_stream_retains_recent_chunks_under_half_pressure(
+    monkeypatch,
+):
+    """Under half-buffer pressure, unacked trailing chunks survive a mid-flight reconnect."""
+    import verifiers.v1.runtimes.execution as exec_mod
+
+    monkeypatch.setattr(exec_mod, "_MAX_STREAM_BUF_BYTES", 16)
+    monkeypatch.setattr(exec_mod, "_RETAIN_UNACKED_BYTES", 8)
+    proc = _StubProcess("sess-retain")
+
+    class FakeRuntime:
+        async def exec(self, argv, env):
+            return proc
+
+    conn = ExecutionConnection(FakeRuntime())  # type: ignore[arg-type]
+    conn.register("codex", ["codex", "exec-server"], {})
+    await conn.handle(
+        {"operation": "open", "worker": "codex", "process_id": "p1", "request_id": "o1"}
+    )
+
+    # 3 chunks * 4 bytes = 12 bytes >= half cap (8 bytes), triggering half-buffer trim.
+    # Retain window is min(8, 16 // 4) = 4 bytes, so at least seq=3 remains available
+    # for a consumer that disconnected right after receiving seq=2.
+    proc.push("stdout", b"aaaa")
+    proc.push("stdout", b"bbbb")
+    proc.push("stdout", b"cccc")
+
+    stream1 = conn.iter_stream("p1", "stdout", after_seq=0)
+    first_batch = [await anext(stream1), await anext(stream1), await anext(stream1)]
+    assert first_batch == [(1, b"aaaa"), (2, b"bbbb"), (3, b"cccc")]
+    # Trigger the post-batch trim loop iteration, then simulate a disconnect before the
+    # client durably received seq=3 (so it reconnects with after_seq=2).
+    proc.push("stdout", b"dddd")
+    got4 = await anext(stream1)
+    assert got4 == (4, b"dddd")
+    await stream1.aclose()
+
+    proc.push("stdout", None)
+    # Reconnect at after_seq=2: seq=3 was retained in the unacked tail (no overflow!).
+    replayed = [item async for item in conn.iter_stream("p1", "stdout", after_seq=2)]
+    assert replayed == [(3, b"cccc"), (4, b"dddd")]
+    await conn.abandon()
+
+
+async def test_native_remote_tools_checkpoint_preserves_in_flight_job_chunks():
+    """`NativeRemoteTools.checkpoint()` loses zero chunks between `collect()` and `detach()`."""
+    from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
+
+    class _FakeRuntime:
+        async def write(self, path: str, content: bytes) -> None:
+            # Yield while holding job.lock during log flush to simulate slow I/O.
+            await asyncio.sleep(0.05)
+
+        async def attach_exec(self, state):
+            p = _StubProcess(
+                state["session_uuid"],
+                out=list(state["pending_stdout"]),
+                err=list(state["pending_stderr"]),
+            )
+            p.push("stdout", None)
+            p.push("stderr", None)
+            p._exit.set_result(0)
+            return p
+
+    rt = _FakeRuntime()
+    tools = NativeRemoteTools(rt, "claude_code")  # type: ignore[arg-type]
+    proc = _StubProcess("job-sess")
+    task_id, _ = tools.start_job(proc, command="echo hi", log="/tmp/test.log")
+
+    proc.push("stdout", b"chunk1-")
+    await asyncio.sleep(0)
+    # Even while a log flush holds `job.lock`, a subsequent chunk popped by `collect()`
+    # lands synchronously in `job.output` before `checkpoint()` snapshots it.
+    proc.push("stdout", b"chunk2-")
+    proc.push("stdout", b"chunk3")
+    await asyncio.sleep(0)
+
+    state = await tools.checkpoint()
+    restored = NativeRemoteTools(rt, "claude_code")  # type: ignore[arg-type]
+    await restored.restore(state)
+    restored_job = restored._jobs[task_id]
+    assert restored_job.done is not None
+    await asyncio.wait_for(restored_job.done, timeout=2.0)
+
+    assert bytes(restored_job.output) == b"chunk1-chunk2-chunk3"
+    await tools.aclose(abandon=True)
+    await restored.aclose(abandon=True)

@@ -71,6 +71,9 @@ class RemoteToolHandler(Checkpointable, Protocol):
     def native_tools(self) -> frozenset[str] | None: ...
 
     @property
+    def read_only_tools(self) -> frozenset[str]: ...
+
+    @property
     def defer_until_gate(self) -> bool: ...
 
     async def __call__(self, call: ToolCall) -> ToolMessage: ...
@@ -95,7 +98,7 @@ class Harness(ABC, Generic[ConfigT]):
     SUPPORTS_MCP: ClassVar[bool] = False
     SUPPORTS_TOOL_INTERCEPTION: ClassVar[bool] = False
     """Whether the program asks the rollout's `/tool` gate (handed over as
-    `tool_interception_url`) before executing each tool call, so a request hook can
+    `env.gate_url`) before executing each tool call, so a request hook can
     deny a call and the model sees the policy's result in its place. Without the gate
     a pre-execution rewrite can only end the rollout."""
     SUPPORTS_RESUME: ClassVar[bool] = False

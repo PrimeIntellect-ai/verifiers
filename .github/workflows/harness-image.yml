@@ -7,6 +7,7 @@ on:
     paths:
       - images/harness/Dockerfile
       - .github/workflows/harness-image.yml
+      - verifiers/v1/harnesses/*/harness.py
 
 permissions:
   contents: read
@@ -26,14 +27,16 @@ jobs:
           from verifiers.v1.configs.deployment import DOCKER_HARNESS_IMAGE_PREFIX
           from verifiers.v1.utils.loaders import builtin_harness_ids, load_harness, harness_config_type
 
-          seen = {}
+          seen = {"base": "v1"}
           for hid in builtin_harness_ids():
               h = load_harness(harness_config_type(hid)(id=hid))
               seen[h.harness_target] = h.harness_tag
           items = [
               {
                   "target": target,
+                  "tag": tag,
                   "image": f"{DOCKER_HARNESS_IMAGE_PREFIX}-{target}:{tag}",
+                  "prime_image": f"verifiers-harness-{target}:{tag}",
               }
               for target, tag in sorted(seen.items())
           ]
@@ -65,3 +68,30 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ matrix.image }}
+
+  publish-prime:
+    needs: [targets, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@v7
+      - name: Publish VM images to Prime registry
+        env:
+          MATRIX: ${{ needs.targets.outputs.matrix }}
+          PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
+          PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
+        run: |
+          if [ -z "${PRIME_API_KEY:-}" ]; then
+            echo "PRIME_API_KEY not set; skipping Prime image publish"
+            exit 0
+          fi
+          manifest="$(mktemp --suffix=.jsonl)"
+          python3 - <<'PY' > "$manifest"
+          import json, os
+
+          for item in json.loads(os.environ["MATRIX"])["include"]:
+              print(json.dumps({"source": item["image"], "image": item["prime_image"]}))
+          PY
+          uvx --from prime prime images push-bulk \
+            --manifest "$manifest" \
+            --public \
+            --plain

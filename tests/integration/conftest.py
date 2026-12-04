@@ -360,6 +360,7 @@ async def scripted_model():
 async def serve_scripted_model(build_reply):
     """Serve deterministic upstream responses using each dialect's stream encoding."""
     import inspect
+
     from aiohttp import web
 
     takes_request = len(inspect.signature(build_reply).parameters) >= 3

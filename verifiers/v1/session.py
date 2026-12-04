@@ -1154,17 +1154,23 @@ class RolloutSession:
             raise
 
     def pre_execute_approved_tool(self, node: int) -> None:
-        """Start the first policy-approved native tool call in the background while
-        the model response travels over the tunnel to the harness sandbox.
+        """Start the first policy-approved read-only native tool call in the
+        background while the model response travels over the tunnel to the harness
+        sandbox.
 
         Runs only after `gate_tool_calls()` has approved the call (`tool_decisions[key]
-        is None`). Blocked calls never enter here. When the harness's `/tool` request
-        arrives, `_tool_once()` joins the already-running or finished receipt task.
+        is None`). Blocked calls never enter here, and mutating tools wait for `/tool`
+        so a harness rejection cannot leave an unrecorded workspace mutation behind.
+        When the harness's `/tool` request arrives, `_tool_once()` joins the
+        already-running or finished receipt task.
         """
         if self.stopped or not self.flowing.is_set():
             return
         handler = self.remote_tool_handler
         if handler is None or handler.defer_until_gate:
+            return
+        read_only = handler.read_only_tools
+        if not read_only:
             return
         assistant = self.trace.nodes[node].message
         if not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
@@ -1177,8 +1183,11 @@ class RolloutSession:
                 or key not in self.tool_decisions
             ):
                 continue
-            if native_tools is not None and call.name not in native_tools:
-                # Non-native (e.g. MCP) call comes first; don't run a later native call ahead of it.
+            if (
+                native_tools is not None and call.name not in native_tools
+            ) or call.name not in read_only:
+                # An earlier non-native or mutating call comes first; don't run a
+                # later read-only call ahead of it where it could observe stale state.
                 return
             if key in self._tool_receipts:
                 return
@@ -1299,23 +1308,37 @@ class RolloutSession:
                 raise HarnessError("split tool gate received an unsampled call")
             # Non-matching native calls (e.g. RLM `jobs.start` / `services.start` or
             # Codex Code Mode nested tools) have no single sampled model tool_call.
-            # When the trace has multiple active branches (e.g. RLM sub-agents),
-            # judge against the policy without requiring a single branch.
-            native_worker = self.execution_bridge is not None
+            native_worker = (
+                self.remote_tool_handler is None
+                and self.execution_bridge is not None
+                and bool(self.execution_bridge.commands)
+            )
+            assistant_leaves = [leaf for leaf, _ in leaves]
             native_leaves = (
                 graph.leaves(self.trace)
                 if deferred or native_worker
-                else [leaf for leaf, _ in leaves]
+                else assistant_leaves
             )
             if not native_leaves and not (deferred or native_worker):
                 raise HarnessError(
                     "native tool gate requires one active conversation branch"
                 )
-            if len(native_leaves) > 1 and not native_worker:
-                raise HarnessError(
-                    "native tool gate requires one active conversation branch"
-                )
-            target_leaf = native_leaves[0] if len(native_leaves) == 1 else -1
+            if len(native_leaves) > 1:
+                if not native_worker:
+                    raise HarnessError(
+                        "native tool gate requires one active conversation branch"
+                    )
+                if len(assistant_leaves) == 1:
+                    target_leaf = assistant_leaves[0]
+                elif self.request_interceptors or self.request_stops:
+                    raise HarnessError(
+                        "native tool gate cannot determine conversation branch "
+                        "across multiple active branches"
+                    )
+                else:
+                    return {"action": "allow"}
+            else:
+                target_leaf = native_leaves[0] if native_leaves else -1
             return await self._decide_native_tool(
                 target_leaf, tool_call_id, name, arguments
             )

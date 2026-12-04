@@ -348,6 +348,11 @@ _OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
 }
 
 
+_READ_ONLY_OPERATIONS: frozenset[str] = frozenset(
+    {"read", "glob", "grep", "ls", "image", "task_output", "task_list"}
+)
+
+
 def native_tool_names(harness: str) -> frozenset[str]:
     return _HARNESS_SPECS[harness].native_tools
 
@@ -379,6 +384,15 @@ class NativeRemoteTools:
         if not self.native_tools:
             self.native_tools = self._spec.native_tools
 
+    @property
+    def read_only_tools(self) -> frozenset[str]:
+        return frozenset(
+            tool
+            for tool in self.native_tools
+            if (op := _OPERATIONS.get(tool.lower())) is not None
+            and op[1] in _READ_ONLY_OPERATIONS
+        )
+
     async def checkpoint(self) -> dict[str, Any]:
         """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
         async with self._shell_lock:
@@ -389,28 +403,30 @@ class NativeRemoteTools:
         now = asyncio.get_running_loop().time()
         jobs_state: dict[str, Any] = {}
         for task_id, job in self._jobs.items():
-            async with job.lock:
-                proc_state = (
-                    await job.process.detach()
-                    if job.status is None and job.process is not None
-                    else None
-                )
-                has_timeout = bool(job.timeout and job.started_at)
-                remaining = (
-                    max(0.0, job.timeout - (now - job.started_at))
-                    if has_timeout
-                    else None
-                )
-                jobs_state[task_id] = {
-                    "log": job.log,
-                    "command": job.command,
-                    "output": bytes(job.output),
-                    "cursor": job.cursor,
-                    "max_bytes": job.max_bytes,
-                    "status": job.status,
-                    "remaining_timeout": remaining,
-                    "process": proc_state,
-                }
+            proc_state = (
+                await job.process.detach()
+                if job.status is None and job.process is not None
+                else None
+            )
+            # Capture output/cursor synchronously right after `detach()` returns:
+            # `collect()` extends `job.output` with zero `await` after receiving a
+            # chunk from the stream, so every byte already popped is in `job.output`
+            # and every remaining byte is in `proc_state["pending_*"]` (re-seeded
+            # on the local queue for in-place continuation).
+            has_timeout = bool(job.timeout and job.started_at)
+            remaining = (
+                max(0.0, job.timeout - (now - job.started_at)) if has_timeout else None
+            )
+            jobs_state[task_id] = {
+                "log": job.log,
+                "command": job.command,
+                "output": bytes(job.output),
+                "cursor": job.cursor,
+                "max_bytes": job.max_bytes,
+                "status": job.status,
+                "remaining_timeout": remaining,
+                "process": proc_state,
+            }
         return {
             "cwd": self._cwd,
             "pending_cwd": self._pending_cwd,
@@ -421,11 +437,20 @@ class NativeRemoteTools:
         }
 
     async def reattach(self) -> None:
+        targets: list[RuntimeProcess] = []
         if self._shell is not None:
-            await self._shell.reattach()
+            targets.append(self._shell)
         for job in self._jobs.values():
             if job.status is None and job.process is not None:
-                await job.process.reattach()
+                targets.append(job.process)
+        if not targets:
+            return
+        results = await asyncio.gather(
+            *(proc.reattach() for proc in targets), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     def _start_job_collector(self, job: _Job, timeout: float | None) -> None:
         assert job.process is not None
@@ -434,16 +459,19 @@ class NativeRemoteTools:
         async def collect(stream) -> None:
             last_flush = 0.0
             async for chunk in stream:
-                async with job.lock:
-                    job.output.extend(chunk)
-                    if len(job.output) > job.max_bytes:
-                        removed = len(job.output) - job.max_bytes
-                        del job.output[:removed]
-                        job.cursor = max(0, job.cursor - removed)
-                    if job.log:
-                        now = asyncio.get_running_loop().time()
-                        if now - last_flush >= 0.5:
-                            last_flush = now
+                # Append synchronously with no `await` between receiving `chunk` and
+                # updating `job.output` so a concurrent `checkpoint()` can never observe
+                # a chunk popped from the process queue but missing from `job.output`.
+                job.output.extend(chunk)
+                if len(job.output) > job.max_bytes:
+                    removed = len(job.output) - job.max_bytes
+                    del job.output[:removed]
+                    job.cursor = max(0, job.cursor - removed)
+                if job.log:
+                    now = asyncio.get_running_loop().time()
+                    if now - last_flush >= 0.5:
+                        last_flush = now
+                        async with job.lock:
                             with contextlib.suppress(Exception):
                                 await self.runtime.write(job.log, bytes(job.output))
 

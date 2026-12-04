@@ -119,6 +119,8 @@ HOLD_SECONDS = 120
 TOOLS_REST_SECONDS = 60
 """How long a snapshot of a box with tool server VMs waits for the box to ask for a
 model turn or a tool verdict, when no tool call is under way between them."""
+REATTACH_BACKOFFS = (0.25, 0.5)
+"""Delays between retries when reattaching detached components after a snapshot."""
 
 
 def _origin(url: str) -> str:
@@ -1673,26 +1675,62 @@ class Rollout:
                     assert checkpoint is not None
                 finally:
                     # Reattach every detached component stream so the original
-                    # in-place rollout keeps running seamlessly.
+                    # in-place rollout keeps running seamlessly. Never leave a live
+                    # rollout running with a detached component: retry briefly, then
+                    # abort the rollout with SandboxError so it terminates promptly.
                     if detached_components:
-                        results = await run_shielded(
-                            asyncio.gather(
-                                *(
-                                    component.reattach()
-                                    for _, component in detached_components
-                                ),
-                                return_exceptions=True,
+                        pending = list(detached_components)
+                        failures: dict[str, BaseException] = {}
+                        total_attempts = 1 + len(REATTACH_BACKOFFS)
+                        for attempt in range(total_attempts):
+                            results = await run_shielded(
+                                asyncio.gather(
+                                    *(component.reattach() for _, component in pending),
+                                    return_exceptions=True,
+                                )
                             )
-                        )
-                        for (key, _), result in zip(detached_components, results):
-                            if isinstance(result, BaseException):
+                            next_pending: list[tuple[str, Checkpointable]] = []
+                            failures = {}
+                            for (key, component), result in zip(pending, results):
+                                if isinstance(result, BaseException):
+                                    failures[key] = result
+                                    next_pending.append((key, component))
+                            if not next_pending:
+                                break
+                            pending = next_pending
+                            if attempt < len(REATTACH_BACKOFFS) and not self._closed:
+                                delay = REATTACH_BACKOFFS[attempt]
+                                for key, error in failures.items():
+                                    logger.warning(
+                                        "Retrying reattach component %s in %s "
+                                        "(attempt %d/%d) - %s: %s",
+                                        key,
+                                        format_time(delay),
+                                        attempt + 2,
+                                        total_attempts,
+                                        type(error).__name__,
+                                        clip(str(error)),
+                                        exc_info=logger.isEnabledFor(logging.DEBUG),
+                                    )
+                                await run_shielded(asyncio.sleep(delay))
+                            else:
+                                break
+                        if failures and not self._closed:
+                            first_key, first_error = next(iter(failures.items()))
+                            for key, error in failures.items():
                                 logger.warning(
                                     "Failed to reattach component %s after snapshot - %s: %s",
                                     key,
-                                    type(result).__name__,
-                                    clip(str(result)),
+                                    type(error).__name__,
+                                    clip(str(error)),
                                     exc_info=logger.isEnabledFor(logging.DEBUG),
                                 )
+                            abort_error = SandboxError(
+                                f"failed to reattach component {first_key!r} after "
+                                f"snapshot: {first_error}"
+                            )
+                            abort_error.__cause__ = first_error
+                            session.abort(abort_error)
                 if not checkpoint.pinned and (
                     self._harness_session is None
                     or self._harness_session.memory_state() is None

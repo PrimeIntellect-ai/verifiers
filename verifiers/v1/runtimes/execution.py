@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 
 _MAX_RECEIPTS = 100_000
 _RECEIPT_CHECKPOINT_WINDOW = 30.0
+_RETAIN_UNACKED_BYTES = 2 * 1024 * 1024
 _MAX_STREAM_BUF_BYTES = 16 * 1024 * 1024
 _EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
@@ -142,6 +143,7 @@ class _StreamBuffer:
     chunks: list[tuple[int, bytes]] = field(default_factory=list)
     total_bytes: int = 0
     dropped_seq: int = 0
+    acked_seq: int = 0
     waiting_bytes: int = 0
     eof: bool = False
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
@@ -152,8 +154,14 @@ class _StreamBuffer:
         self.chunks.append((self.seq, chunk))
         self.total_bytes += len(chunk)
 
-    def trim_through(self, cursor: int) -> None:
+    def trim_through(self, cursor: int, *, retain_bytes: int = 0) -> None:
         while self.chunks and self.chunks[0][0] <= cursor:
+            if (
+                retain_bytes > 0
+                and self.chunks[0][0] > self.acked_seq
+                and self.total_bytes - len(self.chunks[0][1]) < retain_bytes
+            ):
+                break
             seq, dropped = self.chunks.pop(0)
             self.dropped_seq = max(self.dropped_seq, seq)
             self.total_bytes -= len(dropped)
@@ -245,10 +253,12 @@ class ExecutionConnection:
             return
 
         async def pump() -> None:
+            pending_chunk: bytes | None = None
             try:
                 async for chunk in getattr(worker.process, stream):
                     if not chunk:
                         continue
+                    pending_chunk = chunk
                     async with buf.cond:
                         # Apply backpressure instead of silently discarding unread bytes
                         # when a consumer lags behind or is held during a snapshot.
@@ -266,15 +276,26 @@ class ExecutionConnection:
                         finally:
                             buf.waiting_bytes = 0
                         if self.closed:
+                            pending_chunk = None
                             break
                         buf.append(chunk)
+                        pending_chunk = None
                         buf.cond.notify_all()
                 async with buf.cond:
                     buf.eof = True
                     buf.cond.notify_all()
             except asyncio.CancelledError:
+                if pending_chunk is not None and not self.closed:
+                    # Preserve an in-flight chunk popped before cancellation (e.g.
+                    # `_stop_worker_pumps()` during `checkpoint()`) so zero bytes are
+                    # lost between `PrimeProcess._after_sequence` and `stream_buf`.
+                    buf.append(pending_chunk)
+                    pending_chunk = None
                 raise
             except Exception:  # noqa: BLE001 - end stream cleanly on provider read error
+                if pending_chunk is not None and not self.closed:
+                    buf.append(pending_chunk)
+                    pending_chunk = None
                 async with buf.cond:
                     buf.eof = True
                     buf.cond.notify_all()
@@ -298,9 +319,16 @@ class ExecutionConnection:
         if stream not in worker.streams:
             raise HarnessError("invalid split output stream")
         buf = worker.streams[stream]
+        # A consumer reconnecting at `after_seq` has durably received every chunk
+        # through `after_seq`, so those chunks are safe to reclaim immediately.
+        if after_seq > buf.acked_seq:
+            buf.acked_seq = after_seq
+            if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2 or buf.waiting_bytes > 0:
+                buf.trim_through(buf.acked_seq)
         if not buf.eof:
             self._ensure_stream_pump(worker, stream)
         cursor = after_seq
+        retain = min(_RETAIN_UNACKED_BYTES, _MAX_STREAM_BUF_BYTES // 4)
         while True:
             batch: list[tuple[int, bytes]] = []
             done = False
@@ -327,14 +355,20 @@ class ExecutionConnection:
             for item in batch:
                 yield item
             async with buf.cond:
-                # Trim delivered chunks once the buffer is under pressure (or the pump is
-                # blocked waiting for room for a large incoming chunk) while retaining
-                # recent chunks for short reconnects during normal flow.
-                if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2 or (
+                # Trim delivered chunks once the buffer is under pressure while keeping
+                # a trailing unacknowledged window for reconnects across mid-flight
+                # snapshots; only force-evict down to `cursor` when the pump is blocked
+                # on a waiting chunk that would otherwise deadlock.
+                if (
                     buf.waiting_bytes > 0
                     and buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES
                 ):
-                    buf.trim_through(cursor)
+                    buf.trim_through(cursor, retain_bytes=retain)
+                    if buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES:
+                        buf.trim_through(cursor)
+                    buf.cond.notify_all()
+                elif buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2:
+                    buf.trim_through(cursor, retain_bytes=retain)
                     buf.cond.notify_all()
             if done:
                 return
@@ -387,14 +421,24 @@ class ExecutionConnection:
 
     async def reattach(self) -> None:
         """Reattach every detached worker stream after an in-place pause/resume."""
-        if self.workers:
-            await asyncio.gather(
-                *(worker.process.reattach() for worker in self.workers.values())
-            )
-            for worker in self.workers.values():
-                for stream, buf in worker.streams.items():
-                    if not buf.eof:
-                        self._ensure_stream_pump(worker, stream)
+        if not self.workers:
+            return
+        workers = list(self.workers.values())
+        results = await asyncio.gather(
+            *(worker.process.reattach() for worker in workers),
+            return_exceptions=True,
+        )
+        first_error: BaseException | None = None
+        for worker, result in zip(workers, results):
+            if isinstance(result, BaseException):
+                if first_error is None:
+                    first_error = result
+                continue
+            for stream, buf in worker.streams.items():
+                if not buf.eof:
+                    self._ensure_stream_pump(worker, stream)
+        if first_error is not None:
+            raise first_error
 
     async def restore(self, data: dict[str, Any]) -> None:
         """Rebuild worker handles, commands, receipts, and cleanup markers from a checkpoint."""

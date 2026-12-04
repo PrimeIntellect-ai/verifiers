@@ -198,6 +198,7 @@ async def test_retried_tool_call_shares_execution_after_the_first_request_is_can
 
     class _FakeRemoteTools:
         native_tools: frozenset[str] | None = None
+        read_only_tools: frozenset[str] = frozenset()
         defer_until_gate: bool = False
 
         async def __call__(self, proposed: vf.ToolCall) -> vf.ToolMessage:
@@ -425,7 +426,8 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     release = asyncio.Event()
 
     class _FakeRemoteTools:
-        native_tools: frozenset[str] | None = frozenset({"bash"})
+        native_tools: frozenset[str] | None = frozenset({"Read", "Edit", "bash"})
+        read_only_tools: frozenset[str] = frozenset({"Read"})
         defer_until_gate: bool = False
 
         async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
@@ -456,9 +458,9 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     msg = AssistantMessage(
         content="",
         tool_calls=[
-            vf.ToolCall(id="blocked", name="bash", arguments='{"command": "rm -rf /"}'),
-            vf.ToolCall(id="allowed", name="bash", arguments='{"command": "ls"}'),
-            vf.ToolCall(id="second", name="bash", arguments='{"command": "pwd"}'),
+            vf.ToolCall(id="blocked", name="Read", arguments='{"path": "secret"}'),
+            vf.ToolCall(id="allowed", name="Read", arguments='{"path": "a.py"}'),
+            vf.ToolCall(id="second", name="Read", arguments='{"path": "b.py"}'),
         ],
     )
     turn = graph.prepare_turn(
@@ -471,7 +473,7 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     )
     assert await session.gate_tool_calls(node, "chat_completions") is None
 
-    # Pre-execution skips the blocked call and starts ONLY the first approved native call.
+    # Pre-execution skips the blocked call and starts ONLY the first approved read-only call.
     session.pre_execute_approved_tool(node)
     await asyncio.wait_for(started.wait(), timeout=1.0)
     assert executed == ["allowed"]
@@ -479,15 +481,13 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     assert not session.settled.is_set()
 
     # Blocked call returns its policy replacement without executing.
-    blocked_decision = await session.decide_tool(
-        "blocked", "bash", {"command": "rm -rf /"}
-    )
+    blocked_decision = await session.decide_tool("blocked", "Read", {"path": "secret"})
     assert blocked_decision == {
         "action": "deny",
         "message": {
             "role": "tool",
             "tool_call_id": "blocked",
-            "name": "bash",
+            "name": "Read",
             "content": "POLICY_BLOCKED",
         },
     }
@@ -495,16 +495,16 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
 
     # Completing pre-exec lets decide_tool join the cached receipt without re-running.
     release.set()
-    allowed_decision = await session.decide_tool("allowed", "bash", {"command": "ls"})
+    allowed_decision = await session.decide_tool("allowed", "Read", {"path": "a.py"})
     assert allowed_decision["action"] == "result"
     assert allowed_decision["message"]["content"] == "ran-ok"
     # Repeat calls after pre-exec and policy blocks preserve their distinct actions.
     assert (
-        await session.decide_tool("allowed", "bash", {"command": "ls"})
+        await session.decide_tool("allowed", "Read", {"path": "a.py"})
         == allowed_decision
     )
     assert (
-        await session.decide_tool("blocked", "bash", {"command": "rm -rf /"})
+        await session.decide_tool("blocked", "Read", {"path": "secret"})
         == blocked_decision
     )
     assert executed == ["allowed"]
@@ -520,13 +520,70 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     )
     restored.restore(snap)
     assert (
-        await restored.decide_tool("allowed", "bash", {"command": "ls"})
+        await restored.decide_tool("allowed", "Read", {"path": "a.py"})
         == allowed_decision
     )
     assert (
-        await restored.decide_tool("blocked", "bash", {"command": "rm -rf /"})
+        await restored.decide_tool("blocked", "Read", {"path": "secret"})
         == blocked_decision
     )
+
+
+async def test_pre_execute_skips_mutating_tools_and_does_not_skip_ahead():
+    executed: list[str] = []
+
+    class _FakeRemoteTools:
+        native_tools: frozenset[str] | None = frozenset({"Read", "Edit", "bash"})
+        read_only_tools: frozenset[str] = frozenset({"Read"})
+        defer_until_gate: bool = False
+
+        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
+            executed.append(call.id)
+            return vf.ToolMessage(
+                tool_call_id=call.id, name=call.name, content=f"ran:{call.id}"
+            )
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        gates_tools=True,
+        remote_tool_handler=_FakeRemoteTools(),
+    )
+    msg = AssistantMessage(
+        content="",
+        tool_calls=[
+            vf.ToolCall(
+                id="mutating",
+                name="Edit",
+                arguments='{"path": "a.py", "old_string": "x", "new_string": "y"}',
+            ),
+            vf.ToolCall(id="later_read", name="Read", arguments='{"path": "a.py"}'),
+        ],
+    )
+    turn = graph.prepare_turn(
+        trace, [vf.UserMessage(content="go")], dialect="chat_completions"
+    )
+    node = turn.commit(
+        vf.Response(
+            id="", created=0, model="test", message=msg, finish_reason="tool_calls"
+        )
+    )
+    assert await session.gate_tool_calls(node, "chat_completions") is None
+
+    # Mutating call must not pre-execute, and must block pre-execution of later reads.
+    session.pre_execute_approved_tool(node)
+    await asyncio.sleep(0)
+    assert executed == []
+    assert session.settled.is_set()
+
+    # Execution happens only once decide_tool() arrives.
+    decision = await session.decide_tool(
+        "mutating", "Edit", {"path": "a.py", "old_string": "x", "new_string": "y"}
+    )
+    assert decision["action"] == "result"
+    assert decision["message"]["content"] == "ran:mutating"
+    assert executed == ["mutating"]
 
 
 async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
@@ -534,6 +591,7 @@ async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
 
     class _DeferredRemoteTools:
         native_tools: frozenset[str] | None = None
+        read_only_tools: frozenset[str] = frozenset()
         defer_until_gate: bool = True
 
         async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
@@ -578,3 +636,131 @@ async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
         },
     }
     assert executed == ["ok"]
+
+
+async def test_multi_branch_native_tool_gate_guard_and_native_worker_resolution():
+    def _make_two_assistant_branches(trace: vf.Trace) -> tuple[int, int]:
+        n1 = graph.prepare_turn(
+            trace, [vf.UserMessage(content="branch 1")], dialect="chat_completions"
+        ).commit(
+            vf.Response(
+                id="",
+                created=0,
+                model="test",
+                message=AssistantMessage(
+                    content="",
+                    tool_calls=[vf.ToolCall(id="call-1", name="exec", arguments="{}")],
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        n2 = graph.prepare_turn(
+            trace, [vf.UserMessage(content="branch 2")], dialect="chat_completions"
+        ).commit(
+            vf.Response(
+                id="",
+                created=0,
+                model="test",
+                message=AssistantMessage(
+                    content="",
+                    tool_calls=[vf.ToolCall(id="call-2", name="exec", arguments="{}")],
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        return n1, n2
+
+    # 1. Split rollout with an empty execution_bridge (no registered native worker)
+    #    must NOT bypass the single-branch guard.
+    trace1 = make_trace()
+    _make_two_assistant_branches(trace1)
+    session1 = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace1,
+        gates_tools=True,
+        execution_bridge=SimpleNamespace(commands={}),
+    )
+    with pytest.raises(
+        HarnessError, match="native tool gate requires one active conversation branch"
+    ):
+        await session1.decide_tool("nested-1", "bash", {"command": "ls"})
+
+    # 2. Native worker with multiple assistant branches and an active request
+    #    interceptor fails closed instead of judging with empty context (leaf = -1).
+    trace2 = make_trace()
+    _make_two_assistant_branches(trace2)
+    seen_histories: list[int] = []
+
+    def inspect_policy(request: vf.Request) -> vf.Request | None:
+        seen_histories.append(len(request.messages))
+        return None
+
+    session2 = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace2,
+        request_interceptors=[inspect_policy],
+        gates_tools=True,
+        execution_bridge=SimpleNamespace(commands={"rlm": (["python"], {})}),
+    )
+    with pytest.raises(
+        HarnessError,
+        match="native tool gate cannot determine conversation branch across multiple active branches",
+    ):
+        await session2.decide_tool("rlm:1", "jobs.start", {"command": "ls"})
+    assert seen_histories == []
+
+    # 3. Native worker with multiple graph leaves where only one leaf is an
+    #    AssistantMessage resolves to that assistant leaf with real history.
+    trace3 = make_trace()
+    assistant_leaf = graph.prepare_turn(
+        trace3, [vf.UserMessage(content="main")], dialect="chat_completions"
+    ).commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=AssistantMessage(
+                content="",
+                tool_calls=[vf.ToolCall(id="exec-1", name="exec", arguments="{}")],
+            ),
+            finish_reason="tool_calls",
+        )
+    )
+    # Add a second branch whose leaf is a UserMessage (e.g. pending turn).
+    trace3.nodes.append(MessageNode(parent=None, message=vf.UserMessage(content="sub")))
+    assert len(graph.leaves(trace3)) == 2
+    seen_contexts: list[list[str]] = []
+
+    def record_context(request: vf.Request) -> vf.Request | None:
+        seen_contexts.append([m.role for m in request.messages])
+        return None
+
+    session3 = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace3,
+        request_interceptors=[record_context],
+        gates_tools=True,
+        execution_bridge=SimpleNamespace(commands={"rlm": (["python"], {})}),
+    )
+    decision3 = await session3.decide_tool("rlm:2", "jobs.start", {"command": "pwd"})
+    assert decision3 == {"action": "allow"}
+    assert seen_contexts == [["user", "assistant", "tool"]]
+    assert (assistant_leaf, "rlm:2") in session3._tool_receipts
+
+    # 4. Native worker with multiple assistant branches and NO policy hooks allows
+    #    without colliding on leaf=-1 receipt keys even if call_id is reused.
+    trace4 = make_trace()
+    _make_two_assistant_branches(trace4)
+    session4 = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace4,
+        gates_tools=True,
+        execution_bridge=SimpleNamespace(commands={"rlm": (["python"], {})}),
+    )
+    assert await session4.decide_tool("rlm:1", "jobs.start", {"cmd": "a"}) == {
+        "action": "allow"
+    }
+    assert await session4.decide_tool("rlm:1", "jobs.start", {"cmd": "b"}) == {
+        "action": "allow"
+    }
+    assert not session4._tool_receipts
