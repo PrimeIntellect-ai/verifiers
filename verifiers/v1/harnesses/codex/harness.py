@@ -61,11 +61,10 @@ class CodexHarnessConfig(HarnessConfig):
     """Enable Code Mode when the model's metadata does not select its tool mode."""
     multi_agent: bool = False
     """Enable Codex's native multi-agent v2 tools."""
-    web_search: Literal["disabled", "cached", "live"] = "disabled"
-    """Codex's native web search tool (Codex's own `web_search` setting). Off by
-    default: it needs a provider that serves the Responses `web_search` tool, which
-    self-hosted models (vLLM, Dynamo) do not, and Dynamo refuses a request that
-    carries it."""
+    web_search: Literal["disabled", "cached", "live"] = "cached"
+    """Codex's native web search tool (Codex's own `web_search` setting). Defaults to
+    Codex's own `"cached"` mode; set `"disabled"` for self-hosted providers (vLLM,
+    Dynamo) that reject the Responses `web_search` tool."""
 
 
 class CodexHarness(ACPHarness[CodexHarnessConfig]):

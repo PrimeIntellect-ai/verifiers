@@ -44,7 +44,8 @@ HARNESSES: list[str | dict] = [
     "null",
     "bash",
     "rlm",
-    "codex",
+    # CI's self-hosted Dynamo endpoint rejects the Responses `web_search` tool.
+    {"id": "codex", "web_search": "disabled"},
     "claude-code",
     "hermes-agent",
     "stirrup",
