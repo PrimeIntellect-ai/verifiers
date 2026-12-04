@@ -19,6 +19,7 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,14 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import ScoringConfig
@@ -55,6 +63,8 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
+PRIME_TASKSET = re.compile(r"[^/@\s]+/[^@\s]+@[1-9][0-9]*")
+PRIME_HUB_INSTALL_HINT = "uv add prime-hub"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
@@ -90,6 +100,10 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
+    prime_taskset: str | None = None
+    """A taskset release stored on the Prime Hub, as "owner/name@release", downloaded
+    with the `prime-hub` package in place of `dataset`. The release is always pinned: the
+    latest one can't be reproduced."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
@@ -117,6 +131,28 @@ class HarborConfig(TasksetConfig):
     separate one. Trades the isolation for a sandbox per task; useful when provisioning
     is the bottleneck. Note what it gives up: the grader becomes reachable by the agent
     that just ran."""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "HarborConfig":
+        release = self.prime_taskset
+        if release is None:
+            return self
+        if not PRIME_TASKSET.fullmatch(release):
+            raise ValueError(
+                f"prime_taskset {release!r} must pin a release: owner/name@release"
+            )
+        # Compared by value: a run's saved config names every field, defaults too.
+        others = []
+        if self.dataset != type(self).model_fields["dataset"].default:
+            others.append("dataset")
+        selectors = ("repo", "registry_path", "registry_url")
+        others += [name for name in selectors if getattr(self, name) is not None]
+        if others:
+            raise ValueError(
+                "prime_taskset names where the tasks come from, so it can't be "
+                f"combined with {', '.join(others)}"
+            )
+        return self
 
 
 class Author(BaseModel):
@@ -682,7 +718,31 @@ def harbor_cli() -> str:
     return harbor_bin
 
 
+def download_prime_taskset(release: str, output_dir: Path) -> None:
+    """Download a pinned Prime Hub taskset release into `output_dir`, each task checked
+    against the hashes the release pins."""
+    try:
+        from prime_hub import HubClient, PrimeHubError
+    except ImportError as exc:
+        raise RuntimeError(
+            "A Prime Hub taskset is downloaded with the `prime-hub` package. "
+            f"Install it with: `{PRIME_HUB_INSTALL_HINT}`"
+        ) from exc
+    taskset, _, number = release.rpartition("@")
+    owner, _, name = taskset.partition("/")
+    try:
+        with HubClient() as hub:
+            report = hub.tasksets.download(owner, name, output_dir, release=int(number))
+            report.raise_for_failures()
+    except PrimeHubError as exc:
+        raise RuntimeError(f"Prime Hub download failed for {release!r}: {exc}") from exc
+
+
 def cache_dir(config: HarborConfig) -> Path:
+    if config.prime_taskset is not None:
+        digest = hashlib.sha256(config.prime_taskset.encode()).hexdigest()[:12]
+        name = config.prime_taskset.replace("/", "_").replace("@", "_")
+        return CACHE / f"prime_{name}_{digest}"
     selector_parts = [config.dataset]
     if config.repo is not None:
         selector_parts.extend(("repo", config.repo))
@@ -736,22 +796,25 @@ def dataset_dir(config: HarborConfig) -> Path:
     # Publish only a complete CLI export to the cache.
     with tempfile.TemporaryDirectory(dir=CACHE) as temp:
         export_dir = Path(temp) / "export"
-        command = download_command(config, export_dir)
-        try:
-            subprocess.run(command, check=True, capture_output=True, text=True)
-        except subprocess.CalledProcessError as exc:
-            message = (
-                f"Harbor download failed for {config.dataset!r} with exit code "
-                f"{exc.returncode}"
-            )
-            outputs = [
-                output.strip()
-                for output in (exc.stdout, exc.stderr)
-                if isinstance(output, str) and output.strip()
-            ]
-            if output := "\n".join(outputs):
-                message = f"{message}:\n{output}"
-            raise RuntimeError(message) from exc
+        if config.prime_taskset is not None:
+            download_prime_taskset(config.prime_taskset, export_dir)
+        else:
+            command = download_command(config, export_dir)
+            try:
+                subprocess.run(command, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                message = (
+                    f"Harbor download failed for {config.dataset!r} with exit code "
+                    f"{exc.returncode}"
+                )
+                outputs = [
+                    output.strip()
+                    for output in (exc.stdout, exc.stderr)
+                    if isinstance(output, str) and output.strip()
+                ]
+                if output := "\n".join(outputs):
+                    message = f"{message}:\n{output}"
+                raise RuntimeError(message) from exc
         try:
             export_dir.rename(out)
         except OSError:
