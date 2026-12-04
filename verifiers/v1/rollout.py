@@ -1783,7 +1783,10 @@ class Rollout:
                                 _apply_outcome_to_trace(
                                     session, int(outcome["node"]), outcome
                                 )
-                        if quiesce_info.get("state") is not None:
+                        if (
+                            quiesce_info.get("state_dirty")
+                            and quiesce_info.get("state") is not None
+                        ):
                             session.trace.state = session.state_adapter.validate_python(
                                 quiesce_info["state"]
                             )
@@ -2202,7 +2205,11 @@ class Rollout:
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
             return
-        if summary.get("state") is not None:
+        # Only overwrite host `trace.state` when the HarnessSessionServer actually
+        # mutated local `/state` (otherwise host/tool-VM MCP servers own `/state`
+        # directly on the Host Gateway and overwriting with the VM's initial copy
+        # would wipe their updates!).
+        if summary.get("state_dirty") and summary.get("state") is not None:
             with contextlib.suppress(Exception):
                 self.trace.state = self._session.state_adapter.validate_python(
                     summary["state"]

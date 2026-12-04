@@ -249,6 +249,7 @@ class HarnessSessionServer:
         self._runner: web.AppRunner | None = None
         self._control_runner: web.AppRunner | None = None
         self._pending_outcomes: list[dict[str, Any]] = []
+        self._state_dirty: bool = False
         self._shutdown_event = asyncio.Event()
         self._judge_token: Any = None
 
@@ -829,6 +830,7 @@ class HarnessSessionServer:
         if self.session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
         self.session.trace.state = new_state
+        self._state_dirty = True
         return web.json_response({"ok": True})
 
     async def handle_mcp_proxy(self, request: web.Request) -> web.StreamResponse:
@@ -943,6 +945,7 @@ class HarnessSessionServer:
                 "state": session.state_adapter.dump_python(
                     session.trace.state, mode="json"
                 ),
+                "state_dirty": self._state_dirty,
                 "pending_outcomes": outcomes,
                 "has_exec_cursors": exec_state is not None,
                 "has_tools_cursors": tools_state is not None,
@@ -982,6 +985,7 @@ class HarnessSessionServer:
                 "state": session.state_adapter.dump_python(
                     session.trace.state, mode="json"
                 ),
+                "state_dirty": self._state_dirty,
                 "info": session.trace.info,
                 "stop_condition": session.trace.stop_condition,
                 "stop_info": session.trace.stop_info,
