@@ -252,3 +252,55 @@ def test_discard_retries_transient_errors_but_not_conflict(monkeypatch):
     deleted = asyncio.run(scenario())
     assert deleted == ["ck-500", "ck-404"]
     assert calls == ["ck-500", "ck-500", "ck-409", "ck-404"]
+
+
+def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
+    from pathlib import Path
+
+    from prime_sandboxes import SandboxDiskFullError, SandboxFileNotFoundError
+
+    uploads: list[str] = []
+    downloads: list[str] = []
+
+    async def no_sleep(_):
+        return None
+
+    class FlakyTransferClient:
+        async def upload_bytes(self, sandbox_id, path, data, filename):
+            uploads.append(path)
+            if path == "/tmp/transient" and uploads.count(path) == 1:
+                raise RuntimeError("Upload failed: ")
+            if path == "/tmp/full":
+                raise SandboxDiskFullError("disk full")
+
+        async def download_file(self, sandbox_id, path, local_path):
+            downloads.append(path)
+            if path == "/tmp/transient" and downloads.count(path) == 1:
+                raise RuntimeError("Download failed: connection reset")
+            if path == "/tmp/missing":
+                raise SandboxFileNotFoundError("not found")
+            Path(local_path).write_bytes(b"ok")
+
+    async def scenario():
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = FlakyTransferClient()
+        backend.info.id = "sb1"
+        rt = backend.bind().with_user(None)
+
+        await backend.write(rt, "/tmp/transient", b"hi")
+        assert uploads.count("/tmp/transient") == 2
+
+        with pytest.raises(SandboxError, match="disk full"):
+            await backend.write(rt, "/tmp/full", b"hi")
+        assert uploads.count("/tmp/full") == 1
+
+        assert await backend.read(rt, "/tmp/transient") == b"ok"
+        assert downloads.count("/tmp/transient") == 2
+
+        with pytest.raises(SandboxError, match="not found"):
+            await backend.read(rt, "/tmp/missing")
+        assert downloads.count("/tmp/missing") == 1
+
+    asyncio.run(scenario())
