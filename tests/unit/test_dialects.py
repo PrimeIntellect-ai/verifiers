@@ -126,6 +126,27 @@ def test_apply_overrides_keeps_other_reasoning_fields():
     assert sent["reasoning"] == {"effort": "low", "summary": "detailed"}
 
 
+@pytest.mark.parametrize(
+    ("model", "expects_reasoning"),
+    [
+        ("gpt-6-luna", True),
+        ("openai/gpt-6-luna", True),
+        ("gpt-6-chat", False),
+        ("anthropic/gpt-6-proxy", False),
+    ],
+)
+def test_responses_apply_overrides_gpt6_reasoning_models(
+    model: str, expects_reasoning: bool
+):
+    sent = ResponsesDialect().apply_overrides({"input": []}, model, SamplingConfig())
+    if expects_reasoning:
+        assert "reasoning.encrypted_content" in sent.get("include", [])
+        assert sent["reasoning"]["summary"] == "auto"
+    else:
+        assert "include" not in sent
+        assert "reasoning" not in sent
+
+
 def conversation(turns: int) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": "s"}]
     for turn in range(turns):
