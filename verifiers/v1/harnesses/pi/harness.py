@@ -13,6 +13,7 @@ from verifiers.v1.configs.harness import (
     PinnedVersion,
     skill_destination,
 )
+from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -103,7 +104,7 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         reasoning = ctx.sampling.reasoning_effort not in (
             None,
             "none",
-        ) or ctx.model.rsplit("/", 1)[-1].startswith(("gpt-5", "o1", "o3", "o4"))
+        ) or ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
         provider, separator, model = ctx.model.partition("/")
         if not separator:
             provider, model = "openai", ctx.model

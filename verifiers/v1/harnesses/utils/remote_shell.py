@@ -69,9 +69,9 @@ class _Arguments(BaseModel):
 
 
 class _Shell(_Arguments):
-    command: str = Field(validation_alias=AliasChoices("command", "cmd"))
+    command: str = Field(validation_alias=AliasChoices("command", "cmd", "CommandLine"))
     cwd: str | None = Field(
-        default=None, validation_alias=AliasChoices("cwd", "workdir")
+        default=None, validation_alias=AliasChoices("cwd", "workdir", "Cwd")
     )
     timeout: float = Field(
         default=300,
@@ -152,6 +152,9 @@ _SHELL_SPECS: dict[str, _ShellHarnessSpec] = {
         ),
     ),
     "pi": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
+    "antigravity": _ShellHarnessSpec(
+        shell_tools=frozenset({"run_command"}),
+    ),
     "deepseek": _ShellHarnessSpec(
         shell_tools=frozenset({"bash", "working_directory"}),
     ),
@@ -174,6 +177,7 @@ _SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "terminal": (_Shell, "bash"),
     "code_exec": (_Shell, "bash"),
     "exec": (_Shell, "bash"),
+    "run_command": (_Shell, "bash"),
     "working_directory": (_Directory, "directory"),
     "taskoutput": (_Task, "task_output"),
     "taskstop": (_Task, "task_stop"),

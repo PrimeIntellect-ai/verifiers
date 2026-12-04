@@ -41,6 +41,7 @@ CAPABILITY_NOTICE = (
     "Some request content or provider-side capabilities were omitted because they are "
     "blocked by the network policy or cannot enforce it."
 )
+OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 
 class RequestFilter:

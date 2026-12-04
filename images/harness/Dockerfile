@@ -31,6 +31,24 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "anthropic>=1.0.0" \
       "renderers>=0.2.1.dev17"
 
+FROM base AS antigravity
+ARG VERSION=1.5.23-4790387785728000
+RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
+ && case "$(uname -m)" in \
+      x86_64|amd64) relpath="linux-x64/cli_linux_x64.tar.gz"; sha="cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397" ;; \
+      arm64|aarch64) relpath="linux-arm/cli_linux_arm64.tar.gz"; sha="88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3" ;; \
+      *) exit 1 ;; \
+    esac \
+ && mkdir -p "$dir/bin" \
+ && curl -fsSL --retry 5 --retry-all-errors "https://storage.googleapis.com/antigravity-public/antigravity-cli/${VERSION}/${relpath}" -o /tmp/agy.tar.gz \
+ && printf '%s  /tmp/agy.tar.gz\n' "$sha" | sha512sum -c - \
+ && tar -xzf /tmp/agy.tar.gz -C "$dir/bin" antigravity \
+ && mv "$dir/bin/antigravity" "$dir/bin/agy" \
+ && chmod +x "$dir/bin/agy" \
+ && rm -f /tmp/agy.tar.gz \
+ && touch "$dir/.ready" \
+ && chmod -R a+rX "/var/tmp/vf-antigravity"
+
 FROM base AS browser-use
 ARG VERSION=0.1.13
 RUN uv pip install --system --no-cache "browser-harness==${VERSION}"

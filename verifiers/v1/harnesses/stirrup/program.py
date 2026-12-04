@@ -15,6 +15,7 @@ import sys
 from contextlib import redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Annotated
 from uuid import uuid4
 
 from acp import (
@@ -36,6 +37,7 @@ from acp.schema import (
     TextContentBlock,
 )
 from openai import APIError
+from pydantic import BaseModel, Field
 from stirrup import Agent
 from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.clients.chat_completions_client import ChatCompletionsClient
@@ -46,6 +48,15 @@ from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
 # REMOTE_TOOL_CLIENT
+
+
+class RuntimeCodeExecutionParams(BaseModel):
+    """Shell command to execute in the sandboxed runtime."""
+
+    cmd: Annotated[
+        str,
+        Field(description="Shell command to execute (bash syntax)."),
+    ]
 
 
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
@@ -59,19 +70,12 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         return None
 
     async def __aenter__(self):
+        # The pinned local backend only exposes temporary directories and its
+        # default parameter schema forbids absolute paths. Verifiers owns
+        # sandbox isolation, so expose an unrestricted schema for this workspace.
         self._temp_dir = self.workspace
         tool = self.get_code_exec_tool()
-        if "cmd" in getattr(tool.parameters, "model_fields", {}):
-
-            class ContainerCodeExecutionParams(tool.parameters):
-                pass
-
-            ContainerCodeExecutionParams.model_fields[
-                "cmd"
-            ].description = "Shell command to execute (bash syntax)."
-            ContainerCodeExecutionParams.model_rebuild(force=True)
-            tool.parameters = ContainerCodeExecutionParams
-        return tool
+        return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
