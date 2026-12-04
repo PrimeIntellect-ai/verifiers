@@ -918,11 +918,39 @@ class PrimeBackend(RuntimeBackend):
             if path.startswith("/")
             else f"{self.config.workdir.rstrip('/')}/{path}"
         )
+        from prime_sandboxes import (
+            SandboxFileNotFoundError,
+            SandboxNotRunningError,
+            UnauthorizedError,
+        )
+
+        permanent = (
+            SandboxError,
+            SandboxFileNotFoundError,
+            SandboxNotRunningError,
+            UnauthorizedError,
+        )
         try:
-            with tempfile.TemporaryDirectory() as directory:
-                download = Path(directory) / "download"
-                await self._client.download_file(self.info.id, target, str(download))
-                return await asyncio.to_thread(download.read_bytes)
+            async for attempt in retrying(
+                on=Exception,
+                give_up=permanent,
+                retries=2,
+                label=f"prime read {path!r}",
+            ):
+                with attempt:
+                    try:
+                        with tempfile.TemporaryDirectory() as directory:
+                            download = Path(directory) / "download"
+                            await self._client.download_file(
+                                self.info.id, target, str(download)
+                            )
+                            return await asyncio.to_thread(download.read_bytes)
+                    except Exception as e:
+                        if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+                            raise SandboxError(f"read {path!r}: {e}") from e
+                        raise
+        except SandboxError:
+            raise
         except Exception as e:
             raise SandboxError(f"read {path!r}: {e}") from e
 
@@ -936,10 +964,39 @@ class PrimeBackend(RuntimeBackend):
             else f"{self.config.workdir.rstrip('/')}/{path}"
         )
         if runtime.user is None:
+            from prime_sandboxes import (
+                SandboxDiskFullError,
+                SandboxNotRunningError,
+                UnauthorizedError,
+            )
+
+            permanent = (
+                SandboxError,
+                SandboxDiskFullError,
+                SandboxNotRunningError,
+                UnauthorizedError,
+            )
             try:
-                await self._client.upload_bytes(
-                    self.info.id, target, data, filename=PurePosixPath(target).name
-                )
+                async for attempt in retrying(
+                    on=Exception,
+                    give_up=permanent,
+                    retries=2,
+                    label=f"prime write {path!r}",
+                ):
+                    with attempt:
+                        try:
+                            await self._client.upload_bytes(
+                                self.info.id,
+                                target,
+                                data,
+                                filename=PurePosixPath(target).name,
+                            )
+                        except Exception as e:
+                            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
+                                raise SandboxError(f"write {path!r}: {e}") from e
+                            raise
+            except SandboxError:
+                raise
             except Exception as e:
                 raise SandboxError(f"write {path!r}: {e}") from e
             return
