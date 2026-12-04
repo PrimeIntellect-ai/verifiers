@@ -17,6 +17,7 @@ import sys
 from contextlib import redirect_stdout, suppress
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Annotated
 from uuid import uuid4
 
 from acp import (
@@ -38,6 +39,7 @@ from acp.schema import (
     TextContentBlock,
 )
 from openai import APIError
+from pydantic import BaseModel, Field
 from stirrup import Agent
 from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.clients.chat_completions_client import ChatCompletionsClient
@@ -51,6 +53,15 @@ from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 COMMAND_CLEANUP_TIMEOUT = 5.0
 
 
+class RuntimeCodeExecutionParams(BaseModel):
+    """Shell command to execute in the sandboxed runtime."""
+
+    cmd: Annotated[
+        str,
+        Field(description="Shell command to execute (bash syntax)."),
+    ]
+
+
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Borrow the container workspace; its lifetime belongs to Verifiers."""
 
@@ -59,10 +70,12 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         self.workspace = Path(cwd)
 
     async def __aenter__(self):
-        # The pinned local backend only exposes temporary directories. The
-        # runtime already provides isolation and owns this workspace's lifetime.
+        # The pinned local backend only exposes temporary directories and its
+        # default parameter schema forbids absolute paths. Verifiers owns
+        # sandbox isolation, so expose an unrestricted schema for this workspace.
         self._temp_dir = self.workspace
-        return self.get_code_exec_tool()
+        tool = self.get_code_exec_tool()
+        return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
