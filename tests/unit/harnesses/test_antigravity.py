@@ -275,6 +275,14 @@ def test_antigravity_gemini_replay_view_keeps_one_branch() -> None:
         trace, sampled, "gemini_generate_content"
     ) != graph.replay_message_hash(trace, different_sig, "gemini_generate_content")
 
+    # Distinct tool results with identical text still hash differently (tool_call_id preserved).
+    other_tool_result = ToolMessage(
+        tool_call_id="read_file_0", name="read_file", content="ok"
+    )
+    assert graph.replay_message_hash(
+        trace, tool_result, "gemini_generate_content"
+    ) != graph.replay_message_hash(trace, other_tool_result, "gemini_generate_content")
+
     # Under chat_completions, reasoning_content and tool_call ids are not stripped.
     assert graph.replay_message_hash(
         trace, sampled, "chat_completions"

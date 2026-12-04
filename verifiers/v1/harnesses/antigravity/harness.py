@@ -15,7 +15,7 @@ from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.types import AssistantMessage, Message, ToolCall, ToolMessage
+from verifiers.v1.types import AssistantMessage, Message, ToolCall
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -324,12 +324,6 @@ def _normalize_gemini_replay(message: Message) -> Message:
     - `agy` omits `thought: true` summary text parts when replaying a turn, keeping
       only the opaque `thoughtSignature` on the action/text part.
     """
-    if isinstance(message, ToolMessage):
-        return (
-            message.model_copy(update={"tool_call_id": ""})
-            if message.tool_call_id
-            else message
-        )
     if not isinstance(message, AssistantMessage):
         return message
 
