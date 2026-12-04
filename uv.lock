@@ -4246,7 +4246,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.2.1.dev17"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4257,9 +4257,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fb/2b/35088bf533ad6a8eb03615bc99c4be16ed3cfe4dab15287fa066b632cc06/renderers-0.2.1.dev17.tar.gz", hash = "sha256:18486165b622f0cc94f93b9afa6e29ba7e1207d8797a850af47c0f97115747ac", size = 482728, upload-time = "2026-12-02T00:48:49.568Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/3d/a5f40f7a5b1f340810300027f41252f37823980ebc4441891bb2c9122943/renderers-0.3.0.tar.gz", hash = "sha256:be5da5a079d52942e3a8386a134de3f1f2592554090abac6764256f1e8d82e30", size = 487561, upload-time = "2026-12-04T23:35:45.705Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/61/14/58f7b6fe4a6e7582607bece6684b2bc4e38274f3764fa7f127e8ed5a7a01/renderers-0.2.1.dev17-py3-none-any.whl", hash = "sha256:b0dcadf869cc76879829855605268f2ff96cc6943523a38a1ea37f66261d69b4", size = 274592, upload-time = "2026-12-02T00:48:48.265Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/89/eeae2e8e04ac1ab6c46241c4a2b631301bddce23fe75d817d62a43ada8d3/renderers-0.3.0-py3-none-any.whl", hash = "sha256:e39a8638843be202878ec3b2bdf0b8e04146a4e47fafafd58ae1fed0b2146a75", size = 277687, upload-time = "2026-12-04T23:35:44.503Z" },
 ]
 
 [package.optional-dependencies]
