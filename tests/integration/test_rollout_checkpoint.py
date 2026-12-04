@@ -266,7 +266,7 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
             for n in trace.nodes
         ]
         assert trace.num_turns > turns_saved >= 1
-    assert trace.has_restored and trace.attempt == 2
+    assert trace.has_restored and trace.attempt >= 2
     assert sum(node.parent is None for node in trace.nodes) == 1
     # The owner holds the snapshot: no rollout deleted it.
     (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
@@ -309,7 +309,7 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.id == point["id"]
     assert trace.reward == 1.0
-    assert trace.attempt == 3
+    assert trace.attempt >= 3
 
     async with AsyncSandboxClient() as client, asyncio.timeout(300):
         while (await client.get_checkpoint(snapshot_id)).state != "DURABLE":
@@ -351,7 +351,7 @@ async def test_another_owner_continues_running_sub_agents(
         episode = await second.run_slot(RunSlot(task, id=slot.id, restore=point), ctx)
     (trace,) = episode.traces
     assert trace.ok, [error.message for error in trace.errors]
-    assert trace.has_restored and trace.attempt == 2
+    assert trace.has_restored and trace.attempt >= 2
     assert trace.reward == 1.0
     for name, turns in sub_agent_turns(trace).items():
         # At work when the box was saved, and at work again in the restored box.
@@ -504,7 +504,7 @@ async def test_another_owner_continues_a_tool_server_vm(
         episode = await second.run_slot(RunSlot(task, id=slot.id, restore=point), ctx)
     (trace,) = episode.traces
     assert trace.ok, [error.message for error in trace.errors]
-    assert trace.has_restored and trace.attempt == 2
+    assert trace.has_restored and trace.attempt >= 2
     assert sum(node.parent is None for node in trace.nodes) == 1
     # A server that started over would count from 1 again.
     assert counted(trace.state.ticks) and len(trace.state.ticks) > len(saved), (

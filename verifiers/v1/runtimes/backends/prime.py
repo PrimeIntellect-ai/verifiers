@@ -39,6 +39,7 @@ from verifiers.v1.utils.artifacts import validate_runtime_mounts
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.prime import ensure_prime_auth
+from verifiers.v1.utils.retries import retrying
 from verifiers.v1.utils.scope import run_scope
 
 logger = get_logger(__name__)
@@ -716,17 +717,39 @@ class PrimeBackend(RuntimeBackend):
         deleted = []
         async with leased_client() as client:
             for snapshot in snapshots:
+                removed = False
                 try:
-                    await client.delete_checkpoint(snapshot.id)
+                    # Retry transient 5xx/transport errors; leave HTTP 409 unretried
+                    # because callers intentionally call discard while a box is still
+                    # running (which refuses the active tip with 409) and retry later.
+                    async for attempt in retrying(
+                        on=Exception,
+                        retries=2,
+                        label=f"delete prime checkpoint {snapshot.id}",
+                    ):
+                        with attempt:
+                            try:
+                                await client.delete_checkpoint(snapshot.id)
+                                removed = True
+                            except Exception as e:
+                                message = str(e)
+                                if "HTTP 404" in message:
+                                    # Already gone: an owner that asks again must not ask forever.
+                                    removed = True
+                                    break
+                                if "HTTP 409" in message or "HTTP 400" in message:
+                                    logger.warning(
+                                        "prime: failed to delete checkpoint %s: %s",
+                                        snapshot.id,
+                                        e,
+                                    )
+                                    break
+                                raise
                 except Exception as e:  # noqa: BLE001 - provider cleanup is best-effort
-                    if "HTTP 404" in str(e):
-                        # Already gone: an owner that asks again must not ask forever.
-                        deleted.append(snapshot.id)
-                        continue
                     logger.warning(
                         "prime: failed to delete checkpoint %s: %s", snapshot.id, e
                     )
-                else:
+                if removed:
                     deleted.append(snapshot.id)
         return deleted
 
@@ -999,11 +1022,39 @@ class PrimeBackend(RuntimeBackend):
             if path.startswith("/")
             else f"{self.config.workdir.rstrip('/')}/{path}"
         )
+        from prime_sandboxes import (
+            SandboxFileNotFoundError,
+            SandboxNotRunningError,
+            UnauthorizedError,
+        )
+
+        permanent = (
+            SandboxError,
+            SandboxFileNotFoundError,
+            SandboxNotRunningError,
+            UnauthorizedError,
+        )
         try:
-            with tempfile.TemporaryDirectory() as directory:
-                download = Path(directory) / "download"
-                await self._client.download_file(self.info.id, target, str(download))
-                return await asyncio.to_thread(download.read_bytes)
+            async for attempt in retrying(
+                on=Exception,
+                give_up=permanent,
+                retries=2,
+                label=f"prime read {path!r}",
+            ):
+                with attempt:
+                    try:
+                        with tempfile.TemporaryDirectory() as directory:
+                            download = Path(directory) / "download"
+                            await self._client.download_file(
+                                self.info.id, target, str(download)
+                            )
+                            return await asyncio.to_thread(download.read_bytes)
+                    except Exception as e:
+                        if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+                            raise SandboxError(f"read {path!r}: {e}") from e
+                        raise
+        except SandboxError:
+            raise
         except Exception as e:
             raise SandboxError(f"read {path!r}: {e}") from e
 
@@ -1017,10 +1068,39 @@ class PrimeBackend(RuntimeBackend):
             else f"{self.config.workdir.rstrip('/')}/{path}"
         )
         if runtime.user is None:
+            from prime_sandboxes import (
+                SandboxDiskFullError,
+                SandboxNotRunningError,
+                UnauthorizedError,
+            )
+
+            permanent = (
+                SandboxError,
+                SandboxDiskFullError,
+                SandboxNotRunningError,
+                UnauthorizedError,
+            )
             try:
-                await self._client.upload_bytes(
-                    self.info.id, target, data, filename=PurePosixPath(target).name
-                )
+                async for attempt in retrying(
+                    on=Exception,
+                    give_up=permanent,
+                    retries=2,
+                    label=f"prime write {path!r}",
+                ):
+                    with attempt:
+                        try:
+                            await self._client.upload_bytes(
+                                self.info.id,
+                                target,
+                                data,
+                                filename=PurePosixPath(target).name,
+                            )
+                        except Exception as e:
+                            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
+                                raise SandboxError(f"write {path!r}: {e}") from e
+                            raise
+            except SandboxError:
+                raise
             except Exception as e:
                 raise SandboxError(f"write {path!r}: {e}") from e
             return
@@ -1061,7 +1141,18 @@ class PrimeBackend(RuntimeBackend):
         try:
             try:
                 if self.info.id is not None:  # keep info.id available after teardown
-                    await client.delete(self.info.id)
+                    async for attempt in retrying(
+                        on=Exception,
+                        retries=2,
+                        label=f"delete prime runtime {self.info.id}",
+                    ):
+                        with attempt:
+                            try:
+                                await client.delete(self.info.id)
+                            except Exception as e:
+                                if "HTTP 404" in str(e):
+                                    break
+                                raise
             except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
                 logger.warning(
                     "Failed to delete prime runtime %s - %s: %s",

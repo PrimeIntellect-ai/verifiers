@@ -11,6 +11,8 @@ import verifiers.v1 as vf
 from verifiers.v1.acp import ACPHarness, ACPHarnessSession
 from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.harnesses import (
+    AntigravityHarness,
+    AntigravityHarnessConfig,
     BashHarness,
     BashHarnessConfig,
     BrowserUseHarness,
@@ -48,6 +50,7 @@ TASK = "VF_SENTINEL_TASK_7f3a"
 SYSTEM = "VF_SENTINEL_SYS_7f3a"
 
 HARNESSES = {
+    "antigravity": (AntigravityHarness, AntigravityHarnessConfig),
     "null": (NullHarness, NullHarnessConfig),
     "bash": (BashHarness, BashHarnessConfig),
     "browser_use": (BrowserUseHarness, BrowserUseHarnessConfig),

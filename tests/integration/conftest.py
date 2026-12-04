@@ -34,10 +34,25 @@ CI_RETRIES = RetryConfig(
     rules=[
         *(
             RetryRule(type=error_type, max_retries=2)
-            for error_type in ("ProviderError", "InterceptionError", "HarnessError")
+            for error_type in (
+                "ProviderError",
+                "InterceptionError",
+                "HarnessError",
+                "RelayError",
+            )
         ),
-        # The Prime API reports a transient outage as a Connect "unavailable" status.
-        RetryRule(type="SandboxError", message=r"\(unavailable\)", max_retries=2),
+        # Transient Prime sandbox platform errors: unavailable RPCs, VM creation
+        # burst limits, terminated sandbox streams, and gateway upload hiccups.
+        RetryRule(
+            type="SandboxError",
+            message=(
+                r"\(unavailable\)"
+                r"|HTTP 429:"
+                r"|process stream RPC failed \(not_found\): The sandbox has been terminated"
+                r"|Upload failed:"
+            ),
+            max_retries=2,
+        ),
     ]
 )
 

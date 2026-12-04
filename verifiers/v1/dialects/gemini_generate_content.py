@@ -135,7 +135,7 @@ _SAFE_PART_KEYS = frozenset(
         "media_resolution",
     }
 )
-_MODEL_PATH_RE = re.compile(r"/models/([^:]+):[^/]+$")
+_MODEL_PATH_RE = re.compile(r"/models/(.+):[^/:]+$")
 
 
 def _rpc_status(status_code: int) -> str:
@@ -631,20 +631,20 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         }
     )
     routes = (
-        "/v1beta/models/{model:[^:]+}:generateContent",
-        "/v1beta/models/{model:[^:]+}:streamGenerateContent",
-        "/v1/models/{model:[^:]+}:generateContent",
-        "/v1/models/{model:[^:]+}:streamGenerateContent",
-        "/v1/v1beta/models/{model:[^:]+}:generateContent",
-        "/v1/v1beta/models/{model:[^:]+}:streamGenerateContent",
-        "/models/{model:[^:]+}:generateContent",
-        "/models/{model:[^:]+}:streamGenerateContent",
+        "/v1beta/models/{model:.+}:generateContent",
+        "/v1beta/models/{model:.+}:streamGenerateContent",
+        "/v1/models/{model:.+}:generateContent",
+        "/v1/models/{model:.+}:streamGenerateContent",
+        "/v1/v1beta/models/{model:.+}:generateContent",
+        "/v1/v1beta/models/{model:.+}:streamGenerateContent",
+        "/models/{model:.+}:generateContent",
+        "/models/{model:.+}:streamGenerateContent",
     )
     aux_routes = (
-        "/v1beta/models/{model:[^:]+}:countTokens",
-        "/v1/models/{model:[^:]+}:countTokens",
-        "/v1/v1beta/models/{model:[^:]+}:countTokens",
-        "/models/{model:[^:]+}:countTokens",
+        "/v1beta/models/{model:.+}:countTokens",
+        "/v1/models/{model:.+}:countTokens",
+        "/v1/v1beta/models/{model:.+}:countTokens",
+        "/models/{model:.+}:countTokens",
     )
     upstream_path = "/v1beta/models/{model}:generateContent"
     response_type = GenerateContentResponse

@@ -336,6 +336,9 @@ class IdempotentRequest:
     """Whether the reply went out to the box. One that waits (`RolloutSession.hold`)
     is on the trace and not yet in the box."""
     inflight: "asyncio.Future[ReplayResponse | None] | None" = None
+    node: int | None = None
+    """The trace node of the committed reply. Until a later turn builds on it, the agent
+    may not have received it, so the cache keeps it past its lifetime."""
 
 
 @dataclass(frozen=True)

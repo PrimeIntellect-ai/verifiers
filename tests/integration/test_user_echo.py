@@ -27,7 +27,7 @@ async def test_user(run, harness, harness_runtime):
         taskset_overrides={"finish_tool": harness.id == "stirrup"},
     )
     (trace,) = episode.traces
-    assert_one_branch(trace, harness, forks=("openclaw",))
+    assert_one_branch(trace, harness, forks=("antigravity", "openclaw"))
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.num_turns >= 2  # genuinely multi-turn
     assert trace.stop_condition == "user_closed"  # leaving the interaction ended it
