@@ -15,7 +15,7 @@ from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.types import Message
+from verifiers.v1.types import AssistantMessage, Message, ToolCall, ToolMessage
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -131,9 +131,11 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
 
-    # Antigravity drops whitespace-only assistant text on replay across both wire protocols.
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
-        return drop_blank_text(message)
+        message = drop_blank_text(message)
+        if dialect != "gemini_generate_content":
+            return message
+        return _normalize_gemini_replay(message)
 
     def acp_turn_result(self, trace: Trace, result: ACPTurn) -> None:
         # `agy acp` reports model/transport failures as a `⚠ ...` assistant message with
@@ -311,3 +313,56 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
     @staticmethod
     def state_dir(trace: Trace) -> str:
         return f"/tmp/vf-antigravity-{trace.id}"
+
+
+def _normalize_gemini_replay(message: Message) -> Message:
+    """Normalize `agy` 1.5.23's Gemini `generateContent` replay quirks so sampled
+    and replayed turns hash to the same node in the trace graph:
+
+    - `agy` drops `functionCall.id` on replay (which `GeminiGenerateContentDialect`
+      then synthesizes as `<name>_<index>`).
+    - `agy` omits `thought: true` summary text parts when replaying a turn, keeping
+      only the opaque `thoughtSignature` on the action/text part.
+    """
+    if isinstance(message, ToolMessage):
+        return (
+            message.model_copy(update={"tool_call_id": ""})
+            if message.tool_call_id
+            else message
+        )
+    if not isinstance(message, AssistantMessage):
+        return message
+
+    update: dict[str, object] = {}
+    if message.reasoning_content is not None:
+        update["reasoning_content"] = None
+    if message.tool_calls:
+        update["tool_calls"] = [
+            ToolCall(
+                id="",
+                type=tc.type,
+                name=tc.name,
+                namespace=tc.namespace,
+                arguments=tc.arguments,
+            )
+            for tc in message.tool_calls
+        ]
+    if message.provider_state:
+        normalized_state: list[dict] = []
+        for item in message.provider_state:
+            if item.get("thought"):
+                continue
+            fn_key = (
+                "functionCall"
+                if isinstance(item.get("functionCall"), dict)
+                else "function_call"
+                if isinstance(item.get("function_call"), dict)
+                else None
+            )
+            if fn_key is not None and "id" in item[fn_key]:
+                fn_copy = {k: v for k, v in item[fn_key].items() if k != "id"}
+                normalized_state.append({**item, fn_key: fn_copy})
+            else:
+                normalized_state.append(item)
+        update["provider_state"] = normalized_state or None
+    return message.model_copy(update=update) if update else message

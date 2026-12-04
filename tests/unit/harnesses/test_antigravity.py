@@ -6,12 +6,20 @@ import pytest
 from test_prompt_transport import RecordingRuntime
 
 import verifiers.v1 as vf
+from verifiers.v1 import graph
 from verifiers.v1.acp import ACPTurn
 from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harnesses import AntigravityHarness, AntigravityHarnessConfig
 from verifiers.v1.harnesses.antigravity.harness import DISABLED_UTILITY_MODEL
 from verifiers.v1.trace import Error, ModelCall
+from verifiers.v1.types import (
+    AssistantMessage,
+    Response,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 
 
 @pytest.mark.parametrize(
@@ -161,3 +169,113 @@ def test_antigravity_acp_turn_result_surfaces_model_and_transport_errors() -> No
     harness.acp_turn_result(
         trace, ACPTurn(reply="\n⚠ max_turns\n", stop_reason="end_turn")
     )
+
+
+def test_antigravity_gemini_replay_view_keeps_one_branch() -> None:
+    """`agy` 1.5.23 drops `functionCall.id` and `thought: true` summary parts when
+    replaying a Gemini `generateContent` turn; `replay_view` keeps the trace on one
+    branch while preserving the sampled reasoning and call IDs on the stored node."""
+    harness = AntigravityHarness(
+        AntigravityHarnessConfig(dialect="gemini_generate_content")
+    )
+    data = vf.TaskData(idx=0, prompt="go")
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    trace._replay_view = harness.replay_view
+
+    user = UserMessage(content="go")
+    sampled = AssistantMessage(
+        reasoning_content="Checking files",
+        tool_calls=[
+            ToolCall(
+                id="call_15796500631874799817",
+                name="run_command",
+                arguments='{"toolSummary": "List", "CommandLine": "ls"}',
+            )
+        ],
+        provider_state=[
+            {"text": "Checking files", "thought": True},
+            {
+                "functionCall": {
+                    "id": "call_15796500631874799817",
+                    "name": "run_command",
+                    "args": {"toolSummary": "List", "CommandLine": "ls"},
+                },
+                "thoughtSignature": "sig-abc",
+            },
+        ],
+    )
+    replayed = AssistantMessage(
+        tool_calls=[
+            ToolCall(
+                id="run_command_0",
+                name="run_command",
+                arguments='{"CommandLine": "ls", "toolSummary": "List"}',
+            )
+        ],
+        provider_state=[
+            {
+                "functionCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "ls", "toolSummary": "List"},
+                },
+                "thoughtSignature": "sig-abc",
+            },
+        ],
+    )
+    tool_result = ToolMessage(
+        tool_call_id="run_command_0", name="run_command", content="ok"
+    )
+
+    graph.prepare_turn(trace, [user], dialect="gemini_generate_content").commit(
+        Response(
+            id="r1",
+            created=0,
+            model="gemini-4-neon",
+            message=sampled,
+            finish_reason="tool_calls",
+        )
+    )
+    graph.prepare_turn(
+        trace, [user, replayed, tool_result], dialect="gemini_generate_content"
+    ).commit(
+        Response(
+            id="r2",
+            created=1,
+            model="gemini-4-neon",
+            message=AssistantMessage(content="done"),
+            finish_reason="stop",
+        )
+    )
+
+    assert trace.num_branches == 1
+    sampled_assistant = trace.nodes[1].message
+    assert isinstance(sampled_assistant, AssistantMessage)
+    assert sampled_assistant.reasoning_content == "Checking files"
+    assert sampled_assistant.tool_calls is not None
+    assert sampled_assistant.tool_calls[0].id == "call_15796500631874799817"
+
+    # A different thoughtSignature still forks (replay_view does not erase it).
+    different_sig = replayed.model_copy(
+        update={
+            "provider_state": [
+                {
+                    "functionCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "ls", "toolSummary": "List"},
+                    },
+                    "thoughtSignature": "sig-other",
+                }
+            ]
+        }
+    )
+    assert graph.replay_message_hash(
+        trace, sampled, "gemini_generate_content"
+    ) != graph.replay_message_hash(trace, different_sig, "gemini_generate_content")
+
+    # Under chat_completions, reasoning_content and tool_call ids are not stripped.
+    assert graph.replay_message_hash(
+        trace, sampled, "chat_completions"
+    ) != graph.replay_message_hash(trace, replayed, "chat_completions")
