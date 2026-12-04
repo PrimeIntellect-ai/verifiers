@@ -66,6 +66,8 @@ jobs:
         run: uv sync
 
       - name: Run unit tests
+        env:
+          VF_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-unit-${{ matrix.python-version }}
         run: uv run pytest tests/unit -vv -n auto
 
   integration:
@@ -146,6 +148,7 @@ jobs:
       PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
       PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      VF_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
 
     steps:
       - uses: actions/checkout@v7
