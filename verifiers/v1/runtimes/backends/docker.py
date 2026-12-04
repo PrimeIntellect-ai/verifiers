@@ -392,7 +392,10 @@ class DockerBackend(RuntimeBackend):
             options += ["--mount", value.getvalue().removesuffix("\r\n")]
         if self._workspace_volume is not None:
             vol_target = await self._resolve_image_workdir()
-            if vol_target not in getattr(self.config, "mounts", {}):
+            if vol_target == "/" or vol_target in getattr(self.config, "mounts", {}):
+                self._workspace_volume = None
+                self._owns_workspace_volume = False
+            else:
                 options += [
                     "--mount",
                     f"type=volume,source={self._workspace_volume},target={vol_target}",
