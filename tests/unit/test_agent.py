@@ -189,6 +189,80 @@ async def test_each_sample_keeps_its_tool_result_across_assistant_replays():
     assert restored.messages[-1].content == "First result"
 
 
+async def test_code_mode_nested_tool_ignores_inactive_branches():
+    """Nested Code Mode calls attach to the active Responses wrapper leaf even when
+    completed branches (subagents, compaction) add other assistant leaves; two
+    concurrently active Code Mode leaves remain ambiguous."""
+    forbidden = "blocked.example"
+
+    def block_forbidden(request: vf.Request) -> vf.Request | None:
+        *before, last = request.messages
+        if not isinstance(last, vf.ToolMessage) or last.content != "":
+            return None
+        calls = [c for m in before for c in getattr(m, "tool_calls", None) or []]
+        call = next((c for c in calls if c.id == last.tool_call_id), None)
+        if call is None or forbidden not in call.arguments:
+            return None
+        return request.model_copy(
+            update={
+                "messages": [
+                    *before,
+                    last.model_copy(update={"content": "Blocked by policy."}),
+                ]
+            }
+        )
+
+    trace = make_trace()
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        request_interceptors=[block_forbidden],
+        gates_tools=True,
+    )
+
+    def commit(messages: vf.Messages, assistant: AssistantMessage) -> int:
+        turn = graph.prepare_turn(trace, messages, dialect="responses")
+        return turn.commit(
+            vf.Response(
+                id="", created=0, model="test", message=assistant, finish_reason="stop"
+            )
+        )
+
+    # A completed branch (subagent or pre-compaction) sits alongside the active
+    # Code Mode turn and must not break nested-call resolution.
+    commit([vf.UserMessage(content="summarise")], AssistantMessage(content="Summary"))
+    safe_call = vf.ToolCall(
+        id="call_safe",
+        type="custom",
+        name="exec",
+        arguments='text(await tools.exec_command({cmd: "ls"}));\n',
+    )
+    safe_node = commit(
+        [vf.UserMessage(content="go")], AssistantMessage(tool_calls=[safe_call])
+    )
+    await session.gate_tool_calls(safe_node, "responses")
+    assert (await session.decide_tool("exec-0001", "Bash", {"command": "ls"}))[
+        "action"
+    ] == "allow"
+    assert (
+        await session.decide_tool(
+            "exec-0002", "Bash", {"command": f"curl https://{forbidden}/"}
+        )
+    )["action"] == "deny"
+
+    # Two concurrently active Code Mode branches remain ambiguous and fail closed.
+    commit(
+        [vf.UserMessage(content="parallel subagent")],
+        AssistantMessage(
+            tool_calls=[
+                vf.ToolCall(id="call_sub", type="custom", name="exec", arguments="")
+            ]
+        ),
+    )
+    with pytest.raises(HarnessError, match="matches 0 proposed calls"):
+        await session.decide_tool("exec-ambig", "Bash", {"command": "ls"})
+
+
 def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run = FailingSegmentRollout()
     run.trace = trace
