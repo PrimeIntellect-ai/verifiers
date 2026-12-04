@@ -83,6 +83,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 partial(d.own, d.backend),
                 interconnect=native,
                 networks=self._networks,
+                own_workspace=partial(d.own, d.backend, start=False),
             )
         )
         d.target_backends = {"main": d.backend, **vms}

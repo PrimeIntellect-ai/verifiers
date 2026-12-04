@@ -172,6 +172,33 @@ class PrimeProcess(RuntimeProcess):
         await self._process.kill()
 
 
+_GANG_MAX_MEMBERS = 12
+"""Maximum sandboxes Prime's `/sandbox/gang` schedules together on one node."""
+_GANG_MAX_CPU = 48.0
+_GANG_MAX_MEMORY_GB = 48.0
+_GANG_MAX_DISK_GB = 1000.0
+_GANG_MAX_GPUS = 8
+
+
+def _can_gang(backends: list[PrimeBackend]) -> bool:
+    """Whether `backends` fit Prime's gang-scheduling limits (co-located on one node)."""
+    if len(backends) < 2 or len(backends) > _GANG_MAX_MEMBERS:
+        return False
+    gpus = [parse_gpu(backend.config.gpu) for backend in backends]
+    if any(backend.config.checkpoint for backend in backends):
+        return False
+    if len({gpu_type for gpu_type, _ in gpus}) > 1:
+        return False
+    if len({backend.config.region for backend in backends}) > 1:
+        return False
+    return (
+        sum(backend.config.cpu for backend in backends) <= _GANG_MAX_CPU
+        and sum(backend.config.memory for backend in backends) <= _GANG_MAX_MEMORY_GB
+        and sum(backend.config.disk for backend in backends) <= _GANG_MAX_DISK_GB
+        and sum(gpu_count for _, gpu_count in gpus) <= _GANG_MAX_GPUS
+    )
+
+
 class PrimeBackend(RuntimeBackend):
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
@@ -216,15 +243,9 @@ class PrimeBackend(RuntimeBackend):
     def bind(self, *, env: Mapping[str, str] | None = None) -> Runtime:
         return super().bind(env=env).with_user(self.user)
 
-    async def start(self) -> None:
-        from prime_sandboxes import (
-            APIError,
-            CreateSandboxRequest,
-            SandboxNotRunningError,
-        )
+    def _create_request(self, scope: str) -> Any:
+        from prime_sandboxes import CreateSandboxRequest
 
-        started = time.perf_counter()
-        self._client = _lease_client()
         # Map the resources onto prime's API (minutes, split GPU; memory/disk are already
         # GB). gpu_type/region are only sent when set (else provider-chosen).
         gpu_type, gpu_count = parse_gpu(self.config.gpu)
@@ -235,7 +256,7 @@ class PrimeBackend(RuntimeBackend):
             if self.config.idle_timeout is not None
             else None
         )
-        options = {
+        options: dict[str, Any] = {
             "cpu_cores": self.config.cpu,
             "memory_gb": self.config.memory,
             "gpu_count": gpu_count,
@@ -264,9 +285,60 @@ class PrimeBackend(RuntimeBackend):
             }
         if self.lan is not None:
             options["lan_network_id"], options["lan_tags"] = self.lan
-        scope = run_scope()
         labels = [*BASE_LABELS, *self.config.labels, scope]
+        return CreateSandboxRequest(
+            name=self.name,
+            labels=list(dict.fromkeys(labels)),
+            **({} if memory else {"environment_vars": self.env}),
+            **source,
+            **{k: v for k, v in options.items() if v is not None},
+        )
+
+    async def _ensure_volumes(self) -> None:
+        from prime_sandboxes import APIError
+
+        for name in dict.fromkeys(m.name for m in self.config.mounts.values()):
+            try:
+                await self._client.volumes.create(name)
+            except APIError as error:
+                # Create returns 409 when this scoped name already exists,
+                # including when another runtime creates it concurrently.
+                if not str(error).startswith("HTTP 409:"):
+                    raise
+
+    def _record_created(self, sandbox: Any) -> None:
+        # The create response says whether the platform already has the image:
+        # `pending_image_build_id` set means a first-use auto-build is running and the
+        # sandbox stays PENDING until it finishes (`wait_for_creation` gives that phase
+        # its own budget, separate from the normal boot attempts).
+        self.info.image_cached = sandbox.pending_image_build_id is None
+        if not self.info.image_cached:
+            logger.warning(
+                "Building image %s on the platform for prime runtime %s - the "
+                "first use of an image can take ~10 minutes, later runs start "
+                "in seconds",
+                self.config.image,
+                self.info.id,
+            )
+
+    async def _prepare_booted(self) -> None:
+        await self._client.execute_command(
+            self.info.id,
+            f"mkdir -p {shlex.quote(self.config.workdir)} && "
+            '(getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
+            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts)',
+        )
+        await validate_runtime_mounts(self.bind(), [])
+
+    async def start(self) -> None:
+        from prime_sandboxes import SandboxNotRunningError
+
+        started = time.perf_counter()
+        self._client = _lease_client()
+        memory = bool(self.config.checkpoint and self.config.restore_memory)
+        scope = run_scope()
         try:
+            request = self._create_request(scope)
             if memory:
                 # A save returns before its snapshot is uploaded: a box on another
                 # node restores only a durable one. One that never gets there fails
@@ -282,47 +354,18 @@ class PrimeBackend(RuntimeBackend):
                     )
                     or contextlib.nullcontext()
                 ):
-                    for name in dict.fromkeys(
-                        m.name for m in self.config.mounts.values()
-                    ):
-                        try:
-                            await self._client.volumes.create(name)
-                        except APIError as error:
-                            # Create returns 409 when this scoped name already exists,
-                            # including when another runtime creates it concurrently.
-                            if not str(error).startswith("HTTP 409:"):
-                                raise
+                    await self._ensure_volumes()
 
                     # Shielded through the id capture: a cancel that aborts the POST
                     # mid-flight leaves the platform creating a sandbox this side
                     # never learned the id of — teardown() then cannot delete it
                     async def create_and_capture_id():
-                        sandbox = await self._client.create(
-                            CreateSandboxRequest(
-                                name=self.name,
-                                labels=list(dict.fromkeys(labels)),
-                                **({} if memory else {"environment_vars": self.env}),
-                                **source,
-                                **{k: v for k, v in options.items() if v is not None},
-                            )
-                        )
+                        sandbox = await self._client.create(request)
                         self.info.id = sandbox.id
                         return sandbox
 
                     sandbox = await run_shielded(create_and_capture_id())
-                # The create response says whether the platform already has the image:
-                # `pending_image_build_id` set means a first-use auto-build is running and the
-                # sandbox stays PENDING until it finishes (`wait_for_creation` gives that phase
-                # its own budget, separate from the normal boot attempts).
-                self.info.image_cached = sandbox.pending_image_build_id is None
-                if not self.info.image_cached:
-                    logger.warning(
-                        "Building image %s on the platform for prime runtime %s - the "
-                        "first use of an image can take ~10 minutes, later runs start "
-                        "in seconds",
-                        self.config.image,
-                        self.info.id,
-                    )
+                self._record_created(sandbox)
                 try:
                     await self._client.wait_for_creation(self.info.id, max_attempts=900)
                     break
@@ -355,20 +398,81 @@ class PrimeBackend(RuntimeBackend):
             if memory:
                 # The paused box was already prepared; its processes run again.
                 return
-            await self._client.execute_command(
-                self.info.id, f"mkdir -p {shlex.quote(self.config.workdir)}"
-            )
-            # Imported image filesystems may not map the VM's generated hostname.
-            await self._client.execute_command(
-                self.info.id,
-                'getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
-                'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts',
-            )
-            await validate_runtime_mounts(self.bind(), [])
+            await self._prepare_booted()
         except (
             Exception
         ) as e:  # provisioning failure is one rollout's problem, not the eval's
             raise SandboxError(f"prime sandbox provisioning failed: {e}") from e
+
+    @classmethod
+    async def start_gang(
+        cls,
+        backends: list[PrimeBackend],
+        *,
+        on_ready: Callable[[PrimeBackend], None] | None = None,
+    ) -> None:
+        """Create and boot `backends` together on one node via Prime gang scheduling."""
+        started = time.perf_counter()
+        scope = run_scope()
+        for backend in backends:
+            backend._client = _lease_client()
+        client = backends[0]._client
+        try:
+            requests = [backend._create_request(scope) for backend in backends]
+            # Reserve one creation slot per VM before the single `create_gang` call
+            # so aggregate sandbox creation rate still respects `creates_per_min`
+            # (same leaky-bucket pattern as `snapshot_pace(vms=...)`).
+            for backend in backends:
+                async with (
+                    creation_limiter(
+                        (backend.config.creates_per_min or 0) / 60,
+                        "prime-sandbox",
+                        scope,
+                    )
+                    or contextlib.nullcontext()
+                ):
+                    await backend._ensure_volumes()
+
+            # Shielded through the id capture: a cancel that aborts the POST
+            # mid-flight leaves the platform creating sandboxes this side never
+            # learned the ids of — teardown() then cannot delete them.
+            async def create_and_capture_ids():
+                sandboxes = await client.create_gang(requests)
+                for backend, sandbox in zip(backends, sandboxes, strict=True):
+                    backend.info.id = sandbox.id
+                return sandboxes
+
+            sandboxes = await run_shielded(create_and_capture_ids())
+            for backend, sandbox in zip(backends, sandboxes, strict=True):
+                backend._record_created(sandbox)
+
+            # Wait concurrently so each VM checks reachability and joins the LAN as
+            # soon as it is running (`wait_for_gang` checks reachability serially and
+            # holds all LAN joins until the slowest VM boots). The shared client still
+            # coalesces status polls into one batch request, and `private_network`'s
+            # exit stack tears down every member if any one fails.
+            async def wait_and_prepare(backend: PrimeBackend) -> None:
+                await client.wait_for_creation(backend.info.id, max_attempts=900)
+                logger.debug(
+                    "Started prime runtime %s in %s (gang) image=%s",
+                    backend.info.id,
+                    format_time(time.perf_counter() - started),
+                    backend.config.image,
+                )
+                await backend._prepare_booted()
+                if on_ready is not None:
+                    on_ready(backend)
+
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for backend in backends:
+                        group.create_task(wait_and_prepare(backend))
+            except ExceptionGroup as failed:
+                raise failed.exceptions[0] from failed
+        except (
+            Exception
+        ) as e:  # provisioning failure is one rollout's problem, not the eval's
+            raise SandboxError(f"prime sandbox gang provisioning failed: {e}") from e
 
     async def snapshot(
         self, taken: Callable[[Snapshot], None] | None = None
