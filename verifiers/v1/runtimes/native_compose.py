@@ -29,6 +29,7 @@ from verifiers.v1.runtimes.private_network import lan_host
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.paths import CACHE_DIR
+from verifiers.v1.utils.retries import retrying
 
 logger = get_logger(__name__)
 
@@ -789,18 +790,27 @@ class NativeProcesses:
             # remain bindable and reachable by peers without resolving self in DNS.
             addresses = {name: "127.0.0.1"}
             if hosts:
-                result = await runtime.run(["getent", "hosts", *hosts], {})
-                if result.exit_code:
-                    raise SandboxError(
-                        f"Native Compose could not resolve peers on {name!r}: {result.stderr}"
-                    )
-                for line in result.stdout.splitlines():
-                    address, host, *_ = line.split()
-                    addresses[hosts[host]] = str(ipaddress.ip_address(address))
-                if addresses.keys() != peers.keys():
-                    raise SandboxError(
-                        f"Native Compose could not resolve every peer on {name!r}"
-                    )
+                # LAN DNS records can lag slightly behind VM creation; retry briefly.
+                async for attempt in retrying(
+                    on=SandboxError,
+                    retries=4,
+                    label=f"Native Compose peer DNS on {name!r}",
+                ):
+                    with attempt:
+                        resolved = {name: "127.0.0.1"}
+                        result = await runtime.run(["getent", "hosts", *hosts], {})
+                        if result.exit_code:
+                            raise SandboxError(
+                                f"Native Compose could not resolve peers on {name!r}: {result.stderr}"
+                            )
+                        for line in result.stdout.splitlines():
+                            address, host, *_ = line.split()
+                            resolved[hosts[host]] = str(ipaddress.ip_address(address))
+                        if resolved.keys() != peers.keys():
+                            raise SandboxError(
+                                f"Native Compose could not resolve every peer on {name!r}"
+                            )
+                        addresses = resolved
             names = []
             for peer, shared in peers.items():
                 definition = self.services[peer].definition
