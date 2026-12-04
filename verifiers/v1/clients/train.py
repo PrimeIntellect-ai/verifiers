@@ -120,7 +120,7 @@ def response_from_generate(
     mm_token_type_id_map: dict[int, int] | None = None,
 ) -> Response:
     """Parse a `renderers.client.generate` result dict into a typed `Response`,
-    mirroring the chat client's `response_from_wire` (plus the token encoding)."""
+    mirroring `dialects.chat.response_from_wire` (plus the token encoding)."""
     finish: FinishReason = (
         result["finish_reason"]
         if result.get("finish_reason") in FINISH_REASONS
@@ -271,9 +271,8 @@ class ElasticRendererPool:
     them, so every client with the same build inputs works one list."""
 
     _renderers: ClassVar[dict[tuple, list[RendererSlot]]] = {}
-    """The process's renderers, keyed by build inputs. Unlike the owned interception pool,
-    renderers have no owner to inject them (clients are built per rollout) and must outlive
-    loops and clients, so the shared state lives on the type — and needs no `start`/`stop`:
+    """The process's renderers, keyed by build inputs. Renderers must outlive loops
+    and clients, so the shared state lives on the type — and needs no `start`/`stop`:
     a renderer is pure memory."""
 
     _locks: ClassVar[dict[asyncio.AbstractEventLoop, dict[tuple, asyncio.Lock]]] = {}
@@ -437,8 +436,7 @@ class TrainClient(Client):
     ) -> Response:
         # The renderer tokenizes the typed prompt for training (it needs per-token ids + logprobs
         # back), so it can't forward the raw request — it parses `body` via the dialect and renders
-        # it with a chat template. It leaves `Response.raw` unset; the interception server serializes
-        # its `Response` for the program instead of relaying provider bytes.
+        # it with a chat template.
         if not isinstance(dialect, ChatDialect):
             # The renderer renders a chat template, so it's only validated for chat-completions
             # input; other dialects' semantics (Responses reasoning items, Anthropic thinking) may

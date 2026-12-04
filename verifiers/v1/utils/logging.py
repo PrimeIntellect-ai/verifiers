@@ -145,7 +145,7 @@ def setup_logging(level: str = "INFO", log_file: str | None = None) -> None:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         logger.add(log_file, level=lvl, format=FORMAT)
     library = logging.getLogger(LIBRARY_LOGGER)
-    library.handlers.clear()  # drop the opt-in NullHandler
+    library.handlers.clear()
     library.addHandler(InterceptHandler())
     library.setLevel(lvl)
     library.propagate = False

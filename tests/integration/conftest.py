@@ -245,6 +245,10 @@ async def scripted_model():
     dialect's own encoder when asked. Yields a client config pointing at it."""
     from verifiers.v1.dialects.anthropic import AnthropicDialect
     from verifiers.v1.dialects.chat import ChatDialect
+    from verifiers.v1.dialects.gemini_generate_content import (
+        GeminiGenerateContentDialect,
+    )
+    from verifiers.v1.dialects.gemini_interactions import GeminiInteractionsDialect
     from verifiers.v1.dialects.responses import ResponsesDialect
 
     def responses(model: str) -> dict:
@@ -288,19 +292,65 @@ async def scripted_model():
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
 
+    def gemini(model: str) -> dict:
+        return {
+            "id": "int_scripted",
+            "object": "interaction",
+            "model": model,
+            "status": "completed",
+            "steps": [
+                {"type": "model_output", "content": [{"type": "text", "text": "OK"}]}
+            ],
+            "usage": {
+                "total_input_tokens": 1,
+                "total_output_tokens": 1,
+                "total_tokens": 2,
+            },
+        }
+
+    def gemini_generate_content(model: str) -> dict:
+        return {
+            "responseId": "resp_scripted",
+            "modelVersion": model,
+            "candidates": [
+                {
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": "OK"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 2,
+            },
+        }
+
     routes = [
         ("/chat/completions", ChatDialect(), scripted_chat_reply),
         ("/responses", ResponsesDialect(), responses),
         ("/messages", AnthropicDialect(), anthropic),
+        ("/interactions", GeminiInteractionsDialect(), gemini),
+        (":generateContent", GeminiGenerateContentDialect(), gemini_generate_content),
+        (
+            ":streamGenerateContent",
+            GeminiGenerateContentDialect(),
+            gemini_generate_content,
+        ),
     ]
 
-    def build_reply(path, body):
+    def build_reply(path, body, request=None):
         dialect, build = next(
             (dialect, build)
             for suffix, dialect, build in routes
             if path.endswith(suffix)
         )
-        return dialect, build(str(body.get("model", "scripted")))
+        model = (
+            dialect.request_model(request, body)
+            if request is not None
+            else body.get("model")
+        )
+        return dialect, build(str(model or "scripted"))
 
     async with serve_scripted_model(build_reply) as client:
         yield client
@@ -309,12 +359,19 @@ async def scripted_model():
 @asynccontextmanager
 async def serve_scripted_model(build_reply):
     """Serve deterministic upstream responses using each dialect's stream encoding."""
+    import inspect
     from aiohttp import web
+
+    takes_request = len(inspect.signature(build_reply).parameters) >= 3
 
     async def answer(request: web.Request) -> web.StreamResponse:
         body = await request.json()
-        dialect, raw = build_reply(request.path, body)
-        if not dialect.streaming(body):
+        dialect, raw = (
+            build_reply(request.path, body, request)
+            if takes_request
+            else build_reply(request.path, body)
+        )
+        if not dialect.streaming(body, request.path):
             return web.json_response(raw)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)

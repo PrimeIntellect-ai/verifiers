@@ -209,11 +209,10 @@ class Rollout:
         """`attempt` numbers this run among the trace's retries, from 1 (stamped on
         the trace and the errors it captures). `restore` continues a failed attempt's trace from one of
         its checkpoints: the trace rewinds to it and this run boots its box from the
-        snapshot instead of setting the task up again. `checkpoint` snapshots the box as
-        model turns go upstream (on a runtime and a harness that support it) for a
-        retry to restore, and deletes the ones its `keep` policy drops as newer ones
-        become restorable; the owner of the retries deletes the rest once the run is
-        final — this rollout deletes them only when it aborts."""
+        snapshot instead of setting the task up again. `checkpoint` configures periodic
+        box snapshots for a retry to restore, and deletes the ones its `keep` policy
+        drops as newer ones become restorable; the owner of the retries deletes the
+        rest once the run is final — this rollout deletes them only when it aborts."""
         self._on_score = on_score
         self.task = task
         self.harness = harness
@@ -247,8 +246,7 @@ class Rollout:
         self._restore: Checkpoint | None = None
         self.restored_turns: int | None = None
         """The model turns the restored trace held when this run began (None for a run
-        that did not restore). The next turn is the one the snapshot was taken at, which
-        this run does not snapshot again."""
+        that did not restore)."""
         self.deleted_snapshots: set[str] = set()
         """The snapshots this run deleted."""
         self._pruning = asyncio.Lock()
@@ -342,8 +340,7 @@ class Rollout:
         )
         self._memory = False
         """Whether this run can take memory snapshots: decided at `open`, once the box,
-        its relay and the task's tool servers are known. Its checkpoints at model turns
-        take them when the config asks for them, and its owner's saves always do."""
+        its relay and the task's tool servers are known."""
         self.unsaveable: str | None = "it has not booted its box yet"
         """Why this run takes no memory snapshots, so `save` returns nothing; None when
         it takes them."""

@@ -7,20 +7,41 @@ import httpx
 import openai
 import pytest
 
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
-from verifiers.v1.dialects import AnthropicDialect, ChatDialect, ResponsesDialect
+from verifiers.v1.dialects import (
+    AnthropicDialect,
+    ChatDialect,
+    GeminiGenerateContentDialect,
+    GeminiInteractionsDialect,
+    ResponsesDialect,
+)
 from verifiers.v1.errors import ProviderError
+from verifiers.v1.types import (
+    AssistantMessage,
+    ImageUrlContentPart,
+    ImageUrlSource,
+    SystemMessage,
+    TextContentPart,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 
 SAMPLING = SamplingConfig(temperature=0.3, top_p=0.9, reasoning_effort="low")
 
 
 @pytest.mark.parametrize(
-    "dialect,body,effort",
+    "dialect,body,read",
     [
         (
             ChatDialect(),
             {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "high"},
-            lambda body: body["reasoning_effort"],
+            lambda body: (
+                body["temperature"],
+                body["top_p"],
+                body["reasoning_effort"],
+            ),
         ),
         (
             ResponsesDialect(),
@@ -29,19 +50,67 @@ SAMPLING = SamplingConfig(temperature=0.3, top_p=0.9, reasoning_effort="low")
                 "top_p": 1.0,
                 "reasoning": {"effort": "high", "summary": "detailed"},
             },
-            lambda body: body["reasoning"]["effort"],
+            lambda body: (
+                body["temperature"],
+                body["top_p"],
+                body["reasoning"]["effort"],
+            ),
         ),
         (
             AnthropicDialect(),
             {"temperature": 1.0, "top_p": 1.0, "output_config": {"effort": "high"}},
-            lambda body: body["output_config"]["effort"],
+            lambda body: (
+                body["temperature"],
+                body["top_p"],
+                body["output_config"]["effort"],
+            ),
+        ),
+        (
+            GeminiInteractionsDialect(),
+            {
+                "generation_config": {
+                    "temperature": 1.0,
+                    "top_p": 1.0,
+                    "thinking_level": "high",
+                    "thinking_summaries": "auto",
+                }
+            },
+            lambda body: (
+                body["generation_config"]["temperature"],
+                body["generation_config"]["top_p"],
+                body["generation_config"]["thinking_level"],
+            ),
+        ),
+        (
+            GeminiGenerateContentDialect(),
+            {
+                "generationConfig": {
+                    "temperature": 1.0,
+                    "topP": 1.0,
+                    "thinkingConfig": {
+                        "thinkingLevel": "HIGH",
+                        "includeThoughts": True,
+                    },
+                }
+            },
+            lambda body: (
+                body["generationConfig"]["temperature"],
+                body["generationConfig"]["topP"],
+                body["generationConfig"]["thinkingConfig"]["thinkingLevel"].lower(),
+            ),
         ),
     ],
-    ids=["chat", "responses", "anthropic"],
+    ids=[
+        "chat",
+        "responses",
+        "anthropic",
+        "gemini_interactions",
+        "gemini_generate_content",
+    ],
 )
-def test_apply_overrides_sampling(dialect, body, effort):
+def test_apply_overrides_sampling(dialect, body, read):
     sent = dialect.apply_overrides(body, "m", SAMPLING)
-    assert (sent["temperature"], sent["top_p"], effort(sent)) == (0.3, 0.9, "low")
+    assert read(sent) == (0.3, 0.9, "low")
     parsed = dialect.parse_sampling(sent)
     assert (parsed.temperature, parsed.top_p, parsed.reasoning_effort) == (
         0.3,
@@ -177,3 +246,693 @@ def test_chat_stream_failure_fails_the_turn(failure):
     with pytest.raises(ProviderError, match="provider disconnected") as raised:
         parser.feed(sse(failure))
     assert raised.value.status_code == 502
+
+
+def test_gemini_interactions_request_response_and_stream():
+    """Gemini Interactions parses stateless multi-turn requests (system_instruction,
+    thought/model_output/function_call/function_result steps, multimodal parts, tools),
+    reassembles SSE streams, and reports disjoint prompt/cached/completion/reasoning usage."""
+    dialect = GeminiInteractionsDialect()
+    body = {
+        "model": "gemini-3.8-flash",
+        "store": False,
+        "system_instruction": "Be concise.",
+        "input": [
+            {
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "Inspect this image"},
+                    {"type": "image", "mime_type": "image/png", "data": "AA=="},
+                ],
+            },
+            {
+                "type": "thought",
+                "signature": "sig-1",
+                "summary": [{"type": "text", "text": "Need weather."}],
+            },
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "name": "get_weather",
+                "arguments": {"city": "Paris"},
+                "signature": "sig-2",
+            },
+            {
+                "type": "function_result",
+                "call_id": "fc_1",
+                "name": "get_weather",
+                "result": [{"type": "text", "text": '{"temp": 22}'}],
+            },
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object"},
+            },
+            {
+                "type": "mcp_server",
+                "name": "docs",
+                "url": "https://mcp.example/sse",
+                "headers": {"Authorization": "Bearer secret"},
+            },
+        ],
+    }
+
+    parsed = dialect.parse_request(body)
+    assert parsed.messages == [
+        SystemMessage(content="Be concise."),
+        UserMessage(
+            content=[
+                TextContentPart(text="Inspect this image"),
+                ImageUrlContentPart(
+                    image_url=ImageUrlSource(url="data:image/png;base64,AA==")
+                ),
+            ]
+        ),
+        AssistantMessage(
+            content=None,
+            reasoning_content="Need weather.",
+            tool_calls=[
+                ToolCall(id="fc_1", name="get_weather", arguments='{"city": "Paris"}')
+            ],
+            provider_state=[
+                {
+                    "type": "thought",
+                    "signature": "sig-1",
+                    "summary": [{"type": "text", "text": "Need weather."}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Paris"},
+                    "signature": "sig-2",
+                },
+            ],
+        ),
+        ToolMessage(tool_call_id="fc_1", name="get_weather", content='{"temp": 22}'),
+    ]
+    assert [tool.name for tool in parsed.tools or []] == ["get_weather", "docs"]
+    assert "headers" not in parsed.tools[1].model_dump()
+
+    # Streaming assembly matches non-streaming parse.
+    events = [
+        b'event: interaction.created\ndata: {"event_type":"interaction.created","interaction":{"id":"int_1","model":"gemini-3.8-flash","status":"in_progress","created":"2026-06-09T12:00:00Z"}}\n\n',
+        b'event: step.start\ndata: {"event_type":"step.start","index":0,"step":{"type":"thought"}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Thinking"}}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-1"}}\n\n',
+        b'event: step.stop\ndata: {"event_type":"step.stop","index":0}\n\n',
+        b'event: step.start\ndata: {"event_type":"step.start","index":1,"step":{"type":"function_call","id":"fc_2","name":"get_weather","arguments":{}}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\\"city\\":\\""}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"Boston\\"}"}}\n\n',
+        b'event: step.stop\ndata: {"event_type":"step.stop","index":1}\n\n',
+        b'event: interaction.completed\ndata: {"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","usage":{"total_input_tokens":100,"total_cached_tokens":40,"total_output_tokens":15,"total_thought_tokens":25,"total_tokens":140}}}\n\n',
+    ]
+    assert not dialect.is_terminal_event(events[0])
+    assert dialect.is_terminal_event(events[-1])
+
+    parser = dialect.stream_parser()
+    for chunk in events:
+        parser.feed(chunk)
+    streamed = parser.finish()
+    non_streamed = dialect.parse_response(dialect.validate_response(streamed.raw))
+    assert streamed.model_dump() == non_streamed.model_dump()
+    assert streamed.finish_reason == "tool_calls"
+    assert streamed.message.reasoning_content == "Thinking"
+    assert streamed.message.tool_calls == [
+        ToolCall(id="fc_2", name="get_weather", arguments='{"city": "Boston"}')
+    ]
+    assert streamed.usage is not None
+    assert (
+        streamed.usage.prompt_tokens,
+        streamed.usage.cached_input_tokens,
+        streamed.usage.completion_tokens,
+        streamed.usage.reasoning_tokens,
+    ) == (60, 40, 40, 25)
+
+    # Regression checks: preserve full dict function_result, handle unhashable `type`,
+    # keep interleaved text/media order in SSE, and omit `thinking_level` for `none`.
+    extra_body = {
+        "model": "gemini-3.8-flash",
+        "input": [
+            {
+                "type": "function_result",
+                "call_id": "fc_extra",
+                "name": "tool",
+                "result": {"content": ["a"], "status": "ok", "retry": False},
+            },
+            {
+                "type": "function_result",
+                "call_id": "fc_unhashable",
+                "name": "tool",
+                "result": {"type": ["list", "value"], "ok": True},
+            },
+        ],
+    }
+    extra_parsed = dialect.parse_request(extra_body)
+    assert extra_parsed.messages == [
+        ToolMessage(
+            tool_call_id="fc_extra",
+            name="tool",
+            content='{"content": ["a"], "status": "ok", "retry": false}',
+        ),
+        ToolMessage(
+            tool_call_id="fc_unhashable",
+            name="tool",
+            content='{"type": ["list", "value"], "ok": true}',
+        ),
+    ]
+    _, extra_paths = dialect.mediate_external_capabilities(
+        extra_body, NetworkPolicyConfig(allow=[])
+    )
+    assert extra_paths == []
+
+    interleaved = dialect.stream_parser()
+    for chunk in [
+        b'event: interaction.created\ndata: {"event_type":"interaction.created","interaction":{"id":"int_m","model":"gemini-3.8-flash","status":"in_progress"}}\n\n',
+        b'event: step.start\ndata: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"before "}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"image"}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"image","mime_type":"image/png","data":"AA=="}}\n\n',
+        b'event: step.delta\ndata: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"after"}}\n\n',
+        b'event: step.stop\ndata: {"event_type":"step.stop","index":0}\n\n',
+        b'event: interaction.completed\ndata: {"event_type":"interaction.completed","interaction":{"id":"int_m","status":"completed"}}\n\n',
+    ]:
+        interleaved.feed(chunk)
+    interleaved_resp = interleaved.finish()
+    assert interleaved_resp.raw is not None
+    assert interleaved_resp.raw["steps"][0]["content"] == [
+        {"type": "text", "text": "before image"},
+        {"type": "image", "mime_type": "image/png", "data": "AA=="},
+        {"type": "text", "text": "after"},
+    ]
+
+    no_thinking = dialect.apply_overrides(
+        {"generation_config": {"thinking_level": "high"}},
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="none"),
+    )
+    assert "thinking_level" not in (no_thinking.get("generation_config") or {})
+
+    # Error events fail the stream with the mapped status.
+    failing = dialect.stream_parser()
+    with pytest.raises(ProviderError) as raised:
+        failing.feed(
+            dialect.stream_error(
+                dialect.error_body("slow down", status_code=429), status_code=429
+            )
+        )
+    assert raised.value.status_code == 429
+
+
+def test_gemini_interactions_rewrites_and_mediation():
+    dialect = GeminiInteractionsDialect()
+    body = {
+        "model": "gemini-3.8-flash",
+        "previous_interaction_id": "int_prev",
+        "input": [
+            {
+                "type": "user_input",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "image", "uri": "https://blocked.example/a.png"},
+                ],
+            },
+            {
+                "type": "function_result",
+                "call_id": "fc_1",
+                "name": "fetch",
+                "result": [{"type": "text", "text": "old result"}],
+            },
+        ],
+        "tools": [
+            {"type": "function", "name": "fetch", "parameters": {}},
+            {"type": "google_search"},
+        ],
+        "generation_config": {
+            "tool_choice": {
+                "allowed_tools": {"mode": "any", "tools": ["google_search"]}
+            }
+        },
+    }
+    mediated, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    assert "previous_interaction_id" not in mediated
+    assert [tool["type"] for tool in mediated["tools"]] == ["function"]
+    assert "tool_choice" not in mediated["generation_config"]
+    assert "previous_interaction_id" in paths
+    assert "tools[1].type" in paths
+    assert "input[0].content[1].uri" in paths
+    assert "generation_config.tool_choice" in paths
+
+    # Rewriting user and tool messages patches the native Interactions steps.
+    before = dialect.parse_request(mediated)
+    after = before.model_copy(
+        update={
+            "messages": [
+                UserMessage(content="patched user"),
+                ToolMessage(
+                    tool_call_id="fc_1", name="fetch", content="patched result"
+                ),
+            ]
+        }
+    )
+    dialect.rewrite_request(mediated, before, after)
+    assert dialect.parse_request(mediated).messages == after.messages
+
+    # Response rewrite + stream_events round-trip through the stream parser.
+    raw = {
+        "id": "int_2",
+        "model": "gemini-3.8-flash",
+        "status": "requires_action",
+        "steps": [
+            {"type": "function_call", "id": "fc_1", "name": "fetch", "arguments": {}}
+        ],
+        "usage": {"total_input_tokens": 10, "total_output_tokens": 5},
+    }
+    dialect.rewrite_response(raw, "blocked")
+    parser = dialect.stream_parser()
+    for event in dialect.stream_events(raw):
+        parser.feed(event)
+    rebuilt = parser.finish()
+    assert rebuilt.message == AssistantMessage(content="blocked")
+    assert rebuilt.finish_reason == "stop"
+
+
+def test_gemini_generate_content_request_response_and_stream():
+    """Gemini generateContent parses systemInstruction, contents (text, inlineData,
+    thought + thoughtSignature, functionCall, functionResponse), tools, and SSE chunks,
+    and resolves model/streaming at the URL path while stripping `model` from the body."""
+    dialect = GeminiGenerateContentDialect()
+    assert dialect.streaming(
+        {}, "/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+    )
+    assert not dialect.streaming({}, "/v1beta/models/gemini-3.8-flash:generateContent")
+    assert (
+        dialect.resolve_upstream_path("models/gemini-3.8-flash", streaming=True)
+        == "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+    )
+    assert (
+        dialect.resolve_upstream_path("gemini-3.8-flash", streaming=False)
+        == "/v1beta/models/gemini-3.8-flash:generateContent"
+    )
+    assert (
+        dialect.resolve_upstream_path(
+            "gemini-3.8-flash", route="/v1beta/models/{model:[^:]+}:countTokens"
+        )
+        == "/v1beta/models/gemini-3.8-flash:countTokens"
+    )
+    assert "model" not in dialect.prepare_upstream_body(
+        {"model": "gemini-3.8-flash", "contents": []}
+    )
+
+    body = {
+        "systemInstruction": {"parts": [{"text": "Be brief."}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "Check this"},
+                    {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "Need weather", "thought": True, "thoughtSignature": "s1"},
+                    {
+                        "functionCall": {
+                            "id": "call_1",
+                            "name": "get_weather",
+                            "args": {"city": "Paris"},
+                        },
+                        "thoughtSignature": "s2",
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_1",
+                            "name": "get_weather",
+                            "response": {"output": '{"temp": 22}'},
+                        }
+                    }
+                ],
+            },
+        ],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "get_weather",
+                        "description": "Fetch weather",
+                        "parametersJsonSchema": {"type": "object"},
+                    }
+                ]
+            },
+            {"googleSearch": {}},
+        ],
+    }
+
+    parsed = dialect.parse_request(body)
+    assert parsed.messages == [
+        SystemMessage(content="Be brief."),
+        UserMessage(
+            content=[
+                TextContentPart(text="Check this"),
+                ImageUrlContentPart(
+                    image_url=ImageUrlSource(url="data:image/png;base64,AA==")
+                ),
+            ]
+        ),
+        AssistantMessage(
+            content=None,
+            reasoning_content="Need weather",
+            tool_calls=[
+                ToolCall(id="call_1", name="get_weather", arguments='{"city": "Paris"}')
+            ],
+            provider_state=[
+                {"text": "Need weather", "thought": True, "thoughtSignature": "s1"},
+                {
+                    "functionCall": {
+                        "id": "call_1",
+                        "name": "get_weather",
+                        "args": {"city": "Paris"},
+                    },
+                    "thoughtSignature": "s2",
+                },
+            ],
+        ),
+        ToolMessage(tool_call_id="call_1", name="get_weather", content='{"temp": 22}'),
+    ]
+    assert [tool.name for tool in parsed.tools or []] == [
+        "get_weather",
+        "googleSearch",
+    ]
+
+    # SSE chunks merge adjacent thought/text deltas and preserve functionCall parts.
+    chunks = [
+        sse(
+            {
+                "responseId": "resp_1",
+                "modelVersion": "gemini-3.8-flash",
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "Think ", "thought": True}],
+                        },
+                    }
+                ],
+            }
+        ),
+        sse(
+            {
+                "responseId": "resp_1",
+                "modelVersion": "gemini-3.8-flash",
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": "hard",
+                                    "thought": True,
+                                    "thoughtSignature": "sig-t",
+                                },
+                                {
+                                    "functionCall": {
+                                        "id": "call_2",
+                                        "name": "get_weather",
+                                        "args": {"city": "Boston"},
+                                    }
+                                },
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "cachedContentTokenCount": 30,
+                    "candidatesTokenCount": 15,
+                    "thoughtsTokenCount": 25,
+                    "totalTokenCount": 140,
+                },
+            }
+        ),
+    ]
+    assert not dialect.is_terminal_event(chunks[0])
+    assert dialect.is_terminal_event(chunks[1])
+
+    parser = dialect.stream_parser()
+    for chunk in chunks:
+        parser.feed(chunk)
+    streamed = parser.finish()
+    non_streamed = dialect.parse_response(dialect.validate_response(streamed.raw))
+    assert streamed.model_dump() == non_streamed.model_dump()
+    assert streamed.finish_reason == "tool_calls"
+    assert streamed.message.reasoning_content == "Think hard"
+    assert streamed.message.tool_calls == [
+        ToolCall(id="call_2", name="get_weather", arguments='{"city": "Boston"}')
+    ]
+    assert streamed.usage is not None
+    assert (
+        streamed.usage.prompt_tokens,
+        streamed.usage.cached_input_tokens,
+        streamed.usage.completion_tokens,
+        streamed.usage.reasoning_tokens,
+    ) == (70, 30, 40, 25)
+
+    # Regression checks: explicit functionResponse id consumes its pending call id,
+    # distinct thoughtSignatures stay separate during streaming, prompt-blocked streams
+    # fail instead of committing empty replies, and reasoning_effort="none" omits thinkingLevel.
+    mixed_ids = dialect.parse_request(
+        {
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c1", "name": "f", "args": {}}},
+                        {"functionCall": {"id": "c2", "name": "f", "args": {}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "id": "c1",
+                                "name": "f",
+                                "response": {"output": "r1"},
+                            }
+                        },
+                        {
+                            "functionResponse": {
+                                "name": "f",
+                                "response": {"output": "r2"},
+                            }
+                        },
+                    ],
+                },
+            ]
+        }
+    )
+    assert [m.tool_call_id for m in mixed_ids.messages[1:]] == ["c1", "c2"]
+
+    sig_parser = dialect.stream_parser()
+    for chunk in [
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "A", "thoughtSignature": "sig-a"}],
+                        }
+                    }
+                ]
+            }
+        ),
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "B", "thoughtSignature": "sig-b"}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        ),
+    ]:
+        sig_parser.feed(chunk)
+    sig_resp = sig_parser.finish()
+    assert sig_resp.raw is not None
+    assert sig_resp.raw["candidates"][0]["content"]["parts"] == [
+        {"text": "A", "thoughtSignature": "sig-a"},
+        {"text": "B", "thoughtSignature": "sig-b"},
+    ]
+    assert sig_resp.message.provider_state == [
+        {"thoughtSignature": "sig-a"},
+        {"thoughtSignature": "sig-b"},
+    ]
+
+    blocked_parser = dialect.stream_parser()
+    blocked_parser.feed(sse({"promptFeedback": {"blockReason": "SAFETY"}}))
+    with pytest.raises(ProviderError, match="SAFETY") as blocked_err:
+        blocked_parser.finish()
+    assert blocked_err.value.status_code == 400
+
+    no_thinking = dialect.apply_overrides(
+        {
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingLevel": "HIGH",
+                    "thinkingBudget": 1024,
+                    "includeThoughts": True,
+                }
+            }
+        },
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="none"),
+    )
+    assert no_thinking["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": True
+    }
+    override_budget = dialect.apply_overrides(
+        {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}},
+        "gemini-3.8-flash",
+        SamplingConfig(reasoning_effort="low"),
+        authoritative=False,
+    )
+    assert override_budget["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "LOW"
+    }
+    nested_sampling = dialect.apply_overrides(
+        {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}},
+        "gemini-3.8-flash",
+        SamplingConfig(
+            generationConfig={"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
+        ),
+        authoritative=False,
+    )
+    assert nested_sampling["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "MEDIUM"
+    }
+
+    # Error SSE chunk fails with mapped status.
+    failing = dialect.stream_parser()
+    with pytest.raises(ProviderError) as raised:
+        failing.feed(
+            dialect.stream_error(
+                dialect.error_body("rate limited", status_code=429), status_code=429
+            )
+        )
+    assert raised.value.status_code == 429
+
+
+def test_gemini_generate_content_rewrites_and_mediation():
+    dialect = GeminiGenerateContentDialect()
+    body = {
+        "cachedContent": "cachedContents/abc",
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "hi"},
+                    {
+                        "fileData": {
+                            "mimeType": "image/png",
+                            "fileUri": "https://blocked.example/a.png",
+                        }
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "c1",
+                            "name": "fetch",
+                            "response": {"output": "old"},
+                        }
+                    }
+                ],
+            },
+        ],
+        "tools": [
+            {
+                "functionDeclarations": [{"name": "fetch", "parameters": {}}],
+                "googleSearch": {},
+            },
+            {"urlContext": {}},
+        ],
+        "toolConfig": {
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": ["missing"],
+            }
+        },
+    }
+    mediated, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    assert "cachedContent" not in mediated
+    assert mediated["tools"] == [
+        {"functionDeclarations": [{"name": "fetch", "parameters": {}}]}
+    ]
+    assert "functionCallingConfig" not in mediated["toolConfig"]
+    assert "cachedContent" in paths
+    assert "contents[0].parts[1].fileData.fileUri" in paths
+    assert "tools[0].googleSearch" in paths
+    assert "tools[1].urlContext" in paths
+    assert "toolConfig.functionCallingConfig" in paths
+
+    before = dialect.parse_request(mediated)
+    after = before.model_copy(
+        update={
+            "messages": [
+                UserMessage(content="patched user"),
+                ToolMessage(tool_call_id="c1", name="fetch", content="patched tool"),
+            ]
+        }
+    )
+    dialect.rewrite_request(mediated, before, after)
+    assert dialect.parse_request(mediated).messages == after.messages
+
+    raw = {
+        "responseId": "resp_2",
+        "modelVersion": "gemini-3.8-flash",
+        "candidates": [
+            {
+                "index": 0,
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c1", "name": "fetch", "args": {}}}
+                    ],
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+    }
+    dialect.rewrite_response(raw, "blocked")
+    parser = dialect.stream_parser()
+    for event in dialect.stream_events(raw):
+        parser.feed(event)
+    rebuilt = parser.finish()
+    assert rebuilt.message == AssistantMessage(content="blocked")
+    assert rebuilt.finish_reason == "stop"

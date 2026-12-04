@@ -271,7 +271,6 @@ class Error(BaseModel):
     status_code: int | None = None
     traceback: str | None = None
     attempt: int = 0
-    """The run attempt that captured it: 0 for the first, then one per retry."""
     stage: str | None = None
     """The rollout stage that failed (`setup`, `agent`, `finalize`, `scoring`), when known."""
 
@@ -627,7 +626,6 @@ class Branch(BaseModel):
 
     @property
     def routed_experts(self) -> np.ndarray | None:
-        """uint8 `[tokens, layers, top_k]` routing; partial data returns None."""
         nodes = [n for n in self.nodes if len(n.token_ids)]
         if not nodes or any(n.routed_experts is None for n in nodes):
             return None
@@ -727,8 +725,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     response_rewrites: list[InterceptRecord] = Field(default_factory=list)
     """Response changes made by `@intercept`, in execution order."""
     checkpoints: list[Checkpoint] = Field(default_factory=list)
-    """Snapshots of the run's box, oldest first — one per model turn on a runtime that
-    supports them; a retry restores the newest."""
+    """Snapshots of the run's box, oldest first; a retry restores the newest."""
 
     rewards: dict[str, Reward | None] = Field(default_factory=dict)
     """Named, weighted rewards; `None` means scoring didn't run (e.g. because of a
@@ -1029,7 +1026,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
     @property
     def transcript(self) -> str:
-        """Text transcript of the last branch's messages; tool outputs are omitted."""
+        """Text transcript of the last branch's messages."""
         branches = self.branches
         blocks: list[str] = []
         for message in branches[-1].messages if branches else []:
@@ -1238,6 +1235,6 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
 WireTrace = Trace[WireTaskData, State, WireAgentConfig]
 """Record loader for consumers without the run's packages (e.g. a trainer):
-task fields survive in `task.model_extra`, and the agent config parses loose
+task fields survive in `task.data.model_extra`, and the agent config parses loose
 (`WireAgentConfig` — no harness plugin resolution). A bare `Trace` is the
 strict read: the harness narrows by id, so its package must be importable."""

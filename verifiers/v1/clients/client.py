@@ -167,8 +167,16 @@ class ModelRoute:
 async def _probe(ctx: ModelContext, dialect: Dialect) -> None:
     """Send `ctx`'s model one short request in `dialect`; RouteRejected if the endpoint refuses
     it, or still fails transiently (429, 5xx) after a retry or two, or PROBE_TIMEOUT passes."""
-    message = [{"role": "user", "content": "Reply with OK."}]
-    body = {"input": message} if dialect.name == "responses" else {"messages": message}
+    if dialect.name == "gemini_generate_content":
+        body: dict = {
+            "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]
+        }
+    elif dialect.name == "gemini_interactions":
+        body = {"input": "Reply with OK.", "store": False}
+    elif dialect.name == "responses":
+        body = {"input": [{"role": "user", "content": "Reply with OK."}]}
+    else:
+        body = {"messages": [{"role": "user", "content": "Reply with OK."}]}
     sampling = SamplingConfig(max_tokens=PROBE_TOKENS)
     request = dialect.apply_overrides(body, ctx.model, sampling)
     client = resolve_client(ctx.client)

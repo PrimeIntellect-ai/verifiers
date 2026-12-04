@@ -99,6 +99,25 @@ jobs:
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Check dependencies are stable
+        run: |
+          python3 - <<'PY'
+          import re, sys, tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("pyproject.toml").read_text())
+          deps = list(data["project"].get("dependencies", []))
+          for group in data["project"].get("optional-dependencies", {}).values():
+              deps.extend(group)
+          prerelease = re.compile(r"(\.dev|(?<![a-z])(a|b|rc)[0-9]+)", re.IGNORECASE)
+          bad = [d for d in deps if prerelease.search(d)]
+          if bad:
+              print("Pre-release dependencies are not allowed in stable releases:", file=sys.stderr)
+              for d in bad:
+                  print(f"  - {d}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Install uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
 

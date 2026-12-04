@@ -155,7 +155,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     # Its chat-completions provider drops whitespace-only assistant text on replay. Recheck on bumps:
-    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.5/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
+    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.7/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 

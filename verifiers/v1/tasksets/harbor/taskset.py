@@ -94,9 +94,9 @@ class HarborConfig(TasksetConfig):
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
     """Drop each task's declared agent and verifier timeouts so rollouts use only the
-    run-level `--timeout.*` limits (none by default). Task timeouts are authored
-    against Harbor's runtime and confound model capability with inference speed; set
-    False to apply them anyway."""
+    configured `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task
+    timeouts are authored against Harbor's runtime and confound model capability with inference
+    speed; set False to apply them anyway."""
     timeout_multiplier: float = Field(1.0, gt=0)
     """Scale each task's agent and verifier timeouts. Only applies with
     `ignore_timeouts=False`."""

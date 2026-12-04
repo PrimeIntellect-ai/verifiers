@@ -302,7 +302,6 @@ async def run_chat_loop(
                 else:
                     content = await call_mcp(servers, dispatch, name, tool_args)
             tool_message["content"] = content
-            # Results are rewritten at the model boundary, not here.
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message["content"]))

@@ -176,4 +176,4 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
 WireEpisode = Episode[WireTaskData, State, WireAgentConfig]
 """Record loader for consumers without the run's packages: unknown task fields
-survive in `task.model_extra`, agent configs parse loose (`WireAgentConfig`)."""
+survive in `task.data.model_extra`, agent configs parse loose (`WireAgentConfig`)."""

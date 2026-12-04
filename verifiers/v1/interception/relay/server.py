@@ -10,7 +10,7 @@ relay forwards every request to the configured upstream and swaps the box's bear
 tokens for the upstream's. The upstream can change while the harness runs: the host
 replaces a lost tunnel with a new URL. On SIGHUP the relay re-reads its config, aborts
 every in-flight upstream request and retries each one against the new upstream, as
-long as its client has seen nothing but the status, headers and SSE comments: a model
+long as its client has seen nothing beyond status, headers, and keepalives: a model
 call still waiting for its first event.
 
 While the upstream cannot be reached (a connect fails, a request breaks before its
@@ -69,9 +69,9 @@ EDGE_STATUSES = frozenset({404, 502, 503, 504})
 """Statuses a tunnel edge answers with its own page when it cannot reach the upstream
 ("404 Tunnel Not Found", a bad gateway)."""
 SERVER_HEADER = "x-vf-interception"
-IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 """Header on every response of the interception server, its own 404 for an unknown path
 included. A response with an edge status and without it never reached the server."""
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 BACKOFF_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 10.0
 CONNECT_TIMEOUT_SECONDS = 10.0
@@ -153,7 +153,7 @@ class Config:
         )
 
     def swap(self, name: str, value: str) -> str:
-        if name == "x-api-key":
+        if name in ("x-api-key", "x-goog-api-key"):
             return self.tokens.get(value, value)
         scheme, _, token = value.partition(" ")
         token = token.strip()
@@ -562,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
         headers: dict[str, str] = {}
         for name, value in self.forwarded:
             lower = name.lower()
-            if lower in ("authorization", "x-api-key"):
+            if lower in ("authorization", "x-api-key", "x-goog-api-key"):
                 value = config.swap(lower, value)
             elif lower == RETRY_COUNT_HEADER and self.sent:
                 continue
@@ -681,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
             thread.join()
 
     def stream(self, upstream: Upstream, response: http.client.HTTPResponse) -> bool:
-        """Forward one upstream response; False when a reload aborted it."""
+        """Forward one upstream response; False when retryable before any payload bytes were forwarded."""
         if self.sent_status is None:
             self.start(response)
         elif response.status != self.sent_status:

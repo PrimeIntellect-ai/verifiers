@@ -306,9 +306,7 @@ class RuntimeBackend(ABC):
 
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = False
     """Whether `snapshot` captures the box's memory with its files, so a new box
-    continues the processes of the old one (`restore_config`, `attach`). Rollout
-    checkpointing (`AgentConfig.checkpoint`) takes one at model turns, so a retry
-    continues from there instead of starting over."""
+    continues the processes of the old one (`restore_config`, `attach`)."""
 
     info: BaseRuntimeInfo
 

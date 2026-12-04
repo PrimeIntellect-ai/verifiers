@@ -28,7 +28,7 @@ uv tool install prime
 ## Further reading
 
 - The [docs](docs/) contain short, human-written guides and overviews about the architecture.
-- The [AGENTS.md](AGENTS.md) and [skills](skills/) are for coding agents and go into more details.
+- [AGENTS.md](AGENTS.md) holds the minimal workspace instructions for coding agents.
 
 ## Contributing
 

@@ -2,7 +2,7 @@
 
 A trace announces its own changes (`Trace.notify`, at every phase change and recorded turn).
 `DeltaStreamer` diffs the watched traces against what it has already sent and hands `send` only
-the new part: the header once, then appended nodes / calls / errors, semantic links added to
+the new part: the header once, then appended `LIST_FIELDS`, semantic links added to
 earlier nodes, scalar fields whose value changed, and the `pending` preview (messages of the
 request in flight that no node holds yet). Nodes go without their per-token training arrays.
 `EpisodeAssembly` applies those deltas back into raw trace dicts. The transport is the caller's:

@@ -75,6 +75,16 @@ RUNTIME_FEATURES = {
 # TODO: drop each entry once its fix lands.
 CI_MODEL_GAPS = {
     ("kimi-code", "chat_completions"): "Prime rejects Kimi chat prompt_cache_key",
+    (
+        "kimi-code",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("opencode", "gemini_interactions"): "CI model does not serve Gemini Interactions",
+    (
+        "opencode",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("pi", "gemini_generate_content"): "CI model does not serve Gemini generateContent",
 }
 
 

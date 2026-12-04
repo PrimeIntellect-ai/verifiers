@@ -101,7 +101,14 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "chat_completions": "openai-compatible",
             "responses": "openai-compatible/responses",
             "anthropic_messages": "anthropic-compatible",
+            "gemini_interactions": "google/interactions",
+            "gemini_generate_content": "google",
         }[self.config.dialect]
+        base_url = (
+            endpoint.removesuffix("/v1")
+            if self.config.dialect in ("gemini_interactions", "gemini_generate_content")
+            else endpoint
+        )
         permissions = [
             {"action": "*", "resource": "*", "effect": "allow"},
             *(
@@ -122,7 +129,6 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                 "options": {"provider": "intercept", "model": "model"},
             }
         ]
-        ready_file = None
         if env.mcp:
             plugin_dir = f"{root}/mcp-ready"
             await env.harness.write(f"{plugin_dir}/index.js", MCP_READY)
@@ -157,7 +163,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                 "intercept": {
                     "env": [KEY_VAR],
                     "package": f"@opencode/ai/providers/{package}",
-                    "settings": {"baseURL": endpoint},
+                    "settings": {"baseURL": base_url},
                     "models": {"model": {"modelID": ctx.model}},
                 }
             },
