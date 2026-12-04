@@ -3,11 +3,22 @@
 import json
 import re
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
+import verifiers.v1 as vf
+from verifiers.v1.clients import EvalClientConfig, ModelContext
+from verifiers.v1.configs.runtime import DockerConfig
+from verifiers.v1.harnesses.bash.harness import (
+    SEARCH_PROMPT,
+    SERPER_URL,
+    BashHarness,
+    BashHarnessConfig,
+)
 from verifiers.v1.harnesses.utils.remote import NativeRemoteTools
-from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.runtimes import ProgramResult, SubprocessConfig, provision_runtime
 from verifiers.v1.types import ToolCall
 
 
@@ -190,3 +201,153 @@ async def test_opencode_disabled_permission_aliases():
         assert "is disabled" in str(write_res.content)
         assert "is disabled" in str(patch_res.content)
         assert "is disabled" not in str(read_res.content)
+
+
+async def test_bash_search_requires_key_and_honors_empty_mask(monkeypatch):
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    async with provision_runtime(SubprocessConfig(), name="test-bash-key") as runtime:
+        harness = BashHarness(BashHarnessConfig(search=True))
+        with pytest.raises(ValueError, match="SERPER_API_KEY"):
+            await harness.remote_tools(runtime, vf.TaskData(idx=0, prompt="hi"))
+
+        # Explicit empty string in harness env masks a non-empty host key.
+        monkeypatch.setenv("SERPER_API_KEY", "host-secret")
+        masked = BashHarness(BashHarnessConfig(search=True, env={"SERPER_API_KEY": ""}))
+        with pytest.raises(ValueError, match="SERPER_API_KEY"):
+            await masked.remote_tools(runtime, vf.TaskData(idx=0, prompt="hi"))
+
+
+async def test_bash_search_runs_on_host_filters_blocklist_and_keeps_key_off_sandbox(
+    monkeypatch,
+):
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "organic": [
+                    {
+                        "title": "Blocked Root",
+                        "link": "https://blocked.example/page",
+                        "snippet": "should be filtered",
+                    },
+                    {
+                        "title": "Blocked Subdomain",
+                        "link": "https://sub.blocked.example/page",
+                        "snippet": "subdomain should be filtered",
+                    },
+                    {
+                        "title": "Malformed",
+                        "link": "not-a-url",
+                        "snippet": "skipped",
+                    },
+                    {
+                        "title": "Allowed One",
+                        "link": "https://docs.python.org/3/",
+                        "snippet": "Python docs",
+                    },
+                    {
+                        "title": "Allowed Two",
+                        "link": "https://example.org/info",
+                        "snippet": "Extra result",
+                    },
+                ]
+            },
+            request=request,
+        )
+
+    workspace = SimpleNamespace(
+        config=DockerConfig(block=["blocked.example"]),
+    )
+    harness = BashHarness(
+        BashHarnessConfig(
+            search=True, env={"SERPER_API_KEY": "secret-serper", "KEEP": "1"}
+        )
+    )
+    tools = await harness.remote_tools(workspace, vf.TaskData(idx=0, prompt="hi"))  # type: ignore[arg-type]
+    tools._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        assert "search" in tools.native_tools
+        assert "secret-serper" not in repr(tools)
+        res = await tools(call("search", {"query": "python docs", "num_results": 1}))
+        assert len(requests) == 1
+        assert str(requests[0].url) == SERPER_URL
+        assert requests[0].headers["x-api-key"] == "secret-serper"
+        assert json.loads(requests[0].content) == {"q": "python docs"}
+        assert "Allowed One" in str(res.content)
+        assert "https://docs.python.org/3/" in str(res.content)
+        assert "Blocked" not in str(res.content)
+        assert "Malformed" not in str(res.content)
+        assert "Allowed Two" not in str(res.content)
+
+        # Non-int / bool num_results fall back cleanly instead of crashing.
+        res_bad_num = await tools(
+            call("search", {"query": "python docs", "num_results": "ten"})
+        )
+        assert "Allowed One" in str(res_bad_num.content)
+        assert "Allowed Two" in str(res_bad_num.content)
+    finally:
+        await tools.aclose()
+
+    # Neither setup nor launch leaks SERPER_API_KEY into the harness sandbox env or argv.
+    recorded_envs: list[dict[str, str]] = []
+    recorded_argvs: list[list[str]] = []
+    written_files: dict[str, bytes] = {}
+
+    class FakeRuntime:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(type="docker", workdir="/app")
+            self.info = SimpleNamespace(type="docker", workdir="/app", id="r1")
+            self.env: dict[str, str] = {}
+            self.user = None
+
+        temp_path = vf.Runtime.temp_path
+
+        async def prepare_uv_script(self, script, env=None, *, activate=True):
+            recorded_envs.append(dict(env or {}))
+            return ["python", "/scripts/chat.py"]
+
+        async def write(self, path: str, data: bytes) -> None:
+            written_files[path] = data
+
+        async def run(self, argv, env, *, program=None):
+            recorded_argvs.append(list(argv))
+            recorded_envs.append(dict(env))
+            return ProgramResult(exit_code=0, stdout="", stderr="")
+
+    fake_harness_rt = FakeRuntime()
+    await harness.setup(fake_harness_rt)  # type: ignore[arg-type]
+    exec_env = vf.ExecutionEnv(
+        harness=fake_harness_rt,  # type: ignore[arg-type]
+        workspace=workspace,  # type: ignore[arg-type]
+        bridge=SimpleNamespace(runtime=workspace),  # type: ignore[arg-type]
+        gate_url="http://127.0.0.1:1/tool",
+    )
+    data = vf.TaskData(idx=0, prompt="hi")
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+    await harness.launch(ctx, trace, exec_env, "http://127.0.0.1:1/v1", "s", data)
+
+    assert any("--search" in argv for argv in recorded_argvs)
+    assert all("secret-serper" not in arg for argv in recorded_argvs for arg in argv)
+    assert all("SERPER_API_KEY" not in env for env in recorded_envs)
+    assert any(env.get("KEEP") == "1" for env in recorded_envs)
+    assert any(SEARCH_PROMPT.encode() in content for content in written_files.values())
+
+
+async def test_bash_search_disabled_by_default():
+    async with provision_runtime(SubprocessConfig(), name="test-bash-nosearch") as rt:
+        harness = BashHarness(BashHarnessConfig())
+        tools = await harness.remote_tools(rt, vf.TaskData(idx=0, prompt="hi"))
+        try:
+            assert "search" not in tools.native_tools
+            res = await tools(call("search", {"query": "test"}))
+            assert "no remote implementation for tool 'search'" in str(res.content)
+        finally:
+            await tools.aclose()
