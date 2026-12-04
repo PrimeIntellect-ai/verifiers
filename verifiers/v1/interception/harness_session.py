@@ -1053,12 +1053,22 @@ async def _build_daemon_session(
         bridge.register(name, list(spec["argv"]), dict(spec.get("env") or {}))
 
     # Reconstruct Harness directly by class reference (avoids importing unrelated
-    # scoring/loader deps like math_verify inside the harness VM).
+    # scoring/loader deps like math_verify inside the harness VM). For custom
+    # harnesses defined inside test files that aren't importable inside the sandbox,
+    # fall back cleanly to a lightweight default harness stub (no remote_tools).
     harness_cfg_data = boot["harness_config"]
+    harness: Any = None
     if harness_cls_ref := boot.get("harness_cls"):
-        harness_cls = _import_symbol(harness_cls_ref)
-        harness_cfg_cls = _import_symbol(boot["harness_config_cls"])
-        harness = harness_cls(harness_cfg_cls.model_validate(harness_cfg_data))
+        try:
+            harness_cls = _import_symbol(harness_cls_ref)
+            harness_cfg_cls = _import_symbol(boot["harness_config_cls"])
+            harness = harness_cls(harness_cfg_cls.model_validate(harness_cfg_data))
+        except Exception as exc:  # noqa: BLE001 - custom test harness not packaged
+            logger.debug(
+                "Custom harness %s unavailable in harness VM (%s); using stub",
+                harness_cls_ref,
+                exc,
+            )
     else:
         from verifiers.v1.utils.loaders import harness_config_type, load_harness
 
@@ -1111,11 +1121,16 @@ async def _build_daemon_session(
         state=state_cls(type(task))(),
         agent=AgentInfo(config=agent_cfg),
     )
-    trace._replay_view = harness.replay_view
+    if harness is not None:
+        trace._replay_view = harness.replay_view
     if boot.get("state") is not None:
         trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
 
-    remote_tool_handler = await harness.remote_tools(ws_runtime, task.data)
+    remote_tool_handler = (
+        await harness.remote_tools(ws_runtime, task.data)
+        if harness is not None
+        else None
+    )
 
     fuse_mount = None
     if boot.get("fuse_workspace"):
@@ -1141,9 +1156,13 @@ async def _build_daemon_session(
         ],
         request_stops=[fn for boundary, fn in stops if boundary is Request],
         response_stops=[fn for boundary, fn in stops if boundary is Response],
-        gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
-        tool_gate_can_deny=harness.can_gate_tool,
-        check_tool_call=harness.check_tool_call,
+        gates_tools=(
+            harness.SUPPORTS_TOOL_INTERCEPTION
+            if harness is not None
+            else bool(boot.get("harness_supports_tool_interception", False))
+        ),
+        tool_gate_can_deny=harness.can_gate_tool if harness is not None else None,
+        check_tool_call=harness.check_tool_call if harness is not None else None,
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
     )

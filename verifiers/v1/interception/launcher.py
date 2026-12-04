@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from verifiers.v1.errors import RelayError
-from verifiers.v1.mcp.launch import install_in_runtime
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
@@ -84,27 +83,98 @@ def _verifiers_source_archive() -> tuple[str, bytes]:
     return hasher.hexdigest()[:16], buf.getvalue()
 
 
+def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None:
+    """Pack loose non-`verifiers` Python modules (e.g. test fixtures or standalone
+    scripts without their own `pyproject.toml`) into a small overlay tarball."""
+    import sys
+
+    files: dict[str, bytes] = {}
+    for cls in classes:
+        mod_name = cls.__module__
+        if (
+            mod_name == "builtins"
+            or mod_name == "verifiers"
+            or mod_name.startswith("verifiers.")
+        ):
+            continue
+        mod = sys.modules.get(mod_name)
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        p = Path(mod_file).resolve()
+        if not p.is_file():
+            continue
+        top = mod_name.split(".")[0]
+        top_mod = sys.modules.get(top)
+        top_file = getattr(top_mod, "__file__", None)
+        if top_file and Path(top_file).name == "__init__.py":
+            pkg_dir = Path(top_file).resolve().parent
+            for item in sorted(pkg_dir.rglob("*.py")):
+                if "__pycache__" in item.parts:
+                    continue
+                rel = item.relative_to(pkg_dir.parent).as_posix()
+                files[rel] = item.read_bytes()
+        else:
+            files[f"{mod_name.replace('.', '/')}.py"] = p.read_bytes()
+    if not files:
+        return None
+    buf = io.BytesIO()
+    hasher = hashlib.sha256()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
+        for rel, data in sorted(files.items()):
+            hasher.update(rel.encode())
+            hasher.update(data)
+            info = tarfile.TarInfo(rel)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+    return hasher.hexdigest()[:16], buf.getvalue()
+
+
 async def _ensure_session_runtime(
     runtime: Runtime,
     *,
     task_cls: type | None,
+    harness_cls: type | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Prepare Python + `verifiers` (and optional task package) inside the harness VM.
+    """Prepare Python + `verifiers` (and optional task/harness modules) inside the harness VM.
 
-    Fast path (when `task_cls is None`): uploads only the ~550 KB `verifiers` source
-    overlay and reuses the harness image's pre-baked system Python dependencies, falling
-    back to installing missing lightweight deps into `/var/tmp/vf-session-venv` if the
-    base image hasn't been rebuilt yet.
+    Fast path: uploads only the ~550 KB `verifiers` source overlay (plus any loose
+    non-packaged task/harness module files) and reuses the harness image's pre-baked
+    system Python dependencies. When a packaged third-party task with hooks needs its
+    own dependencies installed, falls back to `install_in_runtime`.
     """
     if runtime.type == "subprocess":
         import sys
 
         return sys.executable, {}
+
+    extra_classes = tuple(c for c in (task_cls, harness_cls) if c is not None)
+    extra_overlay = _extra_module_archive(extra_classes)
+
+    # Check if task_cls lives in its own installable package (with a pyproject.toml
+    # different from the verifiers repo root). If so, install its deps via uv; if it
+    # is a loose module (like integration fixtures), ship it via PYTHONPATH overlay!
     if task_cls is not None:
-        python = await install_in_runtime(
-            task_cls, runtime, label="harness session server"
-        )
-        return python, {}
+        from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
+        from verifiers.v1.mcp.server import ServerBase
+
+        try:
+            task_pkg = _package_dir(task_cls)
+            vf_pkg = _package_dir(ServerBase)
+        except Exception:  # noqa: BLE001 - loose module, ship via overlay
+            task_pkg = vf_pkg = ""
+        if task_pkg and task_pkg != vf_pkg:
+            python = await install_in_runtime(
+                task_cls, runtime, label="harness session server"
+            )
+            env: dict[str, str] = {}
+            if extra_overlay is not None:
+                edigest, earchive = extra_overlay
+                edir = f"/var/tmp/vf-extra-{edigest}"
+                await _stage_overlay(runtime, edir, earchive)
+                env["PYTHONPATH"] = edir
+            return python, env
 
     digest, archive = _verifiers_source_archive()
     overlay_dir = f"/var/tmp/vf-src-{digest}"
@@ -135,24 +205,14 @@ async def _ensure_session_runtime(
     )
 
     if not has_overlay:
-        archive_path = f"/tmp/vf-src-{digest}.tar.gz"
-        await runtime.write(archive_path, archive)
-        extract = await runtime.run(
-            [
-                "sh",
-                "-c",
-                (
-                    f"set -e; mkdir -p {shlex.quote(overlay_dir)}; "
-                    f"tar -xzf {shlex.quote(archive_path)} -C {shlex.quote(overlay_dir)}; "
-                    f"rm -f {shlex.quote(archive_path)}; touch {shlex.quote(marker)}"
-                ),
-            ],
-            {},
-        )
-        if extract.exit_code != 0:
-            raise RelayError(
-                f"failed to stage verifiers overlay: {clip(extract.stderr or extract.stdout)}"
-            )
+        await _stage_overlay(runtime, overlay_dir, archive)
+
+    pythonpath = [overlay_dir]
+    if extra_overlay is not None:
+        edigest, earchive = extra_overlay
+        edir = f"/var/tmp/vf-extra-{edigest}"
+        await _stage_overlay(runtime, edir, earchive)
+        pythonpath.append(edir)
 
     if python_bin is None:
         # Fallback when running on an older harness base image without session deps baked in.
@@ -174,7 +234,32 @@ async def _ensure_session_runtime(
             )
         python_bin = venv_py
 
-    return python_bin, {"PYTHONPATH": overlay_dir}
+    return python_bin, {"PYTHONPATH": ":".join(pythonpath)}
+
+
+async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> None:
+    marker = f"{target_dir}/.ready"
+    check = await runtime.run(["test", "-f", marker], {})
+    if check.exit_code == 0:
+        return
+    archive_path = f"/tmp/vf-ovl-{uuid.uuid4().hex[:12]}.tar.gz"
+    await runtime.write(archive_path, archive)
+    extract = await runtime.run(
+        [
+            "sh",
+            "-c",
+            (
+                f"set -e; mkdir -p {shlex.quote(target_dir)}; "
+                f"tar -xzf {shlex.quote(archive_path)} -C {shlex.quote(target_dir)}; "
+                f"rm -f {shlex.quote(archive_path)}; touch {shlex.quote(marker)}"
+            ),
+        ],
+        {},
+    )
+    if extract.exit_code != 0:
+        raise RelayError(
+            f"failed to stage overlay {target_dir}: {clip(extract.stderr or extract.stdout)}"
+        )
 
 
 # Tiny stdlib helper run inside the harness VM to speak JSON over the Unix control socket.
@@ -267,9 +352,11 @@ class HarnessSessionHandle:
     ) -> str:
         """Install runtime deps if needed, launch the daemon, and return its 127.0.0.1 URL."""
         needs_task_pkg = _task_needs_packaging(session)
+        harness_is_custom = not type(harness).__module__.startswith("verifiers.")
         self._python, extra_env = await _ensure_session_runtime(
             self.runtime,
             task_cls=type(task) if needs_task_pkg else None,
+            harness_cls=type(harness) if harness_is_custom else None,
         )
 
         boot: dict[str, Any] = {
@@ -293,6 +380,9 @@ class HarnessSessionHandle:
             "harness_cls": _symbol_ref(type(harness)),
             "harness_config_cls": _symbol_ref(type(harness.config)),
             "harness_config": harness.config.model_dump(mode="json"),
+            "harness_supports_tool_interception": bool(
+                harness.SUPPORTS_TOOL_INTERCEPTION
+            ),
             "task_data": task.data.model_dump(mode="json"),
             "route": {
                 "model": session.ctx.model,
