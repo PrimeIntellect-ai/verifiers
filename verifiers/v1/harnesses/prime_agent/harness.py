@@ -12,13 +12,12 @@ from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_desti
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
     download_and_extract_tar_gz,
-    ensure_installed,
     install_python_worker_bundle,
+    require_prebaked,
 )
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import _ENSURE_UV
 from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -86,53 +85,6 @@ _mcp.search_tools = lambda query, connection_id=None, limit=20: rlm.host_request
 )
 _repl.main()
 """
-
-
-INSTALL = (
-    "set -e\n"
-    + _ENSURE_UV
-    + r"""
-prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
-rm -f "$prefix/.ready"
-if [ ! -x "$prefix/bin/prime-agent" ]; then
-    case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;;
-        Darwin-x86_64) platform=darwin-x64; sha=81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76 ;;
-        Darwin-arm64) platform=darwin-arm64; sha=704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64 ;;
-        *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
-    esac
-    release_url="$AGENT_PRIME_AGENT_GITHUB_RELEASE_URL/v$PRIME_AGENT_RELEASE_VERSION"
-    tarball="prime-agent-$PRIME_AGENT_RELEASE_VERSION-$platform.tar.gz"
-    download_dir="$(mktemp -d "$AGENT_PRIME_AGENT_DIR/install.XXXXXX")"
-    trap 'rm -rf "$download_dir"' EXIT
-    mkdir "$download_dir/bin"
-    $(command -v python3 || command -v python) -c '
-import hashlib, io, sys, tarfile, urllib.request
-req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "verifiers"})
-data = urllib.request.urlopen(req, timeout=60).read()
-assert hashlib.sha256(data).hexdigest() == sys.argv[2], "prime-agent checksum mismatch"
-with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-    tf.extractall(sys.argv[3])
-' "$release_url/$tarball" "$sha" "$download_dir/bin"
-    [ "$("$download_dir/bin/prime-agent" --version)" = "$PRIME_AGENT_RELEASE_VERSION" ]
-    mkdir -p "$prefix"
-    mv "$download_dir/bin" "$prefix/bin"
-fi
-# Let the released binary validate the kernel cache and prepare its Python runtime.
-# Set HOME inside the shared install dir so uv's managed Python (when bootstrap clears
-# UV_PYTHON_INSTALL_DIR) lands under $AGENT_PRIME_AGENT_DIR instead of /root (0700).
-HOME="$AGENT_PRIME_AGENT_DIR/home" "$prefix/bin/prime-agent" --prime-agent-bootstrap
-# Bootstrap installs only the runtime; sessions also import the bundled Python skills.
-set --
-for pyproject in "$prefix/bin/skills/"*/pyproject.toml; do
-    set -- "$@" --editable "${pyproject%/pyproject.toml}"
-done
-uv pip install --python "$PRIME_AGENT_KERNEL_VENV/bin/python" "$@"
-chmod -R a+rX "$AGENT_PRIME_AGENT_DIR"
-touch "$prefix/.ready"
-"""
-)
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
@@ -267,33 +219,19 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         )
 
     async def setup(self, runtime: Runtime) -> None:
-        await self._install(runtime, self.config.resolved_env)
-        await super().setup(runtime)
-
-    async def _install(self, runtime: Runtime, env: dict[str, str]) -> None:
-        logger.debug("Ensuring prime-agent %s is installed", self.config.commit)
+        logger.debug("Verifying prime-agent %s is pre-installed", self.config.commit)
         ready = f"{PRIME_AGENT_DIR}/{self.config.commit}/.ready"
-        await ensure_installed(
+        await require_prebaked(
             runtime,
-            directory=PRIME_AGENT_DIR,
-            # A finished install skips the script: its skills install resolves against
-            # the package index on every run, which a runtime reused after its network
-            # is restricted can no longer reach.
-            ready=(
-                f"[ -f {ready} ] && [ -x {self._bin()} ] "
-                f"&& [ -x {self._kernel_venv()}/bin/python ]"
+            check=(
+                f"[ -f {shlex.quote(ready)} ] && "
+                f"[ -x {shlex.quote(self._bin())} ] && "
+                f"[ -x {shlex.quote(f'{self._kernel_venv()}/bin/python')} ]"
             ),
-            install=INSTALL,
-            env={
-                **env,
-                "AGENT_PRIME_AGENT_DIR": PRIME_AGENT_DIR,
-                "AGENT_PRIME_AGENT_GITHUB_RELEASE_URL": GITHUB_RELEASE_URL,
-                "PRIME_AGENT_COMMIT": self.config.commit,
-                "PRIME_AGENT_RELEASE_VERSION": PRIME_AGENT_VERSION,
-                "PRIME_AGENT_KERNEL_VENV": self._kernel_venv(),
-            },
-            label="prime-agent",
+            label="Prime Agent",
+            version=self.config.commit,
         )
+        await super().setup(runtime)
 
     async def prepare_acp(
         self,

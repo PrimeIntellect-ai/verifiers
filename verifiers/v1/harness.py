@@ -70,9 +70,6 @@ class RemoteToolHandler(Checkpointable, Protocol):
     @property
     def native_tools(self) -> frozenset[str] | None: ...
 
-    @property
-    def defer_until_gate(self) -> bool: ...
-
     async def __call__(self, call: ToolCall) -> ToolMessage: ...
 
 
@@ -102,19 +99,13 @@ class Harness(ABC, Generic[ConfigT]):
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
     EXECUTES_CODE: ClassVar[bool] = True
-    """Whether the program hands the model workspace execution — true for every
-    real harness; the tool-less chat loops (`null`) override to False. Read where
-    model-directed execution changes the rules: the subprocess-on-host warning,
-    the judge env's sandbox requirement."""
+    """Whether the program hands the model workspace execution and therefore requires
+    a container runtime — true for every real harness; tool-less chat loops (`null`)
+    override to False."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring
     `skills` on a harness without support is rejected up front."""
-    NEEDS_CONTAINER: ClassVar[bool] = True
-    """Whether the program must run in a container runtime: True for every harness
-    that drives a third-party program — on the host (`subprocess`) it leaks host
-    state (auth, config, processes). Only the minimal in-house loops (`bash`,
-    `null`) override to False."""
 
     SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
     """Whether a box restored from a memory snapshot continues this harness: its
@@ -150,8 +141,6 @@ class Harness(ABC, Generic[ConfigT]):
 
     def harness_image(self, runtime_type: str = "prime") -> str:
         """Prepared container image for this harness's dedicated sandbox."""
-        if self.config.image is not None:
-            return self.config.image
         prefix = (
             DOCKER_HARNESS_IMAGE_PREFIX
             if runtime_type == "docker"
@@ -221,7 +210,7 @@ class Harness(ABC, Generic[ConfigT]):
             WorkspaceShellTools,
         )
 
-        key = (self.HARNESS_TARGET or "").replace("-", "_")
+        key = (self.HARNESS_TARGET or self.config.id or "").replace("-", "_")
         if key in _SHELL_SPECS:
             return WorkspaceShellTools(
                 runtime, key, tuple(self.config.disabled_tools or ())

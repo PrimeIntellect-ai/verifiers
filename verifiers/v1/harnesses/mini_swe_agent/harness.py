@@ -44,7 +44,7 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             runtime,
             "mini_swe_agent",
             native_tools=frozenset({"bash"}),
-            defer_until_gate=True,
+            timeout=float(ceil(self.config.tool_timeout)),
         )
 
     async def setup(self, runtime: Runtime) -> None:
@@ -109,7 +109,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "MSWEA_SILENT_STARTUP": "true",
             "VF_REMOTE_TOOL_URL": env.gate_url,
             "VF_REMOTE_TOOL_SECRET": secret,
-            "VF_EXECUTION_CWD": env.workspace.info.workdir,
         }
         program = await env.harness.prepare_uv_script(source, self.config.resolved_env)
         return await env.harness.run(

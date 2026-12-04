@@ -21,7 +21,6 @@ from urllib.parse import urlsplit
 
 from prime_sandboxes.models import validate_egress_lists
 
-from verifiers.v1.configs.deployment import HARNESS_IMAGE, HARNESS_IMAGE_PREFIX
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.base import (
@@ -77,8 +76,6 @@ _PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
 """Domain of the public URLs `https://<port>-<sandbox-id>.<domain>` that a LAN network's
 `internet` rule publishes ports at."""
 _EXPOSE_TAG = "vf-exposed"
-_MISSING_HARNESS_IMAGES: set[str] = set()
-"""Per-harness Prime images the platform reported as missing; skip straight to `HARNESS_IMAGE`."""
 
 
 BASE_LABELS: list[str] = []
@@ -550,200 +547,20 @@ async def _collect_tail(stream: AsyncIterator[bytes], tail: bytearray) -> None:
         del tail[:-_OUTPUT_TAIL_BYTES]
 
 
-async def _prime_open_run(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    runtime: Runtime,
-    argv: list[str],
-    env: dict[str, str],
-    *,
-    label: str = "prime",
-) -> Any:
-    assert sandbox_id is not None
-    await backend._awake.wait()
-    try:
-        # Command sessions survive task cleanup of shared scratch directories.
-        # Close stdin explicitly: the live-process API keeps it open by default.
-        return await client.open_process(
-            sandbox_id,
-            "exec " + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-            working_dir=backend.config.workdir,
-            env=runtime.process_env(env),
-            user=runtime.user,
-        )
-    except Exception as e:
-        raise SandboxError(f"{label} exec failed: {e}") from e
+async def _ensure_volumes(client: Any, backends: list[PrimeBackend]) -> None:
+    """Create any declared volumes up front (deduplicated; 409 means already created)."""
+    from prime_sandboxes import APIError
 
-
-async def _prime_exec(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    runtime: Runtime,
-    argv: list[str],
-    env: dict[str, str],
-    *,
-    label: str = "prime",
-) -> RuntimeProcess:
-    assert sandbox_id is not None
-    await backend._awake.wait()
-    try:
-        process = await client.open_process(
-            sandbox_id,
-            shlex.join(argv),
-            working_dir=backend.config.workdir,
-            env=runtime.process_env(env),
-            user=runtime.user,
-        )
-    except Exception as e:
-        raise SandboxError(f"{label} streaming process failed to start: {e}") from e
-    return PrimeProcess(process, backend)
-
-
-async def _prime_attach_exec(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    state: dict[str, Any],
-    *,
-    label: str = "prime",
-) -> RuntimeProcess:
-    assert sandbox_id is not None
-    session_uuid = state["session_uuid"]
-    after_sequence = int(state.get("after_sequence", 0))
-    exit_code = state.get("exit_code")
-    proc = None
-    if exit_code is None:
-        await backend._awake.wait()
+    for name in dict.fromkeys(
+        m.name for b in backends for m in b.config.mounts.values()
+    ):
         try:
-            proc = await _attach_process_at(
-                client, sandbox_id, session_uuid, after_sequence=after_sequence
-            )
-        except Exception as e:
-            raise SandboxError(f"{label} streaming attach failed: {e}") from e
-    return PrimeProcess(
-        proc,
-        backend,
-        session_uuid=session_uuid,
-        after_sequence=after_sequence,
-        pending_stdout=list(state.get("pending_stdout") or ()),
-        pending_stderr=list(state.get("pending_stderr") or ()),
-        exit_code=int(exit_code) if exit_code is not None else None,
-    )
-
-
-async def _prime_run_background(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    runtime: Runtime,
-    argv: list[str],
-    env: dict[str, str],
-    log: str,
-    *,
-    label: str = "prime",
-) -> None:
-    assert sandbox_id is not None
-    await backend._awake.wait()
-    command = f"exec {shlex.join(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
-    try:
-        await client.start_background_job(
-            sandbox_id,
-            command,
-            working_dir=backend.config.workdir,
-            env=runtime.process_env(env),
-            user=runtime.user,
-        )
-    except Exception as e:
-        raise SandboxError(f"{label} background launch failed: {e}") from e
-
-
-async def _prime_read(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    runtime: Runtime,
-    path: str,
-    max_bytes: int | None = None,
-) -> bytes:
-    assert sandbox_id is not None
-    await backend._awake.wait()
-    # The file API acts as the default user; a user view reads through exec.
-    if max_bytes is not None or runtime.user is not None:
-        reader = "cat" if max_bytes is None else f"head -c {max_bytes}"
-        try:
-            # Stream binary output and bound the source read and host buffer independently.
-            process = await client.open_process(
-                sandbox_id,
-                f"{reader} -- {shlex.quote(path)}",
-                working_dir=backend.config.workdir,
-                env=runtime.process_env({}),
-                user=runtime.user,
-            )
-            async with contextlib.aclosing(process):
-                with io.BytesIO() as data:
-                    async for chunk in process.stdout:
-                        if (
-                            max_bytes is not None
-                            and data.tell() + len(chunk) > max_bytes
-                        ):
-                            raise SandboxError("read stream exceeded its byte limit")
-                        data.write(chunk)
-                    stderr = b""
-                    async for chunk in process.stderr:
-                        stderr = (stderr + chunk)[-500:]
-                    if await process.wait():
-                        raise SandboxError(stderr.decode(errors="replace").strip())
-                    return data.getvalue()
-        except Exception as exc:
-            raise SandboxError(f"read {path!r}: {exc}") from exc
-    # The temporary file is removed on every exit, and its byte read stays off the event loop.
-    workdir = backend.config.workdir
-    target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
-    try:
-        with tempfile.TemporaryDirectory() as directory:
-            download = Path(directory) / "download"
-            await client.download_file(sandbox_id, target, str(download))
-            return await asyncio.to_thread(download.read_bytes)
-    except Exception as e:
-        raise SandboxError(f"read {path!r}: {e}") from e
-
-
-async def _prime_write(
-    backend: Any,
-    client: Any,
-    sandbox_id: str | None,
-    runtime: Runtime,
-    path: str,
-    data: bytes,
-) -> None:
-    assert sandbox_id is not None
-    await backend._awake.wait()
-    # The gateway creates missing parents and uploads binary data without command-line
-    # limits. Resolve relative paths here because uploads do not use this runtime's workdir.
-    workdir = backend.config.workdir
-    target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
-    if runtime.user is None:
-        try:
-            await client.upload_bytes(
-                sandbox_id, target, data, filename=PurePosixPath(target).name
-            )
-        except Exception as e:
-            raise SandboxError(f"write {path!r}: {e}") from e
-        return
-    # Uploads act as the default user: stage the bytes, then copy them in as the user.
-    root = runtime.with_user(None)
-    staged = f"/tmp/runtime-write-{uuid.uuid4().hex}"
-    try:
-        await root.write(staged, data)
-        await root.run(["chmod", "644", staged], {})
-        copy = 'mkdir -p "$(dirname "$1")" && cat -- "$2" > "$1"'
-        result = await runtime.run(["sh", "-c", copy, "sh", target, staged], {})
-    finally:
-        await root.run(["rm", "-f", staged], {})
-    if result.exit_code != 0:
-        raise SandboxError(f"write {path!r}: {result.stderr.strip()[-500:]}")
+            await client.volumes.create(name)
+        except APIError as error:
+            # Create returns 409 when this scoped name already exists,
+            # including when another runtime creates it concurrently.
+            if not str(error).startswith("HTTP 409:"):
+                raise
 
 
 class PrimeBackend(RuntimeBackend):
@@ -825,13 +642,8 @@ class PrimeBackend(RuntimeBackend):
         elif self.config.checkpoint:
             source = {"checkpoint_id": self.config.checkpoint}
         else:
-            image = self.config.image
-            if image in _MISSING_HARNESS_IMAGES:
-                image = HARNESS_IMAGE
-                self.config = self.config.model_copy(update={"image": image})
-                self.info.image = image
             source = {
-                "docker_image": image,
+                "docker_image": self.config.image,
                 "disk_size_gb": self.config.disk,
             }
         if self.lan is not None:
@@ -897,26 +709,13 @@ class PrimeBackend(RuntimeBackend):
     @classmethod
     async def start_gang(cls, backends: list[PrimeBackend]) -> None:
         """Boot `backends` together on one physical Prime node via `create_gang`."""
-        from prime_sandboxes import APIError
-
         started = time.perf_counter()
         scope = run_scope()
         for b in backends:
             b._client = _lease_client()
         client = backends[0]._client
         try:
-            # Create any declared volumes up front (deduplicated).
-            vol_names = list(
-                dict.fromkeys(
-                    m.name for b in backends for m in b.config.mounts.values()
-                )
-            )
-            for name in vol_names:
-                try:
-                    await client.volumes.create(name)
-                except APIError as error:
-                    if not str(error).startswith("HTTP 409:"):
-                        raise
+            await _ensure_volumes(client, backends)
 
             requests: list[Any] = []
             memories: list[bool] = []
@@ -926,34 +725,7 @@ class PrimeBackend(RuntimeBackend):
                 memories.append(mem)
 
             async def create_and_capture():
-                try:
-                    sandboxes = await client.create_gang(requests)
-                except APIError as error:
-                    # Fall back to HARNESS_IMAGE if a per-harness tag isn't published yet.
-                    if "image not found" in str(error).lower():
-                        changed = False
-                        for i, (b, req) in enumerate(
-                            zip(backends, requests, strict=True)
-                        ):
-                            img = getattr(req, "docker_image", None)
-                            if (
-                                isinstance(img, str)
-                                and img.startswith(f"{HARNESS_IMAGE_PREFIX}-")
-                                and img != HARNESS_IMAGE
-                            ):
-                                _MISSING_HARNESS_IMAGES.add(img)
-                                b.config = b.config.model_copy(
-                                    update={"image": HARNESS_IMAGE}
-                                )
-                                b.info.image = HARNESS_IMAGE
-                                requests[i], _ = b._build_create_request()
-                                changed = True
-                        if changed:
-                            sandboxes = await client.create_gang(requests)
-                        else:
-                            raise
-                    else:
-                        raise
+                sandboxes = await client.create_gang(requests)
                 for b, sb in zip(backends, sandboxes, strict=True):
                     b.info.id = sb.id
                     b.info.image_cached = sb.pending_image_build_id is None
@@ -984,10 +756,7 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"prime gang provisioning failed: {e}") from e
 
     async def start(self) -> None:
-        from prime_sandboxes import (
-            APIError,
-            SandboxNotRunningError,
-        )
+        from prime_sandboxes import SandboxNotRunningError
 
         started = time.perf_counter()
         self._client = _lease_client()
@@ -1009,48 +778,13 @@ class PrimeBackend(RuntimeBackend):
                     )
                     or contextlib.nullcontext()
                 ):
-                    for name in dict.fromkeys(
-                        m.name for m in self.config.mounts.values()
-                    ):
-                        try:
-                            await self._client.volumes.create(name)
-                        except APIError as error:
-                            # Create returns 409 when this scoped name already exists,
-                            # including when another runtime creates it concurrently.
-                            if not str(error).startswith("HTTP 409:"):
-                                raise
+                    await _ensure_volumes(self._client, [self])
 
                     # Shielded through the id capture: a cancel that aborts the POST
                     # mid-flight leaves the platform creating a sandbox this side
                     # never learned the id of — teardown() then cannot delete it
                     async def create_and_capture_id():
-                        nonlocal req
-                        try:
-                            sandbox = await self._client.create(req)
-                        except APIError as error:
-                            requested = getattr(req, "docker_image", None)
-                            if (
-                                isinstance(requested, str)
-                                and requested.startswith(f"{HARNESS_IMAGE_PREFIX}-")
-                                and requested != HARNESS_IMAGE
-                                and "image not found" in str(error).lower()
-                            ):
-                                if requested not in _MISSING_HARNESS_IMAGES:
-                                    _MISSING_HARNESS_IMAGES.add(requested)
-                                    logger.warning(
-                                        "Harness image %s is not published on Prime; "
-                                        "falling back to %s and installing at setup",
-                                        requested,
-                                        HARNESS_IMAGE,
-                                    )
-                                self.config = self.config.model_copy(
-                                    update={"image": HARNESS_IMAGE}
-                                )
-                                self.info.image = HARNESS_IMAGE
-                                req, _ = self._build_create_request()
-                                sandbox = await self._client.create(req)
-                            else:
-                                raise
+                        sandbox = await self._client.create(req)
                         self.info.id = sandbox.id
                         return sandbox
 
@@ -1330,19 +1064,16 @@ class PrimeBackend(RuntimeBackend):
 
     async def wait_snapshot(self, snapshot: Snapshot) -> int | None:
         started = time.monotonic()
-        parts = [snapshot, *snapshot.peers.values()]
-        durables = await asyncio.gather(*(self._wait_durable(p.id) for p in parts))
-        part_ids = {p.id for p in parts}
+        durable = await self._wait_durable(snapshot.id)
         self.stray_snapshots[:] = [
-            s for s in self.stray_snapshots if s.id not in part_ids
+            s for s in self.stray_snapshots if s.id != snapshot.id
         ]
-        total = sum(d.stored_bytes or 0 for d in durables) or None
+        total = (durable.stored_bytes or 0) or None
         logger.debug(
-            "prime: checkpoint %s durable after %.1fs on sandbox %s peers=%d",
+            "prime: checkpoint %s durable after %.1fs on sandbox %s",
             snapshot.id,
             time.monotonic() - started,
             self.info.id,
-            len(snapshot.peers),
         )
         return total
 
@@ -1354,22 +1085,17 @@ class PrimeBackend(RuntimeBackend):
         deleted = []
         async with leased_client() as client:
             for snapshot in snapshots:
-                ids = [snapshot.id, *(peer.id for peer in snapshot.peers.values())]
-                all_deleted = True
-                for checkpoint_id in ids:
-                    try:
-                        await client.delete_checkpoint(checkpoint_id)
-                    except Exception as e:  # noqa: BLE001 - provider cleanup is best-effort
-                        if "HTTP 404" in str(e):
-                            continue
-                        all_deleted = False
+                try:
+                    await client.delete_checkpoint(snapshot.id)
+                except Exception as e:  # noqa: BLE001 - provider cleanup is best-effort
+                    if "HTTP 404" not in str(e):
                         logger.warning(
                             "prime: failed to delete checkpoint %s: %s",
-                            checkpoint_id,
+                            snapshot.id,
                             e,
                         )
-                if all_deleted:
-                    deleted.append(snapshot.id)
+                        continue
+                deleted.append(snapshot.id)
         return deleted
 
     @classmethod
@@ -1500,9 +1226,21 @@ class PrimeBackend(RuntimeBackend):
         *,
         program: Program | None = None,
     ) -> ProgramResult:
-        process = await _prime_open_run(
-            self, self._client, self.info.id, runtime, argv, env
-        )
+        assert self.info.id is not None
+        await self._awake.wait()
+        try:
+            # Command sessions survive task cleanup of shared scratch directories.
+            # Close stdin explicitly: the live-process API keeps it open by default.
+            process = await self._client.open_process(
+                self.info.id,
+                "exec "
+                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
+                working_dir=self.config.workdir,
+                env=runtime.process_env(env),
+                user=runtime.user,
+            )
+        except Exception as e:
+            raise SandboxError(f"prime exec failed: {e}") from e
         if program is not None:
             program.job = {"session": process.session_uuid}
         try:
@@ -1585,7 +1323,19 @@ class PrimeBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
-        return await _prime_exec(self, self._client, self.info.id, runtime, argv, env)
+        assert self.info.id is not None
+        await self._awake.wait()
+        try:
+            process = await self._client.open_process(
+                self.info.id,
+                shlex.join(argv),
+                working_dir=self.config.workdir,
+                env=runtime.process_env(env),
+                user=runtime.user,
+            )
+        except Exception as e:
+            raise SandboxError(f"prime streaming process failed to start: {e}") from e
+        return PrimeProcess(process, self)
 
     async def attach_exec(
         self,
@@ -1593,7 +1343,31 @@ class PrimeBackend(RuntimeBackend):
         state: dict[str, Any],
     ) -> RuntimeProcess:
         del runtime
-        return await _prime_attach_exec(self, self._client, self.info.id, state)
+        assert self.info.id is not None
+        session_uuid = state["session_uuid"]
+        after_sequence = int(state.get("after_sequence", 0))
+        exit_code = state.get("exit_code")
+        proc = None
+        if exit_code is None:
+            await self._awake.wait()
+            try:
+                proc = await _attach_process_at(
+                    self._client,
+                    self.info.id,
+                    session_uuid,
+                    after_sequence=after_sequence,
+                )
+            except Exception as e:
+                raise SandboxError(f"prime streaming attach failed: {e}") from e
+        return PrimeProcess(
+            proc,
+            self,
+            session_uuid=session_uuid,
+            after_sequence=after_sequence,
+            pending_stdout=list(state.get("pending_stdout") or ()),
+            pending_stderr=list(state.get("pending_stderr") or ()),
+            exit_code=int(exit_code) if exit_code is not None else None,
+        )
 
     async def expose(self, port: int) -> str:
         """Publish `port` through a LAN network whose `internet` rule exposes it on this
@@ -1635,19 +1409,94 @@ class PrimeBackend(RuntimeBackend):
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str
     ) -> None:
         # A server-owned job runs without a client stream for its whole life.
-        await _prime_run_background(
-            self, self._client, self.info.id, runtime, argv, env, log
-        )
+        assert self.info.id is not None
+        await self._awake.wait()
+        command = f"exec {shlex.join(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
+        try:
+            await self._client.start_background_job(
+                self.info.id,
+                command,
+                working_dir=self.config.workdir,
+                env=runtime.process_env(env),
+                user=runtime.user,
+            )
+        except Exception as e:
+            raise SandboxError(f"prime background launch failed: {e}") from e
 
     async def read(
         self, runtime: Runtime, path: str, max_bytes: int | None = None
     ) -> bytes:
-        return await _prime_read(
-            self, self._client, self.info.id, runtime, path, max_bytes
-        )
+        assert self.info.id is not None
+        await self._awake.wait()
+        # The file API acts as the default user; a user view reads through exec.
+        if max_bytes is not None or runtime.user is not None:
+            reader = "cat" if max_bytes is None else f"head -c {max_bytes}"
+            try:
+                # Stream binary output and bound the source read and host buffer independently.
+                process = await self._client.open_process(
+                    self.info.id,
+                    f"{reader} -- {shlex.quote(path)}",
+                    working_dir=self.config.workdir,
+                    env=runtime.process_env({}),
+                    user=runtime.user,
+                )
+                async with contextlib.aclosing(process):
+                    with io.BytesIO() as data:
+                        async for chunk in process.stdout:
+                            if (
+                                max_bytes is not None
+                                and data.tell() + len(chunk) > max_bytes
+                            ):
+                                raise SandboxError(
+                                    "read stream exceeded its byte limit"
+                                )
+                            data.write(chunk)
+                        stderr = b""
+                        async for chunk in process.stderr:
+                            stderr = (stderr + chunk)[-500:]
+                        if await process.wait():
+                            raise SandboxError(stderr.decode(errors="replace").strip())
+                        return data.getvalue()
+            except Exception as exc:
+                raise SandboxError(f"read {path!r}: {exc}") from exc
+        # The temporary file is removed on every exit, and its byte read stays off the event loop.
+        workdir = self.config.workdir
+        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                download = Path(directory) / "download"
+                await self._client.download_file(self.info.id, target, str(download))
+                return await asyncio.to_thread(download.read_bytes)
+        except Exception as e:
+            raise SandboxError(f"read {path!r}: {e}") from e
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
-        await _prime_write(self, self._client, self.info.id, runtime, path, data)
+        assert self.info.id is not None
+        await self._awake.wait()
+        # The gateway creates missing parents and uploads binary data without command-line
+        # limits. Resolve relative paths here because uploads do not use this runtime's workdir.
+        workdir = self.config.workdir
+        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
+        if runtime.user is None:
+            try:
+                await self._client.upload_bytes(
+                    self.info.id, target, data, filename=PurePosixPath(target).name
+                )
+            except Exception as e:
+                raise SandboxError(f"write {path!r}: {e}") from e
+            return
+        # Uploads act as the default user: stage the bytes, then copy them in as the user.
+        root = runtime.with_user(None)
+        staged = f"/tmp/runtime-write-{uuid.uuid4().hex}"
+        try:
+            await root.write(staged, data)
+            await root.run(["chmod", "644", staged], {})
+            copy = 'mkdir -p "$(dirname "$1")" && cat -- "$2" > "$1"'
+            result = await runtime.run(["sh", "-c", copy, "sh", target, staged], {})
+        finally:
+            await root.run(["rm", "-f", staged], {})
+        if result.exit_code != 0:
+            raise SandboxError(f"write {path!r}: {result.stderr.strip()[-500:]}")
 
     def cleanup(self) -> None:
         # Synchronous atexit backstop (the async client can't run once the loop is gone): delete

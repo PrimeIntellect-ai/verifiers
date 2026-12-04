@@ -25,6 +25,7 @@ from verifiers.v1.harnesses.utils.install import (
     download_and_extract_tar_gz,
     ensure_installed,
     install_python_worker_bundle,
+    require_prebaked,
 )
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
@@ -262,28 +263,37 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         # When skills are configured, `setup_execution` stages them first (using
         # the workspace runtime) and then runs `_install` so RLM picks them up.
         if not self.config.skills:
-            await self._install(runtime, self.config.resolved_env)
+            directory = self._prebaked_dir()
+            await require_prebaked(
+                runtime,
+                check=(
+                    f"[ -f {shlex.quote(f'{directory}/.ready')} ] && "
+                    f"[ -x {shlex.quote(f'{directory}/bin/rlm')} ]"
+                ),
+                label="RLM",
+                version=self.config.version,
+            )
         await super().setup(runtime)
 
     async def _install(self, runtime: Runtime, install_env: dict[str, str]) -> None:
+        """Install RLM with skill-provided Python packages into a per-run venv."""
         directory = self._install_dir()
+        prebaked_checkout = f"{self._prebaked_dir()}/checkout"
         binary = f"{directory}/bin/rlm"
-        checkout = f"{directory}/checkout"
         ready = f"{directory}/.ready"
         home = self._skills_home()
         home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
-        archive_url = f"{RLM_TARBALL_URL}/{self.config.version}"
+        await require_prebaked(
+            runtime,
+            check=f"[ -f {shlex.quote(f'{self._prebaked_dir()}/.ready')} ] && [ -d {shlex.quote(prebaked_checkout)} ]",
+            label="RLM",
+            version=self.config.version,
+        )
         install = (
             "set -e\n"
             f"{_ENSURE_UV}\n"
-            f"rm -f {shlex.quote(ready)} && rm -rf {shlex.quote(checkout)} && mkdir -p {shlex.quote(checkout)}\n"
-            "$(command -v python3 || command -v python) -c '"
-            "import io, sys, tarfile, urllib.request; "
-            'req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "verifiers"}); '
-            'tf = tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(req, timeout=60).read()), mode="r:gz"); '
-            '[setattr(m, "name", m.name.partition("/")[2]) or (m.name and tf.extract(m, sys.argv[2])) for m in tf]'
-            f"' {shlex.quote(archive_url)} {shlex.quote(checkout)}\n"
-            f"SKILL_ARGS=''\n"
+            f"rm -f {shlex.quote(ready)}\n"
+            "SKILL_ARGS=''\n"
             f"if [ -n {shlex.quote(home or '')} ] && [ -d {shlex.quote((home or '') + '/skills')} ]; then\n"
             f"  for sd in {shlex.quote((home or '') + '/skills')}/*/; do\n"
             '    [ -f "$sd/pyproject.toml" ] || continue\n'
@@ -294,10 +304,10 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             f"{home_env}UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
             f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
             'uv tool install --python "$(command -v python3 || command -v python)" '
-            f"--editable {shlex.quote(checkout)} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
+            f"--editable {shlex.quote(prebaked_checkout)} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
             f"touch {shlex.quote(ready)}"
         )
-        logger.debug("Ensuring rlm %s is installed", self.config.version)
+        logger.debug("Installing rlm %s with configured skills", self.config.version)
         env = install_env.copy()
         extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
         env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
@@ -602,6 +612,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             return None
         return f"{self._skills_install_dir}/home"
 
-    def _install_dir(self) -> str:
+    def _prebaked_dir(self) -> str:
         cache_key = hashlib.sha256(self.config.version.encode()).hexdigest()
-        return self._skills_install_dir or f"{RLM_CACHE_DIR}-{cache_key}"
+        return f"{RLM_CACHE_DIR}-{cache_key}"
+
+    def _install_dir(self) -> str:
+        return self._skills_install_dir or self._prebaked_dir()

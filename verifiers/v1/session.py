@@ -1215,24 +1215,14 @@ class RolloutSession:
                 and same_arguments(call, arguments)
             ] or matches
         handler = self.remote_tool_handler
-        deferred = handler.defer_until_gate if handler is not None else False
         if len(matches) == 1:
             leaf, call = matches[0]
-            if (
-                handler is not None
-                and not deferred
-                and name is not None
-                and name != call.name
-            ):
+            if handler is not None and name is not None and name != call.name:
                 raise HarnessError("split tool gate call differs from the sampled call")
             key: ToolResultKey = (leaf, call.id)
             self.gated_tools.add(key)
             verdict = self.tool_decisions.get(key)
             if verdict is None and handler is not None:
-                if deferred:
-                    return await self._decide_native_tool(
-                        leaf, tool_call_id, name or call.name, arguments
-                    )
                 native_tools = handler.native_tools
                 if native_tools is None or call.name in native_tools:
                     if key not in self.tool_decisions:
@@ -1248,7 +1238,7 @@ class RolloutSession:
                 f"{len(matches)} proposed calls"
             )
         else:
-            if self.remote_tool_handler is not None and not deferred:
+            if self.remote_tool_handler is not None:
                 raise HarnessError("split tool gate received an unsampled call")
             # Non-matching native calls (e.g. RLM `jobs.start` / `services.start` or
             # Codex Code Mode nested tools) have no single sampled model tool_call.
@@ -1259,11 +1249,9 @@ class RolloutSession:
             )
             assistant_leaves = [leaf for leaf, _ in leaves]
             native_leaves = (
-                graph.leaves(self.trace)
-                if deferred or native_worker
-                else assistant_leaves
+                graph.leaves(self.trace) if native_worker else assistant_leaves
             )
-            if not native_leaves and not (deferred or native_worker):
+            if not native_leaves and not native_worker:
                 raise HarnessError(
                     "native tool gate requires one active conversation branch"
                 )

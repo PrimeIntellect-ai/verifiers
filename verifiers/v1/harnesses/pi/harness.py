@@ -14,7 +14,7 @@ from verifiers.v1.configs.harness import (
     skill_destination,
 )
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -35,19 +35,6 @@ ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi-acp"
 ACP_COMMAND = ["node", ACP_BIN]
 
 GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
-
-INSTALL = r"""
-set -e
-packages=/var/tmp/vf-pi/mcp
-
-versions="$AGENT_PI_VERSION:$AGENT_PI_ACP_VERSION"
-if [ "$(cat "$packages/.versions" 2>/dev/null)" != "$versions" ]; then
-    npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
-        "@earendil-works/pi-coding-agent@$AGENT_PI_VERSION" \
-        "pi-acp@$AGENT_PI_ACP_VERSION" >/dev/null
-    printf %s "$versions" > "$packages/.versions"
-fi
-"""
 
 
 class PiHarnessConfig(HarnessConfig):
@@ -81,24 +68,21 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
 
     async def setup(self, runtime: Runtime) -> None:
         logger.debug(
-            "Ensuring Pi %s and pi-acp %s are installed",
+            "Verifying Pi %s and pi-acp %s are pre-installed",
             self.config.version,
             ACP_VERSION,
         )
-        await ensure_installed(
+        expected = f"{self.config.version}:{ACP_VERSION}"
+        await require_prebaked(
             runtime,
-            directory=PI_DIR,
-            ready=(
-                f'[ -x "{ACP_BIN}" ] && '
-                f'[ "$(cat "{PACKAGES_DIR}/.versions" 2>/dev/null)" = '
-                f'"{self.config.version}:{ACP_VERSION}" ]'
+            check=(
+                f"[ -x {shlex.quote(PI_BIN)} ] && "
+                f"[ -x {shlex.quote(ACP_BIN)} ] && "
+                f'[ "$(cat {shlex.quote(f"{PACKAGES_DIR}/.versions")} 2>/dev/null)" = '
+                f"{shlex.quote(expected)} ]"
             ),
-            install=INSTALL,
-            env={
-                "AGENT_PI_VERSION": self.config.version,
-                "AGENT_PI_ACP_VERSION": ACP_VERSION,
-            },
-            label="pi",
+            label="Pi",
+            version=f"{self.config.version} / {ACP_VERSION}",
         )
         await super().setup(runtime)
 

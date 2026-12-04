@@ -158,9 +158,3 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
-
-
-def test_harness_image_can_be_overridden_via_config():
-    harness = CodexHarness(CodexHarnessConfig(image="custom/codex:dev"))
-    assert harness.harness_image("prime") == "custom/codex:dev"
-    assert harness.harness_image("docker") == "custom/codex:dev"

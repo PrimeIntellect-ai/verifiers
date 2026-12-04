@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -596,32 +594,6 @@ class ExecutionConnection:
             log,
         )
         return log
-
-    async def serve(
-        self,
-        runtime: Runtime,
-        argv: list[str],
-        env: dict[str, str],
-        announce: re.Pattern[str],
-        *,
-        keep_detached: bool = False,
-    ) -> int:
-        """Start `argv` in the worker sandbox and return the port it announces."""
-        log = await self.start_background(
-            runtime, argv, env, keep_detached=keep_detached
-        )
-        output = ""
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(60):
-                while True:
-                    with contextlib.suppress(SandboxError):
-                        output = (await runtime.read(log)).decode(errors="replace")
-                    if _EXITED in output:
-                        break
-                    if found := announce.search(output):
-                        return int(found.group(1))
-                    await asyncio.sleep(0.2)
-        raise SandboxError(f"execution worker did not start: {output[-2000:]}")
 
     async def abandon(self) -> None:
         await self.aclose(abandon=True)

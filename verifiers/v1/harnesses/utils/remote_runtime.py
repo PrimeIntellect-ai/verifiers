@@ -4,57 +4,25 @@ import json
 
 from verifiers.v1.runtimes import Runtime
 
-# Shared keep-alive HTTP(S) JSON POST helper embedded in both Python harness
-# tool clients (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge
-# (`REMOTE_RUNTIME_SOURCE`).
+# Shared HTTP(S) JSON POST helper embedded in both Python harness tool clients
+# (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge (`REMOTE_RUNTIME_SOURCE`).
 _HTTP_POST_SOURCE = r"""
-_VF_HTTP_CONNS = {}
-
-def _vf_make_conn(parts, *, timeout=86400):
-    import http.client
-    import socket
-    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = cls(parts.hostname, parts.port, timeout=timeout)
-    conn.connect()
-    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    return conn
-
-def _vf_post_json(parts, path, secret, payload, *, slot="default", retries=3, timeout=86400):
-    import http.client
+def _vf_post_json(url, secret, payload, *, retries=3, timeout=86400):
     import json
-    import threading
     import time
+    import urllib.error
+    import urllib.request
     body = json.dumps(payload).encode()
-    headers = {
-        "Authorization": "Bearer " + secret,
-        "Content-Type": "application/json",
-        "Content-Length": str(len(body)),
-        "Connection": "keep-alive",
-    }
-    key = (threading.get_ident(), slot, parts.scheme, parts.hostname, parts.port)
+    headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
     for attempt in range(retries):
-        conn = _VF_HTTP_CONNS.get(key)
-        reused = conn is not None
-        if conn is None:
-            conn = _vf_make_conn(parts, timeout=timeout)
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            conn.request("POST", path, body=body, headers=headers)
-            response = conn.getresponse()
-            raw = response.read()
-            status = response.status
-            if response.will_close:
-                conn.close()
-                _VF_HTTP_CONNS.pop(key, None)
-            else:
-                _VF_HTTP_CONNS[key] = conn
-            if status >= 400:
-                raise RuntimeError(f"endpoint {path} returned HTTP {status}: {raw.decode(errors='replace')[:200]}")
-            return json.loads(raw)
-        except (OSError, http.client.HTTPException):
-            conn.close()
-            _VF_HTTP_CONNS.pop(key, None)
-            if reused:
-                continue
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:200]
+            raise RuntimeError(f"endpoint {url} returned HTTP {exc.code}: {detail}") from exc
+        except (OSError, urllib.error.URLError):
             if attempt == retries - 1:
                 raise
             time.sleep(0.2 * (attempt + 1))
@@ -66,16 +34,11 @@ REMOTE_TOOL_CLIENT_SOURCE = (
     _HTTP_POST_SOURCE
     + r"""
 def remote_tool_decision(url, secret, name, arguments, call_id=None):
-    import urllib.parse
     import uuid
-    parts = urllib.parse.urlsplit(url)
-    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     decision = _vf_post_json(
-        parts,
-        target,
+        url,
         secret,
         {"tool_call_id": call_id or uuid.uuid4().hex, "name": name, "arguments": arguments},
-        slot="tool",
         retries=3,
     )
     if decision["action"] == "stop":
@@ -111,6 +74,7 @@ import base64
 import http.client
 import json
 import os
+import socket
 import struct
 import sys
 import threading
@@ -132,13 +96,19 @@ execution_url, execution_secret = args.url, args.secret
 _exec_parts = urllib.parse.urlsplit(execution_url)
 _exec_path = _exec_parts.path or "/execution"
 _exec_stream_path = _exec_path.rstrip("/") + "/stream"
-_tool_parts = urllib.parse.urlsplit(args.tool_url) if args.tool_url else None
-_tool_path = (_tool_parts.path or "/tool") if _tool_parts else ""
+_tool_url = args.tool_url
 failed = threading.Event()
 stdout_lock = threading.Lock()
 """
     + _HTTP_POST_SOURCE
     + r"""
+def _vf_make_conn(parts, *, timeout=3600):
+    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = cls(parts.hostname, parts.port, timeout=timeout)
+    conn.connect()
+    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return conn
+
 def emit(data):
     with stdout_lock:
         sys.stdout.buffer.write(data)
@@ -162,7 +132,7 @@ def read_lines(buffer, limit_label):
 def rpc(operation, **values):
     message = {"operation": operation, "process_id": process_id,
                "request_id": uuid.uuid4().hex, **values}
-    return _vf_post_json(_exec_parts, _exec_path, execution_secret, message, slot="exec", retries=4, timeout=3600)
+    return _vf_post_json(execution_url, execution_secret, message, retries=4, timeout=3600)
 
 def _read_exact(resp, n):
     buf = bytearray()
@@ -331,13 +301,13 @@ def rlm_input(packet):
         return packet
     if method != "tool" and method.split(".", 1)[0] not in ("host", "jobs", "services", "watch"):
         return packet
-    if _tool_parts is None:
+    if not _tool_url:
         raise RuntimeError("RLM execution bridge requires --tool-url")
     params = message.get("params") or {}
     body = {"tool_call_id": "rlm:" + str(message["id"]),
             "name": params["name"] if method == "tool" else method,
             "arguments": params["args"] if method == "tool" else params}
-    decision = _vf_post_json(_tool_parts, _tool_path, execution_secret, body, slot="tool", retries=2, timeout=3600)
+    decision = _vf_post_json(_tool_url, execution_secret, body, retries=2, timeout=3600)
     if decision["action"] == "allow":
         return packet
     if decision["action"] not in ("result", "deny", "stop"):

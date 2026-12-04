@@ -1,6 +1,7 @@
 """Run OpenClaw's Gateway-backed ACP agent against interception."""
 
 import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -8,11 +9,8 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
-from verifiers.v1.harnesses.utils.remote_shell import (
-    WorkspaceShellTools,
-    shell_tool_names,
-)
+from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -26,53 +24,6 @@ GATE_SOURCE = (HERE / "gate.mjs").read_text()
 # OpenClaw exceeds the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
 OPENCLAW_BIN = f"{OPENCLAW_DIR}/node_modules/.bin/openclaw"
-SETUP = r"""
-set -e
-rm -f "$AGENT_OPENCLAW_DIR/.ready"
-if [ ! -x "$VF_OPENCLAW_BIN" ]; then
-    npm install --prefix "$AGENT_OPENCLAW_DIR" --no-audit --no-fund --omit=dev \
-        "openclaw@$AGENT_OPENCLAW_VERSION" >/dev/null
-fi
-set -- $(find "$AGENT_OPENCLAW_DIR/node_modules/openclaw/dist" -type f -name 'session-accessor.sqlite-transcript-store-*.mjs')
-[ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
-node - "$1" <<'NODE'
-const fs = require("node:fs");
-const file = process.argv[2];
-const stat = fs.statSync(file);
-if (stat.size > 1_000_000) {
-    throw new Error("OpenClaw's transcript sanitizer exceeds the replay patch size limit");
-}
-const source = fs.readFileSync(file, "utf8");
-// The published bundle can rename the local that holds the validated reasoning item.
-const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
-if (!item) throw new Error("could not locate OpenClaw's reasoning summary validation");
-const patches = [
-    [
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
-    ],
-    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
-];
-let patched = source;
-for (const [before, after] of patches) {
-    patched = patched.replaceAll(before, after);
-}
-if (!patches.every(([, after]) => patched.includes(after))) {
-    throw new Error("OpenClaw's transcript sanitizer does not match the replay patch");
-}
-if (patched !== source) {
-    const temporary = `${file}.${process.pid}.tmp`;
-    try {
-        // Publish complete bytes at once so live and concurrent setups never see a partial bundle.
-        fs.writeFileSync(temporary, patched, { mode: stat.mode });
-        fs.renameSync(temporary, file);
-    } finally {
-        fs.rmSync(temporary, { force: true });
-    }
-}
-NODE
-touch "$AGENT_OPENCLAW_DIR/.ready"
-"""
 
 # OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
 # it in a scratch config a check for whether its catalog knows the model.
@@ -162,33 +113,16 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
 
-    async def remote_tools(
-        self, runtime: Runtime, data: TaskData
-    ) -> WorkspaceShellTools:
-        return WorkspaceShellTools(
-            runtime,
-            "openclaw",
-            disabled_tools=tuple(self.config.disabled_tools or ()),
-        )
-
     async def setup(self, runtime: Runtime) -> None:
         self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
-        logger.debug("Ensuring OpenClaw %s is installed", self.config.version)
-        # The harness runs in its own sandbox (as root); `agent_user` only applies to workspace tools.
-        await ensure_installed(
+        logger.debug("Verifying OpenClaw %s is pre-installed", self.config.version)
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f'[ -f "{directory}/.ready" ] && [ -x "{binary}" ]',
-            install=SETUP,
-            env={
-                **self.config.resolved_env,
-                "VF_OPENCLAW_BIN": binary,
-                "AGENT_OPENCLAW_DIR": directory,
-                "AGENT_OPENCLAW_VERSION": self.config.version,
-            },
+            check=f"[ -f {shlex.quote(f'{directory}/.ready')} ] && [ -x {shlex.quote(binary)} ]",
             label="OpenClaw",
+            version=self.config.version,
         )
         await super().setup(runtime)
 

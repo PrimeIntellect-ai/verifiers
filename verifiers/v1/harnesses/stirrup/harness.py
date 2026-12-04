@@ -11,10 +11,9 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import _ENSURE_UV
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
@@ -54,26 +53,16 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         dir_q = shlex.quote(STIRRUP_DIR)
         digest = hashlib.sha256(source.encode()).hexdigest()[:16]
         script_path = f"{STIRRUP_DIR}/program-{self.config.version}-{digest}.py"
-        install = (
-            f"set -e; {_ENSURE_UV}; "
-            f"UV_PYTHON_INSTALL_DIR={dir_q}/python uv venv --allow-existing --python 3.13 {dir_q}/venv -q; "
-            f"uv pip install --python {dir_q}/venv/bin/python -q "
-            f"'stirrup[mcp] @ https://github.com/ArtificialAnalysis/Stirrup/archive/'{ver_q}'.tar.gz' "
-            "'mcp==1.30.0' 'agent-client-protocol==1.0.0'; "
-            f"printf '%s' {ver_q} > {dir_q}/.version"
-        )
         cache = getattr(getattr(runtime, "backend", None), "cache", None)
         if cache is not None:
-            await ensure_installed(
+            await require_prebaked(
                 runtime,
-                directory=STIRRUP_DIR,
-                ready=(
+                check=(
                     f"[ -x {dir_q}/venv/bin/python ] && "
                     f'[ "$(cat {dir_q}/.version 2>/dev/null)" = {ver_q} ]'
                 ),
-                install=install,
-                env=self.config.resolved_env,
                 label="Stirrup",
+                version=self.config.version,
             )
         script_key = f"stirrup-script:{script_path}"
         if cache is None or script_key not in cache.installed:

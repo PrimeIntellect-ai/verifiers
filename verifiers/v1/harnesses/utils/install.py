@@ -223,6 +223,37 @@ fi
 """
 
 
+async def require_prebaked(
+    runtime: Runtime,
+    *,
+    check: str,
+    label: str,
+    version: str | None = None,
+) -> None:
+    """Verify a harness's pre-baked binary/directory is present in `runtime`.
+
+    Caches successful checks per runtime backend so repeated setups on a shared
+    runtime pay the shell check once.
+    """
+    cache = runtime.backend.cache
+    key = f"prebaked:{hashlib.sha256(check.encode()).hexdigest()[:16]}"
+    if key in cache.installed:
+        return
+    async with cache.setup_lock:
+        if key in cache.installed:
+            return
+        result = await runtime.run(["sh", "-c", check], {})
+        if result.exit_code == 0:
+            cache.installed.add(key)
+            return
+    subject = f"{label} {version}" if version else label
+    raise HarnessError(
+        f"{subject} is not pre-installed in the harness image "
+        f"(check failed: {check}). Use the matching pre-baked harness image "
+        "or rebuild images/harness/Dockerfile for this version."
+    )
+
+
 async def ensure_installed(
     runtime: Runtime,
     *,

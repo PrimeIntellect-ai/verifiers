@@ -1,6 +1,7 @@
 """DeepSeek's minimal coding agent, driven through its native ACP bridge."""
 
 import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -8,7 +9,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -16,12 +17,6 @@ from verifiers.v1.trace import Trace
 DEEPSEEK_DIR = "/var/tmp/vf-deepseek-{version}"
 USAGE_COMPAT = (Path(__file__).parent / "usage.mjs").read_bytes()
 GATE = (Path(__file__).parent / "gate.mjs").read_bytes()
-INSTALL = r"""
-set -e
-npm install --prefix "$AGENT_DEEPSEEK_DIR" --no-audit --no-fund \
-    "@deepseek-ai/dsh@$AGENT_DEEPSEEK_VERSION" >/dev/null
-touch "$AGENT_DEEPSEEK_DIR/.ready"
-"""
 
 
 class DeepSeekHarnessConfig(HarnessConfig):
@@ -40,16 +35,11 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
 
     async def setup(self, runtime: Runtime) -> None:
         directory = DEEPSEEK_DIR.format(version=self.config.version)
-        await ensure_installed(
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f"test -f {directory}/.ready",
-            install=INSTALL,
-            env={
-                "AGENT_DEEPSEEK_DIR": directory,
-                "AGENT_DEEPSEEK_VERSION": self.config.version,
-            },
+            check=f"test -f {shlex.quote(f'{directory}/.ready')}",
             label="DeepSeek Harness",
+            version=self.config.version,
         )
         await super().setup(runtime)
 

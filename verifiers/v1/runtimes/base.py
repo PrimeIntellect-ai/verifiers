@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -193,10 +193,6 @@ class Snapshot(BaseModel):
 
     id: str
     """The provider's id for the snapshot."""
-    peers: dict[str, Snapshot] = Field(default_factory=dict, exclude_if=lambda v: not v)
-    """Companion VM snapshots taken in the same stop (such as the split workspace VM
-    under `main` or tool server VMs by server name). Durability waits and deletes cover
-    all peers automatically."""
 
 
 @dataclass

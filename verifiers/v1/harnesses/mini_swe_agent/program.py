@@ -55,13 +55,7 @@ def execute(self, action, cwd="", *, timeout=None):
         remote_url,
         os.environ["VF_REMOTE_TOOL_SECRET"],
         "bash",
-        {
-            "command": action.get("command", ""),
-            "cwd": cwd or self.config.cwd or os.environ["VF_EXECUTION_CWD"],
-            "env": self.config.env,
-            "combine_output": True,
-            "timeout": timeout or self.config.timeout,
-        },
+        {"command": action.get("command", "")},
         action.get("tool_call_id"),
     )
     result = remote_shell_result(content)  # noqa: F821

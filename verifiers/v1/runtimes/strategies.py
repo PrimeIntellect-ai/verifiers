@@ -1,11 +1,8 @@
 """Split execution, local Compose, and native Prime service VMs."""
 
 import asyncio
-import weakref
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
 
-from verifiers.v1.configs.deployment import DOCKER_HARNESS_IMAGE_PREFIX
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
@@ -15,7 +12,6 @@ from verifiers.v1.runtimes import (
     backend_cls,
     make_backend,
 )
-from verifiers.v1.runtimes.backends.docker import cli as docker_cli
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
 from verifiers.v1.runtimes.private_network import (
@@ -26,42 +22,6 @@ from verifiers.v1.runtimes.private_network import (
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
-_DOCKER_IMAGE_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
-] = weakref.WeakKeyDictionary()
-
-
-async def _ensure_docker_harness_image(image: str) -> str:
-    """Use an existing local image, pull it, or build from `images/harness/Dockerfile`."""
-    if not image.startswith(f"{DOCKER_HARNESS_IMAGE_PREFIX}-"):
-        return image
-    loop_locks = _DOCKER_IMAGE_LOCKS.setdefault(asyncio.get_running_loop(), {})
-    lock = loop_locks.setdefault(image, asyncio.Lock())
-    async with lock:
-        if (await docker_cli("docker", "image", "inspect", image)).exit_code == 0:
-            return image
-        if (await docker_cli("docker", "pull", image)).exit_code == 0:
-            return image
-        dockerfile = Path(__file__).resolve().parents[3] / "images" / "harness"
-        if (dockerfile / "Dockerfile").is_file():
-            target = image.removeprefix(f"{DOCKER_HARNESS_IMAGE_PREFIX}-").partition(
-                ":"
-            )[0]
-            built = await docker_cli(
-                "docker",
-                "build",
-                "--target",
-                target,
-                "--tag",
-                image,
-                str(dockerfile),
-            )
-            if built.exit_code == 0:
-                return image
-            raise SandboxError(
-                f"docker harness image build failed for {image!r}: {built.stderr.strip()[-1000:]}"
-            )
-        return image
 
 
 def _make_harness(d):
@@ -82,18 +42,18 @@ def _make_harness(d):
     return make_backend(config, name=f"{d.execution_backend.name}-harness")
 
 
-async def _prepare_harness_backend(d):
+def _prepare_harness_backend(d):
     harness = _make_harness(d)
-    if isinstance(harness, DockerBackend):
-        await _ensure_docker_harness_image(harness.config.image)
-        if isinstance(d.execution_backend, DockerBackend):
-            if (
-                d.execution_backend._workspace_volume is None
-                and not d.execution_backend.info.borrowed
-            ):
-                d.execution_backend.ensure_workspace_volume()
-            if d.execution_backend._workspace_volume is not None:
-                harness._workspace_volume = d.execution_backend._workspace_volume
+    if isinstance(harness, DockerBackend) and isinstance(
+        d.execution_backend, DockerBackend
+    ):
+        if (
+            d.execution_backend._workspace_volume is None
+            and not d.execution_backend.info.borrowed
+        ):
+            d.execution_backend.ensure_workspace_volume()
+        if d.execution_backend._workspace_volume is not None:
+            harness._workspace_volume = d.execution_backend._workspace_volume
     return harness
 
 
@@ -115,7 +75,7 @@ class _DirectDeployment(_DeploymentStrategy):
             d.execution_backend = d.backend
             d.backend.env = d.env
         if d.has_harness:
-            d.harness_backend = await _prepare_harness_backend(d)
+            d.harness_backend = _prepare_harness_backend(d)
         to_start = [
             b
             for b in (
@@ -191,7 +151,7 @@ class _ContainerDeployment(_DeploymentStrategy):
         d.target_backends = dict(services)
         d.execution_backend = services[d.spec.workspace]
         if d.has_harness:
-            d.harness_backend = await d.own(await _prepare_harness_backend(d))
+            d.harness_backend = await d.own(_prepare_harness_backend(d))
 
     async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
         assert d.harness_backend is not None

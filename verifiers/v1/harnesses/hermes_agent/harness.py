@@ -1,6 +1,7 @@
 """Run Hermes Agent against interception through its native ACP server."""
 
 import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -8,12 +9,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import _ENSURE_UV
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -24,43 +24,6 @@ PROGRAM_SOURCE = (
     .replace("# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE)
 )
 HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
-INSTALL = f"""
-set -e
-{_ENSURE_UV}
-archive=$(mktemp)
-trap 'rm -f "$archive"' EXIT
-$(command -v python3 || command -v python) -c '
-import shutil, sys, urllib.request
-req = urllib.request.Request(sys.argv[1], headers={{"User-Agent": "verifiers"}})
-with urllib.request.urlopen(req, timeout=90) as r, open(sys.argv[2], "wb") as f:
-    shutil.copyfileobj(r, f)
-' "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/$AGENT_HERMES_VERSION" "$archive"
-tar -xzf "$archive" --strip-components=1 -C "$AGENT_HERMES_DIR"
-# Replay reasoning_content and reasoning_details (not the duplicated `reasoning` alias) on custom routes.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L733
-sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\\
-    (frozenset({{RC, RD}}), frozenset({{"custom"}}), ()),' "$AGENT_HERMES_DIR/agent/message_sanitization.py"
-grep -qF '(frozenset({{RC, RD}}), frozenset({{"custom"}}), ())' "$AGENT_HERMES_DIR/agent/message_sanitization.py"
-# Interception relays to the configured upstream; keep Claude on native and other unmatched models on minimax (signed + invalidation).
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_thinking_policy.py#L80-L91
-sed -i 's/_is_claude_platform_endpoint(url)),/_is_claude_platform_endpoint(url) or (isinstance(model, str) and "claude" in model.lower())),/' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
-sed -i 's/), "third_party")/), "minimax")/' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
-grep -qF '"claude" in model.lower()' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
-grep -qF '), "minimax")' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
-# Preserve empty-string signatures (e.g. `signature: ""`) verbatim on Anthropic thinking replay without bypassing invalidation.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L301
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L571
-sed -i 's/if b.get("signature") else out/if isinstance(b.get("signature"), str) else out/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-sed -i 's/signed = b.get("data") if is_redacted else b.get("signature")/signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-grep -qF 'if isinstance(b.get("signature"), str) else out' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-grep -qF 'signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-# Replay tool-call ids verbatim: the upstream minted them and takes them back, and rewriting Kimi's `functions.<name>:<n>` ids forks the trace.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L117
-sed -i 's/return (re\\.sub(r"\\[^a-zA-Z0-9_-]", "_", tool_id) if tool_id else "") or "tool_0"/return tool_id or "tool_0"/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-grep -qF 'return tool_id or "tool_0"' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
-uv sync --project "$AGENT_HERMES_DIR" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic
-touch "$AGENT_HERMES_DIR/.ready"
-"""
 
 
 class HermesAgentHarnessConfig(HarnessConfig):
@@ -89,20 +52,15 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
         return strip_text(message)
 
     async def setup(self, runtime: Runtime) -> None:
-        # Hermes needs its source-tree assets and supports editable installs only.
         directory = HERMES_DIR.format(version=self.config.version)
-        await ensure_installed(
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f"test -f {directory}/.ready",
-            install=INSTALL,
-            env={
-                **self.config.resolved_env,
-                "AGENT_HERMES_DIR": directory,
-                "AGENT_HERMES_VERSION": self.config.version,
-            },
+            check=(
+                f"test -f {shlex.quote(f'{directory}/.ready')} && "
+                f"test -x {shlex.quote(f'{directory}/.venv/bin/python')}"
+            ),
             label="Hermes Agent",
-            shell=("bash", "-o", "pipefail", "-c"),
+            version=self.config.version,
         )
         await super().setup(runtime)
 

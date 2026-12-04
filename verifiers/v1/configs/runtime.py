@@ -176,6 +176,34 @@ class _RuntimeConfigBase(BaseConfig):
             updates["mounts"] = {}
         return self.model_copy(update=updates) if updates else self
 
+    def _harness_base_updates(
+        self,
+        overrides: HarnessRuntimeConfig,
+        *,
+        runtime_type: str,
+        fallback_image: str,
+        network: NetworkPolicyConfig | None = None,
+        default_image: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        image = overrides.image or (
+            default_image(runtime_type) if default_image is not None else fallback_image
+        )
+        updates: dict[str, Any] = {
+            "image": image,
+            "workdir": getattr(self, "workdir", None),
+            "cpu": overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
+            "memory": (
+                overrides.memory
+                if overrides.memory is not None
+                else DEFAULT_HARNESS_MEMORY
+            ),
+            "allow": network.allow if network is not None else ["*"],
+            "block": network.block if network is not None else [],
+        }
+        if overrides.disk is not None:
+            updates["disk"] = overrides.disk
+        return updates
+
 
 class SubprocessConfig(_RuntimeConfigBase):
     type: Literal["subprocess"] = "subprocess"
@@ -213,34 +241,14 @@ class DockerConfig(NetworkPolicyConfig, _RuntimeConfigBase):
         network: NetworkPolicyConfig | None = None,
         default_image: Callable[[str], str] | None = None,
     ) -> "DockerConfig":
-        image = (
-            overrides.image
-            if overrides.image is not None
-            else (
-                default_image("docker")
-                if default_image is not None
-                else DOCKER_HARNESS_IMAGE
-            )
-        )
         return DockerConfig(
-            image=image,
-            cpu=overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
-            memory=(
-                overrides.memory
-                if overrides.memory is not None
-                else DEFAULT_HARNESS_MEMORY
-            ),
-            workdir=self.workdir,
-            allow=(
-                network.allow
-                if network is not None
-                else (overrides.allow if overrides.allow is not None else ["*"])
-            ),
-            block=(
-                network.block
-                if network is not None
-                else (overrides.block if overrides.block is not None else [])
-            ),
+            **self._harness_base_updates(
+                overrides,
+                runtime_type="docker",
+                fallback_image=DOCKER_HARNESS_IMAGE,
+                network=network,
+                default_image=default_image,
+            )
         )
 
 
@@ -321,53 +329,20 @@ class PrimeConfig(NetworkPolicyConfig, _RuntimeConfigBase):
         network: NetworkPolicyConfig | None = None,
         default_image: Callable[[str], str] | None = None,
     ) -> "PrimeConfig":
-        fallback_image = (
-            default_image("prime") if default_image is not None else HARNESS_IMAGE
+        return PrimeConfig(
+            **self._harness_base_updates(
+                overrides,
+                runtime_type="prime",
+                fallback_image=HARNESS_IMAGE,
+                network=network,
+                default_image=default_image,
+            ),
+            mounts={},
+            region=self.region,
+            labels=list(dict.fromkeys([*self.labels, *overrides.labels])),
+            idle_timeout=self.idle_timeout,
+            creates_per_min=self.creates_per_min,
         )
-        image = (
-            overrides.image
-            if overrides.image is not None
-            else (HARNESS_IMAGE if overrides.checkpoint else fallback_image)
-        )
-        explicit = overrides.model_fields_set
-        updates: dict[str, Any] = {
-            "image": image,
-            "workdir": self.workdir,
-            "mounts": {},
-            "cpu": overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
-            "memory": (
-                overrides.memory
-                if overrides.memory is not None
-                else DEFAULT_HARNESS_MEMORY
-            ),
-            "region": overrides.region if "region" in explicit else self.region,
-            "labels": list(dict.fromkeys([*self.labels, *overrides.labels])),
-            "idle_timeout": (
-                overrides.idle_timeout
-                if "idle_timeout" in explicit
-                else self.idle_timeout
-            ),
-            "creates_per_min": (
-                overrides.creates_per_min
-                if "creates_per_min" in explicit
-                else self.creates_per_min
-            ),
-            "allow": (
-                network.allow
-                if network is not None
-                else (overrides.allow if overrides.allow is not None else ["*"])
-            ),
-            "block": (
-                network.block
-                if network is not None
-                else (overrides.block if overrides.block is not None else [])
-            ),
-        }
-        for opt in ("gpu", "disk", "checkpoint", "restore_memory", "snapshots_per_min"):
-            val = getattr(overrides, opt)
-            if val is not None:
-                updates[opt] = val
-        return PrimeConfig(**updates)
 
 
 class CustomRuntimeConfig(_RuntimeConfigBase):

@@ -20,7 +20,7 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.base import Snapshot, register
 from verifiers.v1.runtimes.compose import ComposeSpec
-from verifiers.v1.runtimes.execution import ExecutionConnection, WorkerGroup
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -30,7 +30,6 @@ __all__ = [
     "ExecutionConnection",
     "HarnessSpec",
     "ServicesSpec",
-    "WorkerGroup",
 ]
 
 logger = get_logger(__name__)

@@ -11,8 +11,10 @@ from pydantic import model_validator
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv, Harness
-from verifiers.v1.harnesses.utils import mcp
-from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
+from verifiers.v1.harnesses.utils.launch import (
+    CHAT_PROGRAM_SOURCE,
+    launch_chat_program,
+)
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -25,7 +27,6 @@ class _BrowserRemoteTools:
     program: list[str]
     env: dict[str, str]
     native_tools: frozenset[str] = frozenset({"browser"})
-    defer_until_gate: bool = False
 
     async def checkpoint(self) -> dict | None:
         return None
@@ -72,9 +73,7 @@ class _BrowserRemoteTools:
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
 
 
-PROGRAM_SOURCE = bundle_program(
-    (Path(__file__).resolve().parent / "program.py").read_text(), mcp
-)
+PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
 
 # The helper names and persistence rules the model needs to use the local tool.
 BROWSER_SYSTEM_PROMPT = """You are a browser automation agent. Your `browser` tool executes Python code that controls a real Chromium over CDP through browser-harness; its helpers are pre-imported.
@@ -118,14 +117,12 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
     SUPPORTS_MCP = True
     SUPPORTS_RESUME = True
     SUPPORTS_TOOL_INTERCEPTION = True
-    # The browser tool executes model-authored Python through a third-party daemon.
-    NEEDS_CONTAINER = True
 
     def _source(self) -> str:
         return PROGRAM_SOURCE.replace("{version}", self.config.version)
 
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(self._source(), self.config.resolved_env)
+        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
         # Keep harness-only credentials out of the untrusted workspace browser process.
@@ -174,10 +171,9 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
                 for message in prompt
             )
         )
-        process_env = {**self.config.resolved_env}
-        args = [f"--tool-interception-url={env.gate_url}"]
+        args = ["--browser", f"--tool-interception-url={env.gate_url}"]
         return await launch_chat_program(
-            self._source(),
+            CHAT_PROGRAM_SOURCE,
             self.config,
             ctx,
             trace,
@@ -188,5 +184,5 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
             None if replaying_browser_prompt else system_prompt,
             prompt,
             extra_args=args,
-            env=process_env,
+            activate=False,
         )

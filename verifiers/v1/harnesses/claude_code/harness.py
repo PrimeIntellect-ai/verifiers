@@ -1,13 +1,14 @@
 """Run Claude Code through the Claude Agent SDK ACP adapter."""
 
 import json
+import shlex
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -22,15 +23,6 @@ ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
 CLAUDE_CONFIG_ROOT = "/tmp/vf-claude"
 # Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
 CLAUDE_PERMISSIONS = {"defaultMode": "default"}
-ACP_INSTALL = r"""
-set -e
-rm -f {ready}
-npm install --prefix {packages} --no-audit --no-fund \
-    --omit=dev \
-    "@anthropic-ai/claude-code@$AGENT_CLAUDE_CODE_VERSION" \
-    "@agentclientprotocol/claude-agent-acp@$AGENT_CLAUDE_ACP_VERSION" >/dev/null
-touch {ready}
-"""
 
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
@@ -53,22 +45,18 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
     async def setup(self, runtime: Runtime) -> None:
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         directory = CLAUDE_ACP_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
         claude_bin = CLAUDE_BIN.format(**versions)
         acp_bin = ACP_BIN.format(**versions)
         ready = f"{directory}/.ready"
-        script = ACP_INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {claude_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CLAUDE_CODE_VERSION": self.config.version,
-                "AGENT_CLAUDE_ACP_VERSION": ACP_VERSION,
-            },
+            check=(
+                f"[ -f {shlex.quote(ready)} ] && "
+                f"[ -x {shlex.quote(claude_bin)} ] && "
+                f"[ -x {shlex.quote(acp_bin)} ]"
+            ),
             label="Claude Agent ACP",
+            version=f"{self.config.version} / {ACP_VERSION}",
         )
         await super().setup(runtime)
 

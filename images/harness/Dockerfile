@@ -8,7 +8,7 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends curl ca-certificates git \
+ && apt-get install -y -qq --no-install-recommends curl ca-certificates git libfuse2 \
  && rm -rf /var/lib/apt/lists/* \
  && uv pip install --system --no-cache \
       "agent-client-protocol==0.12.1" \
@@ -19,6 +19,7 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "tenacity>=8.5.0" \
       "certifi" \
       "packaging" \
+      "fusepy==3.0.1" \
       "aiohttp>=3.14.1" \
       "pydantic>=2.12.3" \
       "prime-pydantic-config[toml]>=0.4.3" \

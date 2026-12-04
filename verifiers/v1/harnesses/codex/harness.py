@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -14,8 +15,8 @@ from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
-    ensure_installed,
     install_archive_binaries,
+    require_prebaked,
 )
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
@@ -41,21 +42,6 @@ _LINUX_VENDOR = {
     "arm64": ("linux-arm64", "aarch64-unknown-linux-musl"),
 }
 _EXECUTOR_FILES = ("bin/codex", "codex-resources/bwrap", "codex-path/rg")
-
-INSTALL = r"""
-set -e
-rm -f {ready}
-# Resolve the adapter's bundled CLI to the harness pin, including across minor releases.
-mkdir -p {packages}
-cd {packages}
-printf '{"overrides":{"@agentclientprotocol/codex-acp":{"@openai/codex":"%s"}}}\n' \
-    "$AGENT_CODEX_VERSION" > package.json
-npm install --ignore-scripts --no-audit --no-fund \
-    --omit=dev \
-    "@agentclientprotocol/codex-acp@$AGENT_CODEX_ACP_VERSION" \
-    "@openai/codex@$AGENT_CODEX_VERSION" >/dev/null
-touch {ready}
-"""
 
 
 GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
@@ -116,28 +102,24 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
 
     async def setup(self, runtime: Runtime) -> None:
         logger.debug(
-            "Ensuring Codex %s and codex-acp %s are installed",
+            "Verifying Codex %s and codex-acp %s are pre-installed",
             self.config.version,
             ACP_VERSION,
         )
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         directory = CODEX_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
         codex_bin = CODEX_BIN.format(**versions)
         acp_bin = ACP_BIN.format(**versions)
         ready = f"{directory}/.ready"
-        script = INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {codex_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CODEX_VERSION": self.config.version,
-                "AGENT_CODEX_ACP_VERSION": ACP_VERSION,
-            },
-            label="codex",
+            check=(
+                f"[ -f {shlex.quote(ready)} ] && "
+                f"[ -x {shlex.quote(codex_bin)} ] && "
+                f"[ -x {shlex.quote(acp_bin)} ]"
+            ),
+            label="Codex",
+            version=f"{self.config.version} / {ACP_VERSION}",
         )
         await super().setup(runtime)
 

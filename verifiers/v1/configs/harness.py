@@ -42,10 +42,6 @@ class HarnessConfig(BaseConfig):
     id: ID = "bash"
     """Installed harness package, set through the seat's
     `--env.<role>.harness.id` (`--env.agent.harness.id` on the single-agent env)."""
-    image: str | None = None
-    """Override the harness sandbox's container image (e.g. a custom or locally built image).
-    Takes precedence over the harness's default prepared image unless `agent.deployment.harness.image`
-    is explicitly set."""
     env: dict[str, str] = Field(default_factory=dict)
     """Extra program variables; harness-owned variables take precedence."""
     forward_env: list[str] = Field(default_factory=list)

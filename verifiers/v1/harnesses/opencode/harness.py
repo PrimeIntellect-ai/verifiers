@@ -1,6 +1,7 @@
 """Run OpenCode 2's native ACP server against interception."""
 
 import json
+import shlex
 from pathlib import Path
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
@@ -8,7 +9,7 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -24,12 +25,6 @@ MCP_READY = (HERE / "mcp-ready.js").read_bytes()
 GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
 TOOL_GATE = (HERE / "gate.js").read_bytes()
 UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
-
-INSTALL = r"""
-set -e
-npm install --prefix "$AGENT_OPENCODE_DIR" --no-audit --no-fund --omit=dev \
-    "@opencode/cli@$AGENT_OPENCODE_VERSION" >/dev/null
-"""
 
 
 class OpenCodeHarnessConfig(HarnessConfig):
@@ -66,18 +61,12 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         return message
 
     async def setup(self, runtime: Runtime) -> None:
-        directory = f"{OPENCODE_DIR}/{self.config.version}"
-        await ensure_installed(
+        binary = f"{OPENCODE_DIR}/{self.config.version}/node_modules/.bin/opencode"
+        await require_prebaked(
             runtime,
-            directory=directory,
-            ready=f"[ -x {directory}/node_modules/.bin/opencode ]",
-            install=INSTALL,
-            env={
-                **self.config.resolved_env,
-                "AGENT_OPENCODE_DIR": directory,
-                "AGENT_OPENCODE_VERSION": self.config.version,
-            },
+            check=f"[ -x {shlex.quote(binary)} ]",
             label="OpenCode",
+            version=self.config.version,
         )
         await super().setup(runtime)
 

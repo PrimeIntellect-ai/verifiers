@@ -474,8 +474,6 @@ class Checkpoint(BaseModel):
             snapshots: dict[str, Any] = {WORKSPACE: snap}
             if isinstance(snap, dict) and isinstance(snap.get("peers"), dict):
                 snapshots.update(snap["peers"])
-            elif hasattr(snap, "peers") and snap.peers:
-                snapshots.update(snap.peers)
             data = {**data, "snapshots": snapshots}
             del data["snapshot"]
         return data

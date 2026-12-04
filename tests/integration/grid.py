@@ -205,7 +205,7 @@ def unsupported(
         return f"{name} cannot resume an exchange"
     if "memory" in needs and not cls.SUPPORTS_MEMORY_RESTORE:
         return f"{name} cannot continue from a memory snapshot"
-    runtime_needs = (*(("container",) if cls.NEEDS_CONTAINER else ()), *needs)
+    runtime_needs = (*(("container",) if cls.EXECUTES_CODE else ()), *needs)
     for feature in runtime_needs:
         if feature in RUNTIME_FEATURES and not supports(runtime, feature):
             return f"{runtime} does not support {RUNTIME_FEATURES[feature]}"
