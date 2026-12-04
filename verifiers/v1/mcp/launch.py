@@ -257,23 +257,28 @@ async def install_in_runtime(
     # Dependency installation is trusted setup as the backend's default user.
     # The server itself keeps the agent's user when launched.
     runtime = agent_runtime.backend.bind(env=agent_runtime.env).with_user(None)
-    # Prime VMs mount /tmp as a small tmpfs. Keep dependency installation on the
-    # durable runtime filesystem so ordinary installs cannot exhaust the tmpfs.
-    # Every runtime runs commands in its working directory; not every config names it.
-    workdir = getattr(runtime.info, "workdir", None)
-    if not workdir or not PurePosixPath(workdir).is_absolute():
-        located = await runtime.run(["pwd"], {})
-        workdir = located.stdout.strip()
-        if located.exit_code or not workdir:
-            raise ToolsetError(
-                f"{label}: cannot locate the runtime's working "
-                f"directory: {located.stderr.strip()}"
-            )
-    root = str(PurePosixPath(workdir) / ".vf-src")
-    temp = str(PurePosixPath(workdir) / ".vf-tmp")
-    cache = str(PurePosixPath(workdir) / ".vf-uv-cache")
-    venv = str(PurePosixPath(workdir) / ".vf-venv")
-    python_dir = str(PurePosixPath(workdir) / ".vf-python")
+    # Prime VMs mount /tmp as a small tmpfs, and a harness VM mounts /app (workdir)
+    # via FUSE pointing at the workspace VM (never install framework packages into the
+    # untrusted workspace or over FUSE). Put installs under /var/tmp/vf-mcp on remote
+    # boxes (durable rootfs, local to the VM) and under workdir on subprocess runtimes.
+    if runtime.type in ("prime", "docker"):
+        base_dir = "/var/tmp/vf-mcp"
+    else:
+        workdir = getattr(runtime.info, "workdir", None)
+        if not workdir or not PurePosixPath(workdir).is_absolute():
+            located = await runtime.run(["pwd"], {})
+            workdir = located.stdout.strip()
+            if located.exit_code or not workdir:
+                raise ToolsetError(
+                    f"{label}: cannot locate the runtime's working "
+                    f"directory: {located.stderr.strip()}"
+                )
+        base_dir = workdir
+    root = str(PurePosixPath(base_dir) / ".vf-src")
+    temp = str(PurePosixPath(base_dir) / ".vf-tmp")
+    cache = str(PurePosixPath(base_dir) / ".vf-uv-cache")
+    venv = str(PurePosixPath(base_dir) / ".vf-venv")
+    python_dir = str(PurePosixPath(base_dir) / ".vf-python")
     root_q, temp_q, cache_q, venv_q = map(shlex.quote, (root, temp, cache, venv))
     # Servers in the same service install into one physical environment.
     # Serialize its mutations and only remember sources after a successful install.

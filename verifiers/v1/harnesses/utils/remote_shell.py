@@ -415,6 +415,14 @@ class WorkspaceShellTools:
             async with asyncio.timeout(timeout or None):
                 result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
             content = result.stdout + result.stderr
+            if self.harness == "openclaw":
+                return json.dumps(
+                    {
+                        "status": "completed",
+                        "exitCode": result.exit_code,
+                        "output": content,
+                    }
+                )
             if result.exit_code:
                 return (
                     f"{content}\n[Command finished with exit code {result.exit_code}]"

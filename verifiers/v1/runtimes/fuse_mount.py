@@ -25,6 +25,7 @@ import os
 import posixpath
 import shlex
 import stat as stat_mod
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -197,7 +198,7 @@ class _CacheEntry:
 
 
 class _RelayFSClient:
-    """Keep-alive HTTP client posting FUSE ops to loopback `Relay` `/workspace-fs`."""
+    """Thread-safe keep-alive HTTP client posting FUSE ops to loopback `Relay` `/workspace-fs`."""
 
     def __init__(self, url: str, secret: str) -> None:
         parts = urllib.parse.urlsplit(url)
@@ -208,19 +209,21 @@ class _RelayFSClient:
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
         }
-        self._conn: http.client.HTTPConnection | None = None
+        self._local = threading.local()
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         body = json.dumps({"op": op, "path": path, **kwargs}).encode()
         last_err: Exception | None = None
         for _ in range(2):
             try:
-                if self._conn is None:
-                    self._conn = http.client.HTTPConnection(
+                conn = getattr(self._local, "conn", None)
+                if conn is None:
+                    conn = http.client.HTTPConnection(
                         self._host, self._port, timeout=120
                     )
-                self._conn.request("POST", self._path, body=body, headers=self._headers)
-                resp = self._conn.getresponse()
+                    self._local.conn = conn
+                conn.request("POST", self._path, body=body, headers=self._headers)
+                resp = conn.getresponse()
                 raw = resp.read()
                 data = json.loads(raw) if raw else {}
                 if resp.status >= 400 or not data.get("ok", True):
@@ -244,7 +247,8 @@ class _RelayFSClient:
         raise OSError(errno.EIO, str(last_err or "workspace-fs rpc failed"))
 
     def _reset(self) -> None:
-        conn, self._conn = self._conn, None
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
@@ -269,6 +273,7 @@ def _make_fuse_ops(
             self.invalidate_file = invalidate_file
             self.cache_ttl = cache_ttl
             self._seen_invalidate_ns = 0
+            self._cache_lock = threading.Lock()
             self._stat_cache: dict[str, _CacheEntry] = {}
             self._dir_cache: dict[str, _CacheEntry] = {}
 
@@ -285,21 +290,23 @@ def _make_fuse_ops(
                 mtime = os.stat(self.invalidate_file).st_mtime_ns
             except OSError:
                 return
-            if mtime != self._seen_invalidate_ns:
-                self._seen_invalidate_ns = mtime
-                self._stat_cache.clear()
-                self._dir_cache.clear()
+            with self._cache_lock:
+                if mtime != self._seen_invalidate_ns:
+                    self._seen_invalidate_ns = mtime
+                    self._stat_cache.clear()
+                    self._dir_cache.clear()
 
         def _invalidate(self, rel_path: str | None = None) -> None:
-            if rel_path is None:
-                self._stat_cache.clear()
-                self._dir_cache.clear()
-                return
-            rel = rel_path.lstrip("/")
-            parent = posixpath.dirname(rel) if rel else ""
-            for key in (rel, parent):
-                self._stat_cache.pop(key, None)
-                self._dir_cache.pop(key, None)
+            with self._cache_lock:
+                if rel_path is None:
+                    self._stat_cache.clear()
+                    self._dir_cache.clear()
+                    return
+                rel = rel_path.lstrip("/")
+                parent = posixpath.dirname(rel) if rel else ""
+                for key in (rel, parent):
+                    self._stat_cache.pop(key, None)
+                    self._dir_cache.pop(key, None)
 
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
             try:
@@ -311,7 +318,8 @@ def _make_fuse_ops(
             self._check_invalidation()
             rel = path.lstrip("/")
             now = time.monotonic()
-            cached = self._stat_cache.get(rel)
+            with self._cache_lock:
+                cached = self._stat_cache.get(rel)
             if cached is not None and cached.expires_at > now:
                 if cached.value is None:
                     raise FuseOSError(errno.ENOENT)
@@ -320,25 +328,29 @@ def _make_fuse_ops(
                 st = _to_fuse_stat(self._rpc("stat", rel)["st"])
             except FuseOSError as exc:
                 if exc.errno == errno.ENOENT:
-                    self._stat_cache[rel] = _CacheEntry(None, now + self.cache_ttl)
+                    with self._cache_lock:
+                        self._stat_cache[rel] = _CacheEntry(None, now + self.cache_ttl)
                 raise
-            self._stat_cache[rel] = _CacheEntry(st, now + self.cache_ttl)
+            with self._cache_lock:
+                self._stat_cache[rel] = _CacheEntry(st, now + self.cache_ttl)
             return st
 
         def _cached_readdir(self, path: str) -> list[dict[str, Any]]:
             self._check_invalidation()
             rel = path.lstrip("/")
             now = time.monotonic()
-            cached = self._dir_cache.get(rel)
+            with self._cache_lock:
+                cached = self._dir_cache.get(rel)
             if cached is not None and cached.expires_at > now:
                 return cached.value
             entries = self._rpc("readdir", rel)["entries"]
-            self._dir_cache[rel] = _CacheEntry(entries, now + self.cache_ttl)
-            for item in entries:
-                child = f"{rel}/{item['name']}" if rel else item["name"]
-                self._stat_cache[child] = _CacheEntry(
-                    _to_fuse_stat(item["st"]), now + self.cache_ttl
-                )
+            with self._cache_lock:
+                self._dir_cache[rel] = _CacheEntry(entries, now + self.cache_ttl)
+                for item in entries:
+                    child = f"{rel}/{item['name']}" if rel else item["name"]
+                    self._stat_cache[child] = _CacheEntry(
+                        _to_fuse_stat(item["st"]), now + self.cache_ttl
+                    )
             return entries
 
         def getattr(self, path: str, fh: int | None = None) -> dict[str, int]:
@@ -389,6 +401,9 @@ def _make_fuse_ops(
         def chmod(self, path: str, mode: int) -> int:
             self._rpc("chmod", path, mode=mode)
             self._invalidate(path)
+            return 0
+
+        def chown(self, path: str, uid: int, gid: int) -> int:
             return 0
 
         def mkdir(self, path: str, mode: int) -> int:
@@ -561,7 +576,7 @@ def _main() -> None:
         ops,
         mountpoint,
         foreground=True,
-        nothreads=True,
+        nothreads=False,
         allow_other=True,
         nonempty=True,
         direct_io=True,
