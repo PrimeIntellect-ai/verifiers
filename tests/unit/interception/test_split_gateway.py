@@ -287,7 +287,6 @@ async def test_split_turn_keeps_tokens_on_host_and_runs_tools_locally(tmp_path: 
 
     class _LocalToolHandler:
         native_tools: frozenset[str] | None = frozenset({"bash"})
-        read_only_tools: frozenset[str] = frozenset()
         defer_until_gate: bool = False
 
         async def __call__(self, call: ToolCall) -> ToolMessage:

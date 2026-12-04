@@ -11,13 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
-import shlex
-import tempfile
-import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
 import httpx
@@ -25,11 +20,15 @@ import httpx
 from verifiers.v1.configs.runtime import PrimeConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.backends.prime import (
-    _OUTPUT_TAIL_BYTES,
     PrimeBackend,
-    PrimeProcess,
     PrimeRuntimeInfo,
-    _attach_process_at,
+    _collect_tail,
+    _prime_attach_exec,
+    _prime_exec,
+    _prime_open_run,
+    _prime_read,
+    _prime_run_background,
+    _prime_write,
 )
 from verifiers.v1.runtimes.base import (
     Program,
@@ -235,17 +234,40 @@ class ScopedPrimeBackend(RuntimeBackend):
         auth: dict[str, Any] | None = None,
         fetcher: AuthFetcher | None = None,
     ) -> None:
-        """Swap the scoped workspace token and/or refresh callback (e.g. after restore)."""
+        """Swap the scoped workspace token and/or refresh callback (e.g. after restore).
+
+        Always drops any existing `AsyncSandboxClient` so post-snapshot/restore RPCs
+        never try to reuse stale TCP/HTTP2 connections frozen across the VM pause,
+        and adopts a new `sandbox_id` when restoring into a newly created workspace VM.
+        """
         if fetcher is not None:
             self._fetcher = fetcher
-            if self._client is not None and isinstance(
-                self._client._auth_cache, _ScopedAuthCache
-            ):
-                self._client._auth_cache._fetcher = fetcher
         if auth is not None:
+            new_id = auth.get("sandbox_id")
+            if isinstance(new_id, str) and new_id:
+                self.workspace_id = new_id
+                self.info.id = new_id
             self._initial_auth = dict(auth)
-            if self._client is not None:
-                await self._client._auth_cache.set(self.workspace_id, auth)
+        old_client, self._client = self._client, None
+        self._ensure_client()
+        if old_client is not None:
+            # Drop stale sockets in the background without blocking on drained leases
+            # from connections frozen across a VM memory snapshot.
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self._close_stale(old_client))
+
+    @staticmethod
+    async def _close_stale(client: Any) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(client.aclose(), timeout=5.0)
+
+    def reset_client(self) -> None:
+        """Drop cached HTTP/RPC transports after an in-place VM pause/resume."""
+        old_client, self._client = self._client, None
+        self._ensure_client()
+        if old_client is not None:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self._close_stale(old_client))
 
     def pause(self) -> None:
         self._awake.clear()
@@ -278,30 +300,20 @@ class ScopedPrimeBackend(RuntimeBackend):
         program: Program | None = None,
     ) -> ProgramResult:
         del program
-        await self._awake.wait()
-        client = self._ensure_client()
-        try:
-            process = await client.open_process(
-                self.workspace_id,
-                "exec "
-                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-                working_dir=self.config.workdir,
-                env=runtime.process_env(env),
-                user=runtime.user,
-            )
-        except Exception as e:
-            raise SandboxError(f"scoped prime exec failed: {e}") from e
+        process = await _prime_open_run(
+            self,
+            self._ensure_client(),
+            self.workspace_id,
+            runtime,
+            argv,
+            env,
+            label="scoped prime",
+        )
         stdout, stderr = bytearray(), bytearray()
-
-        async def collect(stream: Any, tail: bytearray) -> None:
-            async for chunk in stream:
-                tail.extend(chunk[-_OUTPUT_TAIL_BYTES:])
-                del tail[:-_OUTPUT_TAIL_BYTES]
-
         try:
             *_, exit_code = await asyncio.gather(
-                collect(process.stdout, stdout),
-                collect(process.stderr, stderr),
+                _collect_tail(process.stdout, stdout),
+                _collect_tail(process.stderr, stderr),
                 process.wait(),
             )
         except Exception as e:
@@ -317,137 +329,53 @@ class ScopedPrimeBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
-        await self._awake.wait()
-        client = self._ensure_client()
-        try:
-            process = await client.open_process(
-                self.workspace_id,
-                shlex.join(argv),
-                working_dir=self.config.workdir,
-                env=runtime.process_env(env),
-                user=runtime.user,
-            )
-        except Exception as e:
-            raise SandboxError(
-                f"scoped prime streaming process failed to start: {e}"
-            ) from e
-        return PrimeProcess(process, self)  # type: ignore[arg-type]
+        return await _prime_exec(
+            self,
+            self._ensure_client(),
+            self.workspace_id,
+            runtime,
+            argv,
+            env,
+            label="scoped prime",
+        )
 
     async def attach_exec(
         self, runtime: Runtime, state: dict[str, Any]
     ) -> RuntimeProcess:
         del runtime
-        client = self._ensure_client()
-        session_uuid = state["session_uuid"]
-        after_sequence = int(state.get("after_sequence", 0))
-        exit_code = state.get("exit_code")
-        proc = None
-        if exit_code is None:
-            await self._awake.wait()
-            try:
-                proc = await _attach_process_at(
-                    client,
-                    self.workspace_id,
-                    session_uuid,
-                    after_sequence=after_sequence,
-                )
-            except Exception as e:
-                raise SandboxError(f"scoped prime streaming attach failed: {e}") from e
-        return PrimeProcess(
-            proc,
-            self,  # type: ignore[arg-type]
-            session_uuid=session_uuid,
-            after_sequence=after_sequence,
-            pending_stdout=list(state.get("pending_stdout") or ()),
-            pending_stderr=list(state.get("pending_stderr") or ()),
-            exit_code=int(exit_code) if exit_code is not None else None,
+        return await _prime_attach_exec(
+            self,
+            self._ensure_client(),
+            self.workspace_id,
+            state,
+            label="scoped prime",
         )
 
     async def run_background(
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str
     ) -> None:
-        await self._awake.wait()
-        client = self._ensure_client()
-        command = f"exec {shlex.join(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
-        try:
-            await client.start_background_job(
-                self.workspace_id,
-                command,
-                working_dir=self.config.workdir,
-                env=runtime.process_env(env),
-                user=runtime.user,
-            )
-        except Exception as e:
-            raise SandboxError(f"scoped prime background launch failed: {e}") from e
+        await _prime_run_background(
+            self,
+            self._ensure_client(),
+            self.workspace_id,
+            runtime,
+            argv,
+            env,
+            log,
+            label="scoped prime",
+        )
 
     async def read(
         self, runtime: Runtime, path: str, max_bytes: int | None = None
     ) -> bytes:
-        await self._awake.wait()
-        client = self._ensure_client()
-        if max_bytes is not None or runtime.user is not None:
-            reader = "cat" if max_bytes is None else f"head -c {max_bytes}"
-            try:
-                process = await client.open_process(
-                    self.workspace_id,
-                    f"{reader} -- {shlex.quote(path)}",
-                    working_dir=self.config.workdir,
-                    env=runtime.process_env({}),
-                    user=runtime.user,
-                )
-                async with contextlib.aclosing(process):
-                    with io.BytesIO() as data:
-                        async for chunk in process.stdout:
-                            if (
-                                max_bytes is not None
-                                and data.tell() + len(chunk) > max_bytes
-                            ):
-                                raise SandboxError(
-                                    "read stream exceeded its byte limit"
-                                )
-                            data.write(chunk)
-                        stderr = b""
-                        async for chunk in process.stderr:
-                            stderr = (stderr + chunk)[-500:]
-                        if await process.wait():
-                            raise SandboxError(stderr.decode(errors="replace").strip())
-                        return data.getvalue()
-            except Exception as exc:
-                raise SandboxError(f"read {path!r}: {exc}") from exc
-        workdir = self.config.workdir
-        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                download = Path(directory) / "download"
-                await client.download_file(self.workspace_id, target, str(download))
-                return await asyncio.to_thread(download.read_bytes)
-        except Exception as e:
-            raise SandboxError(f"read {path!r}: {e}") from e
+        return await _prime_read(
+            self, self._ensure_client(), self.workspace_id, runtime, path, max_bytes
+        )
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
-        await self._awake.wait()
-        client = self._ensure_client()
-        workdir = self.config.workdir
-        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
-        if runtime.user is None:
-            try:
-                await client.upload_bytes(
-                    self.workspace_id, target, data, filename=PurePosixPath(target).name
-                )
-            except Exception as e:
-                raise SandboxError(f"write {path!r}: {e}") from e
-            return
-        root = runtime.with_user(None)
-        staged = f"/tmp/runtime-write-{uuid.uuid4().hex}"
-        try:
-            await root.write(staged, data)
-            await root.run(["chmod", "644", staged], {})
-            copy = 'mkdir -p "$(dirname "$1")" && cat -- "$2" > "$1"'
-            result = await runtime.run(["sh", "-c", copy, "sh", target, staged], {})
-        finally:
-            await root.run(["rm", "-f", staged], {})
-        if result.exit_code != 0:
-            raise SandboxError(f"write {path!r}: {result.stderr.strip()[-500:]}")
+        await _prime_write(
+            self, self._ensure_client(), self.workspace_id, runtime, path, data
+        )
 
 
 async def mint_workspace_auth(backend: PrimeBackend) -> dict[str, Any]:

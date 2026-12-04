@@ -58,18 +58,28 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         )
 
 
-def test_the_deployment_joins_tool_vms_over_a_private_network():
+def test_the_deployment_joins_prime_split_and_tool_vms_over_a_private_network():
     monkey_prime = PrimeBackend.__new__(PrimeBackend)
     assert isinstance(
         _deployment_strategy(monkey_prime, None, {"atlas": ATLAS}),
         _PrivateNetworkDeployment,
+    )
+    # Every owned Prime split rollout (even with no tool VMs) joins a private LAN.
+    assert isinstance(
+        _deployment_strategy(monkey_prime, None, {}, has_harness=True),
+        _PrivateNetworkDeployment,
+    )
+    # Borrowed Prime workspaces and standalone (no-harness) Prime workspaces stay direct.
+    assert isinstance(
+        _deployment_strategy(monkey_prime, None, {}, has_harness=True, borrowed=True),
+        _DirectDeployment,
     )
     assert isinstance(
         _deployment_strategy(monkey_prime, None, {}),
         _DirectDeployment,
     )
     assert isinstance(
-        _deployment_strategy(DockerBackend, None, {}),
+        _deployment_strategy(DockerBackend, None, {}, has_harness=True),
         _DirectDeployment,
     )
     spec = vf.ComposeSpec("task")

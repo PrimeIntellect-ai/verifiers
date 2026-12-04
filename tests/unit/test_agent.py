@@ -198,7 +198,6 @@ async def test_retried_tool_call_shares_execution_after_the_first_request_is_can
 
     class _FakeRemoteTools:
         native_tools: frozenset[str] | None = None
-        read_only_tools: frozenset[str] = frozenset()
         defer_until_gate: bool = False
 
         async def __call__(self, proposed: vf.ToolCall) -> vf.ToolMessage:
@@ -420,20 +419,15 @@ async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
     assert timed_out.stop_condition == "agent_timeout" and not timed_out.errors
 
 
-async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
+async def test_sampled_remote_tool_distinguishes_result_from_policy_deny_and_persists():
     executed: list[str] = []
-    started = asyncio.Event()
-    release = asyncio.Event()
 
     class _FakeRemoteTools:
-        native_tools: frozenset[str] | None = frozenset({"Read", "Edit", "bash"})
-        read_only_tools: frozenset[str] = frozenset({"Read"})
+        native_tools: frozenset[str] | None = frozenset({"Read", "bash"})
         defer_until_gate: bool = False
 
         async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
             executed.append(call.id)
-            started.set()
-            await release.wait()
             return vf.ToolMessage(
                 tool_call_id=call.id, name=call.name, content="ran-ok"
             )
@@ -459,8 +453,7 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
         content="",
         tool_calls=[
             vf.ToolCall(id="blocked", name="Read", arguments='{"path": "secret"}'),
-            vf.ToolCall(id="allowed", name="Read", arguments='{"path": "a.py"}'),
-            vf.ToolCall(id="second", name="Read", arguments='{"path": "b.py"}'),
+            vf.ToolCall(id="allowed", name="bash", arguments='{"command": "ls"}'),
         ],
     )
     turn = graph.prepare_turn(
@@ -472,13 +465,6 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
         )
     )
     assert await session.gate_tool_calls(node, "chat_completions") is None
-
-    # Pre-execution skips the blocked call and starts ONLY the first approved read-only call.
-    session.pre_execute_approved_tool(node)
-    await asyncio.wait_for(started.wait(), timeout=1.0)
-    assert executed == ["allowed"]
-    # Session is unsettled while pre-execution is running (blocks snapshot pause mid-exec).
-    assert not session.settled.is_set()
 
     # Blocked call returns its policy replacement without executing.
     blocked_decision = await session.decide_tool("blocked", "Read", {"path": "secret"})
@@ -491,16 +477,14 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
             "content": "POLICY_BLOCKED",
         },
     }
-    assert executed == ["allowed"]
+    assert executed == []
 
-    # Completing pre-exec lets decide_tool join the cached receipt without re-running.
-    release.set()
-    allowed_decision = await session.decide_tool("allowed", "Read", {"path": "a.py"})
+    # Approved remote call executes on decide_tool and caches as `"result"`.
+    allowed_decision = await session.decide_tool("allowed", "bash", {"command": "ls"})
     assert allowed_decision["action"] == "result"
     assert allowed_decision["message"]["content"] == "ran-ok"
-    # Repeat calls after pre-exec and policy blocks preserve their distinct actions.
     assert (
-        await session.decide_tool("allowed", "Read", {"path": "a.py"})
+        await session.decide_tool("allowed", "bash", {"command": "ls"})
         == allowed_decision
     )
     assert (
@@ -508,7 +492,6 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
         == blocked_decision
     )
     assert executed == ["allowed"]
-    assert session.settled.is_set()
 
     # Checkpoint / restore preserves `"result"` vs `"deny"` verdicts.
     snap = session.checkpoint()
@@ -520,7 +503,7 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     )
     restored.restore(snap)
     assert (
-        await restored.decide_tool("allowed", "Read", {"path": "a.py"})
+        await restored.decide_tool("allowed", "bash", {"command": "ls"})
         == allowed_decision
     )
     assert (
@@ -529,126 +512,11 @@ async def test_pre_execute_approved_tool_overlaps_and_respects_policy_blocks():
     )
 
 
-async def test_pre_execute_skips_mutating_tools_and_does_not_skip_ahead():
-    executed: list[str] = []
-
-    class _FakeRemoteTools:
-        native_tools: frozenset[str] | None = frozenset({"Read", "Edit", "bash"})
-        read_only_tools: frozenset[str] = frozenset({"Read"})
-        defer_until_gate: bool = False
-
-        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
-            executed.append(call.id)
-            return vf.ToolMessage(
-                tool_call_id=call.id, name=call.name, content=f"ran:{call.id}"
-            )
-
-    trace = make_trace()
-    session = RolloutSession(
-        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
-        trace,
-        gates_tools=True,
-        remote_tool_handler=_FakeRemoteTools(),
-    )
-    msg = AssistantMessage(
-        content="",
-        tool_calls=[
-            vf.ToolCall(
-                id="mutating",
-                name="Edit",
-                arguments='{"path": "a.py", "old_string": "x", "new_string": "y"}',
-            ),
-            vf.ToolCall(id="later_read", name="Read", arguments='{"path": "a.py"}'),
-        ],
-    )
-    turn = graph.prepare_turn(
-        trace, [vf.UserMessage(content="go")], dialect="chat_completions"
-    )
-    node = turn.commit(
-        vf.Response(
-            id="", created=0, model="test", message=msg, finish_reason="tool_calls"
-        )
-    )
-    assert await session.gate_tool_calls(node, "chat_completions") is None
-
-    # Mutating call must not pre-execute, and must block pre-execution of later reads.
-    session.pre_execute_approved_tool(node)
-    await asyncio.sleep(0)
-    assert executed == []
-    assert session.settled.is_set()
-
-    # Execution happens only once decide_tool() arrives.
-    decision = await session.decide_tool(
-        "mutating", "Edit", {"path": "a.py", "old_string": "x", "new_string": "y"}
-    )
-    assert decision["action"] == "result"
-    assert decision["message"]["content"] == "ran:mutating"
-    assert executed == ["mutating"]
-
-
-async def test_pre_executed_read_rejected_before_gate_does_not_crash_pin():
-    """If a harness rejects a pre-executed read-only call before `/tool`,
-    `pin_tool_results` must keep the harness's validation error without crashing."""
-
-    class _ReadHandler:
-        native_tools: frozenset[str] | None = frozenset({"Read"})
-        read_only_tools: frozenset[str] = frozenset({"Read"})
-        defer_until_gate: bool = False
-
-        async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:
-            return vf.ToolMessage(
-                tool_call_id=call.id, name=call.name, content="speculative-body"
-            )
-
-    trace = make_trace()
-    session = RolloutSession(
-        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
-        trace,
-        gates_tools=True,
-        remote_tool_handler=_ReadHandler(),
-    )
-    call = vf.ToolCall(id="r1", name="Read", arguments='{"file_path": "a.txt"}')
-    turn = graph.prepare_turn(
-        trace, [vf.UserMessage(content="read")], dialect="chat_completions"
-    )
-    node = turn.commit(
-        vf.Response(
-            id="",
-            created=0,
-            model="test",
-            message=AssistantMessage(content="", tool_calls=[call]),
-            finish_reason="tool_calls",
-        )
-    )
-    assert await session.gate_tool_calls(node, "chat_completions") is None
-    session.pre_execute_approved_tool(node)
-    await session.settled.wait()
-
-    # Harness never calls `/tool` and sends its local validation error on the next turn.
-    key = (node, "r1")
-    assert key not in session.pinned_tool_results
-    assert session.tool_decisions[key] is None
-    next_req = vf.Request(
-        messages=[
-            vf.UserMessage(content="read"),
-            AssistantMessage(content="", tool_calls=[call]),
-            vf.ToolMessage(
-                tool_call_id="r1", name="Read", content="local validation error"
-            ),
-        ]
-    )
-    pinned = session.pin_tool_results(
-        next_req, "chat_completions", known_path=[0, node]
-    )
-    assert pinned.messages[-1].content == "local validation error"
-
-
 async def test_deferred_native_tool_distinguishes_result_from_policy_deny():
     executed: list[str] = []
 
     class _DeferredRemoteTools:
         native_tools: frozenset[str] | None = None
-        read_only_tools: frozenset[str] = frozenset()
         defer_until_gate: bool = True
 
         async def __call__(self, call: vf.ToolCall) -> vf.ToolMessage:

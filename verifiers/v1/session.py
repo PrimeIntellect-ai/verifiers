@@ -1161,81 +1161,12 @@ class RolloutSession:
                 self._tool_receipts.pop(key, None)
             raise
 
-    def pre_execute_approved_tool(self, node: int) -> None:
-        """Start the first policy-approved read-only native tool call in the
-        background while the model response travels over the tunnel to the harness
-        sandbox.
-
-        Runs only after `gate_tool_calls()` has approved the call (`tool_decisions[key]
-        is None`). Blocked calls never enter here, and mutating tools wait for `/tool`
-        so a harness rejection cannot leave an unrecorded workspace mutation behind.
-        When the harness's `/tool` request arrives, `_tool_once()` joins the
-        already-running or finished receipt task.
-        """
-        if self.stopped or not self.flowing.is_set():
-            return
-        handler = self.remote_tool_handler
-        if handler is None or handler.defer_until_gate:
-            return
-        read_only = handler.read_only_tools
-        if not read_only:
-            return
-        assistant = self.trace.nodes[node].message
-        if not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
-            return
-        native_tools = handler.native_tools
-        for call in assistant.tool_calls:
-            key: ToolResultKey = (node, call.id)
-            if (
-                self.tool_decisions.get(key) is not None
-                or key not in self.tool_decisions
-            ):
-                continue
-            if (
-                native_tools is not None and call.name not in native_tools
-            ) or call.name not in read_only:
-                # An earlier non-native or mutating call comes first; don't run a
-                # later read-only call ahead of it where it could observe stale state.
-                return
-            if key in self._tool_receipts:
-                return
-
-            # Enter committing() synchronously before yielding to the event loop so
-            # no queued checkpoint can slip through settled.wait() while this tool runs.
-            self._committing += 1
-            self.settled.clear()
-
-            async def _run_pre_exec(
-                leaf: int = node, target_call: ToolCall = call
-            ) -> dict:
-                try:
-                    verdict = await self._run_remote_tool(target_call)
-                    return self._decision_payload(verdict, action="result")
-                finally:
-                    self._committing -= 1
-                    if not self._committing:
-                        self.settled.set()
-
-            task = asyncio.create_task(_run_pre_exec())
-            # Suppress unhandled-exception warnings if the rollout aborts before `/tool` joins.
-            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-            self.adopt(task)
-            self._tool_receipts[key] = (call, task)
-            return
-
-    def _commit_remote_result(self, key: ToolResultKey, decision: dict) -> dict:
-        """Record a remote execution verdict once `/tool` has actually been consulted."""
-        if decision.get("action") == "result" and isinstance(
-            decision.get("message"), dict
-        ):
-            verdict = ToolMessage.model_validate(decision["message"])
-            self.tool_decisions[key] = verdict
-            self.remote_tool_results.add(key)
-            self.pinned_tool_results[key] = verdict
-        return decision
-
     async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
         verdict = await self._run_remote_tool(call)
+        key: ToolResultKey = (leaf, call.id)
+        self.tool_decisions[key] = verdict
+        self.remote_tool_results.add(key)
+        self.pinned_tool_results[key] = verdict
         return self._decision_payload(verdict, action="result")
 
     async def decide_tool(
@@ -1309,10 +1240,7 @@ class RolloutSession:
                 if native_tools is None or call.name in native_tools:
                     if key not in self.tool_decisions:
                         raise HarnessError("split tool gate has no policy decision")
-                    decision = await self._tool_once(
-                        leaf, call, self._execute_sampled_tool
-                    )
-                    return self._commit_remote_result(key, decision)
+                    return await self._tool_once(leaf, call, self._execute_sampled_tool)
             action: Literal["deny", "result"] = (
                 "result" if key in self.remote_tool_results else "deny"
             )

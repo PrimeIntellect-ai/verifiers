@@ -116,7 +116,6 @@ class _RemoteShellTools:
 
     runtime: Runtime
     native_tools: frozenset[str] | None = None
-    read_only_tools: frozenset[str] = frozenset()
     defer_until_gate: bool = True
 
     async def checkpoint(self) -> dict[str, Any] | None:

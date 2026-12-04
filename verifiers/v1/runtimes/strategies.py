@@ -125,14 +125,7 @@ class _DirectDeployment(_DeploymentStrategy):
             if b is not None
         ]
         if to_start:
-            prime_targets = [b for b in to_start if isinstance(b, PrimeBackend)]
             if (
-                len(prime_targets) == len(to_start)
-                and PrimeBackend.can_gang(prime_targets)
-                and PrimeBackend.start is PrimeBackend._default_start
-            ):
-                await d.own_gang(prime_targets)
-            elif (
                 d.has_harness
                 and d.borrowed_runtime is None
                 and isinstance(d.execution_backend, DockerBackend)
@@ -332,7 +325,9 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         await super().close(deployment)
 
 
-def _deployment_strategy(backend, spec, tool_vms=None):
+def _deployment_strategy(
+    backend, spec, tool_vms=None, *, has_harness: bool = False, borrowed: bool = False
+):
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")
@@ -354,6 +349,12 @@ def _deployment_strategy(backend, spec, tool_vms=None):
                 "cannot run Compose services; use ServicesSpec on Prime or local Docker"
             )
         return _ContainerDeployment()
-    if isinstance(backend, PrimeBackend) and tool_vms:
+    # Every owned Prime split rollout (even 2-VM workspace + harness with no tool VMs)
+    # joins a Prime private LAN so both VMs share gang placement, LAN rules, and
+    # atomic network snapshots. Borrowed Prime workspaces (e.g. agent.provision()) are
+    # already booted outside a LAN and stay on _DirectDeployment.
+    if isinstance(backend, PrimeBackend) and (
+        tool_vms or (has_harness and not borrowed)
+    ):
         return _PrivateNetworkDeployment()
     return _DirectDeployment()

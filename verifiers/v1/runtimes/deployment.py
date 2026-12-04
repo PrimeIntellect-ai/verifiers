@@ -127,7 +127,13 @@ class Deployment:
         )
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
-        self._strategy = _deployment_strategy(backend, spec, self.tool_vms)
+        self._strategy = _deployment_strategy(
+            backend,
+            spec,
+            self.tool_vms,
+            has_harness=self.has_harness,
+            borrowed=self.borrowed_runtime is not None,
+        )
         self.target_backends: dict[str, RuntimeBackend] = {}
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
@@ -161,17 +167,6 @@ class Deployment:
         self._stack.push_async_callback(backend.stop)
         await backend.start()
         return backend
-
-    async def own_gang(self, backends: list[PrimeBackend]) -> list[PrimeBackend]:
-        """Acquire multiple Prime targets together on one physical node via gang scheduling."""
-        for backend in backends:
-            if id(backend) in self._owned:
-                raise ValueError("runtime already owned by this deployment")
-            self._owned.add(id(backend))
-            register(backend)
-            self._stack.push_async_callback(backend.stop)
-        await PrimeBackend.start_gang(backends)
-        return backends
 
     async def enter(self, resource):
         """Own a provider resource such as a network or composed service group."""
@@ -316,7 +311,12 @@ class Deployment:
         backend = self.execution_backend
         harness_backend = self.harness_backend
 
-        if not self.tool_vms:
+        use_network = (
+            isinstance(backend, PrimeBackend)
+            and getattr(backend, "lan", None) is not None
+        ) or bool(self.tool_vms)
+
+        if not use_network:
             if harness_backend is None:
                 snap = await backend.snapshot(
                     (lambda s: on_taken({WORKSPACE: s}))

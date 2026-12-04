@@ -52,8 +52,19 @@ from acp_adapter import server
 
 
 class GatedACPAgent(server.HermesACPAgent):
+    # `gated_dispatch` already enforces the rollout's `/tool` gate before any
+    # file mutation executes; disable Hermes' redundant ACP edit-approval
+    # prompt, which emits synthetic `edit-approval-*` IDs unknown to `/tool`.
+    _EDIT_APPROVAL_POLICY_DEFAULT = "session"
+    _MODE_DEFAULT = "dont_ask"
+
     def __new__(cls, session_manager=None):
         return object.__new__(cls)
+
+    def _wire_turn_callbacks(self, *args, **kwargs):
+        cbs = super()._wire_turn_callbacks(*args, **kwargs)
+        cbs.edit_approval_requester = None
+        return cbs
 
 
 server.HermesACPAgent = GatedACPAgent

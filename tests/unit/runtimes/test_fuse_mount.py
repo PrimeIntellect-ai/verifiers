@@ -239,6 +239,26 @@ assert (p / "written.txt").read_text() == "from harness\\n"
             _, err = await asyncio.wait_for(proc.communicate(), timeout=15)
             assert proc.returncode == 0, err.decode()
             assert await ws.read("written.txt") == b"from harness\n"
+
+            # Verify immediate read-after-write consistency when the workspace VM
+            # modifies a file directly (simulating a remote Bash call) followed by
+            # `invalidate_cache()` — kernel entry/attr TTL must be 0 so no stale
+            # dentry or size is served.
+            await ws.write("doc.txt", b"updated-from-remote-bash-longer\n")
+            fuse.invalidate_cache()
+            proc2 = await asyncio.create_subprocess_exec(
+                os.sys.executable,
+                "-c",
+                f"""
+from pathlib import Path
+p = Path({mount_dir!r})
+assert (p / "doc.txt").read_text() == "updated-from-remote-bash-longer\\n"
+""",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err2 = await asyncio.wait_for(proc2.communicate(), timeout=15)
+            assert proc2.returncode == 0, err2.decode()
         finally:
             await fuse.unmount()
             Path(mount_dir).rmdir()

@@ -40,7 +40,7 @@ from verifiers.v1.errors import RolloutError
 from verifiers.v1.semantic import ACPInfo, routing_session_id
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
 from verifiers.v1.trace import InterceptRecord
-from verifiers.v1.types import AssistantMessage, Message, Response, Tool
+from verifiers.v1.types import AssistantMessage, Message, Response, Tool, Usage
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
@@ -72,20 +72,16 @@ def register_gateway_routes(server: InterceptionServer, app: web.Application) ->
 def _serialize_turn_response(
     *,
     node: int,
-    prompt_node_ids: list[int],
     response: Response,
     wire_content_type: str,
     wire_body: bytes,
     is_sse: bool,
     call: Any,
-    model: str,
-    sampling: dict[str, Any],
 ) -> dict[str, Any]:
     # Strip heavy numpy token arrays before crossing Prime Tunnel; host Trace owns them.
     light_response = response.model_copy(update={"tokens": None, "raw": None})
     return {
         "node": node,
-        "prompt_node_ids": prompt_node_ids,
         "response": light_response.model_dump(mode="json"),
         "raw": response.raw if is_sse and response.raw is not None else None,
         "wire": {
@@ -94,7 +90,6 @@ def _serialize_turn_response(
             "is_sse": is_sse,
         },
         "call": call.model_dump(mode="json") if call is not None else None,
-        "route": {"model": model, "sampling": sampling},
     }
 
 
@@ -300,9 +295,6 @@ async def handle_gateway_turn(
                     node = turn.commit(call_response)
                     if req_rewrites:
                         session.trace.request_rewrites.extend(req_rewrites)
-                    prompt_node_ids = graph.path_node_ids(
-                        session.trace, session.trace.nodes[node].parent
-                    )
                     if streaming:
                         wire_body = (
                             events
@@ -367,32 +359,32 @@ async def handle_gateway_turn(
         last_call = session.trace.calls[-1] if session.trace.calls else None
         result_payload = _serialize_turn_response(
             node=node,
-            prompt_node_ids=prompt_node_ids,
             response=call_response,
             wire_content_type=wire_ct,
             wire_body=wire_body,
             is_sse=streaming,
             call=last_call,
-            model=model,
-            sampling=ctx.sampling.model_dump(exclude_none=True),
         )
         resp = web.json_response(result_payload)
         existing.response = _capture_response(resp)
         existing.completed_at = time.monotonic()
         return resp
 
+    async def _finish_turn() -> None:
+        await session.flowing.wait()
+        existing.sent = True
+        existing.completed_at = time.monotonic()
+        if existing.inflight is future:
+            existing.inflight = None
+        if not future.done():
+            future.set_result(existing.response)
+
     task = asyncio.create_task(execute_turn())
     try:
         done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_GRACE_SECONDS)
         if done:
             resp = task.result()
-            await session.flowing.wait()
-            existing.sent = True
-            existing.completed_at = time.monotonic()
-            if existing.inflight is future:
-                existing.inflight = None
-            if not future.done():
-                future.set_result(existing.response)
+            await _finish_turn()
             return resp
         # Keep the tunnel alive with NDJSON heartbeats for long model turns.
         stream = web.StreamResponse(
@@ -412,13 +404,7 @@ async def handle_gateway_turn(
         except ConnectionResetError:
             connected = False
         resp = await task
-        await session.flowing.wait()
-        existing.sent = True
-        existing.completed_at = time.monotonic()
-        if existing.inflight is future:
-            existing.inflight = None
-        if not future.done():
-            future.set_result(existing.response)
+        await _finish_turn()
         if connected:
             envelope = (
                 json.dumps(
@@ -563,8 +549,6 @@ async def handle_gateway_judge(
         async with build_async_openai(judge_cfg) as client:
             completion = await client.chat.completions.create(**call_kwargs)
         choice = completion.choices[0]
-        from verifiers.v1.types import Usage
-
         usage = Usage.from_openai(completion.usage)
         text = choice.message.content or ""
         refusal = getattr(choice.message, "refusal", None)

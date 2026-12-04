@@ -34,21 +34,25 @@ from pydantic_core import from_json
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.dialects.base import PROVIDER_CAPABILITY_POLICY_CODE
 from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.errors import RolloutError, TaskError
 from verifiers.v1.interception.server import (
     IDEMPOTENCY_KEY_HEADER,
     MAX_REQUEST_BODY,
     SERVER_HEADER,
+    _bearer_token,
     _error_response,
+    _handle_execution_request,
+    _handle_tool_request,
     _mark_response,
+    _read_json_object,
+    _stream_execution_response,
 )
 from verifiers.v1.semantic import extract_acp_info
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Message, Response, ToolMessage
-from verifiers.v1.utils.logging import clip, get_logger
+from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
@@ -234,6 +238,7 @@ class HarnessSessionServer:
         gateway: GatewayClient,
         on_workspace_auth_update: Callable[[dict[str, Any]], Awaitable[None]]
         | None = None,
+        on_workspace_reset: Callable[[], None] | None = None,
         control_socket_path: str | None = None,
         fuse_mount: Any = None,
     ) -> None:
@@ -241,6 +246,7 @@ class HarnessSessionServer:
         self.box_secret = box_secret
         self.gateway = gateway
         self._on_workspace_auth_update = on_workspace_auth_update
+        self._on_workspace_reset = on_workspace_reset
         self.control_socket_path = control_socket_path
         self.fuse_mount = fuse_mount
         self.host = "127.0.0.1"
@@ -267,7 +273,6 @@ class HarnessSessionServer:
         app.router.add_get("/execution/stream", self.handle_execution_stream)
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
-        app.router.add_route("*", "/mcp/{capability}", self.handle_mcp_proxy)
 
         with contextlib.suppress(ImportError):
             from verifiers.v1.judge import _judge_gateway_proxy
@@ -345,10 +350,15 @@ class HarnessSessionServer:
         await self.gateway.close()
 
     def _authorized_bearer(self, request: web.Request) -> bool:
-        auth_headers = request.headers.getall("Authorization", [])
-        raw = auth_headers[0] if len(auth_headers) == 1 else ""
-        token = raw.removeprefix("Bearer ") if raw.startswith("Bearer ") else ""
+        token = _bearer_token(request)
         return bool(token) and token == self.box_secret
+
+    async def _read_authorized_json(self, request: web.Request) -> dict | web.Response:
+        if not self._authorized_bearer(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if self.session.released:
+            return web.json_response({"error": "rollout concluded"}, status=409)
+        return await _read_json_object(request)
 
     def _model_handler(self, dialect: Dialect):
         async def handler(request: web.Request) -> web.StreamResponse:
@@ -672,142 +682,34 @@ class HarnessSessionServer:
 
     async def handle_tool(self, request: web.Request) -> web.Response:
         """Local `/tool`: policy gate + direct workspace execution (0 tunnel hops)."""
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        session = self.session
-        if session.released:
-            return web.json_response({"error": "rollout concluded"}, status=409)
-        try:
-            body = from_json(await request.read())
-        except (ConnectionError, ValueError):
-            return web.json_response(
-                {"error": "incomplete or invalid request"}, status=400
-            )
-        if not isinstance(body, dict):
-            return web.json_response({"error": "expected an object"}, status=400)
-        with session.waits():
-            await session.flowing.wait()
-            try:
-                with session.committing():
-                    verdict = await session.decide_tool(
-                        str(body.get("tool_call_id", "")),
-                        body.get("name"),
-                        body.get("arguments"),
-                    )
-            except RolloutError as error:
-                session.error = error
-                await session.flowing.wait()
-                return web.json_response({"error": str(error)}, status=400)
-            # Guard harness-local file tools against path escapes outside the
-            # mounted workspace (prevents reading Harness VM secrets like /proc or /tmp).
-            if self.fuse_mount is not None and verdict.get("action") == "allow":
-                from verifiers.v1.harnesses.utils.remote_shell import (
-                    validate_workspace_tool_paths,
-                )
-
-                deny_reason = validate_workspace_tool_paths(
-                    body.get("arguments"), self.fuse_mount.mountpoint
-                )
-                if deny_reason is not None:
-                    verdict = {
-                        "action": "deny",
-                        "message": {
-                            "role": "tool",
-                            "tool_call_id": str(body.get("tool_call_id", "")),
-                            "name": body.get("name"),
-                            "content": f"error: {deny_reason}",
-                        },
-                    }
-            # Invalidate the FUSE metadata cache after any remote workspace tool
-            # (e.g. Bash) finishes so subsequent native Read/Edit/Glob/Grep calls
-            # immediately observe files created or modified by the command.
-            if self.fuse_mount is not None and verdict.get("action") == "result":
-                self.fuse_mount.invalidate_cache()
-            await session.flowing.wait()
-            return web.json_response(verdict)
+        body = await self._read_authorized_json(request)
+        if isinstance(body, web.Response):
+            return body
+        return await _handle_tool_request(
+            self.session,
+            body,
+            workspace_root=(
+                self.fuse_mount.mountpoint if self.fuse_mount is not None else None
+            ),
+            on_result=(
+                self.fuse_mount.invalidate_cache
+                if self.fuse_mount is not None
+                else None
+            ),
+        )
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Local `/execution`: registered workspace worker control (0 tunnel hops)."""
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        session = self.session
-        if session.released or session.execution_bridge is None:
-            return web.json_response({"error": "execution unavailable"}, status=409)
-        try:
-            body = from_json(await request.read())
-        except (ConnectionError, ValueError):
-            return web.json_response(
-                {"error": "incomplete or invalid request"}, status=400
-            )
-        if not isinstance(body, dict):
-            return web.json_response({"error": "expected an object"}, status=400)
-        await session.flowing.wait()
-        try:
-            result = await session.execution_bridge.handle(body)
-            await session.flowing.wait()
-            response = web.json_response(result)
-            try:
-                await response.prepare(request)
-                await response.write_eof()
-            except ConnectionResetError:
-                return response
-            req_id = body.get("request_id")
-            if isinstance(req_id, str):
-                session.execution_bridge.mark_sent(req_id)
-            return response
-        except RolloutError as error:
-            session.error = error
-            return web.json_response({"error": str(error)}, status=400)
+        body = await self._read_authorized_json(request)
+        if isinstance(body, web.Response):
+            return body
+        return await _handle_execution_request(request, self.session, body)
 
     async def handle_execution_stream(self, request: web.Request) -> web.StreamResponse:
         """Local `/execution/stream`: binary-framed workspace stdout/stderr (0 tunnel hops)."""
         if not self._authorized_bearer(request):
             return web.json_response({"error": "unauthorized"}, status=401)
-        session = self.session
-        if session.released or session.execution_bridge is None:
-            return web.json_response({"error": "execution unavailable"}, status=409)
-        process_id = request.query.get("process_id", "")
-        stream_name = request.query.get("stream", "")
-        try:
-            after_seq = int(request.query.get("after_seq", "0"))
-        except ValueError:
-            return web.json_response({"error": "invalid after_seq"}, status=400)
-        if not process_id or stream_name not in ("stdout", "stderr"):
-            return web.json_response({"error": "invalid stream parameters"}, status=400)
-        await session.flowing.wait()
-        response = web.StreamResponse(
-            status=200, headers={"Content-Type": "application/octet-stream"}
-        )
-        await response.prepare(request)
-        await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
-        try:
-            async for seq, chunk in session.execution_bridge.iter_stream(
-                process_id, stream_name, after_seq=after_seq
-            ):
-                await session.flowing.wait()
-                header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
-                await response.write(header + chunk)
-            await response.write((0).to_bytes(12, "big"))
-            await response.write_eof()
-        except RolloutError as error:
-            logger.warning(
-                "Local execution stream failed process_id=%s stream=%s - %s: %s",
-                process_id,
-                stream_name,
-                type(error).__name__,
-                clip(str(error)),
-            )
-            msg = b"execution stream failed"
-            with contextlib.suppress(ConnectionResetError, RuntimeError):
-                await response.write(
-                    ((1 << 64) - 1).to_bytes(8, "big")
-                    + len(msg).to_bytes(4, "big")
-                    + msg
-                )
-                await response.write_eof()
-        except ConnectionResetError:
-            pass
-        return response
+        return await _stream_execution_response(request, self.session)
 
     async def handle_state_get(self, request: web.Request) -> web.Response:
         if not self._authorized_bearer(request):
@@ -832,40 +734,6 @@ class HarnessSessionServer:
         self.session.trace.state = new_state
         self._state_dirty = True
         return web.json_response({"ok": True})
-
-    async def handle_mcp_proxy(self, request: web.Request) -> web.StreamResponse:
-        """Forward host-proxied `/mcp/{capability}` calls to the cluster Host Gateway."""
-        capability = request.match_info["capability"]
-        target = f"{self.gateway.gateway_url}/mcp/{capability}"
-        if request.rel_url.raw_query_string:
-            target = f"{target}?{request.rel_url.raw_query_string}"
-        headers = {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower()
-            not in {
-                "host",
-                "content-length",
-                "content-encoding",
-                "connection",
-                "keep-alive",
-                "transfer-encoding",
-            }
-        }
-        body = await request.read() if request.can_read_body else b""
-        stream = web.StreamResponse()
-        async with self.gateway._client.stream(
-            request.method, target, headers=headers, content=body
-        ) as upstream:
-            stream.set_status(upstream.status_code)
-            for k, v in upstream.headers.multi_items():
-                if k.lower() not in {"connection", "keep-alive", "transfer-encoding"}:
-                    stream.headers.add(k, v)
-            await stream.prepare(request)
-            async for chunk in upstream.aiter_raw():
-                await stream.write(chunk)
-            await stream.write_eof()
-        return stream
 
     # --- Host-to-Session control socket handlers -------------------------------
 
@@ -929,12 +797,10 @@ class HarnessSessionServer:
         session.hold()
         while not session.settled.is_set():
             await session.settled.wait()
-        exec_state = None
-        tools_state = None
         if session.execution_bridge is not None:
-            exec_state = await session.execution_bridge.checkpoint()
+            await session.execution_bridge.checkpoint()
         if session.remote_tool_handler is not None:
-            tools_state = await session.remote_tool_handler.checkpoint()
+            await session.remote_tool_handler.checkpoint()
         if self.fuse_mount is not None:
             await self.fuse_mount.pause()
         outcomes = list(self._pending_outcomes)
@@ -947,17 +813,14 @@ class HarnessSessionServer:
                 ),
                 "state_dirty": self._state_dirty,
                 "pending_outcomes": outcomes,
-                "has_exec_cursors": exec_state is not None,
-                "has_tools_cursors": tools_state is not None,
-                "last_node": len(session.trace.nodes) - 1
-                if session.trace.nodes
-                else None,
             }
         )
 
     async def control_resume(self, request: web.Request) -> web.Response:
         del request
         session = self.session
+        if self._on_workspace_reset is not None:
+            self._on_workspace_reset()
         reattaches = []
         if session.execution_bridge is not None:
             reattaches.append(session.execution_bridge.reattach())
@@ -1015,7 +878,7 @@ def _import_symbol(ref: str) -> Any:
 
 async def _build_daemon_session(
     boot: dict[str, Any], gateway: GatewayClient
-) -> tuple[RolloutSession, Any]:
+) -> tuple[RolloutSession, Any, Any]:
     """Reconstruct `RolloutSession` + `ScopedPrimeBackend` inside the harness VM."""
     from verifiers.v1.clients import ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
@@ -1073,11 +936,6 @@ async def _build_daemon_session(
                 harness_cls_ref,
                 exc,
             )
-    else:
-        from verifiers.v1.utils.loaders import harness_config_type, load_harness
-
-        harness_cls_type = harness_config_type(harness_cfg_data["id"])
-        harness = load_harness(harness_cls_type.model_validate(harness_cfg_data))
 
     # Reconstruct Task + hooks (only when the task defines @intercept or @stop hooks,
     # or custom State; otherwise a plain Task(TaskData) suffices).
@@ -1188,6 +1046,7 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         box_secret=str(boot["box_secret"]),
         gateway=gateway,
         on_workspace_auth_update=on_ws_auth,
+        on_workspace_reset=ws_backend.reset_client,
         control_socket_path=str(boot["control_socket"]),
         fuse_mount=fuse_mount,
     )
@@ -1238,7 +1097,6 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "PROVIDER_CAPABILITY_POLICY_CODE",
     "GatewayClient",
     "HarnessSessionServer",
 ]

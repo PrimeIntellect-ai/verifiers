@@ -42,21 +42,6 @@ _BUNDLE_UPLOAD_CHUNKS = 16
 _BUNDLE_MIN_CHUNK_BYTES = 2 * 1024 * 1024
 _BUNDLE_MAX_CONCURRENT_UPLOADS = 64
 
-_PLATFORM_PROBE = r"""
-os_name=$(uname -s)
-arch=$(uname -m)
-libc=gnu
-if [ "$os_name" = "Linux" ]; then
-    set -- /lib/ld-musl-*.so*
-    if [ -e "$1" ] || (ldd --version 2>&1 | grep -qi musl); then
-        libc=musl
-    fi
-elif [ "$os_name" = "Darwin" ]; then
-    libc=none
-fi
-printf '%s %s %s\n' "$os_name" "$arch" "$libc"
-"""
-
 _BUNDLE_STDLIB_SKIP = frozenset(
     {
         "distutils",
@@ -96,10 +81,7 @@ printf '%s %s %s %s\n' "$mode" "$os_name" "$arch" "$libc"
 exit 42
 """
 
-_BUNDLE_EXTRACT_TAR = r"""
-stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; shift 5
-mkdir -p "$stage"
-cat "$@" | tar -xz -C "$stage"
+_BUNDLE_PUBLISH = r"""
 chmod -R a+rX "$stage"
 if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then
     rm -rf "$scratch"
@@ -110,7 +92,17 @@ else
 fi
 """
 
-_BUNDLE_EXTRACT_PYTHON = r"""
+_BUNDLE_EXTRACT_TAR = (
+    r"""
+stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; shift 5
+mkdir -p "$stage"
+cat "$@" | tar -xz -C "$stage"
+"""
+    + _BUNDLE_PUBLISH
+)
+
+_BUNDLE_EXTRACT_PYTHON = (
+    r"""
 stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; boot_py=$6; shift 6
 chmod 755 "$boot_py"
 mkdir -p "$stage"
@@ -119,19 +111,13 @@ import sys, tarfile
 with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
     tf.extractall(sys.argv[1])
 ' "$stage"
-chmod -R a+rX "$stage"
-if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then
-    rm -rf "$scratch"
-else
-    rm -rf "$target"
-    mv -n "$stage" "$target" 2>/dev/null || { test -x "$target/$check" && { [ -z "$extra_check" ] || test -x "$target/$extra_check"; }; }
-    rm -rf "$scratch"
-fi
 """
+    + _BUNDLE_PUBLISH
+)
 
 
 @dataclass(frozen=True)
-class WorkerPlatform:
+class _WorkerPlatform:
     """Target OS/architecture/libc detected in a workspace sandbox."""
 
     os_name: str
@@ -168,16 +154,16 @@ def _normalize_arch(raw: str) -> str:
     }.get(raw, raw)
 
 
-def _parse_worker_platform(os_name: str, raw_arch: str, libc: str) -> WorkerPlatform:
+def _parse_worker_platform(os_name: str, raw_arch: str, libc: str) -> _WorkerPlatform:
     arch = _normalize_arch(raw_arch)
     if arch not in ("x86_64", "aarch64") or os_name not in ("Linux", "Darwin"):
         raise HarnessError(
             f"unsupported worker platform: {os_name} {raw_arch} ({libc})"
         )
-    return WorkerPlatform(os_name=os_name, arch=arch, libc=libc)
+    return _WorkerPlatform(os_name=os_name, arch=arch, libc=libc)
 
 
-def _host_matches_platform(platform: WorkerPlatform) -> bool:
+def _host_matches_platform(platform: _WorkerPlatform) -> bool:
     if host_platform.system() != platform.os_name:
         return False
     if _normalize_arch(host_platform.machine()) != platform.arch:
@@ -186,21 +172,6 @@ def _host_matches_platform(platform: WorkerPlatform) -> bool:
         is_musl = bool(list(Path("/lib").glob("ld-musl-*.so*")))
         return (platform.libc == "musl") == is_musl
     return True
-
-
-async def detect_worker_platform(runtime: Runtime) -> WorkerPlatform:
-    """Detect OS, normalized CPU arch, and libc inside `runtime` without extra tools."""
-    result = await runtime.run(["sh", "-c", _PLATFORM_PROBE], {})
-    if result.exit_code != 0:
-        raise HarnessError(
-            f"failed to detect worker platform: {(result.stderr or result.stdout).strip()[-500:]}"
-        )
-    parts = result.stdout.strip().split()
-    if len(parts) != 3:
-        raise HarnessError(
-            f"unexpected worker platform probe output: {result.stdout!r}"
-        )
-    return _parse_worker_platform(*parts)
 
 
 # Fast-path in-VM fetch using curl+tar or wget+tar; falls back (exit 42) to host upload
@@ -655,7 +626,7 @@ def _strip_site_packages(site: Path) -> None:
 def _install_uv_binary(
     venv_bin: Path,
     tmp: Path,
-    platform: WorkerPlatform,
+    platform: _WorkerPlatform,
     python_version: str,
     uv_env: dict[str, str],
     label: str,
@@ -689,7 +660,7 @@ def _install_uv_binary(
 
 
 def _precompile_modules(
-    venv_python: Path, site: Path, modules: Sequence[str], platform: WorkerPlatform
+    venv_python: Path, site: Path, modules: Sequence[str], platform: _WorkerPlatform
 ) -> None:
     """Precompile hot startup modules to `.pyc` when the target binary runs on the host."""
     if not modules or not _host_matches_platform(platform):
@@ -785,7 +756,7 @@ def _build_python_worker_bundle_sync(
     *,
     cache_dir: Path,
     python_version: str,
-    platform: WorkerPlatform,
+    platform: _WorkerPlatform,
     prepare_requirements: Callable[[Path], Sequence[str]],
     precompile: Sequence[str] = (),
     include_uv: bool = False,
@@ -1017,40 +988,28 @@ async def install_python_worker_bundle(
                 boot_zip = str(boot_dir / "lib" / built.boot_stdlib_zip_path.name)
                 uploads.append(upload_file(boot_py, payload.boot_python))
                 uploads.append(upload_file(boot_zip, payload.boot_stdlib_zip))
-                await asyncio.gather(*uploads)
-                result = await runtime.run(
-                    [
-                        "sh",
-                        "-ec",
-                        _BUNDLE_EXTRACT_PYTHON,
-                        "vf-bundle",
-                        str(staged),
-                        str(target),
-                        check,
-                        extra_check,
-                        str(scratch),
-                        boot_py,
-                        *remote_parts,
-                    ],
-                    {},
-                )
+                extract_script = _BUNDLE_EXTRACT_PYTHON
+                extract_extra = [boot_py]
             else:
-                await asyncio.gather(*uploads)
-                result = await runtime.run(
-                    [
-                        "sh",
-                        "-ec",
-                        _BUNDLE_EXTRACT_TAR,
-                        "vf-bundle",
-                        str(staged),
-                        str(target),
-                        check,
-                        extra_check,
-                        str(scratch),
-                        *remote_parts,
-                    ],
-                    {},
-                )
+                extract_script = _BUNDLE_EXTRACT_TAR
+                extract_extra = []
+            await asyncio.gather(*uploads)
+            result = await runtime.run(
+                [
+                    "sh",
+                    "-ec",
+                    extract_script,
+                    "vf-bundle",
+                    str(staged),
+                    str(target),
+                    check,
+                    extra_check,
+                    str(scratch),
+                    *extract_extra,
+                    *remote_parts,
+                ],
+                {},
+            )
             if result.exit_code:
                 raise HarnessError(
                     f"{label} worker bundle install failed: "

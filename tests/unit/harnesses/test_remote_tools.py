@@ -339,36 +339,6 @@ async def test_multibyte_utf8_and_truncated_utf8_decode_cleanly():
         assert len(text) == 32768
 
 
-def test_read_only_tools_classification():
-    from verifiers.v1.harness import RemoteToolHandler
-    from verifiers.v1.harnesses.browser_use.harness import _BrowserRemoteTools
-    from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
-    from verifiers.v1.harnesses.utils.remote_runtime import _RemoteShellTools
-
-    dummy = object()
-    claude = WorkspaceShellTools(runtime=dummy, harness="claude_code")  # type: ignore[arg-type]
-    assert isinstance(claude, RemoteToolHandler)
-    assert claude.read_only_tools == frozenset({"TaskOutput", "TaskList"})
-
-    deepseek = WorkspaceShellTools(runtime=dummy, harness="deepseek")  # type: ignore[arg-type]
-    assert deepseek.read_only_tools == frozenset()
-
-    hermes = WorkspaceShellTools(runtime=dummy, harness="hermes_agent")  # type: ignore[arg-type]
-    assert hermes.read_only_tools == frozenset()
-
-    openclaw = OpenClawRemoteTools(runtime=dummy)  # type: ignore[arg-type]
-    assert isinstance(openclaw, RemoteToolHandler)
-    assert openclaw.read_only_tools == frozenset()
-
-    shell = _RemoteShellTools(runtime=dummy)  # type: ignore[arg-type]
-    assert isinstance(shell, RemoteToolHandler)
-    assert shell.read_only_tools == frozenset()
-
-    browser = _BrowserRemoteTools(runtime=dummy, program=["python"], env={})  # type: ignore[arg-type]
-    assert isinstance(browser, RemoteToolHandler)
-    assert browser.read_only_tools == frozenset()
-
-
 async def test_bash_search_requires_key_and_honors_empty_mask(monkeypatch):
     monkeypatch.delenv("SERPER_API_KEY", raising=False)
     async with provision_runtime(SubprocessConfig(), name="test-bash-key") as runtime:

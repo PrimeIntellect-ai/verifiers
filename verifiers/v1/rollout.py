@@ -987,20 +987,7 @@ class Rollout:
                         has_system = system_prompt is not None
                         if has_system:
                             messages.insert(0, SystemMessage(content=system_prompt))
-                        if self._remote_session is not None:
-                            resp = await self._remote_session.prepare_users(messages)
-                            from pydantic import TypeAdapter
-
-                            from verifiers.v1.types import Message
-
-                            messages = TypeAdapter(list[Message]).validate_python(
-                                resp["messages"]
-                            )
-                        else:
-                            prepared, _ = await self._session.prepare_users(
-                                Request(messages=messages)
-                            )
-                            messages = prepared.messages
+                        messages, _ = await self._prepare_users(messages)
                         if has_system:
                             messages = messages[1:]
                         rewritten_prompt = (
@@ -1066,40 +1053,36 @@ class Rollout:
                         group.create_task(open_session())
                 except ExceptionGroup as failed:
                     raise failed.exceptions[0]
-                if self._remote_session is not None and restored:
-                    async with boundary(
-                        RelayError, "reconnecting the harness session server"
-                    ):
-                        await asyncio.gather(
+                if restored and (
+                    self._remote_session is not None or self._relay is not None
+                ):
+                    label = (
+                        "reconnecting the harness session server"
+                        if self._remote_session is not None
+                        else "starting the relay"
+                    )
+                    async with boundary(RelayError, label):
+                        reconnect = (
                             self._remote_session.configure(
                                 gateway_url=upstream,
                                 gateway_token=model_secret,
                                 workspace_auth=workspace_auth,
                                 abort_inflight=True,
-                            ),
-                            *(
-                                relay.connect(_origin(endpoint.url), {})
-                                for relay, endpoint in self._tool_relays.values()
-                            ),
-                        )
-                        await self._remote_session.resume()
-                        await asyncio.gather(
-                            *(
-                                relay.release()
-                                for relay, _ in self._tool_relays.values()
+                            )
+                            if self._remote_session is not None
+                            else self._relay.connect(
+                                upstream, {self._secret: model_secret}
                             )
                         )
-                elif self._relay is not None and restored:
-                    # A restored relay already runs and resends the harness's open
-                    # call: move it to the new tunnel only once the box may reach it.
-                    async with boundary(RelayError, "starting the relay"):
                         await asyncio.gather(
-                            self._relay.connect(upstream, {self._secret: model_secret}),
+                            reconnect,
                             *(
                                 relay.connect(_origin(endpoint.url), {})
                                 for relay, endpoint in self._tool_relays.values()
                             ),
                         )
+                        if self._remote_session is not None:
+                            await self._remote_session.resume()
                         # The snapshot held the tool relays (`_capture`).
                         await asyncio.gather(
                             *(
@@ -1139,6 +1122,98 @@ class Rollout:
         logger.debug("Starting agent")
         return not self._session.stopped
 
+    async def _reattach_components(
+        self,
+        detached: list[tuple[str, Checkpointable]],
+        quiesced_remote: bool,
+    ) -> None:
+        """Reattach every detached component stream after a snapshot; abort on persistent failure."""
+        if quiesced_remote and self._remote_session is not None:
+            try:
+                await run_shielded(self._remote_session.resume())
+            except Exception as error:  # noqa: BLE001
+                if not self._closed:
+                    abort_error = SandboxError(
+                        f"failed to resume harness session after snapshot: {error}"
+                    )
+                    abort_error.__cause__ = error
+                    self._session.abort(abort_error)
+        if not detached:
+            return
+        pending = list(detached)
+        failures: dict[str, BaseException] = {}
+        total_attempts = 1 + len(REATTACH_BACKOFFS)
+        for attempt in range(total_attempts):
+            results = await run_shielded(
+                asyncio.gather(
+                    *(component.reattach() for _, component in pending),
+                    return_exceptions=True,
+                )
+            )
+            next_pending: list[tuple[str, Checkpointable]] = []
+            failures = {}
+            for (key, component), result in zip(pending, results):
+                if isinstance(result, BaseException):
+                    failures[key] = result
+                    next_pending.append((key, component))
+            if not next_pending:
+                break
+            pending = next_pending
+            if attempt < len(REATTACH_BACKOFFS) and not self._closed:
+                delay = REATTACH_BACKOFFS[attempt]
+                for key, error in failures.items():
+                    logger.warning(
+                        "Retrying reattach component %s in %s (attempt %d/%d) - %s: %s",
+                        key,
+                        format_time(delay),
+                        attempt + 2,
+                        total_attempts,
+                        type(error).__name__,
+                        clip(str(error)),
+                        exc_info=logger.isEnabledFor(logging.DEBUG),
+                    )
+                await run_shielded(asyncio.sleep(delay))
+            else:
+                break
+        if failures and not self._closed:
+            first_key, first_error = next(iter(failures.items()))
+            for key, error in failures.items():
+                logger.warning(
+                    "Failed to reattach component %s after snapshot - %s: %s",
+                    key,
+                    type(error).__name__,
+                    clip(str(error)),
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
+            abort_error = SandboxError(
+                f"failed to reattach component {first_key!r} after "
+                f"snapshot: {first_error}"
+            )
+            abort_error.__cause__ = first_error
+            self._session.abort(abort_error)
+
+    async def _prepare_users(self, messages: Messages) -> tuple[Messages, bool]:
+        """Run user-message request interceptors locally or via the in-VM session server.
+        Returns `(rewritten_messages, stopped)`."""
+        if self._remote_session is not None:
+            from pydantic import TypeAdapter
+
+            from verifiers.v1.types import Message
+
+            resp = await self._remote_session.prepare_users(messages)
+            rewritten = TypeAdapter(list[Message]).validate_python(resp["messages"])
+            if resp.get("stopped"):
+                self.trace.stop(str(resp["stopped"]))
+                return rewritten, True
+            return rewritten, False
+        prepared, _ = await self._session.prepare_users(Request(messages=messages))
+        return prepared.messages, self._session.stopped
+
+    def _abandon_on_close(self) -> bool:
+        return bool(
+            self.deployment is not None and self.deployment.destroys_workspace_on_close
+        )
+
     def _uses_remote_session(self, *, restored: bool) -> bool:
         """Whether this rollout runs the split `HarnessSessionServer` inside the harness VM.
 
@@ -1171,24 +1246,23 @@ class Rollout:
             # own egress policy.
             return
         upstream = base_url.rstrip("/")
-        assert self.deployment is not None
-        assert self._endpoint is not None
+        assert self.deployment is not None and self._endpoint is not None
         routes = [
             self._endpoint,
             upstream,
             *([self._workspace_gateway_url] if self._workspace_gateway_url else []),
         ]
+        target = self._remote_session or self._relay
+        assert target is not None
+        await target.wait_connected()
+        await self.deployment.update_harness_routes(routes)
         if self._remote_session is not None:
-            await self._remote_session.wait_connected()
-            await self.deployment.update_harness_routes(routes)
             await self._remote_session.configure(
                 gateway_url=upstream, abort_inflight=True
             )
-            return
-        assert self._relay is not None
-        await self._relay.wait_connected()
-        await self.deployment.update_harness_routes(routes)
-        await self._relay.reroute(upstream)
+        else:
+            assert self._relay is not None
+            await self._relay.reroute(upstream)
 
     async def _setup_harness(self, *, restore: bool = False) -> None:
         """Bind adapters and native workers to the workspace, with one lifecycle."""
@@ -1281,25 +1355,9 @@ class Rollout:
             async with deadline:
                 assert self._harness_session is not None
                 if messages is not None and self._session.request_interceptors:
-                    if self._remote_session is not None:
-                        resp = await self._remote_session.prepare_users(messages)
-                        from pydantic import TypeAdapter
-
-                        from verifiers.v1.types import Message
-
-                        messages = TypeAdapter(list[Message]).validate_python(
-                            resp["messages"]
-                        )
-                        if resp.get("stopped"):
-                            self.trace.stop(str(resp["stopped"]))
-                            return False
-                    else:
-                        prepared, _ = await self._session.prepare_users(
-                            Request(messages=messages)
-                        )
-                        messages = prepared.messages
-                        if self._session.stopped:
-                            return False
+                    messages, stopped = await self._prepare_users(messages)
+                    if stopped:
+                        return False
                 self._session.on_turn_input = on_input
                 assert self.deployment is not None
                 if await self._turn(messages):
@@ -1877,73 +1935,9 @@ class Rollout:
                         on_taken(snapshots)
                     assert checkpoint is not None
                 finally:
-                    # Reattach every detached component stream so the original
-                    # in-place rollout keeps running seamlessly. Never leave a live
-                    # rollout running with a detached component: retry briefly, then
-                    # abort the rollout with SandboxError so it terminates promptly.
-                    if quiesced_remote and self._remote_session is not None:
-                        try:
-                            await run_shielded(self._remote_session.resume())
-                        except Exception as error:  # noqa: BLE001
-                            if not self._closed:
-                                abort_error = SandboxError(
-                                    f"failed to resume harness session after snapshot: {error}"
-                                )
-                                abort_error.__cause__ = error
-                                session.abort(abort_error)
-                    if detached_components:
-                        pending = list(detached_components)
-                        failures: dict[str, BaseException] = {}
-                        total_attempts = 1 + len(REATTACH_BACKOFFS)
-                        for attempt in range(total_attempts):
-                            results = await run_shielded(
-                                asyncio.gather(
-                                    *(component.reattach() for _, component in pending),
-                                    return_exceptions=True,
-                                )
-                            )
-                            next_pending: list[tuple[str, Checkpointable]] = []
-                            failures = {}
-                            for (key, component), result in zip(pending, results):
-                                if isinstance(result, BaseException):
-                                    failures[key] = result
-                                    next_pending.append((key, component))
-                            if not next_pending:
-                                break
-                            pending = next_pending
-                            if attempt < len(REATTACH_BACKOFFS) and not self._closed:
-                                delay = REATTACH_BACKOFFS[attempt]
-                                for key, error in failures.items():
-                                    logger.warning(
-                                        "Retrying reattach component %s in %s "
-                                        "(attempt %d/%d) - %s: %s",
-                                        key,
-                                        format_time(delay),
-                                        attempt + 2,
-                                        total_attempts,
-                                        type(error).__name__,
-                                        clip(str(error)),
-                                        exc_info=logger.isEnabledFor(logging.DEBUG),
-                                    )
-                                await run_shielded(asyncio.sleep(delay))
-                            else:
-                                break
-                        if failures and not self._closed:
-                            first_key, first_error = next(iter(failures.items()))
-                            for key, error in failures.items():
-                                logger.warning(
-                                    "Failed to reattach component %s after snapshot - %s: %s",
-                                    key,
-                                    type(error).__name__,
-                                    clip(str(error)),
-                                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                                )
-                            abort_error = SandboxError(
-                                f"failed to reattach component {first_key!r} after "
-                                f"snapshot: {first_error}"
-                            )
-                            abort_error.__cause__ = first_error
-                            session.abort(abort_error)
+                    await self._reattach_components(
+                        detached_components, quiesced_remote
+                    )
                 if not checkpoint.pinned and (
                     self._harness_session is None
                     or self._harness_session.memory_state() is None
@@ -2138,12 +2132,7 @@ class Rollout:
         self._closing.set()
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
-        await self._close_harness(
-            abandon=bool(
-                self.deployment is not None
-                and self.deployment.destroys_workspace_on_close
-            )
-        )
+        await self._close_harness(abandon=self._abandon_on_close())
         if self.deployment is not None:
             with contextlib.suppress(Exception):
                 await self.deployment.close()
@@ -2522,12 +2511,7 @@ class Rollout:
                     if grader is None:
                         # Graded in the agent's own box: now the session can close, and
                         # the metrics read what it handed over and left behind.
-                        await self._close_harness(
-                            abandon=bool(
-                                self.deployment is not None
-                                and self.deployment.destroys_workspace_on_close
-                            )
-                        )
+                        await self._close_harness(abandon=self._abandon_on_close())
                         await self._score_harness(runtime, self._metrics_deadline())
                 trace.timing.scoring.end = time.time()
                 trace.notify()
@@ -2537,12 +2521,7 @@ class Rollout:
         except Exception as e:  # noqa: BLE001 - finalize boundary records every rollout failure
             self.fail(e, stage="scoring" if trace.timing.scoring.start else "finalize")
         finally:
-            await self._close_harness(
-                abandon=bool(
-                    self.deployment is not None
-                    and self.deployment.destroys_workspace_on_close
-                )
-            )
+            await self._close_harness(abandon=self._abandon_on_close())
             trace.is_completed = True
             trace.ok = not self._failed
             now = time.time()

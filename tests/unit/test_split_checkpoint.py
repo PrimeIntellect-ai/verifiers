@@ -294,6 +294,42 @@ async def test_deployment_snapshot_pairs_workspace_and_harness_and_syncs_strays(
     ]
 
 
+async def test_deployment_snapshot_uses_snapshot_network_for_prime_lan_without_tool_vms():
+    """2-VM Prime split rollouts on a private LAN snapshot via `snapshot_network`
+    even when `tool_vms` is empty so pause/resume preserves LAN routes."""
+    from verifiers.v1.runtimes import PrimeBackend, PrimeConfig
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    ws = PrimeBackend(PrimeConfig(), name="ws")
+    harness = PrimeBackend(PrimeConfig(), name="ws-harness")
+    ws.lan = ("net-1", ["vf-workspace"])
+    harness.lan = ("net-1", ["vf-harness"])
+
+    seen: list[list[PrimeBackend]] = []
+
+    async def fake_snapshot_network(peers, taken=None):
+        seen.append(list(peers))
+        snaps = [Snapshot(id="ck-ws"), Snapshot(id="ck-h")]
+        if taken is not None:
+            taken(snaps)
+        return snaps
+
+    ws.snapshot_network = fake_snapshot_network  # type: ignore[method-assign]
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = ws
+    deployment.harness_backend = harness
+    deployment.tool_vms = {}
+    deployment.target_backends = {"main": ws}
+
+    notified: list[dict[str, Snapshot]] = []
+    snaps = await deployment.snapshot(notified.append)
+
+    expected = {"workspace": Snapshot(id="ck-ws"), "harness": Snapshot(id="ck-h")}
+    assert snaps == expected
+    assert notified == [expected]
+    assert seen == [[harness]]
+
+
 def test_harness_runtime_config_and_harness_spec_derivation():
     from verifiers.v1.configs.deployment import (
         DEFAULT_HARNESS_CPU,

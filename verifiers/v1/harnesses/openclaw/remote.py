@@ -123,7 +123,6 @@ _OPENCLAW_NATIVE = frozenset({"exec", "process"})
 class OpenClawRemoteTools(WorkspaceShellTools):
     harness: str = "openclaw"
     native_tools: frozenset[str] = _OPENCLAW_NATIVE
-    defer_until_gate: bool = False
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
         if call.name not in {"exec", "process"}:

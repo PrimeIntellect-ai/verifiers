@@ -21,7 +21,7 @@ import hashlib
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -138,6 +138,154 @@ async def _request_digest(raw: bytes) -> bytes:
 
 async def _mark_response(request: web.Request, response: web.StreamResponse) -> None:
     response.headers[SERVER_HEADER] = "1"
+
+
+def _bearer_token(request: web.Request) -> str:
+    """Return the single `Authorization: Bearer <token>` value, or `""`."""
+    auth_headers = request.headers.getall("Authorization", [])
+    raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
+    return raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
+
+
+async def _read_json_object(request: web.Request) -> dict | web.Response:
+    """Read and parse a JSON object body, returning a 400 response on malformed input."""
+    try:
+        body = from_json(await request.read())
+    except (ConnectionError, ValueError):
+        return web.json_response({"error": "incomplete or invalid request"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "expected an object"}, status=400)
+    return body
+
+
+async def _handle_tool_request(
+    session: RolloutSession,
+    body: dict,
+    *,
+    workspace_root: str | None = None,
+    on_result: Callable[[], None] | None = None,
+) -> web.Response:
+    """Shared `/tool` handler for both host `InterceptionServer` and VM `HarnessSessionServer`."""
+    with session.waits():
+        await session.flowing.wait()
+        try:
+            # A verdict's request hooks can write to the trace while a snapshot
+            # begins: it records the trace only once they are done, and the box
+            # gets the verdict only once it runs again.
+            with session.committing():
+                verdict = await session.decide_tool(
+                    str(body.get("tool_call_id", "")),
+                    body.get("name"),
+                    body.get("arguments"),
+                )
+        except RolloutError as error:
+            session.error = error
+            await session.flowing.wait()
+            return web.json_response({"error": str(error)}, status=400)
+        if verdict.get("action") == "allow" and workspace_root:
+            from verifiers.v1.harnesses.utils.remote_shell import (
+                validate_workspace_tool_paths,
+            )
+
+            deny_reason = validate_workspace_tool_paths(
+                body.get("arguments"), workspace_root
+            )
+            if deny_reason is not None:
+                verdict = {
+                    "action": "deny",
+                    "message": {
+                        "role": "tool",
+                        "tool_call_id": str(body.get("tool_call_id", "")),
+                        "name": body.get("name"),
+                        "content": f"error: {deny_reason}",
+                    },
+                }
+        if on_result is not None and verdict.get("action") == "result":
+            on_result()
+        await session.flowing.wait()
+        return web.json_response(verdict)
+
+
+async def _handle_execution_request(
+    request: web.Request, session: RolloutSession, body: dict
+) -> web.Response:
+    """Shared `/execution` RPC handler for host and harness-side session servers."""
+    if session.execution_bridge is None:
+        return web.json_response({"error": "execution unavailable"}, status=409)
+    await session.flowing.wait()
+    try:
+        result = await session.execution_bridge.handle(body)
+        await session.flowing.wait()
+        response = web.json_response(result)
+        try:
+            await response.prepare(request)
+            await response.write_eof()
+        except ConnectionResetError:
+            return response
+        req_id = body.get("request_id")
+        if isinstance(req_id, str):
+            session.execution_bridge.mark_sent(req_id)
+        return response
+    except RolloutError as error:
+        session.error = error
+        return web.json_response({"error": str(error)}, status=400)
+
+
+async def _stream_execution_response(
+    request: web.Request, session: RolloutSession
+) -> web.StreamResponse:
+    """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
+
+    Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
+    terminated by `(seq=0, len=0)` on clean EOF, `(seq=1<<63, len=0)` for ready/ack,
+    or `(seq=(1<<64)-1, len=len(msg))` + UTF-8 error message on terminal error.
+    """
+    if session.released or session.execution_bridge is None:
+        return web.json_response({"error": "execution unavailable"}, status=409)
+    process_id = request.query.get("process_id", "")
+    stream_name = request.query.get("stream", "")
+    try:
+        after_seq = int(request.query.get("after_seq", "0"))
+    except ValueError:
+        return web.json_response({"error": "invalid after_seq"}, status=400)
+    if not process_id or stream_name not in ("stdout", "stderr"):
+        return web.json_response({"error": "invalid stream parameters"}, status=400)
+
+    await session.flowing.wait()
+    response = web.StreamResponse(
+        status=200,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    await response.prepare(request)
+    # Flush an initial zero-length ready frame (seq=1<<63) so intermediate proxies
+    # emit response headers immediately before the worker writes its first byte.
+    await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
+    try:
+        async for seq, chunk in session.execution_bridge.iter_stream(
+            process_id, stream_name, after_seq=after_seq
+        ):
+            await session.flowing.wait()
+            header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
+            await response.write(header + chunk)
+        await response.write((0).to_bytes(12, "big"))
+        await response.write_eof()
+    except RolloutError as error:
+        logger.warning(
+            "Execution stream failed process_id=%s stream=%s - %s: %s",
+            process_id,
+            stream_name,
+            type(error).__name__,
+            clip(str(error)),
+        )
+        msg = b"execution stream failed"
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await response.write(
+                ((1 << 64) - 1).to_bytes(8, "big") + len(msg).to_bytes(4, "big") + msg
+            )
+            await response.write_eof()
+    except ConnectionResetError:
+        pass
+    return response
 
 
 def _error_response(dialect: Dialect, message: str, *, status: int) -> web.Response:
@@ -773,11 +921,7 @@ class InterceptionServer(Interception):
         return mediated, capabilities
 
     def _authorized_tool_session(self, request: web.Request) -> RolloutSession | None:
-        auth_headers = request.headers.getall("Authorization", [])
-        raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
-        token = (
-            raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
-        )
+        token = _bearer_token(request)
         session = self.sessions.get(token) if token else None
         if session is None or session.judge_only:
             return None
@@ -792,14 +936,9 @@ class InterceptionServer(Interception):
             return web.json_response({"error": "unauthorized"}, status=401)
         if session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
-        try:
-            body = from_json(await request.read())
-        except (ConnectionError, ValueError):
-            return web.json_response(
-                {"error": "incomplete or invalid request"}, status=400
-            )
-        if not isinstance(body, dict):
-            return web.json_response({"error": "expected an object"}, status=400)
+        body = await _read_json_object(request)
+        if isinstance(body, web.Response):
+            return body
         return session, body
 
     async def handle_tool(self, request: web.Request) -> web.Response:
@@ -808,42 +947,9 @@ class InterceptionServer(Interception):
         if isinstance(parsed, web.Response):
             return parsed
         session, body = parsed
-        with session.waits():
-            await session.flowing.wait()
-            try:
-                # A verdict's request hooks can write to the trace while a snapshot
-                # begins: it records the trace only once they are done, and the box
-                # gets the verdict only once it runs again.
-                with session.committing():
-                    verdict = await session.decide_tool(
-                        str(body.get("tool_call_id", "")),
-                        body.get("name"),
-                        body.get("arguments"),
-                    )
-            except RolloutError as error:
-                session.error = error
-                await session.flowing.wait()
-                return web.json_response({"error": str(error)}, status=400)
-            if verdict.get("action") == "allow" and session.workspace_root:
-                from verifiers.v1.harnesses.utils.remote_shell import (
-                    validate_workspace_tool_paths,
-                )
-
-                deny_reason = validate_workspace_tool_paths(
-                    body.get("arguments"), session.workspace_root
-                )
-                if deny_reason is not None:
-                    verdict = {
-                        "action": "deny",
-                        "message": {
-                            "role": "tool",
-                            "tool_call_id": str(body.get("tool_call_id", "")),
-                            "name": body.get("name"),
-                            "content": f"error: {deny_reason}",
-                        },
-                    }
-            await session.flowing.wait()
-            return web.json_response(verdict)
+        return await _handle_tool_request(
+            session, body, workspace_root=session.workspace_root
+        )
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Proxy registered workspace process control RPCs with the rollout bearer."""
@@ -851,88 +957,14 @@ class InterceptionServer(Interception):
         if isinstance(parsed, web.Response):
             return parsed
         session, body = parsed
-        if session.execution_bridge is None:
-            return web.json_response({"error": "execution unavailable"}, status=409)
-        await session.flowing.wait()
-        try:
-            result = await session.execution_bridge.handle(body)
-            await session.flowing.wait()
-            response = web.json_response(result)
-            try:
-                await response.prepare(request)
-                await response.write_eof()
-            except ConnectionResetError:
-                return response
-            req_id = body.get("request_id")
-            if isinstance(req_id, str):
-                session.execution_bridge.mark_sent(req_id)
-            return response
-        except RolloutError as error:
-            session.error = error
-            return web.json_response({"error": str(error)}, status=400)
+        return await _handle_execution_request(request, session, body)
 
     async def handle_execution_stream(self, request: web.Request) -> web.StreamResponse:
-        """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
-
-        Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
-        terminated by `(seq=0, len=0)` on clean EOF, `(seq=1<<63, len=0)` for ready/ack,
-        or `(seq=(1<<64)-1, len=len(msg))` + UTF-8 error message on terminal error.
-        """
+        """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames."""
         session = self._authorized_tool_session(request)
         if session is None:
             return web.json_response({"error": "unauthorized"}, status=401)
-        if session.released or session.execution_bridge is None:
-            return web.json_response({"error": "execution unavailable"}, status=409)
-        process_id = request.query.get("process_id", "")
-        stream_name = request.query.get("stream", "")
-        try:
-            after_seq = int(request.query.get("after_seq", "0"))
-        except ValueError:
-            return web.json_response({"error": "invalid after_seq"}, status=400)
-        if not process_id or stream_name not in ("stdout", "stderr"):
-            return web.json_response({"error": "invalid stream parameters"}, status=400)
-
-        await session.flowing.wait()
-        response = web.StreamResponse(
-            status=200,
-            headers={"Content-Type": "application/octet-stream"},
-        )
-        await response.prepare(request)
-        # Flush an initial zero-length keepalive/ack frame (seq=0, len=0 is EOF,
-        # so use seq=1<<63 as a 0-byte ready frame) so intermediate proxies
-        # (`httpx.send(stream=True)`, `Relay`) emit response headers immediately
-        # before the worker writes its first byte.
-        await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
-        try:
-            async for seq, chunk in session.execution_bridge.iter_stream(
-                process_id, stream_name, after_seq=after_seq
-            ):
-                await session.flowing.wait()
-                header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
-                await response.write(header + chunk)
-            await response.write((0).to_bytes(12, "big"))
-            await response.write_eof()
-        except RolloutError as error:
-            logger.warning(
-                "Execution stream failed process_id=%s stream=%s - %s: %s",
-                process_id,
-                stream_name,
-                type(error).__name__,
-                clip(str(error)),
-            )
-            msg = b"execution stream failed"
-            with contextlib.suppress(ConnectionResetError, RuntimeError):
-                await response.write(
-                    ((1 << 64) - 1).to_bytes(8, "big")
-                    + len(msg).to_bytes(4, "big")
-                    + msg
-                )
-                await response.write_eof()
-        except ConnectionResetError:
-            pass
-        except asyncio.CancelledError:
-            raise
-        return response
+        return await _stream_execution_response(request, session)
 
     def record_call(
         self,
@@ -1386,7 +1418,6 @@ class InterceptionServer(Interception):
                                 dialect, f"rollout stopped: {stop_name}", status=400
                             )
                         served = serve(call_response, events)
-                        session.pre_execute_approved_tool(node)
                 except RolloutError as e:
                     # Stash the real cause; the rollout re-raises it after the harness returns.
                     # Relay the provider's status so the harness SDK retries 5xx/429 and not 4xx.

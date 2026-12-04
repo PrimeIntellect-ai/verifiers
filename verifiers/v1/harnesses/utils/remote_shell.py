@@ -15,7 +15,6 @@ import json
 import posixpath
 import shlex
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -174,7 +173,6 @@ class _ShellHarnessSpec:
     persistent_shell: bool = False
     exit_code_format: Literal["none", "bracket", "prefix"] = "bracket"
     timeout_noun: str = "command"
-    permission_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 _SHELL_SPECS: dict[str, _ShellHarnessSpec] = {
@@ -232,8 +230,6 @@ _SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "process_manage": (_ProcessManage, "process_manage"),
     "waitfor": (_Wait, "wait"),
 }
-
-_READ_ONLY_SHELL_OPS: frozenset[str] = frozenset({"task_output", "task_list"})
 
 
 def shell_tool_names(harness: str) -> frozenset[str]:
@@ -327,15 +323,6 @@ class WorkspaceShellTools:
         self._spec = _SHELL_SPECS[self.harness]
         if not self.native_tools:
             self.native_tools = self._spec.shell_tools
-
-    @property
-    def read_only_tools(self) -> frozenset[str]:
-        return frozenset(
-            tool
-            for tool in self.native_tools
-            if (op := _SHELL_OPERATIONS.get(tool.lower())) is not None
-            and op[1] in _READ_ONLY_SHELL_OPS
-        )
 
     async def checkpoint(self) -> dict[str, Any]:
         """Detach live `RuntimeProcess` handles (`_shell`, `_jobs`) before pause."""
@@ -583,9 +570,8 @@ class WorkspaceShellTools:
                 return "error: persistent shell stopped or timed out; the next call starts a fresh shell"
 
     def _is_disabled(self, call_name: str) -> bool:
-        permission = self._spec.permission_aliases.get(call_name, call_name)
         return any(
-            fnmatch.fnmatchcase(permission, pattern) for pattern in self.disabled_tools
+            fnmatch.fnmatchcase(call_name, pattern) for pattern in self.disabled_tools
         )
 
     async def _exec_bash(self, args: _Shell) -> str:

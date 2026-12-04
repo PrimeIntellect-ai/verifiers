@@ -25,7 +25,6 @@ class _BrowserRemoteTools:
     program: list[str]
     env: dict[str, str]
     native_tools: frozenset[str] = frozenset({"browser"})
-    read_only_tools: frozenset[str] = frozenset()
     defer_until_gate: bool = False
 
     async def checkpoint(self) -> dict | None:

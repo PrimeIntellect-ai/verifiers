@@ -200,7 +200,6 @@ class BashHarness(Harness[BashHarnessConfig]):
                 search_block = tuple(runtime.config.block)
         return _BashRemoteTools(
             runtime=runtime,
-            disabled_tools=() if self.config.edit else ("edit",),
             native_tools=frozenset(tools),
             serper_key=serper_key,
             search_block=search_block,

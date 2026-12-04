@@ -56,24 +56,11 @@ _SESSION_IMPORT_CHECK = (
 )
 
 
-@cache
-def _verifiers_source_archive() -> tuple[str, bytes]:
-    """Pack the local `verifiers/` Python package (~550 KB tar.gz) once per process."""
-    import verifiers
-
-    pkg_root = Path(verifiers.__file__).resolve().parent
+def _pack_tar_gz(files: dict[str, bytes]) -> tuple[str, bytes]:
     buf = io.BytesIO()
     hasher = hashlib.sha256()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
-        for path in sorted(pkg_root.rglob("*")):
-            if (
-                not path.is_file()
-                or "__pycache__" in path.parts
-                or path.suffix in {".pyc", ".pyo"}
-            ):
-                continue
-            rel = path.relative_to(pkg_root.parent).as_posix()
-            data = path.read_bytes()
+        for rel, data in sorted(files.items()):
             hasher.update(rel.encode())
             hasher.update(data)
             info = tarfile.TarInfo(rel)
@@ -81,6 +68,22 @@ def _verifiers_source_archive() -> tuple[str, bytes]:
             info.mode = 0o644
             tf.addfile(info, io.BytesIO(data))
     return hasher.hexdigest()[:16], buf.getvalue()
+
+
+@cache
+def _verifiers_source_archive() -> tuple[str, bytes]:
+    """Pack the local `verifiers/` Python package (~550 KB tar.gz) once per process."""
+    import verifiers
+
+    pkg_root = Path(verifiers.__file__).resolve().parent
+    files = {
+        path.relative_to(pkg_root.parent).as_posix(): path.read_bytes()
+        for path in pkg_root.rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and path.suffix not in {".pyc", ".pyo"}
+    }
+    return _pack_tar_gz(files)
 
 
 def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None:
@@ -109,7 +112,7 @@ def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None
         top_file = getattr(top_mod, "__file__", None)
         if top_file and Path(top_file).name == "__init__.py":
             pkg_dir = Path(top_file).resolve().parent
-            for item in sorted(pkg_dir.rglob("*.py")):
+            for item in pkg_dir.rglob("*.py"):
                 if "__pycache__" in item.parts:
                     continue
                 rel = item.relative_to(pkg_dir.parent).as_posix()
@@ -118,17 +121,7 @@ def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None
             files[f"{mod_name.replace('.', '/')}.py"] = p.read_bytes()
     if not files:
         return None
-    buf = io.BytesIO()
-    hasher = hashlib.sha256()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
-        for rel, data in sorted(files.items()):
-            hasher.update(rel.encode())
-            hasher.update(data)
-            info = tarfile.TarInfo(rel)
-            info.size = len(data)
-            info.mode = 0o644
-            tf.addfile(info, io.BytesIO(data))
-    return hasher.hexdigest()[:16], buf.getvalue()
+    return _pack_tar_gz(files)
 
 
 async def _ensure_session_runtime(
@@ -263,10 +256,22 @@ async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> N
 
 
 # Tiny stdlib helper run inside the harness VM to speak JSON over the Unix control socket.
+# Reads the JSON payload from a file when `payload_arg` starts with `@`, avoiding Linux
+# `MAX_ARG_STRLEN` (128 KiB) limits on multimodal `/prepare_users` payloads.
 _CTL_SCRIPT = r"""
-import http.client, json, socket, sys
+import http.client, os, socket, sys
 
-sock_path, route, payload = sys.argv[1], sys.argv[2], sys.argv[3]
+sock_path, route, payload_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+if payload_arg.startswith("@"):
+    path = payload_arg[1:]
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+else:
+    data = payload_arg.encode()
 
 class UnixHTTPConnection(http.client.HTTPConnection):
     def connect(self):
@@ -275,7 +280,7 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(sock_path)
 
 conn = UnixHTTPConnection("localhost")
-conn.request("POST", route, body=payload.encode(), headers={"Content-Type": "application/json"})
+conn.request("POST", route, body=data, headers={"Content-Type": "application/json"})
 resp = conn.getresponse()
 body = resp.read().decode(errors="replace")
 if resp.status >= 400:
@@ -434,11 +439,6 @@ class HarnessSessionHandle:
                 self._started = True
                 self._connected.set()
                 return self.url
-            if raw_ready.isdigit():
-                self.url = f"http://127.0.0.1:{raw_ready}"
-                self._started = True
-                self._connected.set()
-                return self.url
             if raw_ready.startswith("ERR:") or time.monotonic() > deadline:
                 log = (
                     await self.runtime.run(["tail", "-n", "60", self.log_path], {})
@@ -450,14 +450,22 @@ class HarnessSessionHandle:
             await asyncio.sleep(0.1)
 
     async def _call(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        encoded = json.dumps(payload)
+        if len(encoded) > 32768:
+            payload_path = f"{self.dir}/ctl-{uuid.uuid4().hex[:12]}.json"
+            await self.runtime.write(payload_path, encoded.encode())
+            payload_arg = f"@{payload_path}"
+        else:
+            payload_arg = encoded
         result = await self.runtime.run(
             [
                 self._python if self.runtime.type == "subprocess" else "python3",
+                "-I",
                 "-c",
                 _CTL_SCRIPT,
                 self.control_socket,
                 route,
-                json.dumps(payload),
+                payload_arg,
             ],
             {},
         )
