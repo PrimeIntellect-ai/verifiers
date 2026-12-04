@@ -258,8 +258,8 @@ class ServerBase(Generic[ConfigT, StateT]):
             finally:
                 _call_state.reset(token)
 
-        # MCPServer must advertise the wrapped tool's parameters, not `*args, **kwargs`.
-        wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        # Drop any copied __signature__ so inspect resolves the bound tool via __wrapped__.
+        wrapper.__dict__.pop("__signature__", None)
         return wrapper
 
     @property
