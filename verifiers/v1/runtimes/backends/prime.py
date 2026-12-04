@@ -336,8 +336,8 @@ class PrimeBackend(RuntimeBackend):
         self._client = _lease_client()
         memory = bool(self.config.checkpoint and self.config.restore_memory)
         scope = run_scope()
-        request = self._create_request(scope)
         try:
+            request = self._create_request(scope)
             if memory:
                 # A save returns before its snapshot is uploaded: a box on another
                 # node restores only a durable one. One that never gets there fails
@@ -411,8 +411,8 @@ class PrimeBackend(RuntimeBackend):
         for backend in backends:
             backend._client = _lease_client()
         client = backends[0]._client
-        requests = [backend._create_request(scope) for backend in backends]
         try:
+            requests = [backend._create_request(scope) for backend in backends]
             for backend in backends:
                 async with (
                     creation_limiter(

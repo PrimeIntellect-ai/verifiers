@@ -798,18 +798,30 @@ class NativeProcesses:
                 # remain bindable and reachable by peers without resolving self in DNS.
                 addresses = {name: "127.0.0.1"}
                 if hosts:
-                    result = await runtime.run(["getent", "hosts", *hosts], {})
-                    if result.exit_code:
-                        raise SandboxError(
-                            f"Native Compose could not resolve peers on {name!r}: {result.stderr}"
-                        )
-                    for line in result.stdout.splitlines():
-                        address, host, *_ = line.split()
-                        addresses[hosts[host]] = str(ipaddress.ip_address(address))
-                    if addresses.keys() != peers.keys():
-                        raise SandboxError(
-                            f"Native Compose could not resolve every peer on {name!r}"
-                        )
+                    # LAN DNS propagation can briefly lag behind member sync when all
+                    # VMs join concurrently; retry resolution before failing startup.
+                    deadline = time.monotonic() + 15.0
+                    while True:
+                        result = await runtime.run(["getent", "hosts", *hosts], {})
+                        if result.exit_code == 0:
+                            resolved = {name: "127.0.0.1"}
+                            for line in result.stdout.splitlines():
+                                address, host, *_ = line.split()
+                                resolved[hosts[host]] = str(
+                                    ipaddress.ip_address(address)
+                                )
+                            if resolved.keys() == peers.keys():
+                                addresses = resolved
+                                break
+                        if time.monotonic() >= deadline:
+                            if result.exit_code:
+                                raise SandboxError(
+                                    f"Native Compose could not resolve peers on {name!r}: {result.stderr}"
+                                )
+                            raise SandboxError(
+                                f"Native Compose could not resolve every peer on {name!r}"
+                            )
+                        await asyncio.sleep(0.5)
                 names = []
                 for peer, shared in peers.items():
                     definition = self.services[peer].definition
