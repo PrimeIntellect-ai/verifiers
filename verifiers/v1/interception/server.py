@@ -210,11 +210,26 @@ def _finish_idempotent_attempt(
 
 
 def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
-    """Expire and cap completed replays; active attempts are never evicted."""
+    """Expire and cap completed replays; active attempts are never evicted.
+
+    A reply that no later turn builds on is never evicted either: the agent may not have
+    received it, and its SDK retries the request only after the client's timeout, which
+    can be longer than the cache's lifetime. Without the replay, the retry would commit a
+    second reply under the same parent, and the lost reply would end its own branch.
+    """
+    nodes = session.trace.nodes
+    parents = {node.parent for node in nodes}
     completed = [
         (key, request)
         for key, request in session.idempotent_requests.items()
-        if request.response is not None and request.inflight is None
+        if request.response is not None
+        and request.inflight is None
+        and (
+            request.node is None
+            # A rewind cut the reply from the trace.
+            or request.node >= len(nodes)
+            or request.node in parents
+        )
     ]
     for key, request in completed:
         completed_at = request.completed_at or 0.0
@@ -1221,6 +1236,7 @@ class InterceptionServer(Interception):
                     # the trace is then always one a box can be sent again.
                     with session.committing():
                         node = turn.commit(call_response)
+                        idempotent.node = node
                         session.commit_rewrites(
                             turn,
                             session.trace.nodes[node].parent,
