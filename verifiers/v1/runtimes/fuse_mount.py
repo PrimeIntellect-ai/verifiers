@@ -563,6 +563,7 @@ def _main() -> None:
         foreground=True,
         nothreads=True,
         allow_other=True,
+        nonempty=True,
         direct_io=True,
         entry_timeout=0,
         attr_timeout=0,

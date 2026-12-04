@@ -755,6 +755,7 @@ class Rollout:
                         if (
                             self._session.workspace_fs is not None
                             and self._session.workspace_root
+                            and self._session.workspace_root != "/"
                         ):
                             self._fuse = WorkspaceFuseHandle(
                                 self._agent_runtime,
