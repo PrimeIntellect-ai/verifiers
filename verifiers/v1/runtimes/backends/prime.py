@@ -404,7 +404,12 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"prime sandbox provisioning failed: {e}") from e
 
     @classmethod
-    async def start_gang(cls, backends: list[PrimeBackend]) -> None:
+    async def start_gang(
+        cls,
+        backends: list[PrimeBackend],
+        *,
+        on_ready: Callable[[PrimeBackend], None] | None = None,
+    ) -> None:
         """Create and boot `backends` together on one node via Prime gang scheduling."""
         started = time.perf_counter()
         scope = run_scope()
@@ -413,6 +418,9 @@ class PrimeBackend(RuntimeBackend):
         client = backends[0]._client
         try:
             requests = [backend._create_request(scope) for backend in backends]
+            # Reserve one creation slot per VM before the single `create_gang` call
+            # so aggregate sandbox creation rate still respects `creates_per_min`
+            # (same leaky-bucket pattern as `snapshot_pace(vms=...)`).
             for backend in backends:
                 async with (
                     creation_limiter(
@@ -451,6 +459,8 @@ class PrimeBackend(RuntimeBackend):
                     backend.config.image,
                 )
                 await backend._prepare_booted()
+                if on_ready is not None:
+                    on_ready(backend)
 
             try:
                 async with asyncio.TaskGroup() as group:

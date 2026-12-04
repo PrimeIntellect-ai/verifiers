@@ -104,7 +104,7 @@ def boot(monkeypatch, members):
     async def leased_client():
         yield FakeLanClient(events)
 
-    async def start_gang(cls, backends):
+    async def start_gang(cls, backends, **kwargs):
         for backend in backends:
             events.append(("boot", backend.name, backend.config, backend.lan))
         raise RuntimeError("booted")

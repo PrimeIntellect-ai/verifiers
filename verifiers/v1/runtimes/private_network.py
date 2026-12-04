@@ -165,10 +165,15 @@ async def private_network(
         if _can_gang(all_backends):
             if own_workspace is not None:
                 await own_workspace()
-            await PrimeBackend.start_gang(all_backends)
-            for name, backend in member_backends.items():
-                backends[name] = backend
-                register_keepalive(backend, members[name])
+            member_names = {id(b): name for name, b in member_backends.items()}
+
+            def on_ready(backend: PrimeBackend) -> None:
+                name = member_names.get(id(backend))
+                if name is not None:
+                    backends[name] = backend
+                    register_keepalive(backend, members[name])
+
+            await PrimeBackend.start_gang(all_backends, on_ready=on_ready)
         else:
             if len(all_backends) > 1:
                 logger.debug(
