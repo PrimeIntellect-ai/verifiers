@@ -287,11 +287,6 @@ class DockerBackend(RuntimeBackend):
 
     async def start(self) -> None:
         started = time.perf_counter()
-        # Compose keeps its authored workdir; only standalone containers default to /app.
-        self.config = self.config.model_copy(
-            update={"workdir": self.config.workdir or "/app"}
-        )
-        self.info.workdir = self.config.workdir
         try:
             version = await cli("docker", "version")
         except FileNotFoundError as e:
@@ -403,6 +398,9 @@ class DockerBackend(RuntimeBackend):
             )
         container = json.loads(inspected.stdout)
         self._image_env = dict(entry.split("=", 1) for entry in container["Env"] or [])
+        workdir = self.config.workdir or container.get("WorkingDir") or "/app"
+        self.config = self.config.model_copy(update={"workdir": workdir})
+        self.info.workdir = workdir
         # Create a missing workdir, owned by the image's execution user.
         made = await cli(
             "docker",
@@ -414,7 +412,7 @@ class DockerBackend(RuntimeBackend):
             "-c",
             'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi',
             "workspace-directory",
-            self.config.workdir,
+            workdir,
             container["User"] or "0",
         )
         if made.exit_code != 0:
@@ -682,6 +680,7 @@ class DockerBackend(RuntimeBackend):
         self, env: dict[str, str], *, stdin: bool, user: str | None
     ) -> list[str]:
         assert self._container is not None
+        assert self.config.workdir is not None
         return [
             "docker",
             "exec",
