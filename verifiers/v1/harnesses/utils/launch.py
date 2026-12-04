@@ -158,7 +158,7 @@ async def launch_chat_program(
         ]
         staged_specs = [spec for spec in to_stage if spec is not None]
         program, *staged_paths = await asyncio.gather(
-            runtime.prepare_uv_script(source, config.resolved_env, activate=activate),
+            runtime.prepare_uv_script(source, process_env, activate=activate),
             *(
                 stage_text(runtime, trace, filename, text, env=process_env)
                 for _, filename, text in staged_specs

@@ -14,7 +14,7 @@ id = "bash"
 compaction = { summarize_at_tokens = 100000 }
 ```
 
-Web search is not built into `bash`; attach an MCP toolset or use a harness with native search.
+Web search is disabled by default; setting `search = true` enables it and requires `SERPER_API_KEY` on the evaluator host.
 
 ## Split execution
 

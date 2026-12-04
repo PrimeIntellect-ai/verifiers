@@ -88,6 +88,29 @@ EDIT_TOOL = {
     },
 }
 
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search",
+        "description": (
+            "Run a web search via Serper (Google) and return the top organic results as title, "
+            "URL, and snippet. Issue focused queries and call it several times to cover different "
+            "angles; use the bash tool (e.g. curl) to read a result page in full."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The search query."},
+                "num_results": {
+                    "type": "integer",
+                    "description": "Number of results to return (default 5).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 _STREAMED_MESSAGE_FIELDS = (
     "role",
     "reasoning",
@@ -333,6 +356,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summarize-at-tokens", type=int)
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
     parser.add_argument("--edit", action="store_true")
+    parser.add_argument("--search", action="store_true")
     return parser.parse_args()
 
 
@@ -358,6 +382,9 @@ async def main() -> None:
     if args.edit:
         tools.append(EDIT_TOOL)
         reserved.add("edit")
+    if args.search:
+        tools.append(SEARCH_TOOL)
+        reserved.add("search")
     async with AsyncExitStack() as mcp_stack:
         if config.get("mcpServers"):
             mcp_tools, dispatch, servers = await asyncio.wait_for(
