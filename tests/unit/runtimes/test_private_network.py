@@ -104,13 +104,14 @@ def boot(monkeypatch, members):
     async def leased_client():
         yield FakeLanClient(events)
 
-    async def start(self):
-        events.append(("boot", self.name, self.config, self.lan))
+    async def start_gang(cls, backends):
+        for backend in backends:
+            events.append(("boot", backend.name, backend.config, backend.lan))
         raise RuntimeError("booted")
 
     monkeypatch.setattr(private_network, "leased_client", leased_client)
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    monkeypatch.setattr(PrimeBackend, "start", start)
+    monkeypatch.setattr(PrimeBackend, "start_gang", classmethod(start_gang))
     workspace = PrimeBackend(PrimeConfig(allow=[]), name="ws")
 
     async def enter():
