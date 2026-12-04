@@ -9,6 +9,7 @@ remotely in the Workspace VM through `WorkspaceShellTools`.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import fnmatch
 import json
@@ -109,13 +110,91 @@ class _Task(_Arguments):
 
 class _ProcessManage(_Arguments):
     action: Literal[
-        "list", "poll", "log", "wait", "kill", "write", "submit", "close", "handoff"
+        "list",
+        "poll",
+        "log",
+        "wait",
+        "kill",
+        "write",
+        "submit",
+        "close",
+        "handoff",
+        "send-keys",
+        "paste",
+        "clear",
+        "remove",
     ]
-    session_id: str | None = None
+    session_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("session_id", "sessionId")
+    )
     data: str = ""
-    timeout: int = Field(default=30, ge=0)
-    offset: int | None = None
-    limit: int = Field(default=200, ge=1)
+    keys: list[str] = Field(default_factory=list)
+    hex: list[str] = Field(default_factory=list)
+    literal: str = ""
+    text: str = ""
+    bracketed: bool = False
+    eof: bool = False
+    timeout: float = Field(default=30, ge=0)
+    offset: int | None = Field(default=None, ge=0)
+    limit: int = Field(default=200, ge=0)
+
+
+class _OpenClawExec(_Arguments):
+    command: str
+    workdir: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    yieldMs: float = Field(default=10000, ge=0)
+    awaitResults: bool = False
+    background: bool = False
+    timeoutSeconds: float = Field(default=1800, ge=0)
+    pty: bool = False
+
+
+# Encode stdin chunks so EOF can close OpenClaw's child pipe without closing
+# the provider's control stream. A PTY receives the terminal's EOF character.
+_OPENCLAW_WORKER = r"""
+if [[ -n $1 ]]; then cd -- "$1" || exit; fi
+cmdfile=$(mktemp)
+while IFS= read -r data; do
+    [[ $data == . ]] && break
+    [[ -n $data ]] && { printf '%s' "$data" | base64 -d >> "$cmdfile" || exit; }
+done
+exec 0< <(
+    while IFS= read -r data; do
+        if [[ $data == . ]]; then
+            [[ $2 == pty ]] || break
+            printf '\004'
+        elif [[ -n $data ]]; then
+            printf '%s' "$data" | base64 -d || break
+        fi
+    done
+)
+reader=$!
+trap 'rm -f "$cmdfile"; kill "$reader" 2>/dev/null || :' EXIT
+if [[ $2 != pty ]]; then
+    bash "$cmdfile" 2>&1
+elif [[ $OSTYPE == darwin* ]] && command -v script >/dev/null; then
+    script -qe /dev/null bash "$cmdfile"
+elif script --version 2>/dev/null | grep -q util-linux; then
+    script -qe -c "bash $(printf '%q' "$cmdfile")" /dev/null
+else
+    python3 -c 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' bash "$cmdfile"
+fi
+"""
+
+_NAMED_KEYS = {
+    "Enter": "\r",
+    "Return": "\r",
+    "Tab": "\t",
+    "Space": " ",
+    "Escape": "\x1b",
+    "Esc": "\x1b",
+    "BSpace": "\x7f",
+    "Up": "\x1b[A",
+    "Down": "\x1b[B",
+    "Right": "\x1b[C",
+    "Left": "\x1b[D",
+}
 
 
 class _Wait(_Arguments):
@@ -204,7 +283,8 @@ _SHELL_SPECS: dict[str, _ShellHarnessSpec] = {
         shell_tools=frozenset({"shell"}),
         timeout_unit_ms=True,
     ),
-    "openclaw": _ShellHarnessSpec(shell_tools=frozenset()),
+    "openclaw": _ShellHarnessSpec(shell_tools=frozenset({"exec", "process"})),
+    "mini_swe_agent": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
     "hermes_agent": _ShellHarnessSpec(
         shell_tools=frozenset({"terminal", "process", "process_manage"}),
         persistent_shell=True,
@@ -221,6 +301,7 @@ _SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "shell": (_Shell, "bash"),
     "terminal": (_Shell, "bash"),
     "code_exec": (_Shell, "bash"),
+    "exec": (_OpenClawExec, "openclaw_exec"),
     "working_directory": (_Directory, "directory"),
     "taskoutput": (_Task, "task_output"),
     "taskstop": (_Task, "task_stop"),
@@ -603,6 +684,151 @@ class WorkspaceShellTools:
         except TimeoutError:
             return f"error: {spec.timeout_noun} timed out after {timeout:g} seconds"
 
+    async def _exec_openclaw_exec(self, args: _OpenClawExec) -> str:
+        process = await self.runtime.exec(
+            [
+                "bash",
+                "-c",
+                _OPENCLAW_WORKER,
+                "openclaw",
+                args.workdir or "",
+                "pty" if args.pty else "pipe",
+            ],
+            args.env,
+        )
+        raw = args.command.encode()
+        for offset in range(0, len(raw), 49152):
+            await process.write(base64.b64encode(raw[offset : offset + 49152]) + b"\n")
+        await process.write(b".\n")
+        session_id, job = self.start_job(
+            process,
+            command=args.command,
+            timeout=args.timeoutSeconds,
+            max_bytes=1024 * 1024,
+        )
+        await job.wait_for(
+            0 if args.background else None if args.awaitResults else args.yieldMs / 1000
+        )
+        return json.dumps(self._openclaw_session_result(job, session_id))
+
+    @staticmethod
+    def _openclaw_session_result(
+        job: _Job, session_id: str, *, log: _ProcessManage | None = None
+    ) -> dict[str, Any]:
+        if log is None:
+            content = bytes(job.output[job.cursor :]).decode(errors="replace")
+            job.cursor = len(job.output)
+        else:
+            content = job.tail(log.offset, log.limit)
+        return {
+            "sessionId": session_id,
+            "status": job.state,
+            "exitCode": job.status,
+            "output": content,
+        }
+
+    async def _exec_openclaw_process(self, args: _ProcessManage) -> str:
+        sessions = self._jobs
+        if args.action == "list":
+            return json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "sessionId": key,
+                            "command": job.command,
+                            "running": job.status is None,
+                        }
+                        for key, job in sessions.items()
+                    ]
+                }
+            )
+        sid = args.session_id or ""
+        if sid not in sessions:
+            raise ValueError("unknown sessionId")
+        job = sessions[sid]
+        if args.action in {"kill", "remove"}:
+            await job.stop()
+        if args.action in {"clear", "remove"}:
+            if job.status is None:
+                raise ValueError("cannot clear a running session")
+            del sessions[sid]
+            return json.dumps({"sessionId": sid, "status": "removed"})
+        if args.action in {"write", "send-keys", "submit", "paste"}:
+            if job.status is not None or job.process is None:
+                raise ValueError("session has exited")
+            data = args.data.encode()
+            if args.action == "submit":
+                data = b"\r"
+            elif args.action == "paste":
+                data = args.text.encode()
+                if args.bracketed:
+                    data = b"\x1b[200~" + data + b"\x1b[201~"
+            elif args.action == "send-keys":
+                pieces = []
+                for key in args.keys:
+                    if key in _NAMED_KEYS:
+                        pieces.append(_NAMED_KEYS[key])
+                    elif (
+                        key.startswith("C-")
+                        and len(key) == 3
+                        and "@" <= key[-1].upper() <= "_"
+                    ):
+                        pieces.append(chr(ord(key[-1].upper()) & 31))
+                    elif len(key) == 1:
+                        pieces.append(key)
+                    else:
+                        raise ValueError(f"unsupported key {key!r}; use literal or hex")
+                data = (
+                    "".join(pieces).encode()
+                    + bytes.fromhex("".join(args.hex))
+                    + args.literal.encode()
+                )
+            await job.process.write(
+                base64.b64encode(data) + b"\n" + (b".\n" if args.eof else b"")
+            )
+        if args.action == "poll":
+            await job.wait_for(min(args.timeout, 30000) / 1000)
+        return json.dumps(
+            self._openclaw_session_result(
+                job, sid, log=args if args.action == "log" else None
+            )
+        )
+
+    async def _exec_mini_swe_bash(self, raw_args: dict[str, Any]) -> str:
+        command = raw_args.get("command")
+        if not isinstance(command, str):
+            raise TypeError("remote environment requires a bash command")
+        if raw_args.get("combine_output"):
+            command = "exec 2>&1\n" + command
+        env = raw_args.get("env") or {}
+        if not isinstance(env, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()
+        ):
+            raise TypeError("remote command environment must contain strings")
+        try:
+            async with asyncio.timeout(raw_args.get("timeout") or 86400):
+                result = await run_shell(
+                    self.runtime,
+                    command,
+                    env,
+                    shell="sh",
+                    cwd=raw_args.get("cwd") or None,
+                )
+            output = {
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "returncode": result.exit_code,
+                "exception_info": "",
+            }
+        except TimeoutError:
+            output = {
+                "stdout": "",
+                "stderr": "",
+                "returncode": -1,
+                "exception_info": "Command timed out",
+            }
+        return json.dumps({"_vf_shell_result": True, **output})
+
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
         if args.action == "list":
             return json.dumps(
@@ -668,6 +894,16 @@ class WorkspaceShellTools:
                 name=call.name,
                 content=f"error: tool {call.name!r} is disabled",
             )
+        if self.harness == "mini_swe_agent":
+            if call.name != "bash":
+                raise ValueError("remote environment requires a bash command")
+            return ToolMessage(
+                tool_call_id=call.id,
+                name=call.name,
+                content=await self._exec_mini_swe_bash(
+                    json.loads(call.arguments or "{}")
+                ),
+            )
         name = call.name.lower()
         entry = _SHELL_OPERATIONS.get(name)
         if entry is None:
@@ -680,12 +916,12 @@ class WorkspaceShellTools:
         content: str
         try:
             args = schema.model_validate_json(call.arguments or "{}")
-        except ValidationError as error:
-            content = f"error: invalid arguments for {call.name}: {error}"
-        else:
             if operation == "bash":
                 assert isinstance(args, _Shell)
                 content = await self._exec_bash(args)
+            elif operation == "openclaw_exec":
+                assert isinstance(args, _OpenClawExec)
+                content = await self._exec_openclaw_exec(args)
             elif operation == "directory":
                 assert isinstance(args, _Directory)
                 content = await self._exec_directory(args)
@@ -726,7 +962,12 @@ class WorkspaceShellTools:
                 )
             elif operation == "process_manage":
                 assert isinstance(args, _ProcessManage)
-                content = await self._exec_process_manage(args)
+                if self.harness == "openclaw":
+                    content = await self._exec_openclaw_process(args)
+                else:
+                    content = await self._exec_process_manage(args)
             else:
                 content = f"error: unsupported operation {operation!r}"
+        except (ValidationError, ValueError) as error:
+            content = f"error: invalid arguments for {call.name}: {error}"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)

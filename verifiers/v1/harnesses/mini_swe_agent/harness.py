@@ -6,10 +6,8 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import stage_text
-from verifiers.v1.harnesses.utils.remote_runtime import (
-    REMOTE_TOOL_CLIENT_SOURCE,
-    remote_shell_tools,
-)
+from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
@@ -42,7 +40,12 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         )
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
-        return remote_shell_tools(runtime)
+        return WorkspaceShellTools(
+            runtime,
+            "mini_swe_agent",
+            native_tools=frozenset({"bash"}),
+            defer_until_gate=True,
+        )
 
     async def setup(self, runtime: Runtime) -> None:
         source = self._source()

@@ -417,11 +417,8 @@ class RolloutSession:
     rather than a policy replacement (`"deny"`)."""
     remote_tool_handler: "RemoteToolHandler | None" = None
     execution_bridge: ExecutionConnection | None = None
-    workspace_auth_provider: Callable[[], Awaitable[dict[str, Any]]] | None = field(
-        default=None, repr=False
-    )
-    """Host callback that mints/refreshes a per-sandbox scoped gateway auth blob for the
-    rollout's workspace VM (`POST /gateway/workspace-auth`)."""
+    workspace_fs: Any = field(default=None, repr=False)
+    """Host-side `WorkspaceFSClient` backing `/workspace-fs` for Prime FUSE mounts."""
     workspace_root: str | None = None
     """Mounted workspace directory inside the Harness VM (Prime FUSE or Docker volume).
     When set, `/tool` blocks harness-local file tools whose path arguments escape it."""

@@ -203,7 +203,10 @@ async def _handle_tool_request(
         if on_result is not None and verdict.get("action") == "result":
             on_result()
         await session.flowing.wait()
-        return web.json_response(verdict)
+        headers = (
+            {"X-VF-FS-Invalidate": "1"} if verdict.get("action") == "result" else None
+        )
+        return web.json_response(verdict, headers=headers)
 
 
 async def _handle_execution_request(
@@ -823,15 +826,13 @@ class InterceptionServer(Interception):
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/workspace-fs", self.handle_workspace_fs)
         app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
         app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
-        from verifiers.v1.interception.gateway import register_gateway_routes
-
-        register_gateway_routes(self, app)
         # MCP paths are scoped capabilities, so do not write them to access logs.
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
@@ -950,6 +951,29 @@ class InterceptionServer(Interception):
         return await _handle_tool_request(
             session, body, workspace_root=session.workspace_root
         )
+
+    async def handle_workspace_fs(self, request: web.Request) -> web.Response:
+        """Serve POSIX workspace FS ops for a harness-side FUSE mount."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
+        if session.workspace_fs is None:
+            return web.json_response(
+                {"ok": False, "error": "workspace_fs unavailable"}, status=409
+            )
+        op = str(body.get("op", ""))
+        path = str(body.get("path", ""))
+        kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
+        try:
+            res = await session.workspace_fs.call(op, path, **kwargs)
+            return web.json_response({"ok": True, **res})
+        except OSError as exc:
+            return web.json_response(
+                {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
+            )
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Proxy registered workspace process control RPCs with the rollout bearer."""

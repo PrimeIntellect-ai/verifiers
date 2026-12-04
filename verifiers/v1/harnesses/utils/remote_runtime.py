@@ -1,14 +1,8 @@
 """Clients and execution adapters for split harnesses."""
 
-import asyncio
 import json
-from dataclasses import dataclass
-from typing import Any
 
-from verifiers.v1.harness import RemoteToolHandler
-from verifiers.v1.harnesses.utils.remote_shell import run_shell
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.types import ToolCall, ToolMessage
 
 # Shared keep-alive HTTP(S) JSON POST helper embedded in both Python harness
 # tool clients (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge
@@ -108,68 +102,6 @@ def remote_shell_result(content):
             "stderr": "", "returncode": 0, "exception_info": ""}
 """
 )
-
-
-@dataclass
-class _RemoteShellTools:
-    """Preserve native environment result fields for shell-only harnesses."""
-
-    runtime: Runtime
-    native_tools: frozenset[str] | None = None
-    defer_until_gate: bool = True
-
-    async def checkpoint(self) -> dict[str, Any] | None:
-        return None
-
-    async def reattach(self) -> None:
-        return None
-
-    async def restore(self, state: dict[str, Any]) -> None:
-        return None
-
-    async def aclose(self, *, abandon: bool = False) -> None:
-        return None
-
-    async def __call__(self, call: ToolCall) -> ToolMessage:
-        args = json.loads(call.arguments or "{}")
-        if call.name != "bash" or not isinstance(args.get("command"), str):
-            raise ValueError("remote environment requires a bash command")
-        command = args["command"]
-        if args.get("combine_output"):
-            command = "exec 2>&1\n" + command
-        env = args.get("env") or {}
-        if not isinstance(env, dict) or any(
-            not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()
-        ):
-            raise TypeError("remote command environment must contain strings")
-        try:
-            async with asyncio.timeout(args.get("timeout") or 86400):
-                result = await run_shell(
-                    self.runtime, command, env, shell="sh", cwd=args.get("cwd") or None
-                )
-            output = {
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "returncode": result.exit_code,
-                "exception_info": "",
-            }
-        except TimeoutError:
-            output = {
-                "stdout": "",
-                "stderr": "",
-                "returncode": -1,
-                "exception_info": "Command timed out",
-            }
-        return ToolMessage(
-            tool_call_id=call.id,
-            name=call.name,
-            content=json.dumps({"_vf_shell_result": True, **output}),
-        )
-
-
-def remote_shell_tools(runtime: Runtime) -> RemoteToolHandler:
-    """Preserve native environment result fields for shell-only harnesses."""
-    return _RemoteShellTools(runtime)
 
 
 _BRIDGE_CORE_HEAD = (

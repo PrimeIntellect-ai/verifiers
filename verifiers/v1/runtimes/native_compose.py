@@ -789,7 +789,14 @@ class NativeProcesses:
             # remain bindable and reachable by peers without resolving self in DNS.
             addresses = {name: "127.0.0.1"}
             if hosts:
-                result = await runtime.run(["getent", "hosts", *hosts], {})
+                # LAN DNS propagation can briefly lag right after gang join syncs;
+                # retry for a few seconds before failing peer resolution.
+                for attempt in range(10):
+                    result = await runtime.run(["getent", "hosts", *hosts], {})
+                    if result.exit_code == 0:
+                        break
+                    if attempt < 9:
+                        await asyncio.sleep(0.5)
                 if result.exit_code:
                     raise SandboxError(
                         f"Native Compose could not resolve peers on {name!r}: {result.stderr}"

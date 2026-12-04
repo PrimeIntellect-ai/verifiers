@@ -172,6 +172,7 @@ async def private_network(
         ]
         if harness is not None:
             owned_targets.append((harness, [HARNESS_TAG]))
+        workspace._lan_has_peers = bool(backends)
 
         async def stop_vms() -> None:
             await asyncio.gather(

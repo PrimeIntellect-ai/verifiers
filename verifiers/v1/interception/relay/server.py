@@ -739,6 +739,14 @@ class Handler(BaseHTTPRequestHandler):
             for name in (response.getheader("Connection") or "").split(",")
         }
         self.send_response_only(status, response.reason)
+        if response.getheader("x-vf-fs-invalidate") == "1":
+            with contextlib.suppress(OSError):
+                write_file(
+                    os.path.join(
+                        os.path.dirname(self.server.relay.path), "fs-invalidate"
+                    ),
+                    f"{time.time_ns()}\n",
+                )
         for name, value in response.getheaders():
             if name.lower() not in dropped:
                 self.send_header(name, value)

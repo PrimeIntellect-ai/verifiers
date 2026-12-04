@@ -8,8 +8,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.openclaw.remote import OpenClawRemoteTools
 from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.harnesses.utils.remote_shell import (
+    WorkspaceShellTools,
+    shell_tool_names,
+)
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -161,9 +164,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
 
     async def remote_tools(
         self, runtime: Runtime, data: TaskData
-    ) -> OpenClawRemoteTools:
-        return OpenClawRemoteTools(
+    ) -> WorkspaceShellTools:
+        return WorkspaceShellTools(
             runtime,
+            "openclaw",
             disabled_tools=tuple(self.config.disabled_tools or ()),
         )
 
@@ -296,7 +300,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
         gate_dir = f"{state_dir}/execution-gate"
         gate_ready = f"{gate_dir}/ready"
-        native = sorted(OpenClawRemoteTools.native_tools)
+        native = sorted(shell_tool_names("openclaw"))
         await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
         await env.harness.write(
             f"{gate_dir}/index.mjs",

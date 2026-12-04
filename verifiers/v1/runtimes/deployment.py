@@ -312,7 +312,8 @@ class Deployment:
         harness_backend = self.harness_backend
 
         use_network = (
-            isinstance(backend, PrimeBackend)
+            getattr(self, "borrowed_runtime", None) is None
+            and isinstance(backend, PrimeBackend)
             and getattr(backend, "lan", None) is not None
         ) or bool(self.tool_vms)
 
