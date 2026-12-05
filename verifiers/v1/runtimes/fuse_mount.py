@@ -355,6 +355,9 @@ def _make_fuse_ops(
                         handle.path,
                         data=base64.b64encode(data).decode("ascii"),
                     )
+                if handle.mode & 0o7777 != 0o644:
+                    with contextlib.suppress(FuseOSError):
+                        self._rpc("chmod", handle.path, mode=handle.mode)
                 handle.dirty = False
                 now = time.time()
                 rel = handle.path.lstrip("/")
@@ -571,8 +574,19 @@ def _make_fuse_ops(
             return 0
 
         def chmod(self, path: str, mode: int) -> int:
+            if (dirty := self._active_dirty_handle(path)) is not None:
+                with dirty.lock:
+                    dirty.mode = mode & 0o7777
+                return 0
             self._rpc("chmod", path, mode=mode)
             self._invalidate(path)
+            return 0
+
+        def fsync(self, path: str, datasync: int, fh: int) -> int:
+            with self._cache_lock:
+                handle = self._handles.get(fh)
+            if handle is not None:
+                self._flush_handle(handle)
             return 0
 
         def chown(self, path: str, uid: int, gid: int) -> int:
@@ -584,7 +598,14 @@ def _make_fuse_ops(
             return 0
 
         def unlink(self, path: str) -> int:
-            self._rpc("unlink", path)
+            rel = path.lstrip("/")
+            # Drop any buffered dirty writes on an unlinked open handle.
+            with self._cache_lock:
+                for h in self._handles.values():
+                    if h.path.lstrip("/") == rel:
+                        h.dirty = False
+            with contextlib.suppress(FuseOSError):
+                self._rpc("unlink", path)
             self._invalidate(path)
             return 0
 
@@ -594,6 +615,11 @@ def _make_fuse_ops(
             return 0
 
         def rename(self, old: str, new: str) -> int:
+            # Flush any open dirty handle on `old` before renaming on the workspace VM
+            # (e.g. OpenClaw @openclaw/fs-safe renames an open staged temp fd before close).
+            if (dirty := self._active_dirty_handle(old)) is not None:
+                self._flush_handle(dirty)
+                dirty.path = new
             self._rpc("rename", old, dst=new.lstrip("/"))
             self._invalidate(old)
             self._invalidate(new)

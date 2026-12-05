@@ -65,6 +65,14 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         message = drop_blank_text(message)
+        if dialect == "chat_completions" and isinstance(message, AssistantMessage):
+            # `agy` 1.5.23's `openaiconverter.ToChatCompletionsRequest` omits
+            # `reasoning_content` on replay. Drop it in `replay_view` so
+            # `tool_issuers` / `pin_tool_results` still match replayed turns
+            # and substitute remote `run_command` results for the model.
+            if message.reasoning_content is not None:
+                return message.model_copy(update={"reasoning_content": None})
+            return message
         if dialect != "gemini_generate_content":
             return message
         return _normalize_gemini_replay(message)
