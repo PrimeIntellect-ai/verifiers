@@ -36,6 +36,9 @@ from acp.schema import (
 )
 
 MAX_PACKET_BYTES = 128 * 1024 * 1024
+SHUTDOWN_CANCEL_TIMEOUT_SECONDS = 2.0
+SHUTDOWN_CANCEL_GRACE_SECONDS = 3.0
+SHUTDOWN_CLOSE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -316,6 +319,26 @@ class ACPSession:
             params["messageId"] = message_id
         return await self.connection.ext_method("session/steering", params)
 
+    @property
+    def has_active_prompt(self) -> bool:
+        return (
+            self.connection is not None
+            and self.session_id is not None
+            and self.client.prompt_task is not None
+            and not self.client.prompt_task.done()
+        )
+
+    async def cancel_prompt(self) -> None:
+        """Ask the ACP agent to stop an in-flight prompt turn, if one is running."""
+        if not self.has_active_prompt:
+            return
+        assert self.session_id is not None
+        with suppress(Exception):
+            await asyncio.wait_for(
+                self.connection.cancel(session_id=self.session_id),
+                timeout=SHUTDOWN_CANCEL_TIMEOUT_SECONDS,
+            )
+
     async def close(self) -> dict[str, Any]:
         response_metadata: dict[str, Any] = {}
         try:
@@ -325,8 +348,9 @@ class ACPSession:
                 )
                 if session_capabilities and session_capabilities.close is not None:
                     with suppress(Exception):
-                        response = await self.connection.close_session(
-                            session_id=self.session_id
+                        response = await asyncio.wait_for(
+                            self.connection.close_session(session_id=self.session_id),
+                            timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS,
                         )
                         response_metadata = dict(response.field_meta or {})
         finally:
@@ -376,6 +400,15 @@ class Server:
     async def handle(self, request: dict) -> dict:
         session = self.session
         operation = request.get("operation")
+        current_task = asyncio.current_task()
+        tracked = (
+            operation != "shutdown"
+            and current_task is not None
+            and current_task not in self.tasks
+        )
+        if tracked:
+            assert current_task is not None
+            self.tasks.add(current_task)
         try:
             if operation == "prompt":
                 async with self.prompt_lock:
@@ -385,9 +418,25 @@ class Server:
                     request["message"], request.get("message_id")
                 )
             elif operation == "shutdown":
-                if self.tasks:
-                    await asyncio.gather(*self.tasks, return_exceptions=True)
-                result = {"response_metadata": await session.close()}
+                had_active_prompt = session.has_active_prompt
+                in_flight = [task for task in self.tasks if task is not current_task]
+                if in_flight:
+                    if had_active_prompt:
+                        await session.cancel_prompt()
+                        _, pending = await asyncio.wait(
+                            in_flight, timeout=SHUTDOWN_CANCEL_GRACE_SECONDS
+                        )
+                    else:
+                        pending = set(in_flight)
+                    if pending:
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.wait(pending, timeout=1.0)
+                prompt_metadata = (
+                    dict(session.client.response_metadata) if had_active_prompt else {}
+                )
+                close_metadata = await session.close()
+                result = {"response_metadata": {**prompt_metadata, **close_metadata}}
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
             response = {"ok": True, "result": result}
@@ -403,6 +452,9 @@ class Server:
                 response["error_data"] = error.data
             if operation == "prompt":
                 response["result"] = asdict(session.client.turn_result())
+        finally:
+            if tracked and current_task is not None:
+                self.tasks.discard(current_task)
         response["id"] = request.get("id")
         return response
 
@@ -462,8 +514,9 @@ async def serve_socket(path: str) -> None:
                 return
             response = await server.handle(request)
             data = json.dumps(response, ensure_ascii=False).encode()
-            writer.write(len(data).to_bytes(8, "big") + data)
-            await writer.drain()
+            with suppress(OSError):
+                writer.write(len(data).to_bytes(8, "big") + data)
+                await writer.drain()
             if request.get("operation") == "shutdown":
                 stopped.set()
         finally:
