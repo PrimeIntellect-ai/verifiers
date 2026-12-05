@@ -140,8 +140,14 @@ class WorkspaceFSClient:
         if op == "read_all":
             data = await self.runtime.read(full)
             return {"data": base64.b64encode(data).decode("ascii")}
+        if op == "read_bytes":
+            return {"raw": await self.runtime.read(full)}
         if op == "write_all":
             data = base64.b64decode(kwargs["data"])
+            await self.runtime.write(full, data)
+            return {"size": len(data)}
+        if op == "write_bytes":
+            data = kwargs["raw"]
             await self.runtime.write(full, data)
             return {"size": len(data)}
         if op == "read":
@@ -328,8 +334,12 @@ def _make_fuse_ops(
             if handle.truncated:
                 handle.buf = bytearray()
                 return handle.buf
-            resp = self._rpc("read_all", handle.path)
-            handle.buf = bytearray(base64.b64decode(resp["data"]))
+            if getattr(self.rpc, "RAW_BYTES", False):
+                resp = self._rpc("read_bytes", handle.path)
+                handle.buf = bytearray(resp["raw"])
+            else:
+                resp = self._rpc("read_all", handle.path)
+                handle.buf = bytearray(base64.b64decode(resp["data"]))
             return handle.buf
 
         def _flush_handle(self, handle: _OpenFile) -> None:
@@ -337,11 +347,14 @@ def _make_fuse_ops(
                 if not handle.dirty or handle.buf is None:
                     return
                 data = bytes(handle.buf)
-                self._rpc(
-                    "write_all",
-                    handle.path,
-                    data=base64.b64encode(data).decode("ascii"),
-                )
+                if getattr(self.rpc, "RAW_BYTES", False):
+                    self._rpc("write_bytes", handle.path, raw=data)
+                else:
+                    self._rpc(
+                        "write_all",
+                        handle.path,
+                        data=base64.b64encode(data).decode("ascii"),
+                    )
                 handle.dirty = False
                 now = time.time()
                 rel = handle.path.lstrip("/")
@@ -374,6 +387,9 @@ def _make_fuse_ops(
                     self._seen_invalidate_ns = mtime
                     self._stat_cache.clear()
                     self._dir_cache.clear()
+
+        def invalidate_cache(self) -> None:
+            self._invalidate(None)
 
         def _invalidate(self, rel_path: str | None = None) -> None:
             with self._cache_lock:
@@ -615,6 +631,192 @@ def _make_fuse_ops(
             }
 
     return _WorkspaceFuseOps()
+
+
+# ---------------------------------------------------------------------------
+# In-process FUSE mount for `HarnessSessionServer` (0 host hops, direct sandboxd)
+# ---------------------------------------------------------------------------
+
+
+class _AsyncLoopFSClient:
+    """Thread-safe bridge from `fusepy` worker threads to an async `WorkspaceFSClient`."""
+
+    RAW_BYTES = True
+
+    def __init__(
+        self, fs_client: WorkspaceFSClient, loop: Any, *, timeout: float = 120.0
+    ) -> None:
+        self._fs = fs_client
+        self._loop = loop
+        self._timeout = timeout
+        self._stats_lock = threading.Lock()
+        self.calls: int = 0
+        self.total_s: float = 0.0
+        self.ops: dict[str, int] = {}
+
+    def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
+        import asyncio
+
+        t0 = time.perf_counter()
+        fut = asyncio.run_coroutine_threadsafe(
+            self._fs.call(op, path, **kwargs), self._loop
+        )
+        try:
+            return fut.result(timeout=self._timeout)
+        finally:
+            dt = time.perf_counter() - t0
+            with self._stats_lock:
+                self.calls += 1
+                self.total_s += dt
+                self.ops[op] = self.ops.get(op, 0) + 1
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        with self._stats_lock:
+            return {
+                "calls": self.calls,
+                "total_s": round(self.total_s, 3),
+                "ops": dict(self.ops),
+            }
+
+
+class WorkspaceFuseMount:
+    """In-process `fusepy` mount owned by `HarnessSessionServer` inside the Harness VM.
+
+    Talks directly to `ScopedPrimeBackend` on `HarnessSessionServer`'s event loop
+    (Harness VM → Workspace `sandboxd` directly, 0 Evaluator Host hops).
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        *,
+        remote_root: str = "/app",
+        mountpoint: str | None = None,
+        cache_ttl: float = _DEFAULT_CACHE_TTL,
+    ) -> None:
+        self.runtime = runtime
+        self.remote_root = posixpath.normpath(remote_root or "/app")
+        self.mountpoint = posixpath.normpath(mountpoint or self.remote_root)
+        self.cache_ttl = cache_ttl
+        self._ops: Any = None
+        self._rpc: _AsyncLoopFSClient | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._mounted = False
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        return self._rpc.snapshot_stats() if self._rpc is not None else {}
+
+    def invalidate_cache(self) -> None:
+        if self._ops is not None:
+            self._ops.invalidate_cache()
+
+    async def mount(self) -> None:
+        import asyncio
+        import tempfile
+
+        from fuse import FUSE
+
+        if self._mounted:
+            return
+        with contextlib.suppress(OSError):
+            cwd = os.getcwd()
+            if cwd == self.mountpoint or cwd.startswith(self.mountpoint + "/"):
+                os.chdir("/")
+        os.makedirs(self.mountpoint, exist_ok=True)
+
+        loop = asyncio.get_running_loop()
+        rpc = self._rpc = _AsyncLoopFSClient(
+            WorkspaceFSClient(self.runtime, self.remote_root), loop
+        )
+        tmp_dir = tempfile.mkdtemp(prefix="vf-fuse-inproc-")
+        ready_path = f"{tmp_dir}/ready"
+        pid_path = f"{tmp_dir}/pid"
+        ops = _make_fuse_ops(
+            rpc,  # type: ignore[arg-type]
+            ready_path=ready_path,
+            pid_path=pid_path,
+            invalidate_file=None,
+            cache_ttl=self.cache_ttl,
+        )
+        orig_init = ops.init
+
+        def _on_init(path: str) -> None:
+            orig_init(path)
+            self._ready.set()
+
+        ops.init = _on_init
+        self._ops = ops
+        self._ready.clear()
+        self._error = None
+
+        def _serve() -> None:
+            try:
+                FUSE(
+                    ops,
+                    self.mountpoint,
+                    foreground=True,
+                    nothreads=False,
+                    allow_other=True,
+                    nonempty=True,
+                    direct_io=True,
+                    entry_timeout=0,
+                    attr_timeout=0,
+                    negative_timeout=0,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                self._error = exc
+                self._ready.set()
+
+        self._thread = threading.Thread(
+            target=_serve,
+            name=f"vf-fuse-{os.path.basename(self.mountpoint)}",
+            daemon=True,
+        )
+        self._thread.start()
+
+        deadline = time.monotonic() + FUSE_START_SECONDS
+        while not self._ready.is_set():
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"in-process workspace FUSE mount at {self.mountpoint} timed out"
+                )
+            await asyncio.sleep(0.05)
+        if self._error is not None:
+            raise RuntimeError(
+                f"in-process workspace FUSE mount at {self.mountpoint} failed: {self._error}"
+            ) from self._error
+        self._mounted = True
+
+    async def pause(self) -> None:
+        # Cached metadata may be stale after snapshot restore; clear immediately.
+        self.invalidate_cache()
+
+    async def resume(self) -> None:
+        self.invalidate_cache()
+
+    async def unmount(self) -> None:
+        import asyncio
+
+        if not self._mounted:
+            return
+        self._mounted = False
+        self.invalidate_cache()
+        for cmd in (
+            ["fusermount3", "-uz", self.mountpoint],
+            ["fusermount", "-uz", self.mountpoint],
+            ["umount", "-l", self.mountpoint],
+        ):
+            with contextlib.suppress(OSError, TimeoutError):
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=5)
+                if rc == 0:
+                    break
 
 
 # ---------------------------------------------------------------------------

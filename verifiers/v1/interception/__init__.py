@@ -12,6 +12,12 @@ from verifiers.v1.configs.interception import (
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.interception.base import Interception, Slot
+from verifiers.v1.interception.gateway import register_gateway_routes
+from verifiers.v1.interception.harness_session import (
+    GatewayClient,
+    HarnessSessionServer,
+)
+from verifiers.v1.interception.launcher import HarnessSessionHandle
 from verifiers.v1.interception.pool import (
     ElasticInterceptionPool,
     StaticInterceptionPool,
@@ -101,6 +107,9 @@ __all__ = [
     "BaseInterceptionConfig",
     "ElasticInterceptionPool",
     "ElasticInterceptionPoolConfig",
+    "GatewayClient",
+    "HarnessSessionHandle",
+    "HarnessSessionServer",
     "Interception",
     "InterceptionConfig",
     "InterceptionServer",
@@ -109,6 +118,7 @@ __all__ = [
     "StaticInterceptionPool",
     "StaticInterceptionPoolConfig",
     "make_interception",
+    "register_gateway_routes",
     "requires_tunnel",
     "serve_interception",
 ]
