@@ -124,6 +124,38 @@ async def test_defer_scoring_defers_only_task_scoring() -> None:
     assert trace.reward == 0.0
 
 
+async def test_rescore_keeps_a_skipped_traces_recorded_reward() -> None:
+    task = HookTask(HookData(idx=0, prompt="abc", answer="cba"))
+
+    def replied() -> vf.Trace:
+        return vf.Trace(
+            agent=vf.AgentInfo(config=vf.AgentConfig()),
+            task=vf.TraceTask(type="HookTask", data=task.data),
+            nodes=[
+                MessageNode(
+                    parent=None, message=UserMessage(content="abc"), sampled=False
+                ),
+                MessageNode(
+                    parent=0, message=AssistantMessage(content="cba"), sampled=True
+                ),
+            ],
+            ok=True,
+        )
+
+    # as `Rollout.close` records a skip: the reason, and its fixed reward if any
+    skipped = replied()
+    skipped.stop("gave_up")
+    skipped.info["scoring_skipped"] = "gave_up"
+    skipped.record_reward("gave_up", -1.0)
+    await task.rescore(skipped)
+    assert skipped.rewards == {"gave_up": vf.Reward(score=-1.0, weight=1.0)}
+
+    scored = replied()
+    scored.record_reward("stale", 1.0)
+    await task.rescore(scored)
+    assert set(scored.rewards) == {"fmt", "lcs"}
+
+
 def test_plugged_stops_set_skip_scoring(tmp_path) -> None:
     fns = tmp_path / "fns.py"
     fns.write_text(PLUGGED_FNS_PY)
