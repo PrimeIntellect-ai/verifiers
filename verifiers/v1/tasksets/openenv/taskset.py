@@ -48,6 +48,10 @@ class OpenEnvTask(vf.Task[OpenEnvData]):
     pass
 
 
+# Schema keys that describe a string field without constraining its value.
+PLAIN_STRING_KEYS = {"type", "title", "description", "default", "examples"}
+
+
 def parse_action(message: str, action_schema: dict[str, Any]) -> dict[str, Any]:
     """The model's reply as an OpenEnv action dict (JSON, fenced JSON, or — for a
     single-required-field schema such as Wordle's — the raw field value)."""
@@ -63,7 +67,18 @@ def parse_action(message: str, action_schema: dict[str, Any]) -> dict[str, Any]:
     required = action_schema.get("required", [])
     if len(required) != 1:
         raise ValueError("non-object actions require exactly one required field")
-    return {required[0]: action}
+    field = required[0]
+    field_schema = action_schema.get("properties", {}).get(field, {})
+    if (
+        isinstance(field_schema, dict)
+        and field_schema.get("type") == "string"
+        and not field_schema.keys() - PLAIN_STRING_KEYS
+        and not isinstance(action, str)
+    ):
+        # A plain string field takes the reply as written, e.g. `12345`, not 12345.
+        # A constrained one (format, pattern, ...) may accept the decoded value.
+        action = message
+    return {field: action}
 
 
 class OpenEnvEnvConfig(vf.EnvConfig):
