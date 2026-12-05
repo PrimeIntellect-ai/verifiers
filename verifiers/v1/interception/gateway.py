@@ -125,18 +125,6 @@ async def handle_gateway_turn(
     server: InterceptionServer, request: web.Request
 ) -> web.StreamResponse:
     """`POST /gateway/turn`: run one policy-approved model call on the host."""
-    from verifiers.v1.interception.server import (
-        IDEMPOTENCY_KEY_HEADER,
-        KEEPALIVE_GRACE_SECONDS,
-        KEEPALIVE_INTERVAL_SECONDS,
-        _capture_response,
-        _collect_stream,
-        _completion_response,
-        _prune_idempotent_requests,
-        _replay_response,
-        _request_digest,
-    )
-
     session = server._authorized_tool_session(request)
     if session is None:
         return web.json_response({"error": "unauthorized"}, status=401)
@@ -161,6 +149,33 @@ async def handle_gateway_turn(
     body = payload.get("body")
     if not isinstance(body, dict):
         return web.json_response({"error": "body must be an object"}, status=400)
+
+    with session.waits():
+        return await _handle_gateway_turn_inner(
+            server, request, session, dialect, raw, payload, body
+        )
+
+
+async def _handle_gateway_turn_inner(
+    server: InterceptionServer,
+    request: web.Request,
+    session: RolloutSession,
+    dialect: Dialect,
+    raw: bytes,
+    payload: dict[str, Any],
+    body: dict[str, Any],
+) -> web.StreamResponse:
+    from verifiers.v1.interception.server import (
+        IDEMPOTENCY_KEY_HEADER,
+        KEEPALIVE_GRACE_SECONDS,
+        KEEPALIVE_INTERVAL_SECONDS,
+        _capture_response,
+        _collect_stream,
+        _completion_response,
+        _prune_idempotent_requests,
+        _replay_response,
+        _request_digest,
+    )
 
     # Apply any piggybacked post-response outcomes from previous turns before sampling.
     for prev in payload.get("prev_outcomes") or ():
@@ -519,7 +534,7 @@ async def handle_gateway_workspace_auth(
 async def handle_gateway_judge(
     server: InterceptionServer, request: web.Request
 ) -> web.Response:
-    """`POST /gateway/judge`: run a `vf.Judge` completion on the host with host creds."""
+    """`POST /gateway/judge`: run a `vf.Judge` or `vf.DecisionJudge` call on the host."""
     from verifiers.v1.clients.base import build_async_openai
 
     parsed = await server._read_authorized_json(request)
@@ -528,23 +543,41 @@ async def handle_gateway_judge(
     session, body = parsed
     try:
         judge_cfg = JudgeConfig.model_validate(body.get("judge_config") or {})
-        kwargs = body.get("kwargs")
-        if isinstance(kwargs, dict):
-            # Full chat-completions kwargs forwarded from Judge.complete() in the harness VM.
-            call_kwargs = dict(kwargs)
-        else:
-            prompt = body.get("prompt")
-            if not isinstance(prompt, str) or not prompt:
-                return web.json_response(
-                    {"error": "prompt or kwargs is required"}, status=400
-                )
-            call_kwargs = {
-                "model": judge_cfg.model,
-                "messages": [{"role": "user", "content": prompt}],
-            }
+        kind = str(body.get("kind") or "chat")
         name = str(body.get("name") or "judge")
     except ValidationError as err:
         return web.json_response({"error": str(err)}, status=400)
+    if kind == "decision":
+        eval_body = body.get("body")
+        if not isinstance(eval_body, dict):
+            return web.json_response({"error": "body must be an object"}, status=400)
+        try:
+            async with build_async_openai(judge_cfg) as client:
+                raw = await client.post(
+                    judge_cfg.base_url, cast_to=dict[str, Any], body=eval_body
+                )
+        except Exception as error:  # noqa: BLE001
+            logger.warning(
+                "Gateway decision judge call failed - %s: %s",
+                type(error).__name__,
+                clip(str(error)),
+            )
+            return web.json_response({"error": str(error)}, status=502)
+        return web.json_response({"raw": raw})
+    kwargs = body.get("kwargs")
+    if isinstance(kwargs, dict):
+        # Full chat-completions kwargs forwarded from Judge.complete() in the harness VM.
+        call_kwargs = dict(kwargs)
+    else:
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            return web.json_response(
+                {"error": "prompt or kwargs is required"}, status=400
+            )
+        call_kwargs = {
+            "model": judge_cfg.model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
     try:
         async with build_async_openai(judge_cfg) as client:
             completion = await client.chat.completions.create(**call_kwargs)

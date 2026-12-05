@@ -53,6 +53,16 @@ def main() -> None:
         reason = decision.get("reason")
     else:
         reason = (decision.get("message") or {}).get("content")
+        # Antigravity denies tool calls via PreToolUse hook even when the gate already
+        # ran the shell command remotely (`action == "result"`). When the remote command
+        # succeeds with empty output, returning `""` makes the model think the hook
+        # blocked the call; return a non-empty confirmation so the agent continues.
+        if (
+            decision.get("action") == "result"
+            and isinstance(reason, str)
+            and not reason.strip()
+        ):
+            reason = "(command succeeded with no output)"
     deny(reason if isinstance(reason, str) else json.dumps(reason or ""))
 
 

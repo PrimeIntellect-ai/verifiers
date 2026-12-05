@@ -280,14 +280,16 @@ class HarnessSessionServer:
             async def _proxy_judge(
                 judge_cfg: Any, kwargs: dict[str, Any], name: str
             ) -> dict[str, Any]:
-                status, data = await self.gateway.post_json(
-                    "/gateway/judge",
-                    {
-                        "judge_config": judge_cfg.model_dump(mode="json"),
-                        "kwargs": kwargs,
-                        "name": name,
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "judge_config": judge_cfg.model_dump(mode="json"),
+                    "name": name,
+                }
+                if kwargs.get("kind") == "decision":
+                    payload["kind"] = "decision"
+                    payload["body"] = kwargs["body"]
+                else:
+                    payload["kwargs"] = kwargs
+                status, data = await self.gateway.post_json("/gateway/judge", payload)
                 if status >= 400:
                     raise RuntimeError(
                         str(

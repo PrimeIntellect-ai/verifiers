@@ -1155,15 +1155,23 @@ class Rollout:
     ) -> None:
         """Reattach every detached component stream after a snapshot; abort on persistent failure."""
         if quiesced_remote and self._remote_session is not None:
-            try:
-                await run_shielded(self._remote_session.resume())
-            except Exception as error:  # noqa: BLE001
-                if not self._closed:
-                    abort_error = SandboxError(
-                        f"failed to resume harness session after snapshot: {error}"
-                    )
-                    abort_error.__cause__ = error
-                    self._session.abort(abort_error)
+            resume_error: BaseException | None = None
+            total_attempts = 1 + len(REATTACH_BACKOFFS)
+            for attempt in range(total_attempts):
+                try:
+                    await run_shielded(self._remote_session.resume())
+                    resume_error = None
+                    break
+                except Exception as error:  # noqa: BLE001
+                    resume_error = error
+                    if attempt < len(REATTACH_BACKOFFS) and not self._closed:
+                        await run_shielded(asyncio.sleep(REATTACH_BACKOFFS[attempt]))
+            if resume_error is not None and not self._closed:
+                abort_error = SandboxError(
+                    f"failed to resume harness session after snapshot: {resume_error}"
+                )
+                abort_error.__cause__ = resume_error
+                self._session.abort(abort_error)
         if not detached:
             return
         pending = list(detached)
