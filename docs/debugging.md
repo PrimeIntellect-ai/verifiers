@@ -31,4 +31,4 @@ For interactive troubleshooting, `vf-debug` runs `Task.setup` and then executes 
 
 ## Re-score without rerunning the agent
 
-`Task.rescore(trace)` re-computes the offline metrics, rewards, and judge scores of a finished `Trace` without re-running the agent. It clears the trace's scores, then runs the scoring hooks and judges that need only the saved `Trace`. The original sandbox is gone, so it skips `setup`, `finalize`, and any scoring hooks that request a `runtime`.
+`Task.rescore(trace)` re-computes the offline metrics, rewards, and judge scores of a finished `Trace` without re-running the agent. It clears the trace's scores, then runs the scoring hooks and judges that need only the saved `Trace`. A trace whose task scoring was skipped (`trace.info["scoring_skipped"]`) keeps the reward its rollout recorded. The original sandbox is gone, so it skips `setup`, `finalize`, and any scoring hooks that request a `runtime`.
