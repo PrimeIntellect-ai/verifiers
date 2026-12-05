@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
@@ -188,6 +189,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 networks=self._networks,
                 harness=d.harness_backend,
                 harness_peers=d.tool_services,
+                own_workspace=partial(d.own, d.backend, start=False),
             )
         )
         d.target_backends = {"main": d.execution_backend, **vms}

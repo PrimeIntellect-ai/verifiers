@@ -157,14 +157,17 @@ class Deployment:
             and self.execution_backend.type == "prime"
         )
 
-    async def own(self, backend: RuntimeBackend) -> RuntimeBackend:
+    async def own(
+        self, backend: RuntimeBackend, *, start: bool = True
+    ) -> RuntimeBackend:
         """Acquire a target; register cleanup before startup can partially fail."""
         if id(backend) in self._owned:
             raise ValueError("runtime already owned by this deployment")
         self._owned.add(id(backend))
         register(backend)
         self._stack.push_async_callback(backend.stop)
-        await backend.start()
+        if start:
+            await backend.start()
         return backend
 
     async def enter(self, resource):

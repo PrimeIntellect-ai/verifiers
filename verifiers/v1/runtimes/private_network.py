@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from verifiers.v1.runtimes import (
@@ -22,7 +22,8 @@ from verifiers.v1.runtimes import (
     RuntimeBackend,
     make_backend,
 )
-from verifiers.v1.runtimes.backends.prime import leased_client
+from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
+from verifiers.v1.runtimes.base import register
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
@@ -99,6 +100,7 @@ async def private_network(
     networks: Mapping[str, list[str]] | None = None,
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
+    own_workspace: Callable[[], Awaitable[object]] | None = None,
 ) -> AsyncIterator[dict[str, RuntimeBackend]]:
     """Own one rollout's workspace, services and optional harness on a private LAN."""
     if not isinstance(workspace, PrimeBackend):
@@ -180,18 +182,25 @@ async def private_network(
             )
 
         # Own every VM before startup so a cancelled or failed create still unwinds.
+        for vm, _ in owned_targets:
+            if vm is not workspace:
+                register(vm)
+        if own_workspace is not None:
+            await own_workspace()
         stack.push_async_callback(stop_vms)
         prime_vms: list[PrimeBackend] = []
         for backend, member_tags in owned_targets:
             assert isinstance(backend, PrimeBackend)
             backend.lan = (network_id, member_tags)
             prime_vms.append(backend)
-        if (
-            PrimeBackend.can_gang(prime_vms)
-            and PrimeBackend.start is PrimeBackend._default_start
-        ):
+        if _can_gang(prime_vms):
             await PrimeBackend.start_gang(prime_vms)
         else:
+            if len(prime_vms) > 1:
+                logger.debug(
+                    "Skipping Prime gang scheduling for %d VMs (outside gang limits)",
+                    len(prime_vms),
+                )
             try:
                 async with asyncio.TaskGroup() as group:
                     for backend in prime_vms:
