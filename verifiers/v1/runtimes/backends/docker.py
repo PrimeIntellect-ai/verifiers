@@ -121,8 +121,8 @@ class ContainerProcess(RuntimeProcess):
         self._pidfile = pidfile
         self.stdout, self.stderr = process.stdout, process.stderr
 
-    async def write(self, data: bytes) -> None:
-        await self._process.write(data)
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+        await self._process.write(data, input_uuid=input_uuid)
 
     async def wait(self) -> int:
         try:
@@ -229,6 +229,22 @@ class DockerBackend(RuntimeBackend):
         self._stopped = False
         self._proxy: EgressProxy | None = None
         self._cut = False
+        # Borrowing an initially open workspace still requires a firewall during the run.
+        self.filter_workspace = False
+        # Shared workspace volume for split Docker deployments: the workspace
+        # container seeds and owns this named Docker volume at `workdir`, and the
+        # sibling harness container mounts the same volume at `workdir` so harnesses
+        # run their own native file tools directly without FUSE or remote file clones.
+        self._workspace_volume: str | None = None
+        self._owns_workspace_volume: bool = False
+
+    def ensure_workspace_volume(self) -> str:
+        """Allocate a named Docker volume at `workdir` so a split harness container
+        can share the workspace filesystem natively without FUSE."""
+        if self._workspace_volume is None:
+            self._workspace_volume = f"vf-ws-{uuid.uuid4().hex[:16]}"
+            self._owns_workspace_volume = True
+        return self._workspace_volume
 
     @classmethod
     @contextlib.asynccontextmanager
@@ -278,12 +294,38 @@ class DockerBackend(RuntimeBackend):
         return (
             not self.info.borrowed
             and isinstance(self.config, NetworkPolicyConfig)
-            and self.config.network_restricted
+            and (self.filter_workspace or self.config.network_restricted)
         )
 
     @property
     def published_port(self) -> int:
         return SERVICE_PORT
+
+    async def _resolve_image_workdir(self) -> str:
+        """Resolve `config.workdir` before `docker run`, preserving image `WORKDIR`."""
+        if self.config.workdir:
+            return self.config.workdir
+        inspected = await cli(
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Config.WorkingDir}}",
+            self.config.image,
+        )
+        if inspected.exit_code != 0:
+            pulled = await cli("docker", "pull", self.config.image)
+            if pulled.exit_code == 0:
+                inspected = await cli(
+                    "docker",
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{.Config.WorkingDir}}",
+                    self.config.image,
+                )
+        workdir = inspected.stdout.strip() if inspected.exit_code == 0 else ""
+        return workdir or "/app"
 
     async def start(self) -> None:
         started = time.perf_counter()
@@ -306,6 +348,7 @@ class DockerBackend(RuntimeBackend):
                 f"docker runtime selected but the engine is not reachable: {detail}{hint}"
             )
         if self._restricted:
+            self.filter_workspace = True
             await _ensure_network_image()
         # Engine names are global; cleanup must never target a caller's existing container.
         self._container = f"vf-{uuid.uuid4().hex}"
@@ -347,6 +390,16 @@ class DockerBackend(RuntimeBackend):
             value = io.StringIO()
             csv.writer(value).writerow(bind_options)
             options += ["--mount", value.getvalue().removesuffix("\r\n")]
+        if self._workspace_volume is not None:
+            vol_target = await self._resolve_image_workdir()
+            if vol_target == "/" or vol_target in getattr(self.config, "mounts", {}):
+                self._workspace_volume = None
+                self._owns_workspace_volume = False
+            else:
+                options += [
+                    "--mount",
+                    f"type=volume,source={self._workspace_volume},target={vol_target}",
+                ]
         run = await cli(
             "docker",
             "run",
@@ -534,6 +587,8 @@ class DockerBackend(RuntimeBackend):
         network for a trusted phase, undoing the cut."""
         if self._proxy is None or not self._restricted:
             return
+        if network is None and not self.config.network_restricted and not self._cut:
+            return
         if routes is None:
             self._proxy.policy = NetworkPolicy(
                 NetworkPolicyConfig(), [], allow_non_global=True
@@ -706,6 +761,15 @@ class DockerBackend(RuntimeBackend):
                 timeout=30,
                 check=False,
             )
+        if self._owns_workspace_volume and self._workspace_volume is not None:
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["docker", "volume", "rm", "--force", self._workspace_volume],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
 
     async def run(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]

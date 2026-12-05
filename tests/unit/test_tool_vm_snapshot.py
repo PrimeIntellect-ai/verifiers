@@ -221,13 +221,15 @@ async def test_a_cancelled_network_snapshot_still_resumes_and_keeps_its_parts(
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
-def make_rollout(box, vms: dict) -> Rollout:
-    run = Rollout.__new__(Rollout)
-    run.runtime = SimpleNamespace(backend=box)  # type: ignore[assignment]
-    run.deployment = SimpleNamespace(  # type: ignore[assignment]
-        tool_vms=dict.fromkeys(vms), target_backends=vms
-    )
-    return run
+def make_deployment(box, vms: dict):
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = box
+    deployment.harness_backend = None
+    deployment.tool_vms = dict.fromkeys(vms)
+    deployment.target_backends = vms
+    return deployment
 
 
 async def test_a_rollout_snapshot_names_each_part_by_role():
@@ -238,7 +240,7 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
             return snapshots
 
     named: list = []
-    snapshots = await make_rollout(Box(), {"t": "s-tool"})._snapshot(named.append)
+    snapshots = await make_deployment(Box(), {"t": "s-tool"}).snapshot(named.append)
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
         "tool:t": Snapshot(id="s-tool"),

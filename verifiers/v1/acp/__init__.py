@@ -7,17 +7,17 @@ import shlex
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import HarnessError, InterceptionError
-from verifiers.v1.harness import Harness, HarnessSession
+from verifiers.v1.harness import ExecutionEnv, Harness, HarnessSession
 from verifiers.v1.runtimes import ProgramResult, Runtime, RuntimeProcess
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.semantic import (
@@ -28,6 +28,9 @@ from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils.aio import run_shielded
+
+if TYPE_CHECKING:
+    from verifiers.v1.mcp.auth import MCPEndpoint
 
 ACP_SOURCE = (Path(__file__).resolve().parent / "runner.py").read_text()
 MAX_PACKET_BYTES = 128 * 1024 * 1024
@@ -68,10 +71,15 @@ class ACPConfig:
     env: dict[str, str]
     command: list[str]
     prompt: str | Messages | None
-    mcp_urls: dict[str, str] | None = None
+    mcp: Mapping[str, "MCPEndpoint"] | None = None
     system_prompt: str | None = None
+    cwd: str | None = None
+    """The session's working directory, such as the worker sandbox's workdir."""
     session_meta: JsonObject | None = None
     client_capabilities: JsonObject | None = None
+    required_agent_metadata: str | None = None
+    ready_file: str | None = None
+    """A trusted native plugin must create this file before the first prompt."""
     session_title: str | None = None
 
 
@@ -101,22 +109,14 @@ class ACPHarness(Harness[ConfigT]):
             )
             trace.add_semantic_edges(edge_set)
 
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        """Configure the agent to ask before every tool call, so each request reaches the
-        runner's gate (`/tool` at `url`, keyed by `secret`). A harness that advertises
-        `SUPPORTS_TOOL_INTERCEPTION` implements this with the agent's own config."""
-
     @abstractmethod
     async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         pass
@@ -125,39 +125,58 @@ class ACPHarness(Harness[ConfigT]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> HarnessSession:
         config = await self.prepare_acp(
-            ctx, trace, runtime, endpoint, secret, mcp_urls, data
+            ctx,
+            trace,
+            env,
+            endpoint,
+            secret,
+            data,
         )
-        if tool_interception_url is not None:
-            await self.gate_tools(config, runtime, tool_interception_url, secret)
         return ACPHarnessSession(
             self,
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls if config.mcp_urls is None else config.mcp_urls,
             data,
             config,
-            tool_interception_url,
+        )
+
+    async def restore_session(
+        self,
+        ctx: ModelContext,
+        trace: Trace,
+        env: ExecutionEnv,
+        endpoint: str,
+        secret: str,
+        data: TaskData,
+    ) -> HarnessSession:
+        """Reattach to an already-running detached ACP runner without running `prepare_acp()`."""
+        return ACPHarnessSession(
+            self,
+            ctx,
+            trace,
+            env,
+            endpoint,
+            secret,
+            data,
+            config=None,
         )
 
     async def launch(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
         raise HarnessError(
@@ -218,26 +237,26 @@ class ACPHarnessSession(HarnessSession):
         harness: ACPHarness,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        config: ACPConfig,
-        tool_interception_url: str | None = None,
+        config: ACPConfig | None,
     ) -> None:
         super().__init__(
             harness,
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
             data,
-            tool_interception_url,
         )
         self.config = config
+        self._env = (
+            config.env if config is not None else dict(harness.config.resolved_env)
+        )
+        self.mcp = env.mcp if config is None or config.mcp is None else config.mcp
         self._process: RuntimeProcess | None = None
         self._reader: _PacketReader | None = None
         self._stderr_tail = bytearray()
@@ -262,10 +281,11 @@ class ACPHarnessSession(HarnessSession):
         return self._process is not None or self._detached is not None
 
     async def _start(self) -> None:
+        assert self.config is not None
         self._stderr_tail.clear()
         program = await self.runtime.prepare_uv_script(
             ACP_SOURCE,
-            {**self.config.env, "UV_FROZEN": "false"},
+            {**self._env, "UV_FROZEN": "false"},
             activate=False,
         )
         if self.memory:
@@ -273,7 +293,7 @@ class ACPHarnessSession(HarnessSession):
             await self.runtime.run(["mkdir", "-p", self._dir], {})
             await self.runtime.run_background(
                 [*program, "--socket", socket],
-                self.config.env,
+                self._env,
                 log=f"{self._dir}/runner.log",
             )
             deadline = time.monotonic() + RUNNER_START_SECONDS
@@ -285,7 +305,7 @@ class ACPHarnessSession(HarnessSession):
                 await asyncio.sleep(0.2)
             self._detached = program
             return
-        process = await self.runtime.exec(program, self.config.env)
+        process = await self.runtime.exec(program, self._env)
         self._process = process
         self._reader = _PacketReader(process.stdout)
         self._response_task = asyncio.create_task(self._read_responses(self._reader))
@@ -329,7 +349,7 @@ class ACPHarnessSession(HarnessSession):
         try:
             result = await self.runtime.run(
                 [*self._detached, "--call", f"{self._dir}/socket", request, reply],
-                self.config.env,
+                self._env,
                 program=program,
             )
         finally:
@@ -422,6 +442,8 @@ class ACPHarnessSession(HarnessSession):
         return self._stderr_tail.decode(errors="replace").strip()
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
+        if self.config is None:
+            raise HarnessError("restored ACP session cannot start a fresh turn")
         prompt = self.config.prompt if messages is None else messages
         if prompt is None:
             raise ValueError("ACP requires a prompt")
@@ -439,18 +461,21 @@ class ACPHarnessSession(HarnessSession):
         )
         config = {
             "command": self.config.command,
+            "cwd": self.config.cwd or getattr(self.runtime.info, "workdir", None),
+            "ready_file": self.config.ready_file,
             "user_contents": user_contents,
-            "mcp_urls": self.mcp_urls,
-            "mcp_headers": self.harness.config.resolve_mcp_headers(self.mcp_urls),
+            "mcp_urls": {name: ep.url for name, ep in self.mcp.items()},
+            "mcp_headers": self.harness.config.resolve_mcp_headers(self.mcp),
             "system_prompt": self.config.system_prompt or "",
             "session_meta": self.config.session_meta or {},
             "client_capabilities": self.config.client_capabilities or {},
+            "required_agent_metadata": self.config.required_agent_metadata,
             "session_title": self.config.session_title,
             "tool_interception": {
-                "url": self.tool_interception_url,
+                "url": self.env.gate_url,
                 "secret": self.secret,
             }
-            if self.tool_interception_url
+            if self.harness.SUPPORTS_TOOL_INTERCEPTION
             else None,
         }
         async with self._lock:

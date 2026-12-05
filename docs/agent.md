@@ -82,6 +82,8 @@ A skipped trace keeps no task rewards, metrics, or judge scores, so its reward i
 
 `Trace.is_truncated` only checks the run's last model response. Some harnesses keep going after a response hits its per-turn token cap: they compact, or answer a cut-off tool call. Set `agent.max_turn_tokens` to cap each response and stop the run as soon as a response hits that cap. The stop condition is `max_turn_tokens`, also when that response is the run's last. The run is then truncated, so `skip.truncated` applies, unless `skip.max_turn_tokens` sets its own reward.
 
+When Prime confirms the guest terminated its workspace during agent execution, the trace stops with `workspace_lost` and has reward 0. The rollout skips task finalization and scoring. `trace.info["workspace_loss"]` records the provider evidence. A provider-reported infrastructure loss fails the attempt and remains eligible for retry.
+
 ```toml
 [env.agent]
 max_turns = 10

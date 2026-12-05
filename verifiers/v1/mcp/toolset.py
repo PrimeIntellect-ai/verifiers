@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from collections.abc import AsyncIterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import TYPE_CHECKING, ClassVar
 
 from pydantic import Field, model_validator
 from pydantic_config import BaseConfig
 
+from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.server import ConfigT, ServerBase
 from verifiers.v1.runtimes import RuntimeConfig, SubprocessConfig
 from verifiers.v1.state import StateT
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
     from verifiers.v1.runtimes import Runtime
+    from verifiers.v1.runtimes.deployment import ExecutionConnection
 
 
 class ToolsetTimeoutConfig(BaseConfig):
@@ -65,16 +67,23 @@ class SharedToolsetConfig(BaseToolsetConfig):
 
 
 class Toolset(ServerBase[ConfigT, StateT]):
+    CHECKPOINTABLE: ClassVar[bool] = False
+    """Whether this tool server survives rollout memory snapshots without a dedicated VM."""
+
+    @property
+    def checkpointable(self) -> bool:
+        return self.CHECKPOINTABLE
+
     @asynccontextmanager
-    async def serve(self, runtime: Runtime, **kwargs) -> AsyncIterator[str]:
+    async def serve(self, runtime: Runtime, **kwargs) -> AsyncIterator[MCPEndpoint]:
         """Connect a rollout to this server; task-format adapters own their transport."""
         from verifiers.v1.mcp.launch import serve
 
         if self.config.url:
-            yield runtime.host_url(self.config.url)
+            yield MCPEndpoint(runtime.host_url(self.config.url))
         else:
-            async with serve(self, runtime, **kwargs) as url:
-                yield url
+            async with serve(self, runtime, **kwargs) as endpoint:
+                yield endpoint
 
     def register(self, mcp: MCPServer) -> None:
         for fn in discover_decorated(self, "tool"):
@@ -83,3 +92,20 @@ class Toolset(ServerBase[ConfigT, StateT]):
                 name=getattr(fn, "tool_name", None) or fn.__name__,
                 description=(fn.__doc__ or "").strip() or None,
             )
+
+
+class WorkspaceToolset(Toolset[ConfigT, StateT]):
+    """A task-local MCP server whose declared command runs in the workspace."""
+
+    CHECKPOINTABLE: ClassVar[bool] = True
+
+    def serve_workspace(
+        self,
+        harness: Runtime,
+        connection: ExecutionConnection,
+        endpoint: str,
+        secret: str,
+        *,
+        hosts: Mapping[str, str] | None = None,
+    ) -> AbstractAsyncContextManager[MCPEndpoint]:
+        raise NotImplementedError

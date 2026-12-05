@@ -50,8 +50,8 @@ def fetch(url: str, timeout: int = 15) -> list[str]:
 
 
 class ComposeHarness(vf.Harness):
-    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
-        return await runtime.run(
+    async def launch(self, ctx, trace, env, endpoint, secret, data):
+        return await env.workspace.run(
             [
                 "python",
                 "-c",

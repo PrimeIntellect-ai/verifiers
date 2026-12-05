@@ -1,6 +1,6 @@
 """Run Kimi Code's native ACP server against interception."""
 
-import tomllib
+import shlex
 from typing import Literal
 
 import tomli_w
@@ -8,8 +8,8 @@ import tomli_w
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -21,21 +21,8 @@ logger = get_logger(__name__)
 
 KIMI_DIR = "/var/tmp/vf-kimi-code"
 KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
-KIMI_HOME = ".vf-kimi-code"
-ACP_COMMAND = [f"{NODE_BIN_DIR}/node", KIMI_BIN, "acp"]
-
-# From npm rather than Kimi's installer: code.kimi.com sits behind a WAF that drops
-# traffic from some sandbox providers' datacenter ranges (prime's among them).
-INSTALL = r"""
-set -e
-packages=/var/tmp/vf-kimi-code
-export PATH="/var/tmp/vf-node/bin:$PATH"
-if [ "$(cat "$packages/.version" 2>/dev/null)" != "$AGENT_KIMI_VERSION" ]; then
-    npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
-        "@moonshot-ai/kimi-code@$AGENT_KIMI_VERSION" >/dev/null
-    printf %s "$AGENT_KIMI_VERSION" > "$packages/.version"
-fi
-"""
+KIMI_HOME = "/tmp/vf-kimi-code"
+ACP_COMMAND = ["node", KIMI_BIN, "acp"]
 
 
 class KimiCodeHarnessConfig(HarnessConfig):
@@ -50,6 +37,7 @@ class KimiCodeHarnessConfig(HarnessConfig):
 
 
 class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
+    HARNESS_TARGET = "kimi-code"
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
@@ -63,14 +51,16 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         return drop_blank_text(message)
 
     async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
-        logger.debug("Ensuring Kimi Code %s is installed", self.config.version)
-        await ensure_installed(
+        logger.debug("Verifying Kimi Code %s is pre-installed", self.config.version)
+        await require_prebaked(
             runtime,
-            directory=KIMI_DIR,
-            install=INSTALL,
-            env={"AGENT_KIMI_VERSION": self.config.version},
+            check=(
+                f"[ -x {shlex.quote(KIMI_BIN)} ] && "
+                f'[ "$(cat {shlex.quote(f"{KIMI_DIR}/.version")} 2>/dev/null)" = '
+                f"{shlex.quote(self.config.version)} ]"
+            ),
             label="Kimi Code",
+            version=self.config.version,
         )
         await super().setup(runtime)
 
@@ -78,15 +68,14 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         kimi_home = f"{KIMI_HOME}/{trace.id}"
         skills_dir = f"{kimi_home}/skills"
-        await self.install_skills(runtime, skills_dir)
+        await self.install_skills(env, skills_dir)
         provider_type = {
             "chat_completions": "openai",
             "responses": "openai_responses",
@@ -98,27 +87,23 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
             else endpoint
         )
+        rules = [
+            {
+                "decision": "deny",
+                "scope": "user",
+                "pattern": tool,
+                "reason": "Disabled by the current configuration.",
+            }
+            for tool in self.config.disabled_tools or []
+        ]
+        rules.append({"decision": "ask", "scope": "user", "pattern": "*"})
         config = {
             "extra_skill_dirs": [skills_dir] if self.config.skills else [],
-            **(
-                {
-                    "permission": {
-                        "rules": [
-                            {
-                                "decision": "deny",
-                                "scope": "user",
-                                "pattern": tool,
-                                "reason": "Disabled by the current configuration.",
-                            }
-                            for tool in self.config.disabled_tools
-                        ]
-                    }
-                }
-                if self.config.disabled_tools
-                else {}
-            ),
+            **({"permission": {"rules": rules}} if rules else {}),
         }
-        await runtime.write(f"{kimi_home}/config.toml", tomli_w.dumps(config).encode())
+        await env.harness.write(
+            f"{kimi_home}/config.toml", tomli_w.dumps(config).encode()
+        )
 
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(
@@ -136,18 +121,3 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             prompt=prompt,
             system_prompt=system_prompt,
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, f"{KIMI_HOME}/{trace.id}", "Kimi Code state")
-
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        # An `ask` rule for every tool routes each call through Kimi's approval bridge,
-        # which its ACP server turns into a permission request for the runner.
-        path = f"{config.env['KIMI_CODE_HOME']}/config.toml"
-        settings = tomllib.loads((await runtime.read(path)).decode())
-        settings.setdefault("permission", {}).setdefault("rules", []).append(
-            {"decision": "ask", "scope": "user", "pattern": "*"}
-        )
-        await runtime.write(path, tomli_w.dumps(settings).encode())

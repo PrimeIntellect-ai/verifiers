@@ -122,10 +122,21 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         }
         if images:
             request["images"] = images
-        async with build_async_openai(self.config) as client:
-            raw = await client.post(
-                self.config.base_url, cast_to=dict[str, Any], body=request
+        from verifiers.v1.judge import _judge_gateway_proxy
+
+        proxy = _judge_gateway_proxy.get()
+        if proxy is not None:
+            proxied = await proxy(
+                self.config,
+                {"kind": "decision", "body": request},
+                self.reward_name,
             )
+            raw = proxied["raw"]
+        else:
+            async with build_async_openai(self.config) as client:
+                raw = await client.post(
+                    self.config.base_url, cast_to=dict[str, Any], body=request
+                )
         result = raw.get("result", raw)  # Workers AI wraps its response in `result`.
         # Some providers echo the input state and image data in the response.
         compact = bool(images) or trace_state is not None

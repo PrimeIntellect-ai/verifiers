@@ -1,4 +1,6 @@
+import hashlib
 import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -7,12 +9,16 @@ from pydantic import PositiveInt, model_validator
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import remove_dir
+from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
 PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
+STIRRUP_DIR = "/var/tmp/vf-stirrup"
 
 
 class StirrupHarnessConfig(HarnessConfig):
@@ -30,42 +36,75 @@ class StirrupHarnessConfig(HarnessConfig):
 
 
 class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
+    HARNESS_TARGET = "stirrup"
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
 
     def _source(self) -> str:
-        return PROGRAM_SOURCE.replace("{version}", self.config.version)
+        return PROGRAM_SOURCE.replace("{version}", self.config.version).replace(
+            "# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE
+        )
+
+    async def _prepare_runner(self, runtime: Runtime) -> list[str]:
+        source = self._source()
+        ver_q = shlex.quote(self.config.version)
+        dir_q = shlex.quote(STIRRUP_DIR)
+        digest = hashlib.sha256(source.encode()).hexdigest()[:16]
+        script_path = f"{STIRRUP_DIR}/program-{self.config.version}-{digest}.py"
+        cache = getattr(getattr(runtime, "backend", None), "cache", None)
+        if cache is not None:
+            await require_prebaked(
+                runtime,
+                check=(
+                    f"[ -x {dir_q}/venv/bin/python ] && "
+                    f'[ "$(cat {dir_q}/.version 2>/dev/null)" = {ver_q} ]'
+                ),
+                label="Stirrup",
+                version=self.config.version,
+            )
+        script_key = f"stirrup-script:{script_path}"
+        if cache is None or script_key not in cache.installed:
+            await runtime.write(script_path, source.encode())
+            await runtime.run(["chmod", "644", script_path], {})
+            if cache is not None:
+                cache.installed.add(script_key)
+        return [f"{STIRRUP_DIR}/venv/bin/python", "-P", "-u", script_path]
 
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(self._source(), self.config.resolved_env)
+        await self._prepare_runner(runtime)
         await super().setup(runtime)
 
     async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_text_prompt(data)
         state_dir = f"/tmp/vf-stirrup-{trace.id}"
         skills_dir = f"{state_dir}/skills"
-        await self.install_skills(runtime, skills_dir)
         system_prompt_args = []
         if system_prompt:
-            # Kept until cleanup, not deleted on read, so a restarted bridge finds it.
+            # Not deleted on read so a restarted bridge still finds it.
             path = f"{state_dir}/system-prompt.txt"
-            await runtime.write(path, system_prompt.encode())
+            await env.harness.write(path, system_prompt.encode())
             system_prompt_args.append(f"--system-prompt-file={path}")
-        program = await runtime.prepare_uv_script(
-            self._source(), self.config.resolved_env, activate=False
-        )
+        program = await self._prepare_runner(env.harness)
+        cwd = env.workspace.info.workdir
+        created = await env.harness.run(["mkdir", "-p", "--", cwd], {})
+        if created.exit_code:
+            raise HarnessError(
+                "could not prepare the Stirrup supervisor working directory"
+            )
+        await self.install_skills(env, skills_dir, mirror=True)
         return ACPConfig(
             env=self.config.resolved_env,
+            cwd=cwd,
             command=[
                 *program,
                 f"--base-url={endpoint}",
@@ -76,12 +115,10 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--skills-dir={skills_dir}",
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
+                f"--tool-interception-url={env.gate_url}",
                 *system_prompt_args,
             ],
             prompt=prompt,
             # The bridge owns system-prompt placement; the ACP runner must not
             # also fold it into the first user message.
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, f"/tmp/vf-stirrup-{trace.id}", "Stirrup skills")

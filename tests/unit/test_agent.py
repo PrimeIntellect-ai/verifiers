@@ -28,6 +28,7 @@ class FailingSegmentRollout:
     _turn = Rollout._turn
     _segment_agent_time = Rollout._segment_agent_time
     timeout = Rollout.timeout
+    _workspace_lost = Rollout._workspace_lost
 
 
 def make_trace() -> vf.Trace:
@@ -194,6 +195,7 @@ def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run.trace = trace
     run._opened = True
     run._closed = False
+    run._lost = None
     run._failed = False
     run._attempt = 0
     run._failure = None

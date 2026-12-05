@@ -1,12 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 from verifiers.v1.clients import ModelContext
+from verifiers.v1.configs.deployment import (
+    DOCKER_HARNESS_IMAGE,
+    DOCKER_HARNESS_IMAGE_PREFIX,
+    HARNESS_IMAGE,
+    HARNESS_IMAGE_PREFIX,
+)
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.errors import (
     COMPACTION_FAILED_EXIT_CODE,
@@ -19,8 +35,9 @@ from verifiers.v1.errors import (
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes.lifecycle import Checkpointable
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Message, Messages
+from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
@@ -30,8 +47,10 @@ from verifiers.v1.utils.decorators import (
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    # Annotation-only: `Trace` appears in signatures only, so this module stays
-    # importable below the trace record.
+    # Annotation-only: `Trace`, `MCPEndpoint`, and `ExecutionConnection` appear in
+    # signatures only, keeping this module free of interception/mcp import cycles.
+    from verifiers.v1.mcp.auth import MCPEndpoint
+    from verifiers.v1.runtimes.deployment import ExecutionConnection
     from verifiers.v1.trace import Trace
 
 logger = get_logger(__name__)
@@ -44,32 +63,49 @@ config, so it fires once per process, not once per rollout."""
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
+@runtime_checkable
+class RemoteToolHandler(Checkpointable, Protocol):
+    """Host-side native tool executor for split harnesses."""
+
+    @property
+    def native_tools(self) -> frozenset[str] | None: ...
+
+    async def __call__(self, call: ToolCall) -> ToolMessage: ...
+
+
+@dataclass(frozen=True)
+class ExecutionEnv:
+    """Typed rollout execution environment passed to harness launch/session hooks."""
+
+    harness: Runtime
+    workspace: Runtime
+    bridge: ExecutionConnection
+    gate_url: str
+    mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
+
+
 class Harness(ABC, Generic[ConfigT]):
+    HARNESS_TARGET: ClassVar[str | None] = None
+    """Dockerfile stage for this harness's dedicated image (`None` = `base`)."""
     APPENDS_SYSTEM_PROMPT: ClassVar[bool] = False
     """Emit `TaskData.system_prompt` separately instead of folding it into the user prompt."""
     SUPPORTS_MCP: ClassVar[bool] = False
     SUPPORTS_TOOL_INTERCEPTION: ClassVar[bool] = False
     """Whether the program asks the rollout's `/tool` gate (handed over as
-    `tool_interception_url`) before executing each tool call, so a request hook can
+    `env.gate_url`) before executing each tool call, so a request hook can
     deny a call and the model sees the policy's result in its place. Without the gate
     a pre-execution rewrite can only end the rollout."""
     SUPPORTS_RESUME: ClassVar[bool] = False
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
     EXECUTES_CODE: ClassVar[bool] = True
-    """Whether the program hands the model local execution in the runtime — true for
-    every real harness; the tool-less chat loops (`null`) override to False. Read
-    where model-directed execution changes the rules: the subprocess-on-host
-    warning, the judge env's sandbox requirement."""
+    """Whether the program hands the model workspace execution and therefore requires
+    a container runtime — true for every real harness; tool-less chat loops (`null`)
+    override to False."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring
     `skills` on a harness without support is rejected up front."""
-    NEEDS_CONTAINER: ClassVar[bool] = True
-    """Whether the program must run in a container runtime: True for every harness
-    that installs and drives a third-party program — on the host (subprocess) it
-    leaks host state (auth, config, processes) both ways. Only the minimal
-    in-house loops (`bash`, `null`) override to False."""
 
     SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
     """Whether a box restored from a memory snapshot continues this harness: its
@@ -85,6 +121,35 @@ class Harness(ABC, Generic[ConfigT]):
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
+
+    @property
+    def harness_target(self) -> str:
+        """Dockerfile build target for this harness's sandbox image."""
+        return self.HARNESS_TARGET or "base"
+
+    @property
+    def harness_tag(self) -> str:
+        """Image tag corresponding to this harness's default pinned version."""
+        default_cfg = type(self.config).model_construct()
+        raw = getattr(default_cfg, "version", getattr(default_cfg, "commit", None))
+        if not raw:
+            return "v1"
+        tag = "".join(c if c.isalnum() or c in "._-" else "-" for c in str(raw)).strip(
+            ".-"
+        )
+        return tag[:24] if len(tag) == 40 else tag
+
+    def harness_image(self, runtime_type: str = "prime") -> str:
+        """Prepared container image for this harness's dedicated sandbox."""
+        prefix = (
+            DOCKER_HARNESS_IMAGE_PREFIX
+            if runtime_type == "docker"
+            else HARNESS_IMAGE_PREFIX
+        )
+        target = self.harness_target
+        if target == "base":
+            return DOCKER_HARNESS_IMAGE if runtime_type == "docker" else HARNESS_IMAGE
+        return f"{prefix}-{target}:{self.harness_tag}"
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         """`message` as this harness re-sends it on later requests over `dialect` (None
@@ -135,69 +200,141 @@ class Harness(ABC, Generic[ConfigT]):
     async def setup(self, runtime: Runtime) -> None:
         """Provision this harness through `runtime` before its execution timeout starts."""
 
-    async def install_skills(self, runtime: Runtime, dest: str) -> None:
+    async def remote_tools(
+        self, runtime: Runtime, data: TaskData
+    ) -> RemoteToolHandler | None:
+        """Prepare an adapter to run in A against B. Native workers return None and register
+        their workspace commands with the connection in setup_execution()."""
+        from verifiers.v1.harnesses.utils.remote_shell import (
+            _SHELL_SPECS,
+            WorkspaceShellTools,
+        )
+
+        key = (self.HARNESS_TARGET or self.config.id or "").replace("-", "_")
+        if key in _SHELL_SPECS:
+            return WorkspaceShellTools(
+                runtime, key, tuple(self.config.disabled_tools or ())
+            )
+        return None
+
+    def can_gate_tool(self, call: ToolCall) -> bool:
+        """Whether this native call can consume a policy replacement at its gate."""
+        return self.SUPPORTS_TOOL_INTERCEPTION
+
+    def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
+        """Refuse native modes whose execution cannot satisfy the active policy."""
+
+    async def setup_execution(
+        self, runtime: Runtime, connection: ExecutionConnection
+    ) -> None:
+        """Concurrently with `setup(runtime)` in the harness sandbox, prepare native
+        workers in `connection.runtime` and register them with the shared execution connection.
+        The connection owns worker streams and cleanup on every runtime."""
+        # Adapters bind through remote_tools(); native workers override this hook.
+
+    async def install_skills(
+        self,
+        env: ExecutionEnv,
+        dest: str,
+        *,
+        mirror: bool = False,
+    ) -> None:
         """Install `config.skills` in the program's discovery directory.
-        Runtime roots are copied in place; host skill folders are uploaded."""
+        Runtime roots are bridged from `env.workspace`; host skill folders are uploaded.
+        When `mirror=True`, skills are also copied into `env.workspace`."""
+        await self._install_skills_between(
+            env.harness, env.workspace, dest, mirror=mirror
+        )
+
+    async def _install_skills_between(
+        self,
+        harness: Runtime,
+        workspace: Runtime,
+        dest: str,
+        *,
+        mirror: bool = False,
+    ) -> None:
+        copy_script = (
+            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
+            'mkdir -p -- "$2" && '
+            'src=$(CDPATH= cd -- "$1" && pwd -P) && '
+            'dst=$(CDPATH= cd -- "$2" && pwd -P) && '
+            '[ "$src" != "$dst" ] || exit 0; '
+            'case "$dst" in "$src"/*) echo "skill destination $dst is inside source $src" >&2; exit 1;; esac; '
+            'cd -- "$src" && find . -type f | while IFS= read -r f; do '
+            'd="$dst/$(dirname -- "$f")"; mkdir -p -- "$d" && cp -p -- "$f" "$dst/$f"; '
+            "done"
+        )
+
+        async def copy_in_place(rt: Runtime, src: str, dst: str) -> None:
+            copied = await rt.run(
+                ["sh", "-e", "-c", copy_script, "vf-skills", src, dst], {}
+            )
+            if copied.exit_code:
+                raise RuntimeError(
+                    f"installing runtime skills from {src!r} failed: {copied.stderr}"
+                )
+
         for skill in self.config.skills:
             target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
-                result = await runtime.run(
+                archived = await workspace.run(
                     [
                         "sh",
                         "-e",
                         "-c",
-                        r"""
-[ -d "$1" ]
-source=$(CDPATH= cd -- "$1/." && pwd -P)
-mkdir -p -- "$2"
-target=$(CDPATH= cd -- "$2/." && pwd -P)
-[ "$source" != "$target" ] || exit 0
-# A source such as "." must not copy the destination back into itself.
-exclude=$(printf '%s' "./${target#"${source%/}/"}" | sed 's/[][\\*?]/\\&/g')
-# POSIX sh returns only the extractor's status; fd 3 also reports producer failure.
-copy_failed=$(
-    exec 3>&1
-    { tar -C "$source" --exclude="$exclude" -cf - . || printf failed >&3; } |
-        tar -xpf - -C "$target"
-)
-[ -z "$copy_failed" ]
-""",
+                        (
+                            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
+                            'cd -- "$1" && '
+                            "find . -type f | while IFS= read -r f; do "
+                            'mode=0; [ -x "$f" ] && mode=1; '
+                            'printf "%s\\n%s\\n%s\\n" "${f#./}" "$mode" "$(base64 < "$f" | tr -d "\\r\\n")"; '
+                            "done"
+                        ),
                         "vf-skills",
                         skill["runtime"],
-                        target_dir,
                     ],
                     {},
                 )
-                if result.exit_code:
+                if archived.exit_code:
                     raise RuntimeError(
-                        f"installing runtime skills from {skill['runtime']!r} failed: {result.stderr}"
+                        f"installing runtime skills from {skill['runtime']!r} failed: {archived.stderr}"
                     )
-                continue
-            # Resolve so `.`/`..` entries get their real folder name (and can't
-            # place files outside `dest`).
-            skill = skill.resolve()
-            if not skill.is_dir():
-                raise ValueError(f"skill {str(skill)!r} is not a folder")
-            uploads = []
-            executables = []
-            for file in skill.rglob("*"):
-                if not file.is_file():
-                    continue
-                target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
-                uploads.append((target, file.read_bytes()))
-                if os.access(file, os.X_OK):
-                    executables.append(target)
-            # Finish this source before the next one overwrites matching files.
-            results = await asyncio.gather(
-                *(runtime.write(target, data) for target, data in uploads),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            if executables:
-                # `write` moves bytes, not modes; restore the execute bits scripts need.
-                await runtime.run(["chmod", "+x", *executables], {})
+                uploads = []
+                executables = []
+                if archived.stdout:
+                    lines = archived.stdout.splitlines()
+                    for i in range(0, len(lines) - 2, 3):
+                        rel, mode, b64 = lines[i], lines[i + 1], lines[i + 2]
+                        target = f"{target_dir}/{rel}"
+                        uploads.append((target, base64.b64decode(b64)))
+                        if mode == "1":
+                            executables.append(target)
+                if mirror and skill["runtime"] != target_dir:
+                    await copy_in_place(workspace, skill["runtime"], target_dir)
+                targets: tuple[Runtime, ...] = (harness,)
+            else:
+                # Resolve so `.`/`..` entries get their real folder name (and can't
+                # place files outside `dest`).
+                skill = skill.resolve()
+                if not skill.is_dir():
+                    raise ValueError(f"skill {str(skill)!r} is not a folder")
+                uploads = []
+                executables = []
+                for file in skill.rglob("*"):
+                    if not file.is_file():
+                        continue
+                    target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
+                    uploads.append((target, file.read_bytes()))
+                    if os.access(file, os.X_OK):
+                        executables.append(target)
+                targets = (harness, workspace) if mirror else (harness,)
+            for rt in targets:
+                await asyncio.gather(
+                    *(rt.write(target, data) for target, data in uploads)
+                )
+                if executables:
+                    await rt.run(["chmod", "+x", *executables], {})
 
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult
@@ -232,30 +369,37 @@ copy_failed=$(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> HarnessSession:
-        """Create the rollout-scoped handle that drives this harness.
-
-        The default adapts the existing launch/resume contract. Stateful harness
-        transports override this factory so one handle can own their live process,
-        connection, or native session for the rollout's full interaction.
-        """
+        """Create the rollout-scoped handle that drives this harness."""
         return HarnessSession(
             self,
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
             data,
-            tool_interception_url,
         )
+
+    async def restore_session(
+        self,
+        ctx: ModelContext,
+        trace: Trace,
+        env: ExecutionEnv,
+        endpoint: str,
+        secret: str,
+        data: TaskData,
+    ) -> HarnessSession:
+        """Create a session handle for a rollout restored from a memory snapshot.
+
+        Defaults to `session()` for harnesses whose session setup has no side effects
+        on the restored VM. Stateful harnesses (such as `ACPHarness`) override this to
+        reattach without running initial setup against the already-running VM."""
+        return await self.session(ctx, trace, env, endpoint, secret, data)
 
     async def score(self, trace: Trace, runtime: Runtime) -> None:
         """Run this harness's `@metric` methods over the finished trace, recording
@@ -281,13 +425,11 @@ copy_failed=$(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
         messages: Messages,
-        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         """Run the next segment of an exchange this trace already carries: the user
         spoke (`messages`), the program answers — with the whole conversation behind
@@ -311,43 +453,31 @@ copy_failed=$(
             *(m for m in branch if m.role != "system" or data.system_prompt is None),
             *messages,
         ]
-        kwargs = (
-            {"tool_interception_url": tool_interception_url}
-            if self.SUPPORTS_TOOL_INTERCEPTION
-            else {}
-        )
         return await self.launch(
             ctx,
             trace,
-            runtime,
+            env,
             endpoint,
             secret,
-            mcp_urls,
             data.model_copy(update={"prompt": conversation}),
-            **kwargs,
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        """Remove harness-owned per-rollout state after scoring and before the
-        runtime is released. Implementations should be idempotent."""
 
     @abstractmethod
     async def launch(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
-        """Run the harness program through `runtime` to completion and return its result.
+        """Run the harness program through `env.harness` to completion and return its result.
         `data` is this segment's wire view of the task (`resolve_prompt(data)` — for
         a resumed exchange its prompt is the accreted conversation, and it may
         differ from `trace.task.data`, the run's recorded view); model calls must
         reach the interception server at `endpoint` (bearer token `secret`);
-        `mcp_urls` are the task's tool servers to wire in. Each harness owns the
+        `env.mcp` holds the task's tool servers to wire in. Each harness owns the
         env its program needs (the compact harness sets OPENAI_*).
 
         The interception is the contract, not the process: a harness may run its
@@ -369,22 +499,19 @@ class HarnessSession:
         harness: Harness,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
-        tool_interception_url: str | None = None,
     ) -> None:
         self.harness = harness
         self.ctx = ctx
         self.trace = trace
-        self.runtime = runtime
+        self.env = env
+        self.runtime = env.harness
         self.endpoint = endpoint
         self.secret = secret
-        self.mcp_urls = mcp_urls
         self.data = data
-        self.tool_interception_url = tool_interception_url
         self._closed = False
         self.program = Program()
         """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
@@ -436,31 +563,22 @@ class HarnessSession:
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
         if messages is None:
-            kwargs = (
-                {"tool_interception_url": self.tool_interception_url}
-                if self.harness.SUPPORTS_TOOL_INTERCEPTION
-                else {}
-            )
             return await self.harness.launch(
                 self.ctx,
                 self.trace,
-                self.runtime,
+                self.env,
                 self.endpoint,
                 self.secret,
-                self.mcp_urls,
                 self.data,
-                **kwargs,
             )
         return await self.harness.resume(
             self.ctx,
             self.trace,
-            self.runtime,
+            self.env,
             self.endpoint,
             self.secret,
-            self.mcp_urls,
             self.data,
             messages,
-            self.tool_interception_url,
         )
 
     async def close(self) -> None:

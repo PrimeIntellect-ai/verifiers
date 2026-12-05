@@ -1,8 +1,12 @@
 """Adapt Harbor's task-declared MCP servers to the harness's HTTP transport."""
 
+import asyncio
 import os
+import secrets
+import sys
+import uuid
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 
@@ -15,9 +19,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, Tool
 from pydantic_config import BaseConfig
 
-from verifiers.v1.mcp import Toolset
-from verifiers.v1.mcp.launch import serve_in_runtime
+from verifiers.v1.harnesses.utils.mcp import MCPConnection
+from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
+from verifiers.v1.mcp.auth import MCPEndpoint
+from verifiers.v1.mcp.launch import install_in_runtime, serve_in_runtime
+from verifiers.v1.mcp.toolset import WorkspaceToolset
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 
 
 class HarborMCPConfig(BaseConfig):
@@ -25,36 +33,33 @@ class HarborMCPConfig(BaseConfig):
     """One declaration already validated by Harbor's task parser."""
 
 
-class HarborMCPAdapter(Toolset[HarborMCPConfig]):
+class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
     @property
     def server_name(self) -> str:
         return self.config.server["name"]
 
     @asynccontextmanager
-    async def serve(
+    async def serve_workspace(
         self,
-        runtime: Runtime,
+        harness: Runtime,
+        connection: ExecutionConnection,
+        endpoint: str,
+        secret: str,
         *,
-        services: Mapping[str, Runtime] | None = None,
         hosts: Mapping[str, str] | None = None,
-        **kwargs,
-    ) -> AsyncIterator[str]:
-        # A service-backed declaration dials its LAN hostname, not the compose-era
-        # service name: the adapter runs in the harness runtime, where only the
-        # deployment's private-network name for the service VM resolves. The rewrite
-        # must ride the config, because serve_in_runtime hands the child process
-        # this adapter's config verbatim — an instance attribute would never reach it.
-        original = self.config
-        upstream = original.server.get("url")
-        try:
-            if upstream:
+    ) -> AsyncIterator[MCPEndpoint]:
+        workspace = connection.runtime
+        config = self.config
+        spec = config.server
+        if spec["transport"] == "stdio":
+            worker = [spec["command"], *spec.get("args", [])]
+        else:
+            # A service-backed declaration dials its LAN hostname, not the compose-era
+            # service name, when running as a native Prime service VM.
+            upstream = spec.get("url")
+            if upstream and hosts:
                 parsed = urlparse(upstream)
-                # urlparse lowercases .hostname, so a mixed-case service name in the
-                # URL still matches the deployment's hosts mapping; matching on the
-                # raw text would miss it. Rebuilding from parts — instead of a
-                # substring replace — keeps the scheme, credentials, and port intact
-                # even when a service is named like the scheme (for example "http").
-                lan = (hosts or {}).get(parsed.hostname or "")
+                lan = hosts.get(parsed.hostname or "")
                 if lan:
                     netloc = lan
                     if parsed.port is not None:
@@ -64,53 +69,49 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
                         if parsed.password is not None:
                             cred = f"{cred}:{parsed.password}"
                         netloc = f"{cred}@{netloc}"
-                    self.config = original.model_copy(
+                    config = config.model_copy(
                         update={
                             "server": {
-                                **original.server,
+                                **spec,
                                 "url": urlunparse(parsed._replace(netloc=netloc)),
                             }
                         }
                     )
-            # Harbor commands and task-local URLs belong to the task environment.
-            port = await serve_in_runtime(self, runtime, exposed=False)
-            host = "localhost" if runtime.network_restricted else "127.0.0.1"
-            yield f"http://{host}:{port}/mcp"
-        finally:
-            self.config = original
+            # Task-local HTTP and SSE URLs must resolve inside the workspace.
+            python = (
+                sys.executable
+                if workspace.type == "subprocess"
+                else await install_in_runtime(type(self), workspace, label="Harbor MCP")
+            )
+            worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
+        name = f"harbor-{uuid.uuid4().hex}"
+        connection.register(name, worker, {})
+        command = await prepare_remote_bridge(harness, endpoint, secret, name)
+        # Only this trusted relay command is launched in the harness. The task receives
+        # its workspace environment and never sees the evaluator or MCP credential.
+        frontend = type(self)(
+            HarborMCPConfig(
+                server={
+                    "name": self.server_name,
+                    "transport": "stdio",
+                    "command": command[0],
+                    "args": command[1:],
+                }
+            )
+        )
+        token = secrets.token_urlsafe(32)
+        async with AsyncExitStack() as stack:
+            port = await serve_in_runtime(
+                frontend, harness, stack=stack, exposed=False, mcp_secret=token
+            )
+            yield MCPEndpoint(f"http://127.0.0.1:{port}/mcp", token, harness_local=True)
 
     async def setup(self) -> None:
-        spec = self.config.server
-        match spec["transport"]:
-            case "stdio":
-                # Keep task variables, excluding the wrapper's state and bind controls.
-                env = {
-                    key: value
-                    for key, value in os.environ.items()
-                    if key
-                    not in {
-                        "VF_CONFIG",
-                        "VF_STATE_URL",
-                        "VF_STATE_SECRET",
-                        "MCP_HOST",
-                        "MCP_PORT",
-                        "MCP_PORT_FILE",
-                    }
-                }
-                transport = stdio_client(
-                    StdioServerParameters(
-                        command=spec["command"], args=spec.get("args", []), env=env
-                    )
-                )
-            case "sse":
-                transport = sse_client(spec["url"])
-            case "streamable-http":
-                transport = streamable_http_client(spec["url"])
-            case other:
-                raise ValueError(f"Unsupported Harbor MCP transport: {other!r}")
-        # ServerBase enters and closes this stack in the same task. Keep upstream
-        # session state across downstream client reconnects for the whole rollout.
-        self.client = await self._exit_stack.enter_async_context(Client(transport))
+        # Discovery first happens after task egress is locked. The shared connection
+        # then owns the same upstream session across downstream HTTP reconnects.
+        self.upstream = MCPConnection(self.config.server, connect=_harbor_client)
+        self._tool_names: set[str] | None = None
+        self._exit_stack.push_async_callback(self.upstream.aclose)
 
     def register(self, mcp: MCPServer) -> None:
         # MCPServer calls these public methods; forward the real catalog and schemas.
@@ -119,28 +120,81 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
         server.call_tool = self.call_tool
 
     async def list_tools(self) -> list[Tool]:
-        tools: list[Tool] = []
-        cursor = None
-        seen_cursors: set[str] = set()
-        while True:
-            page = await self.client.list_tools(cursor=cursor)
-            tools.extend(page.tools)
-            cursor = page.next_cursor
-            if cursor is None:
-                return tools
-            if cursor in seen_cursors:
-                raise ValueError("MCP tools pagination returned a repeated cursor")
-            seen_cursors.add(cursor)
+        async def _list(client: Client) -> list[Tool]:
+            tools: list[Tool] = []
+            cursor = None
+            seen_cursors: set[str] = set()
+            while True:
+                page = await client.list_tools(cursor=cursor)
+                tools.extend(page.tools)
+                cursor = page.next_cursor
+                if cursor is None:
+                    self._tool_names = {tool.name for tool in tools}
+                    return tools
+                if cursor in seen_cursors:
+                    raise ValueError("MCP tools pagination returned a repeated cursor")
+                seen_cursors.add(cursor)
+
+        return await self.upstream.run(_list)
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None
     ) -> CallToolResult:
-        if name not in {tool.name for tool in await self.list_tools()}:
+        if self._tool_names is None or name not in self._tool_names:
+            await self.list_tools()
+        if not self._tool_names or name not in self._tool_names:
             raise ToolError(
                 f"MCP tool {name!r} is not listed by server {self.server_name!r}"
             )
-        return await self.client.call_tool(name, arguments)
+        return await self.upstream.run(lambda client: client.call_tool(name, arguments))
+
+
+def _harbor_client(spec: dict) -> Client:
+    match spec["transport"]:
+        case "stdio":
+            # Inherit runtime env (PATH, HOME, locale, SSL, proxy) minus wrapper controls.
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "VF_CONFIG",
+                    "VF_STATE_URL",
+                    "VF_STATE_SECRET",
+                    "VF_STATE_FILE",
+                    "TOOL_SERVICE_MCP_SECRET",
+                    "MCP_HOST",
+                    "MCP_PORT",
+                    "MCP_PORT_FILE",
+                }
+            }
+            transport = stdio_client(
+                StdioServerParameters(
+                    command=spec["command"],
+                    args=spec.get("args", []),
+                    env=env,
+                )
+            )
+        case "sse":
+            transport = sse_client(spec["url"])
+        case "streamable-http":
+            transport = streamable_http_client(spec["url"])
+        case other:
+            raise ValueError(f"Unsupported Harbor MCP transport: {other!r}")
+    return Client(transport)
+
+
+async def _stdio(config: str) -> None:
+    adapter = HarborMCPAdapter(HarborMCPConfig.model_validate_json(config))
+    async with adapter._exit_stack:
+        await adapter.setup()
+        mcp = MCPServer(adapter.server_name)
+        adapter.register(mcp)
+        await mcp.run_stdio_async()
 
 
 if __name__ == "__main__":
-    HarborMCPAdapter.run()
+    if sys.argv[1:2] == ["--stdio"]:
+        asyncio.run(_stdio(sys.argv[2]))
+    else:
+        HarborMCPAdapter.run()

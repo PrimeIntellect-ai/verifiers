@@ -3,6 +3,7 @@
 import hashlib
 import secrets
 import shlex
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import (
@@ -19,22 +20,122 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import (
+    download_and_extract_tar_gz,
+    ensure_installed,
+    install_python_worker_bundle,
+    require_prebaked,
+)
+from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.base import _ENSURE_UV
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
 
 BuiltinSkill = Literal["bash", "edit", "fetch", "search"]
 BuiltinTool = Literal["bash", "edit", "fetch", "ipython"]
 
-RLM_REPO = "github.com/PrimeIntellect-ai/nano-rlm.git"
-RLM_CACHE_DIR = "/tmp/vf-rlm"
+RLM_TARBALL_URL = "https://codeload.github.com/PrimeIntellect-ai/nano-rlm/tar.gz"
+RLM_CACHE_DIR = "/var/tmp/vf-rlm"
+EXECUTOR_DIR = "/var/tmp/agent-tools/rlm-worker-{digest}"
+WORKER_PYTHON_VERSION = "3.14"
 RLM_STATE_DIR = "/tmp/vf-rlm-state"
+_RLM_PRECOMPILE_MODULES = (
+    "rlm",
+    "openai",
+    "mcp",
+    "pydantic",
+    "yaml",
+    "httpx",
+    "httpcore",
+    "anyio",
+    "IPython",
+    "ipykernel",
+    "jupyter_client",
+    "jupyter_core",
+    "tornado",
+    "traitlets",
+    "zmq",
+    "nest_asyncio",
+)
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
+
+_WORKER_EXECUTION_SHIM = r"""
+import os, runpy, sys
+
+_venv_bin = os.path.dirname(os.path.abspath(sys.executable))
+_path = os.environ.get("PATH", "")
+if _venv_bin not in _path.split(os.pathsep):
+    os.environ["PATH"] = f"{_path}{os.pathsep}{_venv_bin}" if _path else _venv_bin
+os.environ.setdefault("VIRTUAL_ENV", os.path.dirname(_venv_bin))
+sys.argv = ["rlm.execution", *sys.argv[1:]]
+runpy.run_module("rlm.execution", run_name="__main__")
+"""
+
+_WORKER_CONNECTION = r"""
+import contextlib
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+from rlm.config import TcpExecutionConfig
+from rlm.execution_transport import TcpTransport
+
+def _read_port(arg):
+    if arg.isdigit():
+        return int(arg)
+    deadline = time.monotonic() + 60.0
+    pattern = re.compile(r"^listening on \S+:(\d+)$", re.MULTILINE)
+    while time.monotonic() < deadline:
+        try:
+            with open(arg, "r", errors="replace") as fh:
+                output = fh.read()
+        except OSError:
+            output = ""
+        if "vf-exec: worker exited" in output:
+            raise RuntimeError(f"rlm execution listener exited: {output[-2000:]}")
+        match = pattern.search(output)
+        if match:
+            return int(match.group(1))
+        time.sleep(0.05)
+    raise TimeoutError(f"rlm execution listener did not start: {output[-2000:]}")
+
+transport = TcpTransport(TcpExecutionConfig(
+    host="127.0.0.1", port=_read_port(sys.argv[1]),
+    token=os.environ.pop("RLM_EXECUTION_TOKEN"),
+))
+transport.connect()
+connection = transport.connection
+
+def forward_input():
+    try:
+        while data := os.read(sys.stdin.fileno(), 65536):
+            connection.sendall(data)
+    except OSError:
+        pass  # the execution session has closed
+    finally:
+        with contextlib.suppress(OSError):
+            connection.shutdown(socket.SHUT_WR)
+
+threading.Thread(target=forward_input, daemon=True).start()
+try:
+    while data := connection.recv(65536):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+finally:
+    transport.close()
+"""
+"""Workspace-side stdio for one native execution session. The loopback listener
+serves execution sessions while detached jobs remain available for grading."""
 
 
 class _SessionSnapshot(BaseModel):
@@ -145,46 +246,69 @@ class RLMHarnessConfig(HarnessConfig):
 
 
 class RLMHarness(ACPHarness[RLMHarnessConfig]):
+    HARNESS_TARGET = "rlm"
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
     _skills_install_dir: str | None = None
 
-    async def setup(self, runtime: Runtime) -> None:
-        if self.config.skills:
-            # Editable skill packages and uv's tool environment must belong to this run.
+    def _ensure_skills_dir(self, runtime: Runtime) -> None:
+        if self.config.skills and self._skills_install_dir is None:
             self._skills_install_dir = runtime.temp_path(
                 f"rlm-skills-{secrets.token_hex(16)}", env=self.config.resolved_env
             )
-            await self.install_skills(runtime, f"{self._skills_home()}/skills")
+
+    async def setup(self, runtime: Runtime) -> None:
+        # When skills are configured, `setup_execution` stages them first (using
+        # the workspace runtime) and then runs `_install` so RLM picks them up.
+        if not self.config.skills:
+            directory = self._prebaked_dir()
+            await require_prebaked(
+                runtime,
+                check=(
+                    f"[ -f {shlex.quote(f'{directory}/.ready')} ] && "
+                    f"[ -x {shlex.quote(f'{directory}/bin/rlm')} ]"
+                ),
+                label="RLM",
+                version=self.config.version,
+            )
+        await super().setup(runtime)
+
+    async def _install(self, runtime: Runtime, install_env: dict[str, str]) -> None:
+        """Install RLM with skill-provided Python packages into a per-run venv."""
         directory = self._install_dir()
+        prebaked_checkout = f"{self._prebaked_dir()}/checkout"
         binary = f"{directory}/bin/rlm"
-        checkout = f"{directory}/checkout"
         ready = f"{directory}/.ready"
-        # install.sh installs the Python skill packages under $RLM_HOME/skills.
         home = self._skills_home()
         home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
-        # install.sh fetches curl/uv itself; add git only when the image lacks it.
-        install = (
-            f"rm -f {shlex.quote(ready)} && "
-            "(command -v git >/dev/null 2>&1 || "
-            "{ apt-get update -qq && apt-get install -y -qq git; } || dnf install -y -q git || apk add --no-cache git && "
-            f"rm -rf {shlex.quote(checkout)} && git clone https://{RLM_REPO} {shlex.quote(checkout)} && "
-            f"git -C {shlex.quote(checkout)} checkout {shlex.quote(self.config.version)} && "
-            # The editable install needs the files, not the history; agents searching
-            # their workspace for a repository must not find the harness's own.
-            f"rm -rf {shlex.quote(checkout + '/.git')} && "
-            # Unmanaged: install.sh's uv installer then writes no receipt under root's
-            # $HOME/.config/uv, which a task image can point at the agent's workspace.
-            f"{home_env}UV_INSTALL_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_UNMANAGED_INSTALL={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
-            f"RLM_CHECKOUT_PATH={shlex.quote(checkout)} bash {shlex.quote(checkout + '/install.sh')} && "
-            f"touch {shlex.quote(ready)})"
+        await require_prebaked(
+            runtime,
+            check=f"[ -f {shlex.quote(f'{self._prebaked_dir()}/.ready')} ] && [ -d {shlex.quote(prebaked_checkout)} ]",
+            label="RLM",
+            version=self.config.version,
         )
-        logger.debug("Ensuring rlm %s is installed", self.config.version)
-        env = self.config.resolved_env.copy()
+        install = (
+            "set -e\n"
+            f"{_ENSURE_UV}\n"
+            f"rm -f {shlex.quote(ready)}\n"
+            "SKILL_ARGS=''\n"
+            f"if [ -n {shlex.quote(home or '')} ] && [ -d {shlex.quote((home or '') + '/skills')} ]; then\n"
+            f"  for sd in {shlex.quote((home or '') + '/skills')}/*/; do\n"
+            '    [ -f "$sd/pyproject.toml" ] || continue\n'
+            "    sn=$(grep '^name' \"$sd/pyproject.toml\" | head -1 | sed 's/.*\"\\(.*\\)\".*/\\1/')\n"
+            '    SKILL_ARGS="$SKILL_ARGS --with-editable $sd --with-executables-from $sn"\n'
+            "  done\n"
+            "fi\n"
+            f"{home_env}UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
+            f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
+            'uv tool install --python "$(command -v python3 || command -v python)" '
+            f"--editable {shlex.quote(prebaked_checkout)} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
+            f"touch {shlex.quote(ready)}"
+        )
+        logger.debug("Installing rlm %s with configured skills", self.config.version)
+        env = install_env.copy()
         extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
         env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
         await ensure_installed(
@@ -195,7 +319,134 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             env=env,
             label="rlm",
         )
-        await super().setup(runtime)
+
+    def _python_skill_packages(self) -> list[Path]:
+        """Host-side skill folders that define a Python package (`pyproject.toml`)."""
+        packages: list[Path] = []
+        for skill in self.config.skills:
+            if isinstance(skill, Path):
+                resolved = skill.resolve()
+                if (resolved / "pyproject.toml").is_file():
+                    packages.append(resolved)
+        return packages
+
+    def _worker_cache_id(self, skill_packages: list[Path]) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(f"rlm:{self.config.version}\0".encode())
+        for pkg in skill_packages:
+            hasher.update(f"skill:{pkg.name}\0".encode())
+            for file in sorted(pkg.rglob("*")):
+                if not file.is_file():
+                    continue
+                hasher.update(file.relative_to(pkg).as_posix().encode())
+                hasher.update(b"\0")
+                hasher.update(file.read_bytes())
+                hasher.update(b"\0")
+        return hasher.hexdigest()[:24]
+
+    async def setup_execution(
+        self, runtime: Runtime, connection: ExecutionConnection
+    ) -> None:
+        # The native listener lives only inside B. A always uses the gated execution
+        # connection; keeping the listener apart from that session lets detached
+        # jobs survive until grading on every runtime.
+        self._ensure_skills_dir(runtime)
+        if self.config.skills:
+            await self._install_skills_between(
+                runtime,
+                connection.runtime,
+                f"{self._skills_home()}/skills",
+                mirror=True,
+            )
+            await self._install(runtime, self.config.resolved_env)
+        target_root = connection.runtime.with_user(None)
+        skill_packages = self._python_skill_packages()
+        digest = self._worker_cache_id(skill_packages)
+        directory = EXECUTOR_DIR.format(digest=digest)
+        archive_url = f"{RLM_TARBALL_URL}/{self.config.version}"
+
+        def prepare_requirements(sources_dir: Path) -> list[str]:
+            checkout = sources_dir / "nano-rlm"
+            download_and_extract_tar_gz(
+                archive_url,
+                checkout,
+                strip_components=1,
+                label="rlm worker",
+            )
+            return [str(checkout), "mcp~=1.28", *(str(p) for p in skill_packages)]
+
+        python = await install_python_worker_bundle(
+            target_root,
+            directory=directory,
+            cache_id=f"rlm:{digest}",
+            python_version=WORKER_PYTHON_VERSION,
+            prepare_requirements=prepare_requirements,
+            precompile=_RLM_PRECOMPILE_MODULES,
+            include_uv=True,
+            label="rlm",
+        )
+        # Install any workspace-resident (`{runtime: path}`) Python skill packages
+        # into the staged worker venv using the bundled `uv` binary.
+        runtime_skills = [
+            skill["runtime"] for skill in self.config.skills if isinstance(skill, dict)
+        ]
+        if runtime_skills:
+            uv_bin = f"{directory}/venv/bin/uv"
+            install_script = (
+                "set -e\n"
+                'py="$1"; uv="$2"; shift 2\n'
+                'for sd in "$@"; do\n'
+                '  [ -f "$sd/pyproject.toml" ] || continue\n'
+                '  "$uv" pip install --python "$py" --editable "$sd"\n'
+                "done\n"
+                f"chmod -R a+rX {shlex.quote(directory)}\n"
+            )
+            res = await target_root.run(
+                [
+                    "sh",
+                    "-c",
+                    install_script,
+                    "vf-rlm-skills",
+                    python,
+                    uv_bin,
+                    *runtime_skills,
+                ],
+                {},
+            )
+            if res.exit_code:
+                raise RuntimeError(
+                    "failed to install workspace RLM skill packages - "
+                    + (clip(res.stderr or res.stdout) or "unknown error")
+                )
+        token = secrets.token_urlsafe(32)
+        home = self._skills_home()
+        # Start the listener in the background without blocking setup_execution on
+        # its import/bind time; _WORKER_CONNECTION reads the announced port locally.
+        log = await connection.start_background(
+            connection.runtime,
+            [
+                python,
+                "-c",
+                _WORKER_EXECUTION_SHIM,
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ],
+            {
+                "RLM_EXECUTION_TOKEN": token,
+                "VIRTUAL_ENV": f"{directory}/venv",
+                **({"RLM_HOME": home} if home else {}),
+            },
+            # A session that closes stops what is still attached to its kernel; a
+            # daemon the agent started outlives the harness.
+            keep_detached=True,
+        )
+        connection.register(
+            "rlm",
+            [python, "-u", "-c", _WORKER_CONNECTION, log],
+            {"RLM_EXECUTION_TOKEN": token},
+        )
 
     def _runtime_metadata(
         self,
@@ -205,6 +456,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         endpoint: str,
         secret: str,
         system_prompt: str | None,
+        worker_command: list[str],
+        workspace: Runtime,
     ) -> JsonObject:
         compaction = self.config.compaction
         policy_knobs: dict[str, Any] = {
@@ -263,7 +516,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             ),
             "leaf_append_to_system_prompt": self.config.leaf_append_to_system_prompt,
             "skills": list(self.config.builtin_skills),
-            "kernel_env": dict(runtime.env),
+            "kernel_env": dict(workspace.env),
+            "execution_command": worker_command,
+            "execution_cwd": workspace.info.workdir,
             "search_api_key": self.config.resolved_env.get("SERPER_API_KEY"),
         }
         if (
@@ -289,19 +544,42 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
+        rlm_home = self._home(trace)
+        result = await env.harness.run(["mkdir", "-p", f"{rlm_home}/sessions"], {})
+        if result.exit_code:
+            raise RuntimeError(
+                "cannot prepare RLM session directory - "
+                + (clip(result.stderr or result.stdout) or "unknown error")
+            )
+        root = endpoint.removesuffix("/v1").rstrip("/")
+        worker_command = await prepare_remote_bridge(
+            env.harness,
+            f"{root}/execution",
+            secret,
+            "rlm",
+            protocol="rlm",
+            tool_url=env.gate_url,
+        )
         return ACPConfig(
-            env={**self.config.resolved_env, "RLM_HOME": self._home(trace)},
+            env={**self.config.resolved_env, "RLM_HOME": rlm_home},
             command=[f"{self._install_dir()}/bin/rlm", "--acp"],
             prompt=prompt,
+            required_agent_metadata="ai.prime.rlm/execution-v1",
             session_meta=self._runtime_metadata(
-                ctx, trace, runtime, endpoint, secret, system_prompt
+                ctx,
+                trace,
+                env.harness,
+                endpoint,
+                secret,
+                system_prompt,
+                worker_command,
+                env.workspace,
             ),
         )
 
@@ -324,13 +602,6 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if RLM_SESSION_METADATA_KEY in response_metadata:
             self._consume_snapshot(trace, response_metadata)
 
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await runtime.run(["rm", "-rf", f"{RLM_STATE_DIR}/{trace.id}"], {})
-        if self._skills_install_dir is not None:
-            await remove_dir(
-                runtime, self._skills_install_dir, "RLM skill installation"
-            )
-
     def _home(self, trace: Trace) -> str:
         return self._skills_home() or f"{RLM_STATE_DIR}/{trace.id}/home"
 
@@ -341,6 +612,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             return None
         return f"{self._skills_install_dir}/home"
 
-    def _install_dir(self) -> str:
+    def _prebaked_dir(self) -> str:
         cache_key = hashlib.sha256(self.config.version.encode()).hexdigest()
-        return self._skills_install_dir or f"{RLM_CACHE_DIR}-{cache_key}"
+        return f"{RLM_CACHE_DIR}-{cache_key}"
+
+    def _install_dir(self) -> str:
+        return self._skills_install_dir or self._prebaked_dir()

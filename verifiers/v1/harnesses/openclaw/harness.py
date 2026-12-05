@@ -1,68 +1,29 @@
 """Run OpenClaw's Gateway-backed ACP agent against interception."""
 
 import json
+import shlex
+from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
+HERE = Path(__file__).resolve().parent
+GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
+GATE_SOURCE = (HERE / "gate.mjs").read_text()
 
-# OpenClaw and its bundled Node runtime exceed the small /tmp tmpfs in some VMs.
+# OpenClaw exceeds the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
-OPENCLAW_BIN = f"{OPENCLAW_DIR}/bin/openclaw"
-SETUP = r"""
-set -e
-if [ ! -x "$VF_OPENCLAW_BIN" ]; then
-    command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-    curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh \
-        | bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard
-fi
-set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.mjs')
-[ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
-"$AGENT_OPENCLAW_DIR/tools/node/bin/node" - "$1" <<'NODE'
-const fs = require("node:fs");
-const file = process.argv[2];
-const stat = fs.statSync(file);
-if (stat.size > 1_000_000) {
-    throw new Error("OpenClaw's transcript sanitizer exceeds the replay patch size limit");
-}
-const source = fs.readFileSync(file, "utf8");
-// The published bundle can rename the local that holds the validated reasoning item.
-const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
-if (!item) throw new Error("could not locate OpenClaw's reasoning summary validation");
-const patches = [
-    [
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
-    ],
-    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
-];
-let patched = source;
-for (const [before, after] of patches) {
-    patched = patched.replaceAll(before, after);
-}
-if (!patches.every(([, after]) => patched.includes(after))) {
-    throw new Error("OpenClaw's transcript sanitizer does not match the replay patch");
-}
-if (patched !== source) {
-    const temporary = `${file}.${process.pid}.tmp`;
-    try {
-        // Publish complete bytes at once so live and concurrent setups never see a partial bundle.
-        fs.writeFileSync(temporary, patched, { mode: stat.mode });
-        fs.renameSync(temporary, file);
-    } finally {
-        fs.rmSync(temporary, { force: true });
-    }
-}
-NODE
-"""
+OPENCLAW_BIN = f"{OPENCLAW_DIR}/node_modules/.bin/openclaw"
 
 # OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
 # it in a scratch config a check for whether its catalog knows the model.
@@ -92,16 +53,16 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' HUP INT TERM
-root=${VF_OPENCLAW_BIN%/bin/openclaw}
 gateway_attempt=0
 while [ "$gateway_attempt" -lt 5 ]; do
-    port=$("$root/tools/node/bin/node" -e 'const net=require("node:net");const server=net.createServer();server.listen(0,"127.0.0.1",()=>{process.stdout.write(String(server.address().port));server.close();});')
+    rm -f "$AGENT_OPENCLAW_GATE_READY"
+    port=$(node -e 'const net=require("node:net");const server=net.createServer();server.listen(0,"127.0.0.1",()=>{process.stdout.write(String(server.address().port));server.close();});')
     export OPENCLAW_GATEWAY_PORT="$port"
     # OpenClaw respawns Node; separate groups let the trap reap both process trees.
     setsid "$VF_OPENCLAW_BIN" gateway run </dev/null >"$OPENCLAW_STATE_DIR/gateway.log" &
     gateway_pid=$!
     attempt=0
-    while ! curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1; do
+    while ! node -e 'fetch("http://127.0.0.1:"+process.argv[1]+"/readyz").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' "$port" >/dev/null 2>&1; do
         if ! kill -0 "$gateway_pid" 2>/dev/null; then
             wait "$gateway_pid" 2>/dev/null || true
             gateway_pid=
@@ -120,6 +81,16 @@ if [ -z "$gateway_pid" ]; then
     tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
     exit 1
 fi
+attempt=0
+while [ ! -f "$AGENT_OPENCLAW_GATE_READY" ]; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 30 ] || ! kill -0 "$gateway_pid" 2>/dev/null; then
+        echo "OpenClaw execution gate did not register" >&2
+        tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
 setsid "$VF_OPENCLAW_BIN" acp --verbose --session "agent:main:acp-bridge:$OPENCLAW_GATEWAY_TOKEN" --no-prefix-cwd <&3 >&1 &
 acp_pid=$!
 wait "$acp_pid"
@@ -136,29 +107,22 @@ class OpenClawHarnessConfig(HarnessConfig):
 
 
 class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
+    HARNESS_TARGET = "openclaw"
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
 
     async def setup(self, runtime: Runtime) -> None:
         self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
-        logger.debug("Ensuring OpenClaw %s is installed", self.config.version)
-        # Borrowed runtimes can share this cache, so one filesystem lock owns both
-        # installation and the transcript adjustment.
-        await ensure_installed(
+        logger.debug("Verifying OpenClaw %s is pre-installed", self.config.version)
+        await require_prebaked(
             runtime,
-            directory=directory,
-            install=SETUP,
-            env={
-                **self.config.resolved_env,
-                "VF_OPENCLAW_BIN": binary,
-                "AGENT_OPENCLAW_DIR": directory,
-                "AGENT_OPENCLAW_VERSION": self.config.version,
-            },
+            check=f"[ -f {shlex.quote(f'{directory}/.ready')} ] && [ -x {shlex.quote(binary)} ]",
             label="OpenClaw",
-            shell=("bash", "-o", "pipefail", "-c"),
+            version=self.config.version,
         )
         await super().setup(runtime)
 
@@ -186,15 +150,14 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
         provider, _, model_id = ctx.model.partition("/")
-        state_dir = f".vf-openclaw/{trace.id}"
+        state_dir = f"/tmp/vf-openclaw/{trace.id}"
         config_path = f"{state_dir}/openclaw.json"
         skills_dir = f"{state_dir}/skills"
         provider_config = {
@@ -202,11 +165,12 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "apiKey": "${OPENCLAW_INTERCEPT_KEY}",
             "request": {"allowPrivateNetwork": True},
         }
-        if not await self._in_catalog(runtime, ctx.model, state_dir):
+        if not await self._in_catalog(env.harness, ctx.model, state_dir):
             # Catalog models keep OpenClaw's defaults. Others need a declared model, and
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
+        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config = {
             "gateway": {
                 "mode": "local",
@@ -223,6 +187,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                     "skipBootstrap": True,
                     "sandbox": {"mode": "off"},
                     "model": {"primary": ctx.model},
+                    "models": {ctx.model: {"codeMode": False}},
                     "utilityModel": "",  # Disable background recap model calls.
                 }
             },
@@ -231,6 +196,20 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 "fs": {"workspaceOnly": True},
                 "exec": {"host": "gateway", "mode": "full"},
                 "deny": self.config.disabled_tools or [],
+                # This adapter preserves the native coding surface and any configured MCP
+                # servers. Code Mode uses the same "exec" name for JavaScript, and requires a
+                # different nested-result transport; keep the shell surface explicit here.
+                "allow": [
+                    "read",
+                    "write",
+                    "edit",
+                    "exec",
+                    "process",
+                    "bundle-mcp",
+                    "group:plugins",
+                ],
+                "codeMode": False,
+                "toolSearch": False,
             },
             "models": {
                 "providers": {provider: provider_config},
@@ -238,12 +217,13 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "mcp": {
                 "servers": {
                     name: {
-                        "url": url,
+                        "url": ep.url,
+                        "headers": mcp_headers.get(name, {}),
                         "transport": "streamable-http",
                         "connectionTimeoutMs": 60_000,
                         "requestTimeoutMs": int(self.config.tool_timeout * 1000),
                     }
-                    for name, url in mcp_urls.items()
+                    for name, ep in env.mcp.items()
                 }
             },
         }
@@ -252,10 +232,49 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         if not self.config.use_bundled_skill:
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
-        await runtime.write(config_path, json.dumps(config).encode())
-        await self.install_skills(runtime, skills_dir)
+        gate_dir = f"{state_dir}/execution-gate"
+        gate_ready = f"{gate_dir}/ready"
+        native = sorted(shell_tool_names("openclaw"))
+        await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
+        await env.harness.write(
+            f"{gate_dir}/index.mjs",
+            GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
+            .replace("__SECRET__", json.dumps(secret))
+            .replace("__NATIVE_TOOLS__", json.dumps(native))
+            .replace("__READY__", json.dumps(gate_ready))
+            .encode(),
+        )
+        await env.harness.write(
+            f"{gate_dir}/package.json",
+            json.dumps(
+                {
+                    "name": "execution-gate",
+                    "type": "module",
+                    "openclaw": {"extensions": ["./index.mjs"]},
+                }
+            ).encode(),
+        )
+        await env.harness.write(
+            f"{gate_dir}/openclaw.plugin.json",
+            json.dumps(
+                {
+                    "id": "execution-gate",
+                    "activation": {"onStartup": True},
+                    "configSchema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                    },
+                }
+            ).encode(),
+        )
+        config["plugins"] = {
+            "load": {"paths": [gate_dir]},
+            "entries": {"execution-gate": {"enabled": True}},
+        }
+        await env.harness.write(config_path, json.dumps(config).encode())
+        await self.install_skills(env, skills_dir, mirror=True)
 
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "OPENCLAW_CONFIG_PATH": config_path,
             "OPENCLAW_STATE_DIR": state_dir,
@@ -265,17 +284,14 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             "OPENCLAW_SUPPRESS_NOTES": "1",
             "NO_COLOR": "1",
             "VF_OPENCLAW_BIN": OPENCLAW_BIN.format(version=self.config.version),
+            "AGENT_OPENCLAW_GATE_READY": gate_ready,
         }
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=OPENCLAW_COMMAND,
             prompt=prompt,
-            mcp_urls={},
+            mcp={},
             system_prompt=system_prompt,
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        state_dir = f".vf-openclaw/{trace.id}"
-        await remove_dir(runtime, state_dir, "OpenClaw state")

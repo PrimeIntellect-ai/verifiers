@@ -16,9 +16,9 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.backends import prime
 from verifiers.v1.runtimes.strategies import (
-    _ColocatedDeployment,
     _ContainerDeployment,
     _deployment_strategy,
+    _DirectDeployment,
     _PrivateNetworkDeployment,
 )
 
@@ -58,25 +58,39 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         )
 
 
-def test_the_deployment_joins_tool_vms_over_a_private_network():
+def test_the_deployment_joins_prime_split_and_tool_vms_over_a_private_network():
+    monkey_prime = PrimeBackend.__new__(PrimeBackend)
     assert isinstance(
-        _deployment_strategy(None, PrimeBackend, None, {"atlas": ATLAS}),
+        _deployment_strategy(monkey_prime, None, {"atlas": ATLAS}),
         _PrivateNetworkDeployment,
     )
+    # Every owned Prime split rollout (even with no tool VMs) joins a private LAN.
     assert isinstance(
-        _deployment_strategy(None, PrimeBackend, None, {}), _ColocatedDeployment
+        _deployment_strategy(monkey_prime, None, {}, has_harness=True),
+        _PrivateNetworkDeployment,
+    )
+    # Borrowed Prime workspaces and standalone (no-harness) Prime workspaces stay direct.
+    assert isinstance(
+        _deployment_strategy(monkey_prime, None, {}, has_harness=True, borrowed=True),
+        _DirectDeployment,
+    )
+    assert isinstance(
+        _deployment_strategy(monkey_prime, None, {}),
+        _DirectDeployment,
+    )
+    assert isinstance(
+        _deployment_strategy(DockerBackend, None, {}, has_harness=True),
+        _DirectDeployment,
     )
     spec = vf.ComposeSpec("task")
-    assert isinstance(
-        _deployment_strategy(None, DockerBackend, spec), _ContainerDeployment
-    )
+    assert isinstance(_deployment_strategy(DockerBackend, spec), _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
     workspace = SimpleNamespace(config=DockerConfig())
 
     async def enter():
-        async with private_network.private_network(workspace, {"atlas": ATLAS}, None):
+        async with private_network.private_network(workspace, {"atlas": ATLAS}):
             pass
 
     with pytest.raises(TypeError, match="needs the workspace on Prime, not docker"):
@@ -115,7 +129,7 @@ def boot(monkeypatch, members):
     workspace = PrimeBackend(PrimeConfig(allow=[]), name="ws")
 
     async def enter():
-        async with private_network.private_network(workspace, members, workspace.start):
+        async with private_network.private_network(workspace, members):
             pass
 
     with pytest.raises(RuntimeError, match="booted"):
@@ -160,26 +174,50 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
         def host_url(url):
             return url.replace("http://127.0.0.1:9000", "https://tunnel.example")
 
-        return SimpleNamespace(prepare_execution=prepare_execution, host_url=host_url)
+        @asynccontextmanager
+        async def workspace_network(policy, routes, *, borrowed=False):
+            applied.append((f"{name}:workspace", routes))
+            yield
+
+        return SimpleNamespace(
+            prepare_execution=prepare_execution,
+            host_url=host_url,
+            workspace_network=workspace_network,
+        )
+
+    async def enter(cm):
+        return await cm.__aenter__()
 
     strategy = _PrivateNetworkDeployment()
+    main = backend("main")
     deployment = SimpleNamespace(
-        target_backends={"main": backend("main"), "forth": backend("forth")}
+        harness_backend=backend("harness"),
+        execution_backend=main,
+        execution_network=PrimeConfig(),
+        borrowed_runtime=None,
+        enter=enter,
+        target_backends={"main": main, "forth": backend("forth")},
     )
     # The harness reaches the model and a remote tool server; the tool VM needs neither.
     routes = ["https://tunnel.example/v1", "https://tools.example/mcp"]
     asyncio.run(
         strategy.prepare_execution(
-            deployment, routes, state_route="http://127.0.0.1:9000/state"
+            deployment,
+            routes,
+            state_route="http://127.0.0.1:9000/state",
+            control_routes=["https://tunnel.example"],
         )
     )
     assert sorted(applied) == [
         ("forth", ["https://tunnel.example/state"]),
-        ("main", routes),
+        ("harness", routes),
+        ("main:workspace", ["https://tunnel.example"]),
     ]
 
 
 def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
+    from verifiers.v1.runtimes.deployment import Deployment
+
     events = []
 
     async def stop():
@@ -191,16 +229,20 @@ def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
 
     strategy = _PrivateNetworkDeployment()
     strategy._services = SimpleNamespace(aclose=aclose)
-    deployment = SimpleNamespace(execution_backend=SimpleNamespace(stop=stop))
+    deployment = Deployment.__new__(Deployment)
+    deployment._strategy = strategy
+    deployment.borrowed_runtime = None
+    deployment.harness_backend = None
+    deployment.execution_backend = SimpleNamespace(stop=stop)  # type: ignore[assignment]
 
     # As Compose stops its workspace, before finalize_services reads the targets.
-    asyncio.run(strategy.stop_execution(deployment))
+    asyncio.run(deployment.stop_execution())
     assert events == ["workspace stopped"]
 
     # A failed tool VM or network release neither skips the workspace's nor raises.
     events.clear()
-    asyncio.run(strategy.prepare_verifier(deployment))
-    assert events == ["workspace stopped", "tool VMs released"]
+    asyncio.run(deployment.prepare_verifier())
+    assert events == ["tool VMs released"]
 
 
 def served_url(monkeypatch, server, **kwargs):
@@ -254,3 +296,33 @@ def test_an_explicit_service_needs_a_task_service_spec(monkeypatch, service):
 def test_a_restricted_runtime_without_a_private_network_is_refused(monkeypatch):
     with pytest.raises(ToolsetError, match="joins the rollout's private network"):
         served_url(monkeypatch, toolset("forth", runtime=FORTH))
+
+
+async def test_borrowed_workspace_restores_each_rollouts_network(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    backend = PrimeBackend(PrimeConfig())
+    applied = []
+
+    async def prepare(routes, network=None):
+        applied.append(network.block if network else [])
+
+    monkeypatch.setattr(backend, "prepare_execution", prepare)
+    policy = backend.config
+    async with backend.workspace_network(
+        policy, ["https://outer.example/v1"], borrowed=True
+    ):
+        async with backend.workspace_network(
+            policy, ["https://judge.example/v1"], borrowed=True
+        ):
+            assert backend.config.block == []
+            assert set(backend.info.block) == {"outer.example", "judge.example"}
+            await backend.bind().set_network(vf.NetworkPolicyConfig())
+        assert backend.info.block == ["outer.example"]
+    assert backend.info.block == []
+    assert applied == [
+        ["outer.example"],
+        ["judge.example", "outer.example"],
+        ["judge.example", "outer.example"],
+        ["outer.example"],
+        [],
+    ]

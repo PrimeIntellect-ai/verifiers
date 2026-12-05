@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 import math
 import shlex
 import tempfile
@@ -28,6 +29,7 @@ from verifiers.v1.runtimes.base import (
     Program,
     ProgramResult,
     RuntimeBackend,
+    RuntimeLoss,
     RuntimeProcess,
     Snapshot,
     parse_gpu,
@@ -37,7 +39,7 @@ from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import validate_runtime_mounts
 from verifiers.v1.utils.format import format_time
-from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.logging import clip, get_logger
 from verifiers.v1.utils.prime import ensure_prime_auth
 from verifiers.v1.utils.retries import retrying
 from verifiers.v1.utils.scope import run_scope
@@ -150,26 +152,416 @@ class PrimeRuntimeInfo(PrimeConfig, BaseRuntimeInfo):
     a first-use auto-build ran while this sandbox waited to start."""
 
 
-class PrimeProcess(RuntimeProcess):
-    def __init__(self, process) -> None:
-        self._process = process
-        self.stdout: AsyncIterator[bytes] = process.stdout
-        self.stderr: AsyncIterator[bytes] = process.stderr
+@contextlib.contextmanager
+def _process_errors():
+    from prime_sandboxes import APIError
 
-    async def write(self, data: bytes) -> None:
-        await self._process.write_stdin(data)
+    try:
+        yield
+    except (APIError, ConnectionError) as error:
+        raise SandboxError(f"prime process I/O failed: {error}") from error
+
+
+async def _send_input_rpc(
+    client: Any,
+    sandbox_id: str,
+    session_uuid: str,
+    data: bytes,
+    input_uuid: str | None = None,
+) -> None:
+    from prime_sandboxes.rpc_command_session import (
+        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
+        build_command_session_send_input_request,
+    )
+    from prime_sandboxes.sandbox import _PROCESS_INPUT_TIMEOUT_MS
+
+    await client._execute_process_control_rpc(
+        sandbox_id,
+        build_command_session_send_input_request(
+            session_uuid=session_uuid,
+            data=data,
+            input_uuid=input_uuid or str(uuid.uuid4()),
+        ),
+        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
+        _PROCESS_INPUT_TIMEOUT_MS,
+        "stdin",
+    )
+
+
+_ATTACH_LOCK: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def _attach_process_at(
+    client: Any,
+    sandbox_id: str,
+    session_uuid: str,
+    after_sequence: int = 0,
+) -> Any:
+    """Attach to an existing sandboxd `command_session` strictly after `after_sequence`.
+
+    Delegates to `client.attach_process` (preserving its `reconnect` handler and
+    command-pool lease) and scopes the Connect/init override strictly to `session_uuid`
+    so concurrent processes on the same event loop are never affected.
+    """
+    if after_sequence == 0:
+        return await client.attach_process(sandbox_id, session_uuid)
+
+    from prime_sandboxes import process as proc_mod
+    from prime_sandboxes import sandbox as sb_mod
+
+    loop = asyncio.get_running_loop()
+    lock = _ATTACH_LOCK.setdefault(loop, asyncio.Lock())
+    async with lock:
+        orig_build = sb_mod.build_command_session_connect_request
+        orig_init = proc_mod.AsyncSandboxProcess.__init__
+        target_session = session_uuid
+        target_seq = after_sequence
+
+        def patched_build(session_uuid: str, after_sequence: int = 0):
+            if session_uuid == target_session and after_sequence == 0:
+                return orig_build(session_uuid=session_uuid, after_sequence=target_seq)
+            return orig_build(session_uuid=session_uuid, after_sequence=after_sequence)
+
+        def patched_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            if self.session_uuid == target_session:
+                self._output_sequence = target_seq
+
+        sb_mod.build_command_session_connect_request = patched_build
+        proc_mod.AsyncSandboxProcess.__init__ = patched_init
+        try:
+            return await client.attach_process(sandbox_id, session_uuid)
+        finally:
+            sb_mod.build_command_session_connect_request = orig_build
+            proc_mod.AsyncSandboxProcess.__init__ = orig_init
+
+
+class PrimeProcess(RuntimeProcess):
+    """Pause-aware, reattachable wrapper around a Prime `AsyncSandboxProcess`.
+
+    Drains `stdout` and `stderr` into internal queues so that `detach()` captures the
+    exact `(session_uuid, after_sequence, pending_stdout, pending_stderr)` cursor
+    atomically with releasing the host stream — losing or duplicating zero bytes across
+    in-place pause/resume or cross-process `restore_memory=True`.
+    """
+
+    def __init__(
+        self,
+        process: Any,
+        backend: PrimeBackend,
+        *,
+        session_uuid: str | None = None,
+        after_sequence: int = 0,
+        pending_stdout: list[bytes] = (),
+        pending_stderr: list[bytes] = (),
+        exit_code: int | None = None,
+    ) -> None:
+        self._process = process
+        self._backend = backend
+        self.session_uuid: str | None = session_uuid or getattr(
+            process, "session_uuid", None
+        )
+        self._after_sequence = after_sequence
+        self._stdout_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        self._stderr_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
+        for chunk in pending_stdout:
+            self._stdout_q.put_nowait(chunk)
+        for chunk in pending_stderr:
+            self._stderr_q.put_nowait(chunk)
+        self._exit_code: int | None = exit_code
+        self._exit_future: asyncio.Future[int] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._exit_future.add_done_callback(
+            lambda f: f.exception() if not f.cancelled() else None
+        )
+        self._detached = False
+        self._closed = False
+        self._pump_tasks: list[asyncio.Task[None]] = []
+        if exit_code is not None:
+            self._finish(code=exit_code)
+        elif process is not None:
+            self._start_pumps()
+
+    @property
+    def stdout(self) -> AsyncIterator[bytes]:
+        # Fresh async iterator per consumer so cancelling a pump across detach()
+        # does not permanently close the queue iterator for reattach().
+        return self._iter_queue(self._stdout_q)
+
+    @property
+    def stderr(self) -> AsyncIterator[bytes]:
+        return self._iter_queue(self._stderr_q)
+
+    def _finish(
+        self, *, code: int | None = None, error: BaseException | None = None
+    ) -> None:
+        if not self._exit_future.done():
+            if error is not None:
+                self._exit_future.set_exception(error)
+            else:
+                self._exit_future.set_result(code if code is not None else -9)
+        self._stdout_q.put_nowait(None)
+        self._stderr_q.put_nowait(None)
+
+    async def _stop_pumps(self) -> None:
+        for task in self._pump_tasks:
+            task.cancel()
+        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
+        self._pump_tasks.clear()
+
+    def _start_pumps(self) -> None:
+        proc = self._process
+        assert proc is not None
+
+        async def pump_stream(
+            stream: AsyncIterator[bytes],
+            target: asyncio.Queue[bytes | BaseException | None],
+        ) -> None:
+            try:
+                async for chunk in stream:
+                    if self._detached or self._closed:
+                        return
+                    seq = getattr(proc, "_output_sequence", self._after_sequence)
+                    self._after_sequence = max(self._after_sequence, seq)
+                    target.put_nowait(chunk)
+            except asyncio.CancelledError:
+                return
+            except Exception as error:  # noqa: BLE001 - forward provider stream failures
+                if self._detached or self._closed:
+                    return
+                if self._backend._stopped_by_snapshot(error):
+                    return
+                target.put_nowait(SandboxError(f"prime process I/O failed: {error}"))
+
+        async def pump_exit(
+            stream_tasks: tuple[asyncio.Task[None], asyncio.Task[None]],
+        ) -> None:
+            try:
+                code = await proc.wait()
+            except asyncio.CancelledError:
+                return
+            except Exception as error:  # noqa: BLE001 - forward provider exit failures
+                if self._detached or self._closed:
+                    return
+                if self._backend._stopped_by_snapshot(error):
+                    return
+                await asyncio.gather(*stream_tasks, return_exceptions=True)
+                if self._detached or self._closed:
+                    return
+                self._finish(error=SandboxError(f"prime process I/O failed: {error}"))
+                return
+            if self._detached or self._closed:
+                return
+            # Wait for both stream pumps to drain every chunk queued before EOF
+            # so `_finish()` does not enqueue the EOF sentinel ahead of trailing output.
+            await asyncio.gather(*stream_tasks, return_exceptions=True)
+            if self._detached or self._closed:
+                return
+            self._exit_code = code
+            self._finish(code=code)
+
+        stdout_task = asyncio.create_task(pump_stream(proc.stdout, self._stdout_q))
+        stderr_task = asyncio.create_task(pump_stream(proc.stderr, self._stderr_q))
+        self._pump_tasks = [
+            stdout_task,
+            stderr_task,
+            asyncio.create_task(pump_exit((stdout_task, stderr_task))),
+        ]
+
+    @staticmethod
+    async def _iter_queue(
+        queue: asyncio.Queue[bytes | BaseException | None],
+    ) -> AsyncIterator[bytes]:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    @staticmethod
+    def _drain_queue(queue: asyncio.Queue[bytes | BaseException | None]) -> list[bytes]:
+        items: list[bytes] = []
+        while not queue.empty():
+            item = queue.get_nowait()
+            if isinstance(item, bytes):
+                items.append(item)
+        return items
+
+    async def detach(self) -> dict[str, Any] | None:
+        if self.session_uuid is None:
+            return None
+        self._detached = True
+        await self._stop_pumps()
+        proc = self._process
+        if proc is not None:
+            # Stop the SDK pump FIRST (`proc.detach()`) so `_output_sequence` and
+            # `proc.stdout._queue`/`stderr._queue` are completely quiescent before we
+            # snapshot them — zero chunks lost or raced between drain and cancel.
+            with contextlib.suppress(Exception):
+                await run_shielded(proc.detach())
+            for src, dst in (
+                (proc.stdout._queue, self._stdout_q),
+                (proc.stderr._queue, self._stderr_q),
+            ):
+                while not src.empty():
+                    item = src.get_nowait()
+                    if isinstance(item, bytes):
+                        dst.put_nowait(item)
+            seq = getattr(proc, "_output_sequence", self._after_sequence)
+            self._after_sequence = max(self._after_sequence, seq)
+            self._process = None
+        pending_stdout = self._drain_queue(self._stdout_q)
+        pending_stderr = self._drain_queue(self._stderr_q)
+        # Re-seed local queues so an in-place reattach keeps every unread chunk
+        # (and EOF sentinel if the process had already exited).
+        for chunk in pending_stdout:
+            self._stdout_q.put_nowait(chunk)
+        for chunk in pending_stderr:
+            self._stderr_q.put_nowait(chunk)
+        if self._exit_code is not None:
+            self._stdout_q.put_nowait(None)
+            self._stderr_q.put_nowait(None)
+        return {
+            "session_uuid": self.session_uuid,
+            "after_sequence": self._after_sequence,
+            "pending_stdout": pending_stdout,
+            "pending_stderr": pending_stderr,
+            "exit_code": self._exit_code,
+        }
+
+    async def reattach(self) -> None:
+        if not self._detached or self._closed or self._exit_code is not None:
+            return
+        if self.session_uuid is None:
+            raise SandboxError("cannot reattach PrimeProcess without session")
+        await self._backend._awake.wait()
+        proc = await _attach_process_at(
+            self._backend._client,
+            self._backend.info.id,
+            self.session_uuid,
+            after_sequence=self._after_sequence,
+        )
+        self._process = proc
+        self._detached = False
+        self._start_pumps()
+
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+        if not data:
+            return
+        token = input_uuid or str(uuid.uuid4())
+        for attempt in range(4):
+            await self._backend._awake.wait()
+            snapshots = self._backend._snapshots
+            try:
+                if (
+                    self._backend._client is not None
+                    and self._backend.info.id is not None
+                    and self.session_uuid is not None
+                ):
+                    with _process_errors():
+                        await _send_input_rpc(
+                            self._backend._client,
+                            self._backend.info.id,
+                            self.session_uuid,
+                            data,
+                            input_uuid=token,
+                        )
+                    return
+                assert self._process is not None
+                with _process_errors():
+                    await self._process.write_stdin(data)
+                return
+            except Exception as error:
+                if attempt < 3 and (
+                    snapshots != self._backend._snapshots
+                    or (
+                        not self._backend._awake.is_set()
+                        and self._backend._stopped_by_snapshot(error)
+                    )
+                ):
+                    await self._backend._awake.wait()
+                    continue
+                raise
 
     async def wait(self) -> int:
-        return await self._process.wait()
+        return await asyncio.shield(self._exit_future)
 
     async def poll(self) -> int | None:
-        return self._process.returncode
+        if self._exit_code is not None:
+            return self._exit_code
+        return self._process.returncode if self._process is not None else None
 
     async def terminate(self) -> None:
-        await self._process.terminate()
+        if self._process is not None:
+            with _process_errors():
+                await self._process.terminate()
 
     async def kill(self) -> None:
-        await self._process.kill()
+        if self._process is not None:
+            with _process_errors():
+                await self._process.kill()
+        else:
+            if (
+                self._backend._client is not None
+                and self._backend.info.id is not None
+                and self.session_uuid is not None
+            ):
+                from prime_sandboxes.rpc_command_session import (
+                    COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                    build_command_session_send_signal_request,
+                )
+                from prime_sandboxes.sandbox import _PROCESS_SIGNAL_TIMEOUT_MS
+
+                with contextlib.suppress(Exception):
+                    await self._backend._client._execute_process_control_rpc(
+                        self._backend.info.id,
+                        build_command_session_send_signal_request(
+                            session_uuid=self.session_uuid,
+                            signal="kill",
+                            signal_uuid=str(uuid.uuid4()),
+                        ),
+                        COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                        _PROCESS_SIGNAL_TIMEOUT_MS,
+                        "signal",
+                    )
+            self._closed = True
+            self._finish(code=-9)
+
+    async def abandon(self) -> None:
+        self._closed = True
+        await self._stop_pumps()
+        if self._process is not None:
+            self._process._remote_exited = True
+            with contextlib.suppress(Exception):
+                await self._process.aclose()
+            self._process = None
+
+
+async def _collect_tail(stream: AsyncIterator[bytes], tail: bytearray) -> None:
+    async for chunk in stream:
+        tail.extend(chunk[-_OUTPUT_TAIL_BYTES:])
+        del tail[:-_OUTPUT_TAIL_BYTES]
+
+
+async def _ensure_volumes(client: Any, backends: list[PrimeBackend]) -> None:
+    """Create any declared volumes up front (deduplicated; 409 means already created)."""
+    from prime_sandboxes import APIError
+
+    for name in dict.fromkeys(
+        m.name for b in backends for m in b.config.mounts.values()
+    ):
+        try:
+            await client.volumes.create(name)
+        except APIError as error:
+            # Create returns 409 when this scoped name already exists,
+            # including when another runtime creates it concurrently.
+            if not str(error).startswith("HTTP 409:"):
+                raise
 
 
 _GANG_MAX_MEMBERS = 12
@@ -220,6 +612,7 @@ class PrimeBackend(RuntimeBackend):
         # A LAN network (id, tags) to join as the sandbox boots: prime-sandboxes joins it
         # once it is running, within `wait_for_creation` on the creating client.
         self.lan: tuple[str, list[str]] | None = None
+        self._egress_enforced: bool = False
         # Exposure state: a LAN network created on the first `expose`, separate from
         # `lan`, and the ports its `internet` rule publishes.
         self._expose_network_id: str | None = None
@@ -249,8 +642,6 @@ class PrimeBackend(RuntimeBackend):
         # Map the resources onto prime's API (minutes, split GPU; memory/disk are already
         # GB). gpu_type/region are only sent when set (else provider-chosen).
         gpu_type, gpu_count = parse_gpu(self.config.gpu)
-        # prime's idle timeout is in whole minutes; convert from the seconds config surface
-        # (raised to the SDK's 1-minute minimum).
         idle_minutes = (
             max(1, math.ceil(self.config.idle_timeout / 60))
             if self.config.idle_timeout is not None
@@ -272,9 +663,10 @@ class PrimeBackend(RuntimeBackend):
             ]
         memory = bool(self.config.checkpoint and self.config.restore_memory)
         if memory:
-            # The box continues the snapshot's own processes: the platform fixes its
-            # shape, environment and volumes to the paused box's and refuses others.
-            source = {"checkpoint_id": self.config.checkpoint, "restore_memory": True}
+            source: dict[str, Any] = {
+                "checkpoint_id": self.config.checkpoint,
+                "restore_memory": True,
+            }
             options = {"timeout_minutes": -1, "idle_timeout_minutes": idle_minutes}
         elif self.config.checkpoint:
             source = {"checkpoint_id": self.config.checkpoint}
@@ -294,18 +686,6 @@ class PrimeBackend(RuntimeBackend):
             **{k: v for k, v in options.items() if v is not None},
         )
 
-    async def _ensure_volumes(self) -> None:
-        from prime_sandboxes import APIError
-
-        for name in dict.fromkeys(m.name for m in self.config.mounts.values()):
-            try:
-                await self._client.volumes.create(name)
-            except APIError as error:
-                # Create returns 409 when this scoped name already exists,
-                # including when another runtime creates it concurrently.
-                if not str(error).startswith("HTTP 409:"):
-                    raise
-
     def _record_created(self, sandbox: Any) -> None:
         # The create response says whether the platform already has the image:
         # `pending_image_build_id` set means a first-use auto-build is running and the
@@ -322,12 +702,27 @@ class PrimeBackend(RuntimeBackend):
             )
 
     async def _prepare_booted(self) -> None:
-        await self._client.execute_command(
-            self.info.id,
+        init_cmd = (
             f"mkdir -p {shlex.quote(self.config.workdir)} && "
-            '(getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
-            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts)',
+            '({ getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
+            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts; } 2>/dev/null || true) && '
+            'printf "VF_ARCH=%s\\nVF_PYTHON=%s\\n" '
+            '"$(uname -m)" "$(command -v python3 || command -v python || true)"'
         )
+        init_response = await self._client.execute_command(
+            self.info.id, init_cmd, timeout=30
+        )
+        if init_response.exit_code:
+            raise SandboxError(
+                f"could not initialize workspace {self.config.workdir!r} - {clip(init_response.stderr)}"
+            )
+        for line in init_response.stdout.splitlines():
+            if line.startswith("VF_ARCH="):
+                self.cache.arch = line.removeprefix("VF_ARCH=").strip() or None
+            elif line.startswith("VF_PYTHON="):
+                self.cache.system_python = (
+                    line.removeprefix("VF_PYTHON=").strip() or None
+                )
         await validate_runtime_mounts(self.bind(), [])
 
     async def start(self) -> None:
@@ -354,7 +749,7 @@ class PrimeBackend(RuntimeBackend):
                     )
                     or contextlib.nullcontext()
                 ):
-                    await self._ensure_volumes()
+                    await _ensure_volumes(self._client, [self])
 
                     # Shielded through the id capture: a cancel that aborts the POST
                     # mid-flight leaves the platform creating a sandbox this side
@@ -419,6 +814,7 @@ class PrimeBackend(RuntimeBackend):
         client = backends[0]._client
         try:
             requests = [backend._create_request(scope) for backend in backends]
+            await _ensure_volumes(client, backends)
             # Reserve one creation slot per VM before the single `create_gang` call
             # so aggregate sandbox creation rate still respects `creates_per_min`
             # (same leaky-bucket pattern as `snapshot_pace(vms=...)`).
@@ -431,7 +827,7 @@ class PrimeBackend(RuntimeBackend):
                     )
                     or contextlib.nullcontext()
                 ):
-                    await backend._ensure_volumes()
+                    pass
 
             # Shielded through the id capture: a cancel that aborts the POST
             # mid-flight leaves the platform creating sandboxes this side never
@@ -700,14 +1096,17 @@ class PrimeBackend(RuntimeBackend):
     async def wait_snapshot(self, snapshot: Snapshot) -> int | None:
         started = time.monotonic()
         durable = await self._wait_durable(snapshot.id)
-        self.stray_snapshots.remove(snapshot)
+        self.stray_snapshots[:] = [
+            s for s in self.stray_snapshots if s.id != snapshot.id
+        ]
+        total = (durable.stored_bytes or 0) or None
         logger.debug(
             "prime: checkpoint %s durable after %.1fs on sandbox %s",
             snapshot.id,
             time.monotonic() - started,
             self.info.id,
         )
-        return durable.stored_bytes
+        return total
 
     @classmethod
     async def discard(cls, snapshots: list[Snapshot]) -> list[str]:
@@ -759,12 +1158,72 @@ class PrimeBackend(RuntimeBackend):
             update={"checkpoint": snapshot.id, "restore_memory": True}
         )
 
+    async def lost(self) -> RuntimeLoss | None:
+        if self._client is None or self.info.id is None or self.stopped:
+            return None
+        # The provider may still report a powered-off guest as running. Give it a
+        # bounded window to confirm a loss only when the guest no longer responds.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(60):
+                loss = await self._reported_loss()
+                if loss is None:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(5):
+                            if await self.bind().alive():
+                                return None
+                while loss is None:
+                    await asyncio.sleep(2)
+                    loss = await self._reported_loss()
+                return loss
+        return None
+
+    async def _reported_loss(self) -> RuntimeLoss | None:
+        try:
+            async with asyncio.timeout(10):
+                sandbox = await self._client.get(self.info.id)
+        except Exception as error:  # a failed observation is not a confirmed loss
+            logger.warning(
+                "Failed to check workspace status - %s: %s",
+                type(error).__name__,
+                clip(str(error)),
+                exc_info=logger.isEnabledFor(logging.DEBUG),
+            )
+            return None
+        if sandbox.status not in {"TERMINATED", "ERROR", "TIMEOUT"}:
+            return None
+        cause = str(
+            sandbox.error_type or sandbox.termination_reason or "sandbox_terminated"
+        )
+        # A guest that powers itself off, crashes or kills its own init reports
+        # TERMINATED with neither a reason nor an error. Anything Prime explains, such
+        # as an idle timeout, a lost host or an OOM kill, is its own doing or can't be
+        # told apart from it.
+        return RuntimeLoss(
+            cause,
+            infra=sandbox.status != "TERMINATED"
+            or bool(sandbox.error_type or sandbox.termination_reason),
+            evidence={
+                key: getattr(sandbox, key, None)
+                for key in (
+                    "status",
+                    "termination_reason",
+                    "exit_code",
+                    "error_type",
+                    "error_message",
+                )
+            },
+        )
+
     async def prepare_execution(
         self, routes: list[str] | None, network: NetworkPolicyConfig | None = None
     ) -> None:
         """Apply the host policy, or `network`, after setup and wait until the platform
         enforces it."""
-        if not self.network_restricted:
+        if (
+            network is None
+            and not self.network_restricted
+            and not (routes is None and self._egress_enforced)
+        ):
             return
         config = network or self.config
         try:
@@ -777,28 +1236,35 @@ class PrimeBackend(RuntimeBackend):
                     )
                 )
                 if config.allow == ["*"]:
-                    policy = {"deny": config.block}
+                    policy = (
+                        {"deny": config.block} if config.block else {"allow": ["*"]}
+                    )
                 else:
                     entries = list(dict.fromkeys([*hosts, *config.allow]))
                     validate_egress_lists(entries, None)
                     policy = {"allow": entries} if entries else {"deny": ["*"]}
-            status = await self._client.set_network(self.info.id, **policy)
-            try:
-                async with asyncio.timeout(60):
-                    delay = 0.1
-                    while not status.applied:
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 2, 3)
-                        status = await self._client.get_network(self.info.id)
-            except TimeoutError as e:
-                raise SandboxError(
-                    "prime egress policy was not applied within 60s on sandbox "
-                    f"{self.info.id}; refusing to start the agent unrestricted"
-                ) from e
+            for attempt in range(2):
+                status = await self._client.set_network(self.info.id, **policy)
+                try:
+                    async with asyncio.timeout(45):
+                        delay = 0.1
+                        while not status.applied:
+                            await asyncio.sleep(delay)
+                            delay = min(delay * 1.5, 0.75)
+                            status = await self._client.get_network(self.info.id)
+                    break
+                except TimeoutError as e:
+                    if attempt == 0:
+                        continue
+                    raise SandboxError(
+                        "prime egress policy was not applied within 90s on sandbox "
+                        f"{self.info.id}; refusing to start the agent unrestricted"
+                    ) from e
         except SandboxError:
             raise
         except Exception as e:
             raise SandboxError(f"prime egress policy failed: {e}") from e
+        self._egress_enforced = routes is not None
         logger.debug(
             "Applied egress policy to prime runtime %s allow=%s block=%s",
             self.info.id,
@@ -814,6 +1280,7 @@ class PrimeBackend(RuntimeBackend):
         *,
         program: Program | None = None,
     ) -> ProgramResult:
+        assert self.info.id is not None
         await self._awake.wait()
         try:
             # Command sessions survive task cleanup of shared scratch directories.
@@ -826,9 +1293,7 @@ class PrimeBackend(RuntimeBackend):
                 env=runtime.process_env(env),
                 user=runtime.user,
             )
-        except (
-            Exception
-        ) as e:  # a sandbox/API failure is one rollout's problem, not the eval's
+        except Exception as e:
             raise SandboxError(f"prime exec failed: {e}") from e
         if program is not None:
             program.job = {"session": process.session_uuid}
@@ -872,20 +1337,14 @@ class PrimeBackend(RuntimeBackend):
         """Wait for `process` and keep the tail of each output stream. A memory
         snapshot stops the box, which ends the stream but not the process: attach to
         it again when the box runs."""
-
-        async def collect(stream: AsyncIterator[bytes], tail: bytearray) -> None:
-            async for chunk in stream:
-                tail.extend(chunk[-_OUTPUT_TAIL_BYTES:])
-                del tail[:-_OUTPUT_TAIL_BYTES]
-
         stdout, stderr = bytearray(), bytearray()
         try:
             while True:
                 snapshots = self._snapshots
                 try:
                     *_, exit_code = await asyncio.gather(
-                        collect(process.stdout, stdout),
-                        collect(process.stderr, stderr),
+                        _collect_tail(process.stdout, stdout),
+                        _collect_tail(process.stderr, stderr),
                         process.wait(),
                     )
                     break
@@ -918,6 +1377,8 @@ class PrimeBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
+        assert self.info.id is not None
+        await self._awake.wait()
         try:
             process = await self._client.open_process(
                 self.info.id,
@@ -928,7 +1389,39 @@ class PrimeBackend(RuntimeBackend):
             )
         except Exception as e:
             raise SandboxError(f"prime streaming process failed to start: {e}") from e
-        return PrimeProcess(process)
+        return PrimeProcess(process, self)
+
+    async def attach_exec(
+        self,
+        runtime: Runtime,
+        state: dict[str, Any],
+    ) -> RuntimeProcess:
+        del runtime
+        assert self.info.id is not None
+        session_uuid = state["session_uuid"]
+        after_sequence = int(state.get("after_sequence", 0))
+        exit_code = state.get("exit_code")
+        proc = None
+        if exit_code is None:
+            await self._awake.wait()
+            try:
+                proc = await _attach_process_at(
+                    self._client,
+                    self.info.id,
+                    session_uuid,
+                    after_sequence=after_sequence,
+                )
+            except Exception as e:
+                raise SandboxError(f"prime streaming attach failed: {e}") from e
+        return PrimeProcess(
+            proc,
+            self,
+            session_uuid=session_uuid,
+            after_sequence=after_sequence,
+            pending_stdout=list(state.get("pending_stdout") or ()),
+            pending_stderr=list(state.get("pending_stderr") or ()),
+            exit_code=int(exit_code) if exit_code is not None else None,
+        )
 
     async def expose(self, port: int) -> str:
         """Publish `port` through a LAN network whose `internet` rule exposes it on this
@@ -957,7 +1450,9 @@ class PrimeBackend(RuntimeBackend):
                     # Joins (an idempotent PUT, so a retry re-adds a failed join) and
                     # waits until the platform has pushed the membership and rules.
                     await self._client._join_lan(
-                        self._expose_network_id, self.info.id, [_EXPOSE_TAG]
+                        self._expose_network_id,
+                        self.info.id,
+                        [_EXPOSE_TAG],
                     )
                 except Exception as e:
                     raise SandboxError(f"prime expose port {port} failed: {e}") from e
@@ -967,8 +1462,9 @@ class PrimeBackend(RuntimeBackend):
     async def run_background(
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str
     ) -> None:
-        await self._awake.wait()
         # A server-owned job runs without a client stream for its whole life.
+        assert self.info.id is not None
+        await self._awake.wait()
         command = f"exec {shlex.join(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
         try:
             await self._client.start_background_job(
@@ -984,6 +1480,7 @@ class PrimeBackend(RuntimeBackend):
     async def read(
         self, runtime: Runtime, path: str, max_bytes: int | None = None
     ) -> bytes:
+        assert self.info.id is not None
         await self._awake.wait()
         # The file API acts as the default user; a user view reads through exec.
         if max_bytes is not None or runtime.user is not None:
@@ -1059,14 +1556,12 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"read {path!r}: {e}") from e
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
+        assert self.info.id is not None
         await self._awake.wait()
         # The gateway creates missing parents and uploads binary data without command-line
         # limits. Resolve relative paths here because uploads do not use this runtime's workdir.
-        target = (
-            path
-            if path.startswith("/")
-            else f"{self.config.workdir.rstrip('/')}/{path}"
-        )
+        workdir = self.config.workdir
+        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
         if runtime.user is None:
             from prime_sandboxes import (
                 SandboxDiskFullError,

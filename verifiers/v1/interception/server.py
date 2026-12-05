@@ -21,7 +21,7 @@ import hashlib
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -58,6 +58,7 @@ from verifiers.v1.errors import (
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
+from verifiers.v1.mcp.auth import authorized
 from verifiers.v1.semantic import ACPInfo, extract_acp_info, routing_session_id
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
 from verifiers.v1.trace import Error, ModelCall, PolicyEvent, TimeSpan
@@ -110,6 +111,7 @@ _HOP_HEADERS = {
 class _MCPRoute:
     session: RolloutSession
     url: str
+    secret: str
     client: httpx.AsyncClient
     handlers: set[asyncio.Task] = field(default_factory=set)
 
@@ -136,6 +138,157 @@ async def _request_digest(raw: bytes) -> bytes:
 
 async def _mark_response(request: web.Request, response: web.StreamResponse) -> None:
     response.headers[SERVER_HEADER] = "1"
+
+
+def _bearer_token(request: web.Request) -> str:
+    """Return the single `Authorization: Bearer <token>` value, or `""`."""
+    auth_headers = request.headers.getall("Authorization", [])
+    raw_auth = auth_headers[0] if len(auth_headers) == 1 else ""
+    return raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
+
+
+async def _read_json_object(request: web.Request) -> dict | web.Response:
+    """Read and parse a JSON object body, returning a 400 response on malformed input."""
+    try:
+        body = from_json(await request.read())
+    except (ConnectionError, ValueError):
+        return web.json_response({"error": "incomplete or invalid request"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "expected an object"}, status=400)
+    return body
+
+
+async def _handle_tool_request(
+    session: RolloutSession,
+    body: dict,
+    *,
+    workspace_root: str | None = None,
+    on_result: Callable[[], None] | None = None,
+) -> web.Response:
+    """Shared `/tool` handler for both host `InterceptionServer` and VM `HarnessSessionServer`."""
+    with session.waits():
+        await session.flowing.wait()
+        try:
+            # A verdict's request hooks can write to the trace while a snapshot
+            # begins: it records the trace only once they are done, and the box
+            # gets the verdict only once it runs again.
+            with session.committing():
+                verdict = await session.decide_tool(
+                    str(body.get("tool_call_id", "")),
+                    body.get("name"),
+                    body.get("arguments"),
+                )
+        except RolloutError as error:
+            session.error = error
+            await session.flowing.wait()
+            return web.json_response({"error": str(error)}, status=400)
+        if verdict.get("action") == "allow" and workspace_root:
+            from verifiers.v1.harnesses.utils.remote_shell import (
+                validate_workspace_tool_paths,
+            )
+
+            deny_reason = validate_workspace_tool_paths(
+                body.get("arguments"), workspace_root
+            )
+            if deny_reason is not None:
+                verdict = {
+                    "action": "deny",
+                    "message": {
+                        "role": "tool",
+                        "tool_call_id": str(body.get("tool_call_id", "")),
+                        "name": body.get("name"),
+                        "content": f"error: {deny_reason}",
+                    },
+                }
+        if on_result is not None and verdict.get("action") == "result":
+            on_result()
+        await session.flowing.wait()
+        headers = (
+            {"X-VF-FS-Invalidate": "1"} if verdict.get("action") == "result" else None
+        )
+        return web.json_response(verdict, headers=headers)
+
+
+async def _handle_execution_request(
+    request: web.Request, session: RolloutSession, body: dict
+) -> web.Response:
+    """Shared `/execution` RPC handler for host and harness-side session servers."""
+    if session.execution_bridge is None:
+        return web.json_response({"error": "execution unavailable"}, status=409)
+    await session.flowing.wait()
+    try:
+        result = await session.execution_bridge.handle(body)
+        await session.flowing.wait()
+        response = web.json_response(result)
+        try:
+            await response.prepare(request)
+            await response.write_eof()
+        except ConnectionResetError:
+            return response
+        req_id = body.get("request_id")
+        if isinstance(req_id, str):
+            session.execution_bridge.mark_sent(req_id)
+        return response
+    except RolloutError as error:
+        session.error = error
+        return web.json_response({"error": str(error)}, status=400)
+
+
+async def _stream_execution_response(
+    request: web.Request, session: RolloutSession
+) -> web.StreamResponse:
+    """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
+
+    Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
+    terminated by `(seq=0, len=0)` on clean EOF, `(seq=1<<63, len=0)` for ready/ack,
+    or `(seq=(1<<64)-1, len=len(msg))` + UTF-8 error message on terminal error.
+    """
+    if session.released or session.execution_bridge is None:
+        return web.json_response({"error": "execution unavailable"}, status=409)
+    process_id = request.query.get("process_id", "")
+    stream_name = request.query.get("stream", "")
+    try:
+        after_seq = int(request.query.get("after_seq", "0"))
+    except ValueError:
+        return web.json_response({"error": "invalid after_seq"}, status=400)
+    if not process_id or stream_name not in ("stdout", "stderr"):
+        return web.json_response({"error": "invalid stream parameters"}, status=400)
+
+    await session.flowing.wait()
+    response = web.StreamResponse(
+        status=200,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    await response.prepare(request)
+    # Flush an initial zero-length ready frame (seq=1<<63) so intermediate proxies
+    # emit response headers immediately before the worker writes its first byte.
+    await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
+    try:
+        async for seq, chunk in session.execution_bridge.iter_stream(
+            process_id, stream_name, after_seq=after_seq
+        ):
+            await session.flowing.wait()
+            header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
+            await response.write(header + chunk)
+        await response.write((0).to_bytes(12, "big"))
+        await response.write_eof()
+    except RolloutError as error:
+        logger.warning(
+            "Execution stream failed process_id=%s stream=%s - %s: %s",
+            process_id,
+            stream_name,
+            type(error).__name__,
+            clip(str(error)),
+        )
+        msg = b"execution stream failed"
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await response.write(
+                ((1 << 64) - 1).to_bytes(8, "big") + len(msg).to_bytes(4, "big") + msg
+            )
+            await response.write_eof()
+    except ConnectionResetError:
+        pass
+    return response
 
 
 def _error_response(dialect: Dialect, message: str, *, status: int) -> web.Response:
@@ -531,11 +684,13 @@ class InterceptionServer(Interception):
             self.unregister(model_secret, state_secret)
 
     @asynccontextmanager
-    async def proxy_mcp(self, model_secret: str, url: str) -> AsyncIterator[str]:
-        """Expose one fixed host backend with its own capability, revoked before reuse.
+    async def proxy_mcp(
+        self, model_secret: str, url: str, secret: str
+    ) -> AsyncIterator[str]:
+        """Expose one fixed host backend with a scoped path and bearer credential.
 
-        All harnesses accept URLs, including ACP consumers. A fresh URL capability
-        grants only this MCP endpoint, never the private task/state or model channels.
+        All harnesses accept URLs, including ACP consumers. The path and credential
+        grant only this MCP endpoint, never the private task/state or model channels.
         Only the launcher can register destinations; request paths cannot select one.
         """
         session = self.sessions[model_secret]
@@ -547,7 +702,7 @@ class InterceptionServer(Interception):
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=8),
             trust_env=False,
         ) as client:
-            route = _MCPRoute(session, url, client)
+            route = _MCPRoute(session, url, secret, client)
             self.mcp_routes[capability] = route
             try:
                 yield f"{self.base_url.rstrip('/')}/mcp/{capability}"
@@ -560,7 +715,12 @@ class InterceptionServer(Interception):
 
     async def handle_mcp(self, request: web.Request) -> web.StreamResponse:
         route = self.mcp_routes.get(request.match_info["capability"])
-        if route is None or route.session.released:
+        if (
+            route is None
+            or route.session.released
+            or len(request.headers.getall("Authorization", [])) != 1
+            or not authorized(request.headers, route.secret)
+        ):
             return web.json_response({"error": "unauthorized"}, status=401)
         handler = asyncio.current_task()
         assert handler is not None
@@ -590,6 +750,7 @@ class InterceptionServer(Interception):
         # aiohttp decodes incoming bodies; HTTPX supplies backend Host and framing.
         for name in blocked | {"host", "content-length", "content-encoding"}:
             headers.pop(name, None)
+        headers["Authorization"] = f"Bearer {route.secret}"
         upstream = httpx.Request(
             request.method,
             httpx.URL(route.url).copy_with(
@@ -680,11 +841,17 @@ class InterceptionServer(Interception):
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/workspace-fs", self.handle_workspace_fs)
+        app.router.add_post("/execution", self.handle_execution)
+        app.router.add_get("/execution/stream", self.handle_execution_stream)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
         app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
-        # MCP paths are bearer capabilities, so do not write them to access logs.
+        from verifiers.v1.interception.gateway import register_gateway_routes
+
+        register_gateway_routes(self, app)
+        # MCP paths are scoped capabilities, so do not write them to access logs.
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         self.stack.push_async_callback(self.runner.cleanup)
@@ -707,7 +874,7 @@ class InterceptionServer(Interception):
             self.port,
         )
         if self.tunnel is None:
-            self.base_url = f"http://127.0.0.1:{self.port}"
+            self.base_url = f"http://{self.host}:{self.port}"
         else:
             self.stack.push_async_callback(self._close_tunnel)
             self.base_url = await self._expose()
@@ -772,37 +939,74 @@ class InterceptionServer(Interception):
             )
         return mediated, capabilities
 
-    async def handle_tool(self, request: web.Request) -> web.Response:
-        """`POST /tool`: the harness's gate asks whether to run a tool call — its
-        `{tool_call_id, name, arguments}` in, the verdict of `RolloutSession.decide_tool`
-        out. The model bearer keys it: it never alters what the model already received."""
-        session = self.sessions.get(
-            request.headers.get("Authorization", "").removeprefix("Bearer ")
-        )
+    def _authorized_tool_session(self, request: web.Request) -> RolloutSession | None:
+        token = _bearer_token(request)
+        session = self.sessions.get(token) if token else None
         if session is None or session.judge_only:
-            return web.json_response({"error": "unauthorized"}, status=401)
+            return None
         session.adopt(asyncio.current_task())
+        return session
+
+    async def _read_authorized_json(
+        self, request: web.Request
+    ) -> tuple[RolloutSession, dict] | web.Response:
+        session = self._authorized_tool_session(request)
+        if session is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
         if session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
-        body = from_json(await request.read())
-        with session.waits():
-            await session.flowing.wait()
-            try:
-                # A verdict's request hooks can write to the trace while a snapshot
-                # begins: it records the trace only once they are done, and the box
-                # gets the verdict only once it runs again.
-                with session.committing():
-                    verdict = await session.decide_tool(
-                        str(body.get("tool_call_id", "")),
-                        body.get("name"),
-                        body.get("arguments"),
-                    )
-            except RolloutError as error:
-                session.error = error
-                await session.flowing.wait()
-                return web.json_response({"error": str(error)}, status=400)
-            await session.flowing.wait()
-            return web.json_response(verdict)
+        body = await _read_json_object(request)
+        if isinstance(body, web.Response):
+            return body
+        return session, body
+
+    async def handle_tool(self, request: web.Request) -> web.Response:
+        """Authorize and execute a split tool decision with the rollout bearer."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
+        return await _handle_tool_request(
+            session, body, workspace_root=session.workspace_root
+        )
+
+    async def handle_workspace_fs(self, request: web.Request) -> web.Response:
+        """Serve POSIX workspace FS ops for a harness-side FUSE mount."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
+        if session.workspace_fs is None:
+            return web.json_response(
+                {"ok": False, "error": "workspace_fs unavailable"}, status=409
+            )
+        op = str(body.get("op", ""))
+        path = str(body.get("path", ""))
+        kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
+        try:
+            res = await session.workspace_fs.call(op, path, **kwargs)
+            return web.json_response({"ok": True, **res})
+        except OSError as exc:
+            return web.json_response(
+                {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
+            )
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
+
+    async def handle_execution(self, request: web.Request) -> web.Response:
+        """Proxy registered workspace process control RPCs with the rollout bearer."""
+        parsed = await self._read_authorized_json(request)
+        if isinstance(parsed, web.Response):
+            return parsed
+        session, body = parsed
+        return await _handle_execution_request(request, session, body)
+
+    async def handle_execution_stream(self, request: web.Request) -> web.StreamResponse:
+        """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames."""
+        session = self._authorized_tool_session(request)
+        if session is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return await _stream_execution_response(request, session)
 
     def record_call(
         self,

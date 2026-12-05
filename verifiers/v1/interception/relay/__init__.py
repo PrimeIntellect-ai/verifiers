@@ -122,6 +122,11 @@ class Relay:
         return f"{self.dir}/pid"
 
     @property
+    def fs_invalidate_path(self) -> str:
+        """Touched by the relay whenever `/tool` returns a workspace-mutating result."""
+        return f"{self.dir}/fs-invalidate"
+
+    @property
     def failures_path(self) -> str:
         """Where the relay appends the reason for each request it gives up on."""
         return f"{self.dir}/failures"

@@ -309,7 +309,7 @@ async def test_compose(runtime, tmp_path) -> None:
     if not backend_cls(runtime).SUPPORTS_COMPOSE:
         backend = SimpleNamespace(type=runtime.type, SUPPORTS_COMPOSE=False)
         with refused(runtime, ValueError, "cannot run Compose services"):
-            _deployment_strategy(None, backend, ComposeSpec(directory="."))
+            _deployment_strategy(backend, ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
     if not docker_available():

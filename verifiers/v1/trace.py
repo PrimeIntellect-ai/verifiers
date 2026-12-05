@@ -314,6 +314,8 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
     """The resolved config that rebuilds the agent (`Agent(trace.agent.config)`)."""
     runtime: RuntimeInfo | None = None
     """The box the rollout ran in; None until provisioning."""
+    harness_runtime: RuntimeInfo | None = None
+    """A split deployment's harness VM, where the program ran apart from `runtime`."""
     name: str = "agent"
     """The env agent that produced this trace (the config field name, e.g. `solver`)."""
     trainable: bool = True
@@ -408,7 +410,9 @@ def min_new_input_tokens(calls: Iterable[ModelCall]) -> Iterator[tuple[ModelCall
 
 
 WORKSPACE = "workspace"
-"""The key of the box's own snapshot in `Checkpoint.snapshots`."""
+"""The key of the workspace box's own snapshot in `Checkpoint.snapshots`."""
+HARNESS = "harness"
+"""The key of the split harness VM's snapshot in `Checkpoint.snapshots`."""
 
 
 def tool_snapshot_key(server: str) -> str:
@@ -466,7 +470,11 @@ class Checkpoint(BaseModel):
     def _legacy_snapshot(cls, data: Any) -> Any:
         # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
         if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
-            data = {**data, "snapshots": {WORKSPACE: data["snapshot"]}}
+            snap = data["snapshot"]
+            snapshots: dict[str, Any] = {WORKSPACE: snap}
+            if isinstance(snap, dict) and isinstance(snap.get("peers"), dict):
+                snapshots.update(snap["peers"])
+            data = {**data, "snapshots": snapshots}
             del data["snapshot"]
         return data
 
@@ -474,6 +482,11 @@ class Checkpoint(BaseModel):
     def workspace(self) -> Snapshot:
         """The box's snapshot."""
         return self.snapshots[WORKSPACE]
+
+    @property
+    def harness(self) -> Snapshot | None:
+        """The split harness VM's snapshot, when present."""
+        return self.snapshots.get(HARNESS)
 
     def tool_snapshots(self) -> dict[str, Snapshot]:
         """The tool server VMs' snapshots, by server name."""

@@ -11,7 +11,7 @@ import sys
 import sysconfig
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from importlib.metadata import PathDistribution, distribution, packages_distributions
@@ -23,6 +23,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.relay import write_route
 from verifiers.v1.interception.tunnel import PrimeTunnel
+from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.server import (
     STATE_ROUTE_PARAM,
     STATE_SIGNATURE_PARAM,
@@ -31,7 +32,11 @@ from verifiers.v1.mcp.server import (
     ServerBase,
     state_signature,
 )
-from verifiers.v1.mcp.toolset import BaseToolsetConfig, ToolsetTimeoutConfig
+from verifiers.v1.mcp.toolset import (
+    BaseToolsetConfig,
+    ToolsetTimeoutConfig,
+    WorkspaceToolset,
+)
 from verifiers.v1.runtimes import (
     Runtime,
     backend_cls,
@@ -44,6 +49,7 @@ from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.mcp.toolset import Toolset
+    from verifiers.v1.runtimes.deployment import ExecutionConnection
     from verifiers.v1.session import MCPProxy
 
 logger = get_logger(__name__)
@@ -83,7 +89,7 @@ while True:
 
 
 @cache
-def _package_dir(cls: type) -> str:
+def _package_dir(cls: Callable) -> str:
     module = sys.modules.get(cls.__module__)
     path = getattr(module, "__file__", None)
     if path:
@@ -244,32 +250,39 @@ async def _cached_package(src: Path) -> tuple[str, bytes]:
             del _PACKAGE_BUILD_STATES[key]
 
 
-async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str:
-    # Install as root; the agent user only runs the server.
-    runtime = (
-        agent_runtime if agent_runtime.user is None else agent_runtime.with_user(None)
-    )
-    # Prime VMs mount /tmp as a small tmpfs, while the runtime workdir lives on
-    # the VM's root disk. Keep source, build scratch space, and uv's cache on the
-    # durable runtime filesystem so ordinary dependency installs cannot exhaust
-    # the tmpfs.
-    # Every runtime runs commands in its working directory; not every config names it.
-    located = await runtime.run(["pwd"], {})
-    workdir = located.stdout.strip()
-    if located.exit_code or not workdir:
-        raise ToolsetError(
-            f"server {server.server_name!r}: cannot locate the runtime's working "
-            f"directory: {located.stderr.strip()}"
-        )
-    root = str(PurePosixPath(workdir) / ".vf-src")
-    temp = str(PurePosixPath(workdir) / ".vf-tmp")
-    cache = str(PurePosixPath(workdir) / ".vf-uv-cache")
-    venv = str(PurePosixPath(workdir) / ".vf-venv")
-    python_dir = str(PurePosixPath(workdir) / ".vf-python")
+async def install_in_runtime(
+    cls: Callable, agent_runtime: Runtime, *, label: str
+) -> str:
+    """Install the framework and a component's source package in a runtime."""
+    # Dependency installation is trusted setup as the backend's default user.
+    # The server itself keeps the agent's user when launched.
+    runtime = agent_runtime.backend.bind(env=agent_runtime.env).with_user(None)
+    # Prime VMs mount /tmp as a small tmpfs, and a harness VM mounts /app (workdir)
+    # via FUSE pointing at the workspace VM (never install framework packages into the
+    # untrusted workspace or over FUSE). Put installs under /var/tmp/vf-mcp on remote
+    # boxes (durable rootfs, local to the VM) and under workdir on subprocess runtimes.
+    if runtime.type in ("prime", "docker"):
+        base_dir = "/var/tmp/vf-mcp"
+    else:
+        workdir = getattr(runtime.info, "workdir", None)
+        if not workdir or not PurePosixPath(workdir).is_absolute():
+            located = await runtime.run(["pwd"], {})
+            workdir = located.stdout.strip()
+            if located.exit_code or not workdir:
+                raise ToolsetError(
+                    f"{label}: cannot locate the runtime's working "
+                    f"directory: {located.stderr.strip()}"
+                )
+        base_dir = workdir
+    root = str(PurePosixPath(base_dir) / ".vf-src")
+    temp = str(PurePosixPath(base_dir) / ".vf-tmp")
+    cache = str(PurePosixPath(base_dir) / ".vf-uv-cache")
+    venv = str(PurePosixPath(base_dir) / ".vf-venv")
+    python_dir = str(PurePosixPath(base_dir) / ".vf-python")
     root_q, temp_q, cache_q, venv_q = map(shlex.quote, (root, temp, cache, venv))
     # Servers in the same service install into one physical environment.
     # Serialize its mutations and only remember sources after a successful install.
-    sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(type(server))))
+    sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(cls)))
     runtime_cache = runtime.backend.cache
     needs_share = agent_runtime.user is not None
     async with runtime_cache.mcp_lock:
@@ -296,10 +309,11 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
             # Mark unshared before mutating the venv so a failed partial install
             # still forces a re-chmod on the next non-root server launch.
             runtime_cache.mcp_shared = False
-            result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
+            async with runtime_cache.setup_lock:
+                result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
             if result.exit_code != 0:
                 raise ToolsetError(
-                    f"server {server.server_name!r} install failed in runtime: "
+                    f"{label} install failed in runtime: "
                     f"{(result.stderr or result.stdout).strip()[-2000:]}"
                 )
             runtime_cache.mcp_sources.update(pending)
@@ -314,7 +328,7 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
             result = await run_shielded(runtime.run(["sh", "-c", share], {}))
             if result.exit_code != 0:
                 raise ToolsetError(
-                    f"server {server.server_name!r} could not be shared with "
+                    f"{label} could not be shared with "
                     f"{agent_runtime.user!r}: {(result.stderr or result.stdout).strip()[-2000:]}"
                 )
             runtime_cache.mcp_shared = True
@@ -357,10 +371,12 @@ async def serve_in_runtime(
     server: ServerBase,
     runtime: Runtime,
     *,
+    stack: contextlib.AsyncExitStack,
     exposed: bool,
     listen_all: bool = False,
     state_url: str | None = None,
     state_secret: str = "",
+    mcp_secret: str,
     state_file: str | None = None,
 ) -> int:
     """Start a server and return its bound port.
@@ -377,6 +393,7 @@ async def serve_in_runtime(
         "VF_CONFIG": server.config.model_dump_json(),
         "VF_STATE_URL": state_url or "",
         "VF_STATE_SECRET": state_secret,
+        "TOOL_SERVICE_MCP_SECRET": mcp_secret,
     }
     if state_file is not None:
         await write_route(
@@ -398,7 +415,9 @@ async def serve_in_runtime(
         env["MCP_PORT_FILE"] = port_file
     python = sys.executable
     if runtime.type != "subprocess":
-        python = await _install_in_sandbox(server, runtime)
+        python = await install_in_runtime(
+            type(server), runtime, label=f"server {server.server_name!r}"
+        )
     command = [python, "-m", type(server).__module__]
     if runtime.type != "subprocess":
         # Providers may invoke uv after the install shell exits, so preserve its PATH.
@@ -423,7 +442,25 @@ async def serve_in_runtime(
     )
     timeout = timeouts.startup
     deadline = loop.time() + (math.inf if timeout is None else timeout)
-    await runtime.run_background(command, env, log)
+    # A rollout's tool server can run in a service or sandbox owned by its caller.
+    # Keep a process handle so closing this server never stops its borrowed runtime.
+    process = await runtime.exec(
+        ["sh", "-c", 'log=$1; shift; exec "$@" > "$log" 2>&1', "mcp", log, *command],
+        env,
+    )
+
+    async def stop_server() -> None:
+        with contextlib.suppress(Exception):
+            try:
+                async with asyncio.timeout(5):
+                    await process.terminate()
+                    await process.wait()
+            except TimeoutError:
+                async with asyncio.timeout(5):
+                    await process.kill()
+                    await process.wait()
+
+    stack.push_async_callback(stop_server)
     if fixed is not None:
         port = fixed
     else:
@@ -469,6 +506,7 @@ async def reachable_url(
 class _ServedServer:
     url: str
     runtime: Runtime
+    mcp_secret: str
 
 
 @contextlib.asynccontextmanager
@@ -483,11 +521,12 @@ async def _serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, str] | None = None,
+    restored: Mapping[str, tuple[str, str]] | None = None,
 ):
     cfg = server.config
     service = getattr(cfg, "service", None)
     own_vm = (placements or {}).get(server.server_name)
+    mcp_secret = secrets.token_urlsafe(32)
     async with contextlib.AsyncExitStack() as stack:
         host = None
         if service is not None or own_vm is not None:
@@ -539,21 +578,24 @@ async def _serve(
                 state_url or "",
                 {STATE_TOKEN: state_secret},
             )
-            first = urlsplit(restored[server.server_name])
+            restored_url, restored_secret = restored[server.server_name]
+            first = urlsplit(restored_url)
             url = first._replace(netloc=f"{host}:{first.port}").geturl()
-            yield _ServedServer(url, runtime)
+            yield _ServedServer(url, runtime, restored_secret)
             return
         port = await serve_in_runtime(
             server,
             runtime,
+            stack=stack,
             exposed=host is None,
             listen_all=host is not None,
             state_url=state_url,
             state_secret=state_secret,
+            mcp_secret=mcp_secret,
             state_file=state_route_path(server) if own_vm is not None else None,
         )
         if host is not None:
-            yield _ServedServer(f"http://{host}:{port}/mcp", runtime)
+            yield _ServedServer(f"http://{host}:{port}/mcp", runtime, mcp_secret)
             return
 
         consumer_is_local = (
@@ -565,16 +607,16 @@ async def _serve(
             backend_url = await runtime.expose(port)
             # Revoke and drain the proxy before releasing the runtime.
             url = await stack.enter_async_context(
-                proxy_mcp(f"{backend_url.rstrip('/')}/mcp")
+                proxy_mcp(f"{backend_url.rstrip('/')}/mcp", mcp_secret)
             )
-            yield _ServedServer(url, runtime)
+            yield _ServedServer(url, runtime, mcp_secret)
             return
         base = await stack.enter_async_context(
             reachable_url(runtime, port, consumer_is_local=consumer_is_local)
         )
         if harness_runtime is not None:
             base = harness_runtime.host_url(base)
-        yield _ServedServer(f"{base.rstrip('/')}/mcp", runtime)
+        yield _ServedServer(f"{base.rstrip('/')}/mcp", runtime, mcp_secret)
 
 
 @contextlib.asynccontextmanager
@@ -589,7 +631,7 @@ async def serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, str] | None = None,
+    restored: Mapping[str, tuple[str, str]] | None = None,
 ):
     """Serve one MCP server and yield the URL visible to its consumer."""
     async with _serve(
@@ -604,7 +646,7 @@ async def serve(
         placements=placements,
         restored=restored,
     ) as served:
-        yield served.url
+        yield MCPEndpoint(served.url, served.mcp_secret)
 
 
 @dataclass(frozen=True)
@@ -622,6 +664,7 @@ class SharedToolServer:
     external: bool = False
     runtime: Runtime | None = field(default=None, repr=False)
     state_secret: str = field(default="", repr=False)
+    mcp_secret: str = field(default="", repr=False)
 
 
 @contextlib.asynccontextmanager
@@ -673,6 +716,7 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                     local=served.runtime.is_local,
                     runtime=served.runtime,
                     state_secret=state_secret,
+                    mcp_secret=served.mcp_secret,
                 )
             logger.info("Started shared tool server %s url=%s", name, servers[name].url)
         yield servers
@@ -683,10 +727,10 @@ def _shared_url_for_rollout(
     visible_url: str,
     state_base: str | None,
     state_route: str,
-) -> str:
+) -> MCPEndpoint:
     """Attach signed state coordinates; the shared server keeps its bearer private."""
     if not state_base or not server.state_secret:
-        return visible_url
+        return MCPEndpoint(visible_url, server.mcp_secret)
     state_url = f"{state_base.rstrip('/')}/state"
     if server.runtime is not None:
         state_url = server.runtime.host_url(state_url)
@@ -697,7 +741,9 @@ def _shared_url_for_rollout(
     query[STATE_SIGNATURE_PARAM] = state_signature(
         server.state_secret, state_url, state_route
     )
-    return urlunsplit(parts._replace(query=urlencode(query)))
+    return MCPEndpoint(
+        urlunsplit(parts._replace(query=urlencode(query))), server.mcp_secret
+    )
 
 
 @contextlib.asynccontextmanager
@@ -706,46 +752,76 @@ async def serve_tools(
     harness_runtime: Runtime,
     shared: dict[str, SharedToolServer] | None = None,
     *,
+    execution_bridge: ExecutionConnection | None = None,
+    model_secret: str = "",
     state_secret: str = "",
     state_route: str = "",
     state_base: str | None = None,
+    execution_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, str] | None = None,
-):
-    """Bring up a rollout's tool servers and yield `{name: url}` the harness reaches: the
+    restored: Mapping[str, tuple[str, str]] | None = None,
+    restored_workspace_tools: Mapping[str, tuple[str, str]] | None = None,
+) -> AsyncIterator[dict[str, MCPEndpoint]]:
+    """Bring up a rollout's tool servers and yield `{name: endpoint}` the harness reaches: the
     task-scoped `toolsets` own their connections through `Toolset.serve`, and
     taskset-scoped `shared` servers, already running eval-level (see `serve_shared`),
     join under their per-rollout state tag.
     `state_secret` is private to task-scoped servers; shared servers keep an
     eval-level service secret and receive only signed `state_route` coordinates.
-    `state_base` is universally reachable from either placement. `restored` maps the
-    servers whose VMs continue a memory snapshot to the URL they were first served at:
-    they still run, so they only move to this rollout's state channel, and are served
-    at their new VM's name."""
-    urls: dict[str, str] = {}
+    `state_base` is universally reachable from either placement; `execution_base`, when set,
+    routes `WorkspaceToolset` calls through the harness's loopback relay. `restored` maps
+    the servers whose VMs continue a memory snapshot to `(url, mcp_secret)` they were first
+    served with: they still run, so they only move to this rollout's state channel, and are
+    served at their new VM's name."""
+    endpoints: dict[str, MCPEndpoint] = {}
     async with contextlib.AsyncExitStack() as stack:
         for name, server in (shared or {}).items():
             if server.external:
                 # Not ours: a pre-existing endpoint with no vf state channel. Pass the URL
                 # through bare without attaching state query parameters.
-                urls[name] = harness_runtime.host_url(server.url)
+                endpoints[name] = MCPEndpoint(harness_runtime.host_url(server.url))
                 logger.debug("Using external tool server %s url=%s", name, server.url)
                 continue
             url = harness_runtime.host_url(server.url) if server.local else server.url
-            urls[name] = _shared_url_for_rollout(server, url, state_base, state_route)
+            endpoints[name] = _shared_url_for_rollout(
+                server, url, state_base, state_route
+            )
             logger.debug("Using shared tool server %s url=%s", name, server.url)
         for toolset in toolsets:
             name = toolset.server_name
-            if name in urls:
+            if name in endpoints:
                 raise ToolsetError(
                     f"tool server name '{name}' is declared both taskset-scoped (shared) "
                     f"and task-scoped — pick one scope, or give one a distinct TOOL_PREFIX"
                 )
-            urls[name] = await stack.enter_async_context(
-                toolset.serve(
+            if isinstance(toolset, WorkspaceToolset):
+                if restored_workspace_tools and name in restored_workspace_tools:
+                    restored_url, restored_secret = restored_workspace_tools[name]
+                    endpoints[name] = MCPEndpoint(
+                        restored_url, restored_secret, harness_local=True
+                    )
+                    continue
+                if not execution_base or not model_secret:
+                    raise ToolsetError(
+                        "workspace tool servers require an authenticated execution endpoint"
+                    )
+                if execution_bridge is None:
+                    raise ToolsetError(
+                        "workspace tool servers require a workspace execution connection"
+                    )
+                endpoint = f"{execution_base.rstrip('/')}/execution"
+                server = toolset.serve_workspace(
+                    harness_runtime,
+                    execution_bridge,
+                    endpoint,
+                    model_secret,
+                    hosts=hosts,
+                )
+            else:
+                server = toolset.serve(
                     harness_runtime,
                     state_secret=state_secret,
                     state_base=state_base,
@@ -755,6 +831,6 @@ async def serve_tools(
                     placements=placements,
                     restored=restored,
                 )
-            )
+            endpoints[name] = await stack.enter_async_context(server)
             logger.debug("Connected tool server %s", name)
-        yield urls
+        yield endpoints
