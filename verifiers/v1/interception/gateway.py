@@ -542,9 +542,17 @@ async def handle_gateway_judge(
         return parsed
     session, body = parsed
     try:
-        judge_cfg = JudgeConfig.model_validate(body.get("judge_config") or {})
+        raw_cfg = body.get("judge_config") or {}
         kind = str(body.get("kind") or "chat")
         name = str(body.get("name") or "judge")
+        if kind == "decision":
+            from verifiers.v1.judges.decision import DecisionJudgeConfig
+
+            judge_cfg: JudgeConfig = DecisionJudgeConfig.model_validate(raw_cfg)
+        else:
+            judge_cfg = JudgeConfig.model_validate(
+                {k: v for k, v in raw_cfg.items() if k in JudgeConfig.model_fields}
+            )
     except ValidationError as err:
         return web.json_response({"error": str(err)}, status=400)
     if kind == "decision":
