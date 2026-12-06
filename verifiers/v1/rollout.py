@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Container
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -1792,19 +1792,29 @@ class Rollout:
             "agent_completed",
         )
 
+    def _skip_reason(self, reasons: Container[str]) -> str | None:
+        """The first of `reasons` this trace matches: the framework limit that stopped
+        it, then truncation, then an expired deadline."""
+        if (stop := self.trace.stop_condition) in reasons:
+            return stop
+        if "truncated" in reasons and self.trace.is_truncated:
+            return "truncated"
+        if "timeout" in reasons and self.trace.is_timeout:
+            return "timeout"
+        return None
+
     def _scoring_skip(self) -> tuple[str, float | None] | None:
         """Why the resolved scoring policy, or the `skip_scoring` stop that ended this trace,
-        skips task scoring for it, with the fixed reward that reason sets, if either does."""
-        skip = self._scoring_policy.skip
+        skips task scoring for it, with the fixed reward that reason sets, if either does.
+        A `scoring.drop` reason sets none: the trace is dropped instead."""
+        policy = self._scoring_policy
         if self.trace.is_format_violation:
-            return "format_violation", skip.get("format_violation")
-        if (stop := self.trace.stop_condition) in skip:
-            return stop, skip[stop]
-        if "truncated" in skip and self.trace.is_truncated:
-            return "truncated", skip["truncated"]
-        if "timeout" in skip and self.trace.is_timeout:
-            return "timeout", skip["timeout"]
-        if stop in self._skip_scoring_stops:
+            return "format_violation", policy.skip.get("format_violation")
+        if reason := self._skip_reason(policy.drop):
+            return reason, None
+        if reason := self._skip_reason(policy.skip):
+            return reason, policy.skip[reason]
+        if (stop := self.trace.stop_condition) in self._skip_scoring_stops:
             return stop, self._skip_scoring_stops[stop]
         return None
 
@@ -1954,7 +1964,9 @@ class Rollout:
                             reason, reward = skip
                             logger.debug("Skipped scoring - %s", reason)
                             trace.info["scoring_skipped"] = reason
-                            if reward is not None:
+                            if reason in self._scoring_policy.drop:
+                                trace.drop(reason)
+                            elif reward is not None:
                                 trace.record_reward(reason, reward)
                         elif grader is not None:
                             # Grading in a box of its own stops this one first: an
