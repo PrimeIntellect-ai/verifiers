@@ -91,20 +91,32 @@ async def test_skip_scoring_on_limit(run, skip, reward):
 
 
 @pytest.mark.parametrize(
-    "skip", [{}, {"timeout": 0.0}, {"timeout": -1.0}], ids=["scored", "0", "-1"]
+    "scoring",
+    [
+        {},
+        {"skip": {"timeout": 0.0}},
+        {"skip": {"timeout": -1.0}},
+        {"skip": {"timeout": 0.0}, "drop": ["timeout"]},
+    ],
+    ids=["scored", "0", "-1", "drop"],
 )
-async def test_skip_scoring_on_timeout(run, skip):
+async def test_skip_scoring_on_timeout(run, scoring):
     (episode,) = await run(
         "counter-tool",
         harness="null",
         runtime={"type": "prime"},
         rollout_timeout=1,
         taskset_overrides={"task": {"constant_reward": True}},
-        env={"agent": {"scoring": {"skip": skip}}},
+        env={"agent": {"scoring": scoring}},
     )
     (trace,) = episode.traces
     assert trace.is_timeout and trace.ok
-    if skip:
+    skip = scoring.get("skip")
+    if scoring.get("drop"):
+        assert trace.dropped == "timeout"
+        assert not trace.rewards
+        assert trace.info["scoring_skipped"] == "timeout"
+    elif skip:
         assert trace.reward == skip["timeout"]
         assert set(trace.rewards) == {"timeout"}
         assert trace.info["scoring_skipped"] == "timeout"

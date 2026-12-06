@@ -71,6 +71,10 @@ class ScoringConfig(BaseConfig):
     stopped, and wins over `truncated`. A format violation is never scored, so
     `format_violation` only sets its reward. A reason left out is scored as usual, or,
     for a format violation, keeps no rewards."""
+    drop: list[SkipReason] = Field(default_factory=list)
+    """Skip task scoring for these reasons and drop the trace (`Trace.drop`), leaving it
+    out of reward means and training batches. Reasons match as in `skip`; a reason in
+    both drops."""
 
     @field_serializer("runtime")
     def serialize_runtime(
