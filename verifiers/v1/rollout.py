@@ -77,6 +77,18 @@ def _group(name: str, fields: list[tuple[str, object]]) -> str:
     return f"{name}=({' '.join(f'{k}={v}' for k, v in fields)})"
 
 
+def _skip_reason(trace: Trace, reasons: Container[str]) -> str | None:
+    """The first of `reasons` the trace matches: the framework limit that stopped it,
+    then truncation, then an expired deadline."""
+    if (stop := trace.stop_condition) in reasons:
+        return stop
+    if "truncated" in reasons and trace.is_truncated:
+        return "truncated"
+    if "timeout" in reasons and trace.is_timeout:
+        return "timeout"
+    return None
+
+
 @dataclass(frozen=True)
 class RolloutTimeouts:
     """Per-stage rollout timeouts, each bounding one rollout stage."""
@@ -1792,17 +1804,6 @@ class Rollout:
             "agent_completed",
         )
 
-    def _skip_reason(self, reasons: Container[str]) -> str | None:
-        """The first of `reasons` this trace matches: the framework limit that stopped
-        it, then truncation, then an expired deadline."""
-        if (stop := self.trace.stop_condition) in reasons:
-            return stop
-        if "truncated" in reasons and self.trace.is_truncated:
-            return "truncated"
-        if "timeout" in reasons and self.trace.is_timeout:
-            return "timeout"
-        return None
-
     def _scoring_skip(self) -> tuple[str, float | None] | None:
         """Why the resolved scoring policy, or the `skip_scoring` stop that ended this trace,
         skips task scoring for it, with the fixed reward that reason sets, if either does.
@@ -1810,9 +1811,9 @@ class Rollout:
         policy = self._scoring_policy
         if self.trace.is_format_violation:
             return "format_violation", policy.skip.get("format_violation")
-        if reason := self._skip_reason(policy.drop):
+        if reason := _skip_reason(self.trace, policy.drop):
             return reason, None
-        if reason := self._skip_reason(policy.skip):
+        if reason := _skip_reason(self.trace, policy.skip):
             return reason, policy.skip[reason]
         if (stop := self.trace.stop_condition) in self._skip_scoring_stops:
             return stop, self._skip_scoring_stops[stop]
