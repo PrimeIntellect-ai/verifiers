@@ -18,7 +18,7 @@ from pydantic_config import cli
 from pydantic_core import from_json
 
 import verifiers.v1 as vf
-from verifiers.v1.cli.output import output_path, write_config
+from verifiers.v1.cli.output import CONFIG_DIR, RESOLVED_DIR, output_path, write_config
 from verifiers.v1.cli.resolve import (
     extract_id,
     narrow_taskset_config,
@@ -83,6 +83,34 @@ def validation_mode(config: ValidateConfig) -> str:
     if config.only_noop:
         return "noop"
     return "all"
+
+
+def check_resume_mode(results_dir: Path, mode: str) -> None:
+    """Reject a mode change before resume prunes rows or rewrites the summary."""
+    path = results_dir / CONFIG_DIR / RESOLVED_DIR / "validate.json"
+    try:
+        saved = json.loads(path.read_text())
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"cannot resume: saved validation config is missing: {path}"
+        ) from exc
+    previous = next(
+        (
+            name
+            for flag, name in (
+                ("only_gold", "gold"),
+                ("only_setup", "setup"),
+                ("only_noop", "noop"),
+            )
+            if saved.get(flag)
+        ),
+        "all",
+    )
+    if mode != previous:
+        raise ValueError(
+            f"cannot resume validation in {mode!r} mode: the saved run uses "
+            f"{previous!r}; use the saved mode or start a new run"
+        )
 
 
 def _write_rows(path: Path, rows: Sequence[ResultRow]) -> None:
@@ -449,6 +477,7 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
         rows: list[ResultRow] = []
         counts = [1] * len(tasks)
     else:
+        check_resume_mode(out, mode)
         rows, owed = load_results(out, selected_keys, mode)
         counts = distribute(selected_keys, owed, 1)
         write_summary(out, summarize(rows, len(tasks), mode))
