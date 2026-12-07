@@ -1,10 +1,4 @@
-"""The interception server: harness chat-completions, caught and proxied.
-
-Every rollout runs an harness program whose OpenAI-style calls are caught here: a small
-localhost server routes each `POST /v1/chat/completions` to our `Client`, records the turn
-into the trace's message graph, and returns the result in OpenAI shape. We inject
-`OPENAI_BASE_URL`/`OPENAI_API_KEY` so the program's SDK talks to us. Both non-streaming and
-SSE requests are supported.
+"""The interception server: harness model and tool traffic, caught and proxied.
 
 One server multiplexes many rollouts: each rollout registers separate model and state
 capabilities, and the server routes each to the right session. So N rollouts need one
@@ -98,7 +92,7 @@ the server (a 404 for an unknown path) from the error page of a tunnel edge that
 not reach it (`relay/server.py`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
-IDEMPOTENCY_CACHE_MAX_COMPLETED = 64
+IDEMPOTENCY_CACHE_MAX_COMPLETED = 16
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -216,11 +210,26 @@ def _finish_idempotent_attempt(
 
 
 def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
-    """Expire and cap completed replays; active attempts are never evicted."""
+    """Expire and cap completed replays; active attempts are never evicted.
+
+    A reply that no later turn builds on is never evicted either: the agent may not have
+    received it, and its SDK retries the request only after the client's timeout, which
+    can be longer than the cache's lifetime. Without the replay, the retry would commit a
+    second reply under the same parent, and the lost reply would end its own branch.
+    """
+    nodes = session.trace.nodes
+    parents = {node.parent for node in nodes}
     completed = [
         (key, request)
         for key, request in session.idempotent_requests.items()
-        if request.response is not None and request.inflight is None
+        if request.response is not None
+        and request.inflight is None
+        and (
+            request.node is None
+            # A rewind cut the reply from the trace.
+            or request.node >= len(nodes)
+            or request.node in parents
+        )
     ]
     for key, request in completed:
         completed_at = request.completed_at or 0.0
@@ -627,8 +636,10 @@ class InterceptionServer(Interception):
         selects the wire format (see `dialects.DIALECTS`)."""
 
         async def handler(request: web.Request) -> web.StreamResponse:
+            session = self.sessions.get(dialect.secret(request.headers))
             try:
-                response = await self.handle_request(request, dialect)
+                with session.waits() if session else contextlib.nullcontext():
+                    response = await self.handle_request(request, dialect)
             except BaseException:
                 _finish_idempotent_attempt(request, None)
                 raise
@@ -774,19 +785,25 @@ class InterceptionServer(Interception):
         if session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
         body = from_json(await request.read())
-        await session.flowing.wait()
-        try:
-            return web.json_response(
-                await session.decide_tool(
-                    str(body.get("tool_call_id", "")),
-                    body.get("name"),
-                    body.get("arguments"),
-                    codex_thread_id=body.get("codex_thread_id"),
-                )
-            )
-        except RolloutError as error:
-            session.error = error
-            return web.json_response({"error": str(error)}, status=400)
+        with session.waits():
+            await session.flowing.wait()
+            try:
+                # A verdict's request hooks can write to the trace while a snapshot
+                # begins: it records the trace only once they are done, and the box
+                # gets the verdict only once it runs again.
+                with session.committing():
+                    verdict = await session.decide_tool(
+                        str(body.get("tool_call_id", "")),
+                        body.get("name"),
+                        body.get("arguments"),
+                        codex_thread_id=body.get("codex_thread_id"),
+                    )
+            except RolloutError as error:
+                session.error = error
+                await session.flowing.wait()
+                return web.json_response({"error": str(error)}, status=400)
+            await session.flowing.wait()
+            return web.json_response(verdict)
 
     def record_call(
         self,
@@ -796,6 +813,7 @@ class InterceptionServer(Interception):
         started: float,
         *,
         node: int | None = None,
+        streaming: bool = False,
         finish_reason: "FinishReason" = None,
         usage: "Usage | None" = None,
         error: BaseException | None = None,
@@ -822,7 +840,11 @@ class InterceptionServer(Interception):
             node=node,
             model=request.get("model") if request is not None else None,
             sampling=sampling,
-            endpoint=dialect.upstream_path,
+            endpoint=dialect.resolve_upstream_path(
+                str(request.get("model") or ""), streaming=streaming
+            )
+            if request is not None
+            else dialect.upstream_path,
             finish_reason=finish_reason,
             usage=usage,
             time=TimeSpan(start=started, end=time.time()),
@@ -869,13 +891,15 @@ class InterceptionServer(Interception):
         ctx = session.ctx
         session.route.dialect = dialect
         session.client = client = self._client(ctx.client)
-        model = ctx.model or body.get("model")
+        model = ctx.model or dialect.request_model(request, body)
         if not isinstance(model, str) or not model:
             return _error_response(dialect, "model is required", status=400)
         body = dialect.apply_overrides(
             body, model, ctx.sampling, authoritative=not session.judge_only
         )
-        streaming = dialect.streaming(body)
+        # Before parsing: rewrites, replay and the trace all address messages by position.
+        body = await client.order_request(dialect, body, ctx.sampling)
+        streaming = dialect.streaming(body, request.path)
         # A streamed request is served whole once its turn commits: the eval client's
         # provider stream is read to the end, and the train client generates the response.
         relay = streaming and not isinstance(ctx.client, TrainClientConfig)
@@ -1078,7 +1102,9 @@ class InterceptionServer(Interception):
                         ).setdefault("judge", []).append(
                             {
                                 "model": body["model"],
-                                "endpoint": dialect.upstream_path,
+                                "endpoint": dialect.resolve_upstream_path(
+                                    str(body.get("model") or ""), streaming=streaming
+                                ),
                                 "duration": time.time() - started,
                                 "policy_paths": policy_paths,
                                 "error": str(error) if error is not None else None,
@@ -1169,8 +1195,6 @@ class InterceptionServer(Interception):
             started = time.time()
             try:
                 try:
-                    # What actually goes upstream: the native body with the rollout's model +
-                    # sampling imposed — recorded raw on the trace, per call.
                     call_response, events = await call_upstream(body, turn)
                     usage = call_response.usage
                     logger.debug(
@@ -1213,6 +1237,7 @@ class InterceptionServer(Interception):
                     # the trace is then always one a box can be sent again.
                     with session.committing():
                         node = turn.commit(call_response)
+                        idempotent.node = node
                         session.commit_rewrites(
                             turn,
                             session.trace.nodes[node].parent,
@@ -1272,6 +1297,7 @@ class InterceptionServer(Interception):
                     body,
                     started,
                     node=node,
+                    streaming=streaming,
                     finish_reason=call_response.finish_reason
                     if call_response
                     else None,
@@ -1309,12 +1335,13 @@ class InterceptionServer(Interception):
         try:
             body = await request.json()
             ctx = session.ctx
+            model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
             body = self.mediate_capabilities(session, dialect, body)[0]
             result = await self._client(ctx.client).relay_aux(
                 dialect,
-                route.removeprefix("/v1") if route.startswith("/v1/v1/") else route,
+                dialect.resolve_upstream_path(model, route=route),
                 body,
                 headers=request.headers,
             )

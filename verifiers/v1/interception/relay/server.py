@@ -10,7 +10,7 @@ relay forwards every request to the configured upstream and swaps the box's bear
 tokens for the upstream's. The upstream can change while the harness runs: the host
 replaces a lost tunnel with a new URL. On SIGHUP the relay re-reads its config, aborts
 every in-flight upstream request and retries each one against the new upstream, as
-long as its client has seen nothing but the status, headers and SSE comments: a model
+long as its client has seen nothing beyond status, headers, and keepalives: a model
 call still waiting for its first event.
 
 While the upstream cannot be reached (a connect fails, a request breaks before its
@@ -19,8 +19,21 @@ request for up to `RETRY_SECONDS`, so the harness does not see a tunnel that is
 reconnecting or being replaced. A retry is marked as one (`x-stainless-retry-count`),
 so the interception server joins it to the request it already serves.
 
+With `--direct` the upstream is a server the box reaches without a tunnel (a tool
+server VM on the box's private network), which answers its own errors and does not
+join retries: the relay forwards every status as the answer, and retries a request
+only before it was sent or when a reload aborted it.
+
+While the `--hold` file exists the relay holds: it sends no new request upstream, and
+once no MCP tool call (`tools/call`) is open it creates the `--drained` file. Only a tool
+call counts: an MCP client keeps a stream of server notifications open for good (a GET,
+or a `subscriptions/listen` POST). The relay checks the file on SIGUSR1, so the host
+creates or removes it and then signals, and signals that arrive out of order do no
+harm. The host holds the relay to a tool
+server VM while it snapshots the box and the VM, so no call between them spans the stop.
+
 Usage: relay_server.py --config <path> --port <port> [--ready <path>] [--pid <path>]
-                       [--failures <path>]
+                       [--failures <path>] [--direct] [--hold <path> --drained <path>]
 
 The config file is JSON: `{"upstream": "https://host/base", "tokens": {"<box token>":
 "<upstream token>"}}`. Once listening, the relay writes its port to `--ready` and its
@@ -56,9 +69,9 @@ EDGE_STATUSES = frozenset({404, 502, 503, 504})
 """Statuses a tunnel edge answers with its own page when it cannot reach the upstream
 ("404 Tunnel Not Found", a bad gateway)."""
 SERVER_HEADER = "x-vf-interception"
-IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 """Header on every response of the interception server, its own 404 for an unknown path
 included. A response with an edge status and without it never reached the server."""
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 BACKOFF_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 10.0
 CONNECT_TIMEOUT_SECONDS = 10.0
@@ -140,7 +153,7 @@ class Config:
         )
 
     def swap(self, name: str, value: str) -> str:
-        if name == "x-api-key":
+        if name in ("x-api-key", "x-goog-api-key"):
             return self.tokens.get(value, value)
         scheme, _, token = value.partition(" ")
         token = token.strip()
@@ -152,7 +165,8 @@ class Config:
 class Upstream:
     """One in-flight upstream attempt, abortable from another thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, call: bool) -> None:
+        self.call = call
         self.lock = threading.Lock()
         self.sock: socket.socket | None = None
         self.aborted = False
@@ -180,8 +194,19 @@ def shutdown(sock: socket.socket) -> None:
 
 
 class Relay:
-    def __init__(self, path: str, failures: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str,
+        failures: str | None = None,
+        direct: bool = False,
+        hold: str | None = None,
+        drained: str | None = None,
+    ) -> None:
         self.path = path
+        self.direct = direct
+        self.hold_path = hold
+        self.drained = drained
+        self.held = False
         self.failures = failures
         self.failures_lock = threading.Lock()
         self.failed = False
@@ -190,11 +215,13 @@ class Relay:
         self.changed = threading.Condition()
         self.upstreams: set[Upstream] = set()
 
-    def begin(self) -> tuple[Upstream, Config]:
+    def begin(self, call: bool) -> tuple[Upstream, Config]:
         """Register an attempt on the current config, atomically with reading it, so a
-        reload aborts every attempt that still uses the config it replaces."""
+        reload aborts every attempt that still uses the config it replaces. Waits while
+        the relay is held."""
         with self.changed:
-            upstream = Upstream()
+            self.changed.wait_for(lambda: not self.held)
+            upstream = Upstream(call)
             self.upstreams.add(upstream)
             return upstream, self.config
 
@@ -221,6 +248,31 @@ class Relay:
     def end(self, upstream: Upstream) -> None:
         with self.changed:
             self.upstreams.discard(upstream)
+            self.mark_drained()
+
+    def sync_hold(self) -> None:
+        """Hold while the `--hold` file exists, and release once it is gone."""
+        held = self.hold_path is not None and os.path.exists(self.hold_path)
+        with self.changed:
+            if held == self.held:
+                return
+            self.held = held
+            if held:
+                self.mark_drained()
+                open_calls = self.open_calls()
+            else:
+                if self.drained is not None:
+                    with contextlib.suppress(OSError):
+                        os.remove(self.drained)
+                self.changed.notify_all()
+        log(f"held, {open_calls} tool calls open" if held else "released")
+
+    def open_calls(self) -> int:
+        return sum(upstream.call for upstream in self.upstreams)
+
+    def mark_drained(self) -> None:
+        if self.held and not self.open_calls() and self.drained is not None:
+            write_file(self.drained, "")
 
     def wait(self, config: Config, timeout: float) -> None:
         with self.changed:
@@ -386,7 +438,6 @@ class Handler(BaseHTTPRequestHandler):
         self.gave_up = False
         """Whether the relay gave up on this request (`fail`, `abandon`): it then never
         counts as one that went through."""
-        self.write_lock = threading.Lock()
         relay = self.server.relay
         try:
             while True:
@@ -418,6 +469,9 @@ class Handler(BaseHTTPRequestHandler):
                 if upstream.aborted:
                     self.retries += 1
                     log(f"{self.command} {self.label}: aborted, retrying")
+                elif relay.direct:
+                    self.fail("the upstream response broke")
+                    return
                 else:
                     if time.monotonic() - opened > BACKOFF_CAP_SECONDS:
                         # The response was up a while: this is a new outage.
@@ -430,6 +484,19 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             log(f"{self.command} {self.label}: client went away")
             self.close_connection = True
+
+    @property
+    def tool_call(self) -> bool:
+        """Whether the request carries an MCP tool call (a JSON-RPC message or batch)."""
+        try:
+            body = json.loads(self.body)
+        except (ValueError, RecursionError):
+            return False
+        messages = body if isinstance(body, list) else [body]
+        return any(
+            isinstance(message, dict) and message.get("method") == "tools/call"
+            for message in messages
+        )
 
     @property
     def label(self) -> str:
@@ -453,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         headers: dict[str, str] = {}
         for name, value in self.forwarded:
             lower = name.lower()
-            if lower in ("authorization", "x-api-key"):
+            if lower in ("authorization", "x-api-key", "x-goog-api-key"):
                 value = config.swap(lower, value)
             elif lower == RETRY_COUNT_HEADER and self.sent:
                 continue
@@ -467,8 +534,9 @@ class Handler(BaseHTTPRequestHandler):
     ) -> tuple[Upstream, http.client.HTTPConnection, http.client.HTTPResponse]:
         relay = self.server.relay
         while True:
-            upstream, config = relay.begin()
+            upstream, config = relay.begin(call=self.tool_call)
             connection = config.connection()
+            requested = False
             try:
                 connection.connect()
                 assert connection.sock is not None
@@ -478,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                 connection.sock.settimeout(
                     SILENT_UPSTREAM_SECONDS if self.keeps_client_alive else None
                 )
+                # Set first: a request that broke while it was sent may have arrived.
+                requested = True
                 connection.request(
                     self.command,
                     config.prefix + self.target,
@@ -493,9 +563,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.retries += 1
                     log(f"{self.command} {self.label}: aborted, retrying")
                     continue
+                if requested and relay.direct:
+                    raise UpstreamError(
+                        f"the upstream broke before its response: {error!r}"
+                    )
                 self.unreachable(config, f"{error!r}")
                 continue
-            if is_edge_error(response):
+            if not relay.direct and is_edge_error(response):
                 # Not read: an edge that stalls its page must not block the retry.
                 self.sent -= 1
                 relay.end(upstream)
@@ -551,7 +625,7 @@ class Handler(BaseHTTPRequestHandler):
             thread.join()
 
     def stream(self, upstream: Upstream, response: http.client.HTTPResponse) -> bool:
-        """Forward one upstream response; False when a reload aborted it."""
+        """Forward one upstream response; False when retryable before any payload bytes were forwarded."""
         if self.sent_status is None:
             self.start(response)
         elif response.status != self.sent_status:
@@ -635,24 +709,22 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, data: bytes) -> None:
         if not data:
             return
-        with self.write_lock:
-            self.scanner.feed(data)
-            if self.chunked:
-                data = b"%x\r\n%s\r\n" % (len(data), data)
-            try:
-                self.wfile.write(data)
-                self.wfile.flush()
-            except OSError as error:
-                raise ClientGone from error
+        self.scanner.feed(data)
+        if self.chunked:
+            data = b"%x\r\n%s\r\n" % (len(data), data)
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError as error:
+            raise ClientGone from error
 
     def finish_body(self) -> None:
         if self.chunked:
-            with self.write_lock:
-                try:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except OSError as error:
-                    raise ClientGone from error
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError as error:
+                raise ClientGone from error
 
     def fail(self, message: str) -> None:
         self.gave_up = True
@@ -715,11 +787,21 @@ def main() -> None:
     parser.add_argument("--ready")
     parser.add_argument("--pid")
     parser.add_argument("--failures")
+    parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--hold")
+    parser.add_argument("--drained")
     args = parser.parse_args()
-    relay = Relay(args.config, args.failures)
+    relay = Relay(
+        args.config,
+        args.failures,
+        direct=args.direct,
+        hold=args.hold,
+        drained=args.drained,
+    )
+    actions = {signal.SIGHUP: relay.reload, signal.SIGUSR1: relay.sync_hold}
     # Blocked before any thread starts, so threads inherit the mask and only the
-    # `sigwait` below takes SIGHUP: a reload then never interrupts a handler.
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})
+    # `sigwait` below takes them: a signal then never interrupts a handler.
+    signal.pthread_sigmask(signal.SIG_BLOCK, set(actions))
     server = Server(("127.0.0.1", args.port), relay)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -729,8 +811,7 @@ def main() -> None:
         write_file(args.ready, f"{port}\n")
     log(f"listening on 127.0.0.1:{port}, upstream {relay.config.origin}")
     while True:
-        signal.sigwait({signal.SIGHUP})
-        relay.reload()
+        actions[signal.sigwait(set(actions))]()
 
 
 if __name__ == "__main__":

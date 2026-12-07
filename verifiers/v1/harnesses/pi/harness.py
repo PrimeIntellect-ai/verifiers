@@ -3,6 +3,7 @@
 import json
 import shlex
 from pathlib import Path
+from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
@@ -12,6 +13,7 @@ from verifiers.v1.configs.harness import (
     PinnedVersion,
     skill_destination,
 )
+from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
 from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -53,7 +55,12 @@ fi
 class PiHarnessConfig(HarnessConfig):
     version: PinnedVersion = "1.5.2"
     """Pi release to install, pinned for reproducibility."""
-    dialect: DialectName = "chat_completions"
+    dialect: Literal[
+        "chat_completions",
+        "responses",
+        "anthropic_messages",
+        "gemini_generate_content",
+    ] = "chat_completions"
     supports_developer_role: bool | None = None
     """Override Pi's chat-completions role detection for custom model endpoints."""
 
@@ -62,8 +69,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
-    # Pi's project skill discovery is trust-gated (a prompt print mode can't answer),
-    # so the installed skills are passed explicitly via `--skill` at launch.
     SUPPORTS_SKILLS = True
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
@@ -111,7 +116,7 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         reasoning = ctx.sampling.reasoning_effort not in (
             None,
             "none",
-        ) or ctx.model.rsplit("/", 1)[-1].startswith(("gpt-5", "o1", "o3", "o4"))
+        ) or ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
         provider, separator, model = ctx.model.partition("/")
         if not separator:
             provider, model = "openai", ctx.model
@@ -119,10 +124,11 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             "chat_completions": "openai-completions",
             "responses": "openai-responses",
             "anthropic_messages": "anthropic-messages",
+            "gemini_generate_content": "google-generative-ai",
         }[self.config.dialect]
         base_url = (
             endpoint.removesuffix("/v1")
-            if self.config.dialect == "anthropic_messages"
+            if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
             else endpoint
         )
         model_config = {

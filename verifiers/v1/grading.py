@@ -2,12 +2,17 @@
 
 import asyncio
 import copy
+import json
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
+from typing import Any
+
+import numpy as np
 
 from verifiers.v1.configs.scoring import ScoringConfig
 from verifiers.v1.errors import TaskError, boundary
+from verifiers.v1.graph import MessageNode
 from verifiers.v1.runtimes import (
     NetworkPolicyConfig,
     PrimeConfig,
@@ -26,7 +31,35 @@ from verifiers.v1.utils.retries import RetryState, backoff
 
 logger = get_logger(__name__)
 _SCORING_INFO_KEYS = ("judge_calls", "scoring_diagnostics")
-"""Accounting and diagnostics survive failed scoring attempts, unlike partial scores."""
+_grading: dict[int, tuple[Trace, Task, Task]] = {}
+"""What a running `grade_task` grades, by the id of the trace it grades: the staged
+copy of the trace, the grader task staging prepared, and the task it was copied from."""
+
+
+def grading_copy(trace: Trace) -> Trace | None:
+    """The staged copy of `trace` that its isolated grading works on now, if any: what
+    a save of its scoring must keep, since a restored grading box is not staged again."""
+    grading = _grading.get(id(trace))
+    return grading[0] if grading is not None else None
+
+
+def staged_task_state(trace: Trace) -> dict[str, Any]:
+    """What staging set on the grader task of `trace`'s running grading, besides the
+    task it copied (for example Harbor's `verifier_staged`), as JSON values."""
+    grading = _grading.get(id(trace))
+    if grading is None:
+        return {}
+    _, grader, task = grading
+    changed = {}
+    for name, value in vars(grader).items():
+        if name in vars(task) and vars(task)[name] == value:
+            continue
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            continue
+        changed[name] = value
+    return changed
 
 
 @contextmanager
@@ -207,6 +240,48 @@ async def stage_verifier(task: Task, trace: Trace, runtime: Runtime) -> None:
         await invoke(task.stage_verifier, {"trace": trace, "runtime": runtime})
 
 
+def _copy_grading_nodes(nodes: list[MessageNode]) -> list[MessageNode]:
+    """Copy messages and node metadata, sharing read-only views of the training arrays."""
+    memo = {}
+    for node in nodes:
+        values = list(vars(node).values())
+        if node.loss_weights:
+            values.extend(node.loss_weights.values())
+        if node.sampler_support is not None:
+            values.extend(vars(node.sampler_support).values())
+        for value in values:
+            if isinstance(value, np.ndarray) and id(value) not in memo:
+                view = value.view()
+                view.flags.writeable = False
+                memo[id(value)] = view
+    return copy.deepcopy(nodes, memo)
+
+
+def _copy_trace_for_grading(trace: Trace) -> Trace:
+    """Give each attempt its own scoring state and editable message graph."""
+    result = trace.model_copy(
+        update={
+            "state": copy.deepcopy(trace.state),
+            "rewards": copy.deepcopy(trace.rewards),
+            "metrics": copy.deepcopy(trace.metrics),
+            "info": copy.deepcopy(trace.info),
+            "extra_usage": list(trace.extra_usage),
+            "stop_info": copy.deepcopy(trace.stop_info),
+            "errors": list(trace.errors),
+            "nodes": _copy_grading_nodes(trace.nodes),
+            "calls": list(trace.calls),
+            "tools": list(trace.tools),
+            "checkpoints": list(trace.checkpoints),
+            "request_rewrites": list(trace.request_rewrites),
+            "response_rewrites": list(trace.response_rewrites),
+        }
+    )
+    result._on_change = None
+    result._pending = {}
+    result._head_index = {}
+    return result
+
+
 async def grade_task(
     task: Task,
     trace: Trace,
@@ -218,7 +293,15 @@ async def grade_task(
     scoring_elapsed: float = 0.0,
     on_score=None,
     interception=None,
+    staged: bool = False,
+    staged_state: dict | None = None,
+    staged_task: dict | None = None,
+    on_retry=None,
 ) -> None:
+    """`staged`: `config` restores a verifier box that was already staged (a rollout
+    that continues its scoring), which staging again would undo. `staged_state` is the
+    state staging gave the graded copy then (`grading_copy`), and `staged_task` what it
+    set on the grader task (`staged_task_state`). `on_retry` runs before each retry."""
     await deployment.prepare_verifier()
     # Provisioning, scoring, and retry backoff share the remaining scoring budget.
     # Setup may have an additional, stricter limit; retries do not reset scoring.
@@ -230,13 +313,15 @@ async def grade_task(
     retry = RetryState(policy.retries)
     for attempt in range(retry.max_retries + 1):
         if attempt:
+            if on_retry is not None:
+                on_retry()
             async with asyncio.timeout_at(deadline):
                 await asyncio.sleep(backoff(attempt - 1))
         try:
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("scoring budget exhausted")
             async with AsyncExitStack() as stack:
-                grader, result = copy.deepcopy(task), copy.deepcopy(trace)
+                grader, result = copy.deepcopy(task), _copy_trace_for_grading(trace)
                 async with (
                     asyncio.timeout_at(deadline),
                     asyncio.timeout(timeouts.setup),
@@ -250,7 +335,16 @@ async def grade_task(
                     )
                     runtime = bind_scoring_env(runtime, policy)
                     await runtime.backend.prepare_setup()
-                    await stage_verifier(grader, result, runtime)
+                    if not staged:
+                        await stage_verifier(grader, result, runtime)
+                    else:
+                        if staged_state is not None:
+                            result.state = type(result.state).model_validate(
+                                staged_state
+                            )
+                        for name, value in (staged_task or {}).items():
+                            setattr(grader, name, value)
+                _grading[id(trace)] = (result, grader, task)
                 try:
                     async with (
                         asyncio.timeout_at(deadline),
@@ -269,6 +363,7 @@ async def grade_task(
                         if on_score is not None:
                             await on_score(result, scoring_runtime)
                 finally:
+                    _grading.pop(id(trace), None)
                     # Preserve failed attempts' evidence and accounting without
                     # committing partial rewards/state.
                     trace.extra_usage = result.extra_usage

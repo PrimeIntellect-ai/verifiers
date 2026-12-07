@@ -3443,7 +3443,7 @@ name = "protobuf-py"
 version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
+    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/72/ed/02fd902d9c51b7ff53dfc9a745eb11490722edfd30073af889e171f07b8e/protobuf_py-0.1.1.tar.gz", hash = "sha256:6bd08ac4d8f1661965bbe2685429d79043704cdd1ee720a7a89617331742240b", size = 133525, upload-time = "2026-06-24T19:02:15.271Z" }
 wheels = [
@@ -4246,7 +4246,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.2.1.dev12"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4257,9 +4257,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d5/c3/18b9b0ef3d3da02b14fdc2a82d7d97bed3a9190a492eeb97f55dba06e177/renderers-0.2.1.dev12.tar.gz", hash = "sha256:1c5d880335c1f011acb5811e6904eb3c043b8e25f70969f5e0489fac5c34f56c", size = 472304, upload-time = "2026-11-16T17:53:40.95Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/3d/a5f40f7a5b1f340810300027f41252f37823980ebc4441891bb2c9122943/renderers-0.3.0.tar.gz", hash = "sha256:be5da5a079d52942e3a8386a134de3f1f2592554090abac6764256f1e8d82e30", size = 487561, upload-time = "2026-12-04T23:35:45.705Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8c/4e/b9de33d7e9768b2741974137e93aef87cc5bfd2b4f09d66a1213a892fd97/renderers-0.2.1.dev12-py3-none-any.whl", hash = "sha256:3271c4450248535873e982b5edd0368d7b41f6974dc315a83c27b33f44b071b0", size = 268688, upload-time = "2026-11-16T17:53:39.295Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/89/eeae2e8e04ac1ab6c46241c4a2b631301bddce23fe75d817d62a43ada8d3/renderers-0.3.0-py3-none-any.whl", hash = "sha256:e39a8638843be202878ec3b2bdf0b8e04146a4e47fafafd58ae1fed0b2146a75", size = 277687, upload-time = "2026-12-04T23:35:44.503Z" },
 ]
 
 [package.optional-dependencies]

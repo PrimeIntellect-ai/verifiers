@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
+from verifiers.v1.interception.relay import read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
@@ -84,6 +85,8 @@ async def _channel_request(
 STATE_URL_PARAM = "vf_state_url"
 STATE_ROUTE_PARAM = "vf_state_route"
 STATE_SIGNATURE_PARAM = "vf_state_signature"
+STATE_TOKEN = "state"
+"""The token of a state channel's route config (`VF_STATE_FILE`): its secret."""
 
 
 def state_signature(secret: str, url: str, route: str) -> str:
@@ -148,9 +151,14 @@ class ServerBase(Generic[ConfigT, StateT]):
         return current if current is not None else self._inert_state  # type: ignore[return-value]
 
     def _state_channel(self) -> tuple[str | None, str, str | None]:
-        """Use an env channel, or authenticate the exact coordinates of a shared call."""
+        """Use an env channel, or authenticate the exact coordinates of a shared call.
+        A channel file replaces the env channel: a host that continues this server from
+        a memory snapshot rewrites it, as it moves a relay (`write_route`)."""
         url = os.environ.get("VF_STATE_URL")
         secret = os.environ.get("VF_STATE_SECRET", "")
+        if path := os.environ.get("VF_STATE_FILE"):
+            url, tokens = read_route(path)
+            secret = tokens[STATE_TOKEN]
         if url:
             return url, secret, None
         shared_url = _request_query(STATE_URL_PARAM)
@@ -250,8 +258,8 @@ class ServerBase(Generic[ConfigT, StateT]):
             finally:
                 _call_state.reset(token)
 
-        # MCPServer must advertise the wrapped tool's parameters, not `*args, **kwargs`.
-        wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        # Drop any copied __signature__ so inspect resolves the bound tool via __wrapped__.
+        wrapper.__dict__.pop("__signature__", None)
         return wrapper
 
     @property
@@ -324,8 +332,6 @@ class ServerBase(Generic[ConfigT, StateT]):
                         # See HEALTH_PATH.
                         return PlainTextResponse("ok", headers={"Connection": "close"})
 
-                    # Modern HTTP is inherently sessionless. Keep the legacy leg stateless too so
-                    # older agent clients can use the same reconnect-per-call endpoint.
                     mcp_app = mcp.streamable_http_app(
                         json_response=True,
                         stateless_http=True,

@@ -44,6 +44,7 @@ HARNESSES: list[str | dict] = [
     "null",
     "bash",
     "rlm",
+    "antigravity",
     "codex",
     "claude-code",
     "hermes-agent",
@@ -74,13 +75,29 @@ RUNTIME_FEATURES = {
 # Harness dialects that cannot run against the CI model yet.
 # TODO: drop each entry once its fix lands.
 CI_MODEL_GAPS = {
+    (
+        "antigravity",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
     ("kimi-code", "chat_completions"): "Prime rejects Kimi chat prompt_cache_key",
+    (
+        "kimi-code",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("opencode", "gemini_interactions"): "CI model does not serve Gemini Interactions",
+    (
+        "opencode",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("pi", "gemini_generate_content"): "CI model does not serve Gemini generateContent",
 }
 
 
 # Harnesses whose program rewrites earlier turns by design, so a rollout can record
 # several branches. Each test names the ones it lets fork. Recheck on version bumps.
 FORKS = {
+    # OpenAI gateway converter drops assistant reasoning_content/reasoning on replay.
+    "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
     "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",

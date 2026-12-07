@@ -11,7 +11,13 @@ from typing import Any, ClassVar, TypeVar
 import numpy as np
 from openai import OpenAIError
 from openai.types import CompletionUsage
-from renderers import OverlongPromptError, RenderedTokens, Renderer, RendererConfig
+from renderers import (
+    OverlongPromptError,
+    RenderedTokens,
+    Renderer,
+    RendererConfig,
+    render_order,
+)
 from renderers.base import ToolCallParseStatus, is_multimodal
 
 from verifiers.v1.clients.base import build_async_openai
@@ -33,6 +39,7 @@ from verifiers.v1.types import (
     Usage,
     WeightVersionSpan,
 )
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger, isolated
 
 logger = get_logger(__name__)
@@ -113,7 +120,7 @@ def response_from_generate(
     mm_token_type_id_map: dict[int, int] | None = None,
 ) -> Response:
     """Parse a `renderers.client.generate` result dict into a typed `Response`,
-    mirroring the chat client's `response_from_wire` (plus the token encoding)."""
+    mirroring `dialects.chat.response_from_wire` (plus the token encoding)."""
     finish: FinishReason = (
         result["finish_reason"]
         if result.get("finish_reason") in FINISH_REASONS
@@ -229,19 +236,33 @@ def _has_multimodal_content(messages) -> bool:
 @dataclass
 class RendererSlot:
     """One renderer and the rollouts currently holding it. Encoding mutates a fast
-    tokenizer's state, so `run` serializes encode-side work (render, bridge) on a thread;
-    decode-side work is a pure read and needs neither the lock nor the hop."""
+    tokenizer's state, so `run` serializes encode-side work (render, bridge) before
+    entering the worker thread so waiters do not park executor threads; decode-side
+    work is a pure read and needs neither the lock nor the hop."""
 
     renderer: Renderer
     load: int = 0
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    _thread_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=dict, repr=False
+    )
 
     async def run(self, fn: Callable[[], T]) -> T:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            for stale in [k for k in list(self._locks) if k.is_closed()]:
+                self._locks.pop(stale, None)
+            lock = self._locks.setdefault(loop, asyncio.Lock())
+
         def locked() -> T:
-            with self.lock:
+            with self._thread_lock:
                 return fn()
 
-        return await asyncio.to_thread(locked)
+        async with lock:
+            # Wait for the worker thread before releasing `lock`: cancelling `to_thread`
+            # does not stop the running thread, which is still mutating the tokenizer.
+            return await run_shielded(asyncio.to_thread(locked))
 
 
 class ElasticRendererPool:
@@ -250,14 +271,13 @@ class ElasticRendererPool:
     them, so every client with the same build inputs works one list."""
 
     _renderers: ClassVar[dict[tuple, list[RendererSlot]]] = {}
-    """The process's renderers, keyed by build inputs. Unlike the owned interception pool,
-    renderers have no owner to inject them (clients are built per rollout) and must outlive
-    loops and clients, so the shared state lives on the type — and needs no `start`/`stop`:
+    """The process's renderers, keyed by build inputs. Renderers must outlive loops
+    and clients, so the shared state lives on the type — and needs no `start`/`stop`:
     a renderer is pure memory."""
 
-    _locks: ClassVar[dict[tuple, tuple[asyncio.AbstractEventLoop, asyncio.Lock]]] = {}
-    """Per-key single-flight lock for `grow`, minted fresh on a loop change: an asyncio
-    lock binds to the loop that first awaits it, while renderers outlive loops."""
+    _locks: ClassVar[dict[asyncio.AbstractEventLoop, dict[tuple, asyncio.Lock]]] = {}
+    """Per-loop, per-key single-flight lock for `grow`: an asyncio lock binds to one loop,
+    while renderers outlive loops. Closed loops are evicted on miss."""
 
     def __init__(
         self,
@@ -280,6 +300,45 @@ class ElasticRendererPool:
         )
         self.renderers = self._renderers.setdefault(self.key, [])
 
+    def _pick(self) -> RendererSlot | None:
+        available = [slot for slot in self.renderers if slot.load < self.multiplex]
+        return min(available, key=lambda slot: slot.load) if available else None
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        locks = self._locks.get(loop)
+        if locks is None:
+            for stale in [k for k in list(self._locks) if k.is_closed()]:
+                self._locks.pop(stale, None)
+            locks = self._locks.setdefault(loop, {})
+        lock = locks.get(self.key)
+        if lock is None:
+            lock = locks[self.key] = asyncio.Lock()
+        return lock
+
+    async def _grow_locked(self) -> RendererSlot:
+        if (slot := self._pick()) is not None:
+            return slot
+        from renderers import create_renderer
+        from renderers.base import load_tokenizer
+
+        def build():
+            return create_renderer(
+                load_tokenizer(self.renderer_model),
+                self.config,
+                chat_template_kwargs=self.chat_template_kwargs,
+            )
+
+        slot = RendererSlot(await asyncio.to_thread(build))
+        self.renderers.append(slot)
+        with isolated():
+            logger.info(
+                "Grew renderer pool to %d renderer(s) multiplex=%d",
+                len(self.renderers),
+                self.multiplex,
+            )
+        return slot
+
     def warm(self) -> None:
         """Start building the first renderer if none exists, so the tokenizer loads while
         the rollout provisions rather than in front of its first turn. A no-op off the
@@ -294,44 +353,26 @@ class ElasticRendererPool:
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
     async def grow(self) -> RendererSlot:
-        """A renderer with spare capacity — reuse one under `multiplex`, else load one
-        more tokenizer on a thread. Single-flight per key: concurrent cold acquires wait
-        for one build instead of stacking tokenizers."""
-        loop = asyncio.get_running_loop()
-        bound = self._locks.get(self.key)
-        if bound is None or bound[0] is not loop:
-            bound = self._locks[self.key] = (loop, asyncio.Lock())
-        async with bound[1]:
-            for slot in self.renderers:
-                if slot.load < self.multiplex:
-                    return slot
-            from renderers import create_renderer
-            from renderers.base import load_tokenizer
-
-            def build():
-                return create_renderer(
-                    load_tokenizer(self.renderer_model),
-                    self.config,
-                    chat_template_kwargs=self.chat_template_kwargs,
-                )
-
-            slot = RendererSlot(await asyncio.to_thread(build))
-            self.renderers.append(slot)
-            with isolated():
-                logger.info(
-                    "Grew renderer pool to %d renderer(s) multiplex=%d",
-                    len(self.renderers),
-                    self.multiplex,
-                )
+        """A renderer with spare capacity — reuse the least-loaded one under `multiplex`,
+        else load one more tokenizer on a thread. Single-flight per key: concurrent cold
+        acquires wait for one build instead of stacking tokenizers."""
+        if (slot := self._pick()) is not None:
             return slot
+        async with self._lock():
+            return await self._grow_locked()
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[RendererSlot]:
         """A renderer to render this turn with, growing the pool when every one already
         carries `multiplex` rollouts. The slot is held for the turn, so `load` counts
         rollouts in flight rather than renders in progress."""
-        slot = await self.grow()
-        slot.load += 1
+        slot = self._pick()
+        if slot is not None:
+            slot.load += 1
+        else:
+            async with self._lock():
+                slot = await self._grow_locked()
+                slot.load += 1
         try:
             yield slot
         finally:
@@ -357,6 +398,33 @@ class TrainClient(Client):
                 multiplex=config.multiplex,
             ).warm()
 
+    def _renderer_pool(
+        self, model: str, chat_template_kwargs: Mapping[str, Any] | None
+    ) -> ElasticRendererPool:
+        return ElasticRendererPool(
+            self.config.renderer_model_name or model,
+            self.config.renderer,
+            chat_template_kwargs=chat_template_kwargs,
+            multiplex=self.config.multiplex,
+        )
+
+    async def order_request(
+        self, dialect: Dialect, body: dict, sampling: SamplingConfig
+    ) -> dict:
+        messages = body.get("messages")
+        if not isinstance(dialect, ChatDialect) or not isinstance(messages, list):
+            return body
+        chat_template_kwargs = sampling.model_dump(exclude_none=True).get(
+            "chat_template_kwargs"
+        )
+        async with self._renderer_pool(
+            body["model"], chat_template_kwargs
+        ).acquire() as slot:
+            order = render_order(slot.renderer, messages)
+        if order is None or order == sorted(order):
+            return body
+        return {**body, "messages": [messages[i] for i in order]}
+
     async def get_response(
         self,
         dialect: Dialect,
@@ -368,8 +436,7 @@ class TrainClient(Client):
     ) -> Response:
         # The renderer tokenizes the typed prompt for training (it needs per-token ids + logprobs
         # back), so it can't forward the raw request — it parses `body` via the dialect and renders
-        # it with a chat template. It leaves `Response.raw` unset; the interception server serializes
-        # its `Response` for the program instead of relaying provider bytes.
+        # it with a chat template.
         if not isinstance(dialect, ChatDialect):
             # The renderer renders a chat template, so it's only validated for chat-completions
             # input; other dialects' semantics (Responses reasoning items, Anthropic thinking) may
@@ -403,12 +470,7 @@ class TrainClient(Client):
         }
         chat_template_kwargs = sampling_params.pop("chat_template_kwargs", None)
         cache_salt = sampling_params.pop("cache_salt", None)
-        pool = ElasticRendererPool(
-            self.config.renderer_model_name or model,
-            self.config.renderer,
-            chat_template_kwargs=chat_template_kwargs,
-            multiplex=self.config.multiplex,
-        )
+        pool = self._renderer_pool(model, chat_template_kwargs)
         bridged_turn: PendingTurn | None = None
 
         async with pool.acquire() as slot:

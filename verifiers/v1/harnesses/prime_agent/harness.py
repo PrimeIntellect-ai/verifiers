@@ -7,6 +7,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
+from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -21,10 +22,10 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe"] = (
-    "033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe"
+PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
+    "e955fba0803be8450ade01644e3d8082052ae763"
 )
-PRIME_AGENT_VERSION = "0.10.5"
+PRIME_AGENT_VERSION = "0.10.7"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
@@ -40,10 +41,10 @@ prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
 if [ ! -x "$prefix/bin/prime-agent" ]; then
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=8ddee5f1ed1a4443829944117509212f1294abbf0cbed22765f8a6efefaa2516 ;;
-        Darwin-x86_64) platform=darwin-x64; sha=2a19423b21e79ac45050a246a18d507db66801072437e321b1f7063c6bcf9a4b ;;
-        Darwin-arm64) platform=darwin-arm64; sha=6eb082c66f5259b953c38f21c72055d11942fa61372718a5eab25603247bd49c ;;
+        Linux-x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;;
+        Darwin-x86_64) platform=darwin-x64; sha=81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76 ;;
+        Darwin-arm64) platform=darwin-arm64; sha=704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64 ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
     command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } || apk add --no-cache curl ca-certificates
@@ -78,7 +79,7 @@ touch "$prefix/.ready"
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe"] = PRIME_AGENT_COMMIT
+    commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
     """Prime Agent release commit to install."""
 
     autonomous: bool = False
@@ -96,7 +97,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     # Its chat-completions provider drops whitespace-only assistant text on replay. Recheck on bumps:
-    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.5/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
+    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.7/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
@@ -219,7 +220,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         reasoning = ctx.sampling.reasoning_effort not in (
             None,
             "none",
-        ) or ctx.model.rsplit("/", 1)[-1].startswith(("gpt-5", "o1", "o3", "o4"))
+        ) or ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
         provider, separator, model = ctx.model.partition("/")
         if not separator:
             provider, model = "openai", ctx.model

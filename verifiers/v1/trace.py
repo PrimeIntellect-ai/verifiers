@@ -271,7 +271,6 @@ class Error(BaseModel):
     status_code: int | None = None
     traceback: str | None = None
     attempt: int = 0
-    """The run attempt that captured it: 0 for the first, then one per retry."""
     stage: str | None = None
     """The rollout stage that failed (`setup`, `agent`, `finalize`, `scoring`), when known."""
 
@@ -408,15 +407,26 @@ def min_new_input_tokens(calls: Iterable[ModelCall]) -> Iterator[tuple[ModelCall
         prev_total = call.usage.total_tokens
 
 
+WORKSPACE = "workspace"
+"""The key of the box's own snapshot in `Checkpoint.snapshots`."""
+
+
+def tool_snapshot_key(server: str) -> str:
+    """The key of a tool server VM's snapshot in `Checkpoint.snapshots`."""
+    return f"tool:{server}"
+
+
 class Checkpoint(BaseModel):
-    """A snapshot of the rollout's running box, memory included: the box holds the
-    effects of `node`'s conversation and still runs the harness program. A retry
-    restores it (`Trace.rewind`) into a new box that continues every process."""
+    """Snapshots of the rollout's running VMs, memory included, taken in one stop: the
+    box holds the effects of `node`'s conversation and still runs the harness program.
+    A retry restores it (`Trace.rewind`) into new VMs that continue every process."""
 
     id: str
-    """The snapshot's id."""
-    snapshot: Snapshot
-    """The box's snapshot (`RuntimeBackend.snapshot`) a retry continues a new box from."""
+    """The id of the box's snapshot, which names the checkpoint."""
+    snapshots: dict[str, Snapshot]
+    """Each VM's snapshot (`RuntimeBackend.snapshot`), by the VM's role: the box's under
+    `WORKSPACE`, each tool server VM's under `tool_snapshot_key`. A restore needs all
+    of them, and whoever deletes the checkpoint deletes each."""
     node: int | None = None
     """The last committed node when the snapshot was taken; None before the first
     turn. The restored box asks again for whatever was open after it."""
@@ -447,8 +457,32 @@ class Checkpoint(BaseModel):
     """Whether the rollout's owner holds the snapshot (`save_all`): no rollout deletes
     it, the owner does."""
     deleted: bool = False
-    """Whether the snapshot was deleted (by `RolloutCheckpointConfig.keep`, or once the
-    run is final): it can no longer be restored."""
+    """Whether a snapshot of the checkpoint was deleted (by
+    `RolloutCheckpointConfig.keep`, or once the run is final): it can no longer be
+    restored."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_snapshot(cls, data: Any) -> Any:
+        # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
+        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
+            data = {**data, "snapshots": {WORKSPACE: data["snapshot"]}}
+            del data["snapshot"]
+        return data
+
+    @property
+    def workspace(self) -> Snapshot:
+        """The box's snapshot."""
+        return self.snapshots[WORKSPACE]
+
+    def tool_snapshots(self) -> dict[str, Snapshot]:
+        """The tool server VMs' snapshots, by server name."""
+        prefix = tool_snapshot_key("")
+        return {
+            key.removeprefix(prefix): snapshot
+            for key, snapshot in self.snapshots.items()
+            if key.startswith(prefix)
+        }
 
 
 def _concat(parts: list[list | np.ndarray], dtype: type[np.generic]) -> np.ndarray:
@@ -577,7 +611,6 @@ class Branch(BaseModel):
 
     @property
     def routed_experts(self) -> np.ndarray | None:
-        """uint8 `[tokens, layers, top_k]` routing; partial data returns None."""
         nodes = [n for n in self.nodes if len(n.token_ids)]
         if not nodes or any(n.routed_experts is None for n in nodes):
             return None
@@ -677,8 +710,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     response_rewrites: list[InterceptRecord] = Field(default_factory=list)
     """Response changes made by `@intercept`, in execution order."""
     checkpoints: list[Checkpoint] = Field(default_factory=list)
-    """Snapshots of the run's box, oldest first — one per model turn on a runtime that
-    supports them; a retry restores the newest."""
+    """Snapshots of the run's box, oldest first; a retry restores the newest."""
 
     rewards: dict[str, Reward | None] = Field(default_factory=dict)
     """Named, weighted rewards; `None` means scoring didn't run (e.g. because of a
@@ -979,7 +1011,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
     @property
     def transcript(self) -> str:
-        """Text transcript of the last branch's messages; tool outputs are omitted."""
+        """Text transcript of the last branch's messages."""
         branches = self.branches
         blocks: list[str] = []
         for message in branches[-1].messages if branches else []:
@@ -1022,7 +1054,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         response: JudgeResponse | Response,
     ) -> None:
         """Record one complete judge request/response exchange."""
-        response_record = response.model_dump()
+        response_record = response.model_dump(
+            exclude={"tokens"} if isinstance(response, Response) else None
+        )
         if not isinstance(response, Response):
             message = AssistantMessage(content=response_record.pop("text"))
             response_record = {"message": message.model_dump(), **response_record}
@@ -1129,7 +1163,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         position = ids.index(checkpoint.id) + 1
         rewound = self.checkpoints[position:]
         del self.checkpoints[position:]
-        dropped = [c.snapshot for c in rewound if not c.pinned]
+        dropped = [s for c in rewound if not c.pinned for s in c.snapshots.values()]
         self.rewards = {}
         self.metrics = {}
         self.dropped = None
@@ -1186,6 +1220,6 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
 WireTrace = Trace[WireTaskData, State, WireAgentConfig]
 """Record loader for consumers without the run's packages (e.g. a trainer):
-task fields survive in `task.model_extra`, and the agent config parses loose
+task fields survive in `task.data.model_extra`, and the agent config parses loose
 (`WireAgentConfig` — no harness plugin resolution). A bare `Trace` is the
 strict read: the harness narrows by id, so its package must be importable."""

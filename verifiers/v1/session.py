@@ -110,6 +110,22 @@ def unpack_hook(result: object, expected: type[HookT]) -> tuple[HookT, dict[str,
     return value, copy.deepcopy(dict(info))
 
 
+def _hook_copy(response: Response) -> Response:
+    """The response a response hook receives: its own deep copy, except the token carrier
+    (`tokens`: O(context) id arrays and MoE routing), which it shares. A hook can only
+    replace the message, so copying the carrier for every hook on every turn is wasted work."""
+    shared = response.model_copy(update={"tokens": None}).model_copy(deep=True)
+    return shared.model_copy(update={"tokens": response.tokens})
+
+
+def _outside_message(response: Response) -> Response:
+    """The part of a response an interceptor must hand back unchanged. The token carrier is
+    left out: its numpy arrays don't compare with `==`, and only the message is taken."""
+    return response.model_copy(
+        update={"message": None, "finish_reason": None, "tokens": None}
+    )
+
+
 def _tool_calls(messages: Iterable[Message]) -> dict[str, ToolCall]:
     calls: dict[str, ToolCall] = {}
     for msg in messages:
@@ -334,6 +350,9 @@ class IdempotentRequest:
     """Whether the reply went out to the box. One that waits (`RolloutSession.hold`)
     is on the trace and not yet in the box."""
     inflight: "asyncio.Future[ReplayResponse | None] | None" = None
+    node: int | None = None
+    """The trace node of the committed reply. Until a later turn builds on it, the agent
+    may not have received it, so the cache keeps it past its lifetime."""
 
 
 @dataclass(frozen=True)
@@ -456,10 +475,27 @@ class RolloutSession:
     again (`committing`). A snapshot records the trace only when it is set: every
     reply on the trace can then be replayed to a box that did not get it."""
     _committing: int = 0
+    asking: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    """Set while the box waits for a model turn or a tool gate verdict (`waits`): a
+    harness that runs one tool at a time then runs none, so the box's tool servers are
+    at rest too."""
+    _asking: int = 0
 
     def __post_init__(self) -> None:
         self.flowing.set()
         self.settled.set()
+
+    @contextlib.contextmanager
+    def waits(self) -> Iterator[None]:
+        """The box waits for the answer to a request that comes before any tool runs."""
+        self._asking += 1
+        self.asking.set()
+        try:
+            yield
+        finally:
+            self._asking -= 1
+            if not self._asking:
+                self.asking.clear()
 
     @contextlib.contextmanager
     def committing(self) -> Iterator[None]:
@@ -1040,23 +1076,20 @@ class RolloutSession:
         records: list[InterceptRecord] = []
         try:
             for handler in self.response_interceptors:
-                candidate = response.model_copy(deep=True)
+                candidate = _hook_copy(response)
                 raw = await call_hook(handler, {Response: candidate, Trace: self.trace})
                 if raw is None:
                     continue
                 result, info = unpack_hook(raw, Response)
-                if result == response:
-                    continue
-                unchanged = result.model_copy(
-                    update={
-                        "message": response.message,
-                        "finish_reason": response.finish_reason,
-                    }
-                )
-                if unchanged != response:
+                if _outside_message(result) != _outside_message(response):
                     raise ValueError(
                         "response interceptors can only replace the assistant message"
                     )
+                if (
+                    result.message == response.message
+                    and result.finish_reason == response.finish_reason
+                ):
+                    continue
                 if (
                     result.message.reasoning_content
                     or result.message.tool_calls
@@ -1065,11 +1098,14 @@ class RolloutSession:
                     raise ValueError(
                         "response interceptors must return an inert text-only message"
                     )
-                response = result.model_copy(update={"finish_reason": "stop"})
+                # Only the message is taken: the response keeps its own token carrier.
+                response = response.model_copy(
+                    update={"message": result.message, "finish_reason": "stop"}
+                )
                 records.append(InterceptRecord(handler=handler.__name__, info=info))
 
             for stop in self.response_stops:
-                candidate = response.model_copy(deep=True)
+                candidate = _hook_copy(response)
                 triggered, info = unpack_hook(
                     await call_hook(stop, {Response: candidate, Trace: self.trace}),
                     bool,
@@ -1396,6 +1432,7 @@ class RolloutSession:
         for task in list(self.tasks):
             task.cancel()
         self.flush_rewrites()
+        self.idempotent_requests.clear()
 
     async def refused(self) -> str | None:
         """The framework's limits (turns / token budget) and `@stop` checks, run before each

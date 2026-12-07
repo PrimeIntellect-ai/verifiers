@@ -47,6 +47,14 @@ class Client(ABC):
         `session_id` is the rollout's trace id (sent as `SESSION_ID_HEADER`); `turn` is the
         graph-resolved prompt prefix, used by train clients for renderer bridging."""
 
+    async def order_request(
+        self, dialect: Dialect, body: dict, sampling: SamplingConfig
+    ) -> dict:
+        """Return `body` with its messages in the order the model's prompt tokens put them.
+        The trace graph attributes token spans to messages in sequence, so a client that
+        renders a template which reorders messages must reorder the request to match."""
+        return body
+
     async def relay(
         self,
         dialect: Dialect,
@@ -159,8 +167,16 @@ class ModelRoute:
 async def _probe(ctx: ModelContext, dialect: Dialect) -> None:
     """Send `ctx`'s model one short request in `dialect`; RouteRejected if the endpoint refuses
     it, or still fails transiently (429, 5xx) after a retry or two, or PROBE_TIMEOUT passes."""
-    message = [{"role": "user", "content": "Reply with OK."}]
-    body = {"input": message} if dialect.name == "responses" else {"messages": message}
+    if dialect.name == "gemini_generate_content":
+        body: dict = {
+            "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]
+        }
+    elif dialect.name == "gemini_interactions":
+        body = {"input": "Reply with OK.", "store": False}
+    elif dialect.name == "responses":
+        body = {"input": [{"role": "user", "content": "Reply with OK."}]}
+    else:
+        body = {"messages": [{"role": "user", "content": "Reply with OK."}]}
     sampling = SamplingConfig(max_tokens=PROBE_TOKENS)
     request = dialect.apply_overrides(body, ctx.model, sampling)
     client = resolve_client(ctx.client)

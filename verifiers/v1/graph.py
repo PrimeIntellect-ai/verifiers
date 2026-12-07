@@ -198,11 +198,12 @@ class MessageNode(BaseModel):
     loss_weights: dict[str, FloatStream] | None = None
     """Named loss-weight streams aligned to `token_ids`, consumer-stamped."""
     routed_experts: SkipJsonSchema[np.ndarray | None] = None
-    """This node's slice of the MoE expert-routing array — uint8 `[len(token_ids), layers,
-    top_k]`, the expert ids inference selected for exactly this node's tokens. Attributed from
+    """This node's slice of the MoE expert-routing array (`[len(token_ids), layers,
+    top_k]`), the expert ids inference selected for exactly this node's tokens. Attributed from
     the turn's `generate` payload by `_attribute_routed_experts`; `Branch.routed_experts`
     concatenates these along the path into the trainer's router-replay input. Rides the wire as
-    a raw-bytes `__nd__` dict; kept off disk by the dump-site `exclude` in prime-rl."""
+    a raw-bytes `__nd__` dict; kept off disk (`trace_store.RECORD_EXCLUDE`, and prime-rl's own
+    dump-site `exclude`)."""
     sampler_support: SkipJsonSchema[SamplerSupport | None] = None
     """The sampler's support for this node's sampled tokens, one row each: the replayed
     sampling mask of truncated sampling or a head of the sampler's distribution. Assistant
@@ -912,6 +913,18 @@ def _project_prompt_attribution(
     return projected_spans, projected_is_content
 
 
+def _check_span_order(spans: list[tuple[int, int] | None] | None) -> None:
+    """Nodes chain each message's tokens after the previous message's. A template that
+    renders messages out of order needs the request in its order (`Client.order_request`)."""
+    end = 0
+    for span in spans or ():
+        if span is None:
+            continue
+        if span[0] < end:
+            raise ValueError("renderer message spans are not in prompt order")
+        end = span[1]
+
+
 def _commit_turn(turn: PendingTurn, response: Response) -> int:
     trace = turn.trace
     prompt = turn.prompt
@@ -976,6 +989,8 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_spans,
         renderer_is_content,
     )
+    _check_span_order(renderer_spans)
+    _check_span_order(spans)
     has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved

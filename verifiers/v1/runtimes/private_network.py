@@ -21,7 +21,8 @@ from verifiers.v1.runtimes import (
     RuntimeBackend,
     make_backend,
 )
-from verifiers.v1.runtimes.backends.prime import leased_client
+from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
+from verifiers.v1.runtimes.base import register
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
@@ -79,6 +80,7 @@ async def private_network(
     *,
     interconnect: bool = False,
     networks: Mapping[str, list[str]] | None = None,
+    own_workspace: Callable[[], Awaitable[object]] | None = None,
 ) -> AsyncIterator[dict[str, RuntimeBackend]]:
     """Boot the workspace's VM and one VM per member together, each joining a LAN
     network of the rollout's own as it boots."""
@@ -137,14 +139,7 @@ async def private_network(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        async def provision(name: str, config: PrimeConfig) -> None:
-            backend = make_backend(config, f"{workspace.name}-{tags[name]}")
-            assert isinstance(backend, PrimeBackend)
-            backend.lan = (network.id, memberships[name])
-            # Pushed before `start()`: a failed start may already hold a paid sandbox.
-            stack.push_async_callback(backend.stop)
-            await backend.start()  # running, and joined to the network
-            backends[name] = backend
+        def register_keepalive(backend: PrimeBackend, config: PrimeConfig) -> None:
             # LAN traffic is not activity to the platform, and a server's VM sees no
             # commands of its own: keep it inside its idle timeout until it is released.
             if config.idle_timeout is not None:
@@ -153,14 +148,51 @@ async def private_network(
                     stop, asyncio.create_task(_keepalive(backend.bind(), every))
                 )
 
+        def make_member(name: str, config: PrimeConfig) -> PrimeBackend:
+            backend = make_backend(config, f"{workspace.name}-{tags[name]}")
+            assert isinstance(backend, PrimeBackend)
+            backend.lan = (network.id, memberships[name])
+            register(backend)
+            # Pushed before `start()`: a failed start may already hold a paid sandbox.
+            stack.push_async_callback(backend.stop)
+            return backend
+
         workspace.lan = (network.id, memberships["main"])
-        try:
-            async with asyncio.TaskGroup() as group:
-                group.create_task(start_workspace())
-                for name, config in members.items():
-                    group.create_task(provision(name, config))
-        except ExceptionGroup as failed:
-            raise failed.exceptions[0]  # one VM's failure, typed for retries
+        member_backends = {
+            name: make_member(name, config) for name, config in members.items()
+        }
+        all_backends = [workspace, *member_backends.values()]
+        if _can_gang(all_backends):
+            if own_workspace is not None:
+                await own_workspace()
+            member_names = {id(b): name for name, b in member_backends.items()}
+
+            def on_ready(backend: PrimeBackend) -> None:
+                name = member_names.get(id(backend))
+                if name is not None:
+                    backends[name] = backend
+                    register_keepalive(backend, members[name])
+
+            await PrimeBackend.start_gang(all_backends, on_ready=on_ready)
+        else:
+            if len(all_backends) > 1:
+                logger.debug(
+                    "Skipping Prime gang scheduling for %d VMs (outside gang limits)",
+                    len(all_backends),
+                )
+
+            async def provision(name: str, backend: PrimeBackend) -> None:
+                await backend.start()  # running, and joined to the network
+                backends[name] = backend
+                register_keepalive(backend, members[name])
+
+            try:
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(start_workspace())
+                    for name, backend in member_backends.items():
+                        group.create_task(provision(name, backend))
+            except ExceptionGroup as failed:
+                raise failed.exceptions[0]  # one VM's failure, typed for retries
         logger.debug(
             "Joined LAN network %s from %s to %s",
             network.id,

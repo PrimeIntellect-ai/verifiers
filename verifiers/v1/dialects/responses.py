@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
+    OPENAI_REASONING_PREFIXES,
     Dialect,
     RawRequest,
     RequestFilter,
@@ -766,7 +767,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         name = model.rsplit("/", 1)[-1]
         reasoning_model = (
             authoritative
-            and name.startswith(("gpt-5", "o1", "o3", "o4"))
+            and name.startswith(OPENAI_REASONING_PREFIXES)
             and "-chat" not in name
             and ("/" not in model or model.startswith("openai/"))
         )

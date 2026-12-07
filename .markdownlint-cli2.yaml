@@ -17,29 +17,3 @@ overrides:
           - source
       MD041: false
     combine: merge
-  - filter:
-      - CLAUDE.md
-    config:
-      MD041: false
-    combine: merge
-  - filter:
-      - skills/brainstorm/SKILL.md
-    config:
-      MD007: false
-      MD029: false
-    combine: merge
-  - filter:
-      - verifiers/envs/experimental/composable/tasksets/swe/README.md
-    config:
-      MD033:
-        allowed_elements:
-          - a
-          - code
-          - strong
-          - table
-          - tbody
-          - td
-          - th
-          - thead
-          - tr
-    combine: merge
