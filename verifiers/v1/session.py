@@ -69,6 +69,10 @@ ToolResultKey = tuple[int | str, str]
 _CODEX_NESTED_ID = re.compile(
     r"exec-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
+_LEGACY_TERMINAL_STATUSES = frozenset(
+    {"Script completed", "Script failed", "Script terminated"}
+)
+_LEGACY_RUNNING_PREFIX = "Script running with cell ID "
 StopVerdict = tuple[str, dict[str, Any]]
 PendingRewrite = tuple[int | None, InterceptRecord]
 HookT = TypeVar("HookT", Request, Response, bool)
@@ -273,11 +277,14 @@ def same_arguments(call: ToolCall, arguments: object) -> bool:
         return call.arguments == arguments
 
 
-def _is_code_mode_wrapper(call: ToolCall) -> bool:
+def _is_code_mode_wrapper(call: ToolCall, name: str | None = None) -> bool:
     """Codex treats omitted, empty and explicit functions namespaces as its default."""
-    return call.namespace in (None, "", "functions") and (
-        (call.type == "custom" and call.name == "exec")
-        or (call.type == "function" and call.name == "wait")
+    if call.namespace not in (None, "", "functions") or (
+        name is not None and call.name != name
+    ):
+        return False
+    return (call.type == "custom" and call.name == "exec") or (
+        call.type == "function" and call.name == "wait"
     )
 
 
@@ -685,7 +692,7 @@ class RolloutSession:
     def _observe_legacy_cells(
         self, request: Request, known_path: Sequence[int]
     ) -> None:
-        """A yielded exec can issue hooks until exec or a later wait reports completion."""
+        """Track yielded legacy exec cells until exec or a later wait finishes them."""
         for pos, (node, call_id) in self.tool_result_keys(
             request, "responses", known_path
         ).items():
@@ -695,57 +702,131 @@ class RolloutSession:
             assert isinstance(message, ToolMessage)
             status = content_text(message.content).partition("\n")[0]
             key = (node, call_id)
-            terminal = status in {
-                "Script completed",
-                "Script failed",
-                "Script terminated",
-            }
+            terminal = status in _LEGACY_TERMINAL_STATUSES
             if key in self.open_legacy_execs:
-                if terminal or (
-                    key in self.gated_tools and self.tool_decisions.get(key) is not None
-                ):
+                blocked = self.tool_decisions.get(key) is not None
+                if terminal or (blocked and key in self.gated_tools):
                     del self.open_legacy_execs[key]
-                elif self.tool_decisions.get(key) is not None:
+                elif blocked:
                     raise HarnessError(
                         f"Cannot confirm completion of blocked legacy exec {call_id!r}"
                     )
-                elif status.startswith("Script running with cell ID "):
+                elif status.startswith(_LEGACY_RUNNING_PREFIX):
                     self.open_legacy_execs[key] = status.removeprefix(
-                        "Script running with cell ID "
+                        _LEGACY_RUNNING_PREFIX
                     )
-            elif terminal:
-                assistant = self.trace.nodes[node].message
-                assert isinstance(assistant, AssistantMessage)
-                wait = next(
-                    (
-                        c
-                        for c in assistant.tool_calls or []
-                        if c.id == call_id
-                        and c.name == "wait"
-                        and _is_code_mode_wrapper(c)
-                    ),
-                    None,
+                continue
+            if not terminal:
+                continue
+            assistant = self.trace.nodes[node].message
+            assert isinstance(assistant, AssistantMessage)
+            wait = next(
+                (
+                    c
+                    for c in assistant.tool_calls or []
+                    if c.id == call_id and _is_code_mode_wrapper(c, "wait")
+                ),
+                None,
+            )
+            if wait is None:
+                continue
+            try:
+                args = json.loads(wait.arguments)
+            except ValueError:
+                continue
+            cell = args.get("cell_id") if isinstance(args, dict) else None
+            if not isinstance(cell, str):
+                continue
+            thread_id = self.codex_threads.get(node)
+            ancestors = (
+                set() if thread_id else set(graph.path_node_ids(self.trace, node))
+            )
+            for origin, active in list(self.open_legacy_execs.items()):
+                same_thread = (
+                    self.codex_threads.get(origin[0]) == thread_id
+                    if thread_id
+                    else origin[0] in ancestors
                 )
-                if wait is None:
-                    continue
-                try:
-                    arguments = json.loads(wait.arguments)
-                except ValueError:
-                    continue
-                cell = arguments.get("cell_id") if isinstance(arguments, dict) else None
-                if isinstance(cell, str):
-                    thread_id = self.codex_threads.get(node)
-                    for origin, active in list(self.open_legacy_execs.items()):
-                        if (
-                            active == cell
-                            and origin[0] < node
-                            and (
-                                self.codex_threads.get(origin[0]) == thread_id
-                                if thread_id
-                                else origin[0] in graph.path_node_ids(self.trace, node)
-                            )
-                        ):
-                            del self.open_legacy_execs[origin]
+                if active == cell and origin[0] < node and same_thread:
+                    del self.open_legacy_execs[origin]
+
+    def _legacy_nested_candidates(
+        self,
+        leaves: list[tuple[int, AssistantMessage]],
+        codex_thread_id: str | None,
+    ) -> list[tuple[int, AssistantMessage]]:
+        """Include yielded legacy cells that can still issue hooks on this thread."""
+        open_on_thread = [
+            key
+            for key in self.open_legacy_execs
+            if codex_thread_id is None
+            or self.codex_threads.get(key[0]) in (None, codex_thread_id)
+        ]
+        blocked = [
+            origin
+            for origin, call_id in open_on_thread
+            if (origin, call_id) not in self.gated_tools
+            and self.tool_decisions.get((origin, call_id)) is not None
+        ]
+        candidates = {
+            leaf: message
+            for leaf, message in leaves
+            if any(
+                not _is_code_mode_wrapper(call, "wait")
+                for call in message.tool_calls or []
+            )
+        }
+        if blocked:
+            origins = blocked
+        elif not candidates and open_on_thread:
+            # Wait-only turn with yielded allowed cells: keep the latest cell per thread
+            # so one thread resolves while distinct threads fail closed.
+            by_thread: dict[tuple[bool, str | int], int] = {}
+            for origin, _ in open_on_thread:
+                tid = self.codex_threads.get(origin)
+                bucket: tuple[bool, str | int] = (
+                    (True, tid)
+                    if tid is not None
+                    else (False, graph.path_node_ids(self.trace, origin)[0])
+                )
+                by_thread[bucket] = max(by_thread.get(bucket, -1), origin)
+            origins = list(by_thread.values())
+        else:
+            origins = []
+        for origin in origins:
+            parent = self.trace.nodes[origin].message
+            assert isinstance(parent, AssistantMessage)
+            candidates[origin] = parent
+        return list(candidates.items())
+
+    def _legacy_delegated_denial(
+        self,
+        spawn_node: int,
+        spawn_message: AssistantMessage,
+        tool_call_id: str,
+        name: str,
+    ) -> ToolMessage | None:
+        """Delegate a single blocked legacy exec's denial to its nested tool hook."""
+        proposed = spawn_message.tool_calls or []
+        if not (
+            self._legacy_codex_gate
+            and self.tool_dialects.get(spawn_node) == "responses"
+            and len(proposed) == 1
+            and _is_code_mode_wrapper(proposed[0], "exec")
+        ):
+            return None
+        key = (spawn_node, proposed[0].id)
+        blocked = self.tool_decisions.get(key)
+        if key in self.gated_tools or blocked is None:
+            return None
+        if key not in self.open_legacy_execs or not _CODEX_NESTED_ID.fullmatch(
+            tool_call_id
+        ):
+            raise HarnessError(
+                f"Cannot attribute tool gate {tool_call_id!r} to legacy exec {key[1]!r}"
+            )
+        self.delegated_denials.add(key)
+        return blocked.model_copy(update={"tool_call_id": tool_call_id, "name": name})
 
     def pin_tool_results(
         self,
@@ -1200,7 +1281,7 @@ class RolloutSession:
             self.tool_decisions[key] = verdict
         if self._legacy_codex_gate and dialect == "responses":
             for call in assistant.tool_calls:
-                if call.name == "exec" and _is_code_mode_wrapper(call):
+                if _is_code_mode_wrapper(call, "exec"):
                     self.open_legacy_execs[node, call.id] = None
         return None
 
@@ -1227,8 +1308,7 @@ class RolloutSession:
         known_codex_thread = bool(
             self.codex_version
             and codex_thread_id
-            and self.codex_threads
-            and any(tid == codex_thread_id for tid in self.codex_threads.values())
+            and codex_thread_id in self.codex_threads.values()
         )
         if known_codex_thread:
             leaves = [
@@ -1294,108 +1374,51 @@ class RolloutSession:
                     (leaf, message) for leaf, message in leaves if message.tool_calls
                 ]
             if self._legacy_codex_gate and self.open_legacy_execs:
-                # Include cells that yielded on an earlier turn in this native thread.
-                # When multiple allowed cells overlap on one thread, hooks still run on
-                # the thread's latest active turn; a blocked wrapper never overlaps an
-                # open exec on the same thread (enforced at `gate_tool_calls`).
-                open_on_thread = [
-                    (origin, call_id)
-                    for origin, call_id in self.open_legacy_execs
-                    if not codex_thread_id
-                    or not known_codex_thread
-                    or self.codex_threads.get(origin) in (None, codex_thread_id)
-                ]
-                blocked_open = [
-                    origin
-                    for origin, call_id in open_on_thread
-                    if (origin, call_id) not in self.gated_tools
-                    and self.tool_decisions.get((origin, call_id)) is not None
-                ]
-                candidates = {
-                    leaf: message
-                    for leaf, message in leaves
-                    if any(
-                        call.name != "wait" or not _is_code_mode_wrapper(call)
-                        for call in message.tool_calls or []
-                    )
-                }
-                if blocked_open:
-                    for origin in blocked_open:
-                        parent = self.trace.nodes[origin].message
-                        assert isinstance(parent, AssistantMessage)
-                        candidates[origin] = parent
-                elif not candidates and open_on_thread:
-                    # Wait-only turn (or no active exec leaf) with yielded allowed cells:
-                    # attach the hook to the most recent open cell on this thread so
-                    # overlapping allowed cells still reach the request hooks.
-                    latest_origin = max(origin for origin, _ in open_on_thread)
-                    parent = self.trace.nodes[latest_origin].message
-                    assert isinstance(parent, AssistantMessage)
-                    candidates[latest_origin] = parent
-                leaves = list(candidates.items())
+                leaves = self._legacy_nested_candidates(
+                    leaves, codex_thread_id if known_codex_thread else None
+                )
             if len(leaves) != 1:
                 raise HarnessError(
                     f"Cannot identify the issuing turn for nested tool {tool_call_id!r}: {len(leaves)} candidate turns"
                 )
             spawn_node, spawn_message = leaves[0]
-            proposed = spawn_message.tool_calls or []
-            if (
-                self._legacy_codex_gate
-                and self.tool_dialects.get(spawn_node) == "responses"
-                and len(proposed) == 1
-                and proposed[0].name == "exec"
-                and _is_code_mode_wrapper(proposed[0])
-            ):
-                key = (spawn_node, proposed[0].id)
-                if (
-                    key not in self.gated_tools
-                    and (blocked := self.tool_decisions.get(key)) is not None
-                ):
-                    if (
-                        key not in self.open_legacy_execs
-                        or not _CODEX_NESTED_ID.fullmatch(tool_call_id)
-                    ):
-                        raise HarnessError(
-                            f"Cannot attribute tool gate {tool_call_id!r} to legacy exec {key[1]!r}"
-                        )
-                    self.delegated_denials.add(key)
-                    return {
-                        "action": "deny",
-                        "message": blocked.model_copy(
-                            update={"tool_call_id": tool_call_id, "name": name}
-                        ).model_dump(exclude_none=True),
-                    }
-            known_path = graph.path_node_ids(self.trace, spawn_node)
-            *branch, assistant = [self.trace.nodes[i].message for i in known_path]
-            assert isinstance(assistant, AssistantMessage)
-            args = arguments if isinstance(arguments, str) else json.dumps(arguments)
-            call = ToolCall(id=tool_call_id, name=name, arguments=args)
-            assistant = assistant.model_copy(
-                update={"tool_calls": [*(assistant.tool_calls or []), call]}
+            verdict = self._legacy_delegated_denial(
+                spawn_node, spawn_message, tool_call_id, name
             )
-            probe = ToolMessage(tool_call_id=call.id, content="", name=name)
-            request, pending, stopped = await self.rewrite_request(
-                Request(
-                    messages=[*branch, assistant, probe],
-                    tools=self.trace.nodes[known_path[0]].tools or None,
-                ),
-                dialect=self.tool_dialects.get(spawn_node),
-                known_path=known_path[:-1],
-                node=spawn_node,
-            )
-            records = [rec for _, rec in pending]
-            self.trace.request_rewrites.extend(records)
-            if stopped is not None:
-                stop_name, stop_info = stopped
-                self.trace.stop(stop_name, info=stop_info)
-                self.trace.notify()
-                return {"action": "stop", "reason": stop_name}
-            if records:
-                self.trace.notify()
-            verdict = request.messages[-1]
-            assert isinstance(verdict, ToolMessage)
-            if verdict == probe:
-                verdict = None
+            if verdict is None:
+                known_path = graph.path_node_ids(self.trace, spawn_node)
+                *branch, assistant = [self.trace.nodes[i].message for i in known_path]
+                assert isinstance(assistant, AssistantMessage)
+                args = (
+                    arguments if isinstance(arguments, str) else json.dumps(arguments)
+                )
+                call = ToolCall(id=tool_call_id, name=name, arguments=args)
+                assistant = assistant.model_copy(
+                    update={"tool_calls": [*(assistant.tool_calls or []), call]}
+                )
+                probe = ToolMessage(tool_call_id=call.id, content="", name=name)
+                request, pending, stopped = await self.rewrite_request(
+                    Request(
+                        messages=[*branch, assistant, probe],
+                        tools=self.trace.nodes[known_path[0]].tools or None,
+                    ),
+                    dialect=self.tool_dialects.get(spawn_node),
+                    known_path=known_path[:-1],
+                    node=spawn_node,
+                )
+                records = [rec for _, rec in pending]
+                self.trace.request_rewrites.extend(records)
+                if stopped is not None:
+                    stop_name, stop_info = stopped
+                    self.trace.stop(stop_name, info=stop_info)
+                    self.trace.notify()
+                    return {"action": "stop", "reason": stop_name}
+                if records:
+                    self.trace.notify()
+                verdict = request.messages[-1]
+                assert isinstance(verdict, ToolMessage)
+                if verdict == probe:
+                    verdict = None
         if verdict is None:
             return {"action": "allow"}
         return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}

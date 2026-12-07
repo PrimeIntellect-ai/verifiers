@@ -211,9 +211,16 @@ def code_mode_session(version):
 
 
 async def propose_tools(
-    session, calls, *, label="go", dialect="responses", thread=None
+    session,
+    calls,
+    *,
+    label="go",
+    messages=None,
+    dialect="responses",
+    thread=None,
+    result="Script completed\nWall time 0.1 seconds\nOutput:\n",
 ):
-    prompt = [vf.UserMessage(content=label)]
+    prompt = [vf.UserMessage(content=label)] if messages is None else list(messages)
     assistant = AssistantMessage(tool_calls=calls)
     turn = graph.prepare_turn(session.trace, prompt, dialect=dialect)
     node = turn.commit(
@@ -226,13 +233,14 @@ async def propose_tools(
         messages=[
             *prompt,
             assistant,
-            vf.ToolMessage(
-                tool_call_id=calls[0].id,
-                content="Script completed\nWall time 0.1 seconds\nOutput:\n",
-            ),
+            vf.ToolMessage(tool_call_id=calls[0].id, content=result),
         ]
     )
     return stopped, receipt
+
+
+def running_result(cell_id: str) -> str:
+    return f"Script running with cell ID {cell_id}\nWall time 0.1 seconds\nOutput:\n"
 
 
 @pytest.mark.parametrize("namespace", [None, "", "functions"])
@@ -300,11 +308,8 @@ async def test_legacy_yielded_exec_keeps_its_thread_until_wait_finishes():
         id="first", name="exec", type="custom", arguments="text('ok')"
     )
     blocked = allowed.model_copy(update={"id": "blocked"})
-    _, receipt = await propose_tools(session, [allowed], thread="root")
-    receipt.messages[
-        -1
-    ].content = (
-        "Script running with cell ID first-cell\nWall time 0.1 seconds\nOutput:\n"
+    _, receipt = await propose_tools(
+        session, [allowed], thread="root", result=running_result("first-cell")
     )
     await session.rewrite_request(receipt, dialect="responses")
     stopped, _ = await propose_tools(session, [blocked], label="overlap", thread="root")
@@ -327,82 +332,75 @@ async def test_overlapping_allowed_legacy_execs_still_gate_nested_calls():
     session = code_mode_session("0.172.0")
     first = vf.ToolCall(id="first", name="exec", type="custom", arguments="text('1')")
     second = vf.ToolCall(id="second", name="exec", type="custom", arguments="text('2')")
-    prompt1 = [vf.UserMessage(content="start first")]
-    turn1 = graph.prepare_turn(session.trace, prompt1, dialect="responses")
-    node1 = turn1.commit(
-        vf.Response(
-            id="",
-            created=0,
-            model="test",
-            message=AssistantMessage(tool_calls=[first]),
-            finish_reason="stop",
-        )
+    stopped, yield1 = await propose_tools(
+        session,
+        [first],
+        label="start first",
+        thread="root",
+        result=running_result("cell-1"),
     )
-    assert (
-        await session.gate_tool_calls(node1, "responses", codex_thread_id="root")
-        is None
-    )
-    yield1 = vf.Request(
-        messages=[
-            *prompt1,
-            AssistantMessage(tool_calls=[first]),
-            vf.ToolMessage(
-                tool_call_id="first",
-                content="Script running with cell ID cell-1\nWall time 0.1 seconds\nOutput:\n",
-            ),
-        ]
-    )
+    assert stopped is None
     await session.rewrite_request(yield1, dialect="responses")
 
-    turn2 = graph.prepare_turn(session.trace, yield1.messages, dialect="responses")
-    node2 = turn2.commit(
-        vf.Response(
-            id="",
-            created=0,
-            model="test",
-            message=AssistantMessage(tool_calls=[second]),
-            finish_reason="stop",
-        )
+    stopped, yield2 = await propose_tools(
+        session,
+        [second],
+        messages=yield1.messages,
+        thread="root",
+        result=running_result("cell-2"),
     )
-    assert (
-        await session.gate_tool_calls(node2, "responses", codex_thread_id="root")
-        is None
-    )
+    assert stopped is None
     # Nested hook while second allowed exec runs alongside first yielded cell.
     assert (
         await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
     )["action"] == "allow"
 
     # Both cells yielded and the model polls with wait: hooks still reach the policy.
-    yield2 = vf.Request(
-        messages=[
-            *yield1.messages,
-            AssistantMessage(tool_calls=[second]),
-            vf.ToolMessage(
-                tool_call_id="second",
-                content="Script running with cell ID cell-2\nWall time 0.1 seconds\nOutput:\n",
-            ),
-        ]
-    )
     await session.rewrite_request(yield2, dialect="responses")
     wait = vf.ToolCall(id="poll", name="wait", arguments='{"cell_id":"cell-1"}')
-    turn3 = graph.prepare_turn(session.trace, yield2.messages, dialect="responses")
-    node3 = turn3.commit(
-        vf.Response(
-            id="",
-            created=0,
-            model="test",
-            message=AssistantMessage(tool_calls=[wait]),
-            finish_reason="stop",
-        )
+    stopped, _ = await propose_tools(
+        session, [wait], messages=yield2.messages, thread="root"
     )
-    assert (
-        await session.gate_tool_calls(node3, "responses", codex_thread_id="root")
-        is None
-    )
+    assert stopped is None
     assert (
         await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
     )["action"] == "allow"
+
+
+async def test_unknown_hook_thread_fails_closed_across_threads_on_wait_turns():
+    session = code_mode_session("0.172.0")
+    for thread, call_id, cell_id in (
+        ("thread-a", "exec-a", "cell-a"),
+        ("thread-b", "exec-b", "cell-b"),
+    ):
+        call = vf.ToolCall(
+            id=call_id, name="exec", type="custom", arguments=f"text('{thread}')"
+        )
+        stopped, yielded = await propose_tools(
+            session, [call], label=thread, thread=thread, result=running_result(cell_id)
+        )
+        assert stopped is None
+        await session.rewrite_request(yielded, dialect="responses")
+        wait = vf.ToolCall(
+            id=f"wait-{call_id}", name="wait", arguments=f'{{"cell_id":"{cell_id}"}}'
+        )
+        stopped, _ = await propose_tools(
+            session, [wait], messages=yielded.messages, thread=thread
+        )
+        assert stopped is None
+
+    # Known thread ID still resolves to its own yielded cell.
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="thread-a"
+        )
+    )["action"] == "allow"
+    # Unknown or omitted thread ID must not pick another thread's yielded cell.
+    for thread in ("unseen-session-id", None):
+        with pytest.raises(HarnessError, match="issuing turn"):
+            await session.decide_tool(
+                f"exec-{uuid4()}", "Bash", {}, codex_thread_id=thread
+            )
 
 
 async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
@@ -428,13 +426,10 @@ async def test_legacy_nested_denial_cannot_acknowledge_a_still_running_script():
     blocked = vf.ToolCall(
         id="blocked", name="exec", type="custom", arguments="text('hi')"
     )
-    _, receipt = await propose_tools(session, [blocked])
+    _, receipt = await propose_tools(session, [blocked], result=running_result("busy"))
     assert (await session.decide_tool(f"exec-{uuid4()}", "Bash", {}))[
         "action"
     ] == "deny"
-    receipt.messages[
-        -1
-    ].content = "Script running with cell ID busy\nWall time 0.1 seconds\nOutput:\n"
     with pytest.raises(HarnessError, match="completion"):
         await session.rewrite_request(receipt, dialect="responses")
 
