@@ -738,13 +738,12 @@ class RolloutSession:
             if not isinstance(cell, str):
                 continue
             thread_id = self.codex_threads.get(node)
-            ancestors = (
-                set() if thread_id else set(graph.path_node_ids(self.trace, node))
-            )
+            ancestors = set(graph.path_node_ids(self.trace, node))
             for origin, active in list(self.open_legacy_execs.items()):
+                origin_thread = self.codex_threads.get(origin[0])
                 same_thread = (
-                    self.codex_threads.get(origin[0]) == thread_id
-                    if thread_id
+                    origin_thread == thread_id
+                    if thread_id and origin_thread
                     else origin[0] in ancestors
                 )
                 if active == cell and origin[0] < node and same_thread:
@@ -786,20 +785,23 @@ class RolloutSession:
             origins = blocked
         elif not candidates and open_on_thread:
             # Wait-only turn with yielded allowed cells: collapse overlapping cells only
-            # when they belong to the same known thread or share a direct ancestry path,
-            # so independent branches without thread IDs still fail closed.
+            # when they share the same known thread or one is an ancestor of a kept cell,
+            # so independent branches or threads still fail closed.
             by_thread: dict[str, int] = {}
             threadless: list[int] = []
-            ancestors: set[int] = set()
             for origin, _ in open_on_thread:
-                ancestors.update(graph.path_node_ids(self.trace, origin)[:-1])
                 if (tid := self.codex_threads.get(origin)) is not None:
                     by_thread[tid] = max(by_thread.get(tid, -1), origin)
                 else:
                     threadless.append(origin)
+            kept_ancestors = {
+                anc
+                for origin in (*by_thread.values(), *threadless)
+                for anc in graph.path_node_ids(self.trace, origin)[:-1]
+            }
             origins = [
                 *by_thread.values(),
-                *(origin for origin in threadless if origin not in ancestors),
+                *(origin for origin in threadless if origin not in kept_ancestors),
             ]
         else:
             origins = []

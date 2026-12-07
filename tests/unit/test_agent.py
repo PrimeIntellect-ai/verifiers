@@ -462,7 +462,7 @@ async def test_threadless_branched_cells_fail_closed_on_wait_turns():
     late_wait = vf.ToolCall(
         id="wait-late", name="wait", arguments='{"cell_id":"cell-late"}'
     )
-    stopped, _ = await propose_tools(
+    stopped, finished = await propose_tools(
         session, [late_wait], messages=late_yield.messages, thread="late-thread"
     )
     assert stopped is None
@@ -471,6 +471,9 @@ async def test_threadless_branched_cells_fail_closed_on_wait_turns():
             f"exec-{uuid4()}", "Bash", {}, codex_thread_id="late-thread"
         )
     )["action"] == "allow"
+    # Completing the tagged wait retires the earlier threadless exec on that branch.
+    await session.rewrite_request(finished, dialect="responses")
+    assert all(call_id != "exec-late" for _, call_id in session.open_legacy_execs)
 
 
 async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
