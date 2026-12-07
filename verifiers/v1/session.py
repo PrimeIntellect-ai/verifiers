@@ -760,7 +760,7 @@ class RolloutSession:
             key
             for key in self.open_legacy_execs
             if codex_thread_id is None
-            or self.codex_threads.get(key[0]) in (None, codex_thread_id)
+            or self.codex_threads.get(key[0]) == codex_thread_id
         ]
         blocked = [
             origin
@@ -779,18 +779,24 @@ class RolloutSession:
         if blocked:
             origins = blocked
         elif not candidates and open_on_thread:
-            # Wait-only turn with yielded allowed cells: keep the latest cell per thread
-            # so one thread resolves while distinct threads fail closed.
-            by_thread: dict[tuple[bool, str | int], int] = {}
+            # Wait-only turn with yielded allowed cells: collapse overlapping cells only
+            # when they belong to the same known thread or share a direct ancestry path,
+            # so independent branches without thread IDs still fail closed.
+            by_thread: dict[str, int] = {}
+            threadless: list[int] = []
             for origin, _ in open_on_thread:
                 tid = self.codex_threads.get(origin)
-                bucket: tuple[bool, str | int] = (
-                    (True, tid)
-                    if tid is not None
-                    else (False, graph.path_node_ids(self.trace, origin)[0])
-                )
-                by_thread[bucket] = max(by_thread.get(bucket, -1), origin)
-            origins = list(by_thread.values())
+                if tid is not None:
+                    by_thread[tid] = max(by_thread.get(tid, -1), origin)
+                else:
+                    threadless.append(origin)
+            ancestors: set[int] = set()
+            for origin in threadless:
+                ancestors.update(graph.path_node_ids(self.trace, origin)[:-1])
+            origins = [
+                *by_thread.values(),
+                *(origin for origin in threadless if origin not in ancestors),
+            ]
         else:
             origins = []
         for origin in origins:

@@ -403,6 +403,53 @@ async def test_unknown_hook_thread_fails_closed_across_threads_on_wait_turns():
             )
 
 
+async def test_threadless_branched_cells_fail_closed_on_wait_turns():
+    session = code_mode_session("0.172.0")
+    shared_root = [vf.UserMessage(content="shared root")]
+    for call_id, cell_id in (("exec-1", "cell-1"), ("exec-2", "cell-2")):
+        call = vf.ToolCall(
+            id=call_id, name="exec", type="custom", arguments=f"text('{call_id}')"
+        )
+        stopped, yielded = await propose_tools(
+            session, [call], messages=shared_root, result=running_result(cell_id)
+        )
+        assert stopped is None
+        await session.rewrite_request(yielded, dialect="responses")
+        wait = vf.ToolCall(
+            id=f"wait-{call_id}", name="wait", arguments=f'{{"cell_id":"{cell_id}"}}'
+        )
+        stopped, _ = await propose_tools(session, [wait], messages=yielded.messages)
+        assert stopped is None
+    with pytest.raises(HarnessError, match="issuing turn"):
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {})
+
+    # A known thread still resolves cleanly even when threadless cells exist elsewhere.
+    tagged_call = vf.ToolCall(
+        id="exec-tagged", name="exec", type="custom", arguments="text('tagged')"
+    )
+    stopped, tagged_yield = await propose_tools(
+        session,
+        [tagged_call],
+        label="tagged",
+        thread="known-thread",
+        result=running_result("cell-tagged"),
+    )
+    assert stopped is None
+    await session.rewrite_request(tagged_yield, dialect="responses")
+    tagged_wait = vf.ToolCall(
+        id="wait-tagged", name="wait", arguments='{"cell_id":"cell-tagged"}'
+    )
+    stopped, _ = await propose_tools(
+        session, [tagged_wait], messages=tagged_yield.messages, thread="known-thread"
+    )
+    assert stopped is None
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="known-thread"
+        )
+    )["action"] == "allow"
+
+
 async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
     session = code_mode_session("0.172.0")
     call = vf.ToolCall(
