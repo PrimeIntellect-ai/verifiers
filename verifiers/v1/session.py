@@ -756,11 +756,17 @@ class RolloutSession:
         codex_thread_id: str | None,
     ) -> list[tuple[int, AssistantMessage]]:
         """Include yielded legacy cells that can still issue hooks on this thread."""
+        leaf_ancestors = (
+            {anc for leaf, _ in leaves for anc in graph.path_node_ids(self.trace, leaf)}
+            if codex_thread_id is not None
+            else set()
+        )
         open_on_thread = [
             key
             for key in self.open_legacy_execs
             if codex_thread_id is None
             or self.codex_threads.get(key[0]) == codex_thread_id
+            or (self.codex_threads.get(key[0]) is None and key[0] in leaf_ancestors)
         ]
         blocked = [
             origin
@@ -784,15 +790,13 @@ class RolloutSession:
             # so independent branches without thread IDs still fail closed.
             by_thread: dict[str, int] = {}
             threadless: list[int] = []
+            ancestors: set[int] = set()
             for origin, _ in open_on_thread:
-                tid = self.codex_threads.get(origin)
-                if tid is not None:
+                ancestors.update(graph.path_node_ids(self.trace, origin)[:-1])
+                if (tid := self.codex_threads.get(origin)) is not None:
                     by_thread[tid] = max(by_thread.get(tid, -1), origin)
                 else:
                     threadless.append(origin)
-            ancestors: set[int] = set()
-            for origin in threadless:
-                ancestors.update(graph.path_node_ids(self.trace, origin)[:-1])
             origins = [
                 *by_thread.values(),
                 *(origin for origin in threadless if origin not in ancestors),

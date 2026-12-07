@@ -449,6 +449,29 @@ async def test_threadless_branched_cells_fail_closed_on_wait_turns():
         )
     )["action"] == "allow"
 
+    # A threadless yielded exec followed by a tagged wait on the same branch resolves
+    # when the hook sends that branch's thread ID.
+    late_exec = vf.ToolCall(
+        id="exec-late", name="exec", type="custom", arguments="text('late')"
+    )
+    stopped, late_yield = await propose_tools(
+        session, [late_exec], label="late", result=running_result("cell-late")
+    )
+    assert stopped is None
+    await session.rewrite_request(late_yield, dialect="responses")
+    late_wait = vf.ToolCall(
+        id="wait-late", name="wait", arguments='{"cell_id":"cell-late"}'
+    )
+    stopped, _ = await propose_tools(
+        session, [late_wait], messages=late_yield.messages, thread="late-thread"
+    )
+    assert stopped is None
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="late-thread"
+        )
+    )["action"] == "allow"
+
 
 async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
     session = code_mode_session("0.172.0")
