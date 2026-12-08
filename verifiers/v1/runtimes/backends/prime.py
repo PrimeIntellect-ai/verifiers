@@ -1053,7 +1053,18 @@ class PrimeBackend(RuntimeBackend):
                     await self._client.resume(self.info.id)
                 else:
                     assert network_checkpoint is not None
-                    await self._client.resume_lan_network(network, network_checkpoint)
+                    try:
+                        await self._client.resume_lan_network(
+                            network, network_checkpoint
+                        )
+                    except Exception:  # noqa: BLE001 - fall back to per-VM resume when network checkpoint failed
+                        # A failed network checkpoint (e.g. one peer stopped before
+                        # queueing) can leave the other members PAUSED while rejecting
+                        # `resume_lan_network`; fall back to resuming each paused VM
+                        # individually so no member is stranded in PAUSED.
+                        await asyncio.gather(
+                            *(self._client.resume(member.info.id) for member in paused)
+                        )
                 await asyncio.gather(
                     *(
                         self._client.wait_for_resume(

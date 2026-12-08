@@ -1160,7 +1160,10 @@ class Rollout:
         """Reattach every detached component stream after a snapshot; abort on persistent failure."""
         if quiesced_remote and self._remote_session is not None:
             resume_error: BaseException | None = None
-            total_attempts = 1 + len(REATTACH_BACKOFFS)
+            # After a VM pause/resume, the platform's gateway can briefly return
+            # `The sandbox is paused` for a few seconds even after status reports RUNNING.
+            resume_backoffs = (*REATTACH_BACKOFFS, 1.0, 2.0, 4.0)
+            total_attempts = 1 + len(resume_backoffs)
             for attempt in range(total_attempts):
                 try:
                     await run_shielded(self._remote_session.resume())
@@ -1168,8 +1171,8 @@ class Rollout:
                     break
                 except Exception as error:  # noqa: BLE001
                     resume_error = error
-                    if attempt < len(REATTACH_BACKOFFS) and not self._closed:
-                        await run_shielded(asyncio.sleep(REATTACH_BACKOFFS[attempt]))
+                    if attempt < len(resume_backoffs) and not self._closed:
+                        await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
             if resume_error is not None and not self._closed:
                 abort_error = SandboxError(
                     f"failed to resume harness session after snapshot: {resume_error}"
