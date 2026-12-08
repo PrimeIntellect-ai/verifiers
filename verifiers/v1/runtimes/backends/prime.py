@@ -1029,19 +1029,54 @@ class PrimeBackend(RuntimeBackend):
                             Snapshot(id=m.checkpoint_id) for m in latest[0].members
                         )
                     # The members of a pending pause may still freeze: resume after.
-                    while (
-                        await self._client.get_lan_network_checkpoint(
-                            network, network_checkpoint
-                        )
-                    ).status == "PENDING":
+                    # A FAILED network checkpoint can still have another member in
+                    # PENDING whose pause lands seconds later, and even a FROZEN
+                    # member's sandbox status can briefly lag as RUNNING before
+                    # flipping to PAUSED.
+                    cp = await self._client.get_lan_network_checkpoint(
+                        network, network_checkpoint
+                    )
+                    while cp.status == "PENDING" or any(
+                        getattr(m, "state", None) == "PENDING" for m in cp.members
+                    ):
                         if time.monotonic() > deadline:
                             raise SandboxError(f"network {network} did not pause")
                         await asyncio.sleep(1)
-                # An earlier request may have taken effect after it was given up on.
-                # A member that died or is gone is left as it is.
-                statuses = await self._statuses(members)
-                if "UNKNOWN" in statuses:
-                    raise SandboxError("a member's status lookup failed")
+                        cp = await self._client.get_lan_network_checkpoint(
+                            network, network_checkpoint
+                        )
+                    # Wait for any member whose checkpoint froze/became durable to
+                    # finish transitioning out of RUNNING in the sandbox status API
+                    # before deciding which members need resuming.
+                    frozen_ids = {
+                        m.sandbox_id
+                        for m in cp.members
+                        if getattr(m, "state", None) in ("FROZEN", "DURABLE")
+                    }
+                    if frozen_ids:
+                        status_deadline = min(deadline, time.monotonic() + 10.0)
+                        while True:
+                            statuses = await self._statuses(members)
+                            if "UNKNOWN" in statuses:
+                                raise SandboxError("a member's status lookup failed")
+                            lagging = [
+                                member
+                                for member, status in zip(members, statuses)
+                                if member.info.id in frozen_ids and status == "RUNNING"
+                            ]
+                            if not lagging or time.monotonic() >= status_deadline:
+                                break
+                            await asyncio.sleep(0.5)
+                    else:
+                        statuses = await self._statuses(members)
+                        if "UNKNOWN" in statuses:
+                            raise SandboxError("a member's status lookup failed")
+                else:
+                    # An earlier request may have taken effect after it was given up on.
+                    # A member that died or is gone is left as it is.
+                    statuses = await self._statuses(members)
+                    if "UNKNOWN" in statuses:
+                        raise SandboxError("a member's status lookup failed")
                 paused = [
                     member
                     for member, status in zip(members, statuses)
@@ -1088,6 +1123,14 @@ class PrimeBackend(RuntimeBackend):
                 )
             await asyncio.sleep(delay)
             delay = min(delay * 2, 15)
+
+    async def ensure_running(self) -> None:
+        """Resume this VM if Prime still reports it as PAUSED (e.g. after a failed
+        network pause whose member pause landed asynchronously)."""
+        if self._client is None or self.info.id is None:
+            return
+        if (await self._statuses([self]))[0] not in _NOT_PAUSED:
+            await self._resume([], None)
 
     def _stopped_by_snapshot(self, error: Exception) -> bool:
         """Whether a call failed because a memory snapshot had stopped the box: the

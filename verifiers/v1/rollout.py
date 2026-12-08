@@ -1161,7 +1161,8 @@ class Rollout:
         if quiesced_remote and self._remote_session is not None:
             resume_error: BaseException | None = None
             # After a VM pause/resume, the platform's gateway can briefly return
-            # `The sandbox is paused` for a few seconds even after status reports RUNNING.
+            # `The sandbox is paused` for a few seconds even after status reports RUNNING,
+            # or a member pause from a failed network checkpoint may land asynchronously.
             resume_backoffs = (*REATTACH_BACKOFFS, 1.0, 2.0, 4.0)
             total_attempts = 1 + len(resume_backoffs)
             for attempt in range(total_attempts):
@@ -1171,6 +1172,17 @@ class Rollout:
                     break
                 except Exception as error:  # noqa: BLE001
                     resume_error = error
+                    if (
+                        "sandbox is paused" in str(error).lower()
+                        and not self._closed
+                        and self._agent_runtime is not None
+                    ):
+                        ensure = getattr(
+                            self._agent_runtime.backend, "ensure_running", None
+                        )
+                        if callable(ensure):
+                            with contextlib.suppress(Exception):
+                                await run_shielded(ensure())
                     if attempt < len(resume_backoffs) and not self._closed:
                         await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
             if resume_error is not None and not self._closed:

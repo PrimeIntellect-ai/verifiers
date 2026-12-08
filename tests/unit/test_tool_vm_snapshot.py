@@ -97,6 +97,95 @@ async def test_a_failed_network_pause_still_resumes_every_member(monkeypatch):
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
+async def test_a_failed_network_pause_waits_for_pending_member_and_falls_back_to_vm_resume(
+    monkeypatch,
+):
+    """When a network checkpoint reports FAILED while one member is still PENDING (or
+    its sandbox status briefly lags as RUNNING after FROZEN) and `resume_lan_network`
+    returns 409, `_resume` must wait for the member to settle and resume it directly."""
+
+    class LaggingFailedNetwork(Network):
+        def __init__(self):
+            super().__init__(status="FAILED")
+            self.polls = 0
+            self.status_checks = 0
+            self.running = {"a": True, "b": True}
+
+        async def pause_lan_network(self, network):
+            self.calls.append("pause")
+            return self.checkpoint("PENDING")
+
+        async def get_lan_network_checkpoint(self, network, checkpoint_id):
+            self.polls += 1
+            self.calls.append(f"poll:{self.polls}")
+            # Poll 1 (_wait_network_pause): cp is FAILED, member `a` failed immediately,
+            # member `b` is still PENDING.
+            # Poll 2 (_resume): member `b` still PENDING.
+            # Poll 3 (_resume): member `b` reaches FROZEN while sandbox API still lags as RUNNING.
+            b_state = "PENDING" if self.polls < 3 else "FROZEN"
+            return SimpleNamespace(
+                id=checkpoint_id,
+                status="FAILED",
+                members=[
+                    SimpleNamespace(
+                        sandbox_id="a",
+                        checkpoint_id="s-a",
+                        state="FAILED",
+                        error="platform_interrupted: sandbox stopped running",
+                    ),
+                    SimpleNamespace(
+                        sandbox_id="b",
+                        checkpoint_id="s-b",
+                        state=b_state,
+                        error=None,
+                    ),
+                ],
+            )
+
+        async def get(self, sandbox_id):
+            if sandbox_id == "b":
+                self.status_checks += 1
+                # First status check after FROZEN still lags as RUNNING; second flips to PAUSED.
+                if self.status_checks == 2:
+                    self.running["b"] = False
+            return await super().get(sandbox_id)
+
+        async def resume_lan_network(self, network, checkpoint_id):
+            self.calls.append(f"resume_lan:{checkpoint_id}")
+            raise RuntimeError(
+                "HTTP 409: Network checkpoint cannot be resumed while FAILED"
+            )
+
+        async def resume(self, sandbox_id):
+            self.calls.append(f"resume_vm:{sandbox_id}")
+            self.running[sandbox_id] = True
+
+    client = LaggingFailedNetwork()
+    box, vm = members(monkeypatch, client)
+    with pytest.raises(SandboxError, match="platform_interrupted"):
+        await box.snapshot_network([vm])
+    assert "resume_lan:n1" in client.calls
+    assert "resume_vm:b" in client.calls
+    assert client.running == {"a": True, "b": True}
+
+
+async def test_ensure_running_resumes_paused_sandbox(monkeypatch):
+    class Single(Network):
+        def __init__(self):
+            super().__init__()
+            self.running = {"a": False, "b": True}
+
+        async def resume(self, sandbox_id):
+            self.calls.append(f"resume_vm:{sandbox_id}")
+            self.running[sandbox_id] = True
+
+    client = Single()
+    box, _ = members(monkeypatch, client)
+    await box.ensure_running()
+    assert client.calls == ["resume_vm:a"]
+    assert client.running["a"] is True
+
+
 async def test_a_lost_network_pause_resumes_the_newest_network_checkpoint(
     monkeypatch,
 ):
