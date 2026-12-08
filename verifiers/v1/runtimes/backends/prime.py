@@ -1195,13 +1195,20 @@ class PrimeBackend(RuntimeBackend):
             sandbox.error_type or sandbox.termination_reason or "sandbox_terminated"
         )
         # A guest that powers itself off, crashes or kills its own init reports
-        # TERMINATED with neither a reason nor an error. Anything Prime explains, such
+        # TERMINATED with neither a reason nor an error, or explicitly as
+        # `GUEST_SHUTDOWN` / `sandbox_exited`. Anything else Prime explains, such
         # as an idle timeout, a lost host or an OOM kill, is its own doing or can't be
         # told apart from it.
+        guest_shutdown = sandbox.status == "TERMINATED" and (
+            (not sandbox.error_type and not sandbox.termination_reason)
+            or (
+                sandbox.error_type in (None, "GUEST_SHUTDOWN")
+                and sandbox.termination_reason in (None, "sandbox_exited")
+            )
+        )
         return RuntimeLoss(
             cause,
-            infra=sandbox.status != "TERMINATED"
-            or bool(sandbox.error_type or sandbox.termination_reason),
+            infra=not guest_shutdown,
             evidence={
                 key: getattr(sandbox, key, None)
                 for key in (
