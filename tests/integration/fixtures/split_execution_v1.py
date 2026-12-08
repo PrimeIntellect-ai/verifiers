@@ -55,8 +55,11 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
         report = json.loads((await runtime.read("answer.json")).decode())
         patched = (await runtime.read("patched.txt")).decode().strip()
         trace.info["workspace_report"] = report
+        normalized = {
+            k: v.strip() if isinstance(v, str) else v for k, v in report.items()
+        }
         return float(
-            report
+            normalized
             == {
                 "cwd": runtime.config.workdir,
                 "input": "workspace-only-input",
