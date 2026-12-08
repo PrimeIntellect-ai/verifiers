@@ -893,8 +893,10 @@ class NativeProcesses:
 
         try:
             async with asyncio.TaskGroup() as group:
-                for name, backend in deployment.target_backends.items():
-                    group.create_task(prepare_service(name, backend))
+                for name in self.services:
+                    group.create_task(
+                        prepare_service(name, deployment.target_backends[name])
+                    )
         except ExceptionGroup as failed:
             err = failed
             while isinstance(err, ExceptionGroup):

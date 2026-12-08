@@ -36,6 +36,7 @@ from verifiers.v1.grading import (
 )
 from verifiers.v1.runtimes import make_backend
 from verifiers.v1.runtimes.deployment import Deployment
+from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Trace, TraceTask
@@ -310,8 +311,10 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
     trace: Trace | None = None
     deployment: Deployment | None = None
     try:
+        toolsets = task.toolsets(task.config)
         deployment = backend.deploy(
             spec=task.deployment_spec(),
+            tool_vms=tool_vms(toolsets, backend.config, borrowed=False),
             env=task.runtime_env(),
             config=config.deployment,
         )
