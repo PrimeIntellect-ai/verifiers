@@ -117,3 +117,31 @@ def test_rlm_image_input_is_opt_in():
         _sent_policy(RLMHarnessConfig(id="rlm", vision=True), DockerConfig())["vision"]
         is True
     )
+
+
+def test_rlm_population_is_sent_and_recorded():
+    config = RLMHarnessConfig(
+        id="rlm",
+        population={"founders": 3, "max_agent_turns": 80, "scored_on": "workspace"},
+    )
+    assert _sent_policy(config, DockerConfig())["population"] == {
+        "founders": 3,
+        "max_agent_turns": 80,
+        "scored_on": "workspace",
+    }
+    assert "population" not in _sent_policy(RLMHarnessConfig(id="rlm"), DockerConfig())
+
+    trace = _trace()
+    summary = {"admitted": 4, "stop_reason": "quiescent"}
+    RLMHarness(config).acp_close_result(
+        trace,
+        {
+            RLM_SESSION_METADATA_KEY: {
+                "session_id": trace.id,
+                "metrics": {"turns": 9},
+                "last_stop_reason": "quiescent",
+                "population": summary,
+            }
+        },
+    )
+    assert trace.info["rlm_population"] == summary
