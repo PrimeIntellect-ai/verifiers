@@ -34,6 +34,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FieldSerializationInfo,
+    PrivateAttr,
     field_serializer,
     field_validator,
 )
@@ -203,6 +204,8 @@ class MessageNode(BaseModel):
     routing_override: SkipJsonSchema[np.ndarray | None] = None
     """This response's observed prefix rows that differ from the node-owned routes,
     starting at the absolute token position routing_offset."""
+    _routing_placeholder: bool = PrivateAttr(default=False)
+    """Whether the last row of `routed_experts` repeats its predecessor, until a later call fills it."""
     sampler_support: SkipJsonSchema[SamplerSupport | None] = None
     """The sampler's support for this node's sampled tokens, one row each: the replayed
     sampling mask of truncated sampling or a head of the sampler's distribution. Assistant
@@ -803,6 +806,13 @@ def _attribute_routed_experts(
         lo, hi = max(0, begin), min(end, len(rows))
         if node.routed_experts is None or lo >= hi:
             continue
+        if node._routing_placeholder and hi == end:
+            # The first call to forward the producer's unforwarded final token fills its row, so
+            # later calls compare against real routes. The producer never reads that row.
+            node.routed_experts = np.concatenate(
+                (node.routed_experts[:-1], rows[end - 1 : end])
+            )
+            node._routing_placeholder = False
         old = node.routed_experts[lo - begin : hi - begin]
         offset, patch = _changed_routes(old, rows[lo:hi], lo)
         if patch is not None:
@@ -823,6 +833,7 @@ def _attribute_routed_experts(
         elif 0 <= begin < end == last_token == len(rows) + 1 and len(rows):
             # The final token has no forward pass. Repeat its predecessor's row.
             node.routed_experts = np.concatenate((rows[begin:], rows[-1:]))
+            node._routing_placeholder = True
 
 
 def _check_sampler_support(support: SamplerSupport, num_sampled: int) -> None:
