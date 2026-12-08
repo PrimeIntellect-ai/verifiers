@@ -28,6 +28,8 @@ import stat as stat_mod
 import threading
 import time
 import urllib.parse
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +38,14 @@ if TYPE_CHECKING:
     from verifiers.v1.runtimes.runtime import Runtime
 
 _DEFAULT_CACHE_TTL = 15.0
+_LARGE_FILE_THRESHOLD = 2 * 1024 * 1024
+"""Files up to 2 MiB buffer whole-file in memory; larger files use ranged chunk I/O."""
+_RANGE_CHUNK_SIZE = 1024 * 1024
+"""Aligned 1 MiB read window for large files."""
+_RANGE_CACHE_CHUNKS = 4
+"""Per-handle LRU chunk count (4 MiB max read cache per open large file)."""
+_WRITE_FLUSH_BYTES = 2 * 1024 * 1024
+"""Flush contiguous dirty range writes on large files once buffered bytes reach 2 MiB."""
 _STAT_FMT = "%f %s %h %u %g %X %Y %Z"
 _ROOT_SYNTHETIC_ST = {
     "st_mode": stat_mod.S_IFDIR | 0o755,
@@ -108,6 +118,70 @@ class WorkspaceFSClient:
             raise OSError(err_no, res.stderr)
         return res.stdout
 
+    async def _read_range(self, full: str, offset: int, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        q = shlex.quote(full)
+        # Try GNU `dd` with exact byte skip/count first; fall back to portable `tail | head`
+        # for minimal BusyBox/Alpine images that lack `iflag=skip_bytes,count_bytes`.
+        script = (
+            f"dd if={q} bs=65536 iflag=skip_bytes,count_bytes "
+            f"skip={offset} count={size} status=none 2>/dev/null || "
+            f"tail -c +{offset + 1} -- {q} | head -c {size}"
+        )
+        proc = await self.runtime.exec(["sh", "-c", script], {})
+        chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        try:
+
+            async def _drain(stream: Any, target: list[bytes]) -> None:
+                async for part in stream:
+                    target.append(part)
+
+            import asyncio
+
+            _, _, rc = await asyncio.gather(
+                _drain(proc.stdout, chunks),
+                _drain(proc.stderr, stderr_chunks),
+                proc.wait(),
+            )
+            if rc != 0:
+                err = b"".join(stderr_chunks).decode(errors="replace")
+                raise OSError(errno.EIO, err or f"read_range failed ({rc})")
+            return b"".join(chunks)
+        finally:
+            with contextlib.suppress(Exception):
+                await proc.abandon()
+
+    async def _write_range(
+        self, full: str, offset: int, data: bytes, *, truncate: bool = False
+    ) -> int:
+        if not data and not truncate:
+            return 0
+        q = shlex.quote(full)
+        if offset == 0 and truncate:
+            await self.runtime.write(full, data)
+            return len(data)
+        tmp = f"/tmp/.vf-wr-{uuid.uuid4().hex}"
+        qt = shlex.quote(tmp)
+        try:
+            await self.runtime.write(tmp, data)
+            if truncate:
+                await self._sh(["sh", "-c", f"truncate -s 0 -- {q}"])
+            if not data:
+                return 0
+            # GNU `dd` supports exact byte seek; fall back to `bs=1` for BusyBox/Alpine.
+            script = (
+                f"dd if={qt} of={q} bs=65536 seek={offset} "
+                "oflag=seek_bytes conv=notrunc status=none 2>/dev/null || "
+                f"dd if={qt} of={q} bs=1 seek={offset} conv=notrunc 2>/dev/null"
+            )
+            await self._sh(["sh", "-c", script])
+            return len(data)
+        finally:
+            with contextlib.suppress(Exception):
+                await self.runtime.run(["rm", "-f", "--", tmp], {})
+
     async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         full = self._abs_path(path)
         q = shlex.quote(full)
@@ -142,6 +216,15 @@ class WorkspaceFSClient:
             return {"data": base64.b64encode(data).decode("ascii")}
         if op == "read_bytes":
             return {"raw": await self.runtime.read(full)}
+        if op == "read_range":
+            off = int(kwargs.get("offset", 0))
+            size = int(kwargs.get("size", _RANGE_CHUNK_SIZE))
+            data = await self._read_range(full, off, size)
+            return {"data": base64.b64encode(data).decode("ascii")}
+        if op == "read_range_bytes":
+            off = int(kwargs.get("offset", 0))
+            size = int(kwargs.get("size", _RANGE_CHUNK_SIZE))
+            return {"raw": await self._read_range(full, off, size)}
         if op == "write_all":
             data = base64.b64decode(kwargs["data"])
             await self.runtime.write(full, data)
@@ -150,23 +233,29 @@ class WorkspaceFSClient:
             data = kwargs["raw"]
             await self.runtime.write(full, data)
             return {"size": len(data)}
+        if op == "write_range":
+            off = int(kwargs.get("offset", 0))
+            data = base64.b64decode(kwargs["data"])
+            written = await self._write_range(
+                full, off, data, truncate=bool(kwargs.get("truncate", False))
+            )
+            return {"written": written}
+        if op == "write_range_bytes":
+            off = int(kwargs.get("offset", 0))
+            data = kwargs["raw"]
+            written = await self._write_range(
+                full, off, data, truncate=bool(kwargs.get("truncate", False))
+            )
+            return {"written": written}
         if op == "read":
-            data = await self.runtime.read(full)
             off, size = int(kwargs.get("offset", 0)), int(kwargs.get("size", 131072))
-            return {"data": base64.b64encode(data[off : off + size]).decode("ascii")}
+            data = await self._read_range(full, off, size)
+            return {"data": base64.b64encode(data).decode("ascii")}
         if op == "write":
             off = int(kwargs.get("offset", 0))
             chunk = base64.b64decode(kwargs["data"])
-            try:
-                existing = bytearray(await self.runtime.read(full))
-            except Exception:  # noqa: BLE001 - new file has no prior bytes
-                existing = bytearray()
-            end = off + len(chunk)
-            if end > len(existing):
-                existing.extend(b"\x00" * (end - len(existing)))
-            existing[off:end] = chunk
-            await self.runtime.write(full, bytes(existing))
-            return {"written": len(chunk)}
+            written = await self._write_range(full, off, chunk)
+            return {"written": written}
         if op == "create":
             await self.runtime.write(full, b"")
             return {}
@@ -215,6 +304,13 @@ class _OpenFile:
     dirty: bool = False
     truncated: bool = False
     mode: int = 0o644
+    ranged: bool = False
+    known_size: int | None = None
+    chunks: OrderedDict[int, bytes] = field(default_factory=OrderedDict)
+    dirty_offset: int | None = None
+    dirty_buf: bytearray = field(default_factory=bytearray)
+    pending_truncate: bool = False
+    mode_dirty: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -324,9 +420,139 @@ def _make_fuse_ops(
             rel = path.lstrip("/")
             with self._cache_lock:
                 for h in reversed(self._handles.values()):
-                    if h.path.lstrip("/") == rel and h.dirty and h.buf is not None:
+                    if h.path.lstrip("/") == rel and (
+                        (h.dirty and h.buf is not None)
+                        or (
+                            h.ranged
+                            and (
+                                bool(h.dirty_buf) or h.pending_truncate or h.mode_dirty
+                            )
+                        )
+                    ):
                         return h
             return None
+
+        def _handle_size(self, handle: _OpenFile) -> int:
+            if not handle.ranged and handle.buf is not None:
+                return len(handle.buf)
+            size = handle.known_size or 0
+            if handle.dirty_offset is not None and handle.dirty_buf:
+                size = max(size, handle.dirty_offset + len(handle.dirty_buf))
+            return size
+
+        def _rpc_read_range(self, path: str, offset: int, size: int) -> bytes:
+            if getattr(self.rpc, "RAW_BYTES", False):
+                return self._rpc("read_range_bytes", path, offset=offset, size=size)[
+                    "raw"
+                ]
+            resp = self._rpc("read_range", path, offset=offset, size=size)
+            return base64.b64decode(resp["data"])
+
+        def _rpc_write_range(
+            self, path: str, offset: int, data: bytes, *, truncate: bool = False
+        ) -> None:
+            if getattr(self.rpc, "RAW_BYTES", False):
+                self._rpc(
+                    "write_range_bytes",
+                    path,
+                    offset=offset,
+                    raw=data,
+                    truncate=truncate,
+                )
+            else:
+                self._rpc(
+                    "write_range",
+                    path,
+                    offset=offset,
+                    data=base64.b64encode(data).decode("ascii"),
+                    truncate=truncate,
+                )
+
+        def _flush_dirty_range(self, handle: _OpenFile) -> None:
+            """Flush buffered contiguous range writes on a large file (caller holds lock)."""
+            if not handle.dirty_buf and not handle.pending_truncate:
+                return
+            off = handle.dirty_offset if handle.dirty_offset is not None else 0
+            data = bytes(handle.dirty_buf)
+            trunc = handle.pending_truncate
+            self._rpc_write_range(handle.path, off, data, truncate=trunc)
+            handle.dirty_offset = None
+            handle.dirty_buf.clear()
+            handle.pending_truncate = False
+            handle.chunks.clear()
+            if trunc:
+                handle.known_size = off + len(data)
+            elif handle.known_size is not None:
+                handle.known_size = max(handle.known_size, off + len(data))
+
+        def _promote_to_ranged(self, handle: _OpenFile) -> None:
+            """Promote a buffered handle to ranged streaming once it exceeds 2 MiB."""
+            assert handle.buf is not None
+            data = bytes(handle.buf)
+            handle.buf = None
+            handle.dirty = False
+            handle.ranged = True
+            handle.chunks.clear()
+            handle.pending_truncate = False
+            self._rpc_write_range(handle.path, 0, data, truncate=True)
+            handle.known_size = len(data)
+            if handle.mode & 0o7777 != 0o644:
+                handle.mode_dirty = True
+
+        def _read_ranged(self, handle: _OpenFile, offset: int, size: int) -> bytes:
+            if size <= 0:
+                return b""
+            # Flush pending range writes before reading so read-after-write is consistent.
+            if handle.dirty_buf or handle.pending_truncate:
+                self._flush_dirty_range(handle)
+            out = bytearray()
+            pos = offset
+            remaining = size
+            while remaining > 0:
+                if handle.known_size is not None and pos >= handle.known_size:
+                    break
+                chunk_idx = pos // _RANGE_CHUNK_SIZE
+                chunk_start = chunk_idx * _RANGE_CHUNK_SIZE
+                chunk = handle.chunks.get(chunk_idx)
+                if chunk is None:
+                    chunk = self._rpc_read_range(
+                        handle.path, chunk_start, _RANGE_CHUNK_SIZE
+                    )
+                    handle.chunks[chunk_idx] = chunk
+                    if len(handle.chunks) > _RANGE_CACHE_CHUNKS:
+                        handle.chunks.popitem(last=False)
+                else:
+                    handle.chunks.move_to_end(chunk_idx)
+                in_off = pos - chunk_start
+                if in_off >= len(chunk):
+                    break
+                take = min(remaining, len(chunk) - in_off)
+                out.extend(chunk[in_off : in_off + take])
+                pos += take
+                remaining -= take
+                if len(chunk) < _RANGE_CHUNK_SIZE:
+                    break
+            return bytes(out)
+
+        def _write_ranged(self, handle: _OpenFile, data: bytes, offset: int) -> int:
+            if not data:
+                return 0
+            if handle.dirty_offset is not None:
+                cur_end = handle.dirty_offset + len(handle.dirty_buf)
+                if offset == cur_end:
+                    handle.dirty_buf.extend(data)
+                else:
+                    self._flush_dirty_range(handle)
+                    handle.dirty_offset = offset
+                    handle.dirty_buf.extend(data)
+            else:
+                handle.dirty_offset = offset
+                handle.dirty_buf.extend(data)
+            if handle.known_size is not None:
+                handle.known_size = max(handle.known_size, offset + len(data))
+            if len(handle.dirty_buf) >= _WRITE_FLUSH_BYTES:
+                self._flush_dirty_range(handle)
+            return len(data)
 
         def _load_buf(self, handle: _OpenFile) -> bytearray:
             if handle.buf is not None:
@@ -342,8 +568,40 @@ def _make_fuse_ops(
                 handle.buf = bytearray(base64.b64decode(resp["data"]))
             return handle.buf
 
+        def _update_stat_after_write(self, handle: _OpenFile, size: int) -> None:
+            now = time.time()
+            rel = handle.path.lstrip("/")
+            parent = posixpath.dirname(rel) if rel else ""
+            st = {
+                "st_mode": stat_mod.S_IFREG | (handle.mode & 0o7777),
+                "st_size": size,
+                "st_blocks": (size + 511) // 512,
+                "st_nlink": 1,
+                "st_uid": 0,
+                "st_gid": 0,
+                "st_atime": int(now),
+                "st_mtime": int(now),
+                "st_ctime": int(now),
+            }
+            with self._cache_lock:
+                self._stat_cache[rel] = _CacheEntry(
+                    st, time.monotonic() + self.cache_ttl
+                )
+                self._dir_cache.pop(parent, None)
+
         def _flush_handle(self, handle: _OpenFile) -> None:
             with handle.lock:
+                if handle.ranged:
+                    changed = bool(handle.dirty_buf) or handle.pending_truncate
+                    self._flush_dirty_range(handle)
+                    if handle.mode_dirty:
+                        with contextlib.suppress(FuseOSError):
+                            self._rpc("chmod", handle.path, mode=handle.mode)
+                        handle.mode_dirty = False
+                        changed = True
+                    if changed and handle.known_size is not None:
+                        self._update_stat_after_write(handle, handle.known_size)
+                    return
                 if not handle.dirty or handle.buf is None:
                     return
                 data = bytes(handle.buf)
@@ -359,24 +617,7 @@ def _make_fuse_ops(
                     with contextlib.suppress(FuseOSError):
                         self._rpc("chmod", handle.path, mode=handle.mode)
                 handle.dirty = False
-                now = time.time()
-                rel = handle.path.lstrip("/")
-                parent = posixpath.dirname(rel) if rel else ""
-                st = {
-                    "st_mode": stat_mod.S_IFREG | (handle.mode & 0o7777),
-                    "st_size": len(data),
-                    "st_nlink": 1,
-                    "st_uid": 0,
-                    "st_gid": 0,
-                    "st_atime": int(now),
-                    "st_mtime": int(now),
-                    "st_ctime": int(now),
-                }
-                with self._cache_lock:
-                    self._stat_cache[rel] = _CacheEntry(
-                        st, time.monotonic() + self.cache_ttl
-                    )
-                    self._dir_cache.pop(parent, None)
+                self._update_stat_after_write(handle, len(data))
 
         def _check_invalidation(self) -> None:
             if not self.invalidate_file:
@@ -472,6 +713,21 @@ def _make_fuse_ops(
                     )
             return entries
 
+        def _known_file_stat(self, path: str) -> dict[str, int] | None:
+            rel = path.lstrip("/")
+            now = time.monotonic()
+            with self._cache_lock:
+                cached = self._stat_cache.get(rel)
+            if (
+                cached is not None
+                and cached.expires_at > now
+                and cached.value is not None
+            ):
+                return cached.value
+            with contextlib.suppress(FuseOSError):
+                return self._cached_stat(path)
+            return None
+
         def getattr(self, path: str, fh: int | None = None) -> dict[str, int]:
             # Answer root dir locally so sandboxd chdir/stat on /workspace during
             # checkpoint restore never blocks waiting for the relay to reconnect.
@@ -479,10 +735,11 @@ def _make_fuse_ops(
                 return dict(_ROOT_SYNTHETIC_ST)
             if (dirty := self._active_dirty_handle(path)) is not None:
                 now = int(time.time())
-                assert dirty.buf is not None
+                size = self._handle_size(dirty)
                 return {
                     "st_mode": stat_mod.S_IFREG | (dirty.mode & 0o7777),
-                    "st_size": len(dirty.buf),
+                    "st_size": size,
+                    "st_blocks": (size + 511) // 512,
                     "st_nlink": 1,
                     "st_uid": 0,
                     "st_gid": 0,
@@ -501,12 +758,17 @@ def _make_fuse_ops(
             return [".", "..", *(item["name"] for item in self._cached_readdir(path))]
 
         def open(self, path: str, flags: int) -> int:
+            st = self._known_file_stat(path)
+            mode = (int(st["st_mode"]) & 0o7777) if st is not None else 0o644
+            size = int(st["st_size"]) if st is not None else None
             if flags & os.O_TRUNC:
                 handle = _OpenFile(
-                    path=path, buf=bytearray(), dirty=True, truncated=True
+                    path=path, buf=bytearray(), dirty=True, truncated=True, mode=mode
                 )
+            elif size is not None and size > _LARGE_FILE_THRESHOLD:
+                handle = _OpenFile(path=path, ranged=True, known_size=size, mode=mode)
             else:
-                handle = _OpenFile(path=path)
+                handle = _OpenFile(path=path, known_size=size, mode=mode)
             return self._alloc_handle(handle)
 
         def create(self, path: str, mode: int, fi: Any = None) -> int:
@@ -520,14 +782,31 @@ def _make_fuse_ops(
         def read(self, path: str, size: int, offset: int, fh: int) -> bytes:
             handle = self._get_handle(fh, path)
             with handle.lock:
+                if handle.ranged:
+                    return self._read_ranged(handle, offset, size)
                 buf = self._load_buf(handle)
                 return bytes(buf[offset : offset + size])
 
         def write(self, path: str, data: bytes, offset: int, fh: int) -> int:
             handle = self._get_handle(fh, path)
             with handle.lock:
+                if handle.ranged:
+                    return self._write_ranged(handle, data, offset)
                 buf = self._load_buf(handle)
                 end = offset + len(data)
+                if end > _LARGE_FILE_THRESHOLD:
+                    if handle.truncated:
+                        self._promote_to_ranged(handle)
+                    else:
+                        # Existing file being grown past 2 MiB: flush buffered bytes once,
+                        # then switch to ranged streaming so memory stays bounded.
+                        if handle.dirty:
+                            self._promote_to_ranged(handle)
+                        else:
+                            handle.known_size = len(buf)
+                            handle.buf = None
+                            handle.ranged = True
+                    return self._write_ranged(handle, data, offset)
                 if end > len(buf):
                     buf.extend(b"\x00" * (end - len(buf)))
                 buf[offset:end] = data
@@ -549,25 +828,29 @@ def _make_fuse_ops(
             return 0
 
         def truncate(self, path: str, length: int, fh: int | None = None) -> int:
+            target = None
             if fh is not None:
                 with self._cache_lock:
-                    handle = self._handles.get(fh)
-                if handle is not None:
-                    with handle.lock:
-                        buf = self._load_buf(handle)
-                        if length < len(buf):
-                            del buf[length:]
-                        elif length > len(buf):
-                            buf.extend(b"\x00" * (length - len(buf)))
-                        handle.dirty = True
-                        return 0
-            if (dirty := self._active_dirty_handle(path)) is not None:
-                with dirty.lock:
-                    assert dirty.buf is not None
-                    if length < len(dirty.buf):
-                        del dirty.buf[length:]
-                    elif length > len(dirty.buf):
-                        dirty.buf.extend(b"\x00" * (length - len(dirty.buf)))
+                    target = self._handles.get(fh)
+            if target is None:
+                target = self._active_dirty_handle(path)
+            if target is not None:
+                with target.lock:
+                    if not target.ranged:
+                        buf = self._load_buf(target)
+                        if length <= _LARGE_FILE_THRESHOLD:
+                            if length < len(buf):
+                                del buf[length:]
+                            elif length > len(buf):
+                                buf.extend(b"\x00" * (length - len(buf)))
+                            target.dirty = True
+                            return 0
+                        self._promote_to_ranged(target)
+                    self._flush_dirty_range(target)
+                    self._rpc("truncate", path, size=length)
+                    target.known_size = length
+                    target.chunks.clear()
+                    self._invalidate(path)
                     return 0
             self._rpc("truncate", path, size=length)
             self._invalidate(path)
@@ -577,6 +860,8 @@ def _make_fuse_ops(
             if (dirty := self._active_dirty_handle(path)) is not None:
                 with dirty.lock:
                     dirty.mode = mode & 0o7777
+                    if dirty.ranged:
+                        dirty.mode_dirty = True
                 return 0
             self._rpc("chmod", path, mode=mode)
             self._invalidate(path)
@@ -604,6 +889,10 @@ def _make_fuse_ops(
                 for h in self._handles.values():
                     if h.path.lstrip("/") == rel:
                         h.dirty = False
+                        h.dirty_buf.clear()
+                        h.dirty_offset = None
+                        h.pending_truncate = False
+                        h.mode_dirty = False
             with contextlib.suppress(FuseOSError):
                 self._rpc("unlink", path)
             self._invalidate(path)

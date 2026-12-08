@@ -7,7 +7,7 @@ on:
     paths:
       - images/harness/Dockerfile
       - .github/workflows/harness-image.yml
-      - verifiers/v1/harnesses/*/harness.py
+      - verifiers/**
 
 permissions:
   contents: read
@@ -63,7 +63,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
         with:
-          context: images/harness
+          context: .
+          file: images/harness/Dockerfile
           target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true

@@ -31,6 +31,44 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "anthropic>=1.0.0" \
       "renderers>=0.2.1.dev17"
 
+# Bake the `verifiers/` source tree + matching content digest (`/var/tmp/vf-src-<digest>/.ready`)
+# and precompile bytecode so `HarnessSessionHandle` skips uploading the source overlay when the
+# host's `verifiers/` matches the baked image (falls back to uploading the overlay on any mismatch).
+COPY verifiers /tmp/vf-baked-verifiers/verifiers
+RUN python3 - <<'PY' \
+ && rm -rf /tmp/vf-baked-verifiers
+import compileall, hashlib, os, shutil
+from pathlib import Path
+
+src_root = Path("/tmp/vf-baked-verifiers")
+pkg_root = src_root / "verifiers"
+files = {
+    path.relative_to(src_root).as_posix(): path.read_bytes()
+    for path in pkg_root.rglob("*")
+    if path.is_file()
+    and "__pycache__" not in path.parts
+    and path.suffix not in {".pyc", ".pyo"}
+}
+hasher = hashlib.sha256()
+for rel, data in sorted(files.items()):
+    hasher.update(rel.encode())
+    hasher.update(data)
+digest = hasher.hexdigest()[:16]
+dest = Path(f"/var/tmp/vf-src-{digest}")
+shutil.copytree(
+    pkg_root,
+    dest / "verifiers",
+    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+)
+compileall.compile_dir(dest / "verifiers", quiet=1)
+(dest / ".ready").touch()
+for root, dirs, fnames in os.walk(dest):
+    os.chmod(root, 0o755)
+    for fname in fnames:
+        os.chmod(os.path.join(root, fname), 0o644)
+print(f"Baked verifiers source into {dest} ({len(files)} files)")
+PY
+
 FROM base AS antigravity
 ARG VERSION=1.5.23-4790387785728000
 RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
