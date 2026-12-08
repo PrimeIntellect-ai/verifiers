@@ -7,11 +7,12 @@ import orjson
 import pytest
 
 import verifiers.v1 as vf
+from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.configs.agent import resolve_agent
 from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.dialects.responses import ResponsesDialect, fold_assistant
 from verifiers.v1.graph import MessageNode, prepare_turn, round_stream
-from verifiers.v1.session import RolloutLimits
+from verifiers.v1.session import RolloutLimits, RolloutSession
 from verifiers.v1.trace import EXCLUDE_FIELDS
 from verifiers.v1.types import AssistantMessage, UserMessage
 from verifiers.v1.utils.trace_store import write_episode
@@ -438,6 +439,24 @@ def test_max_turn_tokens_limit():
     assert not limits.turn_capped(errored)
     trace.stop("max_turn_tokens")
     assert trace.is_truncated
+
+
+async def test_a_stopped_trace_refuses_every_later_call():
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt=None)),
+    )
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=vf.EvalClientConfig())),
+        trace,
+        limits=RolloutLimits(max_turn_tokens=16),
+    )
+    usage = vf.Usage(prompt_tokens=100, completion_tokens=16)
+    trace.calls.append(vf.ModelCall(finish_reason="length", usage=usage))
+    trace.stop("max_turn_tokens")
+    # Another agent's call finished after the capped one: the trace stays stopped.
+    trace.calls.append(vf.ModelCall(finish_reason="stop"))
+    assert await session.refused() == "max_turn_tokens"
 
 
 @pytest.mark.parametrize("max_tokens,expected", [(None, 16), (8, 8), (64, 16)])
