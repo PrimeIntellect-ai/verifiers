@@ -86,6 +86,9 @@ class PopulationConfig(BaseConfig):
     """Peer agents admitted over the episode, founders included."""
     idle_grace_seconds: NonNegativeFloat | None = None
     """How long an idle peer keeps its kernel before an admission may retire it."""
+    message_delivery: Literal["inbox", "push"] | None = None
+    """How DMs and broadcasts reach their recipient: `inbox` (a notice, read on demand) or
+    `push` (delivered into its conversation at its next model call, waking it if idle)."""
     reminder_seconds: NonNegativeFloat | None = None
     """Interval at which an idle peer with unread messages is reminded; 0 disables it."""
     allow_agent_lookup_agent_history: bool | None = None
