@@ -1203,6 +1203,10 @@ class RolloutSession:
         call halts the harness (its model call errors out); HarnessSession.turn treats it as clean. A task
         that ends a trajectory from `trace.state` does it with its own `@stop` (run here generically),
         so the interception server holds no opinion about the state's contents."""
+        if self.trace.stop_condition is not None:
+            # A stop already recorded (a reply that hit `max_turn_tokens`, say) refuses every
+            # later call, also when another agent's call finished after it.
+            return self.trace.stop_condition
         if (limit := self.limits.reached(self.trace)) is not None:
             self.trace.stop(limit)
             logger.debug("Reached the %s limit", limit)
