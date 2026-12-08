@@ -402,6 +402,7 @@ class HarnessSessionHandle:
             "harness_supports_tool_interception": bool(
                 harness.SUPPORTS_TOOL_INTERCEPTION
             ),
+            "codex_version": session.codex_version,
             "task_data": task.data.model_dump(mode="json"),
             "route": {
                 "model": session.ctx.model,

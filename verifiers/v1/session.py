@@ -20,6 +20,7 @@ import copy
 import hashlib
 import inspect
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -51,6 +52,7 @@ from verifiers.v1.types import (
     ToolCall,
     ToolMessage,
     UserMessage,
+    content_text,
 )
 from verifiers.v1.utils.decorators import invoke
 from verifiers.v1.utils.logging import (
@@ -67,6 +69,14 @@ logger = get_logger(__name__)
 
 MCPProxy = Callable[[str, str], AbstractAsyncContextManager[str]]
 ToolResultKey = tuple[int | str, str]
+# These Codex releases give brokered calls an exec-prefixed v4 UUID.
+_CODEX_NESTED_ID = re.compile(
+    r"exec-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+_LEGACY_TERMINAL_STATUSES = frozenset(
+    {"Script completed", "Script failed", "Script terminated"}
+)
+_LEGACY_RUNNING_PREFIX = "Script running with cell ID "
 StopVerdict = tuple[str, dict[str, Any]]
 PendingRewrite = tuple[int | None, InterceptRecord]
 HookT = TypeVar("HookT", Request, Response, bool)
@@ -271,6 +281,17 @@ def same_arguments(call: ToolCall, arguments: object) -> bool:
         return call.arguments == arguments
 
 
+def _is_code_mode_wrapper(call: ToolCall, name: str | None = None) -> bool:
+    """Codex treats omitted, empty and explicit functions namespaces as its default."""
+    if call.namespace not in (None, "", "functions") or (
+        name is not None and call.name != name
+    ):
+        return False
+    return (call.type == "custom" and call.name == "exec") or (
+        call.type == "function" and call.name == "wait"
+    )
+
+
 @dataclass(frozen=True)
 class RolloutLimits:
     """Per-rollout framework limits (None = no cap), checked before each turn is served.
@@ -443,6 +464,14 @@ class RolloutSession:
     matched — the trace holds the pinned version, and a differing copy would fork it at that node."""
     gated_tools: set[ToolResultKey] = field(default_factory=set)
     """Calls the harness's gate asked about before executing."""
+    codex_version: str | None = None
+    """The actual Codex harness pin. Other harnesses always require their own receipts."""
+    codex_threads: dict[int, str] = field(default_factory=dict)
+    """Native Codex thread IDs for matching hook events to sampled branches."""
+    delegated_denials: set[ToolResultKey] = field(default_factory=set)
+    """Legacy exec calls whose nested tool was denied on their behalf."""
+    open_legacy_execs: dict[tuple[int, str], str | None] = field(default_factory=dict)
+    """Legacy scripts that can still issue hooks, with their cell ID once yielded."""
     tool_dialects: dict[int, DialectName] = field(default_factory=dict)
     """Wire dialect of each issuing node, used when its harness asks the tool gate."""
     tool_issuers: dict[tuple[str, str], set[int]] = field(default_factory=dict)
@@ -547,6 +576,12 @@ class RolloutSession:
             ],
             "remote_results": sorted(self.remote_tool_results),
             "gated": sorted(self.gated_tools),
+            "codex_threads": list(self.codex_threads.items()),
+            "delegated_denials": sorted(self.delegated_denials),
+            "open_legacy_execs": [
+                (node, call, cell)
+                for (node, call), cell in self.open_legacy_execs.items()
+            ],
             # A pin is keyed by the node that issued its call; requests that do not name
             # their path reach that node only through these.
             "issuers": [
@@ -601,6 +636,14 @@ class RolloutSession:
             (prefix, call_id) for prefix, call_id in data.get("remote_results", ())
         )
         self.gated_tools.update((prefix, call_id) for prefix, call_id in data["gated"])
+        self.codex_threads.update(data.get("codex_threads", []))
+        self.delegated_denials.update(
+            (node, call_id) for node, call_id in data.get("delegated_denials", [])
+        )
+        self.open_legacy_execs.update(
+            ((node, call), cell)
+            for node, call, cell in data.get("open_legacy_execs", [])
+        )
         for prefix, call_id, nodes in data.get("issuers", []):
             self.tool_issuers.setdefault((prefix, call_id), set()).update(nodes)
         self.tool_dialects.update(
@@ -685,6 +728,163 @@ class RolloutSession:
                         calls[call.id] = (prefix_hash, call.id)
         return keys
 
+    @property
+    def _legacy_codex_gate(self) -> bool:
+        # These released CLIs gate tools inside a script but never gate exec itself.
+        # Unknown releases and custom builds must consult the gate for the original ID.
+        return self.codex_version in {"0.170.0", "0.171.0", "0.172.0"}
+
+    def _observe_legacy_cells(
+        self, request: Request, known_path: Sequence[int]
+    ) -> None:
+        """Track yielded legacy exec cells until exec or a later wait finishes them."""
+        for pos, (node, call_id) in self.tool_result_keys(
+            request, "responses", known_path
+        ).items():
+            if not isinstance(node, int):
+                continue
+            message = request.messages[pos]
+            assert isinstance(message, ToolMessage)
+            status = content_text(message.content).partition("\n")[0]
+            key = (node, call_id)
+            terminal = status in _LEGACY_TERMINAL_STATUSES
+            if key in self.open_legacy_execs:
+                blocked = self.tool_decisions.get(key) is not None
+                if terminal or (blocked and key in self.gated_tools):
+                    del self.open_legacy_execs[key]
+                elif blocked:
+                    raise HarnessError(
+                        f"Cannot confirm completion of blocked legacy exec {call_id!r}"
+                    )
+                elif status.startswith(_LEGACY_RUNNING_PREFIX):
+                    self.open_legacy_execs[key] = status.removeprefix(
+                        _LEGACY_RUNNING_PREFIX
+                    )
+                continue
+            if not terminal:
+                continue
+            assistant = self.trace.nodes[node].message
+            assert isinstance(assistant, AssistantMessage)
+            wait = next(
+                (
+                    c
+                    for c in assistant.tool_calls or []
+                    if c.id == call_id and _is_code_mode_wrapper(c, "wait")
+                ),
+                None,
+            )
+            if wait is None:
+                continue
+            try:
+                args = json.loads(wait.arguments)
+            except ValueError:
+                continue
+            cell = args.get("cell_id") if isinstance(args, dict) else None
+            if not isinstance(cell, str):
+                continue
+            thread_id = self.codex_threads.get(node)
+            ancestors = set(graph.path_node_ids(self.trace, node))
+            for origin, active in list(self.open_legacy_execs.items()):
+                origin_thread = self.codex_threads.get(origin[0])
+                same_thread = (
+                    origin_thread == thread_id
+                    if thread_id and origin_thread
+                    else origin[0] in ancestors
+                )
+                if active == cell and origin[0] < node and same_thread:
+                    del self.open_legacy_execs[origin]
+
+    def _legacy_nested_candidates(
+        self,
+        leaves: list[tuple[int, AssistantMessage]],
+        codex_thread_id: str | None,
+    ) -> list[tuple[int, AssistantMessage]]:
+        """Include yielded legacy cells that can still issue hooks on this thread."""
+        leaf_ancestors = (
+            {anc for leaf, _ in leaves for anc in graph.path_node_ids(self.trace, leaf)}
+            if codex_thread_id is not None
+            else set()
+        )
+        open_on_thread = [
+            key
+            for key in self.open_legacy_execs
+            if codex_thread_id is None
+            or self.codex_threads.get(key[0]) == codex_thread_id
+            or (self.codex_threads.get(key[0]) is None and key[0] in leaf_ancestors)
+        ]
+        blocked = [
+            origin
+            for origin, call_id in open_on_thread
+            if (origin, call_id) not in self.gated_tools
+            and self.tool_decisions.get((origin, call_id)) is not None
+        ]
+        candidates = {
+            leaf: message
+            for leaf, message in leaves
+            if any(
+                not _is_code_mode_wrapper(call, "wait")
+                for call in message.tool_calls or []
+            )
+        }
+        if blocked:
+            origins = blocked
+        elif not candidates and open_on_thread:
+            # Wait-only turn with yielded allowed cells: collapse overlapping cells only
+            # when they share the same known thread or one is an ancestor of a kept cell,
+            # so independent branches or threads still fail closed.
+            by_thread: dict[str, int] = {}
+            threadless: list[int] = []
+            for origin, _ in open_on_thread:
+                if (tid := self.codex_threads.get(origin)) is not None:
+                    by_thread[tid] = max(by_thread.get(tid, -1), origin)
+                else:
+                    threadless.append(origin)
+            kept_ancestors = {
+                anc
+                for origin in (*by_thread.values(), *threadless)
+                for anc in graph.path_node_ids(self.trace, origin)[:-1]
+            }
+            origins = [
+                *by_thread.values(),
+                *(origin for origin in threadless if origin not in kept_ancestors),
+            ]
+        else:
+            origins = []
+        for origin in origins:
+            parent = self.trace.nodes[origin].message
+            assert isinstance(parent, AssistantMessage)
+            candidates[origin] = parent
+        return list(candidates.items())
+
+    def _legacy_delegated_denial(
+        self,
+        spawn_node: int,
+        spawn_message: AssistantMessage,
+        tool_call_id: str,
+        name: str,
+    ) -> ToolMessage | None:
+        """Delegate a single blocked legacy exec's denial to its nested tool hook."""
+        proposed = spawn_message.tool_calls or []
+        if not (
+            self._legacy_codex_gate
+            and self.tool_dialects.get(spawn_node) == "responses"
+            and len(proposed) == 1
+            and _is_code_mode_wrapper(proposed[0], "exec")
+        ):
+            return None
+        key = (spawn_node, proposed[0].id)
+        blocked = self.tool_decisions.get(key)
+        if key in self.gated_tools or blocked is None:
+            return None
+        if key not in self.open_legacy_execs or not _CODEX_NESTED_ID.fullmatch(
+            tool_call_id
+        ):
+            raise HarnessError(
+                f"Cannot attribute tool gate {tool_call_id!r} to legacy exec {key[1]!r}"
+            )
+        self.delegated_denials.add(key)
+        return blocked.model_copy(update={"tool_call_id": tool_call_id, "name": name})
+
     def pin_tool_results(
         self,
         request: Request,
@@ -704,7 +904,11 @@ class RolloutSession:
             pinned = self.pinned_tool_results.get(key)
             if pinned is None:
                 continue
-            if self.tool_decisions.get(key) is not None and key not in self.gated_tools:
+            if (
+                self.tool_decisions.get(key) is not None
+                and key not in self.gated_tools
+                and not (self._legacy_codex_gate and key in self.delegated_denials)
+            ):
                 raise HarnessError(
                     f"tool call {key[1]!r} executed although the policy "
                     "blocked it: the harness never consulted the tool gate"
@@ -762,7 +966,10 @@ class RolloutSession:
         """Run typed request interceptors and stops over one canonical request. Only the
         uncommitted tail's user and tool messages may change; a rewritten tool result is
         pinned for the rest of the rollout."""
+        native_request = request
         request = self.pin_tool_results(request, dialect, known_path)
+        if node is None and dialect == "responses" and self.open_legacy_execs:
+            self._observe_legacy_cells(native_request, known_path)
         if not self.request_interceptors and (not run_stops or not self.request_stops):
             return request, [], None
         tool_keys = self.tool_result_keys(request, dialect, known_path)
@@ -1056,6 +1263,8 @@ class RolloutSession:
         node: int,
         dialect: DialectName | None = None,
         harness_history: Messages | None = None,
+        *,
+        codex_thread_id: str | None = None,
     ) -> StopVerdict | None:
         """Police the tool calls the assistant committed at `node` before the harness sees
         them: the request hooks run over the branch plus an empty result for each call, so a
@@ -1071,6 +1280,8 @@ class RolloutSession:
             return None
         if self.remote_tool_handler is not None and not self.gates_tools:
             raise HarnessError("split tool execution requires a harness tool gate")
+        if self.codex_version and dialect == "responses" and codex_thread_id:
+            self.codex_threads[node] = codex_thread_id
         known_path = graph.path_node_ids(self.trace, node)
         branch = [self.trace.nodes[i].message for i in known_path]
         tools = self.trace.nodes[known_path[0]].tools
@@ -1112,15 +1323,37 @@ class RolloutSession:
             assert isinstance(verdict, ToolMessage)
             if verdict == probe:
                 self.tool_decisions[key] = None
-            else:
-                if not self.gates_tools or (
+                continue
+            if (
+                not self.gates_tools
+                or (
                     self.tool_gate_can_deny is not None
                     and not self.tool_gate_can_deny(call)
-                ):
-                    # The harness would run the call regardless; only ending the rollout keeps
-                    # the transcript and the sandbox in agreement.
-                    return records[-1].handler, records[-1].info
-                self.tool_decisions[key] = verdict
+                )
+                or (
+                    self._legacy_codex_gate
+                    and dialect == "responses"
+                    and _is_code_mode_wrapper(call)
+                    and (
+                        call.name == "wait"
+                        or len(assistant.tool_calls) != 1
+                        or any(
+                            codex_thread_id is None
+                            or self.codex_threads.get(origin) in (None, codex_thread_id)
+                            for origin, _ in self.open_legacy_execs
+                        )
+                    )
+                )
+            ):
+                # The harness would run the call regardless; only ending the rollout keeps
+                # the transcript and the sandbox in agreement. A legacy wait controls an
+                # existing cell, and a nested gate cannot distinguish sibling scripts.
+                return records[-1].handler, records[-1].info
+            self.tool_decisions[key] = verdict
+        if self._legacy_codex_gate and dialect == "responses":
+            for call in assistant.tool_calls:
+                if _is_code_mode_wrapper(call, "exec"):
+                    self.open_legacy_execs[node, call.id] = None
         return None
 
     @staticmethod
@@ -1175,13 +1408,18 @@ class RolloutSession:
         return self._decision_payload(verdict, action="result")
 
     async def decide_tool(
-        self, tool_call_id: str, name: str | None = None, arguments: object = None
+        self,
+        tool_call_id: str,
+        name: str | None = None,
+        arguments: object = None,
+        *,
+        codex_thread_id: str | None = None,
     ) -> dict:
         """Answer the harness's gate for a call it is about to execute with the verdict
         `gate_tool_calls` recorded. Native gates may wrap the model's call id or carry it
-        in their input, and some only know the arguments. A call the model never made — a
-        tool a Codex Code Mode script invokes on its behalf — had no earlier point to be
-        judged at, so the request hooks judge it now, appended to the turn that spawned it."""
+        in their input, and some only know the arguments. Request hooks judge nested calls
+        against the issuing branch. A single blocked legacy exec delegates its denial to
+        the nested tool gate."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
         leaves = [
@@ -1189,10 +1427,29 @@ class RolloutSession:
             for leaf in graph.leaves(self.trace)
             if isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
         ]
+        known_codex_thread = bool(
+            self.codex_version
+            and codex_thread_id
+            and codex_thread_id in self.codex_threads.values()
+        )
+        if known_codex_thread:
+            leaves = [
+                (leaf, message)
+                for leaf, message in leaves
+                if self.codex_threads.get(leaf) == codex_thread_id
+            ]
         calls = [
             (leaf, call)
             for leaf, message in leaves
             for call in message.tool_calls or []
+            # Native Code Mode checks the wrapper with its exact model call ID.
+            # Argument matches and a nested tool's ID cannot acknowledge it.
+            if not (
+                self.codex_version
+                and self.tool_dialects.get(leaf) == "responses"
+                and _is_code_mode_wrapper(call)
+            )
+            or (call.id == tool_call_id and call.name == name)
         ]
         keys = {tool_call_id}
         if isinstance(arguments, dict):
@@ -1240,7 +1497,7 @@ class RolloutSession:
                 "result" if key in self.remote_tool_results else "deny"
             )
             return self._decision_payload(verdict, action=action)
-        elif matches or not name:
+        elif matches or not name or (self.codex_version and name in ("exec", "wait")):
             raise HarnessError(
                 f"tool gate asked about {tool_call_id!r}, which matches "
                 f"{len(matches)} proposed calls"
@@ -1248,17 +1505,41 @@ class RolloutSession:
         else:
             if self.remote_tool_handler is not None:
                 raise HarnessError("split tool gate received an unsampled call")
+            if self.codex_version:
+                # A completed summary is an assistant leaf too, but cannot issue a hook.
+                leaves = [
+                    (leaf, message) for leaf, message in leaves if message.tool_calls
+                ]
+            if self._legacy_codex_gate and self.open_legacy_execs:
+                leaves = self._legacy_nested_candidates(
+                    leaves, codex_thread_id if known_codex_thread else None
+                )
             # Non-matching native calls (e.g. RLM `jobs.start` / `services.start` or
             # Codex Code Mode nested tools) have no single sampled model tool_call.
             native_worker = (
                 self.remote_tool_handler is None
                 and self.execution_bridge is not None
                 and bool(self.execution_bridge.commands)
+                and not self.codex_version
             )
             assistant_leaves = [leaf for leaf, _ in leaves]
             native_leaves = (
                 graph.leaves(self.trace) if native_worker else assistant_leaves
             )
+            if self.codex_version:
+                if len(leaves) != 1:
+                    raise HarnessError(
+                        f"Cannot identify the issuing turn for nested tool {tool_call_id!r}: {len(leaves)} candidate turns"
+                    )
+                spawn_node, spawn_message = leaves[0]
+                verdict = self._legacy_delegated_denial(
+                    spawn_node, spawn_message, tool_call_id, name
+                )
+                if verdict is not None:
+                    return self._decision_payload(verdict, action="deny")
+                return await self._decide_native_tool(
+                    spawn_node, tool_call_id, name, arguments
+                )
             if not native_leaves and not native_worker:
                 raise HarnessError(
                     "native tool gate requires one active conversation branch"

@@ -177,6 +177,7 @@ async def _handle_tool_request(
                     str(body.get("tool_call_id", "")),
                     body.get("name"),
                     body.get("arguments"),
+                    codex_thread_id=body.get("codex_thread_id"),
                 )
         except RolloutError as error:
             session.error = error
@@ -1452,7 +1453,13 @@ class InterceptionServer(Interception):
                         )
                         if stopped is None:
                             stopped = await session.gate_tool_calls(
-                                node, dialect.name, harness_history
+                                node,
+                                dialect.name,
+                                harness_history,
+                                codex_thread_id=(
+                                    request.headers.get("thread-id")
+                                    or request.headers.get("thread_id")
+                                ),
                             )
                         if stopped is not None:
                             stop_name, stop_info = stopped

@@ -617,7 +617,13 @@ class HarnessSessionServer:
             req_rewrites_before_gate = len(session.trace.request_rewrites)
             if resp_stopped is None:
                 resp_stopped = await session.gate_tool_calls(
-                    node, dialect.name, harness_history
+                    node,
+                    dialect.name,
+                    harness_history,
+                    codex_thread_id=(
+                        request.headers.get("thread-id")
+                        or request.headers.get("thread_id")
+                    ),
                 )
 
             gate_rewrites = session.trace.request_rewrites[req_rewrites_before_gate:]
@@ -1031,6 +1037,7 @@ async def _build_daemon_session(
         ),
         tool_gate_can_deny=harness.can_gate_tool if harness is not None else None,
         check_tool_call=harness.check_tool_call if harness is not None else None,
+        codex_version=boot.get("codex_version"),
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
     )
