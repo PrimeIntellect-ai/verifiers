@@ -157,15 +157,73 @@ def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
         )
     )
 
-    # The later call owns the correction. The first response keeps its original rows.
+    # The placeholder takes the forwarded row; the rows the first call forwarded stay.
     np.testing.assert_array_equal(sampled_node.routed_experts[:-1], forwarded_rows)
+    np.testing.assert_array_equal(sampled_node.routed_experts[-1], true_row)
     branch = trace.branches[-1]
+    assert branch.nodes[-1].routing_override is None
     np.testing.assert_array_equal(branch.routed_experts[4], true_row)
     assert branch.routed_experts.shape[0] == len(branch.token_ids)
     # Updating only the unforwarded last row lets both responses share a forward.
     assert [
         end for end, _, _ in branch.routing_segments(branch.node_routed_experts)
     ] == [9]
+
+
+def test_placeholder_row_is_filled_once():
+    """The first call that forwards a response's final token fills its placeholder row, so later
+    calls override only rows they routed differently from that first forward."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+
+    def rows(*values):
+        return np.array(values, np.uint8).reshape(-1, 1, 1)
+
+    # Positions 4 and 8 end calls 0 and 1. Call 1 first forwards position 4 (7), call 2
+    # forwards it differently (9) and first forwards position 8 (5).
+    routes = [
+        rows(1, 1, 1, 1),
+        rows(1, 1, 1, 1, 7, 2, 2, 2),
+        rows(1, 1, 1, 1, 9, 2, 2, 2, 5, 3, 3, 3),
+    ]
+    messages, spans, prompt = [vf.UserMessage(content="u0")], [(0, 3)], [10, 11, 12]
+    for call, observed in enumerate(routes):
+        graph.prepare_turn(trace, messages).commit(
+            vf.Response(
+                id=str(call),
+                created=0,
+                model="t",
+                message=vf.AssistantMessage(content=f"a{call}"),
+                finish_reason="stop",
+                tokens=TurnTokens(
+                    prompt_ids=prompt,
+                    completion_ids=[90, 91],
+                    message_spans=spans,
+                    routed_experts={
+                        "data": base64.b64encode(observed.tobytes()).decode(),
+                        "shape": list(observed.shape),
+                        "start": 0,
+                    },
+                ),
+            )
+        )
+        prompt = [*prompt, 90, 91, 30, 31]
+        end = len(observed) + 1
+        messages = [
+            *messages,
+            vf.AssistantMessage(content=f"a{call}"),
+            vf.UserMessage(content=f"u{call + 1}"),
+        ]
+        spans = [*spans, None, (end, end + 2)]
+
+    first, second, third = (n for n in trace.branches[-1].nodes if n.sampled)
+    assert first.routed_experts.ravel().tolist() == [1, 7]
+    assert second.routed_experts.ravel().tolist() == [2, 5]
+    assert second.routing_override is None
+    assert third.routing_offset == 4
+    assert third.routing_override.ravel().tolist() == [9]
 
 
 def test_routed_experts_none_when_absent():
