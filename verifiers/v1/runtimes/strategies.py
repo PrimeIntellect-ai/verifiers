@@ -74,7 +74,11 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             )
         d.backend.env = d.env
         native = isinstance(d.spec, ServicesSpec)
-        members = d.spec.services if native else d.tool_vms
+        services = d.spec.services if native else {}
+        if overlap := services.keys() & d.tool_vms.keys():
+            names = ", ".join(sorted(overlap))
+            raise ValueError(f"tool server VM name collides with task service: {names}")
+        members = {**services, **d.tool_vms}
         self._services = await d.enter(AsyncExitStack())
         vms = await self._services.enter_async_context(
             private_network(
@@ -83,6 +87,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 partial(d.own, d.backend),
                 interconnect=native,
                 networks=self._networks,
+                workspace_only=d.tool_vms,
                 own_workspace=partial(d.own, d.backend, start=False),
             )
         )

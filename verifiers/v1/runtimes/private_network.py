@@ -12,7 +12,7 @@ workspace. The harness reaches a server at its VM's LAN name,
 import asyncio
 import contextlib
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from verifiers.v1.runtimes import (
@@ -31,16 +31,14 @@ logger = get_logger(__name__)
 WORKSPACE_TAG = "vf-workspace"
 
 
-def tool_vms(
-    toolsets, workspace, *, composed: bool, borrowed: bool
-) -> dict[str, PrimeConfig]:
+def tool_vms(toolsets, workspace, *, borrowed: bool) -> dict[str, PrimeConfig]:
     """The task's tool servers that join the workspace over the rollout's private
     network, by server name: those on Prime runtimes of their own beside a Prime
-    workspace of the rollout's own, without a task service spec. Any other server keeps its
-    runtime's published port, which takes no network policy."""
+    workspace of the rollout's own. Any other server keeps its runtime's published
+    port, which takes no network policy."""
     from verifiers.v1.mcp.toolset import ToolsetConfig
 
-    if composed or borrowed or not isinstance(workspace, PrimeConfig):
+    if borrowed or not isinstance(workspace, PrimeConfig):
         return {}
     vms = {
         toolset.server_name: toolset.config.runtime
@@ -80,6 +78,7 @@ async def private_network(
     *,
     interconnect: bool = False,
     networks: Mapping[str, list[str]] | None = None,
+    workspace_only: Iterable[str] = (),
     own_workspace: Callable[[], Awaitable[object]] | None = None,
 ) -> AsyncIterator[dict[str, RuntimeBackend]]:
     """Boot the workspace's VM and one VM per member together, each joining a LAN
@@ -97,14 +96,7 @@ async def private_network(
         "main": [WORKSPACE_TAG],
         **{name: [tag] for name, tag in tags.items()},
     }
-    rules = (
-        [LanRule(from_="*", to="*")]
-        if interconnect
-        else [
-            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tag}")
-            for tag in tags.values()
-        ]
-    )
+    restricted = set(workspace_only)
     if networks is not None:
         rules = []
         for index, names in enumerate(networks.values()):
@@ -112,6 +104,32 @@ async def private_network(
             rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
             for name in names:
                 memberships[name].append(tag)
+        rules.extend(
+            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
+            for name in members
+            if name in restricted
+        )
+    elif interconnect and restricted:
+        service_tag = "vf-services"
+        memberships["main"].append(service_tag)
+        for name in members:
+            if name not in restricted:
+                memberships[name].append(service_tag)
+        rules = [
+            LanRule(from_=f"tag:{service_tag}", to=f"tag:{service_tag}"),
+            *(
+                LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
+                for name in members
+                if name in restricted
+            ),
+        ]
+    elif interconnect:
+        rules = [LanRule(from_="*", to="*")]
+    else:
+        rules = [
+            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tag}")
+            for tag in tags.values()
+        ]
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(leased_client())
         # Install connectivity before boot: Compose peers must share a network;

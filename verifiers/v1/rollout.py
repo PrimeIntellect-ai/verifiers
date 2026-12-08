@@ -493,7 +493,6 @@ class Rollout:
                 vms = tool_vms(
                     toolsets,
                     runtime.backend.config,
-                    composed=spec is not None,
                     borrowed=self._borrowed_runtime is not None,
                 )
                 if self._restore is not None:
@@ -674,6 +673,7 @@ class Rollout:
                     {
                         name: self.deployment.target(name)
                         for name in self.deployment.target_backends
+                        if name not in self.deployment.tool_vms
                     }
                     if self.deployment.spec is not None
                     else {}
