@@ -122,12 +122,18 @@ def test_rlm_image_input_is_opt_in():
 def test_rlm_population_is_sent_and_recorded():
     config = RLMHarnessConfig(
         id="rlm",
-        population={"founders": 3, "max_agent_turns": 80, "scored_on": "workspace"},
+        population={
+            "founders": 3,
+            "max_agent_turns": 80,
+            "scored_on": "workspace",
+            "message_delivery": "push",
+        },
     )
     assert _sent_policy(config, DockerConfig())["population"] == {
         "founders": 3,
         "max_agent_turns": 80,
         "scored_on": "workspace",
+        "message_delivery": "push",
     }
     assert "population" not in _sent_policy(RLMHarnessConfig(id="rlm"), DockerConfig())
 
