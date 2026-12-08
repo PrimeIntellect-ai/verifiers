@@ -3,6 +3,7 @@ expired agent deadline stops the rollout as a timeout."""
 
 import asyncio
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -187,6 +188,375 @@ async def test_each_sample_keeps_its_tool_result_across_assistant_replays():
         changed_catalog, "anthropic_messages", first_path
     )
     assert restored.messages[-1].content == "First result"
+
+
+def code_mode_session(version):
+    def block_reviewed(request: vf.Request):
+        probe = request.messages[-1]
+        if (
+            isinstance(probe, vf.ToolMessage)
+            and probe.content == ""
+            and probe.tool_call_id == "blocked"
+        ):
+            probe.content = "Blocked by policy."
+            return request
+
+    return RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        make_trace(),
+        request_interceptors=[block_reviewed],
+        gates_tools=True,
+        codex_version=version,
+    )
+
+
+async def propose_tools(
+    session,
+    calls,
+    *,
+    label="go",
+    messages=None,
+    dialect="responses",
+    thread=None,
+    result="Script completed\nWall time 0.1 seconds\nOutput:\n",
+):
+    prompt = [vf.UserMessage(content=label)] if messages is None else list(messages)
+    assistant = AssistantMessage(tool_calls=calls)
+    turn = graph.prepare_turn(session.trace, prompt, dialect=dialect)
+    node = turn.commit(
+        vf.Response(
+            id="", created=0, model="test", message=assistant, finish_reason="stop"
+        )
+    )
+    stopped = await session.gate_tool_calls(node, dialect, codex_thread_id=thread)
+    receipt = vf.Request(
+        messages=[
+            *prompt,
+            assistant,
+            vf.ToolMessage(tool_call_id=calls[0].id, content=result),
+        ]
+    )
+    return stopped, receipt
+
+
+def running_result(cell_id: str) -> str:
+    return f"Script running with cell ID {cell_id}\nWall time 0.1 seconds\nOutput:\n"
+
+
+@pytest.mark.parametrize("namespace", [None, "", "functions"])
+async def test_legacy_codex_exec_requires_a_denied_nested_call(namespace):
+    session = code_mode_session("0.172.0")
+    call = vf.ToolCall(
+        id="blocked",
+        name="exec",
+        type="custom",
+        namespace=namespace,
+        arguments="text('hello')",
+    )
+    stopped, receipt = await propose_tools(session, [call], thread="child")
+    assert stopped is None
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+
+    other = vf.ToolCall(
+        id="permitted", name="exec", type="custom", arguments="text('other')"
+    )
+    await propose_tools(session, [other], label="other task", thread="root")
+    assert (await session.decide_tool("exec-a", "Bash", {}, codex_thread_id="root"))[
+        "action"
+    ] == "allow"
+    with pytest.raises(HarnessError, match="issuing turn"):
+        await session.decide_tool("exec-ambiguous", "Bash", {})
+    with pytest.raises(HarnessError, match="Cannot attribute"):
+        await session.decide_tool("foreign-hook", "Bash", {}, codex_thread_id="child")
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+    for child in (f"exec-{uuid4()}", f"exec-{uuid4()}"):
+        verdict = await session.decide_tool(child, "Bash", {}, codex_thread_id="child")
+        assert verdict["action"] == "deny"
+        assert verdict["message"]["tool_call_id"] == child
+        assert verdict["message"]["content"] == "Blocked by policy."
+
+    restored = code_mode_session("0.172.0")
+    restored.trace = session.trace
+    restored.restore(session.checkpoint())
+    assert (await restored.decide_tool("exec-d", "Bash", {}, codex_thread_id="root"))[
+        "action"
+    ] == "allow"
+    rewritten, _, _ = await restored.rewrite_request(receipt, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+
+@pytest.mark.parametrize("version", ["0.170.0", "0.171.0", "0.172.0"])
+async def test_legacy_codex_stops_before_delivering_ambiguous_wrappers(version):
+    session = code_mode_session(version)
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
+    )
+    allowed = blocked.model_copy(update={"id": "permitted"})
+    stopped, _ = await propose_tools(session, [allowed, blocked])
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+    wait = vf.ToolCall(id="blocked", name="wait", arguments='{"cell_id":"earlier"}')
+    stopped, _ = await propose_tools(session, [wait], label="wait for an earlier cell")
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+
+async def test_legacy_yielded_exec_keeps_its_thread_until_wait_finishes():
+    session = code_mode_session("0.172.0")
+    allowed = vf.ToolCall(
+        id="first", name="exec", type="custom", arguments="text('ok')"
+    )
+    blocked = allowed.model_copy(update={"id": "blocked"})
+    _, receipt = await propose_tools(
+        session, [allowed], thread="root", result=running_result("first-cell")
+    )
+    await session.rewrite_request(receipt, dialect="responses")
+    stopped, _ = await propose_tools(session, [blocked], label="overlap", thread="root")
+    assert stopped is not None and stopped[0] == "block_reviewed"
+
+    restored = code_mode_session("0.172.0")
+    restored.trace = session.trace
+    restored.restore(session.checkpoint())
+    wait = vf.ToolCall(id="join", name="wait", arguments='{"cell_id":"first-cell"}')
+    _, finished = await propose_tools(restored, [wait], label="join", thread="root")
+    await restored.rewrite_request(finished, dialect="responses")
+    assert not restored.open_legacy_execs
+    stopped, _ = await propose_tools(
+        restored, [blocked], label="after join", thread="root"
+    )
+    assert stopped is None
+
+
+async def test_overlapping_allowed_legacy_execs_still_gate_nested_calls():
+    session = code_mode_session("0.172.0")
+    first = vf.ToolCall(id="first", name="exec", type="custom", arguments="text('1')")
+    second = vf.ToolCall(id="second", name="exec", type="custom", arguments="text('2')")
+    stopped, yield1 = await propose_tools(
+        session,
+        [first],
+        label="start first",
+        thread="root",
+        result=running_result("cell-1"),
+    )
+    assert stopped is None
+    await session.rewrite_request(yield1, dialect="responses")
+
+    stopped, yield2 = await propose_tools(
+        session,
+        [second],
+        messages=yield1.messages,
+        thread="root",
+        result=running_result("cell-2"),
+    )
+    assert stopped is None
+    # Nested hook while second allowed exec runs alongside first yielded cell.
+    assert (
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
+    )["action"] == "allow"
+
+    # Both cells yielded and the model polls with wait: hooks still reach the policy.
+    await session.rewrite_request(yield2, dialect="responses")
+    wait = vf.ToolCall(id="poll", name="wait", arguments='{"cell_id":"cell-1"}')
+    stopped, _ = await propose_tools(
+        session, [wait], messages=yield2.messages, thread="root"
+    )
+    assert stopped is None
+    assert (
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {}, codex_thread_id="root")
+    )["action"] == "allow"
+
+
+async def test_unknown_hook_thread_fails_closed_across_threads_on_wait_turns():
+    session = code_mode_session("0.172.0")
+    for thread, call_id, cell_id in (
+        ("thread-a", "exec-a", "cell-a"),
+        ("thread-b", "exec-b", "cell-b"),
+    ):
+        call = vf.ToolCall(
+            id=call_id, name="exec", type="custom", arguments=f"text('{thread}')"
+        )
+        stopped, yielded = await propose_tools(
+            session, [call], label=thread, thread=thread, result=running_result(cell_id)
+        )
+        assert stopped is None
+        await session.rewrite_request(yielded, dialect="responses")
+        wait = vf.ToolCall(
+            id=f"wait-{call_id}", name="wait", arguments=f'{{"cell_id":"{cell_id}"}}'
+        )
+        stopped, _ = await propose_tools(
+            session, [wait], messages=yielded.messages, thread=thread
+        )
+        assert stopped is None
+
+    # Known thread ID still resolves to its own yielded cell.
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="thread-a"
+        )
+    )["action"] == "allow"
+    # Unknown or omitted thread ID must not pick another thread's yielded cell.
+    for thread in ("unseen-session-id", None):
+        with pytest.raises(HarnessError, match="issuing turn"):
+            await session.decide_tool(
+                f"exec-{uuid4()}", "Bash", {}, codex_thread_id=thread
+            )
+
+
+async def test_threadless_branched_cells_fail_closed_on_wait_turns():
+    session = code_mode_session("0.172.0")
+    shared_root = [vf.UserMessage(content="shared root")]
+    for call_id, cell_id in (("exec-1", "cell-1"), ("exec-2", "cell-2")):
+        call = vf.ToolCall(
+            id=call_id, name="exec", type="custom", arguments=f"text('{call_id}')"
+        )
+        stopped, yielded = await propose_tools(
+            session, [call], messages=shared_root, result=running_result(cell_id)
+        )
+        assert stopped is None
+        await session.rewrite_request(yielded, dialect="responses")
+        wait = vf.ToolCall(
+            id=f"wait-{call_id}", name="wait", arguments=f'{{"cell_id":"{cell_id}"}}'
+        )
+        stopped, _ = await propose_tools(session, [wait], messages=yielded.messages)
+        assert stopped is None
+    with pytest.raises(HarnessError, match="issuing turn"):
+        await session.decide_tool(f"exec-{uuid4()}", "Bash", {})
+
+    # A known thread still resolves cleanly even when threadless cells exist elsewhere.
+    tagged_call = vf.ToolCall(
+        id="exec-tagged", name="exec", type="custom", arguments="text('tagged')"
+    )
+    stopped, tagged_yield = await propose_tools(
+        session,
+        [tagged_call],
+        label="tagged",
+        thread="known-thread",
+        result=running_result("cell-tagged"),
+    )
+    assert stopped is None
+    await session.rewrite_request(tagged_yield, dialect="responses")
+    tagged_wait = vf.ToolCall(
+        id="wait-tagged", name="wait", arguments='{"cell_id":"cell-tagged"}'
+    )
+    stopped, _ = await propose_tools(
+        session, [tagged_wait], messages=tagged_yield.messages, thread="known-thread"
+    )
+    assert stopped is None
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="known-thread"
+        )
+    )["action"] == "allow"
+
+    # A threadless yielded exec followed by a tagged wait on the same branch resolves
+    # when the hook sends that branch's thread ID.
+    late_exec = vf.ToolCall(
+        id="exec-late", name="exec", type="custom", arguments="text('late')"
+    )
+    stopped, late_yield = await propose_tools(
+        session, [late_exec], label="late", result=running_result("cell-late")
+    )
+    assert stopped is None
+    await session.rewrite_request(late_yield, dialect="responses")
+    late_wait = vf.ToolCall(
+        id="wait-late", name="wait", arguments='{"cell_id":"cell-late"}'
+    )
+    stopped, finished = await propose_tools(
+        session, [late_wait], messages=late_yield.messages, thread="late-thread"
+    )
+    assert stopped is None
+    assert (
+        await session.decide_tool(
+            f"exec-{uuid4()}", "Bash", {}, codex_thread_id="late-thread"
+        )
+    )["action"] == "allow"
+    # Completing the tagged wait retires the earlier threadless exec on that branch.
+    await session.rewrite_request(finished, dialect="responses")
+    assert all(call_id != "exec-late" for _, call_id in session.open_legacy_execs)
+
+
+async def test_codex_hook_falls_back_when_hook_thread_id_is_unseen():
+    session = code_mode_session("0.172.0")
+    call = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
+    )
+    stopped, receipt = await propose_tools(session, [call], thread="fork-thread-id")
+    assert stopped is None
+    # A forked Codex thread sends its own thread-id header on model requests while
+    # PreToolUse reports the parent session_id; single active leaf still resolves.
+    verdict = await session.decide_tool(
+        f"exec-{uuid4()}", "Bash", {}, codex_thread_id="parent-session-id"
+    )
+    assert verdict["action"] == "deny"
+    assert verdict["message"]["content"] == "Blocked by policy."
+    rewritten, _, _ = await session.rewrite_request(receipt, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+
+async def test_legacy_nested_denial_cannot_acknowledge_a_still_running_script():
+    session = code_mode_session("0.172.0")
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('hi')"
+    )
+    _, receipt = await propose_tools(session, [blocked], result=running_result("busy"))
+    assert (await session.decide_tool(f"exec-{uuid4()}", "Bash", {}))[
+        "action"
+    ] == "deny"
+    with pytest.raises(HarnessError, match="completion"):
+        await session.rewrite_request(receipt, dialect="responses")
+
+
+async def test_native_codex_requires_original_id_and_allows_nested_tools_of_sibling():
+    session = code_mode_session("custom-build")
+    blocked = vf.ToolCall(
+        id="blocked", name="exec", type="custom", arguments="text('blocked')"
+    )
+    allowed = blocked.model_copy(
+        update={"id": "allowed", "arguments": "text('allowed')"}
+    )
+    stopped, receipt = await propose_tools(session, [blocked, allowed])
+    assert stopped is None
+    with pytest.raises(HarnessError):
+        await session.decide_tool("different-id", "exec", blocked.arguments)
+    assert (await session.decide_tool("allowed", "exec", allowed.arguments))[
+        "action"
+    ] == "allow"
+    assert (await session.decide_tool(f"exec-{uuid4()}", "Bash", {}))[
+        "action"
+    ] == "allow"
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect="responses")
+    assert (await session.decide_tool("blocked", "exec", blocked.arguments))[
+        "action"
+    ] == "deny"
+    assert (await session.decide_tool("exec-child", "Bash", {}))["action"] == "allow"
+    rewritten, _, _ = await session.rewrite_request(receipt, dialect="responses")
+    assert rewritten.messages[-1].content == "Blocked by policy."
+
+
+@pytest.mark.parametrize(
+    "version,dialect,kind,name,namespace",
+    [
+        (None, "responses", "function", "wait", None),
+        (None, "responses", "custom", "exec", None),
+        ("0.172.0", "chat_completions", "function", "wait", None),
+        ("0.172.0", None, "function", "wait", None),
+        ("0.172.0", "responses", "custom", "exec", "another"),
+        ("0.172.0", "responses", "function", "wait", "another"),
+        ("0.173.0", "responses", "custom", "exec", "functions"),
+        ("0.172.0", "responses", "function", "Bash", None),
+    ],
+)
+async def test_direct_tool_still_requires_gate(version, dialect, kind, name, namespace):
+    session = code_mode_session(version)
+    call = vf.ToolCall(
+        id="blocked", type=kind, name=name, namespace=namespace, arguments="{}"
+    )
+    stopped, receipt = await propose_tools(session, [call], dialect=dialect)
+    assert stopped is None
+    with pytest.raises(HarnessError, match="never consulted"):
+        await session.rewrite_request(receipt, dialect=dialect)
 
 
 def make_rollout(trace: vf.Trace, session, time_remaining=None):

@@ -19,6 +19,7 @@ try {
     headers: { Authorization: "Bearer " + __SECRET__, "Content-Type": "application/json" },
     body: JSON.stringify({
       tool_call_id: hook.tool_use_id,
+      codex_thread_id: hook.agent_id ?? hook.session_id,
       name: hook.tool_name,
       arguments: hook.tool_input,
     }),
