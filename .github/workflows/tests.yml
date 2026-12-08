@@ -200,7 +200,7 @@ jobs:
 
       - name: Build base harness image for Docker
         if: matrix.behavior == 'Split Execution' || matrix.behavior == 'Scoring Network'
-        run: docker build --target base --tag ghcr.io/primeintellect-ai/verifiers-harness-base:v1 images/harness
+        run: docker build --target base --tag ghcr.io/primeintellect-ai/verifiers-harness-base:v1 -f images/harness/Dockerfile .
 
       - name: Run integration tests
         run: |
