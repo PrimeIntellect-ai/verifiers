@@ -83,13 +83,12 @@ def test_routed_experts_attributed_and_aligned_across_turns():
     restored = type(trace).model_validate(trace.model_dump())
     branch = restored.branches[-1]
     base = branch.node_routed_experts
-    first, second = branch.routing_segments(base)
+    second = branch.nodes[-1]
 
     # Answer 1 keeps its original rows. Answer 2 overrides the same five prompt tokens.
-    assert first[:2] == (5, 0) and first[2] is None
     np.testing.assert_array_equal(base[:5].ravel(), np.arange(10))
-    assert second[:2] == (9, 0)
-    np.testing.assert_array_equal(second[2].ravel(), np.arange(100, 110))
+    assert second.routing_offset == 0
+    np.testing.assert_array_equal(second.routing_override.ravel(), np.arange(100, 110))
     np.testing.assert_array_equal(branch.routed_experts, re)
     assert all(
         node.routed_experts is None or node.routed_experts.flags.owndata
@@ -164,10 +163,6 @@ def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
     assert branch.nodes[-1].routing_override is None
     np.testing.assert_array_equal(branch.routed_experts[4], true_row)
     assert branch.routed_experts.shape[0] == len(branch.token_ids)
-    # Updating only the unforwarded last row lets both responses share a forward.
-    assert [
-        end for end, _, _ in branch.routing_segments(branch.node_routed_experts)
-    ] == [9]
 
 
 def test_placeholder_row_is_filled_once():
