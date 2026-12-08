@@ -907,7 +907,22 @@ class PrimeBackend(RuntimeBackend):
                         paused = await self._client.pause(self.info.id)
                         snapshots = [Snapshot(id=paused.checkpoint_id)]
                     else:
-                        paused = await self._client.pause_lan_network(network)
+                        # Back-to-back saves on a resumed LAN network can briefly hit
+                        # HTTP 409 while Prime clears a previous member's queued
+                        # checkpoint record; retry briefly before giving up.
+                        pause_deadline = time.monotonic() + 15.0
+                        while True:
+                            try:
+                                paused = await self._client.pause_lan_network(network)
+                                break
+                            except Exception as e:
+                                if (
+                                    "already queued" in str(e).lower()
+                                    and time.monotonic() < pause_deadline
+                                ):
+                                    await asyncio.sleep(1)
+                                    continue
+                                raise
                         resume = paused.id
                         self._network_pauses.add(paused.id)
                         ids = {m.sandbox_id: m.checkpoint_id for m in paused.members}

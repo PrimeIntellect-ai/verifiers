@@ -186,6 +186,28 @@ async def test_ensure_running_resumes_paused_sandbox(monkeypatch):
     assert client.running["a"] is True
 
 
+async def test_network_pause_retries_transient_already_queued_409(monkeypatch):
+    class QueuedOnce(Network):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        async def pause_lan_network(self, network):
+            self.attempts += 1
+            if self.attempts == 1:
+                self.calls.append("pause:409")
+                raise RuntimeError(
+                    "HTTP 409: Failed to network pause sandbox: Checkpoint is already queued as a checkpoint"
+                )
+            return await super().pause_lan_network(network)
+
+    client = QueuedOnce()
+    box, vm = members(monkeypatch, client)
+    snapshots = await box.snapshot_network([vm])
+    assert [s.id for s in snapshots] == ["s-a", "s-b"]
+    assert client.calls[:2] == ["pause:409", "pause"]
+
+
 async def test_a_lost_network_pause_resumes_the_newest_network_checkpoint(
     monkeypatch,
 ):
