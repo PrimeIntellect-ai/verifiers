@@ -9,7 +9,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    NonNegativeFloat,
     NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     model_validator,
 )
@@ -43,6 +45,7 @@ class _SessionSnapshot(BaseModel):
     session_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")
     metrics: dict[str, int | float]
     last_stop_reason: str | None = None
+    population: dict[str, Any] | None = None
 
 
 _TRUNCATION_STOPS = {
@@ -66,6 +69,37 @@ class CompactionConfig(BaseConfig):
     max_attempts: PositiveInt | None = None
     """Summary-generation attempts within one compaction cycle; `None` =
     nano-rlm's default (5). Set 1 for training without summary resampling."""
+
+
+class PopulationConfig(BaseConfig):
+    """Run the rollout as one population episode of peer RLM agents: founders admitted
+    together, any agent can spawn peers, message the others and share a board, and the
+    episode ends once no agent can act again or a budget or the wall clock runs out. All
+    agents' model calls land in the rollout's one trace. Unset fields defer to nano-rlm's
+    defaults."""
+
+    founders: PositiveInt | None = None
+    """Peer agents admitted when the episode starts."""
+    max_live_agents: PositiveInt | None = None
+    """Peer agents holding a kernel at once, idle ones included."""
+    max_total_agents: PositiveInt | None = None
+    """Peer agents admitted over the episode, founders included."""
+    idle_grace_seconds: NonNegativeFloat | None = None
+    """How long an idle peer keeps its kernel before an admission may retire it."""
+    reminder_seconds: NonNegativeFloat | None = None
+    """Interval at which an idle peer with unread messages is reminded; 0 disables it."""
+    allow_agent_lookup_agent_history: bool | None = None
+    """Let peers read each other's conversations without waking them."""
+    max_seconds: PositiveFloat | None = None
+    """Episode wall clock: when it runs out every agent stops and the episode is scored."""
+    scored_on: Literal["answer", "workspace"] | None = None
+    """What the task scores: the submitted episode answer, or the final shared workspace
+    (e.g. a repository's tests)."""
+    max_agent_turns: PositiveInt | None = None
+    """Model calls one agent may make over the episode."""
+    artifacts: list[str] | None = None
+    """Final files the task scores (relative to the working directory); agents replace
+    them only through revision-checked publication."""
 
 
 class RLMHarnessConfig(HarnessConfig):
@@ -133,6 +167,10 @@ class RLMHarnessConfig(HarnessConfig):
     `max_depth`); unset falls back to `append_to_system_prompt`."""
     leaf_append_to_system_prompt: str | None = None
     """Append for depth-capped leaf engines; unset falls back to the sub-agent append."""
+    population: PopulationConfig | None = None
+    """Run the rollout as a population episode instead of one root agent's tree; the
+    trace's reply is the population's episode answer. `max_concurrent_subagents` then
+    bounds each peer's own tree, and the tree-total budgets span the whole episode."""
 
     @model_validator(mode="after")
     def reject_disabled_tools(self) -> "RLMHarnessConfig":
@@ -228,6 +266,10 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
+        if self.config.population is not None:
+            policy_knobs["population"] = self.config.population.model_dump(
+                exclude_none=True
+            )
         appends = [
             text
             for text in (system_prompt, self.config.append_to_system_prompt)
@@ -312,6 +354,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if snapshot.session_id != trace.id:
             raise ValueError("RLM session snapshot does not match the rollout")
         trace.record_metrics(snapshot.metrics)
+        if snapshot.population is not None:
+            trace.info["rlm_population"] = snapshot.population
         if trace.is_format_violation:
             trace.stop("format_violation")
         if condition := _TRUNCATION_STOPS.get(snapshot.last_stop_reason or ""):
