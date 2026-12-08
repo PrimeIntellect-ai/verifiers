@@ -516,53 +516,6 @@ class Branch(BaseModel):
             rows[last.routing_offset : last.routing_offset + len(patch)] = patch
         return rows
 
-    def routing_segments(
-        self, base: np.ndarray
-    ) -> Iterator[tuple[int, int, np.ndarray | None]]:
-        """Split a branch into `(end, routing_offset, routing_override)` forward passes
-        whenever a later turn routes an earlier turn's prefix differently."""
-
-        def prefix_patch(node: MessageNode, end: int):
-            """Compare the experts used in the prefix up until `end` with those in `base`.
-
-            If they match, return (0, None). Otherwise, return the first position
-            where they differ and this call's routes through the last such position.
-            """
-            offset, patch = node.routing_offset, node.routing_override
-            if patch is None or offset >= end:
-                return 0, None
-            observed = patch[: end - offset]
-            # The cut can leave unchanged rows at the end. Trim them so two turns
-            # with identical routes on this prefix give identical results.
-            return graph._changed_routes(
-                base[offset : offset + len(observed)], observed, offset
-            )
-
-        # Consecutive answers can share a forward pass if both calls used the same
-        # experts for every token needed to predict the earlier answer. Otherwise,
-        # split after the earlier answer so each can use its own routes.
-        end = previous_end = 0
-        previous = None
-        for node in self.nodes:
-            end += len(node.token_ids)
-            if not node.sampled:
-                continue
-            if previous is not None:
-                # Token i predicts token i+1, so previous only depends on tokens before previous_end - 1.
-                left, a = prefix_patch(previous, previous_end - 1)
-                right, b = prefix_patch(node, previous_end - 1)
-                if left != right or not np.array_equal(a, b):
-                    yield (
-                        previous_end,
-                        previous.routing_offset,
-                        previous.routing_override,
-                    )
-            previous, previous_end = node, end
-        if previous is not None:
-            yield len(base), previous.routing_offset, previous.routing_override
-        elif not any(node.routing_override is not None for node in self.nodes):
-            yield len(base), 0, None
-
     @property
     def sampler_support(self) -> SamplerSupport | None:
         """The sampler support aligned to this branch's token ids: one row per token, empty
