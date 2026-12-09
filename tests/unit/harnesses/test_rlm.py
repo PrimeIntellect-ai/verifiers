@@ -151,3 +151,32 @@ def test_rlm_population_is_sent_and_recorded():
         },
     )
     assert trace.info["rlm_population"] == summary
+
+
+def test_rlm_population_governance_is_sent():
+    config = RLMHarnessConfig(
+        id="rlm",
+        version="feat/democratic-governance",
+        population={
+            "founders": 3,
+            "scored_on": "workspace",
+            "governance": {
+                "mode": "democratic",
+                "quorum": 2,
+                "max_rules": 5,
+                "evidence_only_posts": True,
+                "require_quorum_for_submit": True,
+            },
+        },
+    )
+    assert _sent_policy(config, DockerConfig())["population"] == {
+        "founders": 3,
+        "scored_on": "workspace",
+        "governance": {
+            "mode": "democratic",
+            "quorum": 2,
+            "max_rules": 5,
+            "evidence_only_posts": True,
+            "require_quorum_for_submit": True,
+        },
+    }

@@ -71,6 +71,27 @@ class CompactionConfig(BaseConfig):
     nano-rlm's default (5). Set 1 for training without summary resampling."""
 
 
+class GovernanceConfig(BaseConfig):
+    """Institutional governance controls layered on a population's shared board."""
+
+    mode: Literal["none", "democratic"] | None = None
+    """Governance mode: `none` keeps the plain board; `democratic` enables structured
+    claims, quorum voting, evidence posts and rule caps."""
+    quorum: PositiveInt | None = None
+    """Default vote quorum for proposals and done consensus."""
+    claim_ttl_s: PositiveFloat | None = None
+    """Default lease duration (seconds) for atomic board claims."""
+    max_rules: PositiveInt | None = None
+    """Cap on active entries posted under topic="rule"."""
+    evidence_only_posts: bool | None = None
+    """Restrict structured posts to factual/institutional topics ("evidence",
+    "proposal", "rule")."""
+    require_quorum_for_submit: bool | None = None
+    """Require a passing quorum vote on `done_proposal_id` before population.submit."""
+    done_proposal_id: str | None = Field(default=None, min_length=1)
+    """Proposal ID checked when `require_quorum_for_submit` is enabled."""
+
+
 class PopulationConfig(BaseConfig):
     """Run the rollout as one population episode of peer RLM agents: founders admitted
     together, any agent can spawn peers, message the others and share a board, and the
@@ -103,6 +124,9 @@ class PopulationConfig(BaseConfig):
     artifacts: list[str] | None = None
     """Final files the task scores (relative to the working directory); agents replace
     them only through revision-checked publication."""
+    governance: GovernanceConfig | None = None
+    """Optional democratic governance controls (claims, quorum voting, evidence posts,
+    rule caps); requires a nano-rlm ref supporting population governance."""
 
 
 class RLMHarnessConfig(HarnessConfig):
