@@ -330,11 +330,16 @@ class PrimeBackend(RuntimeBackend):
             )
 
     async def _prepare_booted(self) -> None:
+        # Check `/etc/hosts` directly rather than `getent hosts`: offline VMs
+        # (`boot_offline=True`) block DNS to `8.8.8.8`, so an NSS fallback to DNS
+        # stalls for 5–20 s on glibc's resolver timeout.
         await self._client.execute_command(
             self.info.id,
             f"mkdir -p {shlex.quote(self.config.workdir)} && "
-            '(getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
-            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts)',
+            'h="$(cat /proc/sys/kernel/hostname)" && '
+            '(awk -v h="$h" \'{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) '
+            "if ($i == h) { ok = 1; exit } } END { exit !ok }' /etc/hosts 2>/dev/null || "
+            'printf "127.0.1.1 %s\\n" "$h" >> /etc/hosts)',
         )
         await validate_runtime_mounts(self.bind(), [])
 
