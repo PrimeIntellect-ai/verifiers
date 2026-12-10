@@ -54,6 +54,12 @@ _MAX_TOTAL_BUFFERED_BYTES = 64 * 1024 * 1024
 """Maximum aggregate in-memory file buffer across open FUSE handles before promoting to ranged I/O."""
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 """Virtual/resident address-space ceiling for the isolated FUSE daemon subprocess."""
+_FUSE_OP_TIMEOUT = 20.0
+"""Per-operation workspace FS timeout (seconds) so hung workspace VMs fail fast."""
+_CIRCUIT_BREAKER_THRESHOLD = 3
+"""Consecutive transport/timeout failures before short-circuiting FUSE RPCs."""
+_CIRCUIT_BREAKER_COOLDOWN = 5.0
+"""Seconds to fast-fail FUSE RPCs with EIO while the workspace circuit is open."""
 _STAT_FMT = "%f %s %h %u %g %X %Y %Z"
 _ROOT_SYNTHETIC_ST = {
     "st_mode": stat_mod.S_IFDIR | 0o755,
@@ -109,9 +115,10 @@ def _to_fuse_stat(st: dict[str, Any]) -> dict[str, int]:
 class WorkspaceFSClient:
     """Async POSIX executor on a workspace `Runtime` using only portable `sh`."""
 
-    def __init__(self, runtime: Runtime, root: str) -> None:
+    def __init__(self, runtime: Runtime, root: str, *, op_timeout: float = _FUSE_OP_TIMEOUT) -> None:
         self.runtime = runtime
         self.root = posixpath.normpath(root or "/app")
+        self.op_timeout = op_timeout
 
     def _abs_path(self, rel: str) -> str:
         rel = (rel or "").lstrip("/")
@@ -191,6 +198,17 @@ class WorkspaceFSClient:
                 await self.runtime.run(["rm", "-f", "--", tmp], {})
 
     async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
+        import asyncio
+
+        try:
+            async with asyncio.timeout(self.op_timeout):
+                return await self._call_inner(op, path, **kwargs)
+        except TimeoutError as exc:
+            raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
+
+    async def _call_inner(
+        self, op: str, path: str = "", **kwargs: Any
+    ) -> dict[str, Any]:
         full = self._abs_path(path)
         q = shlex.quote(full)
         if op == "stat":
@@ -338,11 +356,14 @@ class _OpenFile:
 class _RelayFSClient:
     """Thread-safe keep-alive HTTP client posting FUSE ops to loopback `Relay` `/workspace-fs`."""
 
-    def __init__(self, url: str, secret: str) -> None:
+    def __init__(
+        self, url: str, secret: str, *, timeout: float = _FUSE_OP_TIMEOUT + 5.0
+    ) -> None:
         parts = urllib.parse.urlsplit(url)
         self._host = parts.hostname or "127.0.0.1"
         self._port = parts.port or (443 if parts.scheme == "https" else 80)
         self._path = parts.path or "/workspace-fs"
+        self._timeout = timeout
         self._headers = {
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
@@ -352,12 +373,12 @@ class _RelayFSClient:
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         body = json.dumps({"op": op, "path": path, **kwargs}).encode()
         last_err: Exception | None = None
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 conn = getattr(self._local, "conn", None)
                 if conn is None:
                     conn = http.client.HTTPConnection(
-                        self._host, self._port, timeout=120
+                        self._host, self._port, timeout=self._timeout
                     )
                     self._local.conn = conn
                 conn.request("POST", self._path, body=body, headers=self._headers)
@@ -370,15 +391,20 @@ class _RelayFSClient:
                         err_no, str(data.get("error") or f"HTTP {resp.status}")
                     )
                 return data
+            except TimeoutError as exc:
+                self._reset()
+                raise OSError(errno.ETIMEDOUT, str(exc or "workspace-fs timeout")) from exc
             except OSError as exc:
                 if (
                     exc.errno
                     and exc.errno != errno.EPIPE
-                    and not isinstance(exc, (ConnectionError, TimeoutError))
+                    and not isinstance(exc, ConnectionError)
                 ):
                     raise
                 last_err = exc
                 self._reset()
+                if attempt == 1:
+                    break
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 self._reset()
@@ -416,6 +442,8 @@ def _make_fuse_ops(
             self._dir_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
             self._next_fh = 1
             self._handles: dict[int, _OpenFile] = {}
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
 
         def _put_stat_locked(self, rel: str, entry: _CacheEntry) -> None:
             self._stat_cache[rel] = entry
@@ -688,9 +716,14 @@ def _make_fuse_ops(
                     self._seen_invalidate_ns = mtime
                     self._stat_cache.clear()
                     self._dir_cache.clear()
+                    self._consecutive_failures = 0
+                    self._circuit_open_until = 0.0
 
         def invalidate_cache(self) -> None:
             self._invalidate(None)
+            with self._cache_lock:
+                self._consecutive_failures = 0
+                self._circuit_open_until = 0.0
 
         def _invalidate(self, rel_path: str | None = None) -> None:
             with self._cache_lock:
@@ -705,10 +738,37 @@ def _make_fuse_ops(
                     self._dir_cache.pop(key, None)
 
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
+            now = time.monotonic()
+            with self._cache_lock:
+                if now < self._circuit_open_until:
+                    raise FuseOSError(errno.EIO)
             try:
-                return self.rpc.call(op, path.lstrip("/"), **kwargs)
+                res = self.rpc.call(op, path.lstrip("/"), **kwargs)
             except OSError as exc:
-                raise FuseOSError(exc.errno or errno.EIO) from exc
+                code = exc.errno or errno.EIO
+                if code in (errno.EIO, errno.ETIMEDOUT):
+                    with self._cache_lock:
+                        self._consecutive_failures += 1
+                        if self._consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
+                            self._circuit_open_until = (
+                                time.monotonic() + _CIRCUIT_BREAKER_COOLDOWN
+                            )
+                else:
+                    with self._cache_lock:
+                        self._consecutive_failures = 0
+                raise FuseOSError(code) from exc
+            except Exception as exc:
+                with self._cache_lock:
+                    self._consecutive_failures += 1
+                    if self._consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
+                        self._circuit_open_until = (
+                            time.monotonic() + _CIRCUIT_BREAKER_COOLDOWN
+                        )
+                raise FuseOSError(errno.EIO) from exc
+            with self._cache_lock:
+                self._consecutive_failures = 0
+                self._circuit_open_until = 0.0
+            return res
 
         def _cached_stat(self, path: str) -> dict[str, int]:
             self._check_invalidation()
@@ -730,8 +790,12 @@ def _make_fuse_ops(
                 # Prefetch root directory entries on the first top-level stat so
                 # harness startup probes (.git, AGENTS.md, CLAUDE.md, etc.) cost
                 # 1 readdir RPC instead of 20-100 individual stat RPCs.
-                with contextlib.suppress(FuseOSError):
+                try:
                     self._cached_readdir("")
+                except FuseOSError as exc:
+                    if exc.errno in (errno.ETIMEDOUT, errno.EIO):
+                        raise
+                else:
                     with self._cache_lock:
                         cached = self._stat_cache.get(rel)
                         dir_cached = self._dir_cache.get("")
@@ -1039,7 +1103,7 @@ class _AsyncLoopFSClient:
     RAW_BYTES = True
 
     def __init__(
-        self, fs_client: WorkspaceFSClient, loop: Any, *, timeout: float = 120.0
+        self, fs_client: WorkspaceFSClient, loop: Any, *, timeout: float = _FUSE_OP_TIMEOUT
     ) -> None:
         self._fs = fs_client
         self._loop = loop
@@ -1051,6 +1115,7 @@ class _AsyncLoopFSClient:
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         import asyncio
+        import concurrent.futures
 
         t0 = time.perf_counter()
         fut = asyncio.run_coroutine_threadsafe(
@@ -1058,6 +1123,9 @@ class _AsyncLoopFSClient:
         )
         try:
             return fut.result(timeout=self._timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+            self._loop.call_soon_threadsafe(fut.cancel)
+            raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
         finally:
             dt = time.perf_counter() - t0
             with self._stats_lock:

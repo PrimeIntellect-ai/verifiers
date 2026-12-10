@@ -241,3 +241,71 @@ async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
     assert rt.range_reads >= 2
 
 
+async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() -> None:
+    FuseOSError = _install_fuse_stub()
+    from verifiers.v1.runtimes.fuse_mount import (
+        WorkspaceFSClient,
+        _AsyncLoopFSClient,
+        _make_fuse_ops,
+    )
+
+    loop = asyncio.get_running_loop()
+
+    class HangingRuntime:
+        def __init__(self) -> None:
+            self.started = 0
+            self.cancelled = 0
+
+        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
+            self.started += 1
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+
+    hung = HangingRuntime()
+    # Keep fs op_timeout > rpc timeout so _AsyncLoopFSClient exercises fut.cancel()
+    fs_hung = WorkspaceFSClient(hung, "/workspace", op_timeout=5.0)  # type: ignore[arg-type]
+    rpc_hung = _AsyncLoopFSClient(fs_hung, loop, timeout=0.1)
+    ops_hung = _make_fuse_ops(rpc_hung, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+
+    def probe_hung() -> int:
+        with pytest.raises(FuseOSError) as exc_info:
+            ops_hung.getattr("/top_level.txt")
+        return exc_info.value.errno
+
+    err = await asyncio.to_thread(probe_hung)
+    await asyncio.sleep(0.05)
+    leaked = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert err == errno.ETIMEDOUT
+    # Root prefetch failure is NOT swallowed into a second hung stat RPC!
+    assert hung.started == 1
+    assert hung.cancelled == 1
+    assert leaked == []
+
+    class DeadRuntime:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
+            self.calls += 1
+            raise SandboxError("workspace sandbox terminated (OOM)")
+
+    dead = DeadRuntime()
+    fs_dead = WorkspaceFSClient(dead, "/workspace")  # type: ignore[arg-type]
+    rpc_dead = _AsyncLoopFSClient(fs_dead, loop, timeout=1.0)
+    ops_dead = _make_fuse_ops(rpc_dead, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+
+    def probe_circuit() -> None:
+        # 3 consecutive SandboxErrors map cleanly to FuseOSError(EIO) and trip the circuit breaker
+        for i in range(5):
+            with pytest.raises(FuseOSError) as exc_info:
+                ops_dead.getattr(f"/sub/file_{i}.txt")
+            assert exc_info.value.errno == errno.EIO
+
+    await asyncio.to_thread(probe_circuit)
+    # Calls 4 and 5 were short-circuited without hitting DeadRuntime
+    assert dead.calls == 3
+
+
