@@ -589,7 +589,7 @@ class Rollout:
                             restore=harness_restore,
                             network=self.runtime_config,
                             needs_workspace_fs=getattr(
-                                self.harness, "needs_workspace_fs", True
+                                self.harness, "needs_workspace_fs", False
                             ),
                         )
                     ),
@@ -1226,7 +1226,7 @@ class Rollout:
                 "container runtime (docker or prime), not subprocess"
             )
         workdir = getattr(workspace.info, "workdir", None) or "/app"
-        needs_fs = getattr(self.harness, "needs_workspace_fs", True)
+        needs_fs = getattr(self.harness, "needs_workspace_fs", False)
         if needs_fs and workdir == "/" and workspace.type in ("docker", "prime"):
             raise SandboxError(
                 f"Harness {self.harness.config.id!r} requires a non-root workspace "

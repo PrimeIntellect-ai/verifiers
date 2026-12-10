@@ -450,7 +450,7 @@ class HarnessSessionHandle:
             ),
             "fuse_workspace": bool(
                 self.runtime.type == "prime"
-                and getattr(harness, "needs_workspace_fs", True)
+                and getattr(harness, "needs_workspace_fs", False)
             ),
         }
         if needs_task_pkg:
