@@ -17,6 +17,7 @@ import binascii
 import hashlib
 import os
 import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -110,13 +111,19 @@ def store_data_uri(blobs_dir: Path, uri: str) -> str:
     target = shard / name
     if _has_symlink(blobs_dir, shard, target):
         return uri
-    if not _remember(target):
+    cache_key = target.absolute()
+    if not _remember(cache_key):
         if not target.is_file():
             shard.mkdir(parents=True, exist_ok=True)
-            tmp = shard / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            tmp.write_bytes(raw)
-            os.replace(tmp, target)
-        _mark(target)
+            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=shard)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                os.replace(tmp, target)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+        _mark(cache_key)
     return f"{BLOB_SCHEME}{name}"
 
 
