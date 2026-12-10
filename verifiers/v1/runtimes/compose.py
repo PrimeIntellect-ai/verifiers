@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
+from verifiers.v1.runtimes import DockerBackend, DockerConfig
 from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.base import SERVICE_PORT
 from verifiers.v1.utils.aio import run_shielded
@@ -66,7 +66,7 @@ def _harbor_volume(name: str) -> str:
 
 @asynccontextmanager
 async def compose_project(
-    config: DockerConfig | PrimeConfig,
+    config: DockerConfig,
     spec: ComposeSpec,
     environment: dict[str, str],
 ) -> AsyncIterator["ComposeProject"]:
@@ -135,28 +135,16 @@ async def compose_project(
                 shutil.copytree,
                 Path(spec.directory).resolve(),
                 directory / "task",
-                symlinks=isinstance(config, PrimeConfig),
             )
         )
-        task_dir = (directory / "task").resolve()
-        if isinstance(config, PrimeConfig) and not (
-            task_dir / spec.file
-        ).resolve().is_relative_to(task_dir):
-            raise SandboxError("Native Compose files must be inside the task")
         authored = yaml.safe_load((directory / "task" / spec.file).read_text())
-        if isinstance(config, PrimeConfig) and (
-            authored.get("include")
-            or any(service.get("extends") for service in authored["services"].values())
-        ):
-            raise SandboxError("Native Compose does not support include or extends")
         for kind in ("volumes", "networks"):
             if any(
                 value and (value.get("name") or value.get("external"))
                 for value in authored.get(kind, {}).values()
             ):
                 raise SandboxError(f"Compose {kind} must use project-scoped names")
-        # Native Compose renames containers on the build host and keeps the name as an alias.
-        if isinstance(config, DockerConfig) and any(
+        if any(
             service.get("container_name") for service in authored["services"].values()
         ):
             raise SandboxError(
@@ -205,14 +193,6 @@ async def compose_project(
             )
         project_dir = f"{root}/task/{Path(spec.file).parent}"
         compose_argv += ["--project-directory", project_dir]
-        if isinstance(config, PrimeConfig):
-            env_file = Path(project_dir) / ".env"
-            if not env_file.resolve().is_relative_to(task_dir):
-                raise SandboxError("Native Compose .env must be inside the task")
-            compose_argv += [
-                "--env-file",
-                str(env_file) if env_file.exists() else os.devnull,
-            ]
         for file in (
             "base.json",
             f"task/{spec.file}",
@@ -241,17 +221,6 @@ async def compose_project(
         if config.memory is not None:
             compose_env["MEMORY"] = f"{round(config.memory * 1024)}M"
 
-        if isinstance(config, PrimeConfig):
-            # Resolve filenames without loading them: task env files cannot read host secrets.
-            unresolved = json.loads(
-                await compose("config", "--no-env-resolution", "--format", "json")
-            )
-            for service in unresolved["services"].values():
-                for env_file in service.get("env_file", []):
-                    if not Path(env_file["path"]).resolve().is_relative_to(task_dir):
-                        raise SandboxError(
-                            "Native Compose env_file must be inside the task"
-                        )
         resolved = json.loads(await compose("config", "--format", "json"))
         yield ComposeProject(
             directory,

@@ -1,4 +1,4 @@
-"""Resolve Compose on the build host; run its supported services as native Prime VMs."""
+"""Resolve Compose without Docker and run its supported services as native Prime VMs."""
 
 import asyncio
 import fcntl
@@ -10,7 +10,9 @@ import math
 import re
 import shlex
 import tarfile
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -21,10 +23,16 @@ from pydantic import ByteSize, TypeAdapter
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import PrimeConfig
-from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.backends.prime import leased_client
 from verifiers.v1.runtimes.base import RuntimeBackend, RuntimeProcess
-from verifiers.v1.runtimes.compose import ComposeSpec, compose_project
+from verifiers.v1.runtimes.compose import ComposeSpec
+from verifiers.v1.runtimes.compose_resolve import resolve_compose
+from verifiers.v1.runtimes.oci import (
+    ImageMeta,
+    fetch_oci_meta,
+    package_build_context,
+    resolve_dockerfile_meta,
+)
 from verifiers.v1.runtimes.private_network import lan_host
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -58,12 +66,14 @@ _SERVICE_FIELDS = {
     "network_mode",
     "container_name",
     "hostname",
-    # No effect: peers reach any port, and processes run without a terminal.
+    # No effect: peers reach any port, processes run without a terminal, and Prime VMs
+    # already have a PID 1 that reaps child processes.
     "ports",
     "tty",
     "stdin_open",
+    "init",
 }
-_BUILD_FIELDS = {"context", "dockerfile", "args", "target", "no_cache", "pull"}
+_BUILD_FIELDS = {"context", "dockerfile", "no_cache", "pull"}
 # Linux capability names in bit order (linux/capability.h).
 _CAPABILITIES = (
     "CHOWN",
@@ -142,8 +152,7 @@ class NativeService:
     localhost_forwards: dict[int, str] = field(default_factory=dict)
 
 
-def validate_native(project) -> dict[str, str]:
-    config = project.config
+def validate_native(config: dict, task_dir: Path) -> dict[str, str]:
     # Compose keeps top-level `x-*` extension blocks (YAML anchors); they configure nothing.
     if {key for key in config if not key.startswith("x-")} - {
         "name",
@@ -167,7 +176,7 @@ def validate_native(project) -> dict[str, str]:
     aliases = {}
     mounts: dict[str, set[tuple[str, str]]] = {}
     binds: list[tuple[str, str, Path, bool]] = []
-    task = (project.directory / "task").resolve()
+    task = task_dir.resolve()
     services = config["services"]
     network_owners = {}
     for name, service in services.items():
@@ -215,21 +224,24 @@ def validate_native(project) -> dict[str, str]:
                     f"Native Compose service {name!r} requires positive storage_opt.size"
                 )
         build = service.get("build", {})
-        if set(build) - _BUILD_FIELDS:
+        if set(build) - _BUILD_FIELDS or build.get("no_cache"):
             raise SandboxError(
                 f"Native Compose service {name!r} has unsupported build options"
             )
-        if build and not Path(build["context"]).resolve().is_relative_to(
-            (project.directory / "task").resolve()
-        ):
+        if build:
+            ctx = Path(build["context"]).resolve()
+            df = (ctx / build.get("dockerfile", "Dockerfile")).resolve()
+            if not ctx.is_relative_to(task):
+                raise SandboxError(
+                    f"Native Compose build context for {name!r} must be inside the task"
+                )
+            if not df.is_relative_to(ctx):
+                raise SandboxError(
+                    f"Native Compose Dockerfile for {name!r} must be inside its build context"
+                )
+        elif str(service.get("image") or "").startswith("prime/"):
             raise SandboxError(
-                f"Native Compose build context for {name!r} must be inside the task"
-            )
-        if build and not (
-            Path(build["context"]) / build.get("dockerfile", "Dockerfile")
-        ).resolve().is_relative_to((project.directory / "task").resolve()):
-            raise SandboxError(
-                f"Native Compose Dockerfile for {name!r} must be inside the task"
+                f"Native Compose service {name!r} cannot use a prebuilt prime/ image reference"
             )
         deploy = service.get("deploy", {})
         resources = deploy.get("resources", {})
@@ -353,210 +365,439 @@ def validate_native(project) -> dict[str, str]:
                     f"Native Compose binds overlapping task files writable at "
                     f"{name}:{target} and {other}:{other_target}"
                 )
+    # Reject cyclic depends_on graphs so NativeProcesses.start cannot deadlock.
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def check_deps(svc_name: str) -> None:
+        if svc_name in visited:
+            return
+        if svc_name in visiting:
+            raise SandboxError(
+                f"Native Compose has a cyclic depends_on involving {svc_name!r}"
+            )
+        visiting.add(svc_name)
+        for dep in config["services"][svc_name].get("depends_on", {}):
+            check_deps(dep)
+        visiting.remove(svc_name)
+        visited.add(svc_name)
+
+    for name in config["services"]:
+        check_deps(name)
     return network_owners
 
 
-async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, str]):
-    """Inspect stopped containers so Docker resolves image defaults and overrides."""
+# Process-local cache of completed remote Prime VM images: (image_name, tag) -> (ref, size_bytes).
+_REMOTE_IMAGE_CACHE: dict[tuple[str, str], tuple[str, int]] = {}
+_REMOTE_IMAGE_TAG = "v5"
+
+
+def _compose_health_to_oci(definition_health: dict | None, base_health: dict) -> dict:
+    """Convert Compose JSON healthcheck fields (lowercase) into OCI inspect shape (PascalCase)."""
+    if not definition_health:
+        return dict(base_health)
+    if definition_health.get("disable"):
+        return {"Test": ["NONE"]}
+    merged = dict(base_health)
+    mapping = {
+        "test": "Test",
+        "interval": "Interval",
+        "timeout": "Timeout",
+        "start_period": "StartPeriod",
+        "start_interval": "StartInterval",
+        "retries": "Retries",
+    }
+    for src, dst in mapping.items():
+        if src in definition_health and definition_health[src] is not None:
+            merged[dst] = definition_health[src]
+    return merged
+
+
+def _build_native_service(
+    name: str,
+    definition: dict,
+    meta: ImageMeta,
+    config: PrimeConfig,
+    networks_cfg: dict,
+) -> tuple[NativeService, set[str]]:
+    """Combine OCI/Dockerfile metadata with Compose overrides into a `NativeService`."""
+    user = definition.get("user") or meta.user
+    if user == "0":
+        user = "root"
+    if user and not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", user):
+        raise SandboxError(
+            f"Native Compose service {name!r} requires a named user without a group override"
+        )
+    if "entrypoint" in definition:
+        argv = [*definition["entrypoint"], *(definition.get("command") or [])]
+    else:
+        argv = [*meta.entrypoint, *definition.get("command", meta.cmd)]
+    if not argv:
+        raise SandboxError(f"Native Compose service {name!r} has no command")
+    health = _compose_health_to_oci(definition.get("healthcheck"), meta.healthcheck)
+    if health.get("Test", ["NONE"])[0] not in {"CMD", "CMD-SHELL", "NONE"}:
+        raise SandboxError(
+            f"Native Compose service {name!r} has an unsupported health check"
+        )
+    # Bridge-mode services join no project network and keep their internet.
+    definition.setdefault("networks", {})
+    internal = bool(definition["networks"]) and all(
+        networks_cfg[network].get("internal", False)
+        for network in definition["networks"]
+    )
+    if definition.get("cap_add") and user not in {None, "root"}:
+        raise SandboxError(f"Native Compose service {name!r} requires root for cap_add")
+    limits = definition.get("deploy", {}).get("resources", {}).get("limits", {})
+    options = config.model_dump(exclude={"image", "workdir", "cpu", "memory", "disk"})
+    options.update(
+        image=definition.get("image") or "",
+        workdir=definition.get("working_dir") or meta.workdir or "/",
+    )
+    authored = {
+        "cpu": definition.get("cpus", limits.get("cpus")),
+        "memory": definition.get("mem_limit", limits.get("memory")),
+        "disk": definition.get("storage_opt", {}).get("size"),
+    }
+    for resource, scale in (("cpu", 1), ("memory", 1024**3), ("disk", 1024**3)):
+        default = PrimeConfig.model_fields[resource].default
+        size = getattr(config, resource) if name == "main" else default
+        if authored[resource] is not None and size == default:
+            size = max(float(authored[resource]) / scale, default)
+        options[resource] = size
+    options["disk"] = max(options["disk"], math.ceil(meta.size_bytes / 1024**3) + 1)
+    if internal:
+        options.update(allow=[], block=["*"])
+    service = NativeService(
+        PrimeConfig(**options),
+        argv,
+        {**meta.env, **(definition.get("environment") or {})},
+        health,
+        list(meta.shell) or ["/bin/sh", "-c"],
+        definition,
+        user,
+        meta.stop_signal or "SIGTERM",
+        internal,
+        image_env=dict(meta.env),
+    )
+    return service, set(meta.exposed_ports) | set(definition.get("expose") or [])
+
+
+def _apply_localhost_forwards_and_deps(
+    services: dict[str, NativeService],
+    exposed_by_service: dict[str, set[str]],
+    network_owners: dict[str, str],
+) -> None:
+    for owner in dict.fromkeys(network_owners.values()):
+        members = [name for name in services if network_owners[name] == owner]
+        if len(members) == 1:
+            continue
+        ports: dict[int, str] = {}
+        for name in members:
+            for exposed in exposed_by_service.get(name, ()):
+                port, protocol = exposed.split("/")
+                if protocol != "tcp" or int(port) in ports:
+                    raise SandboxError(
+                        "Native Compose localhost groups require unique exposed TCP ports"
+                    )
+                ports[int(port)] = name
+        if not ports:
+            raise SandboxError(
+                "Native Compose network_mode service requires ports declared by expose or Dockerfile EXPOSE"
+            )
+        for name in members:
+            forwards = {port: peer for port, peer in ports.items() if peer != name}
+            if len(forwards) > 64:
+                raise SandboxError(
+                    f"Native Compose service {name!r} exceeds 64 localhost forwards"
+                )
+            services[name].localhost_forwards = forwards
+    for name, service in services.items():
+        for dependency, options in service.definition.get("depends_on", {}).items():
+            if options["condition"] == "service_healthy" and (
+                services[dependency].health.get("Test", ["NONE"])[0] == "NONE"
+            ):
+                raise SandboxError(
+                    f"Native Compose dependency {name!r} -> {dependency!r} requires a health check"
+                )
+
+
+async def _ensure_prime_image(
+    client: AsyncImageClient,
+    name: str,
+    context_path: Path,
+    dockerfile_rel: str,
+) -> tuple[str, int]:
+    """Return a cached Prime VM `(ref, size_bytes)`, uploading and building on a miss."""
+    tag = _REMOTE_IMAGE_TAG
+    cache_key = (name, tag)
+    if cache_key in _REMOTE_IMAGE_CACHE:
+        return _REMOTE_IMAGE_CACHE[cache_key]
+
+    async def lookup() -> list:
+        return [
+            image
+            for image in (await client.list(search=name)).data
+            if image.image_name == name
+            and image.image_tag == tag
+            and image.artifact_type == "VM_SANDBOX"
+        ]
+
+    def hit(images: list) -> tuple[str, int] | None:
+        for image in images:
+            if image.status == "COMPLETED" and image.display_ref:
+                entry = (image.display_ref, int(image.size_bytes or 0))
+                _REMOTE_IMAGE_CACHE[cache_key] = entry
+                return entry
+        return None
+
+    async with asyncio.timeout(1800):
+        if found := hit(await lookup()):
+            return found
+
+    locks = CACHE_DIR / "compose-images"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / f"{name}-{tag}").open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(1)
+        async with asyncio.timeout(1800):
+            while True:
+                existing = await lookup()
+                if found := hit(existing):
+                    return found
+                if not any(image.status == "BUILDING" for image in existing):
+                    break
+                await asyncio.sleep(5)
+
+        build = await client.initiate_build(
+            BuildImageRequest(
+                image_name=name,
+                image_tag=tag,
+                dockerfile_path=dockerfile_rel,
+                platform="linux/amd64",
+                visibility="PRIVATE",
+                team_id=client.client.config.team_id,
+            )
+        )
+
+        def upload() -> None:
+            try:
+                with context_path.open("rb") as source:
+                    response = httpx.put(
+                        build.upload_url,
+                        content=source,
+                        headers={"Content-Type": "application/octet-stream"},
+                        timeout=600,
+                    )
+            except httpx.HTTPError as error:
+                raise SandboxError(
+                    f"Compose image upload failed: {type(error).__name__}"
+                ) from None
+            if not response.is_success:
+                raise SandboxError(
+                    f"Compose image upload failed with HTTP {response.status_code}"
+                )
+
+        await run_shielded(asyncio.to_thread(upload))
+        await client.start_build(build.build_id)
+        async with asyncio.timeout(1800):
+            while True:
+                status = await client.get_build_status(build.build_id)
+                if status["status"] == "COMPLETED":
+                    if found := hit(await lookup()):
+                        return found
+                    # Do not cache a 0-byte size fallback when list() hasn't caught up yet.
+                    return (build.full_image_path, 0)
+                if status["status"] in {"FAILED", "CANCELLED"}:
+                    raise SandboxError(
+                        f"Compose VM image {name} build {status['status']}: {status.get('errorMessage', '')}"
+                    )
+                await asyncio.sleep(5)
+
+
+_BASH_BOOTSTRAP_LINE = (
+    "RUN test -x /bin/bash || "
+    "(command -v apk >/dev/null 2>&1 && apk add --no-cache bash) || true"
+)
+
+
+def _dockerfile_with_bash_bootstrap(original: str, meta: ImageMeta) -> str:
+    """Append a `/bin/bash` install for minimal Alpine builds if needed."""
+    non_root = meta.user not in {None, "root"}
+    suffix = "\n".join(
+        [
+            "",
+            *(["USER root"] if non_root else []),
+            _BASH_BOOTSTRAP_LINE,
+            *([f"USER {meta.user}"] if non_root else []),
+            "",
+        ]
+    )
+    return original.rstrip("\n") + suffix
+
+
+def _service_build_context(
+    name: str,
+    definition: dict,
+    meta: ImageMeta,
+    task_dir: Path,
+    tmp_dir: Path,
+) -> tuple[str, Path, str]:
+    """Package a service's Dockerfile context (or FROM wrapper) into a `.tar.gz` and return `(image_name, tar, dockerfile_rel)`."""
+    context_tar = tmp_dir / f"{name}.tar.gz"
+    if build := definition.get("build"):
+        context_dir = Path(build["context"]).resolve()
+        dockerfile_path = (
+            context_dir / build.get("dockerfile", "Dockerfile")
+        ).resolve()
+        dockerfile_rel = dockerfile_path.relative_to(context_dir).as_posix()
+        # Prime's command API launches /bin/bash, which minimal Alpine builds may omit.
+        patched_df = _dockerfile_with_bash_bootstrap(
+            dockerfile_path.read_text(encoding="utf-8"), meta
+        )
+        content_hash = package_build_context(
+            context_dir,
+            dockerfile_rel,
+            task_dir,
+            context_tar,
+            dockerfile_override=patched_df.encode("utf-8"),
+        )
+        identity = ["build", dockerfile_rel, content_hash, meta.digest, "linux/amd64"]
+    else:
+        image_ref = definition["image"]
+        base_ref = (
+            f"{image_ref.split('@', 1)[0]}@{meta.digest}"
+            if meta.digest.startswith("sha256:") and "@" not in image_ref
+            else image_ref
+        )
+        wrapper_dir = tmp_dir / f"{name}-ctx"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        # Prime's command API launches /bin/bash, which minimal Alpine images omit.
+        wrapper_df = _dockerfile_with_bash_bootstrap(f"FROM {base_ref}\n", meta)
+        (wrapper_dir / "Dockerfile").write_text(wrapper_df, encoding="utf-8")
+        dockerfile_rel = "Dockerfile"
+        content_hash = package_build_context(
+            wrapper_dir, dockerfile_rel, wrapper_dir, context_tar
+        )
+        identity = ["image", base_ref, content_hash, "linux/amd64"]
+    image_name = (
+        "vf-compose-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    )
+    return image_name, context_tar, dockerfile_rel
+
+
+async def prepare_native(
+    config: PrimeConfig, spec: ComposeSpec, env: dict[str, str]
+) -> dict[str, NativeService]:
+    """Resolve Compose, fetch OCI/Dockerfile metadata, and build Prime VM images remotely."""
     if spec.workspace != "main" or config.checkpoint or config.gpu:
         raise SandboxError("Native Compose requires a CPU image workspace named 'main'")
-    async with compose_project(config, spec, env) as project:
-        network_owners = validate_native(project)
-        prepared = {
-            **project.config,
-            "networks": {},
-            "services": {
-                name: {
-                    **{
-                        key: value
-                        for key, value in service.items()
-                        if key not in {"networks", "storage_opt"}
-                    },
-                    "platform": "linux/amd64",
-                    "network_mode": "none",
-                }
-                for name, service in project.config["services"].items()
-            },
-        }
-        for name, service in project.config["services"].items():
-            if "container_name" in service:
-                # Container names are global on the build host; rollouts must not collide.
-                prepared["services"][name]["container_name"] = (
-                    f"{project.config['name']}-{name}"
+    task_dir = Path(spec.directory).resolve()
+    resolved = resolve_compose(
+        config, spec, env, task_dir, project_name=f"vf-{uuid.uuid4().hex}"
+    )
+    network_owners = validate_native(resolved, task_dir)
+    names = list(resolved["services"])
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=60) as http:
+
+        async def resolve_meta(name: str) -> ImageMeta:
+            definition = resolved["services"][name]
+            if build := definition.get("build"):
+                dockerfile = (
+                    Path(build["context"]).resolve()
+                    / build.get("dockerfile", "Dockerfile")
+                ).resolve()
+                if not dockerfile.is_file():
+                    raise SandboxError(
+                        f"Native Compose Dockerfile not found for {name!r}: {dockerfile}"
+                    )
+                return await resolve_dockerfile_meta(dockerfile, client=http)
+            if not (image_ref := definition.get("image")):
+                raise SandboxError(
+                    f"Native Compose service {name!r} has neither image nor build"
                 )
-        main = prepared["services"]["main"]
-        if spec.image_override:
-            # The task image replaces an authored build; Compose pulls it only when missing.
-            main["image"] = config.image
-            main.pop("build", None)
-            main.pop("pull_policy", None)
-        if config.workdir is not None:
-            main["working_dir"] = config.workdir
-        prepared_path = project.directory / "native.json"
-        prepared_path.write_text(json.dumps(prepared))
-        project.argv[project.argv.index("-f") :] = ["-f", str(prepared_path)]
-        # Stopped inspection containers need neither networks nor disk quotas.
-        # Preserve the VM topology and storage settings in project.config.
-        await project.run("create")
-        containers = await project.run(
-            "ps", "--all", "--format", "{{.ID}} {{.Service}}"
+            return await fetch_oci_meta(image_ref, client=http)
+
+        metas = dict(
+            zip(names, await asyncio.gather(*(resolve_meta(n) for n in names)))
         )
-        ids = {
-            name: container
-            for container, name in map(str.split, containers.splitlines())
-        }
-        if set(ids) != set(project.config["services"]):
+
+    for name, meta in metas.items():
+        if resolved["services"][name].get("build") and meta.onbuild:
             raise SandboxError(
-                "Compose did not create exactly one container per service"
+                f"Native Compose service {name!r} base image has unsupported ONBUILD triggers"
             )
-        result = await cli("docker", "inspect", *ids.values(), env=project.env)
-        if result.exit_code:
-            raise SandboxError(f"Compose container inspection failed: {result.stderr}")
-        inspected = {
-            item["Config"]["Labels"]["com.docker.compose.service"]: item
-            for item in json.loads(result.stdout)
-        }
-        result = await cli(
-            "docker",
-            "image",
-            "inspect",
-            *dict.fromkeys(item["Image"] for item in inspected.values()),
-            env=project.env,
+
+    services: dict[str, NativeService] = {}
+    exposed_by_service: dict[str, set[str]] = {}
+    bound = 0
+    for name in names:
+        definition = resolved["services"][name]
+        service, exposed = _build_native_service(
+            name, definition, metas[name], config, resolved["networks"]
         )
-        if result.exit_code:
-            raise SandboxError(f"Compose image inspection failed: {result.stderr}")
-        images = json.loads(result.stdout)
-        image_envs = {
-            image["Id"]: dict(
-                entry.split("=", 1) for entry in image["Config"].get("Env") or []
-            )
-            for image in images
-        }
-        image_sizes = {image["Id"]: image["Size"] for image in images}
-        image_filesystems = {image["Id"]: image["RootFS"] for image in images}
-        services, bound = {}, 0
-        for name in ids:
-            item = inspected[name]
-            metadata = item["Config"]
-            user = metadata.get("User") or None
-            if user == "0":
-                user = "root"
-            if user and not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", user):
-                raise SandboxError(
-                    f"Native Compose service {name!r} requires a named user without a group override"
-                )
-            argv = [*(metadata.get("Entrypoint") or []), *(metadata.get("Cmd") or [])]
-            if not argv:
-                raise SandboxError(f"Native Compose service {name!r} has no command")
-            health = metadata.get("Healthcheck") or {}
-            if health.get("Test", ["NONE"])[0] not in {"CMD", "CMD-SHELL", "NONE"}:
-                raise SandboxError(
-                    f"Native Compose service {name!r} has an unsupported health check"
-                )
-            definition = project.config["services"][name]
-            # Bridge-mode services join no project network and keep their internet.
-            definition.setdefault("networks", {})
-            internal = bool(definition["networks"]) and all(
-                project.config["networks"][network].get("internal", False)
-                for network in definition["networks"]
-            )
-            if definition.get("cap_add") and user not in {None, "root"}:
-                raise SandboxError(
-                    f"Native Compose service {name!r} requires root for cap_add"
-                )
-            limits = definition.get("deploy", {}).get("resources", {}).get("limits", {})
-            options = config.model_dump(
-                exclude={"image", "workdir", "cpu", "memory", "disk"}
-            )
-            options.update(
-                image=item["Image"], workdir=metadata.get("WorkingDir") or "/"
-            )
-            authored = {
-                "cpu": definition.get("cpus", limits.get("cpus")),
-                "memory": definition.get("mem_limit", limits.get("memory")),
-                "disk": definition.get("storage_opt", {}).get("size"),
-            }
-            for resource, scale in (("cpu", 1), ("memory", 1024**3), ("disk", 1024**3)):
-                default = PrimeConfig.model_fields[resource].default
-                # The runtime config sizes main as it does task resources: an explicit
-                # setting wins over Compose, which wins over the default.
-                size = getattr(config, resource) if name == "main" else default
-                if authored[resource] is not None and size == default:
-                    # The VM also runs its OS: a container limit never shrinks it.
-                    size = max(float(authored[resource]) / scale, default)
-                options[resource] = size
-            # The VM's disk also holds its image, with room to write.
-            options["disk"] = max(
-                options["disk"], math.ceil(image_sizes[item["Image"]] / 1024**3) + 1
-            )
-            if internal:
-                options.update(allow=[], block=["*"])
-            services[name] = NativeService(
-                PrimeConfig(**options),
-                argv,
-                dict(value.split("=", 1) for value in metadata.get("Env") or []),
-                health,
-                metadata.get("Shell") or ["/bin/sh", "-c"],
-                definition,
-                user,
-                metadata.get("StopSignal") or "SIGTERM",
-                internal,
-                await asyncio.to_thread(_mounts, definition, _BIND_MAX_BYTES - bound),
-                image_env=image_envs[item["Image"]],
-            )
-            bound += sum(len(mount.archive or b"") for mount in services[name].mounts)
-        for owner in dict.fromkeys(network_owners.values()):
-            members = [name for name in services if network_owners[name] == owner]
-            if len(members) == 1:
-                continue
-            ports = {}
-            for name in members:
-                for exposed in inspected[name]["Config"].get("ExposedPorts") or {}:
-                    port, protocol = exposed.split("/")
-                    if protocol != "tcp" or int(port) in ports:
-                        raise SandboxError(
-                            "Native Compose localhost groups require unique exposed TCP ports"
+        service.mounts = await asyncio.to_thread(
+            _mounts, definition, _BIND_MAX_BYTES - bound
+        )
+        bound += sum(len(mount.archive or b"") for mount in service.mounts)
+        services[name] = service
+        exposed_by_service[name] = exposed
+
+    _apply_localhost_forwards_and_deps(services, exposed_by_service, network_owners)
+
+    with tempfile.TemporaryDirectory(prefix="vf-compose-remote-") as tmp:
+        tmp_dir = Path(tmp)
+        planned = [
+            (
+                name,
+                *(
+                    await run_shielded(
+                        asyncio.to_thread(
+                            _service_build_context,
+                            name,
+                            resolved["services"][name],
+                            metas[name],
+                            task_dir,
+                            tmp_dir,
                         )
-                    ports[int(port)] = name
-            if not ports:
-                raise SandboxError(
-                    "Native Compose network_mode service requires ports declared by expose or Dockerfile EXPOSE"
-                )
-            for name in members:
-                forwards = {port: peer for port, peer in ports.items() if peer != name}
-                if len(forwards) > 64:
-                    raise SandboxError(
-                        f"Native Compose service {name!r} exceeds 64 localhost forwards"
                     )
-                services[name].localhost_forwards = forwards
-        for name, service in services.items():
-            for dependency, options in service.definition.get("depends_on", {}).items():
-                if options["condition"] == "service_healthy" and (
-                    services[dependency].health.get("Test", ["NONE"])[0] == "NONE"
-                ):
-                    raise SandboxError(
-                        f"Native Compose dependency {name!r} -> {dependency!r} requires a health check"
-                    )
-        # Validate every service before publishing any image.
+                ),
+            )
+            for name in names
+        ]
         client = AsyncImageClient()
         try:
-            images = {}
-            for name, service in services.items():
-                # Compose's per-project labels change image IDs without changing files.
-                identity = json.dumps(
-                    [image_filesystems[service.config.image], service.config.workdir],
-                    sort_keys=True,
-                )
-                if identity not in images:
-                    images[identity] = await _import_image(
-                        client, project, ids[name], identity
-                    )
-                service.config = service.config.model_copy(
-                    update={"image": images[identity]}
-                )
+            in_flight: dict[str, asyncio.Task[tuple[str, int]]] = {}
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for _, image_name, context_tar, dockerfile_rel in planned:
+                        if image_name not in in_flight:
+                            in_flight[image_name] = group.create_task(
+                                _ensure_prime_image(
+                                    client, image_name, context_tar, dockerfile_rel
+                                )
+                            )
+            except ExceptionGroup as failed:
+                raise failed.exceptions[0] from failed
+            built = {
+                name: in_flight[image_name].result()
+                for name, image_name, _, _ in planned
+            }
         finally:
             await run_shielded(client.client.aclose())
-        return services
+
+    for name in names:
+        ref, prime_size = built[name]
+        min_disk = math.ceil(max(prime_size, metas[name].size_bytes) / 1024**3) + 1
+        svc = services[name]
+        svc.config = svc.config.model_copy(
+            update={"image": ref, "disk": max(svc.config.disk, min_disk)}
+        )
+    return services
 
 
 def _mounts(definition: dict, budget: int) -> list[NativeMount]:
@@ -647,108 +888,6 @@ async def _mount(runtime, name: str, mounts: list[NativeMount]) -> None:
         raise SandboxError(
             f"Native Compose could not mount task files on {name!r}: {result.stderr}"
         )
-
-
-async def _import_image(client, project, container: str, identity: str) -> str:
-    """Cache a private VM image by its filesystem layers and container workdir."""
-    name = "vf-compose-" + hashlib.sha256(identity.encode()).hexdigest()
-
-    async def lookup() -> list:
-        return [
-            image
-            for image in (await client.list(search=name)).data
-            if image.image_name == name
-            and image.image_tag == "v4"
-            and image.artifact_type == "VM_SANDBOX"
-        ]
-
-    # Fast path: avoid acquiring the cross-process build lock on a warm remote hit.
-    async with asyncio.timeout(1800):
-        for image in await lookup():
-            if image.status == "COMPLETED" and image.display_ref:
-                return image.display_ref
-
-    locks = CACHE_DIR / "compose-images"
-    locks.mkdir(parents=True, exist_ok=True)
-    # Worker processes share the build cache; only one prepares a given image.
-    with (locks / name).open("a") as lock:
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                await asyncio.sleep(1)
-        async with asyncio.timeout(1800):
-            while True:
-                existing = await lookup()
-                for image in existing:
-                    if image.status == "COMPLETED" and image.display_ref:
-                        return image.display_ref
-                # Another host or an earlier rollout is building it; a build ends on
-                # its own. A PENDING upload may be abandoned, so it is not awaited.
-                if not any(image.status == "BUILDING" for image in existing):
-                    break
-                await asyncio.sleep(5)
-        rootfs = project.directory / "rootfs.tar"
-        result = await cli(
-            "docker", "export", "--output", str(rootfs), container, env=project.env
-        )
-        if result.exit_code:
-            raise SandboxError(f"Compose filesystem export failed: {result.stderr}")
-        dockerfile = project.directory / "Dockerfile"
-        # Prime's command API launches /bin/bash, which minimal Alpine images omit.
-        dockerfile.write_text(
-            "FROM scratch\nADD rootfs.tar /\n"
-            "RUN test -x /bin/bash || apk add --no-cache bash\n"
-        )
-        context = project.directory / "context.tar.gz"
-
-        def package():
-            with tarfile.open(context, "w:gz") as archive:
-                archive.add(dockerfile, arcname="Dockerfile")
-                archive.add(rootfs, arcname="rootfs.tar")
-
-        await run_shielded(asyncio.to_thread(package))
-        build = await client.initiate_build(
-            BuildImageRequest(
-                image_name=name,
-                image_tag="v4",
-                visibility="PRIVATE",
-                team_id=client.client.config.team_id,
-            )
-        )
-
-        def upload():
-            try:
-                with context.open("rb") as source:
-                    response = httpx.put(
-                        build.upload_url,
-                        content=source,
-                        headers={"Content-Type": "application/octet-stream"},
-                        timeout=600,
-                    )
-            except httpx.HTTPError as error:
-                # A presigned upload URL is a credential, not useful error context.
-                raise SandboxError(
-                    f"Compose image upload failed: {type(error).__name__}"
-                ) from None
-            if not response.is_success:
-                raise SandboxError(
-                    f"Compose image upload failed with HTTP {response.status_code}"
-                )
-
-        await run_shielded(asyncio.to_thread(upload))
-        await client.start_build(build.build_id)
-        async with asyncio.timeout(1800):
-            while True:
-                status = await client.get_build_status(build.build_id)
-                if status["status"] == "COMPLETED":
-                    return build.full_image_path
-                if status["status"] in {"FAILED", "CANCELLED"}:
-                    raise SandboxError(
-                        f"Compose VM image {name} build {status['status']}: {status.get('errorMessage', '')}"
-                    )
-                await asyncio.sleep(5)
 
 
 @dataclass
