@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -638,3 +639,55 @@ async def test_install_retry_after_failed_probe_still_isolates_venv(
     pyvenv_cfg = (sandbox / ".vf-venv" / "pyvenv.cfg").read_text()
     assert "include-system-site-packages = false" in pyvenv_cfg
     assert not (sandbox / ".vf-venv" / ".vf-system-probe").exists()
+
+
+async def test_install_fallback_venv_failure_is_not_masked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing `uv venv` inside the fallback branch must abort the install and keep
+    `.vf-system-probe` rather than exiting 0 via a trailing `rm -f`."""
+    sources_dir = tmp_path / "src"
+    base_pkg = _make_pure_project(sources_dir, "vf-mask-base", version="1.0.0")
+    task_pkg = _make_pure_project(
+        sources_dir,
+        "vf-mask-task",
+        version="0.1.0",
+        deps=["vf-mask-base>=1.0.0", "vf-nonexistent-dep>=1.0"],
+    )
+    mod, server = _make_server("vf_mask_task", task_pkg, server_name="mask")
+    monkeypatch.setitem(sys.modules, "vf_mask_task", mod)
+    monkeypatch.setattr(
+        launch,
+        "_package_dir",
+        lambda cls: str(base_pkg) if cls is ServerBase else str(task_pkg),
+    )
+
+    real_uv = shutil.which("uv")
+    assert real_uv is not None
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    wrapper = fake_bin / "uv"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "venv" ] && [ "$2" = "--allow-existing" ] && [ "$3" != "--system-site-packages" ]; then\n'
+        '  echo "simulated fallback venv failure" >&2\n'
+        "  exit 23\n"
+        "fi\n"
+        f'exec "{real_uv}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "UV_OFFLINE": "1",
+        "UV_NO_INDEX": "1",
+    }
+    runtime = _FakeRuntime(sandbox, env=env)
+    with pytest.raises(ToolsetError, match="simulated fallback venv failure"):
+        await launch._install_in_sandbox(server, runtime)  # type: ignore[arg-type]
+
+    assert not runtime.backend.cache.mcp_sources
+    assert (sandbox / ".vf-venv" / ".vf-system-probe").exists()

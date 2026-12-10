@@ -441,33 +441,40 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 # interrupted install does not mistake them for a prebaked image venv.
                 parts.append(
                     f"if [ -x {venv_q}/bin/python ] && [ ! -e {venv_q}/.vf-system-probe ]; then vf_preexisting=1; "
-                    f"else vf_preexisting=0; uv venv --allow-existing --system-site-packages {venv_q} && touch {venv_q}/.vf-system-probe; fi"
+                    f"else vf_preexisting=0; uv venv --allow-existing --system-site-packages {venv_q}; touch {venv_q}/.vf-system-probe; fi"
                 )
             if dist_names is not None:
                 names_q = " ".join(shlex.quote(name) for name in dist_names)
                 check_q = shlex.quote(_DEPS_CHECK)
+                # Keep every fallible command as a standalone statement (not inside `&&`/`||`)
+                # so POSIX `set -e` always aborts immediately on any failure.
                 fallback = f"uv pip install --python {venv_q} {remotes_q}"
                 if first_install:
                     # Drop `--system-site-packages` before resolving from PyPI so unrelated
                     # image packages cannot interfere with a fresh venv.
                     fallback = (
-                        f'( [ "$vf_preexisting" = 1 ] || ( uv venv --allow-existing {venv_q} && rm -f {venv_q}/.vf-system-probe ) ) '
-                        f"&& {fallback}"
+                        f'if [ "$vf_preexisting" != 1 ]; then '
+                        f"uv venv --allow-existing {venv_q}; "
+                        f"rm -f {venv_q}/.vf-system-probe; fi; "
+                        f"{fallback}"
                     )
                 # Install all pending distributions in one call. Try `--no-deps --reinstall`
                 # first and accept it when every transitive dependency is already satisfied
                 # in the venv or system site-packages; otherwise resolve and install once.
-                parts.append(
-                    f"if ! ( uv pip install --python {venv_q} --no-deps --reinstall {remotes_q} "
-                    f"&& {venv_q}/bin/python -I -c {check_q} {names_q} ); then "
-                    f"{fallback}; fi"
+                on_fast_pass = (
+                    f"rm -f {venv_q}/.vf-system-probe" if first_install else ":"
                 )
-                if first_install:
-                    parts.append(f"rm -f {venv_q}/.vf-system-probe")
+                parts.append(
+                    f"if ( uv pip install --python {venv_q} --no-deps --reinstall {remotes_q} "
+                    f"&& {venv_q}/bin/python -I -c {check_q} {names_q} ); then "
+                    f"{on_fast_pass}; else {fallback}; fi"
+                )
             else:
                 if first_install:
                     parts.append(
-                        f'[ "$vf_preexisting" = 1 ] || ( uv venv --allow-existing {venv_q} && rm -f {venv_q}/.vf-system-probe )'
+                        f'if [ "$vf_preexisting" != 1 ]; then '
+                        f"uv venv --allow-existing {venv_q}; "
+                        f"rm -f {venv_q}/.vf-system-probe; fi"
                     )
                 parts.append(f"uv pip install --python {venv_q} {remotes_q}")
             setup = "; ".join(parts)
