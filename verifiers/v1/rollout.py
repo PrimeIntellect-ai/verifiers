@@ -1033,6 +1033,13 @@ class Rollout:
                                 harness_data,
                             )
                         self._harness_session.memory = self._memory
+                        skill_roots = tuple(getattr(self.harness, "skill_roots", ()))
+                        if skill_roots:
+                            self._session.allowed_tool_roots = skill_roots
+                            if self._remote_session is not None and not restored:
+                                await self._remote_session.configure(
+                                    allowed_tool_roots=skill_roots
+                                )
 
                 # Adapter and session configuration are trusted setup. They run while
                 # policy is applying, and no harness process starts until all succeed.

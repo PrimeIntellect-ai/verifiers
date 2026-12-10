@@ -187,7 +187,9 @@ _PATH_KEYS = (
 )
 
 
-def _path_within_workspace(raw_path: str, workspace_root: str) -> bool:
+def _path_within_roots(
+    raw_path: str, workspace_root: str, extra_roots: tuple[str, ...] = ()
+) -> bool:
     if not raw_path:
         return True
     norm = posixpath.normpath(
@@ -195,12 +197,40 @@ def _path_within_workspace(raw_path: str, workspace_root: str) -> bool:
         if raw_path.startswith("/")
         else posixpath.join(workspace_root, raw_path)
     )
-    root = posixpath.normpath(workspace_root)
-    return norm == root or norm.startswith(root + "/")
+    for raw_root in (workspace_root, *extra_roots):
+        if not raw_root:
+            continue
+        root = posixpath.normpath(raw_root)
+        if norm == root or norm.startswith(root + "/"):
+            return True
+    return False
 
 
-def validate_workspace_tool_paths(arguments: object, workspace_root: str) -> str | None:
-    """Return an error reason if any path argument escapes `workspace_root`."""
+_WRITE_TOOL_NAMES = frozenset(
+    {
+        "write",
+        "edit",
+        "multiedit",
+        "multi_edit",
+        "write_file",
+        "edit_file",
+        "replace",
+        "notebookedit",
+        "notebook_edit",
+        "apply_patch",
+        "patch",
+    }
+)
+
+
+def validate_workspace_tool_paths(
+    arguments: object,
+    workspace_root: str,
+    *,
+    tool_name: str | None = None,
+    allowed_roots: tuple[str, ...] = (),
+) -> str | None:
+    """Return an error reason if any path argument escapes `workspace_root` (or read-only `allowed_roots`)."""
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
@@ -208,9 +238,21 @@ def validate_workspace_tool_paths(arguments: object, workspace_root: str) -> str
             return None
     if not isinstance(arguments, dict):
         return None
+    is_write = bool(tool_name and tool_name.lower() in _WRITE_TOOL_NAMES) or any(
+        k in arguments
+        for k in (
+            "old_str",
+            "new_str",
+            "oldString",
+            "newString",
+            "old_string",
+            "new_string",
+        )
+    )
+    roots = () if is_write else allowed_roots
     for key in _PATH_KEYS:
         val = arguments.get(key)
-        if isinstance(val, str) and not _path_within_workspace(val, workspace_root):
+        if isinstance(val, str) and not _path_within_roots(val, workspace_root, roots):
             return (
                 f"access denied: path {val!r} is outside workspace {workspace_root!r}"
             )
@@ -227,7 +269,7 @@ def validate_workspace_tool_paths(arguments: object, workspace_root: str) -> str
             ):
                 if line.startswith(prefix):
                     target = line[len(prefix) :].strip()
-                    if target and not _path_within_workspace(target, workspace_root):
+                    if target and not _path_within_roots(target, workspace_root):
                         return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
     return None
 

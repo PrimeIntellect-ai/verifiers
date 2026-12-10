@@ -537,6 +537,7 @@ class HarnessSessionHandle:
         gateway_url: str | None = None,
         gateway_token: str | None = None,
         workspace_auth: dict[str, Any] | None = None,
+        allowed_tool_roots: tuple[str, ...] | None = None,
         abort_inflight: bool = False,
     ) -> None:
         async with self._configuring:
@@ -547,6 +548,8 @@ class HarnessSessionHandle:
                 payload["gateway_token"] = gateway_token
             if workspace_auth is not None:
                 payload["workspace_auth"] = workspace_auth
+            if allowed_tool_roots is not None:
+                payload["allowed_tool_roots"] = list(allowed_tool_roots)
             await self._call("/configure", payload)
             self._connected.set()
 

@@ -126,6 +126,7 @@ class Harness(ABC, Generic[ConfigT]):
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
+        self.skill_roots: tuple[str, ...] = ()
 
     @property
     def needs_workspace_fs(self) -> bool:
@@ -252,6 +253,8 @@ class Harness(ABC, Generic[ConfigT]):
         """Install `config.skills` in the program's discovery directory.
         Runtime roots are bridged from `env.workspace`; host skill folders are uploaded.
         When `mirror=True`, skills are also copied into `env.workspace`."""
+        if self.config.skills and dest not in self.skill_roots:
+            self.skill_roots = (*self.skill_roots, dest)
         await self._install_skills_between(
             env.harness, env.workspace, dest, mirror=mirror
         )

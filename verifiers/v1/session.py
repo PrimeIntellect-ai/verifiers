@@ -449,6 +449,9 @@ class RolloutSession:
     workspace_root: str | None = None
     """Mounted workspace directory inside the Harness VM (Prime FUSE or Docker volume).
     When set, `/tool` blocks harness-local file tools whose path arguments escape it."""
+    allowed_tool_roots: tuple[str, ...] = ()
+    """Additional harness-local directories (such as installed `skills` roots) that
+    file-reading tools are permitted to access alongside `workspace_root`."""
     tool_gate_can_deny: Callable[[ToolCall], bool] | None = None
     check_tool_call: Callable | None = None
     # Retries for one call await the same task. Independent calls can run in parallel.

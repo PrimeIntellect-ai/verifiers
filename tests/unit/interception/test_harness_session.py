@@ -501,3 +501,55 @@ async def test_harness_session_handle_failure_detects_dead_daemon(tmp_path) -> N
     assert read_route(route_path) == ("https://host/base", {"state": "s1"})
     with pytest.raises(RelayError, match="did not move"):
         await write_route(rt, route_path, "https://x/base", {}, then="false")  # type: ignore[arg-type]
+
+
+async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
+    tmp_path: Path,
+) -> None:
+    from verifiers.v1.harnesses.utils.remote_shell import validate_workspace_tool_paths
+
+    skill_root = "/tmp/vf-pi-runs/t1/skills"
+    assert (
+        validate_workspace_tool_paths(
+            {"path": f"{skill_root}/project-codeword/SKILL.md"},
+            "/app",
+            tool_name="read",
+            allowed_roots=(skill_root,),
+        )
+        is None
+    )
+    assert (
+        validate_workspace_tool_paths(
+            {"path": f"{skill_root}/project-codeword/SKILL.md"},
+            "/app",
+            tool_name="write",
+            allowed_roots=(skill_root,),
+        )
+        is not None
+    )
+    assert (
+        validate_workspace_tool_paths(
+            {"path": "/tmp/vf-pi-runs/t1/models.json"},
+            "/app",
+            tool_name="read",
+            allowed_roots=(skill_root,),
+        )
+        is not None
+    )
+    assert (
+        validate_workspace_tool_paths(
+            {"patch": f"*** Update File: {skill_root}/project-codeword/SKILL.md\n"},
+            "/app",
+            allowed_roots=(skill_root,),
+        )
+        is not None
+    )
+
+    server, _sock_path, handle = _make_session_server(tmp_path)
+    server.session.workspace_root = "/app"
+    await server.start()
+    try:
+        await handle.configure(allowed_tool_roots=(skill_root,))
+        assert server.session.allowed_tool_roots == (skill_root,)
+    finally:
+        await server.stop()

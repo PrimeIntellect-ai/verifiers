@@ -938,6 +938,8 @@ class HarnessSessionServer:
         )
         if (ws_auth := body.get("workspace_auth")) and self._on_workspace_auth_update:
             await self._on_workspace_auth_update(ws_auth)
+        if (roots := body.get("allowed_tool_roots")) is not None:
+            self.session.allowed_tool_roots = tuple(str(r) for r in roots)
         return web.json_response({"ok": True})
 
     async def control_configure_tools(self, request: web.Request) -> web.Response:

@@ -216,7 +216,10 @@ async def _handle_tool_request(
             )
 
             deny_reason = validate_workspace_tool_paths(
-                body.get("arguments"), workspace_root
+                body.get("arguments"),
+                workspace_root,
+                tool_name=str(body["name"]) if body.get("name") is not None else None,
+                allowed_roots=session.allowed_tool_roots,
             )
             if deny_reason is not None:
                 verdict = {
