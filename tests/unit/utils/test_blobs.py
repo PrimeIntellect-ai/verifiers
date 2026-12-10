@@ -100,3 +100,31 @@ async def test_image_blobs_externalize_validate_and_rehydrate(tmp_path: Path) ->
     assert b"vf-blob://" not in rehydrated and data_uri.encode() in rehydrated
     with pytest.raises(FileNotFoundError):
         rehydrate_blobs({"url": f"{BLOB_SCHEME}{'0' * 64}.png"}, run)
+
+
+def test_parse_rejects_non_base64_and_accepts_line_wrapped_base64(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    blobs_dir = run / BLOBS_DIR
+
+    # Non-base64 characters (e.g. underscores or punctuation) must not be silently stripped.
+    malformed = [
+        "data:image/png;base64,placeholder_image_data",
+        "data:image/png;base64,AAAA!!!",
+        "data:image/png;base64,not-a-real-image",
+    ]
+    for bad in malformed:
+        assert externalize_blobs({"text": bad}, blobs_dir) == {"text": bad}
+        with pytest.raises(ValueError, match="unsupported image URI"):
+            read_blob(run, bad)
+    assert not blobs_dir.exists()
+
+    # Standard ASCII whitespace (line-wrapped base64) is still accepted.
+    png = b"\x89PNG\r\n\x1a\nline-wrapped-payload"
+    b64 = base64.b64encode(png).decode("ascii")
+    wrapped = f"data:image/png;base64,{b64[:8]}\r\n {b64[8:16]}\t\n{b64[16:]}"
+    ref = externalize_blobs({"url": wrapped}, blobs_dir)["url"]
+    assert ref == f"{BLOB_SCHEME}{hashlib.sha256(png).hexdigest()}.png"
+    assert read_blob(run, ref) == read_blob(run, wrapped) == (png, "image/png")
