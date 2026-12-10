@@ -534,22 +534,88 @@ def test_saved_episode_still_omits_default_none_and_respects_filters():
     off_trace = vf.Trace(agent=vf.AgentInfo(config=off_config), task=default_task)
     off_episode = vf.Episode(task=default_task, traces=[off_trace], ok=True)
 
-    excluded = off_episode.to_record(
-        exclude={
-            "traces": {
-                "__all__": {
-                    "agent": {
-                        "config": {"checkpoint": True, "runtime": {"idle_timeout"}}
-                    }
-                }
+    exclude_spec = {
+        "traces": {
+            "__all__": {
+                "agent": {"config": {"checkpoint": True, "runtime": {"idle_timeout"}}}
             }
         }
-    )["traces"][0]["agent"]["config"]
+    }
+    excluded_record = off_episode.to_record(exclude=exclude_spec)
+    excluded = excluded_record["traces"][0]["agent"]["config"]
     assert "checkpoint" not in excluded
     assert "idle_timeout" not in excluded["runtime"]
+    assert off_episode.to_json(exclude=exclude_spec) == orjson.dumps(
+        excluded_record, option=orjson.OPT_SERIALIZE_NUMPY
+    )
 
     included = off_trace.model_dump(
         exclude_none=True, include={"agent": {"config": {"runtime"}}}
     )["agent"]["config"]
     assert "checkpoint" not in included
     assert included["runtime"]["idle_timeout"] is None
+
+    unset_dump = off_trace.model_dump(exclude_none=True, exclude_unset=True)["agent"][
+        "config"
+    ]
+    assert unset_dump["checkpoint"] is None
+    assert unset_dump["runtime"]["idle_timeout"] is None
+    assert "network_notice" not in unset_dump
+
+    defaults_dump = off_trace.model_dump(exclude_none=True, exclude_defaults=True)[
+        "agent"
+    ]["config"]
+    assert defaults_dump["checkpoint"] is None
+    assert defaults_dump["runtime"]["idle_timeout"] is None
+
+
+def test_agent_config_serializer_handles_tuples_aliases_and_negative_indices():
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class AliasedItem(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        opt: int | None = Field(default=5, alias="optKey")
+        other: int | None = 10
+
+    class CustomAgentConfig(vf.AgentConfig):
+        items: tuple[AliasedItem, ...] = ()
+
+    cfg = CustomAgentConfig(
+        items=(AliasedItem(optKey=None, other=1), AliasedItem(optKey=2, other=None))
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    trace = vf.Trace[vf.TaskData, vf.State, CustomAgentConfig](
+        agent=vf.AgentInfo[CustomAgentConfig](config=cfg), task=task
+    )
+
+    # Python mode keeps tuples as tuples and respects ConfigDict(serialize_by_alias=True).
+    py_items = trace.model_dump(mode="python", exclude_none=True)["agent"]["config"][
+        "items"
+    ]
+    assert isinstance(py_items, tuple)
+    assert py_items == ({"optKey": None, "other": 1}, {"optKey": 2, "other": None})
+
+    # Explicit by_alias=False overrides serialize_by_alias=True.
+    no_alias = trace.model_dump(mode="json", exclude_none=True, by_alias=False)[
+        "agent"
+    ]["config"]["items"]
+    assert no_alias == [{"opt": None, "other": 1}, {"opt": 2, "other": None}]
+
+    # Negative sequence indices in exclude / include match Pydantic's own filtering.
+    neg_excluded = trace.model_dump(
+        exclude_none=True,
+        exclude={"agent": {"config": {"items": {-2: True}}}},
+    )["agent"]["config"]["items"]
+    assert neg_excluded == ({"optKey": 2, "other": None},)
+
+    neg_field_excluded = trace.model_dump(
+        exclude_none=True,
+        exclude={"agent": {"config": {"items": {-2: {"opt"}}}}},
+    )["agent"]["config"]["items"]
+    assert neg_field_excluded == ({"other": 1}, {"optKey": 2, "other": None})
+
+    neg_included = trace.model_dump(
+        exclude_none=True,
+        include={"agent": {"config": {"items": {-1: True}}}},
+    )["agent"]["config"]["items"]
+    assert neg_included == ({"optKey": 2, "other": None},)

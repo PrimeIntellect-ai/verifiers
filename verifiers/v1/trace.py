@@ -338,27 +338,32 @@ def _field_included(key: Any, spec: Any, *, allow_all: bool = False) -> bool:
     return True
 
 
-def _child_filter(spec: Any, key: Any, *, allow_all: bool = False) -> Any:
+def _combine_filter_specs(base: Any, override: Any) -> Any:
+    if base is None:
+        return override
+    if override is None:
+        return base
+    if _is_all(base) or _is_all(override):
+        return True
+    if isinstance(base, (dict, set)) and isinstance(override, (dict, set)):
+        return merge_exclude(base, override)
+    return override
+
+
+def _child_filter(spec: Any, *keys: Any) -> Any:
     if not isinstance(spec, dict):
         return None
-    key_spec = spec.get(key)
-    all_spec = spec.get("__all__") if allow_all else None
-    if all_spec is None:
-        return key_spec
-    if key_spec is None:
-        return all_spec
-    if _is_all(all_spec) or _is_all(key_spec):
-        return True
-    if isinstance(all_spec, (dict, set)) and isinstance(key_spec, (dict, set)):
-        return merge_exclude(all_spec, key_spec)
-    return key_spec
+    result: Any = None
+    for key in keys:
+        result = _combine_filter_specs(result, spec.get(key))
+    return result
 
 
 def _preserve_significant_nones(
     value: Any,
     dumped: Any,
     *,
-    by_alias: bool,
+    by_alias: bool | None,
     exclude_unset: bool,
     include: Any,
     exclude: Any,
@@ -367,17 +372,22 @@ def _preserve_significant_nones(
     change reloading (required fields, fields whose default is not `None`, and
     `extra="allow"` entries such as `WireHarnessConfig` overrides)."""
 
-    def recurse(child: Any, dumped_child: Any, key: Any, *, allow_all: bool = False):
+    def recurse(child: Any, dumped_child: Any, *keys: Any):
         _preserve_significant_nones(
             child,
             dumped_child,
             by_alias=by_alias,
             exclude_unset=exclude_unset,
-            include=_child_filter(include, key, allow_all=allow_all),
-            exclude=_child_filter(exclude, key, allow_all=allow_all),
+            include=_child_filter(include, *keys),
+            exclude=_child_filter(exclude, *keys),
         )
 
     if isinstance(value, BaseModel) and isinstance(dumped, dict):
+        use_alias = (
+            bool(type(value).model_config.get("serialize_by_alias", False))
+            if by_alias is None
+            else by_alias
+        )
         for name, field in type(value).model_fields.items():
             if field.exclude is True or (
                 exclude_unset and name not in value.model_fields_set
@@ -385,12 +395,16 @@ def _preserve_significant_nones(
                 continue
             if _field_excluded(name, exclude) or not _field_included(name, include):
                 continue
-            attr = getattr(value, name)
+            attr = getattr(value, name, _MISSING)
+            if attr is _MISSING:
+                continue
             exclude_if = getattr(field, "exclude_if", None)
             if exclude_if is not None and exclude_if(attr):
                 continue
             key = (
-                (field.serialization_alias or field.alias or name) if by_alias else name
+                (field.serialization_alias or field.alias or name)
+                if use_alias
+                else name
             )
             if attr is None:
                 if key not in dumped and (
@@ -410,16 +424,23 @@ def _preserve_significant_nones(
                 dumped.setdefault(name, None)
             elif name in dumped:
                 recurse(attr, dumped[name], name)
-    elif isinstance(value, (list, tuple)) and isinstance(dumped, list):
+    elif isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
+        n = len(value)
         dumped_iter = iter(dumped)
         for i, item in enumerate(value):
-            if _field_excluded(i, exclude, allow_all=True) or not _field_included(
-                i, include, allow_all=True
+            neg = i - n
+            if (
+                _field_excluded(i, exclude, allow_all=True)
+                or _field_excluded(neg, exclude, allow_all=True)
+                or not (
+                    _field_included(i, include, allow_all=True)
+                    or _field_included(neg, include, allow_all=True)
+                )
             ):
                 continue
             if (dumped_item := next(dumped_iter, _MISSING)) is _MISSING:
                 break
-            recurse(item, dumped_item, i, allow_all=True)
+            recurse(item, dumped_item, "__all__", i, neg)
     elif isinstance(value, dict) and isinstance(dumped, dict):
         for k, v in value.items():
             if _field_excluded(k, exclude, allow_all=True) or not _field_included(
@@ -428,7 +449,7 @@ def _preserve_significant_nones(
                 continue
             dk = k if k in dumped else str(k)
             if dk in dumped:
-                recurse(v, dumped[dk], k, allow_all=True)
+                recurse(v, dumped[dk], "__all__", k)
     return dumped
 
 
