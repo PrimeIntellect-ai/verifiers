@@ -22,7 +22,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import orjson
+from pydantic_core import from_json, to_json
 
 BLOBS_DIR = "blobs"
 BLOB_SCHEME = "vf-blob://"
@@ -263,4 +263,6 @@ def rehydrate_json_bytes(data: bytes, root: Path, *, strict: bool = True) -> byt
     """
     if b"vf-blob://" not in data:
         return data
-    return orjson.dumps(rehydrate_blobs(orjson.loads(data), root, strict=strict))
+    return to_json(
+        rehydrate_blobs(from_json(data), root, strict=strict), inf_nan_mode="null"
+    )

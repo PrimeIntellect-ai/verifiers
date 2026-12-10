@@ -125,7 +125,7 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     ) -> dict[str, Any]:
         """JSON record without raw trace tensors, which a python-mode `model_dump` keeps.
         Per-token node streams are numpy arrays (`graph.RECORD_STREAMS`): encode it with
-        `to_json`, or with orjson and `OPT_SERIALIZE_NUMPY`. Per-token float streams are
+        `to_json` or `encode_record_json`. Per-token float streams are
         rounded to `float_decimals` (`None` keeps every digit). `exclude` is a pydantic
         exclude spec for the other fields; the streams are always included."""
         record = self.model_dump(
@@ -147,7 +147,7 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         """`to_record` as compact UTF-8 JSON, byte for byte. NaN and infinity become
         `null`.
 
-        Pydantic's dump and orjson each hold the GIL for a whole call, so encoding a
+        Pydantic's dump and JSON encoder each hold the GIL for a whole call, so encoding a
         large episode in one call stalls every other thread of the process, such as an
         asyncio event loop, for as long as it takes. This encodes the episode one node at
         a time instead, and releases the GIL about every millisecond, so other threads
