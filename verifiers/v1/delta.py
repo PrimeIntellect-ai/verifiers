@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from pathlib import Path
 from typing import Any, Self
 
 from pydantic import BaseModel
 
 from verifiers.v1.trace import Trace
+from verifiers.v1.utils.blobs import externalize_blobs
 from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
@@ -94,9 +96,12 @@ class DeltaStreamer:
         self,
         traces: Callable[[], Iterable[Trace]],
         send: Callable[[dict], Awaitable[None]],
+        *,
+        blobs_dir: Path | None = None,
     ) -> None:
         self.traces = traces
         self.send = send
+        self.blobs_dir = blobs_dir
         self.cursors: dict[str, TraceCursor] = {}
         self._dirty: dict[str, int] = {}
         """Trace id -> the change that last marked it. A sent delta clears the mark only if no
@@ -148,6 +153,10 @@ class DeltaStreamer:
             for trace_id, delta, cursor in self.diff(everything):
                 # The cursor stays put on failure: the next flush resends it.
                 try:
+                    if self.blobs_dir is not None:
+                        delta = await asyncio.to_thread(
+                            externalize_blobs, delta, self.blobs_dir
+                        )
                     await self.send(delta)
                 except Exception as e:
                     logger.warning(
