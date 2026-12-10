@@ -223,6 +223,9 @@ class PrimeBackend(RuntimeBackend):
         # A LAN network (id, tags) to join as the sandbox boots: prime-sandboxes joins it
         # once it is running, within `wait_for_creation` on the creating client.
         self.lan: tuple[str, list[str]] | None = None
+        # When True, include `network_allowlist=[]` in the sandbox creation request so
+        # internal services have no internet egress from boot (including memory restores).
+        self.boot_offline: bool = False
         # Exposure state: a LAN network created on the first `expose`, separate from
         # `lan`, and the ports its `internet` rule publishes.
         self._expose_network_id: str | None = None
@@ -288,6 +291,8 @@ class PrimeBackend(RuntimeBackend):
             }
         if self.lan is not None:
             options["lan_network_id"], options["lan_tags"] = self.lan
+        if self.boot_offline:
+            options["network_allowlist"] = []
         labels = [*BASE_LABELS, *self.config.labels, scope]
         return CreateSandboxRequest(
             name=self.name,

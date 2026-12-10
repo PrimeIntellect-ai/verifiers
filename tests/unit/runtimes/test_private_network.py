@@ -309,7 +309,15 @@ def boot_deployment(monkeypatch, spec, *, tool_vms=None, after_start=None):
     async def start_gang(cls, backends, *, on_ready=None, **kwargs):
         for index, backend in enumerate(backends):
             backend.info.id = f"sb{index}"
-            events.append(("boot", backend.name, backend.config, backend.lan))
+            events.append(
+                (
+                    "boot",
+                    backend.name,
+                    backend.config,
+                    backend.lan,
+                    backend.boot_offline,
+                )
+            )
             if on_ready is not None:
                 on_ready(backend)
 
@@ -386,11 +394,20 @@ def test_services_spec_networks_install_partitioned_lan_rules_before_boot(monkey
         ],
     )
     boots = {e[1]: e[3] for e in events if isinstance(e, tuple) and e[0] == "boot"}
+    boot_offline = {
+        e[1]: e[4] for e in events if isinstance(e, tuple) and e[0] == "boot"
+    }
     assert boots == {
         "ws": ("net1", ["vf-workspace", "vf-network-0"]),
         "ws-vf-tool-0": ("net1", ["vf-tool-0", "vf-network-0", "vf-network-1"]),
         "ws-vf-tool-1": ("net1", ["vf-tool-1", "vf-network-1"]),
         "ws-vf-tool-2": ("net1", ["vf-tool-2", "vf-network-1"]),
+    }
+    assert boot_offline == {
+        "ws": False,
+        "ws-vf-tool-0": False,
+        "ws-vf-tool-1": True,
+        "ws-vf-tool-2": True,
     }
     # Internal services are locked down during startup before task setup runs.
     all_egress = [
@@ -444,3 +461,34 @@ def test_services_spec_empty_networks_isolates_all_targets(monkeypatch):
         "ws": ("net1", ["vf-workspace"]),
         "ws-vf-tool-0": ("net1", ["vf-tool-0"]),
     }
+
+
+def test_prime_create_request_sets_empty_allowlist_only_for_boot_offline(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+
+    regular = PrimeBackend(PrimeConfig(image="app:1", allow=[]), name="regular")
+    assert regular._create_request("scope").network_allowlist is None
+
+    internal = PrimeBackend(
+        PrimeConfig(image="gym:1", allow=[], block=["*"]), name="internal"
+    )
+    internal.boot_offline = True
+    req = internal._create_request("scope")
+    assert req.network_allowlist == []
+    assert req.network_denylist is None
+
+    restored = PrimeBackend(
+        PrimeConfig(
+            image="gym:1",
+            checkpoint="cp-123",
+            restore_memory=True,
+            allow=[],
+            block=["*"],
+        ),
+        name="restored",
+    )
+    restored.boot_offline = True
+    restored_req = restored._create_request("scope")
+    assert restored_req.restore_memory is True
+    assert restored_req.network_allowlist == []
+    assert restored_req.network_denylist is None

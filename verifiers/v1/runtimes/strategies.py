@@ -93,6 +93,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 interconnect=native,
                 networks=self._networks,
                 workspace_only=d.tool_vms,
+                boot_offline=self._internal,
                 own_workspace=partial(d.own, d.backend, start=False),
             )
         )
