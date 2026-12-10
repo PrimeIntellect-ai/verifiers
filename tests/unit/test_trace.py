@@ -619,3 +619,58 @@ def test_agent_config_serializer_handles_tuples_aliases_and_negative_indices():
         include={"agent": {"config": {"items": {-1: True}}}},
     )["agent"]["config"]["items"]
     assert neg_included == ({"optKey": 2, "other": None},)
+
+
+def test_agent_config_subclass_serialization_respects_serialize_as_any(tmp_path):
+    class CustomAgentConfig(vf.AgentConfig):
+        custom_label: str = "default"
+        custom_limit: int | None = 10
+        custom_optional: str | None = None
+
+    cfg = CustomAgentConfig(
+        checkpoint=None,
+        custom_label="specialized",
+        custom_limit=None,
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+
+    # Unparameterized Trace: serialize_as_any=False stays scoped to base AgentConfig;
+    # serialize_as_any=True preserves subclass fields (both non-None and non-default None).
+    bare_trace = vf.Trace(agent=vf.AgentInfo(config=cfg), task=task)
+    base_dumped = bare_trace.model_dump(exclude_none=True)["agent"]["config"]
+    assert base_dumped["checkpoint"] is None
+    assert "custom_label" not in base_dumped
+    assert "custom_limit" not in base_dumped
+
+    any_dumped = bare_trace.model_dump(exclude_none=True, serialize_as_any=True)[
+        "agent"
+    ]["config"]
+    assert any_dumped["checkpoint"] is None
+    assert any_dumped["custom_label"] == "specialized"
+    assert any_dumped["custom_limit"] is None
+    assert "custom_optional" not in any_dumped
+
+    # Parameterized Trace/Episode preserves subclass fields across to_record, to_json, and traces.jsonl.
+    typed_trace = vf.Trace[vf.TaskData, vf.State, CustomAgentConfig](
+        agent=vf.AgentInfo[CustomAgentConfig](config=cfg), task=task
+    )
+    typed_episode = vf.Episode[vf.TaskData, vf.State, CustomAgentConfig](
+        task=task, traces=[typed_trace], ok=True
+    )
+    assert typed_episode.to_json() == orjson.dumps(
+        typed_episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
+    )
+    write_episode(tmp_path, typed_episode)
+    saved_line = (tmp_path / "traces.jsonl").read_bytes()
+    for reloaded in (
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate_json(
+            typed_episode.to_json()
+        ),
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate(
+            typed_episode.to_record()
+        ),
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate_json(
+            saved_line
+        ),
+    ):
+        assert reloaded.traces[0].agent.config == cfg

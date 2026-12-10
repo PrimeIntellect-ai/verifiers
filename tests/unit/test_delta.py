@@ -284,3 +284,58 @@ async def test_a_flush_diffs_only_the_traces_that_notified():
         sent.clear()
         second.record_reward("match", 1.0)
     assert sent == [second.id], "the exit flushes what no notify announced"
+
+
+@pytest.mark.asyncio
+async def test_delta_stream_preserves_agent_config_subclass_fields():
+    from pydantic import BaseModel
+
+    from verifiers.v1.delta import dump
+
+    class CustomNested(BaseModel):
+        limit: int | None = 5
+        tag: str = "v1"
+
+    class CustomAgentConfig(vf.AgentConfig):
+        custom_label: str = "default"
+        custom_limit: int | None = 10
+        custom_optional: str | None = None
+        nested: CustomNested = CustomNested()
+
+    cfg = CustomAgentConfig(
+        checkpoint=None,
+        runtime={"type": "prime", "idle_timeout": None},
+        custom_label="specialized",
+        custom_limit=None,
+        nested=CustomNested(limit=None, tag="v2"),
+    )
+    # Unparameterized Trace/AgentInfo, matching rollout.py at runtime.
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=cfg),
+        task=TraceTask(type="MyTask", data=MyTask(idx=0, prompt="q", answer="a")),
+    )
+    streamer, sent = recorder([trace])
+    async with streamer:
+        streamer.watch(trace)
+        await settle()
+
+    raw = assemble(sent).traces[trace.id]
+    raw.pop("pending")
+    streamed_cfg = raw["agent"]["config"]
+    assert streamed_cfg["custom_label"] == "specialized"
+    assert "custom_limit" in streamed_cfg and streamed_cfg["custom_limit"] is None
+    assert streamed_cfg["nested"] == {"limit": None, "tag": "v2"}
+    assert streamed_cfg["checkpoint"] is None
+    assert streamed_cfg["runtime"]["idle_timeout"] is None
+
+    rebuilt = vf.Trace[MyTask, vf.State, CustomAgentConfig].model_validate(raw)
+    assert rebuilt.agent.config == cfg
+
+    # Direct delta dump with exclude_none=True keeps subclass non-None and non-default None fields.
+    compact_cfg = dump(trace, include={"agent"}, exclude_none=True)["agent"]["config"]
+    assert compact_cfg["custom_label"] == "specialized"
+    assert compact_cfg["custom_limit"] is None
+    assert "custom_optional" not in compact_cfg
+    assert compact_cfg["nested"] == {"limit": None, "tag": "v2"}
+    assert compact_cfg["checkpoint"] is None
+    assert compact_cfg["runtime"]["idle_timeout"] is None

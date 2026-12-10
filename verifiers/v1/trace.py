@@ -367,6 +367,7 @@ def _preserve_significant_nones(
     exclude_unset: bool,
     include: Any,
     exclude: Any,
+    schema_model: type[BaseModel] | None = None,
 ) -> Any:
     """Restore `None` values dropped by `exclude_none=True` when omitting them would
     change reloading (required fields, fields whose default is not `None`, and
@@ -383,12 +384,13 @@ def _preserve_significant_nones(
         )
 
     if isinstance(value, BaseModel) and isinstance(dumped, dict):
+        model_cls = schema_model or type(value)
         use_alias = (
-            bool(type(value).model_config.get("serialize_by_alias", False))
+            bool(model_cls.model_config.get("serialize_by_alias", False))
             if by_alias is None
             else by_alias
         )
-        for name, field in type(value).model_fields.items():
+        for name, field in model_cls.model_fields.items():
             if field.exclude is True or (
                 exclude_unset and name not in value.model_fields_set
             ):
@@ -417,13 +419,14 @@ def _preserve_significant_nones(
                     dumped[key] = None
             elif key in dumped:
                 recurse(attr, dumped[key], name)
-        for name, attr in (value.model_extra or {}).items():
-            if _field_excluded(name, exclude) or not _field_included(name, include):
-                continue
-            if attr is None:
-                dumped.setdefault(name, None)
-            elif name in dumped:
-                recurse(attr, dumped[name], name)
+        if model_cls.model_config.get("extra") == "allow":
+            for name, attr in (value.model_extra or {}).items():
+                if _field_excluded(name, exclude) or not _field_included(name, include):
+                    continue
+                if attr is None:
+                    dumped.setdefault(name, None)
+                elif name in dumped:
+                    recurse(attr, dumped[name], name)
     elif isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
         n = len(value)
         dumped_iter = iter(dumped)
@@ -470,7 +473,32 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
         handler: SerializerFunctionWrapHandler,
         info: SerializationInfo,
     ) -> Any:
-        dumped = handler(config)
+        # Pydantic wrap field serializers bind `handler` to the field's declared
+        # type and ignore `serialize_as_any=True` (used by `verifiers.v1.delta`).
+        if info.serialize_as_any and isinstance(config, BaseModel):
+            dumped = config.model_dump(
+                mode=info.mode,
+                include=None if _is_all(info.include) else info.include,
+                exclude=None if _is_all(info.exclude) else info.exclude,
+                context=info.context,
+                by_alias=info.by_alias,
+                exclude_unset=info.exclude_unset,
+                exclude_defaults=info.exclude_defaults,
+                exclude_none=info.exclude_none,
+                round_trip=info.round_trip,
+                serialize_as_any=True,
+            )
+            declared_model: type[BaseModel] | None = None
+        else:
+            dumped = handler(config)
+            annotation = type(self).model_fields["config"].annotation
+            if not isinstance(annotation, type):
+                annotation = getattr(annotation, "__bound__", None)
+            declared_model = (
+                annotation
+                if isinstance(annotation, type) and issubclass(annotation, BaseModel)
+                else None
+            )
         if not info.exclude_none:
             return dumped
         return _preserve_significant_nones(
@@ -480,6 +508,7 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
             exclude_unset=info.exclude_unset,
             include=info.include,
             exclude=info.exclude,
+            schema_model=declared_model,
         )
 
 
