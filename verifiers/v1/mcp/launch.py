@@ -90,20 +90,26 @@ while True:
 # Verify transitive dependency satisfaction for packages installed into `.vf-venv`
 # (including packages visible through `--system-site-packages`) so prebaked images can
 # skip PyPI resolution after a `--no-deps` install of the thin local wheels.
+# Always invoked with `python -I` so neither cwd nor root's user-site can shadow imports
+# or satisfy dependencies unavailable to an unprivileged server user.
 _DEPS_CHECK = """
-import importlib.metadata as im, os, sys
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-from packaging.version import Version
-cwd = os.getcwd()
-sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) != cwd]
+import importlib.metadata as im, sys
+try:
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+except ImportError:
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import Version
 dists = {}
 for d in im.distributions():
     name = d.metadata["Name"]
     if name:
         dists.setdefault(canonicalize_name(name), d)
+roots = {canonicalize_name(p) for p in sys.argv[1:]}
 seen = set()
-stack = [(canonicalize_name(p), "") for p in sys.argv[1:]]
+stack = [(p, "") for p in roots]
 while stack:
     pkg, extra = stack.pop()
     if (pkg, extra) in seen:
@@ -121,8 +127,9 @@ while stack:
             sys.exit(1)
         dep = canonicalize_name(req.name)
         dep_dist = dists.get(dep)
+        allow_pre = True if dep in roots else bool(req.specifier.prereleases)
         if dep_dist is None or not req.specifier.contains(
-            Version(dep_dist.version), prereleases=True
+            Version(dep_dist.version), prereleases=allow_pre
         ):
             sys.exit(1)
         if (dep, "") not in seen:
@@ -263,24 +270,35 @@ def _build_package(src: Path) -> tuple[str, bytes]:
             result = _run_package_build(command, src)
         else:
             # Prefer a platform-independent pure-Python wheel so target VMs skip PEP 517
-            # build-backend downloads; fall back to an sdist for platform-specific builds.
+            # build-backend downloads; fall back to an sdist for platform-specific builds
+            # or if the speculative wheel build fails or times out.
             wheel_dir = out / "wheel"
             wheel_dir.mkdir()
-            wheel_result = _run_package_build(
-                [
-                    "uv",
-                    "build",
-                    "--wheel",
-                    "--no-create-gitignore",
-                    "--color",
-                    "never",
-                    "--out-dir",
-                    str(wheel_dir),
-                    ".",
-                ],
-                src,
-            )
-            if wheel_result.returncode == 0:
+            wheel_result: subprocess.CompletedProcess[str] | None = None
+            try:
+                wheel_result = _run_package_build(
+                    [
+                        "uv",
+                        "build",
+                        "--wheel",
+                        "--no-create-gitignore",
+                        "--color",
+                        "never",
+                        "--out-dir",
+                        str(wheel_dir),
+                        ".",
+                    ],
+                    src,
+                )
+            except ToolsetError as e:
+                if isinstance(e.__cause__, FileNotFoundError):
+                    raise
+                logger.debug(
+                    "speculative wheel build for %s failed (%s); falling back to sdist",
+                    src,
+                    e,
+                )
+            if wheel_result is not None and wheel_result.returncode == 0:
                 wheels = [path for path in wheel_dir.iterdir() if path.is_file()]
                 if len(wheels) == 1 and wheels[0].name.endswith(_PURE_WHEEL_SUFFIXES):
                     return wheels[0].name, wheels[0].read_bytes()
@@ -387,15 +405,19 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 *(_cached_package(Path(source)) for source in pending)
             )
             remotes = [f"{root}/{name}" for name, _ in packages]
-            # Drain remote writes and installs before cancellation releases the lock.
-            await run_shielded(
+            # Drain all remote writes before cancellation or failure releases the lock.
+            write_results = await run_shielded(
                 asyncio.gather(
                     *(
                         runtime.write(remote, data)
                         for remote, (_, data) in zip(remotes, packages)
-                    )
+                    ),
+                    return_exceptions=True,
                 )
             )
+            for write_result in write_results:
+                if isinstance(write_result, BaseException):
+                    raise write_result
             dist_names_raw = [_dist_name(name, data) for name, data in packages]
             dist_names = (
                 [name for name in dist_names_raw if name is not None]
@@ -415,9 +437,11 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 parts.append(_ENSURE_UV)
                 # Preserve a prebaked `.vf-venv` as-is; otherwise expose system site-packages
                 # during the dependency probe so prebaked images skip PyPI downloads.
+                # Mark installer-created `--system-site-packages` venvs so a retry after an
+                # interrupted install does not mistake them for a prebaked image venv.
                 parts.append(
-                    f"if [ -x {venv_q}/bin/python ]; then vf_preexisting=1; "
-                    f"else vf_preexisting=0; uv venv --allow-existing --system-site-packages {venv_q}; fi"
+                    f"if [ -x {venv_q}/bin/python ] && [ ! -e {venv_q}/.vf-system-probe ]; then vf_preexisting=1; "
+                    f"else vf_preexisting=0; uv venv --allow-existing --system-site-packages {venv_q} && touch {venv_q}/.vf-system-probe; fi"
                 )
             if dist_names is not None:
                 names_q = " ".join(shlex.quote(name) for name in dist_names)
@@ -427,7 +451,7 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     # Drop `--system-site-packages` before resolving from PyPI so unrelated
                     # image packages cannot interfere with a fresh venv.
                     fallback = (
-                        f'( [ "$vf_preexisting" = 1 ] || uv venv --allow-existing {venv_q} ) '
+                        f'( [ "$vf_preexisting" = 1 ] || ( uv venv --allow-existing {venv_q} && rm -f {venv_q}/.vf-system-probe ) ) '
                         f"&& {fallback}"
                     )
                 # Install all pending distributions in one call. Try `--no-deps --reinstall`
@@ -435,13 +459,15 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 # in the venv or system site-packages; otherwise resolve and install once.
                 parts.append(
                     f"if ! ( uv pip install --python {venv_q} --no-deps --reinstall {remotes_q} "
-                    f"&& {venv_q}/bin/python -c {check_q} {names_q} ); then "
+                    f"&& {venv_q}/bin/python -I -c {check_q} {names_q} ); then "
                     f"{fallback}; fi"
                 )
+                if first_install:
+                    parts.append(f"rm -f {venv_q}/.vf-system-probe")
             else:
                 if first_install:
                     parts.append(
-                        f'[ "$vf_preexisting" = 1 ] || uv venv --allow-existing {venv_q}'
+                        f'[ "$vf_preexisting" = 1 ] || ( uv venv --allow-existing {venv_q} && rm -f {venv_q}/.vf-system-probe )'
                     )
                 parts.append(f"uv pip install --python {venv_q} {remotes_q}")
             setup = "; ".join(parts)

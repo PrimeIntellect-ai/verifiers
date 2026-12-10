@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from verifiers.v1.errors import ToolsetError
 from verifiers.v1.mcp import launch
 from verifiers.v1.mcp.server import ServerBase
 from verifiers.v1.runtimes.base import ProgramResult, RuntimeCache
@@ -317,9 +318,22 @@ async def test_install_reuses_system_site_packages_when_satisfied(
 
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
-    probe = await _run_async(sys.executable, "-c", "import packaging", check=False)
+    probe_venv = tmp_path / "probe-venv"
+    await _run_async("uv", "venv", "--system-site-packages", str(probe_venv))
+    probe = await _run_async(
+        str(probe_venv / "bin" / "python"),
+        "-I",
+        "-c",
+        (
+            "try:\n"
+            "    import packaging\n"
+            "except ImportError:\n"
+            "    from pip._vendor import packaging\n"
+        ),
+        check=False,
+    )
     if probe.exit_code != 0:
-        pytest.skip("base interpreter lacks packaging")
+        pytest.skip("base interpreter lacks packaging and pip._vendor.packaging")
 
     mod, server = _make_server("vf_sys_task", task_pkg, server_name="sys")
     monkeypatch.setitem(sys.modules, "vf_sys_task", mod)
@@ -416,10 +430,14 @@ def test_deps_check_validates_extras_and_version_bounds(tmp_path: Path) -> None:
         check=True,
         capture_output=True,
     )
-    bad = subprocess.run(
-        [py, "-c", launch._DEPS_CHECK, "vf-root"], capture_output=True, check=False
+    assert (
+        subprocess.run(
+            [py, "-I", "-c", launch._DEPS_CHECK, "vf-root"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        != 0
     )
-    assert bad.returncode != 0
 
     # Upgrade leaf to 2.1.0 -> _DEPS_CHECK must succeed!
     subprocess.run(
@@ -437,6 +455,186 @@ def test_deps_check_validates_extras_and_version_bounds(tmp_path: Path) -> None:
         capture_output=True,
     )
     good = subprocess.run(
-        [py, "-c", launch._DEPS_CHECK, "vf-root"], capture_output=True, check=False
+        [py, "-I", "-c", launch._DEPS_CHECK, "vf-root"],
+        capture_output=True,
+        check=False,
     )
     assert good.returncode == 0, good.stderr.decode()
+
+    # A prerelease dependency does not satisfy a non-prerelease specifier unless it is one
+    # of the uploaded root distributions being installed.
+    leaf_pre = _make_pure_project(src / "pre", "vf-leaf", version="2.2.0a1")
+    out_pre = whls / "pre"
+    subprocess.run(
+        [
+            "uv",
+            "build",
+            "--wheel",
+            "--no-create-gitignore",
+            "--out-dir",
+            str(out_pre),
+            ".",
+        ],
+        cwd=leaf_pre,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(venv),
+            "--no-deps",
+            "--reinstall",
+            str(next(out_pre.glob("*.whl"))),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    pre_rejected = subprocess.run(
+        [py, "-I", "-c", launch._DEPS_CHECK, "vf-root"],
+        capture_output=True,
+        check=False,
+    )
+    assert pre_rejected.returncode != 0
+    pre_as_root = subprocess.run(
+        [py, "-I", "-c", launch._DEPS_CHECK, "vf-root", "vf-leaf"],
+        capture_output=True,
+        check=False,
+    )
+    assert pre_as_root.returncode == 0, pre_as_root.stderr.decode()
+
+    # Running with `-I` ignores both workspace `packaging.py` shadowing and user site-packages.
+    hijack_dir = tmp_path / "hijack"
+    hijack_dir.mkdir()
+    (hijack_dir / "packaging.py").write_text(
+        "raise RuntimeError('should not import')\n"
+    )
+    isolated = subprocess.run(
+        [py, "-I", "-c", launch._DEPS_CHECK, "vf-root", "vf-leaf"],
+        cwd=hijack_dir,
+        capture_output=True,
+        check=False,
+    )
+    assert isolated.returncode == 0, isolated.stderr.decode()
+
+
+def test_build_package_falls_back_to_sdist_on_wheel_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout during the speculative `--wheel` build falls back to building an sdist."""
+    proj = _make_pure_project(tmp_path / "src", "vf-timeout-pkg", version="0.1.0")
+    real_run = launch._run_package_build
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], src: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        if "--wheel" in command:
+            raise ToolsetError("package build timed out")
+        return real_run(command, src)
+
+    monkeypatch.setattr(launch, "_run_package_build", fake_run)
+    launch._build_package.cache_clear()
+    try:
+        name, data = launch._build_package(proj)
+    finally:
+        launch._build_package.cache_clear()
+
+    assert name.endswith(".tar.gz")
+    assert len(data) > 0
+    assert any("--wheel" in cmd for cmd in calls)
+    assert any("--sdist" in cmd for cmd in calls)
+
+
+async def test_install_drains_sibling_writes_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If one concurrent upload fails, `_install_in_sandbox` waits for sibling writes to finish
+    before releasing `mcp_lock` and raising."""
+    sources_dir = tmp_path / "src"
+    base_pkg = _make_pure_project(sources_dir, "vf-drain-base", version="1.0.0")
+    task_pkg = _make_pure_project(
+        sources_dir, "vf-drain-task", version="0.1.0", deps=["vf-drain-base>=1.0.0"]
+    )
+    mod, server = _make_server("vf_drain_task", task_pkg, server_name="drain")
+    monkeypatch.setitem(sys.modules, "vf_drain_task", mod)
+    monkeypatch.setattr(
+        launch,
+        "_package_dir",
+        lambda cls: str(base_pkg) if cls is ServerBase else str(task_pkg),
+    )
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    sibling_finished = False
+    write_count = 0
+
+    class _FlakyWriteRuntime(_FakeRuntime):
+        async def write(self, path: str, content: bytes) -> None:
+            nonlocal sibling_finished, write_count
+            write_count += 1
+            if write_count == 1:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("boom upload")
+            await asyncio.sleep(0.05)
+            await super().write(path, content)
+            sibling_finished = True
+
+    runtime = _FlakyWriteRuntime(sandbox)
+    with pytest.raises(RuntimeError, match="boom upload"):
+        await launch._install_in_sandbox(server, runtime)  # type: ignore[arg-type]
+
+    assert sibling_finished
+    assert not runtime.backend.cache.mcp_lock.locked()
+
+
+async def test_install_retry_after_failed_probe_still_isolates_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a first install fails after creating `.vf-venv` with `--system-site-packages`,
+    a subsequent retry does not treat `.vf-venv` as prebaked and isolates it on fallback."""
+    sources_dir = tmp_path / "src"
+    base_pkg = _make_pure_project(sources_dir, "vf-retry-base", version="1.0.0")
+    task_pkg = _make_pure_project(
+        sources_dir,
+        "vf-retry-task",
+        version="0.1.0",
+        deps=["vf-retry-base>=1.0.0", "vf-retry-dep>=1.0"],
+    )
+    dep_pkg = _make_pure_project(sources_dir, "vf-retry-dep", version="1.2.0")
+    links = tmp_path / "links"
+    await _run_async(
+        "uv",
+        "build",
+        "--wheel",
+        "--no-create-gitignore",
+        "--out-dir",
+        str(links),
+        ".",
+        cwd=dep_pkg,
+    )
+    mod, server = _make_server("vf_retry_task", task_pkg, server_name="retry")
+    monkeypatch.setitem(sys.modules, "vf_retry_task", mod)
+    monkeypatch.setattr(
+        launch,
+        "_package_dir",
+        lambda cls: str(base_pkg) if cls is ServerBase else str(task_pkg),
+    )
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    # First attempt fails offline (cannot resolve vf-retry-dep) after creating the probe venv.
+    offline_env = {**os.environ, "UV_OFFLINE": "1", "UV_NO_INDEX": "1"}
+    runtime = _FakeRuntime(sandbox, env=offline_env)
+    with pytest.raises(ToolsetError, match="install failed"):
+        await launch._install_in_sandbox(server, runtime)  # type: ignore[arg-type]
+
+    # Retry with links available: must still drop `--system-site-packages`.
+    runtime._env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": str(links)}
+    await launch._install_in_sandbox(server, runtime)  # type: ignore[arg-type]
+
+    pyvenv_cfg = (sandbox / ".vf-venv" / "pyvenv.cfg").read_text()
+    assert "include-system-site-packages = false" in pyvenv_cfg
+    assert not (sandbox / ".vf-venv" / ".vf-system-probe").exists()
