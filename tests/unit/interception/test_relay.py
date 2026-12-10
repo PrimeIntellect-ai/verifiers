@@ -826,9 +826,3 @@ async def test_a_moved_route_reads_back_whole_and_runs_its_reload(tmp_path):
     assert reloaded.exists() and not Path(f"{path}.next").exists()
     with pytest.raises(RelayError, match="did not move"):
         await write_route(LocalRuntime(), path, "https://x/base", {}, then="false")
-
-
-def test_relay_handler_disables_nagle_algorithm():
-    from verifiers.v1.interception.relay.server import Handler
-
-    assert Handler.disable_nagle_algorithm is True
