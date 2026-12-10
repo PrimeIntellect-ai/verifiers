@@ -18,17 +18,15 @@ Web search is disabled by default; setting `search = true` enables it and requir
 
 ## Split execution
 
-The harness runs the model loop in its own harness sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Bash run their tool adapters on the host against the bound worker sandbox `Runtime`, so these adapters work on task images without Python. Codex uses its native exec-server in the worker sandbox, RLM its execution worker, and Prime Agent its remote kernel. Browser Use runs its browser code in the worker sandbox. `null` runs a tool-less model loop.
+The harness runs the model loop in its own harness sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity, Stirrup, and Bash (`edit=true`) run their native file, search, patch, and media tools directly against a mounted workspace (FUSE on Prime, shared Docker volume on Docker) and send shell/background-job calls to `WorkspaceShellTools` in the worker sandbox. Mini-SWE-Agent and Browser Use omit the filesystem mount (`NEEDS_WORKSPACE_FS = False`) and execute commands in the worker sandbox over `/tool`. Codex uses its native exec-server in the worker sandbox, RLM its execution worker, and Prime Agent its remote kernel over `/execution`. `null` runs a tool-less model loop.
+
+On Prime, `HarnessSessionServer` runs inside the harness VM and reaches the co-located workspace VM's `sandboxd` directly over the rollout's private LAN on port `49983` (`AsyncSandboxClient(direct_lan=True)` with pooled HTTP/2 `h2c` streams), keeping shell tools, worker streams, and FUSE operations off both the evaluator tunnel and the public sandbox gateway.
 
 Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). For Codex, RLM, and Prime Agent, the evaluator stages their prebuilt workers under `/var/tmp/agent-tools` without installing packages inside the workspace. The setup user needs write access there and the task user needs execute access. The worker can keep outbound network access disabled.
 
 Request interceptors check calls before execution without changing the transport. A native gate can return a replacement tool result; where a tool has no such gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode. RLM's framed connection always checks its execution gate and preserves nano-rlm's capability-checked, cell-scoped supervisor callbacks. Its native listener is reachable only over loopback inside the workspace and keeps detached jobs alive for grading after the session closes. Prime Agent workers block supervisor callbacks.
 
-The default coding tools, skills, composed services, and separate MCP servers are supported. Harbor task-local MCP servers run in the workspace and use the execution relay to reach the harness. Adapters reject optional tools they cannot isolate, including agent delegation, provider integrations, interactive questions, and Claude notebook editing; an unsupported tool never falls back to running in the harness sandbox.
-
-The shared file adapters support text and image reads, exact text edits, and basic glob and regex search. They do not reproduce every upstream output format, fuzzy edit rule, ignore-file rule, advanced search option, or PDF/media reader. Background jobs expose status and output files; native automatic completion notifications are not available in every adapter.
-
-Read can page through large text files. Edits and patches that read a whole file support files up to 16 MiB. Grep runs in the workspace using `rg` when present, falling back to `grep` on minimal images.
+The default coding tools, skills, composed services, and separate MCP servers are supported. Harbor task-local MCP servers run in the workspace and use the execution relay to reach the harness. Adapters reject optional tools they cannot isolate, including agent delegation, provider integrations, and interactive questions; an unsupported tool never falls back to running in the harness sandbox.
 
 ## A minimal harness implementation
 

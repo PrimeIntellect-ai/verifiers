@@ -932,16 +932,29 @@ class PrimeBackend(RuntimeBackend):
                         self._network_pauses.add(paused.id)
                         ids = {m.sandbox_id: m.checkpoint_id for m in paused.members}
                         snapshots = [Snapshot(id=ids[m.info.id]) for m in members]
-                except BaseException:
+                except BaseException as exc:
                     # The platform may have accepted a pause whose answer was lost:
                     # each member must run again. A network pause freezes its members
                     # seconds after it is accepted, so only its checkpoint shows it.
-                    with contextlib.suppress(Exception):
-                        if (
-                            network is not None
-                            or (await self._statuses([self]))[0] not in _NOT_PAUSED
-                        ):
-                            await self._resume(peers, resume)
+                    # Explicit HTTP 4xx rejections (e.g. 429 quota, 409, 400) never
+                    # created a pause, so skip the 30s lost-pause wait.
+                    rejected_cleanly = any(
+                        code in str(exc)
+                        for code in (
+                            "HTTP 400",
+                            "HTTP 403",
+                            "HTTP 404",
+                            "HTTP 409",
+                            "HTTP 429",
+                        )
+                    )
+                    if not rejected_cleanly:
+                        with contextlib.suppress(Exception):
+                            if (
+                                network is not None
+                                or (await self._statuses([self]))[0] not in _NOT_PAUSED
+                            ):
+                                await self._resume(peers, resume)
                     raise
                 # Kept whatever comes next: a pause that was not seen to finish can
                 # still have made the snapshot.

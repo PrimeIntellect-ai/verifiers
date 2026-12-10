@@ -84,12 +84,8 @@ def test_docker_skips_shared_volume_when_harness_does_not_need_workspace_fs() ->
 
 
 async def test_root_workdir_rejected_for_workspace_fs_harness() -> None:
-    import verifiers.v1.runtimes.fuse_mount as fm
     from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
-
-    if not hasattr(fm, "WorkspaceFuseHandle"):
-        fm.WorkspaceFuseHandle = None  # type: ignore[attr-defined]
     from verifiers.v1.rollout import Rollout, RolloutTimeouts
     from verifiers.v1.session import RolloutLimits
     from verifiers.v1.task import Task, TaskData
