@@ -185,6 +185,27 @@ uv run pytest tests/unit/test_runtimes.py --runtime \
 `--runtime` also takes a built-in type, for example `--runtime docker`. The tests
 expect `sh` and Python 3 in the runtime's default image.
 
+### Third-party plugins
+
+[`amber-verifiers`](https://pypi.org/project/amber-verifiers/) runs each rollout in a
+remote [Amber](https://sandbox.agent.cloud) Firecracker microVM with user switching
+(`SUPPORTS_USER_SWITCHING`), streaming `exec`, and detached `run_background` jobs.
+Install the package and export `AMBER_API_KEY` from
+[sandbox.agent.cloud](https://sandbox.agent.cloud) (or sign in locally with
+`amber login`):
+
+```bash
+pip install amber-verifiers
+```
+
+```toml
+[env.agent.runtime]
+type = "custom"
+import_path = "amber_verifiers.AmberRuntime"
+size = "s"
+workdir = "/app"
+```
+
 ## Deployment and services
 
 A `Deployment` coordinates all execution resources for a single rollout attempt: provisioning, placement, connectivity, and cleanup of the harness environment, the task workspace, supporting sidecar services, and fresh verification targets.
