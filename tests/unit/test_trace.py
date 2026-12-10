@@ -459,3 +459,97 @@ def test_run_sampling_stays_with_run_client(pinned):
     if not pinned:
         expected |= {"temperature": 0.8, "top_k": 20}
     assert resolved.model_dump(exclude_none=True) == expected
+
+
+def test_saved_episode_preserves_none_agent_settings(tmp_path):
+    config = vf.AgentConfig(
+        checkpoint=None,
+        runtime={"type": "prime", "idle_timeout": None},
+        harness={"id": "bash", "compaction": None},
+        client={
+            "type": "train",
+            "timeout": {"connect": None},
+            "renderer": {"name": "inkling-2", "tool_parser": None},
+        },
+    )
+    rlm_config = vf.AgentConfig(
+        checkpoint=None,
+        harness={"id": "rlm", "max_total_tokens": None},
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    trace = vf.Trace(agent=vf.AgentInfo(config=config), task=task)
+    rlm_trace = vf.Trace(agent=vf.AgentInfo(config=rlm_config), task=task)
+    episode = vf.Episode(task=task, traces=[trace, rlm_trace], ok=True)
+
+    assert episode.to_json() == orjson.dumps(
+        episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
+    )
+
+    write_episode(tmp_path, episode)
+    saved_line = (tmp_path / "traces.jsonl").read_bytes()
+
+    for reloaded in (
+        vf.Episode.model_validate_json(episode.to_json()),
+        vf.Episode.model_validate(episode.to_record()),
+        vf.Episode.model_validate_json(saved_line),
+        vf.Episode.model_validate_json(episode.model_dump_json(exclude_none=True)),
+    ):
+        cfg = reloaded.traces[0].agent.config
+        assert cfg.checkpoint is None
+        assert cfg.runtime.idle_timeout is None
+        assert cfg.harness.compaction is None
+        assert cfg.client.timeout.connect is None
+        assert cfg.client.renderer.tool_parser is None
+        assert reloaded.traces[1].agent.config.harness.max_total_tokens is None
+
+    reloaded_trace = vf.Trace.model_validate_json(
+        trace.model_dump_json(exclude_none=True)
+    )
+    assert reloaded_trace.agent.config == config
+
+    # WireEpisode keeps harness-specific None overrides across re-serialization.
+    wire = vf.WireEpisode.model_validate_json(episode.to_json())
+    assert wire.traces[0].agent.config.harness.model_extra["compaction"] is None
+    resaved = vf.Episode.model_validate_json(wire.to_json())
+    assert resaved.traces[0].agent.config.harness.compaction is None
+    assert resaved.traces[0].agent.config.checkpoint is None
+    assert resaved.traces[0].agent.config.runtime.idle_timeout is None
+
+
+def test_saved_episode_still_omits_default_none_and_respects_filters():
+    default_task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    default_trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()), task=default_task
+    )
+    default_episode = vf.Episode(task=default_task, traces=[default_trace], ok=True)
+    default_cfg = default_episode.to_record()["traces"][0]["agent"]["config"]
+    for key in ("harness", "model", "client", "sampling", "max_turns"):
+        assert key not in default_cfg
+    assert "workdir" not in default_cfg["runtime"]
+    assert "region" not in default_cfg["runtime"]
+
+    off_config = vf.AgentConfig(
+        checkpoint=None, runtime={"type": "prime", "idle_timeout": None}
+    )
+    off_trace = vf.Trace(agent=vf.AgentInfo(config=off_config), task=default_task)
+    off_episode = vf.Episode(task=default_task, traces=[off_trace], ok=True)
+
+    excluded = off_episode.to_record(
+        exclude={
+            "traces": {
+                "__all__": {
+                    "agent": {
+                        "config": {"checkpoint": True, "runtime": {"idle_timeout"}}
+                    }
+                }
+            }
+        }
+    )["traces"][0]["agent"]["config"]
+    assert "checkpoint" not in excluded
+    assert "idle_timeout" not in excluded["runtime"]
+
+    included = off_trace.model_dump(
+        exclude_none=True, include={"agent": {"config": {"runtime"}}}
+    )["agent"]["config"]
+    assert "checkpoint" not in included
+    assert included["runtime"]["idle_timeout"] is None
