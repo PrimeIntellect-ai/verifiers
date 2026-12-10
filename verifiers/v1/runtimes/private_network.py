@@ -107,6 +107,7 @@ async def private_network(
     interconnect: bool = False,
     networks: Mapping[str, Sequence[str]] | None = None,
     workspace_only: Iterable[str] = (),
+    boot_offline: Iterable[str] = (),
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
     own_workspace: Callable[[], Awaitable[object]] | None = None,
@@ -206,10 +207,13 @@ async def private_network(
             return network.id
 
         network_id = await run_shielded(create_network())
-        backends = {
-            name: make_backend(cfg, f"{workspace.name}-{tags[name]}")
-            for name, cfg in members.items()
-        }
+        offline = set(boot_offline)
+        backends: dict[str, RuntimeBackend] = {}
+        for member_name, cfg in members.items():
+            member_backend = make_backend(cfg, f"{workspace.name}-{tags[member_name]}")
+            assert isinstance(member_backend, PrimeBackend)
+            member_backend.boot_offline = member_name in offline
+            backends[member_name] = member_backend
         owned_targets: list[tuple[RuntimeBackend, list[str]]] = [
             (workspace, memberships["main"]),
             *((vm, memberships[name]) for name, vm in backends.items()),
