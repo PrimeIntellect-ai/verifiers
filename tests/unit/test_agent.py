@@ -584,7 +584,7 @@ def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run._unheld.set()
     run._timeouts = RolloutTimeouts()
     run._harness_session = session
-    run._relay = None
+    run._remote_session = None
     run.deployment = SimpleNamespace(run=lambda turn: turn)
     run._session = SimpleNamespace(
         request_interceptors=[],

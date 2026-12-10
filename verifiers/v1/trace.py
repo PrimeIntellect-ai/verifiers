@@ -438,9 +438,9 @@ class Checkpoint(BaseModel):
     """What the host held beside the trace when the snapshot was taken, as plain data
     (`RolloutSession.checkpoint`): the trace's state, `info` and rewrite counts, the
     pinned tool results, tool verdicts, prepared user messages, the replies not yet in
-    the box, and under `live` what continues the restored box (its program, relay and
-    the harness's secret). A trace saved for another process carries it on the
-    checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
+    the box, and under `live` what continues the restored box (its program, harness
+    session server and the harness's secret). A trace saved for another process carries
+    it on the checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
     agent_time: float = 0.0
     """Seconds of the agent's time budget the rollout had spent when the snapshot was
     taken; a restore gets the rest."""
@@ -464,19 +464,6 @@ class Checkpoint(BaseModel):
     """Whether a snapshot of the checkpoint was deleted (by
     `RolloutCheckpointConfig.keep`, or once the run is final): it can no longer be
     restored."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _legacy_snapshot(cls, data: Any) -> Any:
-        # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
-        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
-            snap = data["snapshot"]
-            snapshots: dict[str, Any] = {WORKSPACE: snap}
-            if isinstance(snap, dict) and isinstance(snap.get("peers"), dict):
-                snapshots.update(snap["peers"])
-            data = {**data, "snapshots": snapshots}
-            del data["snapshot"]
-        return data
 
     @property
     def workspace(self) -> Snapshot:

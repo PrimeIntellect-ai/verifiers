@@ -1,12 +1,12 @@
 """Host-side launcher and controller for `HarnessSessionServer` running in the harness VM.
 
-Replaces `Relay` for Prime split rollouts:
 - Installs/locates `verifiers` (and the task package only when the task defines
   `@vf.intercept` or `@vf.stop` hooks) in the harness VM.
 - Boots `python -m verifiers.v1.interception.harness_session` on `127.0.0.1` with a
   private Unix control socket (`/tmp/vf-session/<trace_id>/control.sock`).
-- Calls `/configure`, `/register_worker`, `/prepare_users`, `/quiesce`, `/resume`,
-  `/finalize`, `/abandon`, and `/shutdown` over the control socket via `harness_runtime.run`.
+- Calls `/configure`, `/configure_tools`, `/hold_tools`, `/release_tools`,
+  `/register_worker`, `/prepare_users`, `/quiesce`, `/resume`, `/finalize`, `/abandon`,
+  and `/shutdown` over the control socket via `harness_runtime.run`.
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ logger = get_logger(__name__)
 
 SESSION_ROOT = "/tmp/vf-session"
 SESSION_START_SECONDS = 90.0
+RELEASE_ATTEMPTS = 5
+"""Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
 _SESSION_DEPS = (
     "aiohttp>=3.14.1",
     "fusepy==3.0.1",
@@ -553,6 +555,27 @@ class HarnessSessionHandle:
     ) -> None:
         await self._call("/register_worker", {"name": name, "argv": argv, "env": env})
 
+    async def configure_tools(self, upstreams: dict[str, str]) -> None:
+        await self._call("/configure_tools", {"upstreams": upstreams})
+
+    async def hold_tools(self, timeout: float) -> bool:
+        resp = await self._call("/hold_tools", {"timeout": timeout})
+        return bool(resp.get("drained", False))
+
+    async def release_tools(self, *, attempts: int = RELEASE_ATTEMPTS) -> None:
+        delay = 1.0
+        error = ""
+        for attempt in range(attempts):
+            try:
+                await self._call("/release_tools", {})
+                return
+            except Exception as exc:  # noqa: BLE001 - raised after the last attempt
+                error = str(exc) if isinstance(exc, RelayError) else repr(exc)
+            if attempt + 1 < attempts:
+                await asyncio.sleep(delay)
+                delay *= 2
+        raise RelayError(f"the tool proxy did not release: {error}")
+
     async def prepare_users(self, messages: list[Any]) -> dict[str, Any]:
         return await self._call(
             "/prepare_users",
@@ -575,10 +598,33 @@ class HarnessSessionHandle:
     async def wait_connected(self) -> None:
         await self._connected.wait()
 
+    async def failure(self) -> RelayError | None:
+        """The session daemon's failure if it exited unexpectedly; for a harness that
+        died, so the trace names `RelayError` rather than `HarnessError`."""
+        if not self._started:
+            return None
+        pid = shlex.quote(self.pid_path)
+        log = shlex.quote(self.log_path)
+        check = (
+            f'if ! kill -0 "$(cat {pid} 2>/dev/null)" 2>/dev/null; then '
+            "echo DEAD; "
+            f"tail -n 20 {log} 2>/dev/null; "
+            "fi"
+        )
+        with contextlib.suppress(Exception):
+            result = await self.runtime.run(["sh", "-c", check], {})
+            lines = result.stdout.splitlines()
+            if lines and lines[0] == "DEAD":
+                tail = "\n".join(lines[1:]).strip()
+                detail = f": {clip(tail[-500:])}" if tail else ""
+                return RelayError(f"the harness session server exited{detail}")
+        return None
+
     async def stop(self) -> None:
         self._connected.set()
         if not self._started:
             return
+        self._started = False
         with contextlib.suppress(Exception):
             await self._call("/shutdown", {})
         with contextlib.suppress(Exception):
@@ -592,4 +638,4 @@ class HarnessSessionHandle:
             )
 
 
-__all__ = ["HarnessSessionHandle"]
+__all__ = ["RELEASE_ATTEMPTS", "HarnessSessionHandle"]

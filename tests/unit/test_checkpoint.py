@@ -206,16 +206,44 @@ class SlowBackend:
         return ids
 
 
-class FakeRelay:
+class FakeSessionHandle:
     upstream = "https://tunnel.example"
 
     def __init__(self) -> None:
-        self.state = {"dir": "/tmp/vf-relay/t", "url": "http://127.0.0.1:4000"}
+        self.state = {
+            "dir": "/tmp/vf-session/t",
+            "url": "http://127.0.0.1:4000",
+            "control_socket": "/tmp/vf-session/t/control.sock",
+            "fuse_mounted": False,
+        }
         self.rerouted: list[str] = []
 
-    async def reroute(self, upstream: str | None = None) -> None:
-        # Without an upstream the relay reloads where it is.
-        self.rerouted.append(upstream or self.upstream)
+    async def quiesce(self) -> dict:
+        return {"settled": True, "state_dirty": False, "pending_outcomes": []}
+
+    async def resume(self) -> None:
+        return None
+
+    async def configure(
+        self,
+        *,
+        gateway_url: str | None = None,
+        gateway_token: str | None = None,
+        workspace_auth: dict | None = None,
+        abort_inflight: bool = False,
+    ) -> None:
+        del gateway_token, workspace_auth, abort_inflight
+        self.rerouted.append(gateway_url or self.upstream)
+
+    async def hold_tools(self, timeout: float) -> bool:
+        del timeout
+        return True
+
+    async def release_tools(self, *, attempts: int = 5) -> None:
+        del attempts
+
+    async def failure(self):
+        return None
 
 
 def make_rollout(
@@ -243,7 +271,7 @@ def make_rollout(
     run._harness_session = SimpleNamespace(  # type: ignore[assignment]
         memory_state=lambda: None if job is None else {"job": job}
     )
-    run._relay = FakeRelay()  # type: ignore[assignment]
+    run._remote_session = FakeSessionHandle()  # type: ignore[assignment]
     run._secret = "box-secret"
     run._checkpointing = RolloutCheckpointConfig(interval=interval, keep=keep)
     run._inherited_checkpoints = 0
@@ -279,7 +307,6 @@ def make_rollout(
     run.deployment = deployment
     run._components = []
     run._urls = {}
-    run._tool_relays = {}
     run._pruning = asyncio.Lock()
     run.deleted_snapshots = set()
     run.rewound_snapshots = []
@@ -373,7 +400,7 @@ async def test_a_save_returns_before_the_box_stops():
     backend.running.set()
     await run._settle_checkpoints(wait=True)
     assert session.flowing.is_set() and checkpoint.time.end
-    assert run._relay.rerouted == [FakeRelay.upstream]
+    assert run._remote_session.rerouted == [FakeSessionHandle.upstream]
 
 
 async def test_a_snapshot_that_fails_after_it_was_named_is_freed_with_the_box():
@@ -579,19 +606,19 @@ async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     await backend.stopped.wait()
     # The box is stopped: nothing it asked for may be answered.
     assert not session.flowing.is_set()
-    assert run._relay.rerouted == []
+    assert run._remote_session.rerouted == []
     backend.running.set()
     checkpoint = await capture
     await asyncio.gather(*run._captures)
     assert session.flowing.is_set()
-    # The stop killed the box's connections: its relay opens new ones.
-    assert run._relay.rerouted == ["https://tunnel.example"]
+    # The stop killed the box's connections: its session daemon opens new ones.
+    assert run._remote_session.rerouted == ["https://tunnel.example"]
     assert checkpoint.workspace == vf.Snapshot(id="ck1")
     assert checkpoint.node == len(run.trace.nodes) - 1
     assert checkpoint.session is not None
     assert checkpoint.session["live"] == {
         "program": {"job": {"job_id": "j1"}},
-        "relay": run._relay.state,
+        "harness_session": run._remote_session.state,
         "secret": "box-secret",
     }
     # Only a reply the box may not have received yet is kept for its restore.
@@ -862,7 +889,14 @@ async def test_a_finished_segment_waits_for_the_owners_release():
 async def test_a_save_whose_program_ended_is_skipped():
     run, backend, session = make_rollout()
     backend.durable.set()
-    states = iter([{"job": {"job_id": "j1"}}, {"job": {"job_id": "j1"}}])
+    states = iter(
+        [
+            {"job": {"job_id": "j1"}},
+            {"job": {"job_id": "j1"}},
+            None,
+            {"job": {"job_id": "j1"}},
+        ]
+    )
     run._harness_session = SimpleNamespace(memory_state=lambda: next(states, None))  # type: ignore[assignment]
     assert await run.save(hold=True) is None
     assert run.save_skipped == "its harness program ended during the save"
@@ -885,6 +919,7 @@ async def test_a_snapshot_dropped_before_the_save_resumes_is_no_restore_point():
 
     backend.snapshot = named_then_failed  # type: ignore[method-assign]
     assert await run.save(hold=True) is None
+    await asyncio.gather(*run._captures)
     assert run.save_skipped == "its memory snapshot failed"
     assert not run.trace.checkpoints and backend.stray_snapshots == [
         vf.Snapshot(id="ck1")
@@ -1028,10 +1063,11 @@ async def test_an_attached_program_can_be_snapshotted_again():
     assert program.job is None
 
 
-async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
-    """On restore, prepare_execution must allow the new tunnel host before Relay.connect
-    reloads the already-running relay."""
+async def test_restore_applies_egress_before_reconnecting_harness_session(monkeypatch):
+    """On restore, prepare_execution must allow the new tunnel host before
+    HarnessSessionHandle.configure reconnects the already-running session server."""
     import verifiers.v1.rollout as rollout_module
+    from verifiers.v1.runtimes.backends import scoped_prime as scoped_prime_module
     from verifiers.v1.runtimes.backends.prime import PrimeRuntimeInfo
     from verifiers.v1.runtimes.base import RuntimeBackend
 
@@ -1081,21 +1117,36 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
         def restore_config(cls, config, snapshot):
             return config
 
-    class FakeRelayClient:
+    class FakeSessionClient:
         def __init__(self, runtime, name, *, running=None):
             self.url = running["url"]
-            self.upstream = ""
 
-        async def installed(self):
+        async def configure(
+            self,
+            *,
+            gateway_url=None,
+            gateway_token=None,
+            workspace_auth=None,
+            abort_inflight=False,
+        ):
+            del gateway_token, workspace_auth, abort_inflight
+            events.append(f"session.configure:{gateway_url}")
+
+        async def resume(self):
+            events.append("session.resume")
+
+        async def finalize(self):
+            return {"state_dirty": False}
+
+        async def abandon(self):
             return None
-
-        async def connect(self, upstream, tokens):
-            self.upstream = upstream
-            events.append(f"relay.connect:{upstream}")
-            return self.url
 
         async def stop(self):
             return None
+
+    async def fake_mint_workspace_auth(backend):
+        del backend
+        return {"gateway_url": "https://ws-gw.example", "token": "ws-tok"}
 
     @contextlib.asynccontextmanager
     async def fake_serve_interception(*args, **kwargs):
@@ -1138,14 +1189,19 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
         async def restore_session(self, *args, **kwargs):
             return await self.session(*args, **kwargs)
 
+    import verifiers.v1.runtimes as runtimes_module
     import verifiers.v1.runtimes.strategies as strategies_module
 
+    monkeypatch.setattr(runtimes_module, "PrimeBackend", FakeBackend)
+    monkeypatch.setattr(
+        scoped_prime_module, "mint_workspace_auth", fake_mint_workspace_auth
+    )
     monkeypatch.setattr(rollout_module, "backend_cls", lambda cfg: FakeBackend)
     monkeypatch.setattr(rollout_module, "make_backend", lambda cfg, name: FakeBackend())
     monkeypatch.setattr(
         strategies_module, "make_backend", lambda cfg, name: FakeBackend()
     )
-    monkeypatch.setattr(rollout_module, "Relay", FakeRelayClient)
+    monkeypatch.setattr(rollout_module, "HarnessSessionHandle", FakeSessionClient)
     monkeypatch.setattr(rollout_module, "serve_interception", fake_serve_interception)
     monkeypatch.setattr(rollout_module, "serve_tools", fake_serve_tools)
     monkeypatch.setattr(
@@ -1170,7 +1226,11 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
             "replays": {},
             "live": {
                 "program": {"job": {"session": "s1"}},
-                "relay": {"dir": "/tmp/vf-relay/t", "url": "http://127.0.0.1:4000"},
+                "harness_session": {
+                    "dir": "/tmp/vf-session/t",
+                    "url": "http://127.0.0.1:4000",
+                    "control_socket": "/tmp/vf-session/t/control.sock",
+                },
                 "secret": "old-secret",
             },
         },
@@ -1198,9 +1258,10 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
         await run.abort()
 
     assert events == [
-        "prepare_execution:['http://127.0.0.1:4000/v1', 'https://new-tunnel.example']",
+        "prepare_execution:['http://127.0.0.1:4000/v1', 'https://new-tunnel.example', 'https://ws-gw.example']",
         "prepare_execution:[]",
-        "relay.connect:https://new-tunnel.example",
+        "session.configure:https://new-tunnel.example",
+        "session.resume",
     ]
 
 

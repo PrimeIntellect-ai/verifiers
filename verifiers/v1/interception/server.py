@@ -88,9 +88,9 @@ HASH_INLINE_MAX = 1024**2  # 1 MiB
 # 0 on the first attempt, incremented on each retry of the same request.
 RETRY_COUNT_HEADER = "x-stainless-retry-count"
 SERVER_HEADER = "x-vf-interception"
-"""Marks every response as this server's own, so a box's relay can tell an answer of
-the server (a 404 for an unknown path) from the error page of a tunnel edge that could
-not reach it (`relay/server.py`)."""
+"""Marks every response as this server's own, so a harness session daemon can tell an
+answer of the server (a 404 for an unknown path) from the error page of a tunnel edge
+that could not reach it (`GatewayClient`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
 IDEMPOTENCY_CACHE_MAX_COMPLETED = 16

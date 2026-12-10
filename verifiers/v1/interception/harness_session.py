@@ -36,6 +36,7 @@ from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.errors import RolloutError, TaskError
 from verifiers.v1.interception.server import (
+    _HOP_HEADERS,
     IDEMPOTENCY_KEY_HEADER,
     MAX_REQUEST_BODY,
     SERVER_HEADER,
@@ -53,6 +54,7 @@ from verifiers.v1.semantic import extract_acp_info
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Message, Response, ToolMessage
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -60,7 +62,24 @@ logger = get_logger(__name__)
 GATEWAY_RETRY_SECONDS = 5 * 60
 GATEWAY_BACKOFF_INITIAL = 0.5
 GATEWAY_BACKOFF_CAP = 10.0
+TOOL_CONNECT_RETRY_SECONDS = 5 * 60
 EDGE_STATUSES = frozenset({404, 502, 503, 504})
+
+
+def _is_mcp_tool_call(method: str, body: bytes) -> bool:
+    """Whether an HTTP request carries an MCP `tools/call` JSON-RPC message or batch."""
+    if method != "POST" or not body:
+        return False
+    try:
+        parsed = from_json(body)
+    except ValueError:
+        return False
+    messages = parsed if isinstance(parsed, list) else [parsed]
+    return any(
+        isinstance(message, dict) and message.get("method") == "tools/call"
+        for message in messages
+    )
+
 
 _MESSAGES_ADAPTER = TypeAdapter(list[Message])
 
@@ -68,7 +87,7 @@ _MESSAGES_ADAPTER = TypeAdapter(list[Message])
 class GatewayClient:
     """HTTP client from the harness sandbox to the cluster Host Gateway.
 
-    Implements the same Prime Tunnel resilience as `relay/server.py`:
+    Implements Prime Tunnel resilience:
     - Retries connection errors and tunnel-edge 404/502/503/504 responses (missing
       `x-vf-interception`) for up to `retry_seconds`.
     - Supports live reconfiguration (`configure`) when the host replaces a lost tunnel
@@ -265,6 +284,19 @@ class HarnessSessionServer:
         )
         self._shutdown_event = asyncio.Event()
         self._judge_token: Any = None
+        self._tool_upstreams: dict[str, str] = {}
+        self._tools_held = False
+        self._tools_flowing = asyncio.Event()
+        self._tools_flowing.set()
+        self._open_tool_calls = 0
+        self._tools_drained = asyncio.Event()
+        self._tools_drained.set()
+        self._tools_reconfigured = asyncio.Event()
+        self._tool_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(None, connect=10.0),
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
+            trust_env=False,
+        )
 
     async def start(self) -> str:
         app = web.Application(client_max_size=MAX_REQUEST_BODY)
@@ -279,6 +311,8 @@ class HarnessSessionServer:
         app.router.add_post("/workspace-fs", self.handle_workspace_fs)
         app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
+        app.router.add_route("*", "/tool-vm/{name}", self.handle_tool_vm)
+        app.router.add_route("*", "/tool-vm/{name}/{tail:.*}", self.handle_tool_vm)
 
         with contextlib.suppress(ImportError):
             from verifiers.v1.judge import _judge_gateway_proxy
@@ -324,6 +358,9 @@ class HarnessSessionServer:
             path.unlink()
         ctrl = web.Application(client_max_size=MAX_REQUEST_BODY)
         ctrl.router.add_post("/configure", self.control_configure)
+        ctrl.router.add_post("/configure_tools", self.control_configure_tools)
+        ctrl.router.add_post("/hold_tools", self.control_hold_tools)
+        ctrl.router.add_post("/release_tools", self.control_release_tools)
         ctrl.router.add_post("/register_worker", self.control_register_worker)
         ctrl.router.add_post("/prepare_users", self.control_prepare_users)
         ctrl.router.add_post("/quiesce", self.control_quiesce)
@@ -355,6 +392,7 @@ class HarnessSessionServer:
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
+        await self._tool_client.aclose()
         await self.gateway.close()
 
     def _authorized_bearer(self, request: web.Request) -> bool:
@@ -738,6 +776,136 @@ class HarnessSessionServer:
             return web.json_response({"error": "unauthorized"}, status=401)
         return await _stream_execution_response(request, self.session)
 
+    async def handle_tool_vm(self, request: web.Request) -> web.StreamResponse:
+        """Proxy MCP traffic to a tool server VM on the private LAN, holding new
+        requests and draining `tools/call` RPCs across memory snapshots."""
+        name = request.match_info["name"]
+        tail = request.match_info.get("tail", "")
+        path = f"/{tail}" if tail else ""
+        query = (
+            f"?{request.rel_url.raw_query_string}"
+            if request.rel_url.raw_query_string
+            else ""
+        )
+        try:
+            body = await request.read()
+        except ConnectionError:
+            return web.json_response({"error": "incomplete request"}, status=400)
+        is_call = _is_mcp_tool_call(request.method, body)
+        pending = asyncio.create_task(
+            self._forward_tool_vm(request, name, f"{path}{query}", body, is_call)
+        )
+        try:
+            while not pending.done():
+                await asyncio.wait({pending}, timeout=0.25)
+                if request.transport is None or request.transport.is_closing():
+                    raise asyncio.CancelledError
+            return await pending
+        finally:
+            pending.cancel()
+            await run_shielded(asyncio.gather(pending, return_exceptions=True))
+
+    async def _forward_tool_vm(
+        self,
+        request: web.Request,
+        name: str,
+        suffix: str,
+        body: bytes,
+        is_call: bool,
+    ) -> web.StreamResponse:
+        headers = httpx.Headers(request.headers.items())
+        blocked = _HOP_HEADERS | set(
+            map(str.strip, headers.get("connection", "").lower().split(","))
+        )
+        for header_name in blocked | {"host", "content-length", "expect"}:
+            headers.pop(header_name, None)
+
+        failing_since: float | None = None
+        delay = 0.25
+        response: httpx.Response | None = None
+        while True:
+            while self._tools_held or name not in self._tool_upstreams:
+                if self._tools_held:
+                    await self._tools_flowing.wait()
+                else:
+                    reconfig = self._tools_reconfigured
+                    await reconfig.wait()
+            upstream_base = self._tool_upstreams[name]
+            reconfig = self._tools_reconfigured
+            if is_call:
+                self._open_tool_calls += 1
+                self._tools_drained.clear()
+            try:
+                req = self._tool_client.build_request(
+                    request.method,
+                    f"{upstream_base}{suffix}",
+                    headers=headers,
+                    content=body or None,
+                )
+                response = await self._tool_client.send(req, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                if is_call:
+                    self._open_tool_calls -= 1
+                    if self._open_tool_calls == 0:
+                        self._tools_drained.set()
+                now = time.monotonic()
+                if failing_since is None:
+                    failing_since = now
+                if now - failing_since >= TOOL_CONNECT_RETRY_SECONDS:
+                    return web.json_response(
+                        {"error": f"tool VM {name!r} unreachable: {error}"},
+                        status=502,
+                    )
+                wait_reconfig = asyncio.create_task(reconfig.wait())
+                try:
+                    await asyncio.wait({wait_reconfig}, timeout=delay)
+                finally:
+                    wait_reconfig.cancel()
+                delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
+            except httpx.TransportError as error:
+                if is_call:
+                    self._open_tool_calls -= 1
+                    if self._open_tool_calls == 0:
+                        self._tools_drained.set()
+                return web.json_response(
+                    {"error": f"tool VM {name!r} error: {error}"},
+                    status=504 if isinstance(error, httpx.TimeoutException) else 502,
+                )
+            except BaseException:
+                if is_call:
+                    self._open_tool_calls -= 1
+                    if self._open_tool_calls == 0:
+                        self._tools_drained.set()
+                raise
+
+        stream = web.StreamResponse(status=response.status_code)
+        resp_blocked = _HOP_HEADERS | set(
+            map(
+                str.strip,
+                response.headers.get("connection", "").lower().split(","),
+            )
+        )
+        for header_name, value in response.headers.multi_items():
+            if header_name.lower() not in resp_blocked:
+                stream.headers.add(header_name, value)
+        try:
+            await stream.prepare(request)
+            async for chunk in response.aiter_raw():
+                await stream.write(chunk)
+            await stream.write_eof()
+            return stream
+        except httpx.TransportError:
+            if request.transport is not None:
+                request.transport.close()
+            return stream
+        finally:
+            await run_shielded(response.aclose())
+            if is_call:
+                self._open_tool_calls -= 1
+                if self._open_tool_calls == 0:
+                    self._tools_drained.set()
+
     # --- Host-to-Session control socket handlers -------------------------------
 
     async def control_configure(self, request: web.Request) -> web.Response:
@@ -749,6 +917,36 @@ class HarnessSessionServer:
         )
         if (ws_auth := body.get("workspace_auth")) and self._on_workspace_auth_update:
             await self._on_workspace_auth_update(ws_auth)
+        return web.json_response({"ok": True})
+
+    async def control_configure_tools(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        upstreams = body.get("upstreams") or {}
+        for name, url in upstreams.items():
+            self._tool_upstreams[str(name)] = str(url).rstrip("/")
+        self._tools_reconfigured.set()
+        self._tools_reconfigured = asyncio.Event()
+        return web.json_response({"ok": True})
+
+    async def control_hold_tools(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        timeout = float(body.get("timeout", 0.0))
+        self._tools_held = True
+        self._tools_flowing.clear()
+        if self._open_tool_calls == 0:
+            return web.json_response({"drained": True})
+        try:
+            await asyncio.wait_for(
+                self._tools_drained.wait(), timeout=max(0.0, timeout)
+            )
+            return web.json_response({"drained": True})
+        except TimeoutError:
+            return web.json_response({"drained": False})
+
+    async def control_release_tools(self, request: web.Request) -> web.Response:
+        del request
+        self._tools_held = False
+        self._tools_flowing.set()
         return web.json_response({"ok": True})
 
     async def control_register_worker(self, request: web.Request) -> web.Response:

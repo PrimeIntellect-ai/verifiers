@@ -359,17 +359,22 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
     assert named == [snapshots]
 
 
-def test_a_checkpoint_from_before_snapshots_loads_as_the_box_alone():
-    checkpoint = Checkpoint.model_validate({"id": "s-box", "snapshot": {"id": "s-box"}})
-    assert checkpoint.snapshots == {"workspace": Snapshot(id="s-box")}
+def test_checkpoint_snapshots_round_trip_by_role():
+    solo = Checkpoint(id="s-box", snapshots={"workspace": Snapshot(id="s-box")})
     assert (
-        checkpoint.workspace == Snapshot(id="s-box")
-        and checkpoint.tool_snapshots() == {}
+        solo.workspace == Snapshot(id="s-box")
+        and solo.harness is None
+        and solo.tool_snapshots() == {}
     )
     split = Checkpoint(
         id="s-box",
-        snapshots={"workspace": Snapshot(id="s-box"), "tool:t": Snapshot(id="s-tool")},
+        snapshots={
+            "workspace": Snapshot(id="s-box"),
+            "harness": Snapshot(id="s-harness"),
+            "tool:t": Snapshot(id="s-tool"),
+        },
     )
+    assert split.harness == Snapshot(id="s-harness")
     assert split.tool_snapshots() == {"t": Snapshot(id="s-tool")}
     assert Checkpoint.model_validate(split.model_dump()) == split
 
@@ -386,21 +391,29 @@ def test_a_checkpoint_missing_any_snapshot_restores_no_more():
     assert checkpoint.deleted and checkpoint.session is None
 
 
-async def test_a_relay_release_is_retried(monkeypatch):
-    from verifiers.v1.interception import relay as relay_module
+async def test_a_tool_proxy_release_is_retried(monkeypatch):
+    from verifiers.v1.interception import launcher as launcher_module
 
     attempts: list[int] = []
 
     class Runtime:
+        type = "prime"
+
         async def run(self, argv, env):
             attempts.append(1)
             failed = len(attempts) < 3
-            return SimpleNamespace(exit_code=int(failed), stderr="busy", stdout="")
+            return SimpleNamespace(
+                exit_code=int(failed), stderr="busy", stdout="{}" if not failed else ""
+            )
 
     async def sleep(seconds):
         return None
 
-    monkeypatch.setattr(relay_module.asyncio, "sleep", sleep)
-    relay = relay_module.Relay(Runtime(), "t", running={"dir": "/r", "url": ""})
-    await relay.release()
+    monkeypatch.setattr(launcher_module.asyncio, "sleep", sleep)
+    handle = launcher_module.HarnessSessionHandle(
+        Runtime(),  # type: ignore[arg-type]
+        "t",
+        running={"dir": "/r", "url": "", "control_socket": "/r/control.sock"},
+    )
+    await handle.release_tools()
     assert len(attempts) == 3

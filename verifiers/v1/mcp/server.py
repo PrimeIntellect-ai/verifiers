@@ -14,8 +14,7 @@ from urllib.parse import parse_qs
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
-from verifiers.v1.interception.relay import read_route
-from verifiers.v1.mcp.auth import authorized
+from verifiers.v1.mcp.auth import authorized, read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
