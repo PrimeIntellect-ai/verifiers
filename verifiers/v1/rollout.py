@@ -775,10 +775,17 @@ class Rollout:
                 )
                 upstream = base_url.rstrip("/")
                 workspace_auth: dict[str, Any] | None = None
+                use_direct_lan = False
                 if self._remote_session is not None:
                     assert self._workspace_runtime is not None
                     assert self._session.workspace_auth_provider is not None
                     workspace_auth = await self._session.workspace_auth_provider()
+                    use_direct_lan = (
+                        getattr(self._workspace_runtime.backend, "lan", None)
+                        is not None
+                        and getattr(self._agent_runtime.backend, "lan", None)
+                        is not None
+                    )
                     self._workspace_gateway_url = str(
                         workspace_auth.get("gateway_url", "")
                     ).rstrip("/")
@@ -803,6 +810,7 @@ class Rollout:
                                 task=self.task,
                                 session=self._session,
                                 workers=workers,
+                                direct_lan=use_direct_lan,
                             )
                 elif self._relay is not None:
                     harness_base = self._relay.url
@@ -929,6 +937,14 @@ class Rollout:
                     for endpoint in self._urls.values()
                     if not endpoint.harness_local
                 ]
+                # Only allowlist the public sandboxd gateway when the deployment is
+                # not gang-scheduled on one node (e.g. borrowed workspaces, checkpoint
+                # restores across nodes, or topologies exceeding gang limits). On
+                # gang-scheduled Prime LAN rollouts, workspace RPCs stay strictly on
+                # `<workspace_id>.sandbox.internal:49983` with zero gateway egress.
+                needs_gateway_fallback = not use_direct_lan or not getattr(
+                    self._workspace_runtime.backend, "_gang_scheduled", False
+                )
                 framework_routes = [
                     url
                     for url in [
@@ -944,7 +960,7 @@ class Rollout:
                         ),
                         *(
                             [self._workspace_gateway_url]
-                            if self._workspace_gateway_url
+                            if self._workspace_gateway_url and needs_gateway_fallback
                             else []
                         ),
                     ]
@@ -1303,10 +1319,17 @@ class Rollout:
             return
         upstream = base_url.rstrip("/")
         assert self.deployment is not None and self._endpoint is not None
+        needs_gateway_fallback = self._workspace_runtime is None or not getattr(
+            self._workspace_runtime.backend, "_gang_scheduled", False
+        )
         routes = [
             self._endpoint,
             upstream,
-            *([self._workspace_gateway_url] if self._workspace_gateway_url else []),
+            *(
+                [self._workspace_gateway_url]
+                if self._workspace_gateway_url and needs_gateway_fallback
+                else []
+            ),
         ]
         target = self._remote_session or self._relay
         assert target is not None

@@ -239,6 +239,7 @@ class HarnessSessionServer:
         on_workspace_auth_update: Callable[[dict[str, Any]], Awaitable[None]]
         | None = None,
         on_workspace_reset: Callable[[], None] | None = None,
+        on_direct_lan_active: Callable[[], bool] | None = None,
         control_socket_path: str | None = None,
         fuse_mount: Any = None,
     ) -> None:
@@ -247,6 +248,7 @@ class HarnessSessionServer:
         self.gateway = gateway
         self._on_workspace_auth_update = on_workspace_auth_update
         self._on_workspace_reset = on_workspace_reset
+        self._on_direct_lan_active = on_direct_lan_active
         self.control_socket_path = control_socket_path
         self.fuse_mount = fuse_mount
         self.host = "127.0.0.1"
@@ -888,6 +890,8 @@ class HarnessSessionServer:
         info = dict(session.trace.info)
         if self.fuse_mount is not None and hasattr(self.fuse_mount, "snapshot_stats"):
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()
+        if self._on_direct_lan_active is not None:
+            info["workspace_direct_lan"] = self._on_direct_lan_active()
         return web.json_response(
             {
                 "state": session.state_adapter.dump_python(
@@ -954,6 +958,7 @@ async def _build_daemon_session(
             http_client=gateway._client,
         ),
         initial_auth=boot.get("workspace_auth"),
+        direct_lan=bool(ws_info.get("direct_lan", True)),
     )
     await ws_backend.start()
     ws_runtime = ws_backend.bind(env=ws_info.get("env") or {})
@@ -1096,6 +1101,7 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         gateway=gateway,
         on_workspace_auth_update=on_ws_auth,
         on_workspace_reset=ws_backend.reset_client,
+        on_direct_lan_active=ws_backend.direct_lan_active,
         control_socket_path=str(boot["control_socket"]),
     )
     await server.start()

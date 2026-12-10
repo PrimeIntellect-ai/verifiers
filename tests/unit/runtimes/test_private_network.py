@@ -98,14 +98,16 @@ class FakeLanClient:
         self.events = events
 
     async def create_lan_network(self, name, rules):
-        self.events.append(("network", [(rule.from_, rule.to) for rule in rules]))
+        self.events.append(
+            ("network", [(rule.from_, rule.to, rule.ports) for rule in rules])
+        )
         return SimpleNamespace(id="net1")
 
     async def delete_lan_network(self, network_id):
         self.events.append("network deleted")
 
 
-def boot(monkeypatch, members):
+def boot(monkeypatch, members, **kwargs):
     """Enter `private_network` with a fake LAN client and Prime VMs that record their
     boot and stop there."""
     events = []
@@ -114,7 +116,7 @@ def boot(monkeypatch, members):
     async def leased_client():
         yield FakeLanClient(events)
 
-    async def start_gang(cls, backends, **kwargs):
+    async def start_gang(cls, backends, **gang_kwargs):
         for backend in backends:
             events.append(("boot", backend.name, backend.config, backend.lan))
         raise RuntimeError("booted")
@@ -125,7 +127,7 @@ def boot(monkeypatch, members):
     workspace = PrimeBackend(PrimeConfig(allow=[]), name="ws")
 
     async def enter():
-        async with private_network.private_network(workspace, members):
+        async with private_network.private_network(workspace, members, **kwargs):
             pass
 
     with pytest.raises(RuntimeError, match="booted"):
@@ -149,7 +151,10 @@ def test_the_network_starts_with_its_rules_and_every_vm_joins_as_it_boots(monkey
     events = boot(monkeypatch, {"atlas": ATLAS, "forth": FORTH})
     assert events[0] == (
         "network",
-        [("tag:vf-workspace", "tag:vf-tool-0"), ("tag:vf-workspace", "tag:vf-tool-1")],
+        [
+            ("tag:vf-workspace", "tag:vf-tool-0", None),
+            ("tag:vf-workspace", "tag:vf-tool-1", None),
+        ],
     )
     boots = {name: lan for kind, name, _, lan in events[1:-1] if kind == "boot"}
     assert boots == {
@@ -158,6 +163,65 @@ def test_the_network_starts_with_its_rules_and_every_vm_joins_as_it_boots(monkey
         "ws-vf-tool-1": ("net1", ["vf-tool-1"]),
     }
     assert events[-1] == "network deleted"
+
+
+def test_split_harness_joins_lan_with_sandboxd_port_49983_rule(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    harness = PrimeBackend(PrimeConfig(allow=[]), name="ws-harness")
+    events = boot(
+        monkeypatch,
+        {"sidecar": FORTH, "atlas": ATLAS},
+        interconnect=True,
+        workspace_only=["atlas"],
+        harness=harness,
+    )
+    assert events[0] == (
+        "network",
+        [
+            ("tag:vf-services", "tag:vf-services", None),
+            ("tag:vf-workspace", "tag:vf-tool-1", None),
+            ("tag:vf-harness", "tag:vf-tool-1", None),
+            ("tag:vf-harness", "tag:vf-workspace", [49983]),
+        ],
+    )
+    boots = {name: lan for kind, name, _, lan in events[1:-1] if kind == "boot"}
+    assert boots == {
+        "ws": ("net1", ["vf-workspace", "vf-services"]),
+        "ws-vf-tool-0": ("net1", ["vf-tool-0", "vf-services"]),
+        "ws-vf-tool-1": ("net1", ["vf-tool-1"]),
+        "ws-harness": ("net1", ["vf-harness"]),
+    }
+
+
+async def test_scoped_prime_backend_enables_direct_lan_and_h2c_pooling():
+    from prime_sandboxes import sandbox as ps_sandbox
+
+    from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
+
+    auth = {
+        "sandbox_id": "sbx-ws",
+        "gateway_url": "https://gateway.example.test",
+        "user_ns": "ns",
+        "job_id": "sbx-ws",
+        "token": "scoped-token",
+    }
+
+    async def fetcher():
+        return dict(auth)
+
+    backend = ScopedPrimeBackend("sbx-ws", fetcher=fetcher, initial_auth=auth)
+    try:
+        client = backend._ensure_client()
+        assert client._direct_lan is not None
+        assert not backend.direct_lan_active()
+        client._direct_lan._ok.add("sbx-ws")
+        assert backend.direct_lan_active()
+        assert ps_sandbox._is_tls_gateway(
+            "http://sbx-ws.sandbox.internal:49983/ns/sbx-ws"
+        )
+        assert not ps_sandbox._is_tls_gateway("http://127.0.0.1:8080/ns/sbx-ws")
+    finally:
+        await backend.teardown()
 
 
 def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():

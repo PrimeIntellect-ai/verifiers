@@ -615,6 +615,7 @@ class PrimeBackend(RuntimeBackend):
         # A LAN network (id, tags) to join as the sandbox boots: prime-sandboxes joins it
         # once it is running, within `wait_for_creation` on the creating client.
         self.lan: tuple[str, list[str]] | None = None
+        self._gang_scheduled: bool = False
         self._egress_enforced: bool = False
         # Exposure state: a LAN network created on the first `expose`, separate from
         # `lan`, and the ports its `internet` rule publishes.
@@ -843,6 +844,7 @@ class PrimeBackend(RuntimeBackend):
 
             sandboxes = await run_shielded(create_and_capture_ids())
             for backend, sandbox in zip(backends, sandboxes, strict=True):
+                backend._gang_scheduled = True
                 backend._record_created(sandbox)
 
             # Wait concurrently so each VM checks reachability and joins the LAN as

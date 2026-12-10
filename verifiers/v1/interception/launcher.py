@@ -43,7 +43,7 @@ _SESSION_DEPS = (
     "fusepy==3.0.1",
     "pydantic>=2.12.3",
     "prime-pydantic-config[toml]>=0.4.3",
-    "prime-sandboxes>=0.5.20",
+    "prime-sandboxes>=0.5.24",
     "orjson>=3.10.0",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
@@ -54,6 +54,10 @@ _SESSION_DEPS = (
 _SESSION_IMPORT_CHECK = (
     "import aiohttp, anthropic, fuse, httpx, loguru, numpy, openai, orjson, "
     "prime_sandboxes, pydantic, pydantic_config, renderers, tomli_w"
+)
+_DIRECT_LAN_CHECK = (
+    "import inspect, prime_sandboxes; "
+    "assert 'direct_lan' in inspect.signature(prime_sandboxes.AsyncSandboxClient.__init__).parameters"
 )
 
 
@@ -130,6 +134,7 @@ async def _ensure_session_runtime(
     *,
     task_cls: type | None,
     harness_cls: type | None = None,
+    direct_lan: bool = True,
 ) -> tuple[str, dict[str, str]]:
     """Prepare Python + `verifiers` (and optional task/harness modules) inside the harness VM.
 
@@ -162,15 +167,20 @@ async def _ensure_session_runtime(
             python = await install_in_runtime(
                 task_cls, runtime, label="harness session server"
             )
-            # Ensure fusepy is importable from the isolated task venv too (install_in_runtime
-            # installs only the task package's pyproject deps).
+            # Ensure fusepy and prime-sandboxes>=0.5.24 are available in the isolated task venv.
             await runtime.run(
                 [
                     "sh",
                     "-c",
                     (
                         f"{shlex.quote(python)} -c 'import fuse' 2>/dev/null || "
-                        f"uv pip install --python {shlex.quote(python)} --no-cache fusepy==3.0.1"
+                        f"uv pip install --python {shlex.quote(python)} --no-cache fusepy==3.0.1; "
+                        + (
+                            f"{shlex.quote(python)} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null || "
+                            f"uv pip install --python {shlex.quote(python)} --no-cache 'prime-sandboxes>=0.5.24'"
+                            if direct_lan
+                            else "true"
+                        )
                     ),
                 ],
                 {},
@@ -190,6 +200,7 @@ async def _ensure_session_runtime(
     venv_py = f"{venv_dir}/bin/python"
 
     # 1. Check if overlay + dependencies are already available (1 RTT when warm).
+    # Also verify prime-sandboxes>=0.5.24 (`direct_lan` support) on pre-baked images.
     probe = await runtime.run(
         [
             "sh",
@@ -198,8 +209,10 @@ async def _ensure_session_runtime(
                 f"if [ -f {shlex.quote(marker)} ]; then echo OVERLAY_OK; fi; "
                 f"if python3 -c {shlex.quote(_SESSION_IMPORT_CHECK)} 2>/dev/null; then "
                 f"  echo PY=python3; "
+                f"  if python3 -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null; then echo DIRECT_LAN_OK; fi; "
                 f"elif [ -x {shlex.quote(venv_py)} ] && {shlex.quote(venv_py)} -c {shlex.quote(_SESSION_IMPORT_CHECK)} 2>/dev/null; then "
                 f"  echo PY={shlex.quote(venv_py)}; "
+                f"  if {shlex.quote(venv_py)} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null; then echo DIRECT_LAN_OK; fi; "
                 f"fi"
             ),
         ],
@@ -207,6 +220,7 @@ async def _ensure_session_runtime(
     )
     lines = set(probe.stdout.splitlines())
     has_overlay = "OVERLAY_OK" in lines
+    has_direct_lan = "DIRECT_LAN_OK" in lines
     python_bin = next(
         (line.removeprefix("PY=") for line in lines if line.startswith("PY=")), None
     )
@@ -240,6 +254,24 @@ async def _ensure_session_runtime(
                 f"failed to install harness session deps: {clip((install.stderr or install.stdout)[-1000:])}"
             )
         python_bin = venv_py
+    elif not has_direct_lan and direct_lan:
+        # Upgrade only prime-sandboxes (~0.2s) when an older prebaked harness image has <0.5.24.
+        upgrade = await runtime.run(
+            [
+                "sh",
+                "-c",
+                (
+                    "uv pip install --system --no-cache 'prime-sandboxes>=0.5.24' 2>/dev/null "
+                    f"|| uv pip install --python {shlex.quote(python_bin)} --no-cache 'prime-sandboxes>=0.5.24'"
+                ),
+            ],
+            {},
+        )
+        if upgrade.exit_code != 0:
+            logger.debug(
+                "Could not upgrade prime-sandboxes for direct LAN (falling back to gateway): %s",
+                clip((upgrade.stderr or upgrade.stdout)[-400:]),
+            )
 
     return python_bin, {"PYTHONPATH": ":".join(pythonpath)}
 
@@ -368,6 +400,7 @@ class HarnessSessionHandle:
         task: Task,
         session: RolloutSession,
         workers: dict[str, tuple[list[str], dict[str, str]]],
+        direct_lan: bool = True,
     ) -> str:
         """Install runtime deps if needed, launch the daemon, and return its 127.0.0.1 URL."""
         needs_task_pkg = _task_needs_packaging(session)
@@ -376,6 +409,7 @@ class HarnessSessionHandle:
             self.runtime,
             task_cls=type(task) if needs_task_pkg else None,
             harness_cls=type(harness) if harness_is_custom else None,
+            direct_lan=direct_lan,
         )
 
         boot: dict[str, Any] = {
@@ -390,6 +424,7 @@ class HarnessSessionHandle:
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),
+                "direct_lan": direct_lan,
             },
             "workspace_auth": workspace_auth,
             "workers": {

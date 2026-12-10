@@ -20,6 +20,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Mapping,
+    Sequence,
 )
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -39,6 +40,8 @@ logger = get_logger(__name__)
 WORKSPACE_TAG = "vf-workspace"
 HARNESS_TAG = "vf-harness"
 TASK_TAG = "vf-task"
+SANDBOXD_LAN_PORT = 49983
+"""Direct sandboxd LAN port used by `AsyncSandboxClient(direct_lan=True)`."""
 
 
 def tool_vms(toolsets, workspace, *, borrowed: bool) -> dict[str, PrimeConfig]:
@@ -102,7 +105,7 @@ async def private_network(
     members: Mapping[str, PrimeConfig],
     *,
     interconnect: bool = False,
-    networks: Mapping[str, list[str]] | None = None,
+    networks: Mapping[str, Sequence[str]] | None = None,
     workspace_only: Iterable[str] = (),
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
@@ -126,9 +129,12 @@ async def private_network(
     if networks is not None:
         rules = []
         for index, names in enumerate(networks.values()):
+            unique = list(dict.fromkeys(names))
+            if not unique:
+                continue
             tag = f"vf-network-{index}"
             rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
-            for name in names:
+            for name in unique:
                 memberships[name].append(tag)
         rules.extend(
             LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
@@ -160,8 +166,8 @@ async def private_network(
             for tag in tags.values()
         ]
     if harness is not None:
-        # MCP servers are the harness's only direct LAN consumers. Model tools reach
-        # the workspace through the host relay.
+        # MCP servers are the harness's direct service consumers; workspace tools
+        # reach the workspace's sandboxd over the LAN on port 49983.
         destinations = (
             tags[name]
             for name in tags
@@ -172,6 +178,14 @@ async def private_network(
         )
         if "main" in harness_peers:
             rules.append(LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{WORKSPACE_TAG}"))
+        else:
+            rules.append(
+                LanRule(
+                    from_=f"tag:{HARNESS_TAG}",
+                    to=f"tag:{WORKSPACE_TAG}",
+                    ports=[SANDBOXD_LAN_PORT],
+                )
+            )
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(leased_client())
         name = f"vf-{uuid.uuid4().hex[:16]}"

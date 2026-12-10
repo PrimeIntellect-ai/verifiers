@@ -110,21 +110,80 @@ class _DisabledAPIClient:
         return
 
 
+def _enable_direct_lan_h2c_pooling() -> None:
+    """Pool direct-LAN (`http://<id>.sandbox.internal:49983`) command streams over h2c.
+
+    In `prime-sandboxes==0.5.24`, `_is_tls_gateway()` only matches `https://`, so
+    plaintext LAN URLs bypass `_command_pool` and allocate a fresh `HTTPTransport`
+    on every `open_process` call (plus drop keep-alive on `execute_command`), paying
+    conduitd's connection-auth round trip on every shell call instead of once per
+    pooled h2c connection.
+    """
+    try:
+        from prime_sandboxes import _direct_lan
+        from prime_sandboxes import sandbox as ps_sandbox
+        from pyqwest import HTTPTransport, HTTPVersion
+    except ImportError:
+        return
+    if getattr(ps_sandbox, "_vf_lan_h2c_patched", False):
+        return
+    orig_is_tls = getattr(ps_sandbox, "_is_tls_gateway", None)
+    if orig_is_tls is None:
+        return
+    lan_suffix = getattr(_direct_lan, "LAN_SUFFIX", ".sandbox.internal")
+    lan_keepalive = getattr(_direct_lan, "KEEPALIVE_EXPIRY_SECONDS", 300.0)
+
+    def _is_pooled_gateway(base_url: str) -> bool:
+        return orig_is_tls(base_url) or f"{lan_suffix}:" in base_url
+
+    ps_sandbox._is_tls_gateway = _is_pooled_gateway  # type: ignore[attr-defined]
+    ps_sandbox._vf_lan_h2c_patched = True  # type: ignore[attr-defined]
+
+    orig_cmd_transport = getattr(ps_sandbox, "_command_transport", None)
+    if orig_cmd_transport is not None:
+
+        def _pooled_command_transport() -> Any:
+            return HTTPTransport(
+                tls_ca_cert=ps_sandbox._ca_bundle(),
+                http_version=HTTPVersion.HTTP2,
+                pool_idle_timeout=lan_keepalive,
+            )
+
+        ps_sandbox._command_transport = _pooled_command_transport  # type: ignore[attr-defined]
+
+
 def build_scoped_sandbox_client(
     workspace_id: str,
     fetcher: AuthFetcher,
     *,
     initial_auth: dict[str, Any] | None = None,
+    direct_lan: bool = True,
     max_connections: int = 128,
     max_keepalive_connections: int = 32,
 ) -> Any:
-    """Create an `AsyncSandboxClient` restricted strictly to `workspace_id`'s gateway."""
+    """Create an `AsyncSandboxClient` restricted strictly to `workspace_id`.
+
+    When `direct_lan=True` and `prime-sandboxes>=0.5.24` is installed, RPCs to a
+    co-located workspace go directly over the rollout's private LAN on port 49983
+    (`http://<workspace_id>.sandbox.internal:49983`) instead of hairpinning through
+    the public gateway, falling back to the gateway automatically if LAN access fails.
+    """
+    import inspect
+
     from prime_sandboxes import AsyncSandboxClient
 
+    extra_kwargs: dict[str, Any] = {}
+    if (
+        direct_lan
+        and "direct_lan" in inspect.signature(AsyncSandboxClient.__init__).parameters
+    ):
+        extra_kwargs["direct_lan"] = True
+        _enable_direct_lan_h2c_pooling()
     client = AsyncSandboxClient(
         api_key="scoped-unused",
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive_connections,
+        **extra_kwargs,
     )
     # Close the unused org-API httpx client and replace both API client and auth cache.
     old_api = client.client
@@ -181,6 +240,7 @@ class ScopedPrimeBackend(PrimeBackend):
         user: str | None = None,
         fetcher: AuthFetcher,
         initial_auth: dict[str, Any] | None = None,
+        direct_lan: bool = True,
         client: Any = None,
         name: str | None = None,
     ) -> None:
@@ -195,6 +255,7 @@ class ScopedPrimeBackend(PrimeBackend):
         self.info.id = workspace_id
         self._fetcher = fetcher
         self._initial_auth = dict(initial_auth) if initial_auth else None
+        self._direct_lan = direct_lan
         self._client = client
         self.lan = None
         self._egress_enforced = False
@@ -206,12 +267,20 @@ class ScopedPrimeBackend(PrimeBackend):
         self._snapshots = 0
         self._network_pauses = set()
 
+    def direct_lan_active(self) -> bool:
+        """Whether the scoped client is currently routing workspace RPCs over the LAN."""
+        client = self._client
+        routes = getattr(client, "_direct_lan", None) if client is not None else None
+        ok = getattr(routes, "_ok", None)
+        return bool(ok and self.workspace_id in ok)
+
     def _ensure_client(self) -> Any:
         if self._client is None:
             self._client = build_scoped_sandbox_client(
                 self.workspace_id,
                 self._fetcher,
                 initial_auth=self._initial_auth,
+                direct_lan=self._direct_lan,
             )
         return self._client
 
