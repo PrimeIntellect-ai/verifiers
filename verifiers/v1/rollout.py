@@ -388,6 +388,8 @@ class Rollout:
         self._remote_session_finalized = False
         self._workspace_gateway_url: str | None = None
         """Workspace sandboxd gateway URL allowlisted on the harness VM's egress policy."""
+        self._tool_endpoints: dict[str, MCPEndpoint] = {}
+        """Unproxied tool server VM endpoints (recording the server's LAN port across snapshots)."""
         self._urls: dict[str, MCPEndpoint] = {}
         self._harness_session: HarnessSession | None = None
         self._agent_runtime: Runtime | None = None
@@ -860,25 +862,20 @@ class Rollout:
                     # `HarnessSessionServer` (`/tool-vm/{name}/*`): its connections end
                     # in the harness VM and survive a restore, which reconfigures only
                     # the upstream LAN host to the VM that continues the server.
-                    tool_upstreams = {
-                        name: _origin(self._urls[name].url)
-                        for name in self.deployment.tool_vms
-                        if name in self._urls
-                    }
-                    if not restored and tool_upstreams:
-                        async with boundary(RelayError, "configuring tool VM routes"):
-                            await self._remote_session.configure_tools(tool_upstreams)
                     for name in self.deployment.tool_vms:
                         if name not in self._urls:
                             continue
                         endpoint = self._urls[name]
-                        if restored and name in held:
-                            self._urls[name] = endpoint.with_url(held[name].url)
-                        else:
-                            path = endpoint.url.removeprefix(_origin(endpoint.url))
-                            self._urls[name] = endpoint.with_url(
-                                f"{harness_base}/tool-vm/{name}{path}"
-                            )
+                        self._tool_endpoints[name] = endpoint
+                        origin = _origin(endpoint.url)
+                        tool_upstreams[name] = origin
+                        path = endpoint.url.removeprefix(origin)
+                        self._urls[name] = endpoint.with_url(
+                            f"{harness_base}/tool-vm/{name}{path}"
+                        )
+                    if not restored and tool_upstreams:
+                        async with boundary(RelayError, "configuring tool VM routes"):
+                            await self._remote_session.configure_tools(tool_upstreams)
                 logger.debug(
                     "Started interception and tool servers in %s",
                     format_time(time.perf_counter() - started),
@@ -1808,11 +1805,12 @@ class Rollout:
                         },
                         tools={
                             name: EndpointState(
-                                url=self._urls[name].url,
-                                secret=self._urls[name].secret,
+                                url=endpoint.url,
+                                secret=endpoint.secret,
                             )
-                            for name in self.deployment.tool_vms
-                            if name in self._urls
+                            for name, endpoint in (
+                                getattr(self, "_tool_endpoints", None) or {}
+                            ).items()
                         },
                     )
                     data["live"] = live.model_dump(exclude_defaults=True)

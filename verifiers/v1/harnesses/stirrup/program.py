@@ -78,6 +78,22 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
 
+    def _resolve_and_validate_path(self, path: str) -> Path:
+        if self._temp_dir is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+        resolved = Path(path)
+        return resolved if resolved.is_absolute() else self._temp_dir / resolved
+
+    async def file_exists(self, path: str) -> bool:
+        resolved = self._resolve_and_validate_path(path)
+        if resolved.exists():
+            return resolved.is_file()
+        # Files outside the mounted workspace (e.g. `/tmp/verdict.json` in an
+        # agentic judge) live in the worker sandbox rather than the harness VM.
+        return self._temp_dir is not None and not resolved.is_relative_to(
+            self._temp_dir
+        )
+
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(
             "Stirrup code_exec must execute through the remote tool gate"
