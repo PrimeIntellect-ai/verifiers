@@ -340,7 +340,7 @@ async def run_chat_loop(
                     name not in dispatch and not (args.edit and name == "edit")
                 ):
                     raise RuntimeError("remote tool gate allowed local execution")
-            elif name not in dispatch and not (args.edit and name == "edit"):
+            elif name not in dispatch:
                 raise RuntimeError("tool call has no gate")
             try:
                 tool_args = json.loads(call.function.arguments or "{}")

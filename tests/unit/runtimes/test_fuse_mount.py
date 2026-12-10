@@ -14,28 +14,44 @@ from typing import Any
 import pytest
 
 from verifiers.v1.configs.deployment import DeploymentConfig
+from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import DockerConfig, PrimeConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
-from verifiers.v1.harnesses.browser_use.harness import (
+from verifiers.v1.harness import Harness
+from verifiers.v1.harnesses import (
+    AntigravityHarness,
+    AntigravityHarnessConfig,
+    BashHarness,
+    BashHarnessConfig,
     BrowserUseHarness,
     BrowserUseHarnessConfig,
-)
-from verifiers.v1.harnesses.claude_code.harness import (
     ClaudeCodeHarness,
     ClaudeCodeHarnessConfig,
-)
-from verifiers.v1.harnesses.codex.harness import CodexHarness, CodexHarnessConfig
-from verifiers.v1.harnesses.mini_swe_agent.harness import (
+    CodexHarness,
+    CodexHarnessConfig,
+    DeepSeekHarness,
+    DeepSeekHarnessConfig,
+    HermesAgentHarness,
+    HermesAgentHarnessConfig,
+    KimiCodeHarness,
+    KimiCodeHarnessConfig,
     MiniSWEAgentHarness,
     MiniSWEAgentHarnessConfig,
-)
-from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
-from verifiers.v1.harnesses.prime_agent.harness import (
+    NullHarness,
+    NullHarnessConfig,
+    OpenClawHarness,
+    OpenClawHarnessConfig,
+    OpenCodeHarness,
+    OpenCodeHarnessConfig,
+    PiHarness,
+    PiHarnessConfig,
     PrimeAgentHarness,
     PrimeAgentHarnessConfig,
+    RLMHarness,
+    RLMHarnessConfig,
+    StirrupHarness,
+    StirrupHarnessConfig,
 )
-from verifiers.v1.harnesses.rlm.harness import RLMHarness, RLMHarnessConfig
 from verifiers.v1.runtimes.backends.docker import DockerBackend
 from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec
 from verifiers.v1.runtimes.strategies import _prepare_harness_backend
@@ -43,6 +59,12 @@ from verifiers.v1.runtimes.strategies import _prepare_harness_backend
 
 def test_harness_needs_workspace_fs_classification() -> None:
     """Only harnesses that execute local file tools in the harness sandbox mount workspace FS."""
+
+    class BareHarness(Harness[HarnessConfig]):
+        async def launch(self, ctx, trace, env, endpoint, secret, data):
+            raise NotImplementedError
+
+    assert not BareHarness(HarnessConfig()).needs_workspace_fs
     assert not NullHarness(NullHarnessConfig()).needs_workspace_fs
     assert not CodexHarness(CodexHarnessConfig()).needs_workspace_fs
     assert not RLMHarness(RLMHarnessConfig()).needs_workspace_fs
@@ -53,6 +75,14 @@ def test_harness_needs_workspace_fs_classification() -> None:
 
     assert BashHarness(BashHarnessConfig(edit=True)).needs_workspace_fs
     assert ClaudeCodeHarness(ClaudeCodeHarnessConfig()).needs_workspace_fs
+    assert OpenCodeHarness(OpenCodeHarnessConfig()).needs_workspace_fs
+    assert OpenClawHarness(OpenClawHarnessConfig()).needs_workspace_fs
+    assert KimiCodeHarness(KimiCodeHarnessConfig()).needs_workspace_fs
+    assert DeepSeekHarness(DeepSeekHarnessConfig()).needs_workspace_fs
+    assert PiHarness(PiHarnessConfig()).needs_workspace_fs
+    assert AntigravityHarness(AntigravityHarnessConfig()).needs_workspace_fs
+    assert HermesAgentHarness(HermesAgentHarnessConfig()).needs_workspace_fs
+    assert StirrupHarness(StirrupHarnessConfig()).needs_workspace_fs
 
 
 def test_docker_skips_shared_volume_when_harness_does_not_need_workspace_fs() -> None:

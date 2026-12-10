@@ -38,6 +38,7 @@ class OpenCodeHarnessConfig(HarnessConfig):
 
 class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
     HARNESS_TARGET = "opencode"
+    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

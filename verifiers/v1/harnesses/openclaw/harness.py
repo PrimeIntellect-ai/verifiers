@@ -107,6 +107,7 @@ class OpenClawHarnessConfig(HarnessConfig):
 
 class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     HARNESS_TARGET = "openclaw"
+    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

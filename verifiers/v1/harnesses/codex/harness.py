@@ -69,7 +69,6 @@ class CodexHarnessConfig(HarnessConfig):
 
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
     HARNESS_TARGET = "codex"
-    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

@@ -102,10 +102,11 @@ class Harness(ABC, Generic[ConfigT]):
     """Whether the program hands the model workspace execution and therefore requires
     a container runtime — true for every real harness; tool-less chat loops (`null`)
     override to False."""
-    NEEDS_WORKSPACE_FS: ClassVar[bool] = True
+    NEEDS_WORKSPACE_FS: ClassVar[bool] = False
     """Whether the program runs native file/search/patch tools inside the harness
-    sandbox against the mounted workspace (`workdir`). Harnesses whose file and
-    process tools execute remotely in the workspace sandbox (or run none) set False."""
+    sandbox against the mounted workspace (`workdir`). Built-in harnesses that execute
+    local file tools in the harness sandbox set True; custom `Harness` subclasses and
+    harnesses whose tools execute remotely in the workspace sandbox default to False."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring

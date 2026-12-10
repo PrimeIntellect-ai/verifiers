@@ -30,6 +30,7 @@ class DeepSeekHarnessConfig(HarnessConfig):
 
 class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
     HARNESS_TARGET = "deepseek"
+    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True

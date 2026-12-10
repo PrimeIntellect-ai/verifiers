@@ -50,6 +50,7 @@ class PiHarnessConfig(HarnessConfig):
 
 class PiHarness(ACPHarness[PiHarnessConfig]):
     HARNESS_TARGET = "pi"
+    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True

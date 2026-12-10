@@ -2,12 +2,14 @@
 streamed reasoning fields of the successful attempt into one assistant message."""
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from openai import AsyncOpenAI
 
-from verifiers.v1.harnesses.utils.core import chat
+from verifiers.v1.harnesses.utils.compaction import Compactor
+from verifiers.v1.harnesses.utils.core import chat, run_chat_loop
 
 
 def chunk(text: str, finish_reason: str | None = None) -> dict:
@@ -108,3 +110,35 @@ async def test_chat_preserves_streamed_reasoning(interruption):
             "text": "Plan: call ls",
         }
     ]
+
+
+async def test_run_chat_loop_refuses_ungated_local_edit(tmp_path):
+    target = tmp_path / "note.txt"
+    target.write_text("before")
+    call = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(
+            name="edit",
+            arguments=json.dumps(
+                {"path": str(target), "old_str": "before", "new_str": "after"}
+            ),
+        ),
+    )
+    msg = SimpleNamespace(
+        tool_calls=[call],
+        model_dump=lambda exclude_none=True: {"role": "assistant"},
+    )
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    class FakeCompactor(Compactor):
+        def __init__(self):
+            self.enabled = False
+            self.threshold = None
+
+        async def complete(self, messages):
+            return completion, messages
+
+    args = SimpleNamespace(tool_interception_url="", api_key="k", edit=True)
+    with pytest.raises(RuntimeError, match="tool call has no gate"):
+        await run_chat_loop(args, FakeCompactor(), [], {}, {}, None)
+    assert target.read_text() == "before"

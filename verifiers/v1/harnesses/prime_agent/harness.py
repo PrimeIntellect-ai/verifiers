@@ -100,7 +100,6 @@ class PrimeAgentHarnessConfig(HarnessConfig):
 
 class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     HARNESS_TARGET = "prime-agent"
-    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
@@ -410,8 +409,6 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         return f"{PRIME_AGENT_DIR}/{self.config.commit}/bin/prime-agent"
 
     def _kernel_venv(self) -> str:
-        """One venv path for install and session, in the shared install dir so the
-        agent user can read the venv the root run bootstrapped."""
         return f"{PRIME_AGENT_DIR}/{self.config.commit}/kernel-venv"
 
     @staticmethod

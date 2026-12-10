@@ -26,10 +26,9 @@ class CompactingHarnessConfig(HarnessConfig):
 class CompactingHarness(Harness[CompactingHarnessConfig]):
     SUPPORTS_MCP = True
     EXECUTES_CODE = False
-    NEEDS_CONTAINER = False
 
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.env)
+        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
 
     async def launch(
         self,
@@ -44,6 +43,7 @@ class CompactingHarness(Harness[CompactingHarnessConfig]):
         if prompt is None:
             raise ValueError("Compacting harness requires a string task prompt")
         process_env = {
+            **self.config.resolved_env,
             "OPENAI_BASE_URL": endpoint,
             "OPENAI_API_KEY": secret,
             "OPENAI_MODEL": ctx.model,
@@ -60,5 +60,7 @@ class CompactingHarness(Harness[CompactingHarnessConfig]):
                     }
                 }
             )
-        program = await env.harness.prepare_uv_script(PROGRAM_SOURCE, self.config.env)
+        program = await env.harness.prepare_uv_script(
+            PROGRAM_SOURCE, self.config.resolved_env
+        )
         return await env.harness.run([*program, prompt], process_env)

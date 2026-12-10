@@ -42,7 +42,7 @@ def _make_harness(d):
 
 def _prepare_harness_backend(d):
     harness = _make_harness(d)
-    needs_fs = d.harness is None or d.harness.needs_workspace_fs
+    needs_fs = d.harness is not None and d.harness.needs_workspace_fs
     if (
         needs_fs
         and isinstance(harness, DockerBackend)

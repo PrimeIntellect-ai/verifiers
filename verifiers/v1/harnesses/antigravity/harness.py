@@ -54,6 +54,7 @@ class AntigravityHarnessConfig(HarnessConfig):
 
 class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
     HARNESS_TARGET = "antigravity"
+    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
@@ -95,7 +96,9 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
             version=self.config.version,
         )
         await runtime.prepare_uv_script(
-            GATE_HOOK, {**self.config.resolved_env, "UV_FROZEN": "false"}
+            GATE_HOOK,
+            {**self.config.resolved_env, "UV_FROZEN": "false"},
+            activate=False,
         )
         await super().setup(runtime)
 

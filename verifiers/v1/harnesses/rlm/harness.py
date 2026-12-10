@@ -243,7 +243,6 @@ class RLMHarnessConfig(HarnessConfig):
 
 class RLMHarness(ACPHarness[RLMHarnessConfig]):
     HARNESS_TARGET = "rlm"
-    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
@@ -309,14 +308,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                 **install_env,
                 "RLM_EXTRA_UV_ARGS": f"{install_env.get('RLM_EXTRA_UV_ARGS', '')} --with mcp~=1.28".strip(),
             }
-            if runtime.user is not None:
-                script += f"\nchmod -R a+rX {shlex.quote(directory)}"
-                env = {
-                    "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
-                    "UV_CACHE_DIR": f"{directory}/uv-cache",
-                    **env,
-                }
-            res = await runtime.with_user(None).run(["sh", "-c", script], env)
+            res = await runtime.run(["sh", "-c", script], env)
             if res.exit_code != 0:
                 raise RuntimeError(
                     f"rlm install failed: {(res.stderr or res.stdout).strip()[-500:]}"

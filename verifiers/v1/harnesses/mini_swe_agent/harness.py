@@ -1,3 +1,4 @@
+import asyncio
 from math import ceil
 from pathlib import Path
 from typing import Literal
@@ -29,7 +30,6 @@ class MiniSWEAgentHarnessConfig(HarnessConfig):
 
 class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
     HARNESS_TARGET = "mini-swe-agent"
-    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = False
     SUPPORTS_MCP = False
     SUPPORTS_MEMORY_RESTORE = True
@@ -75,15 +75,19 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         if prompt is None:
             raise ValueError("mini-swe-agent requires a task prompt")
         source = self._source()
+        program, task_file = await asyncio.gather(
+            env.harness.prepare_uv_script(source, self.config.resolved_env),
+            stage_text(
+                env.harness, trace, "task.txt", prompt, env=self.config.resolved_env
+            ),
+        )
         args = [
             "--model",
             ctx.model,
             "--model-class",
             "litellm",
             "--task-file",
-            await stage_text(
-                env.harness, trace, "task.txt", prompt, env=self.config.resolved_env
-            ),
+            task_file,
             "--exit-immediately",
             "--yolo",
             "-c",
@@ -111,7 +115,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "VF_REMOTE_TOOL_URL": env.gate_url,
             "VF_REMOTE_TOOL_SECRET": secret,
         }
-        program = await env.harness.prepare_uv_script(source, self.config.resolved_env)
         return await env.harness.run(
             [*program, *args], process_env, program=current_program.get()
         )
