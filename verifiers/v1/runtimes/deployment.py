@@ -42,6 +42,7 @@ class HarnessSpec:
     image: Callable[[str], str] | None = None
     restore: Any = None
     network: RuntimeConfig | None = None
+    needs_workspace_fs: bool = True
 
 
 @dataclass(frozen=True)

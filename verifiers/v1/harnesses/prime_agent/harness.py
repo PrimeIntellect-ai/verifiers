@@ -103,6 +103,7 @@ class PrimeAgentHarnessConfig(HarnessConfig):
 
 class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     HARNESS_TARGET = "prime-agent"
+    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

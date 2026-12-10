@@ -29,6 +29,7 @@ class MiniSWEAgentHarnessConfig(HarnessConfig):
 
 class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
     HARNESS_TARGET = "mini-swe-agent"
+    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = False
     SUPPORTS_MCP = False
     SUPPORTS_MEMORY_RESTORE = True

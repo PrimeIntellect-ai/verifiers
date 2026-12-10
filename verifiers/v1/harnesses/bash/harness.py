@@ -41,6 +41,10 @@ class BashHarness(Harness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
     SUPPORTS_TOOL_INTERCEPTION = True
 
+    @property
+    def needs_workspace_fs(self) -> bool:
+        return bool(self.config.edit)
+
     async def setup(self, runtime: Runtime) -> None:
         await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
 

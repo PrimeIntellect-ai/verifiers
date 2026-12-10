@@ -416,7 +416,10 @@ class HarnessSessionHandle:
             "state": session.state_adapter.dump_python(
                 session.trace.state, mode="json"
             ),
-            "fuse_workspace": self.runtime.type == "prime",
+            "fuse_workspace": bool(
+                self.runtime.type == "prime"
+                and getattr(harness, "needs_workspace_fs", True)
+            ),
         }
         if needs_task_pkg:
             boot["task_cls"] = _symbol_ref(type(task))

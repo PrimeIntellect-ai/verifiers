@@ -600,6 +600,9 @@ class Rollout:
                             image=self.harness.harness_image,
                             restore=harness_restore,
                             network=self.runtime_config,
+                            needs_workspace_fs=getattr(
+                                self.harness, "needs_workspace_fs", True
+                            ),
                         )
                     ),
                 )
@@ -1330,6 +1333,12 @@ class Rollout:
                 "container runtime (docker or prime), not subprocess"
             )
         workdir = getattr(workspace.info, "workdir", None) or "/app"
+        needs_fs = getattr(self.harness, "needs_workspace_fs", True)
+        if needs_fs and workdir == "/" and workspace.type in ("docker", "prime"):
+            raise SandboxError(
+                f"Harness {self.harness.config.id!r} requires a non-root workspace "
+                "workdir (got '/') to mount the workspace filesystem"
+            )
         if isinstance(workspace.backend, PrimeBackend):
             from verifiers.v1.runtimes.backends.scoped_prime import mint_workspace_auth
 
@@ -1337,9 +1346,10 @@ class Rollout:
             self._session.workspace_auth_provider = lambda b=ws_backend: (
                 mint_workspace_auth(b)
             )
-            self._session.workspace_root = workdir
-            self._session.workspace_fs = WorkspaceFSClient(workspace, workdir)
-        elif isinstance(workspace.backend, DockerBackend):
+            if needs_fs:
+                self._session.workspace_root = workdir
+                self._session.workspace_fs = WorkspaceFSClient(workspace, workdir)
+        elif isinstance(workspace.backend, DockerBackend) and needs_fs:
             self._session.workspace_root = workdir
         bridge = self._session.execution_bridge = self.deployment.connection(workspace)
         self._components = [("execution", bridge)]

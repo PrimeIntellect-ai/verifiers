@@ -45,8 +45,11 @@ def _make_harness(d):
 
 def _prepare_harness_backend(d):
     harness = _make_harness(d)
-    if isinstance(harness, DockerBackend) and isinstance(
-        d.execution_backend, DockerBackend
+    needs_fs = d.harness is None or d.harness.needs_workspace_fs
+    if (
+        needs_fs
+        and isinstance(harness, DockerBackend)
+        and isinstance(d.execution_backend, DockerBackend)
     ):
         if (
             d.execution_backend._workspace_volume is None
@@ -91,7 +94,7 @@ class _DirectDeployment(_DeploymentStrategy):
                 and d.borrowed_runtime is None
                 and isinstance(d.execution_backend, DockerBackend)
                 and isinstance(d.harness_backend, DockerBackend)
-                and d.execution_backend._workspace_volume is not None
+                and d.harness_backend._workspace_volume is not None
             ):
                 # Start the workspace container first so Docker populates the named
                 # volume from the task image's `workdir` before the harness mounts it.

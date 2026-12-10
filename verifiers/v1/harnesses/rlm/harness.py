@@ -247,6 +247,7 @@ class RLMHarnessConfig(HarnessConfig):
 
 class RLMHarness(ACPHarness[RLMHarnessConfig]):
     HARNESS_TARGET = "rlm"
+    NEEDS_WORKSPACE_FS = False
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True

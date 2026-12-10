@@ -102,6 +102,10 @@ class Harness(ABC, Generic[ConfigT]):
     """Whether the program hands the model workspace execution and therefore requires
     a container runtime — true for every real harness; tool-less chat loops (`null`)
     override to False."""
+    NEEDS_WORKSPACE_FS: ClassVar[bool] = True
+    """Whether the program runs native file/search/patch tools inside the harness
+    sandbox against the mounted workspace (`workdir`). Harnesses whose file and
+    process tools execute remotely in the workspace sandbox (or run none) set False."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring
@@ -121,6 +125,11 @@ class Harness(ABC, Generic[ConfigT]):
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
+
+    @property
+    def needs_workspace_fs(self) -> bool:
+        """Whether this harness instance needs the workspace filesystem mounted."""
+        return bool(self.EXECUTES_CODE and self.NEEDS_WORKSPACE_FS)
 
     @property
     def harness_target(self) -> str:
