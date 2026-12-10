@@ -10,7 +10,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, get_args
 
 import numpy as np
-import orjson
 from pydantic import (
     BaseModel,
     Field,
@@ -20,6 +19,7 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
+from pydantic_core import to_json as pydantic_to_json
 from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
@@ -99,9 +99,23 @@ def add_record_streams(
         node_record.update(node.record_streams(float_decimals, exclude_none))
 
 
+def _json_fallback(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def encode_record_json(value: Any) -> bytes:
+    """Compact UTF-8 JSON bytes for a trace/episode record, converting numpy arrays
+    and mapping NaN/infinity to `null`."""
+    return pydantic_to_json(value, inf_nan_mode="null", fallback=_json_fallback)
+
+
 _SPLICE = f"\x00splice-{uuid.uuid4().hex}"
 """Holds a list field's place in a record head until its encoded items replace it."""
-_SPLICE_JSON = orjson.dumps(_SPLICE)
+_SPLICE_JSON = encode_record_json(_SPLICE)
 YIELD_INTERVAL_S = 0.001
 """How long `to_json` encodes before it releases the GIL to other threads."""
 
@@ -125,9 +139,9 @@ def splice_json(head: dict, field: str, items: Iterable[list[bytes]]) -> list[by
     """`head` as JSON parts, with the encoded `items` as the array at its `field`. A head
     without `field` (excluded whole) is encoded alone."""
     if field not in head:
-        return [orjson.dumps(head)]
+        return [encode_record_json(head)]
     head[field] = _SPLICE
-    before, after = orjson.dumps(head).split(_SPLICE_JSON, 1)
+    before, after = encode_record_json(head).split(_SPLICE_JSON, 1)
     parts = [before, b"["]
     for index, item in enumerate(items):
         if index:
@@ -169,7 +183,7 @@ def trace_json_parts(
                 exclude_none=exclude_none,
             )
             record.update(node.record_streams(float_decimals, exclude_none))
-            yield [orjson.dumps(record, option=orjson.OPT_SERIALIZE_NUMPY)]
+            yield [encode_record_json(record)]
 
     return splice_json(head, "nodes", nodes())
 
@@ -1191,7 +1205,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     ) -> dict[str, Any]:
         """JSON record without raw tensors, which a python-mode `model_dump` keeps.
         Per-token node streams are numpy arrays (`graph.RECORD_STREAMS`): encode it with
-        `to_json`, or with orjson and `OPT_SERIALIZE_NUMPY`. Per-token float streams are
+        `to_json` or `encode_record_json`. Per-token float streams are
         rounded to `float_decimals` (`None` keeps every digit). `exclude` is a pydantic
         exclude spec for the other fields; the streams are always included."""
         record = self.model_dump(
