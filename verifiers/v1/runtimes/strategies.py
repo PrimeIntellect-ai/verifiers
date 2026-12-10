@@ -20,9 +20,6 @@ from verifiers.v1.runtimes.private_network import (
     lan_host,
     private_network,
 )
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 
 def _make_harness(d):
@@ -297,7 +294,6 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
 
     async def close(self, deployment):
         await self._stop_all_processes(deployment)
-        await super().close(deployment)
 
 
 def _deployment_strategy(

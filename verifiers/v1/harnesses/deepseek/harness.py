@@ -1,5 +1,6 @@
 """DeepSeek's minimal coding agent, driven through its native ACP bridge."""
 
+import asyncio
 import json
 import shlex
 from pathlib import Path
@@ -94,7 +95,8 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
                 }
             )
         gate_path = f"{home}/gate.mjs"
-        await env.harness.write(gate_path, GATE)
+        patch_path = f"{home}/acp.patch.json"
+        usage_path = f"{home}/usage.mjs"
         patches.append(
             {
                 "insert": [
@@ -103,11 +105,12 @@ class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
                 ]
             }
         )
-        patch_path = f"{home}/acp.patch.json"
         # JSON is valid YAML and preserves arbitrary task prompt text verbatim.
-        await env.harness.write(patch_path, json.dumps(patches).encode())
-        usage_path = f"{home}/usage.mjs"
-        await env.harness.write(usage_path, USAGE_COMPAT)
+        await asyncio.gather(
+            env.harness.write(gate_path, GATE),
+            env.harness.write(patch_path, json.dumps(patches).encode()),
+            env.harness.write(usage_path, USAGE_COMPAT),
+        )
         return ACPConfig(
             command=[
                 "node",

@@ -595,12 +595,6 @@ class ExecutionConnection:
         )
         return log
 
-    async def abandon(self) -> None:
-        await self.aclose(abandon=True)
-
-    async def close(self) -> None:
-        await self.aclose(abandon=False)
-
     async def aclose(self, *, abandon: bool = False) -> None:
         if self.closed:
             return

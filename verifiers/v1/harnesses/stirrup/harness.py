@@ -64,20 +64,6 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 label="Stirrup",
                 version=self.config.version,
             )
-            acp_key = "stirrup-acp:1.1.0"
-            if acp_key not in cache.installed:
-                await runtime.run(
-                    [
-                        "sh",
-                        "-c",
-                        (
-                            f"{dir_q}/venv/bin/python -c 'from acp.schema import SessionSystemPromptCapabilities' 2>/dev/null || "
-                            f"uv pip install --python {dir_q}/venv/bin/python --no-cache 'agent-client-protocol==1.1.0'"
-                        ),
-                    ],
-                    {},
-                )
-                cache.installed.add(acp_key)
         script_key = f"stirrup-script:{script_path}"
         if cache is None or script_key not in cache.installed:
             await runtime.write(script_path, source.encode())

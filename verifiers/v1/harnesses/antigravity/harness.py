@@ -18,13 +18,9 @@ from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message, ToolCall
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 ANTIGRAVITY_DIR = "/var/tmp/vf-antigravity"
 ANTIGRAVITY_RELEASE = "1.5.23-4790387785728000"
-RELEASE_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli"
 # Gateway model IDs matching Antigravity's built-in Gemini family receive a 1M-token
 # context window and 65536 max output tokens; unrecognized IDs fall back to a small
 # context window and a 4096-token output cap. Interception rewrites the wire model
@@ -91,9 +87,6 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
             raise InterceptionError(result.reply.strip())
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug(
-            "Verifying Antigravity CLI %s is pre-installed", self.config.version
-        )
         ready = f"{ANTIGRAVITY_DIR}/{self.config.version}/.ready"
         await require_prebaked(
             runtime,
@@ -202,7 +195,6 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
             "AGY_LLM_GATEWAY_TIER_FLASH_LITE": DISABLED_UTILITY_MODEL,
             "GEMINI_API_KEY": "",
             "GOOGLE_API_KEY": "",
-            "VF_AGY_STATE_DIR": state_dir,
             "VF_AGY_GATE_URL": env.gate_url,
             "VF_AGY_GATE_SECRET": secret,
             "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("antigravity"))),

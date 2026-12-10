@@ -135,16 +135,6 @@ def run_browser(code: str, env: dict[str, str]) -> str:
         return f"error: {e}"
 
 
-def read_staged(path: str) -> bytes:
-    """Read and delete a file the harness staged for this launch; empty without one."""
-    if not path:
-        return b""
-    file = Path(path)
-    data = file.read_bytes()
-    file.unlink()
-    return data
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", required=True)
@@ -159,10 +149,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     code = (
-        read_staged(args.execute_file).decode()
+        Path(args.execute_file).read_text()
         if args.execute_file is not None
         else args.execute_code
     )
+    if args.execute_file is not None:
+        Path(args.execute_file).unlink()
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     endpoint = (

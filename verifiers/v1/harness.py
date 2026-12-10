@@ -215,12 +215,12 @@ class Harness(ABC, Generic[ConfigT]):
         """Prepare an adapter to run in A against B. Native workers return None and register
         their workspace commands with the connection in setup_execution()."""
         from verifiers.v1.harnesses.utils.remote_shell import (
-            _SHELL_SPECS,
+            _SHELL_TOOLS,
             WorkspaceShellTools,
         )
 
         key = (self.HARNESS_TARGET or self.config.id or "").replace("-", "_")
-        if key in _SHELL_SPECS:
+        if key in _SHELL_TOOLS:
             return WorkspaceShellTools(
                 runtime, key, tuple(self.config.disabled_tools or ())
             )

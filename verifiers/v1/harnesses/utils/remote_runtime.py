@@ -5,7 +5,7 @@ import json
 from verifiers.v1.runtimes import Runtime
 
 # Shared HTTP(S) JSON POST helper embedded in both Python harness tool clients
-# (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge (`REMOTE_RUNTIME_SOURCE`).
+# (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge (`prepare_remote_bridge`).
 _HTTP_POST_SOURCE = r"""
 def _vf_post_json(url, secret, payload, *, retries=3, timeout=86400):
     import json
@@ -86,7 +86,6 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--url", required=True)
 parser.add_argument("--secret", required=True)
 parser.add_argument("--worker", required=True)
-parser.add_argument("--protocol", choices=("raw", "rlm", "prime", "codex"), default="raw")
 parser.add_argument("--tool-url", default="")
 parser.add_argument("--mcp-configs", default="")
 args = parser.parse_args()
@@ -108,6 +107,9 @@ def _vf_make_conn(parts, *, timeout=3600):
     conn.connect()
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return conn
+
+def _handle_input(data, pending):
+    write_bytes(data)
 
 def emit(data):
     with stdout_lock:
@@ -149,17 +151,11 @@ def _read_exact(resp, n):
 
 _PROTOCOL_SOURCES: dict[str, str] = {
     "raw": r"""
-def _handle_input(data, pending):
-    write_bytes(data)
-
 def _deliver_output(stream, output, pending, data):
     output.write(data)
     output.flush()
 """,
     "codex": r"""
-def _handle_input(data, pending):
-    write_bytes(data)
-
 def _deliver_output(stream, output, pending, data):
     if stream != "stdout":
         output.write(data)
@@ -226,9 +222,6 @@ def _dispatch_prime_mcp(req_id, req_type, req_data):
                 failed.set()
 
     threading.Thread(target=run, daemon=True).start()
-
-def _handle_input(data, pending):
-    write_bytes(data)
 
 def _deliver_output(stream, output, pending, data):
     if stream != "stdout":
@@ -322,10 +315,8 @@ def rlm_input(packet):
         receipt = {"ready": threading.Event()}
         with history_lock:
             history_receipts[history_id] = receipt
-        history = pack({"id": history_id,
-                        "method": "history", "params": params["history"]})
         try:
-            write_bytes(history)
+            write_bytes(pack({"id": history_id, "method": "history", "params": params["history"]}))
             if not receipt["ready"].wait(30) or receipt.get("error"):
                 raise RuntimeError("execution worker did not accept blocked-call history")
         finally:
@@ -499,7 +490,6 @@ async def prepare_remote_bridge(
         f"--url={url}",
         f"--secret={secret}",
         f"--worker={worker}",
-        f"--protocol={protocol}",
         f"--tool-url={tool_url}",
     ]
     if mcp_configs:

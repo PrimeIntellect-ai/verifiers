@@ -24,9 +24,6 @@ from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import ToolCall
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
 PACKAGES_DIR = f"{CODEX_DIR}/acp"
@@ -102,11 +99,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug(
-            "Verifying Codex %s and codex-acp %s are pre-installed",
-            self.config.version,
-            ACP_VERSION,
-        )
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         directory = CODEX_DIR.format(**versions)
         codex_bin = CODEX_BIN.format(**versions)

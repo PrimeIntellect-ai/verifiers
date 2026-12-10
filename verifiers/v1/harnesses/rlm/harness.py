@@ -23,19 +23,15 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import (
     download_and_extract_tar_gz,
-    ensure_installed,
     install_python_worker_bundle,
     require_prebaked,
 )
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import _ENSURE_UV
 from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.logging import clip, get_logger
-
-logger = get_logger(__name__)
+from verifiers.v1.utils.logging import clip
 
 BuiltinSkill = Literal["bash", "edit", "fetch", "search"]
 BuiltinTool = Literal["bash", "edit", "fetch", "ipython"]
@@ -278,48 +274,54 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
 
     async def _install(self, runtime: Runtime, install_env: dict[str, str]) -> None:
         """Install RLM with skill-provided Python packages into a per-run venv."""
-        directory = self._install_dir()
-        prebaked_checkout = f"{self._prebaked_dir()}/checkout"
-        binary = f"{directory}/bin/rlm"
+        directory, prebaked = self._install_dir(), self._prebaked_dir()
         ready = f"{directory}/.ready"
-        home = self._skills_home()
-        home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
+        home = self._skills_home() or ""
         await require_prebaked(
             runtime,
-            check=f"[ -f {shlex.quote(f'{self._prebaked_dir()}/.ready')} ] && [ -d {shlex.quote(prebaked_checkout)} ]",
+            check=f"[ -f {shlex.quote(f'{prebaked}/.ready')} ] && [ -d {shlex.quote(f'{prebaked}/checkout')} ]",
             label="RLM",
             version=self.config.version,
         )
-        install = (
-            "set -e\n"
-            f"{_ENSURE_UV}\n"
-            f"rm -f {shlex.quote(ready)}\n"
-            "SKILL_ARGS=''\n"
-            f"if [ -n {shlex.quote(home or '')} ] && [ -d {shlex.quote((home or '') + '/skills')} ]; then\n"
-            f"  for sd in {shlex.quote((home or '') + '/skills')}/*/; do\n"
-            '    [ -f "$sd/pyproject.toml" ] || continue\n'
-            "    sn=$(grep '^name' \"$sd/pyproject.toml\" | head -1 | sed 's/.*\"\\(.*\\)\".*/\\1/')\n"
-            '    SKILL_ARGS="$SKILL_ARGS --with-editable $sd --with-executables-from $sn"\n'
-            "  done\n"
-            "fi\n"
-            f"{home_env}UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
-            'uv tool install --python "$(command -v python3 || command -v python)" '
-            f"--editable {shlex.quote(prebaked_checkout)} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
-            f"touch {shlex.quote(ready)}"
-        )
-        logger.debug("Installing rlm %s with configured skills", self.config.version)
-        env = install_env.copy()
-        extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
-        env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
-        await ensure_installed(
-            runtime,
-            directory=directory,
-            ready=f"[ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(binary)} ]",
-            install=install,
-            env=env,
-            label="rlm",
-        )
+        cache = runtime.backend.cache
+        key = f"rlm-skills:{directory}"
+        async with cache.setup_lock:
+            if key in cache.installed:
+                return
+            script = (
+                "set -e\n"
+                f"if [ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(f'{directory}/bin/rlm')} ]; then exit 0; fi\n"
+                f"rm -f {shlex.quote(ready)}\n"
+                "SKILL_ARGS=''\n"
+                f"for sd in {shlex.quote(home + '/skills')}/*/; do\n"
+                '  [ -f "$sd/pyproject.toml" ] || continue\n'
+                "  sn=$(grep '^name' \"$sd/pyproject.toml\" | head -1 | sed 's/.*\"\\(.*\\)\".*/\\1/')\n"
+                '  SKILL_ARGS="$SKILL_ARGS --with-editable $sd --with-executables-from $sn"\n'
+                "done\n"
+                f"{f'RLM_HOME={shlex.quote(home)} ' if home else ''}"
+                f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
+                f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
+                'uv tool install --python "$(command -v python3 || command -v python)" '
+                f"--editable {shlex.quote(f'{prebaked}/checkout')} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
+                f"touch {shlex.quote(ready)}"
+            )
+            env = {
+                **install_env,
+                "RLM_EXTRA_UV_ARGS": f"{install_env.get('RLM_EXTRA_UV_ARGS', '')} --with mcp~=1.28".strip(),
+            }
+            if runtime.user is not None:
+                script += f"\nchmod -R a+rX {shlex.quote(directory)}"
+                env = {
+                    "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
+                    "UV_CACHE_DIR": f"{directory}/uv-cache",
+                    **env,
+                }
+            res = await runtime.with_user(None).run(["sh", "-c", script], env)
+            if res.exit_code != 0:
+                raise RuntimeError(
+                    f"rlm install failed: {(res.stderr or res.stdout).strip()[-500:]}"
+                )
+            cache.installed.add(key)
 
     def _python_skill_packages(self) -> list[Path]:
         """Host-side skill folders that define a Python package (`pyproject.toml`)."""

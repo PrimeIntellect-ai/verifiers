@@ -249,7 +249,6 @@ class ScopedPrimeBackend(PrimeBackend):
         RuntimeBackend.__init__(self, name=name or f"scoped-{workspace_id}")
         self.workspace_id = workspace_id
         self.user = user
-        self._workdir_override = workdir
         self.config = PrimeConfig(workdir=workdir)
         self.info = PrimeRuntimeInfo(**self.config.model_dump())
         self.info.id = workspace_id
@@ -257,15 +256,9 @@ class ScopedPrimeBackend(PrimeBackend):
         self._initial_auth = dict(initial_auth) if initial_auth else None
         self._direct_lan = direct_lan
         self._client = client
-        self.lan = None
-        self._egress_enforced = False
-        self._expose_network_id = None
-        self._exposed_ports = []
-        self._expose_lock = asyncio.Lock()
         self._awake = asyncio.Event()
         self._awake.set()
         self._snapshots = 0
-        self._network_pauses = set()
 
     def direct_lan_active(self) -> bool:
         """Whether the scoped client is currently routing workspace RPCs over the LAN."""
@@ -304,11 +297,7 @@ class ScopedPrimeBackend(PrimeBackend):
                 self.workspace_id = new_id
                 self.info.id = new_id
             self._initial_auth = dict(auth)
-        old_client, self._client = self._client, None
-        self._ensure_client()
-        if old_client is not None:
-            with contextlib.suppress(RuntimeError):
-                asyncio.get_running_loop().create_task(self._close_stale(old_client))
+        self.reset_client()
 
     @staticmethod
     async def _close_stale(client: Any) -> None:

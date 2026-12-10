@@ -1,5 +1,6 @@
 """Run OpenCode 2's native ACP server against interception."""
 
+import asyncio
 import json
 import shlex
 from pathlib import Path
@@ -83,8 +84,6 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         config_dir = f"{root}/config/opencode"
         await self.install_skills(env, f"{config_dir}/skills")
         system_prompt, prompt = self.resolve_prompt(data)
-        if system_prompt:
-            await env.harness.write(f"{config_dir}/AGENTS.md", system_prompt.encode())
 
         package = {
             "chat_completions": "openai-compatible",
@@ -105,13 +104,23 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                 for tool in self.config.disabled_tools or []
             ),
         ]
+        gate_dir = f"{root}/config/tool-gate"
+        ready_file = f"{gate_dir}/ready"
         # OpenCode drops thinking blocks with an empty signature on replay over
         # Anthropic messages unless the model opts out of requiring one, and its
         # config schema strips that option. Non-Claude models behind interception
         # (e.g. DeepSeek) return unsigned thinking. Recheck on version bumps:
         # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L922-L927
         thinking_dir = f"{root}/unsigned-thinking"
-        await env.harness.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING)
+        writes = [
+            env.harness.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING),
+            env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT),
+            env.harness.write(f"{gate_dir}/index.js", TOOL_GATE),
+        ]
+        if system_prompt:
+            writes.append(
+                env.harness.write(f"{config_dir}/AGENTS.md", system_prompt.encode())
+            )
         plugins: list[dict] = [
             {
                 "package": thinking_dir,
@@ -120,7 +129,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         ]
         if env.mcp:
             plugin_dir = f"{root}/mcp-ready"
-            await env.harness.write(f"{plugin_dir}/index.js", MCP_READY)
+            writes.append(env.harness.write(f"{plugin_dir}/index.js", MCP_READY))
             plugins.append(
                 {
                     "package": plugin_dir,
@@ -130,10 +139,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                     },
                 }
             )
-        gate_dir = f"{root}/config/tool-gate"
-        ready_file = f"{gate_dir}/ready"
-        await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
-        await env.harness.write(f"{gate_dir}/index.js", TOOL_GATE)
+        await asyncio.gather(*writes)
         permissions.append({"action": "execute", "resource": "*", "effect": "deny"})
         plugins.append(
             {

@@ -27,10 +27,9 @@ from verifiers.v1.types import ToolCall, ToolMessage
 _JOB_MAX_BYTES = 100_000
 
 
-async def write_chunks(
+async def _write_chunks(
     process: RuntimeProcess, data: bytes, *, chunk_size: int = 65536
 ) -> None:
-    """Write `data` to `process` stdin in bounded chunks."""
     for offset in range(0, len(data), chunk_size):
         await process.write(data[offset : offset + chunk_size])
 
@@ -56,7 +55,7 @@ async def run_shell(
     drain = asyncio.create_task(collect_process(process))
     try:
         payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
-        await write_chunks(process, payload)
+        await _write_chunks(process, payload)
         return await drain
     finally:
         if not drain.done():
@@ -132,44 +131,23 @@ class _Job:
         return "running" if self.status is None else "completed"
 
 
-@dataclass(frozen=True)
-class _ShellHarnessSpec:
-    shell_tools: frozenset[str]
-    timeout_unit_ms: bool = False
-
-
-_SHELL_SPECS: dict[str, _ShellHarnessSpec] = {
-    "bash": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
-    "claude_code": _ShellHarnessSpec(
-        shell_tools=frozenset(
-            {"Bash", "TaskOutput", "TaskStop", "TaskList", "KillShell"}
-        ),
-        timeout_unit_ms=True,
+_SHELL_TOOLS: dict[str, frozenset[str]] = {
+    "bash": frozenset({"bash"}),
+    "claude_code": frozenset(
+        {"Bash", "TaskOutput", "TaskStop", "TaskList", "KillShell"}
     ),
-    "kimi_code": _ShellHarnessSpec(
-        shell_tools=frozenset(
-            {"Bash", "TaskOutput", "TaskStop", "TaskList", "WaitFor"}
-        ),
-    ),
-    "pi": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
-    "antigravity": _ShellHarnessSpec(
-        shell_tools=frozenset({"run_command"}),
-    ),
-    "deepseek": _ShellHarnessSpec(
-        shell_tools=frozenset({"bash", "working_directory"}),
-    ),
-    "opencode": _ShellHarnessSpec(
-        shell_tools=frozenset({"shell"}),
-        timeout_unit_ms=True,
-    ),
-    "openclaw": _ShellHarnessSpec(shell_tools=frozenset({"exec", "process"})),
-    "mini_swe_agent": _ShellHarnessSpec(shell_tools=frozenset({"bash"})),
-    "hermes_agent": _ShellHarnessSpec(
-        shell_tools=frozenset({"terminal", "process", "process_manage"}),
-    ),
-    "stirrup": _ShellHarnessSpec(shell_tools=frozenset({"code_exec"})),
+    "kimi_code": frozenset({"Bash", "TaskOutput", "TaskStop", "TaskList", "WaitFor"}),
+    "pi": frozenset({"bash"}),
+    "antigravity": frozenset({"run_command"}),
+    "deepseek": frozenset({"bash", "working_directory"}),
+    "opencode": frozenset({"shell"}),
+    "openclaw": frozenset({"exec", "process"}),
+    "mini_swe_agent": frozenset({"bash"}),
+    "hermes_agent": frozenset({"terminal", "process", "process_manage"}),
+    "stirrup": frozenset({"code_exec"}),
 }
 
+_TIMEOUT_MS_HARNESSES = frozenset({"claude_code", "opencode"})
 
 _SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
     "bash": (_Shell, "bash"),
@@ -191,7 +169,7 @@ _SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
 
 def shell_tool_names(harness: str) -> frozenset[str]:
     """Tool names that must execute remotely inside the Workspace VM."""
-    return _SHELL_SPECS[harness].shell_tools
+    return _SHELL_TOOLS[harness]
 
 
 # Guard harness-local file/search/patch tools against path escapes outside the
@@ -256,26 +234,19 @@ def validate_workspace_tool_paths(arguments: object, workspace_root: str) -> str
 
 @dataclass
 class WorkspaceShellTools:
-    """Remote shell & background-job executor for split harnesses.
-
-    File, search, patch, media, PDF, and todo tools are NOT re-implemented here:
-    the workspace filesystem is mounted into the Harness VM (via FUSE on Prime or
-    a shared volume on Docker) so every harness runs its own native file tools.
-    """
+    """Remote shell & background-job executor for split harnesses."""
 
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
     native_tools: frozenset[str] = field(default_factory=frozenset)
     timeout: float | None = None
-    _spec: _ShellHarnessSpec = field(init=False, repr=False)
     _cwd: str = ""
     _jobs: dict[str, _Job] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self._spec = _SHELL_SPECS[self.harness]
         if not self.native_tools:
-            self.native_tools = self._spec.shell_tools
+            self.native_tools = _SHELL_TOOLS[self.harness]
 
     async def checkpoint(self) -> dict[str, Any] | None:
         return {"cwd": self._cwd} if self._cwd else None
@@ -298,38 +269,38 @@ class WorkspaceShellTools:
         if job.status is not None:
             return job.status
         with contextlib.suppress(Exception):
-            raw = (await self.runtime.read(job.exit_file)).decode().strip()
-            if raw:
+            if raw := (await self.runtime.read(job.exit_file)).decode().strip():
                 job.status = int(raw)
         return job.status
 
-    async def _wait_job(self, job: _Job, timeout: float | None) -> int | None:
+    async def _wait_jobs(self, jobs: list[_Job], timeout: float | None) -> None:
+        if not jobs:
+            return
         deadline = (
             asyncio.get_running_loop().time() + timeout if timeout is not None else None
         )
-        while await self._poll_job(job) is None:
+        while True:
+            statuses = [await self._poll_job(job) for job in jobs]
+            if any(status is not None for status in statuses):
+                return
             if deadline is not None:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    break
+                    return
                 await asyncio.sleep(min(0.2, remaining))
             else:
                 await asyncio.sleep(0.2)
-        return job.status
 
     async def _read_job_output(self, job: _Job) -> str:
         with contextlib.suppress(Exception):
             data = await self.runtime.read(job.log)
-            if len(data) > _JOB_MAX_BYTES:
-                data = data[-_JOB_MAX_BYTES:]
-            return data.decode(errors="replace")
+            return data[-_JOB_MAX_BYTES:].decode(errors="replace")
         return ""
 
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
             return
-        pid_q = shlex.quote(job.pid_file)
-        exit_q = shlex.quote(job.exit_file)
+        pid_q, exit_q = shlex.quote(job.pid_file), shlex.quote(job.exit_file)
         await self.runtime.run(
             [
                 "sh",
@@ -350,39 +321,28 @@ class WorkspaceShellTools:
     ) -> tuple[str, _Job]:
         task_id = uuid.uuid4().hex
         prefix = self.runtime.temp_path(f"vf-bg-{task_id[:8]}")
-        log = f"{prefix}.log"
-        pid_file = f"{prefix}.pid"
-        exit_file = f"{prefix}.exit"
+        log, pid_file, exit_file = f"{prefix}.log", f"{prefix}.pid", f"{prefix}.exit"
         script_file = f"{prefix}.sh"
-        body = _with_cwd(command, cwd)
-        await self.runtime.write(script_file, (body + "\n").encode())
+        await self.runtime.write(script_file, (_with_cwd(command, cwd) + "\n").encode())
         # Run in the workspace with file-backed PID and exit-code tracking so
         # background jobs hold no host stream and survive VM checkpoints.
+        watchdog = (
+            f'(sleep {timeout:g}; kill -TERM "$pid" 2>/dev/null || true; '
+            f'sleep 0.2; kill -KILL "$pid" 2>/dev/null || true) & watcher=$!; '
+            if timeout > 0
+            else ""
+        )
+        cleanup_watcher = 'kill "$watcher" 2>/dev/null || true; ' if timeout > 0 else ""
         runner = (
             f"bash {shlex.quote(script_file)} & pid=$!; "
             f'printf "%s\\n" "$pid" > {shlex.quote(pid_file)}; '
-            f'wait "$pid"; rc=$?; '
+            f"{watchdog}"
+            f'wait "$pid"; rc=$?; {cleanup_watcher}'
             f'printf "%s\\n" "$rc" > {shlex.quote(exit_file)}; '
             f"rm -f {shlex.quote(script_file)}"
         )
-        if timeout > 0:
-            runner = (
-                f"bash {shlex.quote(script_file)} & pid=$!; "
-                f'printf "%s\\n" "$pid" > {shlex.quote(pid_file)}; '
-                f'(sleep {timeout:g}; kill -TERM "$pid" 2>/dev/null || true; '
-                f'sleep 0.2; kill -KILL "$pid" 2>/dev/null || true) & watcher=$!; '
-                f'wait "$pid"; rc=$?; '
-                f'kill "$watcher" 2>/dev/null || true; '
-                f'printf "%s\\n" "$rc" > {shlex.quote(exit_file)}; '
-                f"rm -f {shlex.quote(script_file)}"
-            )
         await self.runtime.run_background(["sh", "-c", runner], {}, log)
-        job = _Job(
-            log=log,
-            pid_file=pid_file,
-            exit_file=exit_file,
-            command=command,
-        )
+        job = _Job(log=log, pid_file=pid_file, exit_file=exit_file, command=command)
         self._jobs[task_id] = job
         return task_id, job
 
@@ -392,10 +352,11 @@ class WorkspaceShellTools:
         )
 
     async def _exec_bash(self, args: _Shell) -> str:
-        spec = self._spec
         if args.timeoutMs is not None:
             timeout = args.timeoutMs / 1000
-        elif spec.timeout_unit_ms and "timeout" in args.model_fields_set:
+        elif (
+            self.harness in _TIMEOUT_MS_HARNESSES and "timeout" in args.model_fields_set
+        ):
             timeout = args.timeout / 1000
         else:
             timeout = args.timeout
@@ -439,13 +400,12 @@ class WorkspaceShellTools:
         command = raw_args.get("command")
         if not isinstance(command, str):
             raise TypeError("remote environment requires a bash command")
-        command = "exec 2>&1\n" + command
         timeout = raw_args.get("timeout") or self.timeout or 86400
         try:
             async with asyncio.timeout(timeout):
                 result = await run_shell(
                     self.runtime,
-                    command,
+                    "exec 2>&1\n" + command,
                     {},
                     shell="sh",
                     cwd=raw_args.get("cwd") or None,
@@ -467,25 +427,16 @@ class WorkspaceShellTools:
 
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
         is_openclaw = self.harness == "openclaw"
+        id_key = "sessionId" if is_openclaw else "session_id"
         if args.action == "list":
-            if is_openclaw:
-                sessions = []
-                for key, job in self._jobs.items():
-                    await self._poll_job(job)
-                    sessions.append(
-                        {
-                            "sessionId": key,
-                            "command": job.command,
-                            "running": job.status is None,
-                        }
-                    )
-                return json.dumps({"sessions": sessions})
             sessions = []
             for key, job in self._jobs.items():
                 await self._poll_job(job)
                 sessions.append(
-                    {
-                        "session_id": key,
+                    {id_key: key, "command": job.command, "running": job.status is None}
+                    if is_openclaw
+                    else {
+                        id_key: key,
                         "command": job.command,
                         "status": job.state,
                         "exit_code": job.status,
@@ -503,16 +454,11 @@ class WorkspaceShellTools:
             if job.status is None:
                 return json.dumps({"error": "cannot clear a running session"})
             del self._jobs[sid]
-            return json.dumps(
-                {"sessionId" if is_openclaw else "session_id": sid, "status": "removed"}
-            )
+            return json.dumps({id_key: sid, "status": "removed"})
         if args.action == "wait":
-            await self._wait_job(job, args.timeout or None)
-        elif args.action == "poll":
-            if is_openclaw and args.timeout:
-                await self._wait_job(job, min(args.timeout, 30000) / 1000)
-            else:
-                await self._poll_job(job)
+            await self._wait_jobs([job], args.timeout or None)
+        elif args.action == "poll" and is_openclaw and args.timeout:
+            await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
         else:
             await self._poll_job(job)
         text = await self._read_job_output(job)
@@ -544,15 +490,14 @@ class WorkspaceShellTools:
         if args.cd is None:
             res = await run_shell(self.runtime, "pwd -P", {}, cwd=self._cwd or None)
             return res.stdout.strip()
-        target = args.cd
         res = await run_shell(
             self.runtime,
-            f"cd -- {shlex.quote(target)} && pwd -P",
+            f"cd -- {shlex.quote(args.cd)} && pwd -P",
             {},
             cwd=self._cwd or None,
         )
         if res.exit_code != 0:
-            return f"error: {res.stderr.strip() or f'cannot cd to {target}'}"
+            return f"error: {res.stderr.strip() or f'cannot cd to {args.cd}'}"
         self._cwd = res.stdout.strip()
         return self._cwd
 
@@ -573,8 +518,7 @@ class WorkspaceShellTools:
                     json.loads(call.arguments or "{}")
                 ),
             )
-        name = call.name.lower()
-        entry = _SHELL_OPERATIONS.get(name)
+        entry = _SHELL_OPERATIONS.get(call.name.lower())
         if entry is None:
             return ToolMessage(
                 tool_call_id=call.id,
@@ -582,7 +526,6 @@ class WorkspaceShellTools:
                 content=f"error: no remote implementation for tool {call.name!r}",
             )
         schema, operation = entry
-        content: str
         try:
             args = schema.model_validate_json(call.arguments or "{}")
             if operation == "bash":
@@ -600,7 +543,7 @@ class WorkspaceShellTools:
                     if operation == "task_stop":
                         await self._kill_job(job)
                     elif args.block:
-                        await self._wait_job(job, args.timeout / 1000)
+                        await self._wait_jobs([job], args.timeout / 1000)
                     else:
                         await self._poll_job(job)
                     output = await self._read_job_output(job)
@@ -613,29 +556,16 @@ class WorkspaceShellTools:
                         if task_id and task_id in self._jobs
                         else list(self._jobs.values())
                     )
-                    deadline = asyncio.get_running_loop().time() + args.timeout
-                    while targets:
-                        done = False
-                        for job in targets:
-                            if await self._poll_job(job) is not None:
-                                done = True
-                        if done:
-                            break
-                        remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            break
-                        await asyncio.sleep(min(0.2, remaining))
+                    await self._wait_jobs(targets, args.timeout)
                 status_map: dict[str, dict[str, Any]] = {}
                 for key, job in self._jobs.items():
                     if task_id is None or key == task_id:
                         await self._poll_job(job)
                         status_map[key] = {"status": job.state, "exit_code": job.status}
                 content = json.dumps(status_map)
-            elif operation == "process_manage":
+            else:
                 assert isinstance(args, _ProcessManage)
                 content = await self._exec_process_manage(args)
-            else:
-                content = f"error: unsupported operation {operation!r}"
         except (ValidationError, ValueError) as error:
             content = f"error: invalid arguments for {call.name}: {error}"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)

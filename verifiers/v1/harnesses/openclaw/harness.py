@@ -1,5 +1,6 @@
 """Run OpenClaw's Gateway-backed ACP agent against interception."""
 
+import asyncio
 import json
 import shlex
 from pathlib import Path
@@ -14,9 +15,7 @@ from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.logging import get_logger
 
-logger = get_logger(__name__)
 HERE = Path(__file__).resolve().parent
 GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
 GATE_SOURCE = (HERE / "gate.mjs").read_text()
@@ -114,10 +113,9 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_TOOL_INTERCEPTION = True
 
     async def setup(self, runtime: Runtime) -> None:
-        self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
+        self._cataloged: dict[str, bool] = {}
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
-        logger.debug("Verifying OpenClaw %s is pre-installed", self.config.version)
         await require_prebaked(
             runtime,
             check=f"[ -f {shlex.quote(f'{directory}/.ready')} ] && [ -x {shlex.quote(binary)} ]",
@@ -128,9 +126,8 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
-        cataloged = getattr(self, "_cataloged", None)
-        if cataloged is None:
-            cataloged = self._cataloged = {}
+        cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
+        self._cataloged = cataloged
         if model not in cataloged:
             check_dir = f"{state_dir}/catalog-check"
             result = await runtime.run(
@@ -235,37 +232,39 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         gate_dir = f"{state_dir}/execution-gate"
         gate_ready = f"{gate_dir}/ready"
         native = sorted(shell_tool_names("openclaw"))
-        await env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT)
-        await env.harness.write(
-            f"{gate_dir}/index.mjs",
-            GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
-            .replace("__SECRET__", json.dumps(secret))
-            .replace("__NATIVE_TOOLS__", json.dumps(native))
-            .replace("__READY__", json.dumps(gate_ready))
-            .encode(),
-        )
-        await env.harness.write(
-            f"{gate_dir}/package.json",
-            json.dumps(
-                {
-                    "name": "execution-gate",
-                    "type": "module",
-                    "openclaw": {"extensions": ["./index.mjs"]},
-                }
-            ).encode(),
-        )
-        await env.harness.write(
-            f"{gate_dir}/openclaw.plugin.json",
-            json.dumps(
-                {
-                    "id": "execution-gate",
-                    "activation": {"onStartup": True},
-                    "configSchema": {
-                        "type": "object",
-                        "additionalProperties": False,
-                    },
-                }
-            ).encode(),
+        await asyncio.gather(
+            env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT),
+            env.harness.write(
+                f"{gate_dir}/index.mjs",
+                GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
+                .replace("__SECRET__", json.dumps(secret))
+                .replace("__NATIVE_TOOLS__", json.dumps(native))
+                .replace("__READY__", json.dumps(gate_ready))
+                .encode(),
+            ),
+            env.harness.write(
+                f"{gate_dir}/package.json",
+                json.dumps(
+                    {
+                        "name": "execution-gate",
+                        "type": "module",
+                        "openclaw": {"extensions": ["./index.mjs"]},
+                    }
+                ).encode(),
+            ),
+            env.harness.write(
+                f"{gate_dir}/openclaw.plugin.json",
+                json.dumps(
+                    {
+                        "id": "execution-gate",
+                        "activation": {"onStartup": True},
+                        "configSchema": {
+                            "type": "object",
+                            "additionalProperties": False,
+                        },
+                    }
+                ).encode(),
+            ),
         )
         config["plugins"] = {
             "load": {"paths": [gate_dir]},

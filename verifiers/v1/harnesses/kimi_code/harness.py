@@ -15,9 +15,6 @@ from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 KIMI_DIR = "/var/tmp/vf-kimi-code"
 KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
@@ -51,7 +48,6 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         return drop_blank_text(message)
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug("Verifying Kimi Code %s is pre-installed", self.config.version)
         await require_prebaked(
             runtime,
             check=(

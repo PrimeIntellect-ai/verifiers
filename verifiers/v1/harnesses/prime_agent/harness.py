@@ -23,9 +23,6 @@ from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
@@ -157,14 +154,12 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             "response_boundary": boundary,
             "terminal_quiescence": terminal,
         }
-        lifecycle = trace.info.get("acp_lifecycle")
+        lifecycle = trace.info.setdefault("acp_lifecycle", {})
         if not isinstance(lifecycle, dict):
-            lifecycle = {}
-            trace.info["acp_lifecycle"] = lifecycle
-        statuses = lifecycle.get(LIFECYCLE_META_NAMESPACE)
+            lifecycle = trace.info["acp_lifecycle"] = {}
+        statuses = lifecycle.setdefault(LIFECYCLE_META_NAMESPACE, [])
         if not isinstance(statuses, list):
-            statuses = []
-            lifecycle[LIFECYCLE_META_NAMESPACE] = statuses
+            statuses = lifecycle[LIFECYCLE_META_NAMESPACE] = []
         statuses.append(status)
 
     async def setup_execution(
@@ -221,7 +216,6 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         )
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug("Verifying prime-agent %s is pre-installed", self.config.commit)
         ready = f"{PRIME_AGENT_DIR}/{self.config.commit}/.ready"
         await require_prebaked(
             runtime,
@@ -342,7 +336,13 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 ),
             ]
 
-        process_env = self._env(trace, secret)
+        process_env = {
+            **self.config.resolved_env,
+            KEY_VAR: secret,
+            ENV_AGENT_DIR: f"{root}/agent",
+            "TMPDIR": f"{root}/tmp",
+            "PRIME_AGENT_TELEMETRY": "0",
+        }
         cwd = env.workspace.info.workdir
         # The supervisor launches its interpreter with the session cwd.
         # Keep only the directory in A; all task content lives in B.
@@ -418,13 +418,3 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     def _root(trace: Trace) -> str:
         digest = hashlib.sha256(trace.id.encode()).hexdigest()[:16]
         return f"{STATE_ROOT}/{digest}"
-
-    def _env(self, trace: Trace, secret: str) -> dict[str, str]:
-        root = self._root(trace)
-        return {
-            **self.config.resolved_env,
-            KEY_VAR: secret,
-            ENV_AGENT_DIR: f"{root}/agent",
-            "TMPDIR": f"{root}/tmp",
-            "PRIME_AGENT_TELEMETRY": "0",
-        }

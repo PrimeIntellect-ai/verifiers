@@ -329,8 +329,7 @@ class Deployment:
                 )
                 return {WORKSPACE: snap}
 
-            ws_snap: Snapshot | None = None
-            harness_snap: Snapshot | None = None
+            taken_parts: dict[str, Snapshot] = {}
             notified = False
 
             def sync_strays(ws: Snapshot, harness: Snapshot) -> dict[str, Snapshot]:
@@ -341,30 +340,16 @@ class Deployment:
                     backend.stray_snapshots.append(harness)
                 return {WORKSPACE: ws, HARNESS: harness}
 
-            def maybe_notify() -> None:
+            def record(role: str, snap: Snapshot) -> None:
                 nonlocal notified
-                if (
-                    not notified
-                    and on_taken is not None
-                    and ws_snap is not None
-                    and harness_snap is not None
-                ):
+                taken_parts[role] = snap
+                if not notified and on_taken is not None and len(taken_parts) == 2:
                     notified = True
-                    on_taken(sync_strays(ws_snap, harness_snap))
-
-            def on_ws(snap: Snapshot) -> None:
-                nonlocal ws_snap
-                ws_snap = snap
-                maybe_notify()
-
-            def on_harness(snap: Snapshot) -> None:
-                nonlocal harness_snap
-                harness_snap = snap
-                maybe_notify()
+                    on_taken(sync_strays(taken_parts[WORKSPACE], taken_parts[HARNESS]))
 
             ws_done, harness_done = await asyncio.gather(
-                backend.snapshot(on_ws),
-                harness_backend.snapshot(on_harness),
+                backend.snapshot(lambda s: record(WORKSPACE, s)),
+                harness_backend.snapshot(lambda s: record(HARNESS, s)),
             )
             result = sync_strays(ws_done, harness_done)
             if not notified and on_taken is not None:
@@ -389,15 +374,14 @@ class Deployment:
         """Collect all stray snapshots across workspace, harness, and tool VMs."""
         strays: list[Snapshot] = []
         seen: set[str] = set()
-        backends: list[RuntimeBackend] = []
-        if self.execution_backend is not None:
-            backends.append(self.execution_backend)
-        if self.harness_backend is not None:
-            backends.append(self.harness_backend)
-        for name in self.tool_vms:
-            if (tool_backend := self.target_backends.get(name)) is not None:
-                backends.append(tool_backend)
-        for backend in backends:
+        candidates = (
+            self.execution_backend,
+            self.harness_backend,
+            *(self.target_backends.get(name) for name in self.tool_vms),
+        )
+        for backend in candidates:
+            if backend is None:
+                continue
             for snap in backend.stray_snapshots:
                 if snap.id not in seen:
                     seen.add(snap.id)

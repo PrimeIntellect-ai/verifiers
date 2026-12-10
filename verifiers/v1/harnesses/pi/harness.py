@@ -21,9 +21,6 @@ from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 KEY_VAR = "PI_INTERCEPT_KEY"
 
@@ -68,11 +65,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         return message
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug(
-            "Verifying Pi %s and pi-acp %s are pre-installed",
-            self.config.version,
-            ACP_VERSION,
-        )
         expected = f"{self.config.version}:{ACP_VERSION}"
         await require_prebaked(
             runtime,
