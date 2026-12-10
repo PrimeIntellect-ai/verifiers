@@ -247,20 +247,22 @@ class WorkspaceFSClient:
         if op == "readdir":
             script = (
                 f"cd -- {q} 2>/dev/null || exit 2; "
-                f"find . -maxdepth 1 -mindepth 1 -exec stat -c '{_STAT_FMT}\t%n' -- {{}} + 2>/dev/null || "
+                f"find . -maxdepth 1 -mindepth 1 -exec stat --printf='{_STAT_FMT}\\t%n\\0' -- {{}} + 2>/dev/null || "
                 "for e in * .*; do "
                 '[ "$e" = "." ] || [ "$e" = ".." ] || [ ! -e "$e" -a ! -L "$e" ] && continue; '
                 f"s=$(stat -c '{_STAT_FMT}' -- \"$e\" 2>/dev/null) || continue; "
-                'printf "%s\\t%s\\n" "$s" "$e"; done'
+                'printf "%s\\t%s\\0" "$s" "$e"; done'
             )
             res = await self.runtime.run(["sh", "-c", script], {})
             if res.exit_code == 2:
                 raise OSError(errno.ENOENT, full)
+            raw_out = res.stdout
+            records = raw_out.split("\0") if "\0" in raw_out else raw_out.splitlines()
             entries = [
                 {"name": name.removeprefix("./"), "st": _parse_stat_line(meta)}
-                for line in res.stdout.splitlines()
-                if "\t" in line
-                for meta, name in (line.split("\t", 1),)
+                for rec in records
+                if "\t" in rec
+                for meta, name in (rec.split("\t", 1),)
             ]
             return {"entries": entries}
         if op == "read_all":
@@ -351,6 +353,22 @@ class WorkspaceFSClient:
             chunk = base64.b64decode(kwargs["data"])
             written = await self._write_range(resolved, off, chunk)
             return {"written": written}
+        if op == "create_excl":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
+            rq = shlex.quote(resolved)
+            res = await self.runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir -p -- {shlex.quote(posixpath.dirname(resolved))} && (set -C; : > {rq}) 2>/dev/null",
+                ],
+                {},
+            )
+            if res.exit_code != 0:
+                raise OSError(errno.EEXIST, full)
+            return {}
         if op == "create":
             resolved = await self._guard_resolved(
                 full, must_exist=False, require_regular=True
@@ -408,6 +426,9 @@ class _OpenFile:
     buf: bytearray | None = None
     dirty: bool = False
     truncated: bool = False
+    append: bool = False
+    uid: int = 0
+    gid: int = 0
     mode: int = 0o644
     ranged: bool = False
     known_size: int | None = None
@@ -732,8 +753,8 @@ def _make_fuse_ops(
                 "st_size": size,
                 "st_blocks": (size + 511) // 512,
                 "st_nlink": 1,
-                "st_uid": 0,
-                "st_gid": 0,
+                "st_uid": handle.uid,
+                "st_gid": handle.gid,
                 "st_atime": int(now),
                 "st_mtime": int(now),
                 "st_ctime": int(now),
@@ -795,7 +816,9 @@ def _make_fuse_ops(
                 self._consecutive_failures = 0
                 self._circuit_open_until = 0.0
 
-        def _invalidate(self, rel_path: str | None = None) -> None:
+        def _invalidate(
+            self, rel_path: str | None = None, *, subtree: bool = False
+        ) -> None:
             with self._cache_lock:
                 if rel_path is None:
                     self._stat_cache.clear()
@@ -806,6 +829,12 @@ def _make_fuse_ops(
                 for key in (rel, parent):
                     self._stat_cache.pop(key, None)
                     self._dir_cache.pop(key, None)
+                if subtree and rel:
+                    prefix = f"{rel}/"
+                    for k in [k for k in self._stat_cache if k.startswith(prefix)]:
+                        self._stat_cache.pop(k, None)
+                    for k in [k for k in self._dir_cache if k.startswith(prefix)]:
+                        self._dir_cache.pop(k, None)
 
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
             now = time.monotonic()
@@ -935,8 +964,8 @@ def _make_fuse_ops(
                     "st_size": size,
                     "st_blocks": (size + 511) // 512,
                     "st_nlink": 1,
-                    "st_uid": 0,
-                    "st_gid": 0,
+                    "st_uid": dirty.uid,
+                    "st_gid": dirty.gid,
                     "st_atime": now,
                     "st_mtime": now,
                     "st_ctime": now,
@@ -953,6 +982,19 @@ def _make_fuse_ops(
 
         def open(self, path: str, flags: int) -> int:
             st = self._known_file_stat(path)
+            if (flags & os.O_CREAT) and (flags & os.O_EXCL):
+                if st is not None or self._active_dirty_handle(path) is not None:
+                    raise FuseOSError(errno.EEXIST)
+                self._rpc("create_excl", path)
+                self._invalidate(path)
+                handle = _OpenFile(
+                    path=path,
+                    buf=bytearray(),
+                    dirty=False,
+                    truncated=True,
+                    append=bool(flags & os.O_APPEND),
+                )
+                return self._alloc_handle(handle)
             if st is not None:
                 fmode = int(st["st_mode"])
                 if stat_mod.S_ISDIR(fmode):
@@ -961,30 +1003,69 @@ def _make_fuse_ops(
                     # Reject FIFOs, sockets, and device nodes so reads/writes cannot hang.
                     raise FuseOSError(errno.EINVAL)
             mode = (int(st["st_mode"]) & 0o7777) if st is not None else 0o644
+            uid = int(st.get("st_uid", 0)) if st is not None else 0
+            gid = int(st.get("st_gid", 0)) if st is not None else 0
             size = (
                 int(st["st_size"])
                 if st is not None and stat_mod.S_ISREG(int(st["st_mode"]))
                 else None
             )
+            is_append = bool(flags & os.O_APPEND)
             if flags & os.O_TRUNC:
                 handle = _OpenFile(
-                    path=path, buf=bytearray(), dirty=True, truncated=True, mode=mode
+                    path=path,
+                    buf=bytearray(),
+                    dirty=True,
+                    truncated=True,
+                    append=is_append,
+                    uid=uid,
+                    gid=gid,
+                    mode=mode,
                 )
             elif (
                 size is None
                 or size > _LARGE_FILE_THRESHOLD
                 or self._total_buffered_bytes() >= _MAX_TOTAL_BUFFERED_BYTES
             ):
-                handle = _OpenFile(path=path, ranged=True, known_size=size, mode=mode)
+                handle = _OpenFile(
+                    path=path,
+                    ranged=True,
+                    known_size=size,
+                    append=is_append,
+                    uid=uid,
+                    gid=gid,
+                    mode=mode,
+                )
             else:
-                handle = _OpenFile(path=path, known_size=size, mode=mode)
+                handle = _OpenFile(
+                    path=path,
+                    known_size=size,
+                    append=is_append,
+                    uid=uid,
+                    gid=gid,
+                    mode=mode,
+                )
             return self._alloc_handle(handle)
 
         def create(self, path: str, mode: int, fi: Any = None) -> int:
+            flags = int(getattr(fi, "flags", 0)) if fi is not None else 0
+            if flags & os.O_EXCL:
+                if (
+                    self._known_file_stat(path) is not None
+                    or self._active_dirty_handle(path) is not None
+                ):
+                    raise FuseOSError(errno.EEXIST)
+                self._rpc("create_excl", path)
+                self._invalidate(path)
             # Buffer the newly created file in memory and upload once on flush/release
             # instead of writing an empty file + stat + read + rewrite per chunk.
             handle = _OpenFile(
-                path=path, buf=bytearray(), dirty=True, truncated=True, mode=mode
+                path=path,
+                buf=bytearray(),
+                dirty=True,
+                truncated=True,
+                append=bool(flags & os.O_APPEND),
+                mode=mode,
             )
             return self._alloc_handle(handle)
 
@@ -1002,10 +1083,21 @@ def _make_fuse_ops(
             handle = self._get_handle(fh, path)
             with handle.lock:
                 if handle.ranged:
+                    if handle.append:
+                        if handle.known_size is None:
+                            st = self._known_file_stat(handle.path)
+                            handle.known_size = int(st["st_size"]) if st else 0
+                        offset = self._handle_size(handle)
                     return self._write_ranged(handle, data, offset)
                 buf = self._load_buf(handle)
                 if buf is None:
+                    if handle.append:
+                        st = self._known_file_stat(handle.path)
+                        handle.known_size = int(st["st_size"]) if st else 0
+                        offset = self._handle_size(handle)
                     return self._write_ranged(handle, data, offset)
+                if handle.append:
+                    offset = len(buf)
                 end = offset + len(data)
                 if end > _LARGE_FILE_THRESHOLD:
                     if handle.truncated:
@@ -1114,7 +1206,7 @@ def _make_fuse_ops(
 
         def rmdir(self, path: str) -> int:
             self._rpc("rmdir", path)
-            self._invalidate(path)
+            self._invalidate(path, subtree=True)
             return 0
 
         def rename(self, old: str, new: str) -> int:
@@ -1123,9 +1215,18 @@ def _make_fuse_ops(
             if (dirty := self._active_dirty_handle(old)) is not None:
                 self._flush_handle(dirty)
                 dirty.path = new
-            self._rpc("rename", old, dst=new.lstrip("/"))
-            self._invalidate(old)
-            self._invalidate(new)
+            old_rel = old.lstrip("/")
+            new_rel = new.lstrip("/")
+            if old_rel:
+                old_prefix = f"{old_rel}/"
+                with self._cache_lock:
+                    for h in self._handles.values():
+                        h_rel = h.path.lstrip("/")
+                        if h_rel.startswith(old_prefix):
+                            h.path = f"/{new_rel}/{h_rel[len(old_prefix) :]}"
+            self._rpc("rename", old, dst=new_rel)
+            self._invalidate(old, subtree=True)
+            self._invalidate(new, subtree=True)
             return 0
 
         def _confine_symlink_target(self, link_path: str, raw_target: str) -> str:
@@ -1407,7 +1508,8 @@ class WorkspaceFuseMount:
                     nothreads=False,
                     allow_other=True,
                     nonempty=True,
-                    direct_io=True,
+                    direct_io=False,
+                    auto_cache=True,
                     entry_timeout=0,
                     attr_timeout=0,
                     negative_timeout=0,
@@ -1616,7 +1718,8 @@ def _main() -> None:
         nothreads=False,
         allow_other=True,
         nonempty=True,
-        direct_io=True,
+        direct_io=False,
+        auto_cache=True,
         entry_timeout=0,
         attr_timeout=0,
         negative_timeout=0,

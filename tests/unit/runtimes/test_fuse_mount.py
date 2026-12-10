@@ -412,3 +412,82 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
         hs_mod._build_daemon_session = orig_build  # type: ignore[assignment]
 
 
+async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(tmp_path) -> None:
+    FuseOSError = _install_fuse_stub()
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.fuse_mount import (
+        WorkspaceFSClient,
+        _AsyncLoopFSClient,
+        _make_fuse_ops,
+    )
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    try:
+        assert backend.workdir is not None
+        ws_dir = backend.workdir
+        # Create filenames containing tabs and newlines
+        tricky_tab = "has\ttab.txt"
+        tricky_nl = "has\nnewline.txt"
+        (ws_dir / tricky_tab).write_text("t")
+        (ws_dir / tricky_nl).write_text("n")
+        (ws_dir / "old_dir").mkdir()
+        (ws_dir / "old_dir" / "nested.txt").write_text("initial")
+
+        rt = backend.bind()
+        fs = WorkspaceFSClient(rt, str(ws_dir))
+        loop = asyncio.get_running_loop()
+        rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
+        ops = _make_fuse_ops(
+            rpc,  # type: ignore[arg-type]
+            ready_path=str(tmp_path / "ready"),
+            pid_path=str(tmp_path / "pid"),
+            mountpoint=str(ws_dir),
+        )
+
+        def exercise_posix() -> None:
+            # 1. NUL-delimited readdir preserves filenames with tabs and newlines intact
+            names = ops.readdir("/", 0)
+            assert tricky_tab in names
+            assert tricky_nl in names
+
+            # 2. O_CREAT | O_EXCL succeeds once and fails with EEXIST on existing file
+            fh_excl = ops.open("/lockfile", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            ops.release("/lockfile", fh_excl)
+            with pytest.raises(FuseOSError) as e_excl:
+                ops.open("/lockfile", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            assert e_excl.value.errno == errno.EEXIST
+
+            # 3. O_APPEND appends to end even if caller passes offset=0
+            fh_init = ops.create("/log.txt", 0o644)
+            ops.write("/log.txt", b"line1\n", 0, fh_init)
+            ops.release("/log.txt", fh_init)
+
+            fh_app = ops.open("/log.txt", os.O_WRONLY | os.O_APPEND)
+            ops.write("/log.txt", b"line2\n", 0, fh_app)
+            ops.release("/log.txt", fh_app)
+
+            fh_rd = ops.open("/log.txt", os.O_RDONLY)
+            assert ops.read("/log.txt", 64, 0, fh_rd) == b"line1\nline2\n"
+            ops.release("/log.txt", fh_rd)
+
+            # 4. Directory rename invalidates cached subtree paths
+            st_before = ops.getattr("/old_dir/nested.txt")
+            assert st_before["st_size"] == 7
+            assert "old_dir/nested.txt" in ops._stat_cache
+
+            ops.rename("/old_dir", "/new_dir")
+            assert "old_dir/nested.txt" not in ops._stat_cache
+            with pytest.raises(FuseOSError) as e_gone:
+                ops.getattr("/old_dir/nested.txt")
+            assert e_gone.value.errno == errno.ENOENT
+            assert ops.getattr("/new_dir/nested.txt")["st_size"] == 7
+
+        await asyncio.to_thread(exercise_posix)
+    finally:
+        await backend.stop()
+
+
