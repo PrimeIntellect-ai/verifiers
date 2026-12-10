@@ -52,12 +52,15 @@ _SESSION_DEPS = (
     "renderers>=0.2.1.dev17",
 )
 _SESSION_IMPORT_CHECK = (
-    "import aiohttp, anthropic, fuse, httpx, loguru, numpy, openai, orjson, "
-    "prime_sandboxes, pydantic, pydantic_config, renderers, tomli_w"
+    "import importlib.util as u; "
+    "assert all(u.find_spec(m) is not None for m in ("
+    "'aiohttp','anthropic','fuse','httpx','loguru','numpy','openai','orjson',"
+    "'prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w'))"
 )
 _DIRECT_LAN_CHECK = (
-    "import inspect, prime_sandboxes; "
-    "assert 'direct_lan' in inspect.signature(prime_sandboxes.AsyncSandboxClient.__init__).parameters"
+    "import importlib.util as u; s = u.find_spec('prime_sandboxes'); "
+    "assert s and s.submodule_search_locations and "
+    "'direct_lan' in open(s.submodule_search_locations[0] + '/sandbox.py', encoding='utf-8', errors='ignore').read()"
 )
 
 
@@ -99,34 +102,22 @@ def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None
     files: dict[str, bytes] = {}
     for cls in classes:
         mod_name = cls.__module__
-        if (
-            mod_name == "builtins"
-            or mod_name == "verifiers"
-            or mod_name.startswith("verifiers.")
-        ):
+        if mod_name == "builtins" or mod_name.startswith("verifiers"):
             continue
-        mod = sys.modules.get(mod_name)
-        mod_file = getattr(mod, "__file__", None)
-        if not mod_file:
+        mod_file = getattr(sys.modules.get(mod_name), "__file__", None)
+        if not mod_file or not (p := Path(mod_file).resolve()).is_file():
             continue
-        p = Path(mod_file).resolve()
-        if not p.is_file():
-            continue
-        top = mod_name.split(".")[0]
-        top_mod = sys.modules.get(top)
-        top_file = getattr(top_mod, "__file__", None)
+        top_file = getattr(sys.modules.get(mod_name.split(".")[0]), "__file__", None)
         if top_file and Path(top_file).name == "__init__.py":
             pkg_dir = Path(top_file).resolve().parent
-            for item in pkg_dir.rglob("*.py"):
-                if "__pycache__" in item.parts:
-                    continue
-                rel = item.relative_to(pkg_dir.parent).as_posix()
-                files[rel] = item.read_bytes()
+            files.update(
+                (item.relative_to(pkg_dir.parent).as_posix(), item.read_bytes())
+                for item in pkg_dir.rglob("*.py")
+                if "__pycache__" not in item.parts
+            )
         else:
             files[f"{mod_name.replace('.', '/')}.py"] = p.read_bytes()
-    if not files:
-        return None
-    return _pack_tar_gz(files)
+    return _pack_tar_gz(files) if files else None
 
 
 async def _ensure_session_runtime(
@@ -168,16 +159,17 @@ async def _ensure_session_runtime(
                 task_cls, runtime, label="harness session server"
             )
             # Ensure fusepy and prime-sandboxes>=0.5.24 are available in the isolated task venv.
+            qpy = shlex.quote(python)
             await runtime.run(
                 [
                     "sh",
                     "-c",
                     (
-                        f"{shlex.quote(python)} -c 'import fuse' 2>/dev/null || "
-                        f"uv pip install --python {shlex.quote(python)} --no-cache fusepy==3.0.1; "
+                        f"{qpy} -c \"import importlib.util as u; assert u.find_spec('fuse')\" 2>/dev/null || "
+                        f"uv pip install --python {qpy} --no-cache fusepy==3.0.1; "
                         + (
-                            f"{shlex.quote(python)} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null || "
-                            f"uv pip install --python {shlex.quote(python)} --no-cache 'prime-sandboxes>=0.5.24'"
+                            f"{qpy} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null || "
+                            f"uv pip install --python {qpy} --no-cache 'prime-sandboxes>=0.5.24'"
                             if direct_lan
                             else "true"
                         )
@@ -201,19 +193,22 @@ async def _ensure_session_runtime(
 
     # 1. Check if overlay + dependencies are already available (1 RTT when warm).
     # Also verify prime-sandboxes>=0.5.24 (`direct_lan` support) on pre-baked images.
+    q_check = shlex.quote(_SESSION_IMPORT_CHECK)
+    q_lan = shlex.quote(_DIRECT_LAN_CHECK)
+    q_venv_py = shlex.quote(venv_py)
     probe = await runtime.run(
         [
             "sh",
             "-c",
             (
-                f"if [ -f {shlex.quote(marker)} ]; then echo OVERLAY_OK; fi; "
-                f"if python3 -c {shlex.quote(_SESSION_IMPORT_CHECK)} 2>/dev/null; then "
-                f"  echo PY=python3; "
-                f"  if python3 -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null; then echo DIRECT_LAN_OK; fi; "
-                f"elif [ -x {shlex.quote(venv_py)} ] && {shlex.quote(venv_py)} -c {shlex.quote(_SESSION_IMPORT_CHECK)} 2>/dev/null; then "
-                f"  echo PY={shlex.quote(venv_py)}; "
-                f"  if {shlex.quote(venv_py)} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null; then echo DIRECT_LAN_OK; fi; "
-                f"fi"
+                f"[ -f {shlex.quote(marker)} ] && echo OVERLAY_OK; "
+                f"for py in python3 {q_venv_py}; do "
+                f'  if command -v "$py" >/dev/null 2>&1 && "$py" -c {q_check} 2>/dev/null; then '
+                '    echo "PY=$py"; '
+                f'    "$py" -c {q_lan} 2>/dev/null && echo DIRECT_LAN_OK; '
+                "    break; "
+                "  fi; "
+                "done"
             ),
         ],
         {},
@@ -226,7 +221,7 @@ async def _ensure_session_runtime(
     )
 
     if not has_overlay:
-        await _stage_overlay(runtime, overlay_dir, archive)
+        await _stage_overlay(runtime, overlay_dir, archive, check_existing=False)
 
     pythonpath = [overlay_dir]
     if extra_overlay is not None:
@@ -276,10 +271,18 @@ async def _ensure_session_runtime(
     return python_bin, {"PYTHONPATH": ":".join(pythonpath)}
 
 
-async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> None:
+async def _stage_overlay(
+    runtime: Runtime,
+    target_dir: str,
+    archive: bytes,
+    *,
+    check_existing: bool = True,
+) -> None:
     marker = f"{target_dir}/.ready"
-    check = await runtime.run(["test", "-f", marker], {})
-    if check.exit_code == 0:
+    if (
+        check_existing
+        and (await runtime.run(["test", "-f", marker], {})).exit_code == 0
+    ):
         return
     archive_path = f"/tmp/vf-ovl-{uuid.uuid4().hex[:12]}.tar.gz"
     await runtime.write(archive_path, archive)
@@ -306,32 +309,24 @@ async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> N
 # `MAX_ARG_STRLEN` (128 KiB) limits on multimodal `/prepare_users` payloads.
 _CTL_SCRIPT = r"""
 import http.client, os, socket, sys
-
-sock_path, route, payload_arg = sys.argv[1], sys.argv[2], sys.argv[3]
-if payload_arg.startswith("@"):
-    path = payload_arg[1:]
-    with open(path, "rb") as f:
-        data = f.read()
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+sock_path, route, arg = sys.argv[1], sys.argv[2], sys.argv[3]
+if arg.startswith("@"):
+    with open(arg[1:], "rb") as f: data = f.read()
+    try: os.unlink(arg[1:])
+    except OSError: pass
 else:
-    data = payload_arg.encode()
-
-class UnixHTTPConnection(http.client.HTTPConnection):
+    data = arg.encode()
+class U(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(120)
         self.sock.connect(sock_path)
-
-conn = UnixHTTPConnection("localhost")
-conn.request("POST", route, body=data, headers={"Content-Type": "application/json"})
-resp = conn.getresponse()
-body = resp.read().decode(errors="replace")
-if resp.status >= 400:
-    sys.stderr.write(f"HTTP {resp.status}: {body}\n")
-    sys.exit(1)
+c = U("localhost")
+c.request("POST", route, body=data, headers={"Content-Type": "application/json"})
+r = c.getresponse()
+body = r.read().decode(errors="replace")
+if r.status >= 400:
+    sys.stderr.write(f"HTTP {r.status}: {body}\n"); sys.exit(1)
 sys.stdout.write(body)
 """
 
@@ -463,24 +458,20 @@ class HarnessSessionHandle:
             boot["task_config"] = task.config.model_dump(mode="json")
 
         ready = f"{self.dir}/port-{uuid.uuid4().hex}"
+        q_dir = shlex.quote(self.dir)
+        q_cfg = shlex.quote(self.config_path)
         await self.runtime.run(
-            [
-                "sh",
-                "-c",
-                f"mkdir -p -m 700 -- {shlex.quote(self.dir)} && chmod 700 -- {shlex.quote(self.dir)}",
-            ],
-            {},
+            ["sh", "-c", f"mkdir -p -m 700 -- {q_dir} && chmod 700 -- {q_dir}"], {}
         )
         await self.runtime.write(self.config_path, json.dumps(boot).encode())
-        await self.runtime.run(["chmod", "600", "--", self.config_path], {})
         await self.runtime.run_background(
             [
                 "sh",
                 "-c",
                 (
-                    f"{shlex.quote(self._python)} -c "
-                    '"import sys; from verifiers.v1.interception.harness_session import main; main()" '
-                    f"--config {shlex.quote(self.config_path)} "
+                    f"chmod 600 -- {q_cfg} && "
+                    f"{shlex.quote(self._python)} -m verifiers.v1.interception.harness_session "
+                    f"--config {q_cfg} "
                     f"--ready {shlex.quote(ready)} "
                     f"--pid {shlex.quote(self.pid_path)} "
                     f'|| printf "ERR:%s\\n" "$?" > {shlex.quote(ready)}'
@@ -590,11 +581,13 @@ class HarnessSessionHandle:
             return
         with contextlib.suppress(Exception):
             await self._call("/shutdown", {})
-        pid = shlex.quote(self.pid_path)
-        directory = shlex.quote(self.dir)
         with contextlib.suppress(Exception):
             await self.runtime.run(
-                ["sh", "-c", f'kill "$(cat {pid})" 2>/dev/null; rm -rf {directory}'],
+                [
+                    "sh",
+                    "-c",
+                    f'kill "$(cat {shlex.quote(self.pid_path)})" 2>/dev/null; rm -rf {shlex.quote(self.dir)}',
+                ],
                 {},
             )
 

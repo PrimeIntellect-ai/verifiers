@@ -34,7 +34,6 @@ from pydantic_core import from_json
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.errors import RolloutError, TaskError
 from verifiers.v1.interception.server import (
     IDEMPOTENCY_KEY_HEADER,
@@ -45,6 +44,8 @@ from verifiers.v1.interception.server import (
     _handle_execution_request,
     _handle_tool_request,
     _mark_response,
+    _mediate_session_capabilities,
+    _parse_session_request,
     _read_json_object,
     _stream_execution_response,
 )
@@ -241,6 +242,7 @@ class HarnessSessionServer:
         on_workspace_reset: Callable[[], None] | None = None,
         on_direct_lan_active: Callable[[], bool] | None = None,
         control_socket_path: str | None = None,
+        workspace_fs: Any = None,
         fuse_mount: Any = None,
     ) -> None:
         self.session = session
@@ -250,6 +252,7 @@ class HarnessSessionServer:
         self._on_workspace_reset = on_workspace_reset
         self._on_direct_lan_active = on_direct_lan_active
         self.control_socket_path = control_socket_path
+        self.workspace_fs = workspace_fs
         self.fuse_mount = fuse_mount
         self.host = "127.0.0.1"
         self.port = 0
@@ -257,7 +260,9 @@ class HarnessSessionServer:
         self._runner: web.AppRunner | None = None
         self._control_runner: web.AppRunner | None = None
         self._pending_outcomes: list[dict[str, Any]] = []
-        self._state_dirty: bool = False
+        self._initial_state_json = session.state_adapter.dump_python(
+            session.trace.state, mode="json"
+        )
         self._shutdown_event = asyncio.Event()
         self._judge_token: Any = None
 
@@ -274,8 +279,6 @@ class HarnessSessionServer:
         app.router.add_post("/workspace-fs", self.handle_workspace_fs)
         app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
-        app.router.add_get("/state", self.handle_state_get)
-        app.router.add_put("/state", self.handle_state_put)
 
         with contextlib.suppress(ImportError):
             from verifiers.v1.judge import _judge_gateway_proxy
@@ -446,16 +449,7 @@ class HarnessSessionServer:
         }
 
         try:
-            if isinstance(dialect, ChatDialect) and isinstance(
-                body.get("messages"), list
-            ):
-                model_request = dialect.parse_request(body, session.last_request)
-                session.last_request = (
-                    [dict(m) if isinstance(m, dict) else m for m in body["messages"]],
-                    list(model_request.messages),
-                )
-            else:
-                model_request = dialect.parse_request(body)
+            model_request = _parse_session_request(session, dialect, body)
         except ValueError as error:
             await session.flowing.wait()
             return _error_response(dialect, str(error), status=400)
@@ -522,15 +516,8 @@ class HarnessSessionServer:
             return _error_response(dialect, f"rollout stopped: {stop_name}", status=400)
 
         # 2. Local network-policy capability mediation
-        policy = (
-            session.network_policy_source()
-            if session.network_policy_source is not None
-            else session.network_policy
-        )
-        policy_paths: list[str] = []
-        if policy.network_restricted:
-            body, caps = dialect.mediate_external_capabilities(body, policy)
-            policy_paths = list(dict.fromkeys(caps))
+        body, policy_paths = _mediate_session_capabilities(session, dialect, body)
+        if policy_paths or session.network_policy.network_restricted:
             model_request = dialect.parse_request(body)
 
         pre_mediation_request = model_request
@@ -716,7 +703,7 @@ class HarnessSessionServer:
         body = await self._read_authorized_json(request)
         if isinstance(body, web.Response):
             return body
-        fs = self.session.workspace_fs
+        fs = self.workspace_fs
         if fs is None:
             return web.json_response(
                 {"ok": False, "error": "workspace_fs unavailable"}, status=409
@@ -750,30 +737,6 @@ class HarnessSessionServer:
         if not self._authorized_bearer(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         return await _stream_execution_response(request, self.session)
-
-    async def handle_state_get(self, request: web.Request) -> web.Response:
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        return web.Response(
-            body=self.session.state_adapter.dump_json(self.session.trace.state),
-            content_type="application/json",
-            charset="utf-8",
-        )
-
-    async def handle_state_put(self, request: web.Request) -> web.Response:
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        raw = await request.read()
-        try:
-            new_state = self.session.state_adapter.validate_json(raw)
-        except Exception as err:  # noqa: BLE001
-            return web.json_response({"error": str(err)}, status=400)
-        await self.session.flowing.wait()
-        if self.session.released:
-            return web.json_response({"error": "rollout concluded"}, status=409)
-        self.session.trace.state = new_state
-        self._state_dirty = True
-        return web.json_response({"ok": True})
 
     # --- Host-to-Session control socket handlers -------------------------------
 
@@ -831,16 +794,23 @@ class HarnessSessionServer:
             }
         )
 
+    def _snapshot_state(self) -> tuple[Any, bool]:
+        state_json = self.session.state_adapter.dump_python(
+            self.session.trace.state, mode="json"
+        )
+        dirty = state_json != self._initial_state_json
+        if dirty:
+            self._initial_state_json = state_json
+        return state_json, dirty
+
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request
         session = self.session
         session.hold()
         while not session.settled.is_set():
             await session.settled.wait()
-        if session.workspace_fs is not None and hasattr(
-            session.workspace_fs, "close_reader"
-        ):
-            await session.workspace_fs.close_reader()
+        if self.workspace_fs is not None:
+            await self.workspace_fs.close_reader()
         if session.execution_bridge is not None:
             await session.execution_bridge.checkpoint()
         if session.remote_tool_handler is not None:
@@ -849,13 +819,12 @@ class HarnessSessionServer:
             await self.fuse_mount.pause()
         outcomes = list(self._pending_outcomes)
         self._pending_outcomes.clear()
+        state_json, state_dirty = self._snapshot_state()
         return web.json_response(
             {
                 "settled": True,
-                "state": session.state_adapter.dump_python(
-                    session.trace.state, mode="json"
-                ),
-                "state_dirty": self._state_dirty,
+                "state": state_json,
+                "state_dirty": state_dirty,
                 "pending_outcomes": outcomes,
             }
         )
@@ -892,12 +861,11 @@ class HarnessSessionServer:
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()
         if self._on_direct_lan_active is not None:
             info["workspace_direct_lan"] = self._on_direct_lan_active()
+        state_json, state_dirty = self._snapshot_state()
         return web.json_response(
             {
-                "state": session.state_adapter.dump_python(
-                    session.trace.state, mode="json"
-                ),
-                "state_dirty": self._state_dirty,
+                "state": state_json,
+                "state_dirty": state_dirty,
                 "info": info,
                 "stop_condition": session.trace.stop_condition,
                 "stop_info": session.trace.stop_info,
@@ -997,17 +965,13 @@ async def _build_daemon_session(
         task_data = data_cls.model_validate(boot["task_data"])
         task_cfg = cfg_cls.model_validate(boot.get("task_config") or {})
         task = task_cls(task_data, task_cfg)
-    else:
-        task_data = TaskData.model_validate(boot["task_data"])
-        task = Task(task_data)
-
-    if task_ref:
         interceptors = [
             (hook_boundary(fn, allow_trace=False), fn)
             for fn in discover_decorated(task, "intercept")
         ]
         stops = [(hook_boundary(fn, allow_trace=True), fn) for fn in task.hooks("stop")]
     else:
+        task = Task(TaskData.model_validate(boot["task_data"]))
         interceptors = []
         stops = []
 
@@ -1048,6 +1012,9 @@ async def _build_daemon_session(
     want_fuse = bool(boot.get("fuse_workspace")) and mountpoint != "/"
     from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
 
+    workspace_fs = (
+        WorkspaceFSClient(ws_runtime, mountpoint, bridge=bridge) if want_fuse else None
+    )
     session = RolloutSession(
         route=model_route,
         trace=trace,
@@ -1073,13 +1040,8 @@ async def _build_daemon_session(
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
         workspace_root=mountpoint if want_fuse else None,
-        workspace_fs=(
-            WorkspaceFSClient(ws_runtime, mountpoint, bridge=bridge)
-            if want_fuse
-            else None
-        ),
     )
-    return session, ws_backend, want_fuse
+    return session, ws_backend, workspace_fs
 
 
 async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
@@ -1090,24 +1052,22 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
     with contextlib.suppress(OSError):
         cfg_file.unlink()
     gateway = GatewayClient(boot["gateway_url"], boot["gateway_token"])
-    session, ws_backend, want_fuse = await _build_daemon_session(boot, gateway)
-
-    async def on_ws_auth(auth: dict[str, Any]) -> None:
-        await ws_backend.update_auth(auth=auth)
+    session, ws_backend, workspace_fs = await _build_daemon_session(boot, gateway)
 
     server = HarnessSessionServer(
         session,
         box_secret=str(boot["box_secret"]),
         gateway=gateway,
-        on_workspace_auth_update=on_ws_auth,
+        on_workspace_auth_update=lambda auth: ws_backend.update_auth(auth=auth),
         on_workspace_reset=ws_backend.reset_client,
         on_direct_lan_active=ws_backend.direct_lan_active,
         control_socket_path=str(boot["control_socket"]),
+        workspace_fs=workspace_fs,
     )
     await server.start()
     fuse_mount = None
     try:
-        if want_fuse and session.workspace_root:
+        if workspace_fs is not None and session.workspace_root:
             from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
             fuse_mount = WorkspaceFuseMount(
@@ -1141,6 +1101,9 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         if fuse_mount is not None:
             with contextlib.suppress(Exception):
                 await fuse_mount.unmount()
+        if workspace_fs is not None:
+            with contextlib.suppress(Exception):
+                await workspace_fs.close_reader()
         if session.remote_tool_handler is not None:
             with contextlib.suppress(Exception):
                 await session.remote_tool_handler.aclose()

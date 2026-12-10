@@ -48,7 +48,6 @@ from verifiers.v1.runtimes import (
     make_backend,
 )
 from verifiers.v1.runtimes.deployment import HarnessSpec
-from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseHandle
 from verifiers.v1.runtimes.lifecycle import Checkpointable
 from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
@@ -390,8 +389,6 @@ class Rollout:
         self._endpoint: str | None = None
         self._relay: Relay | None = None
         """The relay a harness in a remote box reaches the interception server through."""
-        self._fuse: WorkspaceFuseHandle | None = None
-        """Standalone FUSE mount daemon inside a Prime harness VM (when not using remote session)."""
         self._remote_session: HarnessSessionHandle | None = None
         """Harness-side split `InterceptionServer` daemon running inside a Prime harness VM."""
         self._remote_session_finalized = False
@@ -821,20 +818,6 @@ class Rollout:
                             harness_base = await self._relay.connect(
                                 upstream, {self._secret: model_secret}
                             )
-                        if (
-                            self._session.workspace_fs is not None
-                            and self._session.workspace_root
-                            and self._session.workspace_root != "/"
-                        ):
-                            self._fuse = WorkspaceFuseHandle(
-                                self._agent_runtime,
-                                self.trace.id,
-                                self._session.workspace_root,
-                                self._relay.fs_invalidate_path,
-                            )
-                            self._stack.push_async_callback(self._fuse.stop)
-                            async with boundary(RelayError, "mounting workspace FUSE"):
-                                await self._fuse.start(harness_base, self._secret)
                 self._endpoint = f"{harness_base}/v1"
                 services = (
                     {
@@ -1369,21 +1352,14 @@ class Rollout:
             self._session.workspace_auth_provider = lambda b=ws_backend: (
                 mint_workspace_auth(b)
             )
-            if needs_fs:
-                self._session.workspace_root = workdir
-                self._session.workspace_fs = WorkspaceFSClient(workspace, workdir)
-        elif isinstance(workspace.backend, DockerBackend) and needs_fs:
+        if needs_fs and isinstance(workspace.backend, (DockerBackend, PrimeBackend)):
             self._session.workspace_root = workdir
         bridge = self._session.execution_bridge = self.deployment.connection(workspace)
-        if self._session.workspace_fs is not None:
-            self._session.workspace_fs.bridge = bridge
-            self._session.workspace_fs._worker_state = "unprobed"
         self._components = [("execution", bridge)]
         self._agent_runtime = self.deployment._harness_runtime
         # When running the split HarnessSessionServer inside a Prime harness VM,
         # remote_tools() executes locally inside the harness VM (not on the host).
-        remote_in_vm = self._uses_remote_session(restored=restore)
-        if not remote_in_vm:
+        if not self._uses_remote_session(restored=restore):
             handler = await self.harness.remote_tools(workspace, self.task.data)
             if handler is not None:
                 self._session.remote_tool_handler = handler
@@ -1939,10 +1915,6 @@ class Rollout:
                                 quiesce_info["state"]
                             )
                     else:
-                        if self._session.workspace_fs is not None and hasattr(
-                            self._session.workspace_fs, "close_reader"
-                        ):
-                            await self._session.workspace_fs.close_reader()
                         for key, component in self._components:
                             state = await component.checkpoint()
                             if state is not None:

@@ -231,19 +231,16 @@ async def _handle_gateway_turn_inner(
     relay = streaming and not isinstance(ctx.client, TrainClientConfig)
 
     try:
-        if "prompt" in payload:
-            prompt_messages = _MESSAGES_ADAPTER.validate_python(payload["prompt"])
-            tools = _TOOLS_ADAPTER.validate_python(payload.get("tools") or [])
-        else:
-            parsed_req = dialect.parse_request(body)
-            prompt_messages = parsed_req.messages
-            tools = parsed_req.tools or []
+        parsed_req = dialect.parse_request(body)
         acp_raw = payload.get("acp")
         acp = ACPInfo.model_validate(acp_raw) if acp_raw is not None else None
-        req_rewrites_raw = payload.get("request_rewrites") or []
-        req_rewrites = _REWRITES_ADAPTER.validate_python(req_rewrites_raw)
+        req_rewrites = _REWRITES_ADAPTER.validate_python(
+            payload.get("request_rewrites") or []
+        )
     except (ValueError, ValidationError) as err:
         return web.json_response({"error": str(err)}, status=400)
+    prompt_messages = parsed_req.messages
+    tools = parsed_req.tools or []
 
     upstream_headers = {
         str(k): str(v) for k, v in (payload.get("upstream_headers") or {}).items()
@@ -323,22 +320,15 @@ async def _handle_gateway_turn_inner(
                         comp = _completion_response(call_response.raw)
                         wire_body = bytes(comp.body or b"")
                         wire_ct = comp.headers["Content-Type"]
-            except RolloutError as e:
-                error = e
-                session.error = e
-                logger.warning(
-                    "Gateway model call failed - %s: %s", type(e).__name__, clip(str(e))
-                )
-                return web.json_response(
-                    {
-                        "error": str(e),
-                        "error_type": type(e).__name__,
-                        "status_code": getattr(e, "status_code", 502),
-                    },
-                    status=getattr(e, "status_code", 502),
-                )
             except Exception as e:  # noqa: BLE001
                 error = e
+                if isinstance(e, RolloutError):
+                    session.error = e
+                status_code = (
+                    getattr(e, "status_code", 502)
+                    if isinstance(e, RolloutError)
+                    else 502
+                )
                 logger.warning(
                     "Gateway model call failed - %s: %s", type(e).__name__, clip(str(e))
                 )
@@ -346,9 +336,9 @@ async def _handle_gateway_turn_inner(
                     {
                         "error": str(e),
                         "error_type": type(e).__name__,
-                        "status_code": 502,
+                        "status_code": status_code,
                     },
-                    status=502,
+                    status=status_code,
                 )
             except BaseException as e:
                 error = e
@@ -573,19 +563,9 @@ async def handle_gateway_judge(
             return web.json_response({"error": str(error)}, status=502)
         return web.json_response({"raw": raw})
     kwargs = body.get("kwargs")
-    if isinstance(kwargs, dict):
-        # Full chat-completions kwargs forwarded from Judge.complete() in the harness VM.
-        call_kwargs = dict(kwargs)
-    else:
-        prompt = body.get("prompt")
-        if not isinstance(prompt, str) or not prompt:
-            return web.json_response(
-                {"error": "prompt or kwargs is required"}, status=400
-            )
-        call_kwargs = {
-            "model": judge_cfg.model,
-            "messages": [{"role": "user", "content": prompt}],
-        }
+    if not isinstance(kwargs, dict):
+        return web.json_response({"error": "kwargs must be an object"}, status=400)
+    call_kwargs = dict(kwargs)
     try:
         async with build_async_openai(judge_cfg) as client:
             completion = await client.chat.completions.create(**call_kwargs)

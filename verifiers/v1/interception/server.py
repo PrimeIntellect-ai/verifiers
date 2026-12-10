@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import httpx
 from aiohttp import web
@@ -147,6 +147,33 @@ def _bearer_token(request: web.Request) -> str:
     return raw_auth.removeprefix("Bearer ") if raw_auth.startswith("Bearer ") else ""
 
 
+def _mediate_session_capabilities(
+    session: RolloutSession, dialect: Dialect, body: dict
+) -> tuple[dict, list[str]]:
+    policy = (
+        session.network_policy_source()
+        if session.network_policy_source is not None
+        else session.network_policy
+    )
+    if not policy.network_restricted:
+        return body, []
+    mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
+    return mediated, list(dict.fromkeys(capabilities))
+
+
+def _parse_session_request(
+    session: RolloutSession, dialect: Dialect, body: dict
+) -> Any:
+    if isinstance(dialect, ChatDialect) and isinstance(body.get("messages"), list):
+        model_request = dialect.parse_request(body, session.last_request)
+        session.last_request = (
+            [dict(raw) if isinstance(raw, dict) else raw for raw in body["messages"]],
+            list(model_request.messages),
+        )
+        return model_request
+    return dialect.parse_request(body)
+
+
 async def _read_json_object(request: web.Request) -> dict | web.Response:
     """Read and parse a JSON object body, returning a 400 response on malformed input."""
     try:
@@ -204,10 +231,7 @@ async def _handle_tool_request(
         if on_result is not None and verdict.get("action") == "result":
             on_result()
         await session.flowing.wait()
-        headers = (
-            {"X-VF-FS-Invalidate": "1"} if verdict.get("action") == "result" else None
-        )
-        return web.json_response(verdict, headers=headers)
+        return web.json_response(verdict)
 
 
 async def _handle_execution_request(
@@ -842,7 +866,6 @@ class InterceptionServer(Interception):
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool)
-        app.router.add_post("/workspace-fs", self.handle_workspace_fs)
         app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
@@ -923,15 +946,7 @@ class InterceptionServer(Interception):
     def mediate_capabilities(
         self, session: RolloutSession, dialect: Dialect, body: dict
     ) -> tuple[dict, list[str]]:
-        policy = (
-            session.network_policy_source()
-            if session.network_policy_source is not None
-            else session.network_policy
-        )
-        if not policy.network_restricted:
-            return body, []
-        mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
-        capabilities = list(dict.fromkeys(capabilities))
+        mediated, capabilities = _mediate_session_capabilities(session, dialect, body)
         if capabilities:
             logger.warning(
                 "Removed provider content or capabilities that the network policy "
@@ -970,29 +985,6 @@ class InterceptionServer(Interception):
         return await _handle_tool_request(
             session, body, workspace_root=session.workspace_root
         )
-
-    async def handle_workspace_fs(self, request: web.Request) -> web.Response:
-        """Serve POSIX workspace FS ops for a harness-side FUSE mount."""
-        parsed = await self._read_authorized_json(request)
-        if isinstance(parsed, web.Response):
-            return parsed
-        session, body = parsed
-        if session.workspace_fs is None:
-            return web.json_response(
-                {"ok": False, "error": "workspace_fs unavailable"}, status=409
-            )
-        op = str(body.get("op", ""))
-        path = str(body.get("path", ""))
-        kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
-        try:
-            res = await session.workspace_fs.call(op, path, **kwargs)
-            return web.json_response({"ok": True, **res})
-        except OSError as exc:
-            return web.json_response(
-                {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
-            )
-        except Exception as exc:  # noqa: BLE001
-            return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Proxy registered workspace process control RPCs with the rollout bearer."""
@@ -1171,19 +1163,7 @@ class InterceptionServer(Interception):
 
         if not session.judge_only:
             try:
-                if isinstance(dialect, ChatDialect) and isinstance(
-                    body.get("messages"), list
-                ):
-                    model_request = dialect.parse_request(body, session.last_request)
-                    session.last_request = (
-                        [
-                            dict(raw) if isinstance(raw, dict) else raw
-                            for raw in body["messages"]
-                        ],
-                        list(model_request.messages),
-                    )
-                else:
-                    model_request = dialect.parse_request(body)
+                model_request = _parse_session_request(session, dialect, body)
             except ValueError as error:
                 # Like a reply, an error must not reach a box a snapshot is stopping.
                 await session.flowing.wait()
@@ -1620,10 +1600,9 @@ class InterceptionServer(Interception):
         if session is None:
             return web.json_response({"error": "unauthorized"}, status=401)
         logger.debug("Received GET /state request")
-        state = session.trace.state
         return web.Response(
             # TypeAdapter emits UTF-8 bytes directly, avoiding a JSON str copy in aiohttp.
-            body=session.state_adapter.dump_json(state),
+            body=session.state_adapter.dump_json(session.trace.state),
             content_type="application/json",
             charset="utf-8",
         )
@@ -1656,7 +1635,6 @@ class InterceptionServer(Interception):
         try:
             new_state = session.state_adapter.validate_json(raw)
         except ValidationError as e:
-            # Reject malformed, over-nested, or mismatched state before it enters the shared channel.
             logger.warning("Rejected PUT /state - %s", clip(str(e)))
             return web.json_response(
                 {"error": f"invalid state PUT for {state_cls.__name__}: {e}"},
