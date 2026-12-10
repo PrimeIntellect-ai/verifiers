@@ -6,8 +6,8 @@ import asyncio
 from functools import cache
 from pathlib import Path
 
-import orjson
 from pydantic import TypeAdapter
+from pydantic_core import from_json, to_json
 
 from verifiers.v1.delta import TRAINING_ARRAY_FIELDS
 from verifiers.v1.episode import EnvInfo, Episode
@@ -36,7 +36,9 @@ def _prepare_episode(
         episode, exclude_none=True, exclude=RECORD_EXCLUDE
     )
     if blobs_dir is not None and b"data:image/" in data:
-        data = orjson.dumps(externalize_blobs(orjson.loads(data), blobs_dir))
+        data = to_json(
+            externalize_blobs(from_json(data), blobs_dir), inf_nan_mode="null"
+        )
     for trace in episode.traces:
         if trace.state.artifacts:
             if trace.id == ".." or Path(trace.id).parts != (trace.id,):
