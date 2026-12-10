@@ -6,6 +6,7 @@ import asyncio
 from functools import cache
 from pathlib import Path
 
+import orjson
 from pydantic import TypeAdapter
 
 from verifiers.v1.delta import TRAINING_ARRAY_FIELDS
@@ -15,6 +16,7 @@ from verifiers.v1.task import DataT
 from verifiers.v1.trace import AgentConfigT, Trace
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import save_artifacts
+from verifiers.v1.utils.blobs import BLOBS_DIR, externalize_blobs
 
 TRACES_FILE = "traces.jsonl"
 type_adapter = cache(TypeAdapter)
@@ -30,6 +32,10 @@ def _prepare_episode(
     data = type_adapter(type(episode)).dump_json(
         episode, exclude_none=True, exclude=RECORD_EXCLUDE
     )
+    if b"data:image/" in data:
+        data = orjson.dumps(
+            externalize_blobs(orjson.loads(data), results_dir / BLOBS_DIR)
+        )
     for trace in episode.traces:
         if trace.state.artifacts:
             if trace.id == ".." or Path(trace.id).parts != (trace.id,):
