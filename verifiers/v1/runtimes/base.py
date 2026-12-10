@@ -112,13 +112,12 @@ class RuntimeProcess(ABC):
     async def abandon(self) -> None:
         """Release local client resources without remote signals when the VM is stopping."""
 
-    async def detach(self) -> dict[str, Any] | None:
-        """Release the host stream while leaving the remote process running, returning
-        the cursor state needed to reattach after a memory snapshot/restore."""
-        return None
+    async def detach(self) -> bool:
+        """Release the stream while leaving the remote process running for `reattach()`."""
+        return False
 
     async def reattach(self) -> None:
-        """Reconnect a detached process stream after an in-place pause/resume."""
+        """Reconnect a detached process stream after a VM pause/resume or restore."""
 
 
 async def collect_process(process: RuntimeProcess) -> ProgramResult:
@@ -373,16 +372,6 @@ class RuntimeBackend(ABC):
         booted from (`Program.job`), and return its result like `run`."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support memory snapshots"
-        )
-
-    async def attach_exec(
-        self,
-        runtime: Runtime,
-        state: dict[str, Any],
-    ) -> RuntimeProcess:
-        """Attach to an existing streaming process started before a memory snapshot."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support attaching streaming processes"
         )
 
     async def wait_snapshot(self, snapshot: Snapshot) -> int | None:

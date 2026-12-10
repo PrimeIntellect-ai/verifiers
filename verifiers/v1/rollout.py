@@ -47,7 +47,6 @@ from verifiers.v1.runtimes import (
     make_backend,
 )
 from verifiers.v1.runtimes.deployment import HarnessSpec
-from verifiers.v1.runtimes.lifecycle import Checkpointable
 from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
@@ -107,7 +106,7 @@ class LiveState(BaseModel):
     """Typed schema for `Checkpoint.session['live']`."""
 
     program: dict[str, Any]
-    harness_session: dict[str, Any] | None = None
+    harness_session: dict[str, Any]
     secret: str
     workspace_tools: dict[str, EndpointState] = Field(default_factory=dict)
     tools: dict[str, EndpointState] = Field(default_factory=dict)
@@ -394,7 +393,7 @@ class Rollout:
         self._harness_session: HarnessSession | None = None
         self._agent_runtime: Runtime | None = None
         self._workspace_runtime: Runtime | None = None
-        self._components: list[tuple[str, Checkpointable]] = []
+        self._components: list[tuple[str, Any]] = []
         self._live_state: LiveState | None = (
             LiveState.model_validate(self._restore.session["live"])
             if self._restore is not None
@@ -667,7 +666,7 @@ class Rollout:
                     # A Prime harness VM runs the split HarnessSessionServer daemon directly
                     # inside the harness box using a workspace-scoped auth token so /tool,
                     # FUSE, @intercept/@stop, and /execution never cross Prime Tunnel.
-                    if self._uses_remote_session(restored=restored):
+                    if self._uses_remote_session():
                         self._remote_session = HarnessSessionHandle(
                             self._agent_runtime,
                             self.trace.id,
@@ -1167,29 +1166,17 @@ class Rollout:
             self.deployment is not None and self.deployment.destroys_workspace_on_close
         )
 
-    def _uses_remote_session(self, *, restored: bool) -> bool:
-        """Whether this rollout runs the split `HarnessSessionServer` inside the harness VM.
-
-        Used for Prime split rollouts (where `ScopedPrimeBackend` reaches workspace
-        `sandboxd` using a per-sandbox scoped auth token). On restore, only used if the
-        checkpoint itself was taken with a `harness_session` handle.
-        """
+    def _uses_remote_session(self) -> bool:
+        """Whether this rollout runs `HarnessSessionServer` inside the harness VM."""
         from verifiers.v1.runtimes import PrimeBackend
 
-        if (
-            self._agent_runtime is None
-            or self._agent_runtime.is_local
-            or self._workspace_runtime is None
-            or not isinstance(self._workspace_runtime.backend, PrimeBackend)
-            or self._session.workspace_auth_provider is None
-        ):
-            return False
-        if restored:
-            return (
-                self._live_state is not None
-                and self._live_state.harness_session is not None
-            )
-        return True
+        return bool(
+            self._agent_runtime is not None
+            and not self._agent_runtime.is_local
+            and self._workspace_runtime is not None
+            and isinstance(self._workspace_runtime.backend, PrimeBackend)
+            and self._session.workspace_auth_provider is not None
+        )
 
     async def _reroute(self, base_url: str) -> None:
         """Move the harness's session daemon to the gateway's new URL
@@ -1250,7 +1237,7 @@ class Rollout:
         self._agent_runtime = self.deployment._harness_runtime
         # When running the split HarnessSessionServer inside a Prime harness VM,
         # remote_tools() executes locally inside the harness VM (not on the host).
-        if not self._uses_remote_session(restored=restore):
+        if not self._uses_remote_session():
             handler = await self.harness.remote_tools(workspace, self.task.data)
             if handler is not None:
                 self._session.remote_tool_handler = handler

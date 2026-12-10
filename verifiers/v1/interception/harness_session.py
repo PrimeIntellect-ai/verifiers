@@ -1039,9 +1039,7 @@ class HarnessSessionServer:
         if self.workspace_fs is not None:
             await self.workspace_fs.close_reader()
         if session.execution_bridge is not None:
-            await session.execution_bridge.checkpoint()
-        if session.remote_tool_handler is not None:
-            await session.remote_tool_handler.checkpoint()
+            await session.execution_bridge.detach_streams()
         if self.fuse_mount is not None:
             await self.fuse_mount.pause()
         outcomes = list(self._pending_outcomes)
@@ -1067,13 +1065,9 @@ class HarnessSessionServer:
             trust_env=False,
         )
         self._tool_clients.append(self._tool_client)
-        reattaches = []
         if session.execution_bridge is not None:
-            reattaches.append(session.execution_bridge.reattach())
-        if session.remote_tool_handler is not None:
-            reattaches.append(session.remote_tool_handler.reattach())
-        if reattaches:
-            await asyncio.gather(*reattaches, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                await session.execution_bridge.reattach()
         if self.fuse_mount is not None:
             await self.fuse_mount.resume()
         session.resume()
@@ -1304,7 +1298,6 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
             from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
             fuse_mount = WorkspaceFuseMount(
-                ws_runtime=None,
                 remote_root=session.workspace_root,
                 mountpoint=session.workspace_root,
                 url=f"{server.base_url.rstrip('/')}/workspace-fs",

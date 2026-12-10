@@ -35,7 +35,6 @@ from verifiers.v1.errors import (
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
-from verifiers.v1.runtimes.lifecycle import Checkpointable
 from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import (
@@ -64,13 +63,15 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
 @runtime_checkable
-class RemoteToolHandler(Checkpointable, Protocol):
-    """Host-side native tool executor for split harnesses."""
+class RemoteToolHandler(Protocol):
+    """Workspace-side native tool executor for split harnesses."""
 
     @property
     def native_tools(self) -> frozenset[str] | None: ...
 
     async def __call__(self, call: ToolCall) -> ToolMessage: ...
+
+    async def aclose(self, *, abandon: bool = False) -> None: ...
 
 
 @dataclass(frozen=True)

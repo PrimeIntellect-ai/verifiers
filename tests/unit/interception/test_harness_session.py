@@ -44,7 +44,7 @@ def test_launcher_probe_uses_find_spec_without_importing_heavy_packages() -> Non
         "for heavy in ('anthropic', 'numpy', 'openai', 'renderers'):\n"
         "    assert heavy not in sys.modules, f'{heavy} was imported'\n"
     )
-    probe = "import importlib.util as u; print(all(u.find_spec(m) is not None for m in ('aiohttp','anthropic','fuse','httpx','loguru','numpy','openai','orjson','prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w')))"
+    probe = "import importlib.util as u; print(all(u.find_spec(m) is not None for m in ('aiohttp','anthropic','fuse','httpx','loguru','numpy','openai','prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w')))"
     has_all = (
         subprocess.run(
             [sys.executable, "-c", probe],

@@ -226,8 +226,8 @@ class ScopedPrimeBackend(PrimeBackend):
 
     Runs inside the harness sandbox to drive the workspace VM's built-in `sandboxd`
     (process execution, streaming stdio, file read/write) without org credentials or a
-    custom workspace daemon. Inherits `run`, `exec`, `attach_exec`, `run_background`,
-    `read`, and `write` directly from `PrimeBackend`; lifecycle stays on the host.
+    custom workspace daemon. Inherits `run`, `exec`, `run_background`, `read`, and
+    `write` directly from `PrimeBackend`; lifecycle stays on the host.
     """
 
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = False

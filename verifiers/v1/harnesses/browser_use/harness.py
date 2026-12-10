@@ -28,15 +28,6 @@ class _BrowserRemoteTools:
     env: dict[str, str]
     native_tools: frozenset[str] = frozenset({"browser"})
 
-    async def checkpoint(self) -> dict | None:
-        return None
-
-    async def reattach(self) -> None:
-        return None
-
-    async def restore(self, state: dict) -> None:
-        return None
-
     async def aclose(self, *, abandon: bool = False) -> None:
         return None
 

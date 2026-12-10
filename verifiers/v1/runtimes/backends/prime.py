@@ -247,30 +247,14 @@ class PrimeProcess(RuntimeProcess):
     in-place pause/resume or cross-process `restore_memory=True`.
     """
 
-    def __init__(
-        self,
-        process: Any,
-        backend: PrimeBackend,
-        *,
-        session_uuid: str | None = None,
-        after_sequence: int = 0,
-        pending_stdout: list[bytes] = (),
-        pending_stderr: list[bytes] = (),
-        exit_code: int | None = None,
-    ) -> None:
+    def __init__(self, process: Any, backend: PrimeBackend) -> None:
         self._process = process
         self._backend = backend
-        self.session_uuid: str | None = session_uuid or getattr(
-            process, "session_uuid", None
-        )
-        self._after_sequence = after_sequence
+        self.session_uuid: str | None = getattr(process, "session_uuid", None)
+        self._after_sequence = 0
         self._stdout_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
         self._stderr_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
-        for chunk in pending_stdout:
-            self._stdout_q.put_nowait(chunk)
-        for chunk in pending_stderr:
-            self._stderr_q.put_nowait(chunk)
-        self._exit_code: int | None = exit_code
+        self._exit_code: int | None = None
         self._exit_future: asyncio.Future[int] = (
             asyncio.get_running_loop().create_future()
         )
@@ -280,9 +264,7 @@ class PrimeProcess(RuntimeProcess):
         self._detached = False
         self._closed = False
         self._pump_tasks: list[asyncio.Task[None]] = []
-        if exit_code is not None:
-            self._finish(code=exit_code)
-        elif process is not None:
+        if process is not None:
             self._start_pumps()
 
     @property
@@ -383,25 +365,16 @@ class PrimeProcess(RuntimeProcess):
                 raise item
             yield item
 
-    @staticmethod
-    def _drain_queue(queue: asyncio.Queue[bytes | BaseException | None]) -> list[bytes]:
-        items: list[bytes] = []
-        while not queue.empty():
-            item = queue.get_nowait()
-            if isinstance(item, bytes):
-                items.append(item)
-        return items
-
-    async def detach(self) -> dict[str, Any] | None:
+    async def detach(self) -> bool:
         if self.session_uuid is None:
-            return None
+            return False
         self._detached = True
         await self._stop_pumps()
         proc = self._process
         if proc is not None:
             # Stop the SDK pump FIRST (`proc.detach()`) so `_output_sequence` and
             # `proc.stdout._queue`/`stderr._queue` are completely quiescent before we
-            # snapshot them — zero chunks lost or raced between drain and cancel.
+            # drain unread chunks into our local queues — zero chunks lost or raced.
             with contextlib.suppress(Exception):
                 await run_shielded(proc.detach())
             for src, dst in (
@@ -415,24 +388,7 @@ class PrimeProcess(RuntimeProcess):
             seq = getattr(proc, "_output_sequence", self._after_sequence)
             self._after_sequence = max(self._after_sequence, seq)
             self._process = None
-        pending_stdout = self._drain_queue(self._stdout_q)
-        pending_stderr = self._drain_queue(self._stderr_q)
-        # Re-seed local queues so an in-place reattach keeps every unread chunk
-        # (and EOF sentinel if the process had already exited).
-        for chunk in pending_stdout:
-            self._stdout_q.put_nowait(chunk)
-        for chunk in pending_stderr:
-            self._stderr_q.put_nowait(chunk)
-        if self._exit_code is not None:
-            self._stdout_q.put_nowait(None)
-            self._stderr_q.put_nowait(None)
-        return {
-            "session_uuid": self.session_uuid,
-            "after_sequence": self._after_sequence,
-            "pending_stdout": pending_stdout,
-            "pending_stderr": pending_stderr,
-            "exit_code": self._exit_code,
-        }
+        return True
 
     async def reattach(self) -> None:
         if not self._detached or self._closed or self._exit_code is not None:
@@ -1484,38 +1440,6 @@ class PrimeBackend(RuntimeBackend):
         except Exception as e:
             raise SandboxError(f"prime streaming process failed to start: {e}") from e
         return PrimeProcess(process, self)
-
-    async def attach_exec(
-        self,
-        runtime: Runtime,
-        state: dict[str, Any],
-    ) -> RuntimeProcess:
-        del runtime
-        assert self.info.id is not None
-        session_uuid = state["session_uuid"]
-        after_sequence = int(state.get("after_sequence", 0))
-        exit_code = state.get("exit_code")
-        proc = None
-        if exit_code is None:
-            await self._awake.wait()
-            try:
-                proc = await _attach_process_at(
-                    self._client,
-                    self.info.id,
-                    session_uuid,
-                    after_sequence=after_sequence,
-                )
-            except Exception as e:
-                raise SandboxError(f"prime streaming attach failed: {e}") from e
-        return PrimeProcess(
-            proc,
-            self,
-            session_uuid=session_uuid,
-            after_sequence=after_sequence,
-            pending_stdout=list(state.get("pending_stdout") or ()),
-            pending_stderr=list(state.get("pending_stderr") or ()),
-            exit_code=int(exit_code) if exit_code is not None else None,
-        )
 
     async def expose(self, port: int) -> str:
         """Publish `port` through a LAN network whose `internet` rule exposes it on this

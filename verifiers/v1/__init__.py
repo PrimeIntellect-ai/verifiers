@@ -127,7 +127,6 @@ if TYPE_CHECKING:
         HarnessSpec,
         ServicesSpec,
     )
-    from verifiers.v1.runtimes.lifecycle import Checkpointable
     from verifiers.v1.semantic import (
         ACP_SEMANTIC_EDGES_METADATA_KEY,
         ACPInfo,
@@ -243,7 +242,6 @@ _NAME_TO_MODULE = {
     "BindMount": "verifiers.v1.configs.runtime",
     "Branch": "verifiers.v1.trace",
     "Checkpoint": "verifiers.v1.trace",
-    "Checkpointable": "verifiers.v1.runtimes.lifecycle",
     "Client": "verifiers.v1.clients",
     "ClientConfig": "verifiers.v1.configs.client",
     "ComposeSpec": "verifiers.v1.runtimes.compose",
@@ -618,7 +616,6 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "Interaction",
     "Segment",
     # deployment and scoring
-    "Checkpointable",
     "ComposeSpec",
     "Deployment",
     "DeploymentConfig",

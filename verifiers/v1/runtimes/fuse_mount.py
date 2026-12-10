@@ -1426,7 +1426,6 @@ class WorkspaceFuseMount:
 
     def __init__(
         self,
-        ws_runtime: Runtime | None = None,
         *,
         remote_root: str = "/app",
         mountpoint: str | None = None,
@@ -1435,7 +1434,6 @@ class WorkspaceFuseMount:
         secret: str = "",
         max_memory_bytes: int = _FUSE_SUBPROCESS_MEMORY_BYTES,
     ) -> None:
-        del ws_runtime
         self.remote_root = posixpath.normpath(remote_root or "/app")
         self.mountpoint = posixpath.normpath(mountpoint or self.remote_root)
         self.cache_ttl = cache_ttl

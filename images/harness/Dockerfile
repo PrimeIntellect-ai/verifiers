@@ -24,7 +24,6 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "pydantic>=2.12.3" \
       "prime-pydantic-config[toml]>=0.4.3" \
       "prime-sandboxes>=0.5.24" \
-      "orjson>=3.10.0" \
       "loguru>=0.7.0" \
       "tomli-w>=1.0.0" \
       "numpy>=2.1.0" \

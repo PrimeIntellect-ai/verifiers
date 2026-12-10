@@ -290,15 +290,6 @@ class WorkspaceShellTools:
         if not self.native_tools:
             self.native_tools = _SHELL_TOOLS[self.harness]
 
-    async def checkpoint(self) -> dict[str, Any] | None:
-        return {"cwd": self._cwd} if self._cwd else None
-
-    async def reattach(self) -> None:
-        return None
-
-    async def restore(self, state: dict[str, Any]) -> None:
-        self._cwd = str(state.get("cwd") or "")
-
     async def aclose(self, *, abandon: bool = False) -> None:
         if abandon:
             return

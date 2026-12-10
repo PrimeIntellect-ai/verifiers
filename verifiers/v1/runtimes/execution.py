@@ -371,54 +371,19 @@ class ExecutionConnection:
             if done:
                 return
 
-    async def checkpoint(self) -> dict[str, Any]:
-        """Detach every live worker stream and serialize state for `Checkpoint.session`."""
+    async def detach_streams(self) -> None:
+        """Detach every live worker stream before a VM memory snapshot."""
         while self._active_mutations:
             await asyncio.gather(*list(self._active_mutations), return_exceptions=True)
-        workers: dict[str, Any] = {}
-        for process_id, worker in self.workers.items():
+        for worker in self.workers.values():
             await self._stop_worker_pumps(worker)
-            proc_state = await worker.process.detach()
-            if proc_state is None:
+            if not await worker.process.detach():
                 raise SandboxError(
                     f"worker {worker.name!r} does not support stream detach"
                 )
-            workers[process_id] = {
-                "name": worker.name,
-                "eof": sorted(s for s, b in worker.streams.items() if b.eof),
-                "stream_seq": {s: b.seq for s, b in worker.streams.items()},
-                "stream_buf": {
-                    s: [(seq, chunk) for seq, chunk in b.chunks]
-                    for s, b in worker.streams.items()
-                },
-                "process": proc_state,
-            }
-        now = time.monotonic()
-        recent_receipts: dict[str, dict[str, Any]] = {}
-        for req_id, rec in self.receipts.items():
-            if rec.result is None or rec.completed_at is None:
-                continue
-            if not rec.sent or now - rec.completed_at <= _RECEIPT_CHECKPOINT_WINDOW:
-                recent_receipts[req_id] = {
-                    "fingerprint": rec.fingerprint,
-                    "result": rec.result,
-                }
-        return {
-            "commands": {
-                name: [list(argv), dict(env)]
-                for name, (argv, env) in self.commands.items()
-            },
-            "stdio_marker": dict(self._stdio_marker) if self._stdio_marker else None,
-            "worker_group": [
-                {"marker": marker, "keep_detached": keep_detached}
-                for _, marker, keep_detached in self._workers._listeners
-            ],
-            "workers": workers,
-            "receipts": recent_receipts,
-        }
 
     async def reattach(self) -> None:
-        """Reattach every detached worker stream after an in-place pause/resume."""
+        """Reattach every detached worker stream after a VM pause/resume or restore."""
         if not self.workers:
             return
         workers = list(self.workers.values())
@@ -437,57 +402,6 @@ class ExecutionConnection:
                     self._ensure_stream_pump(worker, stream)
         if first_error is not None:
             raise first_error
-
-    async def restore(self, data: dict[str, Any]) -> None:
-        """Rebuild worker handles, commands, receipts, and cleanup markers from a checkpoint."""
-        self.commands = {
-            name: (list(pair[0]), dict(pair[1]))
-            for name, pair in (data.get("commands") or {}).items()
-        }
-        marker = data.get("stdio_marker")
-        self._stdio_marker = dict(marker) if isinstance(marker, dict) else None
-        self._workers._listeners = [
-            (self.runtime, entry["marker"], bool(entry.get("keep_detached", False)))
-            for entry in (data.get("worker_group") or ())
-        ]
-        now = time.monotonic()
-        for req_id, entry in (data.get("receipts") or {}).items():
-            fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
-            result = entry["result"]
-            fut.set_result(result)
-            self.receipts[req_id] = _Receipt(
-                fingerprint=bytes(entry["fingerprint"]),
-                task=fut,
-                completed_at=now,
-                result=result,
-                sent=False,
-            )
-        workers_data = data.get("workers") or {}
-        if workers_data:
-
-            async def attach_one(pid: str, info: dict[str, Any]) -> None:
-                proc = await self.runtime.attach_exec(info["process"])
-                eof_set = set(info.get("eof") or ())
-                raw_seq = info.get("stream_seq") or {}
-                raw_buf = info.get("stream_buf") or {}
-                streams = {}
-                for s in ("stdout", "stderr"):
-                    chunks = [(int(seq), bytes(c)) for seq, c in raw_buf.get(s, ())]
-                    streams[s] = _StreamBuffer(
-                        seq=int(raw_seq.get(s, 0)),
-                        chunks=chunks,
-                        total_bytes=sum(len(c) for _, c in chunks),
-                        eof=s in eof_set,
-                    )
-                self.workers[pid] = _Worker(
-                    name=info["name"],
-                    process=proc,
-                    streams=streams,
-                )
-
-            await asyncio.gather(
-                *(attach_one(pid, info) for pid, info in workers_data.items())
-            )
 
     async def handle(self, body: dict) -> dict:
         if self.closed:

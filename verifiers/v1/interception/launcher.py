@@ -46,7 +46,6 @@ _SESSION_DEPS = (
     "pydantic>=2.12.3",
     "prime-pydantic-config[toml]>=0.4.3",
     "prime-sandboxes>=0.5.24",
-    "orjson>=3.10.0",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
     "numpy>=2.1.0",
@@ -56,7 +55,7 @@ _SESSION_DEPS = (
 _SESSION_IMPORT_CHECK = (
     "import importlib.util as u; "
     "assert all(u.find_spec(m) is not None for m in ("
-    "'aiohttp','anthropic','fuse','httpx','loguru','numpy','openai','orjson',"
+    "'aiohttp','anthropic','fuse','httpx','loguru','numpy','openai',"
     "'prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w'))"
 )
 _DIRECT_LAN_CHECK = (
