@@ -75,6 +75,9 @@ def _has_symlink(blobs_dir: Path, shard: Path, target: Path) -> bool:
     return blobs_dir.is_symlink() or shard.is_symlink() or target.is_symlink()
 
 
+_ASCII_WHITESPACE = str.maketrans("", "", " \t\r\n")
+
+
 def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     """Return `(raw_bytes, mime, ext)` for a valid raster `data:image/...;base64,...` URI, else None."""
     if not uri.startswith(DATA_IMAGE_PREFIX):
@@ -86,8 +89,9 @@ def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     ext = _MIME_TO_EXT.get(mime)
     if ext is None:
         return None
+    payload = match.group(2).translate(_ASCII_WHITESPACE)
     try:
-        raw = base64.b64decode(match.group(2), validate=False)
+        raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         return None
     if not raw:
