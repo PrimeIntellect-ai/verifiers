@@ -46,6 +46,14 @@ _RANGE_CACHE_CHUNKS = 4
 """Per-handle LRU chunk count (4 MiB max read cache per open large file)."""
 _WRITE_FLUSH_BYTES = 2 * 1024 * 1024
 """Flush contiguous dirty range writes on large files once buffered bytes reach 2 MiB."""
+_MAX_STAT_CACHE_ENTRIES = 8192
+"""Maximum cached stat entries before LRU eviction."""
+_MAX_DIR_CACHE_ENTRIES = 512
+"""Maximum cached directory listings before LRU eviction."""
+_MAX_TOTAL_BUFFERED_BYTES = 64 * 1024 * 1024
+"""Maximum aggregate in-memory file buffer across open FUSE handles before promoting to ranged I/O."""
+_FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
+"""Virtual/resident address-space ceiling for the isolated FUSE daemon subprocess."""
 _STAT_FMT = "%f %s %h %u %g %X %Y %Z"
 _ROOT_SYNTHETIC_ST = {
     "st_mode": stat_mod.S_IFDIR | 0o755,
@@ -212,10 +220,23 @@ class WorkspaceFSClient:
             ]
             return {"entries": entries}
         if op == "read_all":
-            data = await self.runtime.read(full)
+            max_b = int(kwargs.get("max_bytes", _LARGE_FILE_THRESHOLD))
+            try:
+                data = await self.runtime.read(full, max_bytes=max_b)
+            except Exception as exc:
+                if "byte limit" in str(exc).lower():
+                    raise OSError(errno.EFBIG, str(exc)) from exc
+                raise
             return {"data": base64.b64encode(data).decode("ascii")}
         if op == "read_bytes":
-            return {"raw": await self.runtime.read(full)}
+            max_b = int(kwargs.get("max_bytes", _LARGE_FILE_THRESHOLD))
+            try:
+                raw = await self.runtime.read(full, max_bytes=max_b)
+            except Exception as exc:
+                if "byte limit" in str(exc).lower():
+                    raise OSError(errno.EFBIG, str(exc)) from exc
+                raise
+            return {"raw": raw}
         if op == "read_range":
             off = int(kwargs.get("offset", 0))
             size = int(kwargs.get("size", _RANGE_CHUNK_SIZE))
@@ -391,10 +412,30 @@ def _make_fuse_ops(
             self.cache_ttl = cache_ttl
             self._seen_invalidate_ns = 0
             self._cache_lock = threading.Lock()
-            self._stat_cache: dict[str, _CacheEntry] = {}
-            self._dir_cache: dict[str, _CacheEntry] = {}
+            self._stat_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+            self._dir_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
             self._next_fh = 1
             self._handles: dict[int, _OpenFile] = {}
+
+        def _put_stat_locked(self, rel: str, entry: _CacheEntry) -> None:
+            self._stat_cache[rel] = entry
+            self._stat_cache.move_to_end(rel)
+            while len(self._stat_cache) > _MAX_STAT_CACHE_ENTRIES:
+                self._stat_cache.popitem(last=False)
+
+        def _put_dir_locked(self, rel: str, entry: _CacheEntry) -> None:
+            self._dir_cache[rel] = entry
+            self._dir_cache.move_to_end(rel)
+            while len(self._dir_cache) > _MAX_DIR_CACHE_ENTRIES:
+                self._dir_cache.popitem(last=False)
+
+        def _total_buffered_bytes(self) -> int:
+            with self._cache_lock:
+                return sum(
+                    len(h.buf)
+                    for h in self._handles.values()
+                    if h.buf is not None
+                )
 
         def init(self, path: str) -> None:
             Path(self.pid_path).write_text(str(os.getpid()))
@@ -554,18 +595,34 @@ def _make_fuse_ops(
                 self._flush_dirty_range(handle)
             return len(data)
 
-        def _load_buf(self, handle: _OpenFile) -> bytearray:
+        def _load_buf(self, handle: _OpenFile) -> bytearray | None:
             if handle.buf is not None:
                 return handle.buf
             if handle.truncated:
                 handle.buf = bytearray()
                 return handle.buf
-            if getattr(self.rpc, "RAW_BYTES", False):
-                resp = self._rpc("read_bytes", handle.path)
-                handle.buf = bytearray(resp["raw"])
-            else:
-                resp = self._rpc("read_all", handle.path)
-                handle.buf = bytearray(base64.b64decode(resp["data"]))
+            if self._total_buffered_bytes() >= _MAX_TOTAL_BUFFERED_BYTES:
+                handle.ranged = True
+                handle.known_size = None
+                return None
+            try:
+                if getattr(self.rpc, "RAW_BYTES", False):
+                    resp = self._rpc(
+                        "read_bytes", handle.path, max_bytes=_LARGE_FILE_THRESHOLD
+                    )
+                    handle.buf = bytearray(resp["raw"])
+                else:
+                    resp = self._rpc(
+                        "read_all", handle.path, max_bytes=_LARGE_FILE_THRESHOLD
+                    )
+                    handle.buf = bytearray(base64.b64decode(resp["data"]))
+            except FuseOSError as exc:
+                if exc.errno == errno.EFBIG:
+                    # File grew past 2 MiB since stat cache; fall back to ranged I/O.
+                    handle.ranged = True
+                    handle.known_size = None
+                    return None
+                raise
             return handle.buf
 
         def _update_stat_after_write(self, handle: _OpenFile, size: int) -> None:
@@ -584,8 +641,8 @@ def _make_fuse_ops(
                 "st_ctime": int(now),
             }
             with self._cache_lock:
-                self._stat_cache[rel] = _CacheEntry(
-                    st, time.monotonic() + self.cache_ttl
+                self._put_stat_locked(
+                    rel, _CacheEntry(st, time.monotonic() + self.cache_ttl)
                 )
                 self._dir_cache.pop(parent, None)
 
@@ -689,10 +746,12 @@ def _make_fuse_ops(
             except FuseOSError as exc:
                 if exc.errno == errno.ENOENT:
                     with self._cache_lock:
-                        self._stat_cache[rel] = _CacheEntry(None, now + self.cache_ttl)
+                        self._put_stat_locked(
+                            rel, _CacheEntry(None, now + self.cache_ttl)
+                        )
                 raise
             with self._cache_lock:
-                self._stat_cache[rel] = _CacheEntry(st, now + self.cache_ttl)
+                self._put_stat_locked(rel, _CacheEntry(st, now + self.cache_ttl))
             return st
 
         def _cached_readdir(self, path: str) -> list[dict[str, Any]]:
@@ -705,11 +764,12 @@ def _make_fuse_ops(
                 return cached.value
             entries = self._rpc("readdir", rel)["entries"]
             with self._cache_lock:
-                self._dir_cache[rel] = _CacheEntry(entries, now + self.cache_ttl)
+                self._put_dir_locked(rel, _CacheEntry(entries, now + self.cache_ttl))
                 for item in entries:
                     child = f"{rel}/{item['name']}" if rel else item["name"]
-                    self._stat_cache[child] = _CacheEntry(
-                        _to_fuse_stat(item["st"]), now + self.cache_ttl
+                    self._put_stat_locked(
+                        child,
+                        _CacheEntry(_to_fuse_stat(item["st"]), now + self.cache_ttl),
                     )
             return entries
 
@@ -759,13 +819,28 @@ def _make_fuse_ops(
 
         def open(self, path: str, flags: int) -> int:
             st = self._known_file_stat(path)
+            if st is not None:
+                fmode = int(st["st_mode"])
+                if stat_mod.S_ISDIR(fmode):
+                    raise FuseOSError(errno.EISDIR)
+                if not stat_mod.S_ISREG(fmode) and not stat_mod.S_ISLNK(fmode):
+                    # Reject FIFOs, sockets, and device nodes so reads/writes cannot hang.
+                    raise FuseOSError(errno.EINVAL)
             mode = (int(st["st_mode"]) & 0o7777) if st is not None else 0o644
-            size = int(st["st_size"]) if st is not None else None
+            size = (
+                int(st["st_size"])
+                if st is not None and stat_mod.S_ISREG(int(st["st_mode"]))
+                else None
+            )
             if flags & os.O_TRUNC:
                 handle = _OpenFile(
                     path=path, buf=bytearray(), dirty=True, truncated=True, mode=mode
                 )
-            elif size is not None and size > _LARGE_FILE_THRESHOLD:
+            elif (
+                size is None
+                or size > _LARGE_FILE_THRESHOLD
+                or self._total_buffered_bytes() >= _MAX_TOTAL_BUFFERED_BYTES
+            ):
                 handle = _OpenFile(path=path, ranged=True, known_size=size, mode=mode)
             else:
                 handle = _OpenFile(path=path, known_size=size, mode=mode)
@@ -785,6 +860,8 @@ def _make_fuse_ops(
                 if handle.ranged:
                     return self._read_ranged(handle, offset, size)
                 buf = self._load_buf(handle)
+                if buf is None:
+                    return self._read_ranged(handle, offset, size)
                 return bytes(buf[offset : offset + size])
 
         def write(self, path: str, data: bytes, offset: int, fh: int) -> int:
@@ -793,6 +870,8 @@ def _make_fuse_ops(
                 if handle.ranged:
                     return self._write_ranged(handle, data, offset)
                 buf = self._load_buf(handle)
+                if buf is None:
+                    return self._write_ranged(handle, data, offset)
                 end = offset + len(data)
                 if end > _LARGE_FILE_THRESHOLD:
                     if handle.truncated:
@@ -838,14 +917,15 @@ def _make_fuse_ops(
                 with target.lock:
                     if not target.ranged:
                         buf = self._load_buf(target)
-                        if length <= _LARGE_FILE_THRESHOLD:
+                        if buf is not None and length <= _LARGE_FILE_THRESHOLD:
                             if length < len(buf):
                                 del buf[length:]
                             elif length > len(buf):
                                 buf.extend(b"\x00" * (length - len(buf)))
                             target.dirty = True
                             return 0
-                        self._promote_to_ranged(target)
+                        if buf is not None:
+                            self._promote_to_ranged(target)
                     self._flush_dirty_range(target)
                     self._rpc("truncate", path, size=length)
                     target.known_size = length
@@ -995,43 +1075,74 @@ class _AsyncLoopFSClient:
 
 
 class WorkspaceFuseMount:
-    """In-process `fusepy` mount owned by `HarnessSessionServer` inside the Harness VM.
+    """Isolated subprocess `fusepy` mount managed by `HarnessSessionServer` inside the Harness VM.
 
-    Talks directly to `ScopedPrimeBackend` on `HarnessSessionServer`'s event loop
-    (Harness VM → Workspace `sandboxd` directly, 0 Evaluator Host hops).
+    Runs the FUSE daemon in a dedicated child process (with an address-space ceiling)
+    talking over loopback HTTP to `HarnessSessionServer`'s `/workspace-fs` endpoint
+    (Harness VM → Workspace `sandboxd` directly, 0 Evaluator Host hops), so a FUSE
+    stall or OOM never brings down `HarnessSessionServer`.
     """
 
     def __init__(
         self,
-        runtime: Runtime,
+        ws_runtime: Runtime | None = None,
         *,
         remote_root: str = "/app",
         mountpoint: str | None = None,
         cache_ttl: float = _DEFAULT_CACHE_TTL,
+        url: str = "",
+        secret: str = "",
+        max_memory_bytes: int = _FUSE_SUBPROCESS_MEMORY_BYTES,
     ) -> None:
-        self.runtime = runtime
+        self.runtime = ws_runtime
         self.remote_root = posixpath.normpath(remote_root or "/app")
         self.mountpoint = posixpath.normpath(mountpoint or self.remote_root)
         self.cache_ttl = cache_ttl
+        self.url = url
+        self.secret = secret
+        self.max_memory_bytes = max_memory_bytes
         self._ops: Any = None
         self._rpc: _AsyncLoopFSClient | None = None
         self._thread: threading.Thread | None = None
+        self._proc: Any = None
+        self._tmp_dir: str | None = None
+        self._invalidate_path: str | None = None
         self._ready = threading.Event()
         self._error: BaseException | None = None
         self._mounted = False
+        self._stats_lock = threading.Lock()
+        self._calls: int = 0
+        self._total_s: float = 0.0
+        self._ops_count: dict[str, int] = {}
+
+    def record_op(self, op: str, dt: float) -> None:
+        with self._stats_lock:
+            self._calls += 1
+            self._total_s += dt
+            self._ops_count[op] = self._ops_count.get(op, 0) + 1
 
     def snapshot_stats(self) -> dict[str, Any]:
-        return self._rpc.snapshot_stats() if self._rpc is not None else {}
+        if self._rpc is not None:
+            return self._rpc.snapshot_stats()
+        with self._stats_lock:
+            return {
+                "calls": self._calls,
+                "total_s": round(self._total_s, 3),
+                "ops": dict(self._ops_count),
+            }
 
     def invalidate_cache(self) -> None:
         if self._ops is not None:
             self._ops.invalidate_cache()
+        if self._invalidate_path:
+            with contextlib.suppress(OSError):
+                Path(self._invalidate_path).write_text(f"{time.time_ns()}\n")
 
     async def mount(self) -> None:
         import asyncio
+        import shutil
+        import sys
         import tempfile
-
-        from fuse import FUSE
 
         if self._mounted:
             return
@@ -1041,13 +1152,72 @@ class WorkspaceFuseMount:
                 os.chdir("/")
         os.makedirs(self.mountpoint, exist_ok=True)
 
+        tmp_dir = self._tmp_dir = tempfile.mkdtemp(prefix="vf-fuse-subproc-")
+        ready_path = f"{tmp_dir}/ready"
+        pid_path = f"{tmp_dir}/pid"
+        invalidate_path = self._invalidate_path = f"{tmp_dir}/invalidate"
+
+        if self.url:
+            script_path = str(Path(__file__).resolve())
+            cmd = [
+                sys.executable,
+                "-I",
+                script_path,
+                "--mountpoint",
+                self.mountpoint,
+                "--url",
+                self.url,
+                "--invalidate",
+                invalidate_path,
+                "--ready",
+                ready_path,
+                "--pid",
+                pid_path,
+                "--max-memory-bytes",
+                str(self.max_memory_bytes),
+            ]
+            env = {**os.environ, "VF_FUSE_SECRET": self.secret}
+            log_fd = os.open(
+                f"{tmp_dir}/fuse.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+            )
+            try:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=log_fd,
+                    stderr=log_fd,
+                    env=env,
+                    cwd="/",
+                    start_new_session=True,
+                )
+            finally:
+                os.close(log_fd)
+            deadline = time.monotonic() + FUSE_START_SECONDS
+            while True:
+                if Path(ready_path).exists():
+                    status = Path(ready_path).read_text().strip()
+                    if status == "OK":
+                        self._mounted = True
+                        return
+                    break
+                if self._proc.returncode is not None or time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0.05)
+            log_tail = ""
+            with contextlib.suppress(OSError):
+                log_tail = Path(f"{tmp_dir}/fuse.log").read_text(errors="replace")[-800:]
+            await self.unmount()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError(
+                f"subprocess workspace FUSE mount at {self.mountpoint} failed: {log_tail.strip() or 'timeout'}"
+            )
+
+        from fuse import FUSE
+
+        assert self.runtime is not None
         loop = asyncio.get_running_loop()
         rpc = self._rpc = _AsyncLoopFSClient(
             WorkspaceFSClient(self.runtime, self.remote_root), loop
         )
-        tmp_dir = tempfile.mkdtemp(prefix="vf-fuse-inproc-")
-        ready_path = f"{tmp_dir}/ready"
-        pid_path = f"{tmp_dir}/pid"
         ops = _make_fuse_ops(
             rpc,  # type: ignore[arg-type]
             ready_path=ready_path,
@@ -1113,25 +1283,40 @@ class WorkspaceFuseMount:
 
     async def unmount(self) -> None:
         import asyncio
+        import shutil
 
-        if not self._mounted:
-            return
+        was_mounted = self._mounted
         self._mounted = False
         self.invalidate_cache()
-        for cmd in (
-            ["fusermount3", "-uz", self.mountpoint],
-            ["fusermount", "-uz", self.mountpoint],
-            ["umount", "-l", self.mountpoint],
-        ):
-            with contextlib.suppress(OSError, TimeoutError):
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                rc = await asyncio.wait_for(proc.wait(), timeout=5)
-                if rc == 0:
-                    break
+        if was_mounted:
+            for cmd in (
+                ["fusermount3", "-uz", self.mountpoint],
+                ["fusermount", "-uz", self.mountpoint],
+                ["umount", "-l", self.mountpoint],
+            ):
+                with contextlib.suppress(OSError, TimeoutError):
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    rc = await asyncio.wait_for(proc.wait(), timeout=5)
+                    if rc == 0:
+                        break
+        if self._proc is not None and self._proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=3)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._proc.wait(), timeout=2)
+        self._proc = None
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
 
 
 # ---------------------------------------------------------------------------
@@ -1178,6 +1363,7 @@ class WorkspaceFuseHandle:
                     f"--url {shlex.quote(relay_url.rstrip('/') + '/workspace-fs')} "
                     f"--invalidate {shlex.quote(self.invalidate_file)} "
                     f"--ready {shlex.quote(ready)} --pid {shlex.quote(self.pid_path)} "
+                    f"--max-memory-bytes {_FUSE_SUBPROCESS_MEMORY_BYTES} "
                     f'|| printf "ERR:%s\\n" "$?" > {shlex.quote(ready)}'
                 ),
             ],
@@ -1227,7 +1413,22 @@ def _main() -> None:
     parser.add_argument("--invalidate", default="")
     parser.add_argument("--ready", required=True)
     parser.add_argument("--pid", required=True)
+    parser.add_argument(
+        "--max-memory-bytes", type=int, default=_FUSE_SUBPROCESS_MEMORY_BYTES
+    )
     args = parser.parse_args()
+
+    if args.max_memory_bytes > 0:
+        with contextlib.suppress(Exception):
+            import resource
+
+            _soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+            cap = (
+                args.max_memory_bytes
+                if hard == resource.RLIM_INFINITY
+                else min(args.max_memory_bytes, hard)
+            )
+            resource.setrlimit(resource.RLIMIT_DATA, (cap, hard))
 
     mountpoint = posixpath.normpath(args.mountpoint)
     # Keep our own cwd outside the mountpoint to avoid self-deadlock on FUSE_INIT.

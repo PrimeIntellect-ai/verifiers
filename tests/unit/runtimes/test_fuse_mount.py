@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import os
+import sys
+import types
+from typing import Any
+
 import pytest
 
 from verifiers.v1.configs.deployment import DeploymentConfig
@@ -104,4 +111,133 @@ async def test_root_workdir_rejected_for_workspace_fs_harness() -> None:
 
     with pytest.raises(SandboxError, match="non-root workspace workdir"):
         await rollout._setup_harness()
+
+
+def _install_fuse_stub() -> type[OSError]:
+    if "fuse" in sys.modules:
+        return sys.modules["fuse"].FuseOSError
+
+    class FuseOSError(OSError):
+        def __init__(self, err: int) -> None:
+            super().__init__(err, os.strerror(err))
+            self.errno = err
+
+    class Operations:
+        pass
+
+    mod = types.ModuleType("fuse")
+    mod.FuseOSError = FuseOSError  # type: ignore[attr-defined]
+    mod.Operations = Operations  # type: ignore[attr-defined]
+    sys.modules["fuse"] = mod
+    return FuseOSError
+
+
+async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
+    FuseOSError = _install_fuse_stub()
+    from verifiers.v1.runtimes.fuse_mount import (
+        _LARGE_FILE_THRESHOLD,
+        _MAX_STAT_CACHE_ENTRIES,
+        WorkspaceFSClient,
+        _AsyncLoopFSClient,
+        _make_fuse_ops,
+    )
+
+    loop = asyncio.get_running_loop()
+    big_payload = b"A" * (10 * 1024 * 1024)  # 10 MiB
+
+    class StaleGrowingRuntime:
+        def __init__(self) -> None:
+            self.read_max_bytes: list[int | None] = []
+            self.range_reads = 0
+
+        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
+            cmd = argv[-1]
+            if "fifo" in cmd:
+                # S_IFIFO (0o010644 = 0x11a4)
+                return types.SimpleNamespace(
+                    exit_code=0, stdout="11a4 0 1 0 0 0 0 0\n", stderr=""
+                )
+            if "missing_stat" in cmd:
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr="enoent")
+            if "find ." in cmd:
+                lines = "\n".join(
+                    [
+                        "11a4 0 1 0 0 0 0 0\t./my_fifo",
+                        "81a4 100 1 0 0 0 0 0\t./stale_big.bin",
+                        *(
+                            f"81a4 64 1 0 0 0 0 0\t./f_{i:05d}.txt"
+                            for i in range(_MAX_STAT_CACHE_ENTRIES + 500)
+                        ),
+                    ]
+                )
+                return types.SimpleNamespace(exit_code=0, stdout=lines, stderr="")
+            # Stale small size (100 bytes) while real file is 10 MiB
+            return types.SimpleNamespace(
+                exit_code=0, stdout="81a4 100 1 0 0 0 0 0\n", stderr=""
+            )
+
+        async def read(self, path: str, max_bytes: int | None = None) -> bytes:
+            self.read_max_bytes.append(max_bytes)
+            if max_bytes is not None and len(big_payload) > max_bytes:
+                raise SandboxError(f"read {path!r}: over the {max_bytes} byte limit")
+            return big_payload
+
+        async def exec(self, argv: list[str], env: dict[str, str]) -> Any:
+            self.range_reads += 1
+            chunk = big_payload[: 1024 * 1024]
+
+            async def _gen(data: bytes):
+                yield data
+
+            async def _wait() -> int:
+                return 0
+
+            async def _abandon() -> None:
+                return None
+
+            return types.SimpleNamespace(
+                stdout=_gen(chunk),
+                stderr=_gen(b""),
+                wait=_wait,
+                abandon=_abandon,
+            )
+
+    rt = StaleGrowingRuntime()
+    fs = WorkspaceFSClient(rt, "/workspace")  # type: ignore[arg-type]
+    rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
+    ops = _make_fuse_ops(rpc, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+
+    def exercise() -> None:
+        # 1. Unknown stat size -> immediately ranged without unbounded read()
+        fh2 = ops.open("/sub/missing_stat.bin", os.O_RDONLY)
+        assert ops._handles[fh2].ranged is True
+        out2 = ops.read("/sub/missing_stat.bin", 1024, 0, fh2)
+        assert out2 == b"A" * 1024
+        ops.release("/sub/missing_stat.bin", fh2)
+
+        # 2. Stale small stat -> bounded read -> EFBIG -> automatic promotion to ranged!
+        ops._stat_cache.clear()
+        ops._dir_cache.clear()
+        fh = ops.open("/sub/stale_big.bin", os.O_RDONLY)
+        assert ops._handles[fh].ranged is False
+        out = ops.read("/sub/stale_big.bin", 4096, 0, fh)
+        assert out == b"A" * 4096
+        assert rt.read_max_bytes == [_LARGE_FILE_THRESHOLD]
+        assert ops._handles[fh].ranged is True
+        assert ops._handles[fh].buf is None
+        ops.release("/sub/stale_big.bin", fh)
+
+        # 3. Special file (FIFO) rejected on open()
+        with pytest.raises(FuseOSError) as exc_info:
+            ops.open("/sub/my_fifo", os.O_RDONLY)
+        assert exc_info.value.errno == errno.EINVAL
+
+        # 4. Huge readdir is bounded by _MAX_STAT_CACHE_ENTRIES LRU
+        entries = ops.readdir("/huge", 0)
+        assert len(entries) == _MAX_STAT_CACHE_ENTRIES + 502 + 2
+        assert len(ops._stat_cache) == _MAX_STAT_CACHE_ENTRIES
+
+    await asyncio.to_thread(exercise)
+    assert rt.range_reads >= 2
+
 

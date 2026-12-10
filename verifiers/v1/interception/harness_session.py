@@ -269,6 +269,7 @@ class HarnessSessionServer:
                 app.router.add_post(aux, self._aux_handler(dialect, aux))
         app.router.add_get("/v1/models", self.handle_models)
         app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/workspace-fs", self.handle_workspace_fs)
         app.router.add_post("/execution", self.handle_execution)
         app.router.add_get("/execution/stream", self.handle_execution_stream)
         app.router.add_get("/state", self.handle_state_get)
@@ -697,7 +698,9 @@ class HarnessSessionServer:
             self.session,
             body,
             workspace_root=(
-                self.fuse_mount.mountpoint if self.fuse_mount is not None else None
+                self.fuse_mount.mountpoint
+                if self.fuse_mount is not None
+                else self.session.workspace_root
             ),
             on_result=(
                 self.fuse_mount.invalidate_cache
@@ -705,6 +708,33 @@ class HarnessSessionServer:
                 else None
             ),
         )
+
+    async def handle_workspace_fs(self, request: web.Request) -> web.Response:
+        """Local `/workspace-fs`: serve POSIX workspace FS ops for the FUSE subprocess (0 host hops)."""
+        body = await self._read_authorized_json(request)
+        if isinstance(body, web.Response):
+            return body
+        fs = self.session.workspace_fs
+        if fs is None:
+            return web.json_response(
+                {"ok": False, "error": "workspace_fs unavailable"}, status=409
+            )
+        op = str(body.get("op", ""))
+        path = str(body.get("path", ""))
+        kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
+        t0 = time.perf_counter()
+        try:
+            res = await fs.call(op, path, **kwargs)
+            return web.json_response({"ok": True, **res})
+        except OSError as exc:
+            return web.json_response(
+                {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
+            )
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
+        finally:
+            if self.fuse_mount is not None and hasattr(self.fuse_mount, "record_op"):
+                self.fuse_mount.record_op(op, time.perf_counter() - t0)
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Local `/execution`: registered workspace worker control (0 tunnel hops)."""
@@ -1005,16 +1035,9 @@ async def _build_daemon_session(
         else None
     )
 
-    fuse_mount = None
-    if boot.get("fuse_workspace"):
-        mountpoint = str(ws_info.get("workdir") or "/app")
-        if mountpoint != "/":
-            from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
-
-            fuse_mount = WorkspaceFuseMount(
-                ws_runtime, remote_root=mountpoint, mountpoint=mountpoint
-            )
-            await fuse_mount.mount()
+    mountpoint = str(ws_info.get("workdir") or "/app")
+    want_fuse = bool(boot.get("fuse_workspace")) and mountpoint != "/"
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
 
     session = RolloutSession(
         route=model_route,
@@ -1040,8 +1063,10 @@ async def _build_daemon_session(
         codex_version=boot.get("codex_version"),
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
+        workspace_root=mountpoint if want_fuse else None,
+        workspace_fs=WorkspaceFSClient(ws_runtime, mountpoint) if want_fuse else None,
     )
-    return session, ws_backend, fuse_mount
+    return session, ws_backend, want_fuse
 
 
 async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
@@ -1049,7 +1074,7 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
 
     boot = json.loads(Path(config_path).read_text())
     gateway = GatewayClient(boot["gateway_url"], boot["gateway_token"])
-    session, ws_backend, fuse_mount = await _build_daemon_session(boot, gateway)
+    session, ws_backend, want_fuse = await _build_daemon_session(boot, gateway)
 
     async def on_ws_auth(auth: dict[str, Any]) -> None:
         await ws_backend.update_auth(auth=auth)
@@ -1061,9 +1086,26 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         on_workspace_auth_update=on_ws_auth,
         on_workspace_reset=ws_backend.reset_client,
         control_socket_path=str(boot["control_socket"]),
-        fuse_mount=fuse_mount,
     )
     await server.start()
+    fuse_mount = None
+    try:
+        if want_fuse and session.workspace_root:
+            from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
+
+            fuse_mount = WorkspaceFuseMount(
+                ws_runtime=None,
+                remote_root=session.workspace_root,
+                mountpoint=session.workspace_root,
+                url=f"{server.base_url.rstrip('/')}/workspace-fs",
+                secret=str(boot["box_secret"]),
+            )
+            await fuse_mount.mount()
+            server.fuse_mount = fuse_mount
+    except BaseException:
+        await server.stop()
+        await ws_backend.teardown()
+        raise
     Path(pid_path).write_text(str(os.getpid()))
     ready_tmp = f"{ready_path}.tmp"
     Path(ready_tmp).write_text(
