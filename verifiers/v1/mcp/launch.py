@@ -553,9 +553,8 @@ async def _serve(
             ):
                 raise ToolsetError(
                     f"server {server.server_name!r} restricts its runtime's network, "
-                    "which needs a Prime runtime of its own beside a Prime workspace "
-                    "without a task service spec (it then joins the rollout's "
-                    "private network)"
+                    "which needs a Prime runtime of its own beside an owned Prime "
+                    "workspace (it then joins the rollout's private network)"
                 )
             if not backend_cls(cfg.runtime).SUPPORTS_PORT_EXPOSURE:
                 raise ToolsetError(

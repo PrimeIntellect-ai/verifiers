@@ -73,7 +73,7 @@ class CodexHarnessConfig(HarnessConfig):
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
     HARNESS_TARGET = "codex"
     NEEDS_WORKSPACE_FS = False
-    APPENDS_SYSTEM_PROMPT = False  # TODO
+    APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
@@ -167,10 +167,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         secret: str,
         data: TaskData,
     ) -> ACPConfig:
-        if data.system_prompt is not None and not isinstance(data.prompt, str):
-            system_prompt, prompt = data.system_prompt, data.prompt
-        else:
-            system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(data)
         process_env = await self.build_env(
             ctx,
             trace,
@@ -196,7 +193,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "jetbrains": {
                         "air": {
                             "version": 1,
-                            "capabilities": ["sessionFailure", "sessionIndex"],
+                            "capabilities": ["sessionFailure"],
                         }
                     }
                 }

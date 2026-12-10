@@ -11,7 +11,7 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && apt-get install -y -qq --no-install-recommends curl ca-certificates git libfuse2 \
  && rm -rf /var/lib/apt/lists/* \
  && uv pip install --system --no-cache \
-      "agent-client-protocol==0.12.1" \
+      "agent-client-protocol==1.1.0" \
       "openai>=2.54.0,<3.0.0" \
       "mcp==2.3.0" \
       "httpx>=0.27.0" \
@@ -259,7 +259,7 @@ RUN UV_PYTHON_INSTALL_DIR=/var/tmp/vf-stirrup/python UV_CACHE_DIR=/tmp/uv-cache 
  && UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /var/tmp/vf-stirrup/venv/bin/python \
       "stirrup[mcp] @ https://github.com/ArtificialAnalysis/Stirrup/archive/${VERSION}.tar.gz" \
       "mcp==1.30.0" \
-      "agent-client-protocol==1.0.0" \
+      "agent-client-protocol==1.1.0" \
  && rm -rf /tmp/uv-cache \
  && printf '%s' "$VERSION" > /var/tmp/vf-stirrup/.version \
  && chmod -R a+rX /var/tmp/vf-stirrup

@@ -579,7 +579,10 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
     gpus = [parse_gpu(backend.config.gpu) for backend in backends]
     if any(backend.config.checkpoint for backend in backends):
         return False
-    if len({gpu_type for gpu_type, _ in gpus}) > 1:
+    # Prime allows mixing GPU VMs of one GPU type with CPU-only (gpu_count=0) VMs on a
+    # GPU node; reject multiple GPU types or an unspecified type on a GPU-bearing VM.
+    gpu_types = {gpu_type for gpu_type, count in gpus if count > 0}
+    if len(gpu_types) > 1 or None in gpu_types:
         return False
     if len({backend.config.region for backend in backends}) > 1:
         return False

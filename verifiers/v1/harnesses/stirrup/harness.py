@@ -64,6 +64,20 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 label="Stirrup",
                 version=self.config.version,
             )
+            acp_key = "stirrup-acp:1.1.0"
+            if acp_key not in cache.installed:
+                await runtime.run(
+                    [
+                        "sh",
+                        "-c",
+                        (
+                            f"{dir_q}/venv/bin/python -c 'from acp.schema import SessionSystemPromptCapabilities' 2>/dev/null || "
+                            f"uv pip install --python {dir_q}/venv/bin/python --no-cache 'agent-client-protocol==1.1.0'"
+                        ),
+                    ],
+                    {},
+                )
+                cache.installed.add(acp_key)
         script_key = f"stirrup-script:{script_path}"
         if cache is None or script_key not in cache.installed:
             await runtime.write(script_path, source.encode())
@@ -88,12 +102,6 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         system_prompt, prompt = self.resolve_text_prompt(data)
         state_dir = f"/tmp/vf-stirrup-{trace.id}"
         skills_dir = f"{state_dir}/skills"
-        system_prompt_args = []
-        if system_prompt:
-            # Not deleted on read so a restarted bridge still finds it.
-            path = f"{state_dir}/system-prompt.txt"
-            await env.harness.write(path, system_prompt.encode())
-            system_prompt_args.append(f"--system-prompt-file={path}")
         program = await self._prepare_runner(env.harness)
         cwd = env.workspace.info.workdir
         created = await env.harness.run(["mkdir", "-p", "--", cwd], {})
@@ -116,9 +124,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
                 f"--tool-interception-url={env.gate_url}",
-                *system_prompt_args,
             ],
             prompt=prompt,
-            # The bridge owns system-prompt placement; the ACP runner must not
-            # also fold it into the first user message.
+            system_prompt=system_prompt,
         )

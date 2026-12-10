@@ -13,7 +13,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+)
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from verifiers.v1.runtimes import (
@@ -34,16 +41,14 @@ HARNESS_TAG = "vf-harness"
 TASK_TAG = "vf-task"
 
 
-def tool_vms(
-    toolsets, workspace, *, composed: bool, borrowed: bool
-) -> dict[str, PrimeConfig]:
+def tool_vms(toolsets, workspace, *, borrowed: bool) -> dict[str, PrimeConfig]:
     """The task's tool servers that join the workspace over the rollout's private
     network, by server name: those on Prime runtimes of their own beside a Prime
-    workspace of the rollout's own, without a task service spec. Any other server keeps its
-    runtime's published port, which takes no network policy."""
+    workspace of the rollout's own. Any other server keeps its runtime's published
+    port, which takes no network policy."""
     from verifiers.v1.mcp.toolset import ToolsetConfig
 
-    if composed or borrowed or not isinstance(workspace, PrimeConfig):
+    if borrowed or not isinstance(workspace, PrimeConfig):
         return {}
     vms = {
         toolset.server_name: toolset.config.runtime
@@ -98,6 +103,7 @@ async def private_network(
     *,
     interconnect: bool = False,
     networks: Mapping[str, list[str]] | None = None,
+    workspace_only: Iterable[str] = (),
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
     own_workspace: Callable[[], Awaitable[object]] | None = None,
@@ -116,6 +122,7 @@ async def private_network(
         "main": [WORKSPACE_TAG],
         **{name: [tag] for name, tag in tags.items()},
     }
+    restricted = set(workspace_only)
     if networks is not None:
         rules = []
         for index, names in enumerate(networks.values()):
@@ -123,6 +130,25 @@ async def private_network(
             rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
             for name in names:
                 memberships[name].append(tag)
+        rules.extend(
+            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
+            for name in members
+            if name in restricted
+        )
+    elif interconnect and restricted:
+        service_tag = "vf-services"
+        memberships["main"].append(service_tag)
+        for name in members:
+            if name not in restricted:
+                memberships[name].append(service_tag)
+        rules = [
+            LanRule(from_=f"tag:{service_tag}", to=f"tag:{service_tag}"),
+            *(
+                LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
+                for name in members
+                if name in restricted
+            ),
+        ]
     elif interconnect:
         # Task services and the workspace, not the harness, reach each other.
         rules = [LanRule(from_=f"tag:{TASK_TAG}", to=f"tag:{TASK_TAG}")]
@@ -137,7 +163,9 @@ async def private_network(
         # MCP servers are the harness's only direct LAN consumers. Model tools reach
         # the workspace through the host relay.
         destinations = (
-            tags[name] for name in tags if not interconnect or name in harness_peers
+            tags[name]
+            for name in tags
+            if not interconnect or name in restricted or name in harness_peers
         )
         rules.extend(
             LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{tag}") for tag in destinations

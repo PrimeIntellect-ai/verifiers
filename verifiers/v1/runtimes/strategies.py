@@ -178,7 +178,11 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 "a deployment with service VMs cannot borrow a single target"
             )
         native = isinstance(d.spec, ServicesSpec)
-        members = d.spec.services if native else d.tool_vms
+        services = d.spec.services if native else {}
+        if overlap := services.keys() & d.tool_vms.keys():
+            names = ", ".join(sorted(overlap))
+            raise ValueError(f"tool server VM name collides with task service: {names}")
+        members = {**services, **d.tool_vms}
         d.backend.env = d.env
         d.execution_backend = d.backend
         if d.has_harness:
@@ -190,6 +194,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 members,
                 interconnect=native,
                 networks=self._networks,
+                workspace_only=d.tool_vms,
                 harness=d.harness_backend,
                 harness_peers=d.tool_services,
                 own_workspace=partial(d.own, d.backend, start=False),

@@ -39,21 +39,17 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         toolset("local", runtime=DockerConfig()),  # a published port
     ]
     vms = private_network.tool_vms
-    assert vms(toolsets, PrimeConfig(), composed=False, borrowed=False) == {
-        "atlas": ATLAS
-    }
-    # Without a Prime workspace of the rollout's own, servers keep their published port.
-    for workspace, composed, borrowed in [
-        (DockerConfig(), False, False),
-        (PrimeConfig(), True, False),
-        (PrimeConfig(), False, True),
+    assert vms(toolsets, PrimeConfig(), borrowed=False) == {"atlas": ATLAS}
+    # Without an owned Prime workspace, servers keep their published port.
+    for workspace, borrowed in [
+        (DockerConfig(), False),
+        (PrimeConfig(), True),
     ]:
-        assert vms(toolsets, workspace, composed=composed, borrowed=borrowed) == {}
+        assert vms(toolsets, workspace, borrowed=borrowed) == {}
     with pytest.raises(ValueError, match="cannot be named 'main'"):
         vms(
             [toolset("main", runtime=ATLAS)],
             PrimeConfig(),
-            composed=False,
             borrowed=False,
         )
 

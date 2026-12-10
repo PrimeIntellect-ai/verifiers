@@ -37,9 +37,9 @@ class BaseToolsetConfig(BaseConfig):
 
 
 class ToolsetConfig(BaseToolsetConfig):
-    """A per-task tool server. A Prime `runtime` beside a Prime workspace without a task
-    service spec is a VM of the server's own that joins the workspace over the rollout's
-    private network, under its own egress policy."""
+    """A per-task tool server. A Prime `runtime` beside an owned Prime workspace is a VM
+    of the server's own that joins the workspace over the rollout's private network, under
+    its own egress policy."""
 
     service: str | None = None
     """Run the server in a named native Prime service VM. The harness reaches it
