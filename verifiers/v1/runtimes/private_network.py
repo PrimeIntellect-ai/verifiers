@@ -12,7 +12,14 @@ workspace. The harness reaches a server at its VM's LAN name,
 import asyncio
 import contextlib
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from verifiers.v1.runtimes import (
@@ -77,7 +84,7 @@ async def private_network(
     start_workspace: Callable[[], Awaitable[object]],
     *,
     interconnect: bool = False,
-    networks: Mapping[str, list[str]] | None = None,
+    networks: Mapping[str, Sequence[str]] | None = None,
     workspace_only: Iterable[str] = (),
     own_workspace: Callable[[], Awaitable[object]] | None = None,
 ) -> AsyncIterator[dict[str, RuntimeBackend]]:
@@ -100,9 +107,12 @@ async def private_network(
     if networks is not None:
         rules = []
         for index, names in enumerate(networks.values()):
+            unique = list(dict.fromkeys(names))
+            if not unique:
+                continue
             tag = f"vf-network-{index}"
             rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
-            for name in names:
+            for name in unique:
                 memberships[name].append(tag)
         rules.extend(
             LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")

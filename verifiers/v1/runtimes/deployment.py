@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.runtimes import (
@@ -32,9 +32,74 @@ class ServicesSpec:
     Each config selects a service's image and resources. Task setup starts its
     processes through `deployment.target(name)` and waits for them to be ready.
     `deployment.hosts` maps every target, including `main`, to its LAN hostname.
+
+    By default every target in `{"main", *services}` can reach every other. Set
+    `networks` to partition the LAN into named peer groups (mapping network name
+    to member target names, each in `{"main", *services}`): members of a network
+    can reach each other, and targets that share no network cannot reach each
+    other. Set `internal` to service names that should have no internet egress
+    from startup onward (no setup internet and no framework egress routes during
+    execution).
     """
 
     services: dict[str, PrimeConfig]
+    networks: Mapping[str, Sequence[str]] | None = None
+    internal: Collection[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        if "main" in self.services:
+            raise ValueError(
+                "'main' is the task workspace; name its services separately"
+            )
+        if any(
+            not isinstance(runtime, PrimeConfig) for runtime in self.services.values()
+        ):
+            raise ValueError("Native services require PrimeConfig runtimes")
+        targets = {"main", *self.services}
+        if self.networks is not None:
+            if not isinstance(self.networks, Mapping):
+                raise TypeError(
+                    "networks must be a mapping of network names to members"
+                )
+            normalized: dict[str, list[str]] = {}
+            for network, members in self.networks.items():
+                if not isinstance(network, str) or not network:
+                    raise ValueError(
+                        f"network name must be a non-empty string, got {network!r}"
+                    )
+                if isinstance(members, (str, bytes)) or not isinstance(
+                    members, Sequence
+                ):
+                    raise TypeError(
+                        f"network {network!r} members must be a sequence of target names"
+                    )
+                unknown = [name for name in members if name not in targets]
+                if unknown:
+                    names = ", ".join(repr(name) for name in dict.fromkeys(unknown))
+                    raise ValueError(
+                        f"network {network!r} references unknown target(s): {names}"
+                    )
+                normalized[network] = list(dict.fromkeys(members))
+            object.__setattr__(self, "networks", normalized)
+        if isinstance(self.internal, (str, bytes)) or not isinstance(
+            self.internal, Collection
+        ):
+            raise TypeError("internal must be a collection of service names")
+        if internal := frozenset(self.internal):
+            if unknown_internal := internal - set(self.services):
+                names = ", ".join(repr(name) for name in sorted(unknown_internal))
+                raise ValueError(
+                    f"internal services must name declared services, got unknown: {names}"
+                )
+            # Internal services have no internet egress (including during setup),
+            # matching native Compose `internal: true` services.
+            services = dict(self.services)
+            for name in internal:
+                services[name] = services[name].model_copy(
+                    update={"allow": [], "block": ["*"]}
+                )
+            object.__setattr__(self, "services", services)
+        object.__setattr__(self, "internal", internal)
 
 
 class _DeploymentStrategy:
