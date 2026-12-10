@@ -127,6 +127,32 @@ class WorkspaceFSClient:
             raise OSError(errno.EACCES, "path escapes workspace root")
         return full
 
+    async def _guard_resolved(
+        self, full: str, *, must_exist: bool, require_regular: bool = False
+    ) -> str:
+        """Ensure symlinks inside the workspace cannot escape `self.root` or target special files."""
+        q = shlex.quote(full)
+        root_q = shlex.quote(self.root)
+        check_reg = ' && { [ ! -e "$r" ] || [ -f "$r" ] || exit 4; }' if require_regular else ""
+        mode = "-e" if must_exist else "-m"
+        script = (
+            f"r=$(realpath {mode} -- {q} 2>/dev/null || readlink -f -- {q} 2>/dev/null) || exit 2; "
+            f'case "$r" in {root_q}|{root_q}/*) ;; *) exit 3;; esac'
+            f"{check_reg}; printf '%s' \"$r\""
+        )
+        res = await self.runtime.run(["sh", "-c", script], {})
+        if res.exit_code == 2:
+            if must_exist:
+                raise OSError(errno.ENOENT, full)
+            return full
+        if res.exit_code == 3:
+            raise OSError(errno.EACCES, f"resolved path escapes workspace root: {full}")
+        if res.exit_code == 4:
+            raise OSError(errno.EINVAL, f"not a regular file: {full}")
+        if res.exit_code != 0:
+            raise OSError(errno.EIO, res.stderr)
+        return res.stdout or full
+
     async def _sh(self, argv: list[str], err_no: int = errno.EIO) -> str:
         res = await self.runtime.run(argv, {})
         if res.exit_code != 0:
@@ -238,74 +264,114 @@ class WorkspaceFSClient:
             ]
             return {"entries": entries}
         if op == "read_all":
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
             max_b = int(kwargs.get("max_bytes", _LARGE_FILE_THRESHOLD))
             try:
-                data = await self.runtime.read(full, max_bytes=max_b)
+                data = await self.runtime.read(resolved, max_bytes=max_b)
             except Exception as exc:
                 if "byte limit" in str(exc).lower():
                     raise OSError(errno.EFBIG, str(exc)) from exc
                 raise
             return {"data": base64.b64encode(data).decode("ascii")}
         if op == "read_bytes":
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
             max_b = int(kwargs.get("max_bytes", _LARGE_FILE_THRESHOLD))
             try:
-                raw = await self.runtime.read(full, max_bytes=max_b)
+                raw = await self.runtime.read(resolved, max_bytes=max_b)
             except Exception as exc:
                 if "byte limit" in str(exc).lower():
                     raise OSError(errno.EFBIG, str(exc)) from exc
                 raise
             return {"raw": raw}
         if op == "read_range":
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
             off = int(kwargs.get("offset", 0))
             size = int(kwargs.get("size", _RANGE_CHUNK_SIZE))
-            data = await self._read_range(full, off, size)
+            data = await self._read_range(resolved, off, size)
             return {"data": base64.b64encode(data).decode("ascii")}
         if op == "read_range_bytes":
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
             off = int(kwargs.get("offset", 0))
             size = int(kwargs.get("size", _RANGE_CHUNK_SIZE))
-            return {"raw": await self._read_range(full, off, size)}
+            return {"raw": await self._read_range(resolved, off, size)}
         if op == "write_all":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
             data = base64.b64decode(kwargs["data"])
-            await self.runtime.write(full, data)
+            await self.runtime.write(resolved, data)
             return {"size": len(data)}
         if op == "write_bytes":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
             data = kwargs["raw"]
-            await self.runtime.write(full, data)
+            await self.runtime.write(resolved, data)
             return {"size": len(data)}
         if op == "write_range":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
             off = int(kwargs.get("offset", 0))
             data = base64.b64decode(kwargs["data"])
             written = await self._write_range(
-                full, off, data, truncate=bool(kwargs.get("truncate", False))
+                resolved, off, data, truncate=bool(kwargs.get("truncate", False))
             )
             return {"written": written}
         if op == "write_range_bytes":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
             off = int(kwargs.get("offset", 0))
             data = kwargs["raw"]
             written = await self._write_range(
-                full, off, data, truncate=bool(kwargs.get("truncate", False))
+                resolved, off, data, truncate=bool(kwargs.get("truncate", False))
             )
             return {"written": written}
         if op == "read":
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
             off, size = int(kwargs.get("offset", 0)), int(kwargs.get("size", 131072))
-            data = await self._read_range(full, off, size)
+            data = await self._read_range(resolved, off, size)
             return {"data": base64.b64encode(data).decode("ascii")}
         if op == "write":
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
             off = int(kwargs.get("offset", 0))
             chunk = base64.b64decode(kwargs["data"])
-            written = await self._write_range(full, off, chunk)
+            written = await self._write_range(resolved, off, chunk)
             return {"written": written}
         if op == "create":
-            await self.runtime.write(full, b"")
+            resolved = await self._guard_resolved(
+                full, must_exist=False, require_regular=True
+            )
+            await self.runtime.write(resolved, b"")
             return {}
         if op == "readlink":
             out = await self._sh(["readlink", "--", full], errno.EINVAL)
             return {"target": out.rstrip("\n")}
         if op == "truncate":
-            await self._sh(["sh", "-c", f"truncate -s {int(kwargs['size'])} -- {q}"])
+            resolved = await self._guard_resolved(
+                full, must_exist=True, require_regular=True
+            )
+            rq = shlex.quote(resolved)
+            await self._sh(["sh", "-c", f"truncate -s {int(kwargs['size'])} -- {rq}"])
             return {}
         if op == "chmod":
-            await self._sh(["chmod", f"{int(kwargs['mode']) & 0o7777:o}", "--", full])
+            resolved = await self._guard_resolved(full, must_exist=True)
+            await self._sh(
+                ["chmod", f"{int(kwargs['mode']) & 0o7777:o}", "--", resolved]
+            )
             return {}
         if op == "mkdir":
             await self._sh(["mkdir", "--", full], errno.EEXIST)
@@ -423,17 +489,21 @@ def _make_fuse_ops(
     *,
     ready_path: str,
     pid_path: str,
+    mountpoint: str = "/workspace",
     invalidate_file: str | None = None,
     cache_ttl: float = _DEFAULT_CACHE_TTL,
 ) -> Any:
     """Build a `fuse.Operations` instance lazily so host imports do not require libfuse."""
     from fuse import FuseOSError, Operations
 
+    mount_root = posixpath.normpath(mountpoint or "/workspace")
+
     class _WorkspaceFuseOps(Operations):
         def __init__(self) -> None:
             self.rpc = rpc
             self.ready_path = ready_path
             self.pid_path = pid_path
+            self.mountpoint = mount_root
             self.invalidate_file = invalidate_file
             self.cache_ttl = cache_ttl
             self._seen_invalidate_ns = 0
@@ -1058,11 +1128,34 @@ def _make_fuse_ops(
             self._invalidate(new)
             return 0
 
+        def _confine_symlink_target(self, link_path: str, raw_target: str) -> str:
+            """Ensure a symlink resolved by the harness kernel stays inside `self.mountpoint`."""
+            if not raw_target:
+                raise FuseOSError(errno.EINVAL)
+            rel_dir = posixpath.dirname(link_path.lstrip("/"))
+            link_dir = (
+                posixpath.normpath(posixpath.join(self.mountpoint, rel_dir))
+                if rel_dir
+                else self.mountpoint
+            )
+            resolved = (
+                posixpath.normpath(raw_target)
+                if raw_target.startswith("/")
+                else posixpath.normpath(posixpath.join(link_dir, raw_target))
+            )
+            if resolved != self.mountpoint and not resolved.startswith(
+                self.mountpoint + "/"
+            ):
+                raise FuseOSError(errno.EACCES)
+            return raw_target
+
         def readlink(self, path: str) -> str:
-            return str(self._rpc("readlink", path)["target"])
+            target = str(self._rpc("readlink", path)["target"])
+            return self._confine_symlink_target(path, target)
 
         def symlink(self, target: str, source: str) -> int:
             # fusepy passes (link_path, link_target) as (target, source).
+            self._confine_symlink_target(target, source)
             self._rpc("symlink", target, target=source)
             self._invalidate(target)
             return 0
@@ -1290,6 +1383,7 @@ class WorkspaceFuseMount:
             rpc,  # type: ignore[arg-type]
             ready_path=ready_path,
             pid_path=pid_path,
+            mountpoint=self.mountpoint,
             invalidate_file=None,
             cache_ttl=self.cache_ttl,
         )
@@ -1512,6 +1606,7 @@ def _main() -> None:
         rpc,
         ready_path=args.ready,
         pid_path=args.pid,
+        mountpoint=mountpoint,
         invalidate_file=args.invalidate or None,
     )
     FUSE(

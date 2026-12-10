@@ -158,7 +158,15 @@ async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
                     exit_code=0, stdout="11a4 0 1 0 0 0 0 0\n", stderr=""
                 )
             if "missing_stat" in cmd:
+                if "realpath" in cmd:
+                    return types.SimpleNamespace(
+                        exit_code=0, stdout="/workspace/sub/missing_stat.bin", stderr=""
+                    )
                 return types.SimpleNamespace(exit_code=1, stdout="", stderr="enoent")
+            if "realpath" in cmd:
+                return types.SimpleNamespace(
+                    exit_code=0, stdout="/workspace/sub/stale_big.bin", stderr=""
+                )
             if "find ." in cmd:
                 lines = "\n".join(
                     [
@@ -307,5 +315,100 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
     await asyncio.to_thread(probe_circuit)
     # Calls 4 and 5 were short-circuited without hitting DeadRuntime
     assert dead.calls == 3
+
+
+async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
+    FuseOSError = _install_fuse_stub()
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.fuse_mount import (
+        WorkspaceFSClient,
+        _AsyncLoopFSClient,
+        _make_fuse_ops,
+    )
+
+    outside_secret = tmp_path / "harness_secret.txt"
+    outside_secret.write_text("TOP_SECRET_TOKEN")
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    try:
+        assert backend.workdir is not None
+        ws_dir = backend.workdir
+        inside_file = ws_dir / "safe.txt"
+        inside_file.write_text("hello safe")
+
+        # Workspace process creates symlinks pointing outside /workspace and to /dev/zero
+        (ws_dir / "escape_abs").symlink_to(outside_secret)
+        (ws_dir / "escape_rel").symlink_to("../../../../harness_secret.txt")
+        (ws_dir / "dev_zero").symlink_to("/dev/zero")
+        (ws_dir / "safe_rel").symlink_to("safe.txt")
+
+        rt = backend.bind()
+        fs = WorkspaceFSClient(rt, str(ws_dir))
+        loop = asyncio.get_running_loop()
+        rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
+        ops = _make_fuse_ops(
+            rpc,  # type: ignore[arg-type]
+            ready_path=str(tmp_path / "ready"),
+            pid_path=str(tmp_path / "pid"),
+            mountpoint=str(ws_dir),
+        )
+
+        def check_symlinks() -> None:
+            # 1. FUSE readlink blocks both absolute and relative escapes out of mountpoint
+            with pytest.raises(FuseOSError) as e1:
+                ops.readlink("/escape_abs")
+            assert e1.value.errno == errno.EACCES
+
+            with pytest.raises(FuseOSError) as e2:
+                ops.readlink("/escape_rel")
+            assert e2.value.errno == errno.EACCES
+
+            # 2. FUSE symlink() creation outside mountpoint is rejected
+            with pytest.raises(FuseOSError) as e3:
+                ops.symlink("/new_escape", "/tmp/vf-session/boot.json")
+            assert e3.value.errno == errno.EACCES
+
+            # 3. Safe intra-workspace symlink works
+            assert ops.readlink("/safe_rel") == "safe.txt"
+
+        await asyncio.to_thread(check_symlinks)
+
+        # 4. WorkspaceFSClient blocks reading through workspace-side symlinks that escape root or hit /dev/zero
+        with pytest.raises(OSError) as e4:
+            await fs.call("read_bytes", "escape_abs")
+        assert e4.value.errno == errno.EACCES
+
+        with pytest.raises(OSError) as e5:
+            await fs.call("read_bytes", "dev_zero")
+        assert e5.value.errno in (errno.EACCES, errno.EINVAL)
+
+        ok = await fs.call("read_bytes", "safe_rel")
+        assert ok["raw"] == b"hello safe"
+    finally:
+        await backend.stop()
+
+    # 5. _run_daemon unlinks boot.json immediately after parsing so secrets don't persist on disk
+    import verifiers.v1.interception.harness_session as hs_mod
+
+    cfg_path = tmp_path / "boot.json"
+    cfg_path.write_text('{"gateway_url": "http://127.0.0.1:9", "gateway_token": "secret"}')
+    orig_build = hs_mod._build_daemon_session
+
+    async def stop_after_parse(boot: dict, gateway: Any) -> Any:
+        assert not cfg_path.exists(), "boot.json must be unlinked before session starts"
+        raise RuntimeError("stop-test")
+
+    hs_mod._build_daemon_session = stop_after_parse  # type: ignore[assignment]
+    try:
+        with pytest.raises(RuntimeError, match="stop-test"):
+            await hs_mod._run_daemon(
+                str(cfg_path), str(tmp_path / "r"), str(tmp_path / "p")
+            )
+    finally:
+        hs_mod._build_daemon_session = orig_build  # type: ignore[assignment]
 
 

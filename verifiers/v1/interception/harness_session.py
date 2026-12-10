@@ -1072,7 +1072,10 @@ async def _build_daemon_session(
 async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
     import signal
 
-    boot = json.loads(Path(config_path).read_text())
+    cfg_file = Path(config_path)
+    boot = json.loads(cfg_file.read_text())
+    with contextlib.suppress(OSError):
+        cfg_file.unlink()
     gateway = GatewayClient(boot["gateway_url"], boot["gateway_token"])
     session, ws_backend, want_fuse = await _build_daemon_session(boot, gateway)
 

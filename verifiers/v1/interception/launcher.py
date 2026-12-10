@@ -428,7 +428,16 @@ class HarnessSessionHandle:
             boot["task_config"] = task.config.model_dump(mode="json")
 
         ready = f"{self.dir}/port-{uuid.uuid4().hex}"
+        await self.runtime.run(
+            [
+                "sh",
+                "-c",
+                f"mkdir -p -m 700 -- {shlex.quote(self.dir)} && chmod 700 -- {shlex.quote(self.dir)}",
+            ],
+            {},
+        )
         await self.runtime.write(self.config_path, json.dumps(boot).encode())
+        await self.runtime.run(["chmod", "600", "--", self.config_path], {})
         await self.runtime.run_background(
             [
                 "sh",
