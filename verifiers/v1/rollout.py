@@ -1352,6 +1352,9 @@ class Rollout:
         elif isinstance(workspace.backend, DockerBackend) and needs_fs:
             self._session.workspace_root = workdir
         bridge = self._session.execution_bridge = self.deployment.connection(workspace)
+        if self._session.workspace_fs is not None:
+            self._session.workspace_fs.bridge = bridge
+            self._session.workspace_fs._worker_state = "unprobed"
         self._components = [("execution", bridge)]
         self._agent_runtime = self.deployment._harness_runtime
         # When running the split HarnessSessionServer inside a Prime harness VM,
@@ -1913,6 +1916,10 @@ class Rollout:
                                 quiesce_info["state"]
                             )
                     else:
+                        if self._session.workspace_fs is not None and hasattr(
+                            self._session.workspace_fs, "close_reader"
+                        ):
+                            await self._session.workspace_fs.close_reader()
                         for key, component in self._components:
                             state = await component.checkpoint()
                             if state is not None:

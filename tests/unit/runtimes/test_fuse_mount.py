@@ -395,7 +395,9 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
     import verifiers.v1.interception.harness_session as hs_mod
 
     cfg_path = tmp_path / "boot.json"
-    cfg_path.write_text('{"gateway_url": "http://127.0.0.1:9", "gateway_token": "secret"}')
+    cfg_path.write_text(
+        '{"gateway_url": "http://127.0.0.1:9", "gateway_token": "secret"}'
+    )
     orig_build = hs_mod._build_daemon_session
 
     async def stop_after_parse(boot: dict, gateway: Any) -> Any:
@@ -491,3 +493,38 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(tmp_path) -
         await backend.stop()
 
 
+async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None:
+    _install_fuse_stub()
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.execution import ExecutionConnection
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    try:
+        assert backend.workdir is not None
+        ws_dir = backend.workdir
+        (ws_dir / "hello.txt").write_text("from worker")
+
+        rt = backend.bind()
+        bridge = ExecutionConnection(rt)
+        try:
+            fs = WorkspaceFSClient(rt, str(ws_dir), bridge=bridge)
+            # Multiple calls execute over one persistent stdio worker (0 per-op process spawns)
+            st = await fs.call("stat", "hello.txt")
+            assert st["st"]["size"] == 11
+            entries = await fs.call("readdir", "")
+            assert any(e["name"] == "hello.txt" for e in entries["entries"])
+            await fs.call("write_bytes", "sub/out.bin", raw=b"0123456789")
+            ranged = await fs.call("read_range_bytes", "sub/out.bin", offset=3, size=4)
+            assert ranged["raw"] == b"3456"
+            assert fs.worker_calls == 4
+            assert fs.shell_calls == 0
+        finally:
+            await fs.close_reader()
+            await bridge.aclose()
+    finally:
+        await backend.stop()

@@ -835,6 +835,10 @@ class HarnessSessionServer:
         session.hold()
         while not session.settled.is_set():
             await session.settled.wait()
+        if session.workspace_fs is not None and hasattr(
+            session.workspace_fs, "close_reader"
+        ):
+            await session.workspace_fs.close_reader()
         if session.execution_bridge is not None:
             await session.execution_bridge.checkpoint()
         if session.remote_tool_handler is not None:
@@ -1064,7 +1068,11 @@ async def _build_daemon_session(
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
         workspace_root=mountpoint if want_fuse else None,
-        workspace_fs=WorkspaceFSClient(ws_runtime, mountpoint) if want_fuse else None,
+        workspace_fs=(
+            WorkspaceFSClient(ws_runtime, mountpoint, bridge=bridge)
+            if want_fuse
+            else None
+        ),
     )
     return session, ws_backend, want_fuse
 

@@ -112,13 +112,190 @@ def _to_fuse_stat(st: dict[str, Any]) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-class WorkspaceFSClient:
-    """Async POSIX executor on a workspace `Runtime` using only portable `sh`."""
+_FS_WORKER_NAME = "vf_workspace_fs"
+_FS_WORKER_PID = "vf-workspace-fs-0"
+_FS_WORKER_SCRIPT = r"""
+import base64, errno, json, os, posixpath, stat, sys
 
-    def __init__(self, runtime: Runtime, root: str, *, op_timeout: float = _FUSE_OP_TIMEOUT) -> None:
+ROOT = os.path.realpath(sys.argv[1])
+
+def _st_dict(s):
+    return {
+        "mode": int(s.st_mode),
+        "size": int(s.st_size),
+        "nlink": int(s.st_nlink),
+        "uid": int(s.st_uid),
+        "gid": int(s.st_gid),
+        "atime": int(s.st_atime),
+        "mtime": int(s.st_mtime),
+        "ctime": int(s.st_ctime),
+    }
+
+def _abs_path(rel):
+    rel = (rel or "").lstrip("/")
+    full = posixpath.normpath(posixpath.join(ROOT, rel)) if rel else ROOT
+    if full != ROOT and not full.startswith(ROOT + "/"):
+        raise OSError(errno.EACCES, "path escapes workspace root")
+    return full
+
+def _guard_resolved(full, must_exist, require_regular=False):
+    if must_exist and not os.path.exists(full):
+        raise OSError(errno.ENOENT, full)
+    resolved = os.path.realpath(full)
+    if resolved != ROOT and not resolved.startswith(ROOT + "/"):
+        raise OSError(errno.EACCES, f"resolved path escapes workspace root: {full}")
+    if require_regular and os.path.exists(resolved):
+        if not stat.S_ISREG(os.stat(resolved).st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {full}")
+    return resolved
+
+def _handle(req):
+    op = req["op"]
+    full = _abs_path(req.get("path", ""))
+    if op == "stat":
+        return {"st": _st_dict(os.lstat(full))}
+    if op == "readdir":
+        entries = []
+        with os.scandir(full) as it:
+            for entry in it:
+                try:
+                    s = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append({"name": entry.name, "st": _st_dict(s)})
+        return {"entries": entries}
+    if op in ("read_all", "read_bytes"):
+        resolved = _guard_resolved(full, must_exist=True, require_regular=True)
+        max_b = int(req.get("max_bytes", 2 * 1024 * 1024))
+        with open(resolved, "rb") as f:
+            data = f.read(max_b + 1)
+        if len(data) > max_b:
+            raise OSError(errno.EFBIG, "file exceeds inline buffer limit")
+        return {"data": base64.b64encode(data).decode("ascii")}
+    if op in ("read_range", "read_range_bytes", "read"):
+        resolved = _guard_resolved(full, must_exist=True, require_regular=True)
+        off = int(req.get("offset", 0))
+        size = int(req.get("size", 1048576))
+        if size <= 0:
+            return {"data": ""}
+        with open(resolved, "rb") as f:
+            f.seek(off)
+            data = f.read(size)
+        return {"data": base64.b64encode(data).decode("ascii")}
+    if op in ("write_all", "write_bytes"):
+        resolved = _guard_resolved(full, must_exist=False, require_regular=True)
+        os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
+        data = base64.b64decode(req["data"])
+        with open(resolved, "wb") as f:
+            f.write(data)
+        return {"size": len(data)}
+    if op in ("write_range", "write_range_bytes", "write"):
+        resolved = _guard_resolved(full, must_exist=False, require_regular=True)
+        os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
+        off = int(req.get("offset", 0))
+        data = base64.b64decode(req["data"])
+        trunc = bool(req.get("truncate", False))
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if trunc else 0)
+        fd = os.open(resolved, flags, 0o644)
+        try:
+            if data:
+                os.lseek(fd, off, os.SEEK_SET)
+                written = 0
+                mv = memoryview(data)
+                while written < len(data):
+                    written += os.write(fd, mv[written:])
+        finally:
+            os.close(fd)
+        return {"written": len(data)}
+    if op == "create_excl":
+        resolved = _guard_resolved(full, must_exist=False, require_regular=True)
+        os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
+        fd = os.open(resolved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        os.close(fd)
+        return {}
+    if op == "create":
+        resolved = _guard_resolved(full, must_exist=False, require_regular=True)
+        os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
+        with open(resolved, "wb"):
+            pass
+        return {}
+    if op == "readlink":
+        return {"target": os.readlink(full)}
+    if op == "truncate":
+        resolved = _guard_resolved(full, must_exist=True, require_regular=True)
+        os.truncate(resolved, int(req["size"]))
+        return {}
+    if op == "chmod":
+        resolved = _guard_resolved(full, must_exist=True)
+        os.chmod(resolved, int(req["mode"]) & 0o7777)
+        return {}
+    if op == "mkdir":
+        os.mkdir(full, int(req.get("mode", 0o755)) & 0o7777)
+        return {}
+    if op == "symlink":
+        os.symlink(req["target"], full)
+        return {}
+    if op == "unlink":
+        try:
+            os.unlink(full)
+        except FileNotFoundError:
+            pass
+        return {}
+    if op == "rmdir":
+        os.rmdir(full)
+        return {}
+    if op == "rename":
+        dst = _abs_path(req["dst"])
+        os.replace(full, dst)
+        return {}
+    raise OSError(errno.ENOSYS, op)
+
+out = sys.stdout.buffer
+for raw in sys.stdin.buffer:
+    if not raw.strip():
+        continue
+    req_id = ""
+    try:
+        req = json.loads(raw)
+        req_id = req.get("id", "")
+        resp = {"id": req_id, "ok": True, **_handle(req)}
+    except OSError as exc:
+        resp = {"id": req_id, "ok": False, "errno": exc.errno or errno.EIO, "error": str(exc)}
+    except Exception as exc:
+        resp = {"id": req_id, "ok": False, "errno": errno.EIO, "error": str(exc)}
+    out.write((json.dumps(resp) + "\n").encode())
+    out.flush()
+"""
+
+
+class WorkspaceFSClient:
+    """Async POSIX executor on a workspace `Runtime`.
+
+    Uses a persistent stdio Python worker registered on `ExecutionConnection` when
+    Python 3 is available in the workspace (0 process spawns per FUSE RPC,checkpoint/restore
+    safe via `ExecutionConnection`), and falls back transparently to portable POSIX `sh`
+    on minimal Python-free images.
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        root: str,
+        *,
+        bridge: Any = None,
+        op_timeout: float = _FUSE_OP_TIMEOUT,
+    ) -> None:
         self.runtime = runtime
         self.root = posixpath.normpath(root or "/app")
+        self.bridge = bridge
         self.op_timeout = op_timeout
+        self._worker_state: str = "unprobed" if bridge is not None else "disabled"
+        self._worker_init_lock: Any = None
+        self._pending: dict[str, Any] = {}
+        self._reader_task: Any = None
+        self._stream_seq: int = 0
+        self.worker_calls: int = 0
+        self.shell_calls: int = 0
 
     def _abs_path(self, rel: str) -> str:
         rel = (rel or "").lstrip("/")
@@ -133,7 +310,9 @@ class WorkspaceFSClient:
         """Ensure symlinks inside the workspace cannot escape `self.root` or target special files."""
         q = shlex.quote(full)
         root_q = shlex.quote(self.root)
-        check_reg = ' && { [ ! -e "$r" ] || [ -f "$r" ] || exit 4; }' if require_regular else ""
+        check_reg = (
+            ' && { [ ! -e "$r" ] || [ -f "$r" ] || exit 4; }' if require_regular else ""
+        )
         mode = "-e" if must_exist else "-m"
         script = (
             f"r=$(realpath {mode} -- {q} 2>/dev/null || readlink -f -- {q} 2>/dev/null) || exit 2; "
@@ -223,11 +402,168 @@ class WorkspaceFSClient:
             with contextlib.suppress(Exception):
                 await self.runtime.run(["rm", "-f", "--", tmp], {})
 
+    async def close_reader(self) -> None:
+        import asyncio
+
+        task, self._reader_task = self._reader_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _ensure_worker(self) -> bool:
+        import asyncio
+
+        if self._worker_state == "disabled" or self.bridge is None:
+            return False
+        if self._worker_state == "ready":
+            if self._reader_task is None or self._reader_task.done():
+                self._reader_task = asyncio.create_task(self._pump_worker_stdout())
+            return True
+        if self._worker_init_lock is None:
+            self._worker_init_lock = asyncio.Lock()
+        async with self._worker_init_lock:
+            if self._worker_state == "ready":
+                if self._reader_task is None or self._reader_task.done():
+                    self._reader_task = asyncio.create_task(self._pump_worker_stdout())
+                return True
+            if self._worker_state == "disabled":
+                return False
+            probe = await self.runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    (
+                        "for p in python3 /usr/bin/python3 /usr/local/bin/python3; do "
+                        'if command -v "$p" >/dev/null 2>&1; then command -v "$p"; exit 0; fi; '
+                        "done; exit 1"
+                    ),
+                ],
+                {},
+            )
+            py = (
+                probe.stdout.strip().splitlines()[0]
+                if probe.exit_code == 0 and probe.stdout.strip()
+                else ""
+            )
+            if not py:
+                self._worker_state = "disabled"
+                return False
+            if _FS_WORKER_NAME not in self.bridge.commands:
+                self.bridge.register(
+                    _FS_WORKER_NAME,
+                    [py, "-I", "-u", "-c", _FS_WORKER_SCRIPT, self.root],
+                    {},
+                )
+            try:
+                await self.bridge.handle(
+                    {
+                        "request_id": f"fs-open-{uuid.uuid4().hex}",
+                        "operation": "open",
+                        "process_id": _FS_WORKER_PID,
+                        "worker": _FS_WORKER_NAME,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                self._worker_state = "disabled"
+                return False
+            self._worker_state = "ready"
+            self._reader_task = asyncio.create_task(self._pump_worker_stdout())
+            return True
+
+    async def _pump_worker_stdout(self) -> None:
+        import asyncio
+
+        buf = bytearray()
+        try:
+            while self.bridge is not None and not getattr(self.bridge, "closed", False):
+                try:
+                    async for seq, chunk in self.bridge.iter_stream(
+                        _FS_WORKER_PID, "stdout", after_seq=self._stream_seq
+                    ):
+                        self._stream_seq = seq
+                        buf.extend(chunk)
+                        while (nl := buf.find(b"\n")) != -1:
+                            line = bytes(buf[:nl])
+                            del buf[: nl + 1]
+                            if not line.strip():
+                                continue
+                            try:
+                                msg = json.loads(line)
+                            except ValueError:
+                                continue
+                            fut = self._pending.pop(str(msg.get("id", "")), None)
+                            if fut is not None and not fut.done():
+                                fut.set_result(msg)
+                    # EOF means worker exited; disable persistent worker and wake waiters
+                    self._worker_state = "disabled"
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    await asyncio.sleep(0.05)
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(
+                        OSError(errno.EIO, "workspace fs worker stream closed")
+                    )
+            self._pending.clear()
+
+    async def _call_worker(
+        self, op: str, path: str = "", **kwargs: Any
+    ) -> dict[str, Any]:
+        import asyncio
+
+        assert self.bridge is not None
+        req_id = uuid.uuid4().hex
+        wire_kwargs = dict(kwargs)
+        want_raw = op in ("read_bytes", "read_range_bytes")
+        if "raw" in wire_kwargs:
+            wire_kwargs["data"] = base64.b64encode(wire_kwargs.pop("raw")).decode(
+                "ascii"
+            )
+        payload = {"id": req_id, "op": op, "path": path, **wire_kwargs}
+        line = (json.dumps(payload) + "\n").encode()
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        try:
+            await self.bridge.handle(
+                {
+                    "request_id": f"fs-req-{req_id}",
+                    "operation": "write",
+                    "process_id": _FS_WORKER_PID,
+                    "data": base64.b64encode(line).decode("ascii"),
+                }
+            )
+            resp = await fut
+        finally:
+            self._pending.pop(req_id, None)
+        if not resp.get("ok", False):
+            raise OSError(
+                int(resp.get("errno") or errno.EIO), str(resp.get("error") or op)
+            )
+        self.worker_calls += 1
+        if want_raw:
+            return {"raw": base64.b64decode(resp["data"])}
+        resp.pop("id", None)
+        resp.pop("ok", None)
+        return resp
+
     async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         import asyncio
 
         try:
             async with asyncio.timeout(self.op_timeout):
+                if await self._ensure_worker():
+                    try:
+                        return await self._call_worker(op, path, **kwargs)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EIO,):
+                            raise
+                        if self._worker_state != "disabled":
+                            raise
+                self.shell_calls += 1
                 return await self._call_inner(op, path, **kwargs)
         except TimeoutError as exc:
             raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
@@ -480,7 +816,9 @@ class _RelayFSClient:
                 return data
             except TimeoutError as exc:
                 self._reset()
-                raise OSError(errno.ETIMEDOUT, str(exc or "workspace-fs timeout")) from exc
+                raise OSError(
+                    errno.ETIMEDOUT, str(exc or "workspace-fs timeout")
+                ) from exc
             except OSError as exc:
                 if (
                     exc.errno
@@ -551,9 +889,7 @@ def _make_fuse_ops(
         def _total_buffered_bytes(self) -> int:
             with self._cache_lock:
                 return sum(
-                    len(h.buf)
-                    for h in self._handles.values()
-                    if h.buf is not None
+                    len(h.buf) for h in self._handles.values() if h.buf is not None
                 )
 
         def init(self, path: str) -> None:
@@ -1297,7 +1633,11 @@ class _AsyncLoopFSClient:
     RAW_BYTES = True
 
     def __init__(
-        self, fs_client: WorkspaceFSClient, loop: Any, *, timeout: float = _FUSE_OP_TIMEOUT
+        self,
+        fs_client: WorkspaceFSClient,
+        loop: Any,
+        *,
+        timeout: float = _FUSE_OP_TIMEOUT,
     ) -> None:
         self._fs = fs_client
         self._loop = loop
@@ -1466,7 +1806,9 @@ class WorkspaceFuseMount:
                 await asyncio.sleep(0.05)
             log_tail = ""
             with contextlib.suppress(OSError):
-                log_tail = Path(f"{tmp_dir}/fuse.log").read_text(errors="replace")[-800:]
+                log_tail = Path(f"{tmp_dir}/fuse.log").read_text(errors="replace")[
+                    -800:
+                ]
             await self.unmount()
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise RuntimeError(
