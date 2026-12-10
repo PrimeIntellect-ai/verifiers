@@ -63,10 +63,15 @@ async def test_image_blobs_externalize_validate_and_rehydrate(tmp_path: Path) ->
     )
     assert list((blobs_dir / sha[:2]).iterdir()) == [blobs_dir / sha[:2] / name]
 
-    # write_episode externalizes inline raster screenshots before appending traces.jsonl.
-    write_episode(
-        run, Episode(env=EnvInfo(id="demo"), task=trace.task, traces=[trace], ok=True)
-    )
+    # write_episode leaves inline screenshots intact by default and externalizes when blobs_dir is passed.
+    episode = Episode(env=EnvInfo(id="demo"), task=trace.task, traces=[trace], ok=True)
+    plain_run = tmp_path / "plain"
+    plain_run.mkdir()
+    write_episode(plain_run, episode)
+    plain_line = (plain_run / TRACES_FILE).read_bytes().splitlines()[0]
+    assert data_uri.encode() in plain_line and b"vf-blob://" not in plain_line
+
+    write_episode(run, episode, blobs_dir=blobs_dir)
     saved_line = (run / TRACES_FILE).read_bytes().splitlines()[0]
     assert uri.encode() in saved_line and b"data:image/" not in saved_line
     assert blob_path(run, name) == (blobs_dir / sha[:2] / name).resolve()
