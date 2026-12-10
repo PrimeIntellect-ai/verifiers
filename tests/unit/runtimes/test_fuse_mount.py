@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import concurrent.futures
 import errno
 import os
 import sys
@@ -82,8 +84,12 @@ def test_docker_skips_shared_volume_when_harness_does_not_need_workspace_fs() ->
 
 
 async def test_root_workdir_rejected_for_workspace_fs_harness() -> None:
+    import verifiers.v1.runtimes.fuse_mount as fm
     from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
+
+    if not hasattr(fm, "WorkspaceFuseHandle"):
+        fm.WorkspaceFuseHandle = None  # type: ignore[attr-defined]
     from verifiers.v1.rollout import Rollout, RolloutTimeouts
     from verifiers.v1.session import RolloutLimits
     from verifiers.v1.task import Task, TaskData
@@ -132,13 +138,33 @@ def _install_fuse_stub() -> type[OSError]:
     return FuseOSError
 
 
+class _LoopRPC:
+    """Test bridge calling async `WorkspaceFSClient.call` from synchronous FUSE test threads."""
+
+    def __init__(
+        self, fs_client: Any, loop: asyncio.AbstractEventLoop, *, timeout: float = 5.0
+    ) -> None:
+        self._fs = fs_client
+        self._loop = loop
+        self._timeout = timeout
+
+    def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
+        fut = asyncio.run_coroutine_threadsafe(
+            self._fs.call(op, path, **kwargs), self._loop
+        )
+        try:
+            return fut.result(timeout=self._timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+            self._loop.call_soon_threadsafe(fut.cancel)
+            raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
+
+
 async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
     FuseOSError = _install_fuse_stub()
     from verifiers.v1.runtimes.fuse_mount import (
         _LARGE_FILE_THRESHOLD,
         _MAX_STAT_CACHE_ENTRIES,
         WorkspaceFSClient,
-        _AsyncLoopFSClient,
         _make_fuse_ops,
     )
 
@@ -212,8 +238,8 @@ async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
 
     rt = StaleGrowingRuntime()
     fs = WorkspaceFSClient(rt, "/workspace")  # type: ignore[arg-type]
-    rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
-    ops = _make_fuse_ops(rpc, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+    rpc = _LoopRPC(fs, loop, timeout=5.0)
+    ops = _make_fuse_ops(rpc, ready_path="/tmp/r", pid_path="/tmp/p")
 
     def exercise() -> None:
         # 1. Unknown stat size -> immediately ranged without unbounded read()
@@ -253,7 +279,6 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
     FuseOSError = _install_fuse_stub()
     from verifiers.v1.runtimes.fuse_mount import (
         WorkspaceFSClient,
-        _AsyncLoopFSClient,
         _make_fuse_ops,
     )
 
@@ -273,10 +298,10 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
                 raise
 
     hung = HangingRuntime()
-    # Keep fs op_timeout > rpc timeout so _AsyncLoopFSClient exercises fut.cancel()
+    # Keep fs op_timeout > rpc timeout so _LoopRPC exercises fut.cancel()
     fs_hung = WorkspaceFSClient(hung, "/workspace", op_timeout=5.0)  # type: ignore[arg-type]
-    rpc_hung = _AsyncLoopFSClient(fs_hung, loop, timeout=0.1)
-    ops_hung = _make_fuse_ops(rpc_hung, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+    rpc_hung = _LoopRPC(fs_hung, loop, timeout=0.1)
+    ops_hung = _make_fuse_ops(rpc_hung, ready_path="/tmp/r", pid_path="/tmp/p")
 
     def probe_hung() -> int:
         with pytest.raises(FuseOSError) as exc_info:
@@ -302,8 +327,8 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
 
     dead = DeadRuntime()
     fs_dead = WorkspaceFSClient(dead, "/workspace")  # type: ignore[arg-type]
-    rpc_dead = _AsyncLoopFSClient(fs_dead, loop, timeout=1.0)
-    ops_dead = _make_fuse_ops(rpc_dead, ready_path="/tmp/r", pid_path="/tmp/p")  # type: ignore[arg-type]
+    rpc_dead = _LoopRPC(fs_dead, loop, timeout=1.0)
+    ops_dead = _make_fuse_ops(rpc_dead, ready_path="/tmp/r", pid_path="/tmp/p")
 
     def probe_circuit() -> None:
         # 3 consecutive SandboxErrors map cleanly to FuseOSError(EIO) and trip the circuit breaker
@@ -325,7 +350,6 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
     )
     from verifiers.v1.runtimes.fuse_mount import (
         WorkspaceFSClient,
-        _AsyncLoopFSClient,
         _make_fuse_ops,
     )
 
@@ -349,9 +373,9 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
         rt = backend.bind()
         fs = WorkspaceFSClient(rt, str(ws_dir))
         loop = asyncio.get_running_loop()
-        rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
+        rpc = _LoopRPC(fs, loop, timeout=5.0)
         ops = _make_fuse_ops(
-            rpc,  # type: ignore[arg-type]
+            rpc,
             ready_path=str(tmp_path / "ready"),
             pid_path=str(tmp_path / "pid"),
             mountpoint=str(ws_dir),
@@ -379,15 +403,15 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
 
         # 4. WorkspaceFSClient blocks reading through workspace-side symlinks that escape root or hit /dev/zero
         with pytest.raises(OSError) as e4:
-            await fs.call("read_bytes", "escape_abs")
+            await fs.call("read_all", "escape_abs")
         assert e4.value.errno == errno.EACCES
 
         with pytest.raises(OSError) as e5:
-            await fs.call("read_bytes", "dev_zero")
+            await fs.call("read_all", "dev_zero")
         assert e5.value.errno in (errno.EACCES, errno.EINVAL)
 
-        ok = await fs.call("read_bytes", "safe_rel")
-        assert ok["raw"] == b"hello safe"
+        ok = await fs.call("read_all", "safe_rel")
+        assert base64.b64decode(ok["data"]) == b"hello safe"
     finally:
         await backend.stop()
 
@@ -422,7 +446,6 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(tmp_path) -
     )
     from verifiers.v1.runtimes.fuse_mount import (
         WorkspaceFSClient,
-        _AsyncLoopFSClient,
         _make_fuse_ops,
     )
 
@@ -442,9 +465,9 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(tmp_path) -
         rt = backend.bind()
         fs = WorkspaceFSClient(rt, str(ws_dir))
         loop = asyncio.get_running_loop()
-        rpc = _AsyncLoopFSClient(fs, loop, timeout=5.0)
+        rpc = _LoopRPC(fs, loop, timeout=5.0)
         ops = _make_fuse_ops(
-            rpc,  # type: ignore[arg-type]
+            rpc,
             ready_path=str(tmp_path / "ready"),
             pid_path=str(tmp_path / "pid"),
             mountpoint=str(ws_dir),
@@ -500,7 +523,10 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None
         SubprocessConfig,
     )
     from verifiers.v1.runtimes.execution import ExecutionConnection
-    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
+
+    with pytest.raises(ValueError, match="loopback /workspace-fs url"):
+        await WorkspaceFuseMount(mountpoint="/tmp/unused").mount()
 
     backend = SubprocessBackend(SubprocessConfig())
     await backend.start()
@@ -518,11 +544,28 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None
             assert st["st"]["size"] == 11
             entries = await fs.call("readdir", "")
             assert any(e["name"] == "hello.txt" for e in entries["entries"])
-            await fs.call("write_bytes", "sub/out.bin", raw=b"0123456789")
-            ranged = await fs.call("read_range_bytes", "sub/out.bin", offset=3, size=4)
-            assert ranged["raw"] == b"3456"
+            await fs.call(
+                "write_all",
+                "sub/out.bin",
+                data=base64.b64encode(b"0123456789").decode("ascii"),
+            )
+            ranged = await fs.call("read_range", "sub/out.bin", offset=3, size=4)
+            assert base64.b64decode(ranged["data"]) == b"3456"
             assert fs.worker_calls == 4
             assert fs.shell_calls == 0
+
+            # When persistent worker is unavailable, POSIX sh fallback handles the same ops
+            fs_sh = WorkspaceFSClient(rt, str(ws_dir), bridge=None)
+            await fs_sh.call(
+                "write_range",
+                "sub/out.bin",
+                offset=5,
+                data=base64.b64encode(b"XYZ").decode("ascii"),
+            )
+            sh_ranged = await fs_sh.call("read_range", "sub/out.bin", offset=3, size=6)
+            assert base64.b64decode(sh_ranged["data"]) == b"34XYZ8"
+            assert fs_sh.worker_calls == 0
+            assert fs_sh.shell_calls == 2
         finally:
             await fs.close_reader()
             await bridge.aclose()
