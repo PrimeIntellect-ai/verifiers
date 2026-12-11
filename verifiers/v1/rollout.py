@@ -1131,18 +1131,17 @@ class Rollout:
                 break
             except Exception as error:  # noqa: BLE001
                 resume_error = error
-                if (
-                    "sandbox is paused" in str(error).lower()
-                    and not self._closed
-                    and self._agent_runtime is not None
-                ):
-                    ensure = getattr(
-                        self._agent_runtime.backend, "ensure_running", None
-                    )
-                    if callable(ensure):
-                        with contextlib.suppress(Exception):
-                            await run_shielded(ensure())
                 if attempt < len(resume_backoffs) and not self._closed:
+                    if (
+                        "sandbox is paused" in str(error).lower()
+                        and self._agent_runtime is not None
+                    ):
+                        ensure = getattr(
+                            self._agent_runtime.backend, "ensure_running", None
+                        )
+                        if callable(ensure):
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(ensure(), timeout=30.0)
                     await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
         if resume_error is not None and not self._closed:
             abort_error = SandboxError(

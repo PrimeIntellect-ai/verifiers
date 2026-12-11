@@ -14,6 +14,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
@@ -283,6 +284,7 @@ async def compose_services(
     *,
     trust_compose: bool = False,
     setup_timeout: float | None = None,
+    workspace_volume: str | None = None,
 ) -> AsyncIterator[tuple[dict[str, DockerBackend], Callable[[], Awaitable[str]]]]:
     """Own one Compose attempt and lend its services until the context exits."""
     if not isinstance(config, DockerConfig):
@@ -346,7 +348,20 @@ async def compose_services(
                 main.pop("image", None)
             if "workdir" in main:
                 main["working_dir"] = main.pop("workdir")
-            overlay = {"services": {spec.workspace: main}}
+            overlay: dict[str, Any] = {"services": {spec.workspace: main}}
+            shared_vol_mounted = False
+            if workspace_volume:
+                ws_workdir = (
+                    config.workdir
+                    or services[spec.workspace].get("working_dir")
+                    or "/app"
+                )
+                if ws_workdir != "/":
+                    main.setdefault("volumes", []).append(
+                        f"{workspace_volume}:{ws_workdir}"
+                    )
+                    overlay["volumes"] = {workspace_volume: {}}
+                    shared_vol_mounted = True
             # Port publication belongs to the service that owns main's network.
             publish = overlay["services"].setdefault(owner, {})
             if config.cpu is not None:
@@ -391,6 +406,18 @@ async def compose_services(
                 raise SandboxError(
                     f"Compose requires workspace service {spec.workspace!r}"
                 )
+            if shared_vol_mounted and workspace_volume:
+                actual_vol = await cli(
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{range .Mounts}}{{if eq .Destination "
+                    + json.dumps(backends[spec.workspace].config.workdir)
+                    + "}}{{.Name}}{{end}}{{end}}",
+                    backends[spec.workspace]._container or "",
+                )
+                vol_name = actual_vol.stdout.strip() or workspace_volume
+                backends[spec.workspace]._workspace_volume = vol_name
         yield (
             backends,
             partial(compose, "stop", spec.workspace, timeout=60),

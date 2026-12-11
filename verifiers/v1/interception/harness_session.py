@@ -297,6 +297,7 @@ class HarnessSessionServer:
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
             trust_env=False,
         )
+        self._tool_client_uses: dict[httpx.AsyncClient, int] = {self._tool_client: 0}
         self._tool_clients: list[httpx.AsyncClient] = [self._tool_client]
 
     async def start(self) -> str:
@@ -481,9 +482,7 @@ class HarnessSessionServer:
         except ValueError as error:
             return _error_response(dialect, str(error), status=400)
 
-        idempotency_key = (
-            request.headers.get(IDEMPOTENCY_KEY_HEADER) or uuid.uuid4().hex
-        )
+        idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or None
         upstream_headers = {
             k: v
             for k, v in upstream_headers.items()
@@ -595,6 +594,7 @@ class HarnessSessionServer:
 
         if status >= 400:
             local_turn.abandon()
+            self._pending_outcomes = prev_outcomes + self._pending_outcomes
             return _error_response(
                 dialect,
                 str(gw_resp.get("error") or f"gateway HTTP {status}"),
@@ -665,7 +665,10 @@ class HarnessSessionServer:
                 if v is not None and metrics_before.get(k) != v
             }
             host_node = int(gw_resp["node"])
-            outcome: dict[str, Any] = {"node": host_node}
+            outcome: dict[str, Any] = {
+                "node": host_node,
+                "outcome_id": uuid.uuid4().hex,
+            }
             if response_rewrites:
                 outcome["response_rewrites"] = [
                     r.model_dump(mode="json") for r in response_rewrites
@@ -690,7 +693,7 @@ class HarnessSessionServer:
                 return _error_response(
                     dialect, f"rollout stopped: {stop_name}", status=400
                 )
-            if len(outcome) > 1:
+            if len(outcome) > 2:
                 self._pending_outcomes.append(outcome)
 
         await session.flowing.wait()
@@ -828,6 +831,7 @@ class HarnessSessionServer:
         delay = 0.25
         stale_retried = False
         response: httpx.Response | None = None
+        chosen_client: httpx.AsyncClient | None = None
         while True:
             while self._tools_held or name not in self._tool_upstreams:
                 if self._tools_held:
@@ -837,19 +841,23 @@ class HarnessSessionServer:
                     await reconfig.wait()
             upstream_base = self._tool_upstreams[name]
             reconfig = self._tools_reconfigured
+            client = self._tool_client
+            self._tool_client_uses[client] = self._tool_client_uses.get(client, 0) + 1
             if is_call:
                 self._open_tool_calls += 1
                 self._tools_drained.clear()
             try:
-                req = self._tool_client.build_request(
+                req = client.build_request(
                     request.method,
                     f"{upstream_base}{suffix}",
                     headers=headers,
                     content=body or None,
                 )
-                response = await self._tool_client.send(req, stream=True)
+                response = await client.send(req, stream=True)
+                chosen_client = client
                 break
             except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                await self._release_tool_client(client)
                 if is_call:
                     self._open_tool_calls -= 1
                     if self._open_tool_calls == 0:
@@ -873,18 +881,20 @@ class HarnessSessionServer:
                 httpx.ReadError,
                 httpx.WriteError,
             ) as error:
+                await self._release_tool_client(client)
+                if not is_call and not stale_retried:
+                    stale_retried = True
+                    continue
                 if is_call:
                     self._open_tool_calls -= 1
                     if self._open_tool_calls == 0:
                         self._tools_drained.set()
-                if not stale_retried:
-                    stale_retried = True
-                    continue
                 return web.json_response(
                     {"error": f"tool VM {name!r} error: {error}"},
                     status=502,
                 )
             except httpx.TransportError as error:
+                await self._release_tool_client(client)
                 if is_call:
                     self._open_tool_calls -= 1
                     if self._open_tool_calls == 0:
@@ -894,6 +904,7 @@ class HarnessSessionServer:
                     status=504 if isinstance(error, httpx.TimeoutException) else 502,
                 )
             except BaseException:
+                await self._release_tool_client(client)
                 if is_call:
                     self._open_tool_calls -= 1
                     if self._open_tool_calls == 0:
@@ -921,11 +932,15 @@ class HarnessSessionServer:
                 request.transport.close()
             return stream
         finally:
-            await run_shielded(response.aclose())
-            if is_call:
-                self._open_tool_calls -= 1
-                if self._open_tool_calls == 0:
-                    self._tools_drained.set()
+            try:
+                await run_shielded(response.aclose())
+            finally:
+                if chosen_client is not None:
+                    await run_shielded(self._release_tool_client(chosen_client))
+                if is_call:
+                    self._open_tool_calls -= 1
+                    if self._open_tool_calls == 0:
+                        self._tools_drained.set()
 
     # --- Host-to-Session control socket handlers -------------------------------
 
@@ -942,17 +957,41 @@ class HarnessSessionServer:
             self.session.allowed_tool_roots = tuple(str(r) for r in roots)
         return web.json_response({"ok": True})
 
-    async def control_configure_tools(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        upstreams = body.get("upstreams") or {}
-        for name, url in upstreams.items():
-            self._tool_upstreams[str(name)] = str(url).rstrip("/")
+    async def _release_tool_client(self, client: httpx.AsyncClient) -> None:
+        uses = self._tool_client_uses.get(client, 0) - 1
+        if uses > 0:
+            self._tool_client_uses[client] = uses
+            return
+        self._tool_client_uses.pop(client, None)
+        if client is not self._tool_client:
+            if client in self._tool_clients:
+                self._tool_clients.remove(client)
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
+    async def _rotate_tool_client(self) -> None:
         self._tool_client = httpx.AsyncClient(
             timeout=httpx.Timeout(None, connect=10.0),
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
             trust_env=False,
         )
+        self._tool_client_uses[self._tool_client] = 0
         self._tool_clients.append(self._tool_client)
+        for client in list(self._tool_clients):
+            if client is not self._tool_client and not self._tool_client_uses.get(
+                client, 0
+            ):
+                self._tool_clients.remove(client)
+                self._tool_client_uses.pop(client, None)
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+
+    async def control_configure_tools(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        upstreams = body.get("upstreams") or {}
+        for name, url in upstreams.items():
+            self._tool_upstreams[str(name)] = str(url).rstrip("/")
+        await self._rotate_tool_client()
         self._tools_reconfigured.set()
         self._tools_reconfigured = asyncio.Event()
         return web.json_response({"ok": True})
@@ -1066,12 +1105,7 @@ class HarnessSessionServer:
         session = self.session
         if self._on_workspace_reset is not None:
             self._on_workspace_reset()
-        self._tool_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(None, connect=10.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
-            trust_env=False,
-        )
-        self._tool_clients.append(self._tool_client)
+        await self._rotate_tool_client()
         if session.execution_bridge is not None:
             with contextlib.suppress(Exception):
                 await session.execution_bridge.reattach()
@@ -1085,11 +1119,19 @@ class HarnessSessionServer:
         session = self.session
         outcomes = list(self._pending_outcomes)
         self._pending_outcomes.clear()
-        for outcome in outcomes:
-            with contextlib.suppress(Exception):
-                await self.gateway.post_json(
+        unapplied: list[dict[str, Any]] = []
+        for idx, outcome in enumerate(outcomes):
+            try:
+                status, _ = await self.gateway.post_json(
                     f"/gateway/turn/{outcome['node']}/outcome", outcome
                 )
+                if status >= 400:
+                    unapplied.append(outcome)
+            except Exception:  # noqa: BLE001
+                unapplied.extend(outcomes[idx:])
+                break
+        if unapplied:
+            self._pending_outcomes = unapplied + self._pending_outcomes
         info = dict(session.trace.info)
         if self.fuse_mount is not None and hasattr(self.fuse_mount, "snapshot_stats"):
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()

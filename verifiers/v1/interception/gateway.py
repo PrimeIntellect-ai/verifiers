@@ -101,6 +101,13 @@ def _apply_outcome_to_trace(
     """Apply post-response hook rewrites, metrics, and stops to the host Trace."""
     if node < 0 or node >= len(session.trace.nodes):
         raise ValueError(f"unknown trace node {node}")
+    outcome_id = payload.get("outcome_id")
+    if isinstance(outcome_id, str) and outcome_id:
+        applied: set[str] = getattr(session, "_applied_outcome_ids", None) or set()
+        if outcome_id in applied:
+            return
+        applied.add(outcome_id)
+        session._applied_outcome_ids = applied  # type: ignore[attr-defined]
     if rewritten := payload.get("rewritten_message"):
         msg = AssistantMessage.model_validate(rewritten)
         # Preserve the sampled node's training tokens and routed_experts intact.
@@ -561,6 +568,40 @@ async def handle_gateway_judge(
                 clip(str(error)),
             )
             return web.json_response({"error": str(error)}, status=502)
+        result_obj = raw.get("result", raw) if isinstance(raw, dict) else raw
+        has_images = bool(eval_body.get("images"))
+        has_state = "state" in eval_body
+        answers = result_obj.get("answers") if isinstance(result_obj, dict) else None
+        logged_req = dict(eval_body)
+        if has_images:
+            imgs = logged_req.pop("images", None)
+            if isinstance(imgs, list):
+                logged_req["image_count"] = len(imgs)
+        judge_usage: Usage | None = None
+        if isinstance(result_obj, dict) and isinstance(
+            raw_usage := result_obj.get("usage"), dict
+        ):
+            judge_usage = Usage(
+                prompt_tokens=int(
+                    raw_usage.get("inputTokens", raw_usage.get("input_tokens", 0)) or 0
+                ),
+                completion_tokens=int(
+                    raw_usage.get("outputTokens", raw_usage.get("output_tokens", 0))
+                    or 0
+                ),
+                cost=raw_usage.get("cost"),
+            )
+        from verifiers.v1.judge import JudgeResponse
+
+        session.trace.record_judge_call(
+            name=name,
+            request=logged_req,
+            response=JudgeResponse(
+                text=json.dumps(answers if (has_images or has_state) else raw),
+                usage=judge_usage,
+            ),
+        )
+        session.trace.notify()
         return web.json_response({"raw": raw})
     kwargs = body.get("kwargs")
     if not isinstance(kwargs, dict):

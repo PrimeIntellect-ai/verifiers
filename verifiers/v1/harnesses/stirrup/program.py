@@ -63,9 +63,11 @@ class RuntimeCodeExecutionParams(BaseModel):
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
-    def __init__(self, cwd: str):
+    def __init__(self, cwd: str, *, gate_url: str = "", gate_secret: str = ""):
         super().__init__()
         self.workspace = Path(cwd)
+        self.gate_url = gate_url
+        self.gate_secret = gate_secret
 
     async def __aenter__(self):
         # The pinned local backend only exposes temporary directories and its
@@ -78,21 +80,39 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
 
-    def _resolve_and_validate_path(self, path: str) -> Path:
+    async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
             raise RuntimeError("ExecutionEnvironment not started.")
-        resolved = Path(path)
-        return resolved if resolved.is_absolute() else self._temp_dir / resolved
-
-    async def file_exists(self, path: str) -> bool:
-        resolved = self._resolve_and_validate_path(path)
-        if resolved.exists():
-            return resolved.is_file()
+        target = Path(path)
+        if not target.is_absolute():
+            target = self._temp_dir / target
+        try:
+            resolved = target.resolve()
+            in_workspace = resolved.is_relative_to(self._temp_dir.resolve())
+        except OSError:
+            in_workspace = False
+        if in_workspace:
+            return resolved.exists() and resolved.is_file()
         # Files outside the mounted workspace (e.g. `/tmp/verdict.json` in an
-        # agentic judge) live in the worker sandbox rather than the harness VM.
-        return self._temp_dir is not None and not resolved.is_relative_to(
-            self._temp_dir
+        # agentic judge) live in the worker sandbox; verify existence remotely
+        # while keeping local `read_file_bytes`/`write_file_bytes` confined by
+        # `super()._resolve_and_validate_path`.
+        if not self.gate_url:
+            return False
+        import shlex
+
+        decision = await asyncio.to_thread(
+            remote_tool_decision,  # noqa: F821 - injected shared client
+            self.gate_url,
+            self.gate_secret,
+            "code_exec",
+            {"cmd": f"test -f -- {shlex.quote(str(target))}"},
+            f"vf-finish-check-{uuid4().hex}",
         )
+        if decision.get("action") != "result":
+            return False
+        content = decision.get("message", {}).get("content", "")
+        return "[Command finished with exit code " not in str(content)
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(
@@ -241,7 +261,14 @@ class Session:
                 context_window_tokens=args.context_window_tokens,
                 max_retries=0,  # Verifiers owns request recovery.
             )
-            tools = [RuntimeCodeExecToolProvider(self.cwd), WebToolProvider()]
+            tools = [
+                RuntimeCodeExecToolProvider(
+                    self.cwd,
+                    gate_url=args.tool_interception_url,
+                    gate_secret=args.api_key,
+                ),
+                WebToolProvider(),
+            ]
             if self.servers:
                 tools.append(
                     MCPToolProvider(

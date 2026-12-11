@@ -459,6 +459,9 @@ class Deployment:
                     *(b.stop() for b in self._owned_backends),
                     return_exceptions=True,
                 )
+                for b in self._owned_backends:
+                    if getattr(b, "_owns_workspace_volume", False):
+                        await asyncio.to_thread(b.cleanup)
 
         if self._close_task is None:
             self._close_task = asyncio.create_task(release())

@@ -1,6 +1,7 @@
 """Split execution, local Compose, and native Prime service VMs."""
 
 import asyncio
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
@@ -97,6 +98,9 @@ class _DirectDeployment(_DeploymentStrategy):
                 # Start the workspace container first so Docker populates the named
                 # volume from the task image's `workdir` before the harness mounts it.
                 await d.own(d.execution_backend)
+                d.harness_backend._workspace_volume = (
+                    d.execution_backend._workspace_volume
+                )
                 if d.execution_backend.config.workdir:
                     d.harness_backend.config = d.harness_backend.config.model_copy(
                         update={"workdir": d.execution_backend.config.workdir}
@@ -144,10 +148,16 @@ class _ContainerDeployment(_DeploymentStrategy):
     async def start(self, d):
         if d.borrowed_runtime is not None:
             raise ValueError("a composed deployment cannot borrow a single target")
+        needs_fs = d.harness is not None and d.harness.needs_workspace_fs
+        ws_volume = f"vf-ws-{uuid.uuid4().hex[:16]}" if needs_fs else None
         self._services = await d.enter(AsyncExitStack())
         services, self._stop_main = await self._services.enter_async_context(
             compose_services(
-                d.backend.config, d.spec, d.env, trust_compose=d.config.trust_compose
+                d.backend.config,
+                d.spec,
+                d.env,
+                trust_compose=d.config.trust_compose,
+                workspace_volume=ws_volume,
             )
         )
         d.target_backends = dict(services)

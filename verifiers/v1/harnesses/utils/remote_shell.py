@@ -206,19 +206,27 @@ def _path_within_roots(
     return False
 
 
-_WRITE_TOOL_NAMES = frozenset(
+_READ_ONLY_TOOL_NAMES = frozenset(
     {
-        "write",
-        "edit",
-        "multiedit",
-        "multi_edit",
-        "write_file",
-        "edit_file",
-        "replace",
-        "notebookedit",
-        "notebook_edit",
-        "apply_patch",
-        "patch",
+        "read",
+        "read_file",
+        "view",
+        "cat",
+        "glob",
+        "grep",
+        "rg",
+        "ripgrep",
+        "search",
+        "find",
+        "find_by_name",
+        "grep_search",
+        "list",
+        "ls",
+        "list_dir",
+        "list_directory",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
     }
 )
 
@@ -238,7 +246,7 @@ def validate_workspace_tool_paths(
             return None
     if not isinstance(arguments, dict):
         return None
-    is_write = bool(tool_name and tool_name.lower() in _WRITE_TOOL_NAMES) or any(
+    has_write_key = any(
         k in arguments
         for k in (
             "old_str",
@@ -247,9 +255,20 @@ def validate_workspace_tool_paths(
             "newString",
             "old_string",
             "new_string",
+            "content",
+            "contents",
+            "text",
+            "edits",
+            "patch",
+            "patchText",
+            "new_source",
         )
     )
-    roots = () if is_write else allowed_roots
+    is_read_only = (
+        bool(tool_name and tool_name.lower() in _READ_ONLY_TOOL_NAMES)
+        and not has_write_key
+    )
+    roots = allowed_roots if is_read_only else ()
     for key in _PATH_KEYS:
         val = arguments.get(key)
         if isinstance(val, str) and not _path_within_roots(val, workspace_root, roots):
@@ -324,11 +343,19 @@ class WorkspaceShellTools:
             else:
                 await asyncio.sleep(0.2)
 
-    async def _read_job_output(self, job: _Job) -> str:
+    async def _read_job_output(self, job: _Job) -> tuple[str, int]:
         with contextlib.suppress(Exception):
+            size_res = await self.runtime.run(
+                ["sh", "-c", 'wc -c < "$1" 2>/dev/null || echo 0', "sh", job.log],
+                {},
+            )
+            total_bytes = int(size_res.stdout.strip() or 0)
             data = await self.runtime.read(job.log)
-            return data[-_JOB_MAX_BYTES:].decode(errors="replace")
-        return ""
+            tail = data[-_JOB_MAX_BYTES:]
+            if total_bytes < len(tail):
+                total_bytes = len(data)
+            return tail.decode(errors="replace"), total_bytes
+        return "", job.cursor
 
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
@@ -341,7 +368,9 @@ class WorkspaceShellTools:
                 (
                     f"if [ -s {pid_q} ]; then pid=$(cat {pid_q}); "
                     'kill -TERM -"$pid" "$pid" 2>/dev/null || true; '
-                    'sleep 0.2; kill -KILL -"$pid" "$pid" 2>/dev/null || true; fi; '
+                    'pkill -TERM -P "$pid" 2>/dev/null || true; '
+                    'sleep 0.2; kill -KILL -"$pid" "$pid" 2>/dev/null || true; '
+                    'pkill -KILL -P "$pid" 2>/dev/null || true; fi; '
                     f'[ -f {exit_q} ] || printf "%s\\n" -9 > {exit_q}'
                 ),
             ],
@@ -357,22 +386,27 @@ class WorkspaceShellTools:
         log, pid_file, exit_file = f"{prefix}.log", f"{prefix}.pid", f"{prefix}.exit"
         script_file = f"{prefix}.sh"
         await self.runtime.write(script_file, (_with_cwd(command, cwd) + "\n").encode())
-        # Run in the workspace with file-backed PID and exit-code tracking so
-        # background jobs hold no host stream and survive VM checkpoints.
+        # Run in a dedicated session (`setsid` when available) with file-backed PID
+        # and exit-code tracking so background jobs hold no host stream, survive VM
+        # checkpoints, and `_kill_job` / timeout watchdogs reap the entire process group.
         watchdog = (
-            f'(sleep {timeout:g}; kill -TERM "$pid" 2>/dev/null || true; '
-            f'sleep 0.2; kill -KILL "$pid" 2>/dev/null || true) & watcher=$!; '
+            f'(sleep {timeout:g}; kill -TERM -"$pid" "$pid" 2>/dev/null || true; '
+            f'pkill -TERM -P "$pid" 2>/dev/null || true; '
+            f'sleep 0.2; kill -KILL -"$pid" "$pid" 2>/dev/null || true; '
+            f'pkill -KILL -P "$pid" 2>/dev/null || true) & watcher=$!; '
             if timeout > 0
             else ""
         )
         cleanup_watcher = 'kill "$watcher" 2>/dev/null || true; ' if timeout > 0 else ""
+        q_script = shlex.quote(script_file)
         runner = (
-            f"bash {shlex.quote(script_file)} & pid=$!; "
+            f"if command -v setsid >/dev/null 2>&1; then setsid bash {q_script} & else bash {q_script} & fi; "
+            "pid=$!; "
             f'printf "%s\\n" "$pid" > {shlex.quote(pid_file)}; '
             f"{watchdog}"
             f'wait "$pid"; rc=$?; {cleanup_watcher}'
             f'printf "%s\\n" "$rc" > {shlex.quote(exit_file)}; '
-            f"rm -f {shlex.quote(script_file)}"
+            f"rm -f {q_script}"
         )
         await self.runtime.run_background(["sh", "-c", runner], {}, log)
         job = _Job(log=log, pid_file=pid_file, exit_file=exit_file, command=command)
@@ -434,12 +468,18 @@ class WorkspaceShellTools:
         if not isinstance(command, str):
             raise TypeError("remote environment requires a bash command")
         timeout = raw_args.get("timeout") or self.timeout or 86400
+        raw_env = raw_args.get("env")
+        env = (
+            {str(k): str(v) for k, v in raw_env.items()}
+            if isinstance(raw_env, dict)
+            else {}
+        )
         try:
             async with asyncio.timeout(timeout):
                 result = await run_shell(
                     self.runtime,
                     "exec 2>&1\n" + command,
-                    {},
+                    env,
                     shell="sh",
                     cwd=raw_args.get("cwd") or None,
                 )
@@ -489,15 +529,23 @@ class WorkspaceShellTools:
             del self._jobs[sid]
             return json.dumps({id_key: sid, "status": "removed"})
         if args.action == "wait":
-            await self._wait_jobs([job], args.timeout or None)
+            wait_s = (
+                (args.timeout / 1000 if args.timeout else None)
+                if is_openclaw
+                else (args.timeout or None)
+            )
+            await self._wait_jobs([job], wait_s)
         elif args.action == "poll" and is_openclaw and args.timeout:
             await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
         else:
             await self._poll_job(job)
-        text = await self._read_job_output(job)
+        text, total_bytes = await self._read_job_output(job)
         if args.action == "poll":
-            output = text[job.cursor :]
-            job.cursor = len(text)
+            raw_tail = text.encode("utf-8", errors="replace")
+            tail_start = max(0, total_bytes - len(raw_tail))
+            rel_cursor = max(0, job.cursor - tail_start)
+            output = raw_tail[rel_cursor:].decode("utf-8", errors="replace")
+            job.cursor = max(job.cursor, total_bytes)
         else:
             lines = text.splitlines()
             start = (

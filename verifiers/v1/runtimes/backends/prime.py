@@ -1026,8 +1026,10 @@ class PrimeBackend(RuntimeBackend):
         deadline = time.monotonic() + _RESUME_RETRY_SECONDS
         lost_deadline = time.monotonic() + _LOST_PAUSE_SECONDS
         delay = 1.0
+        settled_frozen = False
         while True:
             try:
+                cp = None
                 if peers:
                     assert self.lan is not None
                     network = self.lan[0]
@@ -1063,14 +1065,18 @@ class PrimeBackend(RuntimeBackend):
                         cp = await self._client.get_lan_network_checkpoint(
                             network, network_checkpoint
                         )
-                    # Wait for any member whose checkpoint froze/became durable to
-                    # finish transitioning out of RUNNING in the sandbox status API
-                    # before deciding which members need resuming.
-                    frozen_ids = {
-                        m.sandbox_id
-                        for m in cp.members
-                        if getattr(m, "state", None) in ("FROZEN", "DURABLE")
-                    }
+                    # Wait once for newly frozen members to finish transitioning out
+                    # of RUNNING in the sandbox status API before resuming.
+                    frozen_ids = (
+                        {
+                            m.sandbox_id
+                            for m in cp.members
+                            if getattr(m, "state", None) in ("FROZEN", "DURABLE")
+                        }
+                        if not settled_frozen
+                        else set()
+                    )
+                    settled_frozen = True
                     if frozen_ids:
                         status_deadline = min(deadline, time.monotonic() + 10.0)
                         while True:
@@ -1110,14 +1116,28 @@ class PrimeBackend(RuntimeBackend):
                         await self._client.resume_lan_network(
                             network, network_checkpoint
                         )
-                    except Exception:  # noqa: BLE001 - fall back to per-VM resume when network checkpoint failed
-                        # A failed network checkpoint (e.g. one peer stopped before
-                        # queueing) can leave the other members PAUSED while rejecting
-                        # `resume_lan_network`; fall back to resuming each paused VM
-                        # individually so no member is stranded in PAUSED.
+                    except Exception:
+                        # Only fall back to per-VM resume + LAN rejoin when the network
+                        # checkpoint itself terminal-FAILED (e.g. a peer died before
+                        # queueing). Transient capacity refusals must re-enter the outer
+                        # retry loop so `resume_lan_network` restores LAN routes cleanly.
+                        if getattr(cp, "status", None) != "FAILED":
+                            raise
                         await asyncio.gather(
                             *(self._client.resume(member.info.id) for member in paused)
                         )
+                        join_lan = getattr(self._client, "_join_lan", None)
+                        if callable(join_lan):
+                            await asyncio.gather(
+                                *(
+                                    join_lan(
+                                        member.lan[0], member.info.id, member.lan[1]
+                                    )
+                                    for member in paused
+                                    if member.lan is not None
+                                    and member.info.id is not None
+                                )
+                            )
                 await asyncio.gather(
                     *(
                         self._client.wait_for_resume(
@@ -1142,13 +1162,19 @@ class PrimeBackend(RuntimeBackend):
             await asyncio.sleep(delay)
             delay = min(delay * 2, 15)
 
-    async def ensure_running(self) -> None:
+    async def ensure_running(self, *, timeout_seconds: float = 30.0) -> None:
         """Resume this VM if Prime still reports it as PAUSED (e.g. after a failed
         network pause whose member pause landed asynchronously)."""
         if self._client is None or self.info.id is None:
             return
         if (await self._statuses([self]))[0] not in _NOT_PAUSED:
-            await self._resume([], None)
+            await self._client.resume(self.info.id)
+            join_lan = getattr(self._client, "_join_lan", None)
+            if self.lan is not None and callable(join_lan):
+                await join_lan(self.lan[0], self.info.id, self.lan[1])
+            await self._client.wait_for_resume(
+                self.info.id, timeout_seconds=timeout_seconds
+            )
 
     def _stopped_by_snapshot(self, error: Exception) -> bool:
         """Whether a call failed because a memory snapshot had stopped the box: the

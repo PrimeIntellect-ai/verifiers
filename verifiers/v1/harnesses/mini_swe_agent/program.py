@@ -51,11 +51,23 @@ remote_url = os.environ["VF_REMOTE_TOOL_URL"]
 
 
 def execute(self, action, cwd="", *, timeout=None):
+    payload = {"command": action.get("command", "")}
+    resolved_cwd = cwd or getattr(self.config, "cwd", "")
+    if resolved_cwd:
+        payload["cwd"] = str(resolved_cwd)
+    env = getattr(self.config, "env", None)
+    if isinstance(env, dict) and env:
+        payload["env"] = {str(k): str(v) for k, v in env.items()}
+    resolved_timeout = (
+        timeout if timeout is not None else getattr(self.config, "timeout", None)
+    )
+    if resolved_timeout:
+        payload["timeout"] = float(resolved_timeout)
     content = remote_tool(  # noqa: F821 - injected shared client
         remote_url,
         os.environ["VF_REMOTE_TOOL_SECRET"],
         "bash",
-        {"command": action.get("command", "")},
+        payload,
         action.get("tool_call_id"),
     )
     result = remote_shell_result(content)  # noqa: F821

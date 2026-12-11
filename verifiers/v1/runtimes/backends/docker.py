@@ -749,28 +749,31 @@ class DockerBackend(RuntimeBackend):
         ]
 
     def cleanup(self) -> None:
-        if self.info.borrowed or self._container is None or self._stopped:
+        if self.info.borrowed:
             return
-        self._stopped = (
-            True  # idempotency guard; keep `_container` so the name still shows
-        )
-        with contextlib.suppress(Exception):
-            subprocess.run(
-                ["docker", "rm", "--force", self._container],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
+        if self._container is not None and not self._stopped:
+            self._stopped = (
+                True  # idempotency guard; keep `_container` so the name still shows
             )
-        if self._owns_workspace_volume and self._workspace_volume is not None:
             with contextlib.suppress(Exception):
                 subprocess.run(
+                    ["docker", "rm", "--force", self._container],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+        if self._owns_workspace_volume and self._workspace_volume is not None:
+            with contextlib.suppress(Exception):
+                res = subprocess.run(
                     ["docker", "volume", "rm", "--force", self._workspace_volume],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=30,
                     check=False,
                 )
+                if res.returncode == 0:
+                    self._owns_workspace_volume = False
 
     async def run(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]

@@ -592,8 +592,83 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None
             assert base64.b64decode(sh_ranged["data"]) == b"34XYZ8"
             assert fs_sh.worker_calls == 0
             assert fs_sh.shell_calls == 2
+
+            # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
+            outside_dir = ws_dir.parent / f"outside-{ws_dir.name}"
+            outside_dir.mkdir(exist_ok=True)
+            (outside_dir / "secret.txt").write_text("do-not-delete")
+            os.symlink(outside_dir, ws_dir / "escape_link")
+            for client_under_test in (fs, fs_sh):
+                with pytest.raises(OSError) as exc_info:
+                    await client_under_test.call("readdir", "escape_link")
+                assert exc_info.value.errno == errno.EACCES
+                with pytest.raises(OSError) as exc_info:
+                    await client_under_test.call("mkdir", "escape_link/newdir")
+                assert exc_info.value.errno == errno.EACCES
+                with pytest.raises(OSError) as exc_info:
+                    await client_under_test.call("unlink", "escape_link/secret.txt")
+                assert exc_info.value.errno == errno.EACCES
+                with pytest.raises(OSError) as exc_info:
+                    await client_under_test.call(
+                        "rename", "hello.txt", dst="escape_link/pwned.txt"
+                    )
+                assert exc_info.value.errno == errno.EACCES
+            assert (outside_dir / "secret.txt").read_text() == "do-not-delete"
         finally:
             await fs.close_reader()
             await bridge.aclose()
+    finally:
+        await backend.stop()
+
+
+async def test_fuse_ops_dir_cache_eviction_rename_and_ranged_mode() -> None:
+    _install_fuse_stub()
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.fuse_mount import (
+        WorkspaceFSClient,
+        _make_fuse_ops,
+    )
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    try:
+        assert backend.workdir is not None
+        ws_dir = backend.workdir
+        (ws_dir / "present.txt").write_text("abc")
+        fs = WorkspaceFSClient(backend.bind(), str(ws_dir))
+        rpc = _LoopRPC(fs, asyncio.get_running_loop())
+        ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir), cache_ttl=30.0)
+
+        def check_ops() -> None:
+            # 1. Evicting _stat_cache while _dir_cache is warm still finds existing child
+            assert "present.txt" in ops.readdir("/", 0)
+            ops._stat_cache.clear()
+            assert ops.getattr("/present.txt")["st_size"] == 3
+
+            # 2. Renaming a flushed open handle retargets subsequent writes to the new path
+            fh = ops.create("/old.txt", 0o600)
+            ops.write("/old.txt", b"first", 0, fh)
+            ops.flush("/old.txt", fh)
+            ops.rename("/old.txt", "/new.txt")
+            ops.write("/old.txt", b"-second", 5, fh)
+            ops.release("/new.txt", fh)
+            assert not (ws_dir / "old.txt").exists()
+            assert (ws_dir / "new.txt").read_bytes() == b"first-second"
+            assert (ws_dir / "new.txt").stat().st_mode & 0o777 == 0o600
+
+            # 3. Promoting an inline handle with an even mode (0o600) preserves mode & updates stat size
+            fh_big = ops.create("/big.bin", 0o600)
+            ops._promote_to_ranged(ops._handles[fh_big])
+            assert ops._handles[fh_big].mode_dirty is True
+            ops.write("/big.bin", b"xyz", 0, fh_big)
+            ops._flush_dirty_range(ops._handles[fh_big])
+            assert ops.getattr("/big.bin")["st_size"] == 3
+            ops.release("/big.bin", fh_big)
+            assert (ws_dir / "big.bin").stat().st_mode & 0o777 == 0o600
+
+        await asyncio.to_thread(check_ops)
     finally:
         await backend.stop()

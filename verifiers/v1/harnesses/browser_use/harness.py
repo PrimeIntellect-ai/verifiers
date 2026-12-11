@@ -1,3 +1,4 @@
+import contextlib
 import json
 import secrets
 from dataclasses import dataclass
@@ -129,12 +130,33 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
             if cdp_url != self.config.cdp_url and urlsplit(
                 self.config.cdp_url
             ).scheme in ("http", "https"):
-                async with httpx.AsyncClient() as client:
-                    response = await client.get(
-                        f"{self.config.cdp_url.rstrip('/')}/json/version"
+                ws_url = ""
+                with contextlib.suppress(Exception):
+                    async with httpx.AsyncClient() as client:
+                        response = await client.get(
+                            f"{self.config.cdp_url.rstrip('/')}/json/version"
+                        )
+                        response.raise_for_status()
+                    ws_url = response.json()["webSocketDebuggerUrl"]
+                if not ws_url:
+                    probe = await runtime.run(
+                        [
+                            "python3",
+                            "-I",
+                            "-c",
+                            (
+                                "import json, sys, urllib.request\n"
+                                "with urllib.request.urlopen(sys.argv[1], timeout=10) as r:\n"
+                                "    print(json.load(r)['webSocketDebuggerUrl'])\n"
+                            ),
+                            f"{cdp_url.rstrip('/')}/json/version",
+                        ],
+                        {},
                     )
-                    response.raise_for_status()
-                cdp_url = runtime.host_url(response.json()["webSocketDebuggerUrl"])
+                    if probe.exit_code == 0 and probe.stdout.strip():
+                        ws_url = probe.stdout.strip()
+                if ws_url:
+                    cdp_url = runtime.host_url(ws_url)
             args.append(f"--cdp-url={cdp_url}")
         return args
 

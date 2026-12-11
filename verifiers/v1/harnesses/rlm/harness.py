@@ -276,8 +276,15 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         directory, prebaked = self._install_dir(), self._prebaked_dir()
         ready = f"{directory}/.ready"
         home = self._skills_home() or ""
+        root = (
+            runtime.with_user(None)
+            if getattr(
+                getattr(runtime, "backend", None), "SUPPORTS_USER_SWITCHING", False
+            )
+            else runtime
+        )
         await require_prebaked(
-            runtime,
+            root,
             check=f"[ -f {shlex.quote(f'{prebaked}/.ready')} ] && [ -d {shlex.quote(f'{prebaked}/checkout')} ]",
             label="RLM",
             version=self.config.version,
@@ -298,17 +305,21 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                 '  SKILL_ARGS="$SKILL_ARGS --with-editable $sd --with-executables-from $sn"\n'
                 "done\n"
                 f"{f'RLM_HOME={shlex.quote(home)} ' if home else ''}"
+                f"UV_PYTHON_INSTALL_DIR={shlex.quote(directory + '/python')} "
+                f"UV_CACHE_DIR={shlex.quote(directory + '/uv-cache')} "
                 f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
                 f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
                 'uv tool install --python "$(command -v python3 || command -v python)" '
                 f"--editable {shlex.quote(f'{prebaked}/checkout')} $SKILL_ARGS $RLM_EXTRA_UV_ARGS\n"
+                f"rm -rf {shlex.quote(directory + '/uv-cache')}\n"
+                f"chmod -R a+rX {shlex.quote(directory)}\n"
                 f"touch {shlex.quote(ready)}"
             )
             env = {
                 **install_env,
                 "RLM_EXTRA_UV_ARGS": f"{install_env.get('RLM_EXTRA_UV_ARGS', '')} --with mcp~=1.28".strip(),
             }
-            res = await runtime.run(["sh", "-c", script], env)
+            res = await root.run(["sh", "-c", script], env)
             if res.exit_code != 0:
                 raise RuntimeError(
                     f"rlm install failed: {(res.stderr or res.stdout).strip()[-500:]}"

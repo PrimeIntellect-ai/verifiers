@@ -527,6 +527,25 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         )
         is not None
     )
+    # Unclassified tool names or write-payload keys must never receive skill_root write access.
+    assert (
+        validate_workspace_tool_paths(
+            {"path": f"{skill_root}/project-codeword/SKILL.md", "content": "overwrite"},
+            "/app",
+            tool_name="custom_save",
+            allowed_roots=(skill_root,),
+        )
+        is not None
+    )
+    assert (
+        validate_workspace_tool_paths(
+            {"path": f"{skill_root}/project-codeword/SKILL.md"},
+            "/app",
+            tool_name="delete_file",
+            allowed_roots=(skill_root,),
+        )
+        is not None
+    )
     assert (
         validate_workspace_tool_paths(
             {"path": "/tmp/vf-pi-runs/t1/models.json"},
@@ -551,5 +570,48 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     try:
         await handle.configure(allowed_tool_roots=(skill_root,))
         assert server.session.allowed_tool_roots == (skill_root,)
+        # Rotating tool clients without active streams closes idle clients immediately.
+        await handle.configure_tools({"vm": "http://127.0.0.1:9"})
+        await handle.configure_tools({"vm": "http://127.0.0.1:10"})
+        assert len(server._tool_clients) == 1
     finally:
         await server.stop()
+
+
+async def test_runtime_skill_install_confines_paths_and_newlines(
+    tmp_path: Path,
+) -> None:
+    from verifiers.v1.configs.harness import HarnessConfig
+    from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+
+    ws_backend = SubprocessBackend(SubprocessConfig())
+    h_backend = SubprocessBackend(SubprocessConfig())
+    await ws_backend.start()
+    await h_backend.start()
+    try:
+        src_skill = tmp_path / "ws-skill"
+        src_skill.mkdir()
+        (src_skill / "SKILL.md").write_text("# Valid skill\n")
+        (src_skill / "sub").mkdir()
+        (src_skill / "sub" / "run.sh").write_text("#!/bin/sh\necho hi\n")
+        (src_skill / "sub" / "run.sh").chmod(0o755)
+        (src_skill / "weird\nname.txt").write_text("newline ok\n")
+
+        dest_dir = tmp_path / "harness-skills"
+        cfg = NullHarnessConfig(skills=[{"runtime": str(src_skill)}])
+        assert isinstance(cfg, HarnessConfig)
+        harness = NullHarness(cfg)
+        await harness._install_skills_between(
+            h_backend.bind(), ws_backend.bind(), str(dest_dir), mirror=False
+        )
+        installed = dest_dir / "SKILL.md"
+        assert installed.read_text() == "# Valid skill\n"
+        assert os.access(dest_dir / "sub" / "run.sh", os.X_OK)
+        assert (dest_dir / "weird\nname.txt").read_text() == "newline ok\n"
+    finally:
+        await ws_backend.stop()
+        await h_backend.stop()

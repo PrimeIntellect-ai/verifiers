@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import posixpath
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -270,14 +271,25 @@ class Harness(ABC, Generic[ConfigT]):
     ) -> None:
         copy_script = (
             '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
-            'mkdir -p -- "$2" && '
-            'src=$(CDPATH= cd -- "$1" && pwd -P) && '
-            'dst=$(CDPATH= cd -- "$2" && pwd -P) && '
+            'mkdir -p -- "$2"; '
+            'src=$(CDPATH= cd -- "$1" && pwd -P); '
+            'dst=$(CDPATH= cd -- "$2" && pwd -P); '
             '[ "$src" != "$dst" ] || exit 0; '
             'case "$dst" in "$src"/*) echo "skill destination $dst is inside source $src" >&2; exit 1;; esac; '
-            'cd -- "$src" && find . -type f | while IFS= read -r f; do '
-            'd="$dst/$(dirname -- "$f")"; mkdir -p -- "$d" && cp -p -- "$f" "$dst/$f"; '
-            "done"
+            'cp -pR -- "$src"/. "$dst"/'
+        )
+
+        archive_script = (
+            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
+            'cd -- "$1"; '
+            "find . -type f -exec sh -e -c '"
+            "for f do "
+            '  rel="${f#./}"; '
+            '  name_b64=$(printf "%s" "$rel" | base64 | tr -d "\\r\\n"); '
+            '  mode=0; [ -x "$f" ] && mode=1; '
+            '  data_b64=$(base64 < "$f" | tr -d "\\r\\n"); '
+            '  printf "%s\\t%s\\t%s\\n" "$name_b64" "$mode" "$data_b64"; '
+            "done' vf-skills {} +"
         )
 
         async def copy_in_place(rt: Runtime, src: str, dst: str) -> None:
@@ -290,21 +302,14 @@ class Harness(ABC, Generic[ConfigT]):
                 )
 
         for skill in self.config.skills:
-            target_dir = skill_destination(skill, dest)
+            target_dir = posixpath.normpath(skill_destination(skill, dest))
             if isinstance(skill, dict):
                 archived = await workspace.run(
                     [
                         "sh",
                         "-e",
                         "-c",
-                        (
-                            '[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }; '
-                            'cd -- "$1" && '
-                            "find . -type f | while IFS= read -r f; do "
-                            'mode=0; [ -x "$f" ] && mode=1; '
-                            'printf "%s\\n%s\\n%s\\n" "${f#./}" "$mode" "$(base64 < "$f" | tr -d "\\r\\n")"; '
-                            "done"
-                        ),
+                        archive_script,
                         "vf-skills",
                         skill["runtime"],
                     ],
@@ -317,10 +322,29 @@ class Harness(ABC, Generic[ConfigT]):
                 uploads = []
                 executables = []
                 if archived.stdout:
-                    lines = archived.stdout.splitlines()
-                    for i in range(0, len(lines) - 2, 3):
-                        rel, mode, b64 = lines[i], lines[i + 1], lines[i + 2]
-                        target = f"{target_dir}/{rel}"
+                    for line in archived.stdout.splitlines():
+                        if not line:
+                            continue
+                        parts = line.split("\t")
+                        if len(parts) != 3:
+                            raise RuntimeError(
+                                f"malformed skill archive entry from {skill['runtime']!r}"
+                            )
+                        name_b64, mode, b64 = parts
+                        rel = base64.b64decode(name_b64).decode(
+                            "utf-8", errors="surrogateescape"
+                        )
+                        if "\x00" in rel or rel.startswith("/"):
+                            raise ValueError(
+                                f"invalid runtime skill path {rel!r} in {skill['runtime']!r}"
+                            )
+                        target = posixpath.normpath(posixpath.join(target_dir, rel))
+                        if target == target_dir or not target.startswith(
+                            f"{target_dir}/"
+                        ):
+                            raise ValueError(
+                                f"runtime skill path {rel!r} escapes {target_dir!r}"
+                            )
                         uploads.append((target, base64.b64decode(b64)))
                         if mode == "1":
                             executables.append(target)

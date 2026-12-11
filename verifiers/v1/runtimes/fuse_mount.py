@@ -142,6 +142,16 @@ def _guard_resolved(full, must_exist, require_regular=False):
         raise OSError(errno.EINVAL, f"not a regular file: {full}")
     return resolved
 
+def _guard_parent(full, must_exist=True):
+    parent = os.path.dirname(full) or "/"
+    resolved_parent = os.path.realpath(parent)
+    if resolved_parent != ROOT and not resolved_parent.startswith(ROOT + "/"):
+        raise OSError(errno.EACCES, f"parent path escapes workspace root: {full}")
+    if must_exist and not os.path.exists(resolved_parent):
+        raise OSError(errno.ENOENT, parent)
+    base = os.path.basename(full)
+    return os.path.join(resolved_parent, base) if base else resolved_parent
+
 def _prep_write(full):
     resolved = _guard_resolved(full, must_exist=False, require_regular=True)
     os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
@@ -151,10 +161,12 @@ def _handle(req):
     op = req["op"]
     full = _abs_path(req.get("path", ""))
     if op == "stat":
-        return {"st": _st_dict(os.lstat(full))}
+        safe = _guard_parent(full, must_exist=True)
+        return {"st": _st_dict(os.lstat(safe))}
     if op == "readdir":
+        resolved = _guard_resolved(full, must_exist=True)
         entries = []
-        with os.scandir(full) as it:
+        with os.scandir(resolved) as it:
             for entry in it:
                 try:
                     s = entry.stat(follow_symlinks=False)
@@ -204,7 +216,7 @@ def _handle(req):
         os.close(os.open(_prep_write(full), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
         return {}
     if op == "readlink":
-        return {"target": os.readlink(full)}
+        return {"target": os.readlink(_guard_parent(full, must_exist=True))}
     if op == "truncate":
         os.truncate(_guard_resolved(full, must_exist=True, require_regular=True), int(req["size"]))
         return {}
@@ -212,22 +224,26 @@ def _handle(req):
         os.chmod(_guard_resolved(full, must_exist=True), int(req["mode"]) & 0o7777)
         return {}
     if op == "mkdir":
-        os.mkdir(full, int(req.get("mode", 0o755)) & 0o7777)
+        os.mkdir(_guard_parent(full, must_exist=True), int(req.get("mode", 0o755)) & 0o7777)
         return {}
     if op == "symlink":
-        os.symlink(req["target"], full)
+        os.symlink(req["target"], _guard_parent(full, must_exist=True))
         return {}
     if op == "unlink":
+        safe = _guard_parent(full, must_exist=False)
         try:
-            os.unlink(full)
+            os.unlink(safe)
         except FileNotFoundError:
             pass
         return {}
     if op == "rmdir":
-        os.rmdir(full)
+        os.rmdir(_guard_parent(full, must_exist=True))
         return {}
     if op == "rename":
-        os.replace(full, _abs_path(req["dst"]))
+        os.replace(
+            _guard_parent(full, must_exist=True),
+            _guard_parent(_abs_path(req["dst"]), must_exist=True),
+        )
         return {}
     raise OSError(errno.ENOSYS, op)
 
@@ -310,6 +326,13 @@ class WorkspaceFSClient:
         if res.exit_code != 0:
             raise OSError(errno.EIO, res.stderr)
         return res.stdout or full
+
+    async def _guard_parent(self, full: str, *, must_exist: bool = True) -> str:
+        """Confine `dirname(full)` within `self.root` without following a leaf symlink."""
+        parent = posixpath.dirname(full) or "/"
+        resolved_parent = await self._guard_resolved(parent, must_exist=must_exist)
+        base = posixpath.basename(full)
+        return posixpath.join(resolved_parent, base) if base else resolved_parent
 
     async def _sh(self, argv: list[str], err_no: int = errno.EIO) -> str:
         res = await self.runtime.run(argv, {})
@@ -524,17 +547,20 @@ class WorkspaceFSClient:
         self, op: str, path: str = "", **kwargs: Any
     ) -> dict[str, Any]:
         full = self._abs_path(path)
-        q = shlex.quote(full)
         if op == "stat":
+            safe = await self._guard_parent(full, must_exist=True)
+            sq = shlex.quote(safe)
             res = await self.runtime.run(
-                ["sh", "-c", f"stat -c '{_STAT_FMT}' -- {q} 2>/dev/null"], {}
+                ["sh", "-c", f"stat -c '{_STAT_FMT}' -- {sq} 2>/dev/null"], {}
             )
             if res.exit_code != 0 or not res.stdout.strip():
                 raise OSError(errno.ENOENT, full)
             return {"st": _parse_stat_line(res.stdout.strip())}
         if op == "readdir":
+            resolved = await self._guard_resolved(full, must_exist=True)
+            rq = shlex.quote(resolved)
             script = (
-                f"cd -- {q} 2>/dev/null || exit 2; "
+                f"cd -- {rq} 2>/dev/null || exit 2; "
                 f"find . -maxdepth 1 -mindepth 1 -exec stat --printf='{_STAT_FMT}\\t%n\\0' -- {{}} + 2>/dev/null || "
                 "for e in * .*; do "
                 '[ "$e" = "." ] || [ "$e" = ".." ] || [ ! -e "$e" -a ! -L "$e" ] && continue; '
@@ -614,7 +640,8 @@ class WorkspaceFSClient:
                 raise OSError(errno.EEXIST, full)
             return {}
         if op == "readlink":
-            out = await self._sh(["readlink", "--", full], errno.EINVAL)
+            safe = await self._guard_parent(full, must_exist=True)
+            out = await self._sh(["readlink", "--", safe], errno.EINVAL)
             return {"target": out.rstrip("\n")}
         if op == "chmod":
             resolved = await self._guard_resolved(full, must_exist=True)
@@ -623,19 +650,27 @@ class WorkspaceFSClient:
             )
             return {}
         if op == "mkdir":
-            await self._sh(["mkdir", "--", full], errno.EEXIST)
+            safe = await self._guard_parent(full, must_exist=True)
+            await self._sh(["mkdir", "--", safe], errno.EEXIST)
             return {}
         if op == "symlink":
-            await self._sh(["ln", "-s", "--", kwargs["target"], full])
+            safe = await self._guard_parent(full, must_exist=True)
+            await self._sh(["ln", "-s", "--", kwargs["target"], safe])
             return {}
         if op == "unlink":
-            await self._sh(["rm", "-f", "--", full])
+            safe = await self._guard_parent(full, must_exist=False)
+            await self._sh(["rm", "-f", "--", safe])
             return {}
         if op == "rmdir":
-            await self._sh(["rmdir", "--", full], errno.ENOTEMPTY)
+            safe = await self._guard_parent(full, must_exist=True)
+            await self._sh(["rmdir", "--", safe], errno.ENOTEMPTY)
             return {}
         if op == "rename":
-            await self._sh(["mv", "-f", "--", full, self._abs_path(kwargs["dst"])])
+            safe_src = await self._guard_parent(full, must_exist=True)
+            safe_dst = await self._guard_parent(
+                self._abs_path(kwargs["dst"]), must_exist=True
+            )
+            await self._sh(["mv", "-f", "--", safe_src, safe_dst])
             return {}
         raise OSError(errno.ENOSYS, op)
 
@@ -782,6 +817,7 @@ def _make_fuse_ops(
             self.invalidate_file = invalidate_file
             self.cache_ttl = cache_ttl
             self._seen_invalidate_ns = 0
+            self._cache_epoch = 0
             self._cache_lock = threading.Lock()
             self._stat_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
             self._dir_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
@@ -871,6 +907,10 @@ def _make_fuse_ops(
                 handle.known_size = off + len(data)
             elif handle.known_size is not None:
                 handle.known_size = max(handle.known_size, off + len(data))
+            if handle.known_size is not None:
+                self._update_stat_after_write(handle, handle.known_size)
+            else:
+                self._invalidate(handle.path)
 
         def _promote_to_ranged(self, handle: _OpenFile) -> None:
             assert handle.buf is not None
@@ -882,8 +922,9 @@ def _make_fuse_ops(
             handle.pending_truncate = False
             self._rpc_write_range(handle.path, 0, data, truncate=True)
             handle.known_size = len(data)
-            if handle.mode & 0o7777 != 0o644:
+            if (handle.mode & 0o7777) != 0o644:
                 handle.mode_dirty = True
+            self._update_stat_after_write(handle, len(data))
 
         def _read_ranged(self, handle: _OpenFile, offset: int, size: int) -> bytes:
             if size <= 0:
@@ -982,7 +1023,7 @@ def _make_fuse_ops(
                     return
                 data = bytes(handle.buf)
                 self._rpc("write_all", handle.path, data=_b64e(data))
-                if handle.mode & 0o7777 != 0o644:
+                if (handle.mode & 0o7777) != 0o644:
                     with contextlib.suppress(FuseOSError):
                         self._rpc("chmod", handle.path, mode=handle.mode)
                 handle.dirty = False
@@ -998,6 +1039,7 @@ def _make_fuse_ops(
             with self._cache_lock:
                 if mtime != self._seen_invalidate_ns:
                     self._seen_invalidate_ns = mtime
+                    self._cache_epoch += 1
                     self._stat_cache.clear()
                     self._dir_cache.clear()
                     self._consecutive_failures = 0
@@ -1013,6 +1055,7 @@ def _make_fuse_ops(
             self, rel_path: str | None = None, *, subtree: bool = False
         ) -> None:
             with self._cache_lock:
+                self._cache_epoch += 1
                 if rel_path is None:
                     self._stat_cache.clear()
                     self._dir_cache.clear()
@@ -1068,6 +1111,18 @@ def _make_fuse_ops(
                     raise FuseOSError(errno.ENOENT)
                 return cached.value
             if dir_cached is not None and dir_cached.expires_at > now:
+                leaf = posixpath.basename(rel)
+                for item in dir_cached.value:
+                    if item["name"] == leaf:
+                        st = _to_fuse_stat(item["st"])
+                        with self._cache_lock:
+                            _lru_put(
+                                self._stat_cache,
+                                rel,
+                                _CacheEntry(st, dir_cached.expires_at),
+                                _MAX_STAT_CACHE_ENTRIES,
+                            )
+                        return st
                 raise FuseOSError(errno.ENOENT)
             return None
 
@@ -1087,25 +1142,31 @@ def _make_fuse_ops(
                 else:
                     if (hit := self._lookup_cached_stat(rel, "", now)) is not None:
                         return hit
+            with self._cache_lock:
+                epoch = self._cache_epoch
             try:
                 st = _to_fuse_stat(self._rpc("stat", rel)["st"])
             except FuseOSError as exc:
                 if exc.errno == errno.ENOENT:
+                    self._check_invalidation()
                     with self._cache_lock:
-                        _lru_put(
-                            self._stat_cache,
-                            rel,
-                            _CacheEntry(None, now + self.cache_ttl),
-                            _MAX_STAT_CACHE_ENTRIES,
-                        )
+                        if self._cache_epoch == epoch:
+                            _lru_put(
+                                self._stat_cache,
+                                rel,
+                                _CacheEntry(None, now + self.cache_ttl),
+                                _MAX_STAT_CACHE_ENTRIES,
+                            )
                 raise
+            self._check_invalidation()
             with self._cache_lock:
-                _lru_put(
-                    self._stat_cache,
-                    rel,
-                    _CacheEntry(st, now + self.cache_ttl),
-                    _MAX_STAT_CACHE_ENTRIES,
-                )
+                if self._cache_epoch == epoch:
+                    _lru_put(
+                        self._stat_cache,
+                        rel,
+                        _CacheEntry(st, now + self.cache_ttl),
+                        _MAX_STAT_CACHE_ENTRIES,
+                    )
             return st
 
         def _cached_readdir(self, path: str) -> list[dict[str, Any]]:
@@ -1114,25 +1175,28 @@ def _make_fuse_ops(
             now = time.monotonic()
             with self._cache_lock:
                 cached = self._dir_cache.get(rel)
+                epoch = self._cache_epoch
             if cached is not None and cached.expires_at > now:
                 return cached.value
             entries = self._rpc("readdir", rel)["entries"]
             exp = now + self.cache_ttl
+            self._check_invalidation()
             with self._cache_lock:
-                _lru_put(
-                    self._dir_cache,
-                    rel,
-                    _CacheEntry(entries, exp),
-                    _MAX_DIR_CACHE_ENTRIES,
-                )
-                for item in entries:
-                    child = f"{rel}/{item['name']}" if rel else item["name"]
+                if self._cache_epoch == epoch:
                     _lru_put(
-                        self._stat_cache,
-                        child,
-                        _CacheEntry(_to_fuse_stat(item["st"]), exp),
-                        _MAX_STAT_CACHE_ENTRIES,
+                        self._dir_cache,
+                        rel,
+                        _CacheEntry(entries, exp),
+                        _MAX_DIR_CACHE_ENTRIES,
                     )
+                    for item in entries:
+                        child = f"{rel}/{item['name']}" if rel else item["name"]
+                        _lru_put(
+                            self._stat_cache,
+                            child,
+                            _CacheEntry(_to_fuse_stat(item["st"]), exp),
+                            _MAX_STAT_CACHE_ENTRIES,
+                        )
             return entries
 
         def _known_file_stat(self, path: str) -> dict[str, int] | None:
@@ -1352,16 +1416,17 @@ def _make_fuse_ops(
         def rename(self, old: str, new: str) -> int:
             if (dirty := self._active_dirty_handle(old)) is not None:
                 self._flush_handle(dirty)
-                dirty.path = new
             old_rel, new_rel = old.lstrip("/"), new.lstrip("/")
+            self._rpc("rename", old, dst=new_rel)
             if old_rel:
                 old_prefix = f"{old_rel}/"
                 with self._cache_lock:
                     for h in self._handles.values():
                         h_rel = h.path.lstrip("/")
-                        if h_rel.startswith(old_prefix):
+                        if h_rel == old_rel:
+                            h.path = f"/{new_rel}"
+                        elif h_rel.startswith(old_prefix):
                             h.path = f"/{new_rel}/{h_rel[len(old_prefix) :]}"
-            self._rpc("rename", old, dst=new_rel)
             self._invalidate(old, subtree=True)
             self._invalidate(new, subtree=True)
             return 0
@@ -1617,8 +1682,7 @@ def _main() -> None:
         nothreads=False,
         allow_other=True,
         nonempty=True,
-        direct_io=False,
-        auto_cache=True,
+        direct_io=True,
         entry_timeout=0,
         attr_timeout=0,
         negative_timeout=0,

@@ -67,7 +67,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
             )
             acp_key = "stirrup-acp:1.1.0"
             if acp_key not in cache.installed:
-                await runtime.run(
+                acp_res = await runtime.run(
                     [
                         "sh",
                         "-c",
@@ -78,6 +78,11 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                     ],
                     {},
                 )
+                if acp_res.exit_code != 0:
+                    raise HarnessError(
+                        "failed to prepare Stirrup ACP dependencies: "
+                        f"{(acp_res.stderr or acp_res.stdout).strip()[-500:]}"
+                    )
                 cache.installed.add(acp_key)
         script_key = f"stirrup-script:{script_path}"
         if cache is None or script_key not in cache.installed:
