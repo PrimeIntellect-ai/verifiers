@@ -14,6 +14,7 @@ from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
@@ -96,6 +97,20 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         await self._prepare_runner(runtime)
         await super().setup(runtime)
 
+    async def setup_execution(
+        self, runtime: Runtime, connection: ExecutionConnection
+    ) -> None:
+        del runtime
+        connection.register(
+            "vf_stirrup_check",
+            [
+                "sh",
+                "-c",
+                'IFS= read -r p && [ -f "$p" ]',
+            ],
+            {},
+        )
+
     async def prepare_acp(
         self,
         ctx: ModelContext,
@@ -130,6 +145,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
                 f"--tool-interception-url={env.gate_url}",
+                f"--execution-url={endpoint.removesuffix('/v1')}/execution",
             ],
             prompt=prompt,
             system_prompt=system_prompt,

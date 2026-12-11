@@ -63,11 +63,11 @@ class RuntimeCodeExecutionParams(BaseModel):
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
-    def __init__(self, cwd: str, *, gate_url: str = "", gate_secret: str = ""):
+    def __init__(self, cwd: str, *, exec_url: str = "", exec_secret: str = ""):
         super().__init__()
         self.workspace = Path(cwd)
-        self.gate_url = gate_url
-        self.gate_secret = gate_secret
+        self.exec_url = exec_url
+        self.exec_secret = exec_secret
 
     async def __aenter__(self):
         # The pinned local backend only exposes temporary directories and its
@@ -94,25 +94,57 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         if in_workspace:
             return resolved.exists() and resolved.is_file()
         # Files outside the mounted workspace (e.g. `/tmp/verdict.json` in an
-        # agentic judge) live in the worker sandbox; verify existence remotely
-        # while keeping local `read_file_bytes`/`write_file_bytes` confined by
-        # `super()._resolve_and_validate_path`.
-        if not self.gate_url:
+        # agentic judge) live in the worker sandbox; verify existence through the
+        # registered `vf_stirrup_check` worker on `/execution` (without going through
+        # the sampled `/tool` gate) while keeping local `read_file_bytes` /
+        # `write_file_bytes` confined by `super()._resolve_and_validate_path`.
+        if not self.exec_url:
             return False
-        import shlex
+        import base64
 
-        decision = await asyncio.to_thread(
-            remote_tool_decision,  # noqa: F821 - injected shared client
-            self.gate_url,
-            self.gate_secret,
-            "code_exec",
-            {"cmd": f"test -f -- {shlex.quote(str(target))}"},
-            f"vf-finish-check-{uuid4().hex}",
-        )
-        if decision.get("action") != "result":
+        pid = f"vf-stirrup-check-{uuid4().hex}"
+        try:
+            await asyncio.to_thread(
+                _vf_post_json,  # noqa: F821 - injected shared client
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "open",
+                    "process_id": pid,
+                    "request_id": uuid4().hex,
+                    "worker": "vf_stirrup_check",
+                },
+                retries=2,
+                timeout=30,
+            )
+            await asyncio.to_thread(
+                _vf_post_json,  # noqa: F821
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "write",
+                    "process_id": pid,
+                    "request_id": uuid4().hex,
+                    "data": base64.b64encode((str(target) + "\n").encode()).decode(),
+                },
+                retries=2,
+                timeout=30,
+            )
+            waited = await asyncio.to_thread(
+                _vf_post_json,  # noqa: F821
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "wait",
+                    "process_id": pid,
+                    "request_id": uuid4().hex,
+                },
+                retries=2,
+                timeout=30,
+            )
+            return int(waited.get("exit_code", 1)) == 0
+        except Exception:  # noqa: BLE001
             return False
-        content = decision.get("message", {}).get("content", "")
-        return "[Command finished with exit code " not in str(content)
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(
@@ -264,8 +296,8 @@ class Session:
             tools = [
                 RuntimeCodeExecToolProvider(
                     self.cwd,
-                    gate_url=args.tool_interception_url,
-                    gate_secret=args.api_key,
+                    exec_url=args.execution_url,
+                    exec_secret=args.api_key,
                 ),
                 WebToolProvider(),
             ]
@@ -472,6 +504,7 @@ async def main() -> None:
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
     parser.add_argument("--tool-interception-url", required=True)
+    parser.add_argument("--execution-url", default="")
     args = parser.parse_args()
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()

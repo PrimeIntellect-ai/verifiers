@@ -102,29 +102,50 @@ def _apply_outcome_to_trace(
     if node < 0 or node >= len(session.trace.nodes):
         raise ValueError(f"unknown trace node {node}")
     outcome_id = payload.get("outcome_id")
+    applied: set[str] | None = None
     if isinstance(outcome_id, str) and outcome_id:
-        applied: set[str] = getattr(session, "_applied_outcome_ids", None) or set()
+        applied = getattr(session, "_applied_outcome_ids", None) or set()
         if outcome_id in applied:
             return
-        applied.add(outcome_id)
-        session._applied_outcome_ids = applied  # type: ignore[attr-defined]
-    if rewritten := payload.get("rewritten_message"):
-        msg = AssistantMessage.model_validate(rewritten)
+    msg = (
+        AssistantMessage.model_validate(payload["rewritten_message"])
+        if payload.get("rewritten_message")
+        else None
+    )
+    resp_rewrites = (
+        _REWRITES_ADAPTER.validate_python(payload["response_rewrites"])
+        if payload.get("response_rewrites")
+        else None
+    )
+    req_rewrites = (
+        _REWRITES_ADAPTER.validate_python(payload["request_rewrites"])
+        if payload.get("request_rewrites")
+        else None
+    )
+    parsed_metrics = (
+        [(str(name), float(value)) for name, value in payload["metrics"].items()]
+        if payload.get("metrics")
+        else None
+    )
+    stop = payload.get("stop")
+    stop_tuple = (
+        (str(stop["condition"]), dict(stop.get("info") or {})) if stop else None
+    )
+    if msg is not None:
         # Preserve the sampled node's training tokens and routed_experts intact.
         session.trace.nodes[node].message = msg
-    if resp_rewrites := payload.get("response_rewrites"):
-        session.trace.response_rewrites.extend(
-            _REWRITES_ADAPTER.validate_python(resp_rewrites)
-        )
-    if req_rewrites := payload.get("request_rewrites"):
-        session.trace.request_rewrites.extend(
-            _REWRITES_ADAPTER.validate_python(req_rewrites)
-        )
-    if metrics := payload.get("metrics"):
-        for name, value in metrics.items():
-            session.trace.record_metric(str(name), float(value))
-    if stop := payload.get("stop"):
-        session.trace.stop(str(stop["condition"]), info=dict(stop.get("info") or {}))
+    if resp_rewrites:
+        session.trace.response_rewrites.extend(resp_rewrites)
+    if req_rewrites:
+        session.trace.request_rewrites.extend(req_rewrites)
+    if parsed_metrics:
+        for name, value in parsed_metrics:
+            session.trace.record_metric(name, value)
+    if stop_tuple is not None:
+        session.trace.stop(stop_tuple[0], info=stop_tuple[1])
+    if applied is not None and isinstance(outcome_id, str):
+        applied.add(outcome_id)
+        session._applied_outcome_ids = applied  # type: ignore[attr-defined]
     session.trace.notify()
 
 

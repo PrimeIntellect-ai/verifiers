@@ -1026,7 +1026,7 @@ class PrimeBackend(RuntimeBackend):
         deadline = time.monotonic() + _RESUME_RETRY_SECONDS
         lost_deadline = time.monotonic() + _LOST_PAUSE_SECONDS
         delay = 1.0
-        settled_frozen = False
+        already_resumed: set[str] = set()
         while True:
             try:
                 cp = None
@@ -1065,18 +1065,15 @@ class PrimeBackend(RuntimeBackend):
                         cp = await self._client.get_lan_network_checkpoint(
                             network, network_checkpoint
                         )
-                    # Wait once for newly frozen members to finish transitioning out
-                    # of RUNNING in the sandbox status API before resuming.
-                    frozen_ids = (
-                        {
-                            m.sandbox_id
-                            for m in cp.members
-                            if getattr(m, "state", None) in ("FROZEN", "DURABLE")
-                        }
-                        if not settled_frozen
-                        else set()
-                    )
-                    settled_frozen = True
+                    # Wait for any member whose checkpoint froze/became durable (and
+                    # has not yet been resumed by an earlier attempt) to finish
+                    # transitioning out of RUNNING before deciding who needs resuming.
+                    frozen_ids = {
+                        m.sandbox_id
+                        for m in cp.members
+                        if getattr(m, "state", None) in ("FROZEN", "DURABLE")
+                        and m.sandbox_id not in already_resumed
+                    }
                     if frozen_ids:
                         status_deadline = min(deadline, time.monotonic() + 10.0)
                         while True:
@@ -1101,6 +1098,9 @@ class PrimeBackend(RuntimeBackend):
                     statuses = await self._statuses(members)
                     if "UNKNOWN" in statuses:
                         raise SandboxError("a member's status lookup failed")
+                for member, status in zip(members, statuses):
+                    if member.info.id is not None and status in _NOT_PAUSED:
+                        already_resumed.add(member.info.id)
                 paused = [
                     member
                     for member, status in zip(members, statuses)
@@ -1162,19 +1162,16 @@ class PrimeBackend(RuntimeBackend):
             await asyncio.sleep(delay)
             delay = min(delay * 2, 15)
 
-    async def ensure_running(self, *, timeout_seconds: float = 30.0) -> None:
+    async def ensure_running(self) -> None:
         """Resume this VM if Prime still reports it as PAUSED (e.g. after a failed
         network pause whose member pause landed asynchronously)."""
         if self._client is None or self.info.id is None:
             return
         if (await self._statuses([self]))[0] not in _NOT_PAUSED:
-            await self._client.resume(self.info.id)
+            await self._resume([], None)
             join_lan = getattr(self._client, "_join_lan", None)
             if self.lan is not None and callable(join_lan):
                 await join_lan(self.lan[0], self.info.id, self.lan[1])
-            await self._client.wait_for_resume(
-                self.info.id, timeout_seconds=timeout_seconds
-            )
 
     def _stopped_by_snapshot(self, error: Exception) -> bool:
         """Whether a call failed because a memory snapshot had stopped the box: the
@@ -1262,7 +1259,7 @@ class PrimeBackend(RuntimeBackend):
         # The provider may still report a powered-off guest as running. Give it a
         # bounded window to confirm a loss only when the guest no longer responds.
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(120):
                 loss = await self._reported_loss()
                 if loss is None:
                     with contextlib.suppress(TimeoutError):

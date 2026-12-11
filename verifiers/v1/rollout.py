@@ -1141,7 +1141,7 @@ class Rollout:
                         )
                         if callable(ensure):
                             with contextlib.suppress(Exception):
-                                await asyncio.wait_for(ensure(), timeout=30.0)
+                                await ensure()
                     await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
         if resume_error is not None and not self._closed:
             abort_error = SandboxError(

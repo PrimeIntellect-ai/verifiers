@@ -343,7 +343,7 @@ class WorkspaceShellTools:
             else:
                 await asyncio.sleep(0.2)
 
-    async def _read_job_output(self, job: _Job) -> tuple[str, int]:
+    async def _read_job_output(self, job: _Job) -> tuple[bytes, int]:
         with contextlib.suppress(Exception):
             size_res = await self.runtime.run(
                 ["sh", "-c", 'wc -c < "$1" 2>/dev/null || echo 0', "sh", job.log],
@@ -354,8 +354,8 @@ class WorkspaceShellTools:
             tail = data[-_JOB_MAX_BYTES:]
             if total_bytes < len(tail):
                 total_bytes = len(data)
-            return tail.decode(errors="replace"), total_bytes
-        return "", job.cursor
+            return tail, total_bytes
+        return b"", job.cursor
 
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
@@ -539,15 +539,14 @@ class WorkspaceShellTools:
             await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
         else:
             await self._poll_job(job)
-        text, total_bytes = await self._read_job_output(job)
+        raw_tail, total_bytes = await self._read_job_output(job)
         if args.action == "poll":
-            raw_tail = text.encode("utf-8", errors="replace")
             tail_start = max(0, total_bytes - len(raw_tail))
             rel_cursor = max(0, job.cursor - tail_start)
             output = raw_tail[rel_cursor:].decode("utf-8", errors="replace")
             job.cursor = max(job.cursor, total_bytes)
         else:
-            lines = text.splitlines()
+            lines = raw_tail.decode("utf-8", errors="replace").splitlines()
             start = (
                 args.offset
                 if args.offset is not None
