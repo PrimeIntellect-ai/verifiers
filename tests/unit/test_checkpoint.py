@@ -14,7 +14,13 @@ from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.configs.agent import RolloutCheckpointConfig
 from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.restore import open_restore, restorable, restore_entry, unsaveable
+from verifiers.v1.restore import (
+    ReplayDiverged,
+    open_restore,
+    restorable,
+    restore_entry,
+    unsaveable,
+)
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
 from verifiers.v1.runtimes.base import Program
@@ -1239,3 +1245,405 @@ async def test_save_all_and_release_all_filter_by_trace_ids(monkeypatch):
     assert not first_session.flowing.is_set()
     restore.release_all(trace_ids={first.trace.id})
     assert first_session.flowing.is_set()
+
+
+async def test_interaction_saves_between_segments_and_holds_next_turn_and_close():
+    """An open interaction between segments can be snapshotted; with hold=True,
+    both a subsequent turn and close wait until release."""
+    from verifiers.v1.agent import Interaction
+
+    run, backend, _ = make_rollout(running=False)
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+    run._completed_segments = [
+        {"nodes_before": 0, "nodes_after": 2, "root_reply": "first", "input": None}
+    ]
+    run._active_segment = None
+    run._initial_info = {"nonce": "n"}
+    run._initial_state = {}
+    run._harness_session = SimpleNamespace(  # type: ignore[assignment]
+        memory_state=lambda: None,
+        idle_memory_state=lambda: {"runner": ["acp"]},
+        turn=None,
+    )
+    backend.durable.set()
+
+    saved = await run.save(hold=True)
+    assert saved is not None
+    live = restore_entry(saved)["session"]["live"]
+    assert live["program"] == {"runner": ["acp"]}
+    assert live["interaction"]["active"] is None
+    assert live["interaction"]["segments"] == run._completed_segments
+
+    interaction = Interaction(run)
+    closed_calls: list[str] = []
+
+    async def fake_close():
+        run._closed = True
+        closed_calls.append("closed")
+        return run.trace
+
+    run.close = fake_close  # type: ignore[method-assign]
+    closing = asyncio.create_task(interaction.close())
+    await asyncio.sleep(0.02)
+    assert not closing.done() and closed_calls == []
+    run.release()
+    await closing
+    assert closed_calls == ["closed"]
+
+
+async def test_interaction_replay_reattach_and_trace_deltas():
+    """Restoring a mid-segment interaction replays completed segments without running
+    the harness, reattaches to the active segment with its original node slice, keeps
+    Env.run mutations free of duplicates, and supports chained saves."""
+    from pydantic import Field
+
+    from verifiers.v1.agent import Interaction, _messages_digest
+
+    class ListState(vf.State):
+        codes: list[str] = Field(default_factory=list)
+        hook_hits: int = 0
+
+    class FakeTask(vf.Task[vf.TaskData, ListState, vf.TaskConfig]):
+        pass
+
+    task = FakeTask(vf.TaskData(idx=0, prompt="open"))
+    run, backend, _ = make_rollout(running=True)
+    run.task = task
+    run.trace.state = ListState()
+    run.trace.info = {"nonce": "setup-nonce"}
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._initial_info = {"nonce": "setup-nonce"}
+    run._initial_state = run._dump_state()
+    run._agent_time_remaining = None
+    run._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
+    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    run.deadline_at = None
+
+    # Simulate segment 0 completed with a hook mutation + env mutation, then mid-segment 1.
+    run.trace.nodes = [
+        MessageNode(parent=None, message=UserMessage(content="open"), sampled=False),
+        MessageNode(
+            parent=0, message=AssistantMessage(content="reply-0"), sampled=True
+        ),
+        MessageNode(parent=1, message=UserMessage(content="turn-1"), sampled=False),
+        MessageNode(
+            parent=2, message=AssistantMessage(content="reply-1a"), sampled=True
+        ),
+    ]
+    run._completed_segments = [
+        {
+            "nodes_before": 0,
+            "nodes_after": 2,
+            "root_reply": "reply-0",
+            "input": None,
+            "info_delta": {"hook_seg0": True},
+            "state_delta": {"hook_hits": 1},
+        }
+    ]
+    run._segment_start = asyncio.get_running_loop().time()
+    run._active_segment = {
+        "nodes_before": 2,
+        "turns_before": 1,
+        "input": _messages_digest([UserMessage(content="turn-1")]),
+        "info_before": {
+            "nonce": "setup-nonce",
+            "hook_seg0": True,
+            "env_replies": ["reply-0"],
+        },
+        "state_before": {"codes": ["c0"], "hook_hits": 1},
+    }
+    run.trace.info = {
+        "nonce": "setup-nonce",
+        "hook_seg0": True,
+        "env_replies": ["reply-0"],
+        "hook_seg1": True,
+    }
+    run.trace.state = ListState(codes=["c0"], hook_hits=2)
+    backend.durable.set()
+
+    saved = await run.save()
+    assert saved is not None
+    saved = pickle.loads(pickle.dumps(saved))
+
+    # Restore into a fresh Rollout + Interaction.
+    restored_trace, target = open_restore(saved, task)
+    live = target.session["live"]
+    interaction_live = live["interaction"]
+
+    run2, _, _ = make_rollout(running=True)
+    run2.task = task
+    run2.trace = restored_trace
+    run2._restore = target
+    run2._has_user = True
+    run2._ready = True
+    run2._failed = False
+    run2._completed_segments = []
+    run2._active_segment = None
+    run2._initial_info = interaction_live["initial_info"]
+    run2._initial_state = interaction_live["initial_state"]
+    run2.trace.info = dict(run2._initial_info)
+    run2.trace.state = ListState.model_validate(run2._initial_state)
+    run2._agent_time_remaining = None
+    run2._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
+    run2.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    run2.deadline_at = None
+
+    harness_calls: list[str] = []
+
+    class FakeSession:
+        def __init__(self):
+            self.attached = None
+
+        def memory_state(self):
+            return {"job": {"job_id": "j2"}}
+
+        def idle_memory_state(self):
+            return None
+
+        def reattach(self, state):
+            self.attached = state
+
+        async def turn(self, messages):
+            if self.attached is not None:
+                harness_calls.append("reattach")
+                self.attached = None
+                run2.trace.nodes.append(
+                    MessageNode(
+                        parent=len(run2.trace.nodes) - 1,
+                        message=AssistantMessage(content="reply-1b"),
+                        sampled=True,
+                    )
+                )
+                run2.trace.root_reply = "reply-1b"
+            else:
+                harness_calls.append(f"turn:{messages[0].content}")
+                run2.trace.nodes.append(
+                    MessageNode(
+                        parent=len(run2.trace.nodes) - 1,
+                        message=UserMessage(content=messages[0].content),
+                        sampled=False,
+                    )
+                )
+                run2.trace.nodes.append(
+                    MessageNode(
+                        parent=len(run2.trace.nodes) - 1,
+                        message=AssistantMessage(content="reply-2"),
+                        sampled=True,
+                    )
+                )
+                run2.trace.root_reply = "reply-2"
+
+    run2._harness_session = FakeSession()  # type: ignore[assignment]
+    interaction = Interaction(run2, replay=interaction_live)
+
+    # Env.run binds a live list reference onto trace.state (like SciCodeEnv).
+    codes = [""]
+    interaction.trace.state.codes = codes
+
+    # Segment 0 replays from trace: no harness call, setup nonce intact, hook deltas applied.
+    seg0 = await interaction.turn()
+    assert harness_calls == []
+    assert seg0.last_reply == "reply-0"
+    assert interaction.trace.info["nonce"] == "setup-nonce"
+    assert interaction.trace.info["hook_seg0"] is True
+    assert interaction.trace.state.hook_hits == 1
+    assert interaction.trace.state.codes is codes
+    codes[0] = "c0"
+    interaction.trace.info.setdefault("env_replies", []).append(seg0.last_reply)
+
+    # Segment 1 reattaches: includes pre-snapshot turn reply-1a AND post-restore reply-1b.
+    seg1 = await interaction.turn("turn-1")
+    assert harness_calls == ["reattach"]
+    assert [m.content for m in seg1.messages] == ["reply-1a", "reply-1b"]
+    assert seg1.last_reply == "reply-1b"
+    assert interaction.trace.info["hook_seg1"] is True
+    assert interaction.trace.state.hook_hits == 2
+    assert interaction.trace.state.codes is codes
+    interaction.trace.info["env_replies"].append(seg1.last_reply)
+    assert interaction.trace.info["env_replies"] == ["reply-0", "reply-1b"]
+
+    # Segment 2 runs normally, and a chained save records segments 0, 1, and 2.
+    seg2 = await interaction.turn("turn-2")
+    assert harness_calls == ["reattach", "turn:turn-2"]
+    assert seg2.last_reply == "reply-2"
+    assert len(run2._completed_segments) == 3
+
+
+async def test_interaction_replay_rejects_divergent_user_message():
+    """If a restored env sends a different user message than the checkpointed run,
+    replay fails loudly instead of corrupting the exchange."""
+    import pytest
+
+    from verifiers.v1.agent import Interaction, _messages_digest
+
+    run, _, _ = make_rollout(running=True)
+    run._has_user = True
+    run._failed = False
+    run.trace.task.data = run.trace.task.data.model_copy(update={"prompt": None})
+    replay = {
+        "segments": [
+            {
+                "nodes_before": 0,
+                "nodes_after": 2,
+                "root_reply": "ok",
+                "input": _messages_digest([UserMessage(content="expected")]),
+            }
+        ],
+        "active": None,
+    }
+    diverged: list[str] = []
+    interaction = Interaction(run, replay=replay, on_diverged=diverged.append)
+    with pytest.raises(ReplayDiverged, match="another user message"):
+        await interaction.turn("divergent")
+    assert diverged == [
+        "interaction segment 0 got another user message than at the save"
+    ]
+
+
+def test_acp_idle_memory_state_and_reattach():
+    """ACPHarnessSession exposes its detached runner between segments and reattaches
+    to it without starting a second runner."""
+    from verifiers.v1.acp import ACPHarnessSession
+
+    session = ACPHarnessSession.__new__(ACPHarnessSession)
+    session._detached = ["uv", "run", "runner.py"]
+    session._prompt = None
+    session._attached = None
+    assert session.idle_memory_state() == {"runner": ["uv", "run", "runner.py"]}
+
+    session._prompt = {"reply": "r", "calls_before": 0}
+    assert session.idle_memory_state() is None
+
+    restored = ACPHarnessSession.__new__(ACPHarnessSession)
+    restored._detached = None
+    restored._attached = None
+    restored.reattach({"runner": ["uv", "run", "runner.py"]})
+    assert restored._detached == ["uv", "run", "runner.py"]
+    assert restored._attached is None
+
+
+async def test_a_stopped_interaction_saves_until_its_caller_closes_it():
+    """A stop ends the exchange, but the caller still holds it open: a save between
+    segments keeps it, and a replay's next turn comes back terminated."""
+    run, backend, _ = make_rollout(running=False)
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._initial_info = {}
+    run._initial_state = {}
+    run._harness_session = SimpleNamespace(  # type: ignore[assignment]
+        memory_state=lambda: None,
+        idle_memory_state=lambda: None,
+    )
+    run.trace.stop("single_turn")
+    backend.durable.set()
+    assert not run.ok
+    assert await run.save() is not None
+    assert backend.taken == 1
+
+
+async def test_save_skipped_after_the_caller_steers_an_interaction():
+    """A replay repeats only the caller's turns: once it steers a running segment, the
+    interaction takes no new snapshot, which would send the steer to the box again."""
+    run, backend, _ = make_rollout(running=True)
+    run._has_user = True
+    run._ready = True
+    run._failed = False
+
+    async def steer(message, *, message_id=None):
+        return {"outcome": "injected"}
+
+    run._harness_session.steer = steer  # type: ignore[union-attr]
+    backend.durable.set()
+    assert await run.steer("faster") == {"outcome": "injected"}
+    assert await run.save() is None
+    assert run.save_skipped == "its caller steered a segment, which no replay repeats"
+    assert backend.taken == 0
+
+
+async def test_save_skipped_while_interaction_is_replaying():
+    """A restored interaction refuses snapshots until replay finishes so a concurrent
+    `save_all` cannot pair the restored box with partially replayed host segments."""
+    from verifiers.v1.agent import Interaction
+
+    run, backend, _ = make_rollout(running=False)
+    run._has_user = True
+    run._ready = True
+    run._replaying = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._initial_info = {}
+    run._initial_state = {}
+    run._harness_session = SimpleNamespace(  # type: ignore[assignment]
+        memory_state=lambda: None,
+        idle_memory_state=lambda: None,
+    )
+    run.trace.nodes = [
+        MessageNode(parent=None, message=UserMessage(content="open"), sampled=False),
+        MessageNode(parent=0, message=AssistantMessage(content="r0"), sampled=True),
+    ]
+    backend.durable.set()
+
+    replay = {
+        "segments": [
+            {"nodes_before": 0, "nodes_after": 2, "root_reply": "r0", "input": None}
+        ],
+        "active": None,
+    }
+    interaction = Interaction(run, replay=replay)
+
+    assert await run.save() is None
+    assert backend.taken == 0
+
+    seg0 = await interaction.turn()
+    assert seg0.last_reply == "r0"
+    assert not run._replaying
+    assert await run.save() is not None
+    assert backend.taken == 1
+
+
+async def test_step_delta_failure_fails_rollout_and_clears_segment_start():
+    """A corrupted `state_delta` on restore fails `step` cleanly inside its try/finally
+    so `_segment_start` and `_active_segment` never leak."""
+    from pydantic import Field
+
+    class TypedState(vf.State):
+        count: int = Field(default=0)
+
+    run, _, _ = make_rollout(running=True)
+    run.trace.state = TypedState()
+    run._has_user = True
+    run._ready = True
+    run._replaying = True
+    run._failed = False
+    run._completed_segments = []
+    run._active_segment = None
+    run._agent_time_remaining = None
+    run._timeouts = SimpleNamespace(agent=None)  # type: ignore[assignment]
+    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    run.deadline_at = None
+    run._relay = None
+    run._borrowed_runtime = None
+    run._attempt = 1
+
+    ok = await run.step(
+        segment={
+            "nodes_before": 0,
+            "turns_before": 0,
+            "input": None,
+            "state_delta": {"count": "not-an-int"},
+        }
+    )
+    assert not ok
+    assert not run.ok
+    assert run._segment_start is None
+    assert run._active_segment is None
