@@ -1141,8 +1141,8 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
         async def abandon(self):
             return None
 
-        async def stop(self):
-            return None
+        async def stop(self, *, abandon: bool = False):
+            del abandon
 
     async def fake_mint_workspace_auth(backend):
         del backend

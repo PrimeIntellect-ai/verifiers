@@ -384,6 +384,27 @@ class HarnessSessionHandle:
             "fuse_mounted": self.fuse_mounted,
         }
 
+    async def _run_root(self, argv: list[str], env: dict[str, str]) -> Any:
+        """Execute a control command on the harness VM with `working_dir='/'` so
+        `sandboxd` never `chdir`s into the FUSE mountpoint on `workdir` while the
+        session server is starting, quiescing, or tearing down."""
+        from verifiers.v1.runtimes.backends.prime import PrimeBackend
+
+        backend = getattr(self.runtime, "backend", None)
+        if isinstance(backend, PrimeBackend) and backend._client is not None:
+            assert backend.info.id is not None
+            await backend._awake.wait()
+            proc = await backend._client.open_process(
+                backend.info.id,
+                "exec "
+                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
+                working_dir="/",
+                env=self.runtime.process_env(env),
+                user=self.runtime.user,
+            )
+            return await backend._collect(proc)
+        return await self.runtime.run(argv, env)
+
     async def start(
         self,
         *,
@@ -483,7 +504,25 @@ class HarnessSessionHandle:
         )
         deadline = time.monotonic() + SESSION_START_SECONDS
         while True:
-            res = await self.runtime.run(["cat", ready], {})
+            wait_s = max(0.2, min(10.0, deadline - time.monotonic()))
+            res = await self._run_root(
+                [
+                    "sh",
+                    "-c",
+                    (
+                        'f="$1"; end="$2"; '
+                        "while :; do "
+                        '  if [ -s "$f" ]; then cat "$f"; exit 0; fi; '
+                        '  [ $(date +%s) -ge "$end" ] && exit 1; '
+                        "  sleep 0.05; "
+                        "done"
+                    ),
+                    "sh",
+                    ready,
+                    str(int(time.time() + wait_s) + 1),
+                ],
+                {},
+            )
             raw_ready = res.stdout.strip()
             if raw_ready.startswith("{"):
                 ready_data = json.loads(raw_ready)
@@ -495,13 +534,12 @@ class HarnessSessionHandle:
                 return self.url
             if raw_ready.startswith("ERR:") or time.monotonic() > deadline:
                 log = (
-                    await self.runtime.run(["tail", "-n", "60", self.log_path], {})
+                    await self._run_root(["tail", "-n", "60", self.log_path], {})
                 ).stdout
                 raise RelayError(
                     f"harness session server failed to start ({raw_ready or 'timeout'}): "
                     f"{log.strip()[-1500:]}"
                 )
-            await asyncio.sleep(0.1)
 
     async def _call(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
         encoded = json.dumps(payload)
@@ -511,7 +549,7 @@ class HarnessSessionHandle:
             payload_arg = f"@{payload_path}"
         else:
             payload_arg = encoded
-        result = await self.runtime.run(
+        result = await self._run_root(
             [
                 self._python if self.runtime.type == "subprocess" else "python3",
                 "-I",
@@ -614,7 +652,7 @@ class HarnessSessionHandle:
             "fi"
         )
         with contextlib.suppress(Exception):
-            result = await self.runtime.run(["sh", "-c", check], {})
+            result = await self._run_root(["sh", "-c", check], {})
             lines = result.stdout.splitlines()
             if lines and lines[0] == "DEAD":
                 tail = "\n".join(lines[1:]).strip()
@@ -622,15 +660,17 @@ class HarnessSessionHandle:
                 return RelayError(f"the harness session server exited{detail}")
         return None
 
-    async def stop(self) -> None:
+    async def stop(self, *, abandon: bool = False) -> None:
         self._connected.set()
         if not self._started:
             return
         self._started = False
+        if abandon:
+            return
         with contextlib.suppress(Exception):
             await self._call("/shutdown", {})
         with contextlib.suppress(Exception):
-            await self.runtime.run(
+            await self._run_root(
                 [
                     "sh",
                     "-c",

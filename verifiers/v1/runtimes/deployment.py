@@ -206,6 +206,7 @@ class Deployment:
         self.execution_backend: RuntimeBackend | None = None
         self._stack = AsyncExitStack()
         self._owned: set[int] = set()
+        self._owned_backends: list[RuntimeBackend] = []
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -230,8 +231,8 @@ class Deployment:
         if id(backend) in self._owned:
             raise ValueError("runtime already owned by this deployment")
         self._owned.add(id(backend))
+        self._owned_backends.append(backend)
         register(backend)
-        self._stack.push_async_callback(backend.stop)
         if start:
             await backend.start()
         return backend
@@ -318,20 +319,15 @@ class Deployment:
         """
 
         async def _release() -> None:
-            try:
-                await self._strategy.prepare_verifier(self)
-            except Exception:
-                logger.warning(
-                    "Failed to tear down solver runtimes before grading",
-                    exc_info=True,
-                )
+            tasks = [self._strategy.prepare_verifier(self)]
             if self.harness_backend is not None and not self.harness_backend.stopped:
-                try:
-                    await self.harness_backend.stop()
-                except Exception:
+                tasks.append(self.harness_backend.stop())
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, Exception):
                     logger.warning(
-                        "Failed to tear down the harness before grading",
-                        exc_info=True,
+                        "Failed to tear down solver runtimes before grading",
+                        exc_info=res,
                     )
 
         await run_shielded(_release())
@@ -458,7 +454,11 @@ class Deployment:
             try:
                 await self._strategy.close(self)
             finally:
-                await self._stack.aclose()
+                await asyncio.gather(
+                    self._stack.aclose(),
+                    *(b.stop() for b in self._owned_backends),
+                    return_exceptions=True,
+                )
 
         if self._close_task is None:
             self._close_task = asyncio.create_task(release())

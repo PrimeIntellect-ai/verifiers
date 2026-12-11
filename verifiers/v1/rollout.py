@@ -816,6 +816,14 @@ class Rollout:
                     if restored and self._live_state is not None
                     else {}
                 )
+                # Sync any additional workers registered by WorkspaceToolset (e.g. Harbor
+                # MCP) during `serve_tools` into the harness-side session server. Workers
+                # registered during `harness.setup_execution` were already passed in `boot`.
+                initial_workers = (
+                    set(self._session.execution_bridge.commands)
+                    if self._session.execution_bridge is not None
+                    else set()
+                )
                 self._urls = await self._stack.enter_async_context(
                     serve_tools(
                         toolsets,
@@ -842,8 +850,6 @@ class Rollout:
                         restored_workspace_tools=restored_workspace_tools,
                     )
                 )
-                # Sync any workers registered by WorkspaceToolset (e.g. Harbor MCP) during
-                # `serve_tools` into the harness-side session server.
                 if (
                     self._remote_session is not None
                     and not restored
@@ -853,7 +859,8 @@ class Rollout:
                         argv,
                         env,
                     ) in self._session.execution_bridge.commands.items():
-                        await self._remote_session.register_worker(name, argv, env)
+                        if name not in initial_workers:
+                            await self._remote_session.register_worker(name, argv, env)
                 tool_upstreams: dict[str, str] = {}
                 if self._memory and self.deployment.tool_vms:
                     assert self._remote_session is not None
@@ -2114,6 +2121,10 @@ class Rollout:
                 info=dict(summary.get("stop_info") or {}),
             )
 
+    def _destroys_harness_on_close(self) -> bool:
+        hb = getattr(self.deployment, "harness_backend", None)
+        return bool(hb is not None and hb.type == "prime")
+
     async def _close_harness(self, *, abandon: bool = False) -> None:
         """Close the harness session, then the tool servers, components, and interception. Idempotent.
 
@@ -2121,8 +2132,6 @@ class Rollout:
         raised: it must not discard an otherwise scoreable (or already scored)
         trajectory."""
         await self._finalize_remote_session()
-        if abandon and self._remote_session is not None:
-            await self._remote_session.abandon()
         if self._harness_session is not None:
             try:
                 await self._harness_session.close()
@@ -2133,6 +2142,10 @@ class Rollout:
                     e,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
+        if self._remote_session is not None and self._destroys_harness_on_close():
+            await self._remote_session.stop(abandon=True)
+        elif abandon and self._remote_session is not None:
+            await self._remote_session.abandon()
         try:
             await self._stack.aclose()
         except Exception as e:

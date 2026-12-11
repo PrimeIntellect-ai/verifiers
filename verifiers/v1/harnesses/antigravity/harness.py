@@ -118,8 +118,10 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
         config_dir = f"{gemini_dir}/config"
         await self.install_skills(env, f"{config_dir}/skills")
 
-        pwd = await env.harness.run(["pwd", "-P"], {})
-        workspace = pwd.stdout.strip() if pwd.exit_code == 0 else ""
+        workspace = getattr(env.workspace.info, "workdir", None) or ""
+        if not workspace:
+            pwd = await env.harness.run(["pwd", "-P"], {})
+            workspace = pwd.stdout.strip() if pwd.exit_code == 0 else ""
         settings = {
             "toolPermission": "always-proceed",
             "artifactReviewPolicy": "always-proceed",

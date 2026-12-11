@@ -322,6 +322,7 @@ class RuntimeBackend(ABC):
         self._workspace_routes: dict[object, tuple[str, ...]] = {}
         self._workspace_network_lock = asyncio.Lock()
         self._background: list[RuntimeProcess] = []
+        self._stop_task: asyncio.Task[None] | None = None
         self.stopped = False
         """Whether teardown has begun (set by `stop`). A stopped runtime is dead: a rollout
         refuses to borrow one — the owner tore it down, so any use is a lifetime bug in the
@@ -411,18 +412,22 @@ class RuntimeBackend(ABC):
         and an interrupted teardown leaks the container / paid sandbox. Runs `teardown`
         to completion, then re-raises the cancellation. Framework method — override
         `teardown`, not this."""
-        first = not self.stopped
         self.stopped = True  # before the await: no new borrows once teardown begins
-        started = time.perf_counter()
-        await run_shielded(self.teardown())
-        if first:
-            # A local runtime's id is its working directory; its last part is the name.
-            logger.debug(
-                "Stopped %s runtime %s in %s",
-                self.config.type,
-                (self.info.id or self.name).rsplit("/", 1)[-1],
-                format_time(time.perf_counter() - started),
-            )
+        if self._stop_task is None:
+
+            async def _run_stop() -> None:
+                started = time.perf_counter()
+                await self.teardown()
+                # A local runtime's id is its working directory; its last part is the name.
+                logger.debug(
+                    "Stopped %s runtime %s in %s",
+                    self.config.type,
+                    (self.info.id or self.name).rsplit("/", 1)[-1],
+                    format_time(time.perf_counter() - started),
+                )
+
+            self._stop_task = asyncio.create_task(_run_stop())
+        await run_shielded(self._stop_task)
 
     async def teardown(self) -> None:
         """Free the provisioned resource, off the event loop. Override only for teardown

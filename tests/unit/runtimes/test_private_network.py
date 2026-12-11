@@ -386,3 +386,167 @@ async def test_borrowed_workspace_restores_each_rollouts_network(monkeypatch):
         ["outer.example"],
         [],
     ]
+
+
+async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
+    active = 0
+    peak_active = 0
+    started = asyncio.Event()
+    all_entered = asyncio.Event()
+    expected = 3  # workspace + harness + network delete
+
+    async def overlap_step():
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        started.set()
+        if active >= expected:
+            all_entered.set()
+        try:
+            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+        finally:
+            active -= 1
+
+    class ConcurrentLanClient:
+        async def create_lan_network(self, name, rules):
+            del name, rules
+            return SimpleNamespace(id="net-par")
+
+        async def delete_lan_network(self, network_id):
+            assert network_id == "net-par"
+            await overlap_step()
+
+    @asynccontextmanager
+    async def leased_client():
+        yield ConcurrentLanClient()
+
+    async def start_gang(cls, backends, **gang_kwargs):
+        del cls, gang_kwargs
+        for b in backends:
+            b.info.id = f"sbx-{b.name}"
+
+    monkeypatch.setattr(private_network, "leased_client", leased_client)
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    monkeypatch.setattr(PrimeBackend, "start_gang", classmethod(start_gang))
+    monkeypatch.setattr(PrimeBackend, "teardown", lambda self: overlap_step())
+
+    workspace = PrimeBackend(PrimeConfig(), name="ws")
+    harness = PrimeBackend(PrimeConfig(), name="ws-harness")
+    async with private_network.private_network(workspace, {}, harness=harness):
+        pass
+    assert peak_active == expected
+
+
+async def test_install_archive_binaries_python_fetch_and_parallel_chunk_upload(
+    monkeypatch, tmp_path
+):
+    import gzip
+    import io
+    import shutil
+    import tarfile
+
+    from verifiers.v1.harnesses.utils import install as install_mod
+    from verifiers.v1.runtimes import SubprocessBackend, SubprocessConfig
+
+    tar_buf = io.BytesIO()
+    payload_bytes = b"A" * 1024 + b"B" * 2048 + b"C" * 777
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        for rel, content in (
+            ("bin/worker", payload_bytes),
+            ("res/helper", b"#!/bin/sh\necho ok\n"),
+        ):
+            info = tarfile.TarInfo(f"package/vendor/x86_64/{rel}")
+            info.size = len(content)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(content))
+    archive_bytes = tar_buf.getvalue()
+
+    # 1. In-VM python3 fallback when curl and wget are absent.
+    from aiohttp import web
+
+    app = web.Application()
+    app.router.add_get(
+        "/pkg.tgz",
+        lambda _req: web.Response(body=archive_bytes, content_type="application/gzip"),
+    )
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}/pkg.tgz"
+
+    # Build a minimal PATH directory exposing python3 + core POSIX tools, without curl/wget.
+    bin_dir = tmp_path / "no-curl-bin"
+    bin_dir.mkdir()
+    for tool in (
+        "sh",
+        "mkdir",
+        "rm",
+        "mv",
+        "chmod",
+        "cat",
+        "dirname",
+        "gzip",
+        "python3",
+    ):
+        found = shutil.which(tool)
+        if found:
+            (bin_dir / tool).symlink_to(found)
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    try:
+        rt = backend.bind(env={"PATH": str(bin_dir)})
+        target_py = str(tmp_path / "out-py")
+        install_mod._ARCHIVE_CACHE.clear()
+        await install_mod.install_archive_binaries(
+            rt,
+            directory=target_py,
+            url=url,
+            prefix="package/vendor/x86_64/",
+            files=("bin/worker", "res/helper"),
+            check="bin/worker",
+            label="test worker",
+        )
+        assert (tmp_path / "out-py" / "bin" / "worker").read_bytes() == payload_bytes
+        assert (tmp_path / "out-py" / "res" / "helper").exists()
+
+        # 2. Parallel chunked host upload fallback when curl, wget, AND python3 are absent.
+        (bin_dir / "python3").unlink()
+        monkeypatch.setattr(install_mod, "_BUNDLE_MIN_CHUNK_BYTES", 8)
+        monkeypatch.setattr(install_mod, "_BUNDLE_UPLOAD_CHUNKS", 4)
+        install_mod._ARCHIVE_CACHE[
+            (url, "package/vendor/x86_64/", ("bin/worker", "res/helper"))
+        ] = {
+            "bin/worker": gzip.compress(payload_bytes, compresslevel=1),
+            "res/helper": gzip.compress(b"#!/bin/sh\necho ok\n", compresslevel=1),
+        }
+        writes: list[str] = []
+        orig_upload = install_mod._upload_file
+
+        async def recording_upload(runtime, dest, data):
+            writes.append(dest)
+            await orig_upload(runtime, dest, data)
+
+        monkeypatch.setattr(install_mod, "_upload_file", recording_upload)
+        target_chunks = str(tmp_path / "out-chunks")
+        await install_mod.install_archive_binaries(
+            rt,
+            directory=target_chunks,
+            url=url,
+            prefix="package/vendor/x86_64/",
+            files=("bin/worker", "res/helper"),
+            check="bin/worker",
+            label="test worker",
+        )
+        part_writes = [w for w in writes if "/part-" in w]
+        assert len(part_writes) >= 2
+        assert (
+            tmp_path / "out-chunks" / "bin" / "worker"
+        ).read_bytes() == payload_bytes
+        assert not list((tmp_path).rglob("part-*"))
+    finally:
+        install_mod._ARCHIVE_CACHE.clear()
+        await backend.stop()
+        await runner.cleanup()

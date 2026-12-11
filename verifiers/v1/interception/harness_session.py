@@ -998,6 +998,13 @@ class HarnessSessionServer:
 
     async def control_abandon(self, request: web.Request) -> web.Response:
         del request
+        if self.fuse_mount is not None:
+            with contextlib.suppress(Exception):
+                await self.fuse_mount.unmount()
+            self.fuse_mount = None
+        if self.workspace_fs is not None:
+            with contextlib.suppress(Exception):
+                await self.workspace_fs.close_reader()
         if self.session.execution_bridge is not None:
             await self.session.execution_bridge.aclose(abandon=True)
         return web.json_response({"ok": True})

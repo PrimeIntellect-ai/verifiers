@@ -191,6 +191,8 @@ async def private_network(
         client = await stack.enter_async_context(leased_client())
         name = f"vf-{uuid.uuid4().hex[:16]}"
 
+        owned_targets: list[tuple[RuntimeBackend, list[str]]] = []
+
         async def delete_network(network_id: str) -> None:
             try:
                 await client.delete_lan_network(network_id)
@@ -199,10 +201,17 @@ async def private_network(
                     "Failed to delete private LAN %s", network_id, exc_info=True
                 )
 
+        async def teardown_network_and_vms(network_id: str) -> None:
+            await asyncio.gather(
+                *(vm.stop() for vm, _ in owned_targets),
+                delete_network(network_id),
+                return_exceptions=True,
+            )
+
         async def create_network() -> str:
             network = await client.create_lan_network(name, rules=rules)
             stack.push_async_callback(
-                lambda nid=network.id: run_shielded(delete_network(nid))
+                lambda nid=network.id: run_shielded(teardown_network_and_vms(nid))
             )
             return network.id
 
@@ -214,18 +223,15 @@ async def private_network(
             assert isinstance(member_backend, PrimeBackend)
             member_backend.boot_offline = member_name in offline
             backends[member_name] = member_backend
-        owned_targets: list[tuple[RuntimeBackend, list[str]]] = [
-            (workspace, memberships["main"]),
-            *((vm, memberships[name]) for name, vm in backends.items()),
-        ]
+        owned_targets.extend(
+            [
+                (workspace, memberships["main"]),
+                *((vm, memberships[name]) for name, vm in backends.items()),
+            ]
+        )
         if harness is not None:
             owned_targets.append((harness, [HARNESS_TAG]))
         workspace._lan_has_peers = bool(backends)
-
-        async def stop_vms() -> None:
-            await asyncio.gather(
-                *(vm.stop() for vm, _ in owned_targets), return_exceptions=True
-            )
 
         # Own every VM before startup so a cancelled or failed create still unwinds.
         for vm, _ in owned_targets:
@@ -233,7 +239,6 @@ async def private_network(
                 register(vm)
         if own_workspace is not None:
             await own_workspace()
-        stack.push_async_callback(stop_vms)
         prime_vms: list[PrimeBackend] = []
         for backend, member_tags in owned_targets:
             assert isinstance(backend, PrimeBackend)

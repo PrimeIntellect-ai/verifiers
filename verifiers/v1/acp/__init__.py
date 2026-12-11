@@ -461,7 +461,11 @@ class ACPHarnessSession(HarnessSession):
         )
         config = {
             "command": self.config.command,
-            "cwd": self.config.cwd or getattr(self.runtime.info, "workdir", None),
+            "cwd": (
+                self.config.cwd
+                or getattr(self.env.workspace.info, "workdir", None)
+                or getattr(self.runtime.info, "workdir", None)
+            ),
             "ready_file": self.config.ready_file,
             "user_contents": user_contents,
             "mcp_urls": {name: ep.url for name, ep in self.mcp.items()},

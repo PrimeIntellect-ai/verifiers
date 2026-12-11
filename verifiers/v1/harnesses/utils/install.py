@@ -111,8 +111,8 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
     + _ATOMIC_PUBLISH
 )
 
-# Fast-path in-VM fetch using curl+tar or wget+tar; falls back (exit 42) to host upload
-# on minimal or egress-restricted images.
+# Fast-path in-VM fetch using curl+tar, wget+tar, or python3 urllib+tarfile;
+# falls back (exit 42) to parallel chunked host upload on minimal or offline images.
 _FETCH_ARCHIVE = (
     r"""
 target=$1; check=$2; url=$3; prefix=$4; strip=$5; shift 5
@@ -133,6 +133,33 @@ if command -v tar >/dev/null 2>&1; then
     fi
 fi
 if [ "$fetched" -ne 1 ]; then
+    py=$(command -v python3 || command -v python || true)
+    if [ -n "$py" ]; then
+        "$py" -I -c '
+import os, sys, tarfile, urllib.request
+url, prefix, stage = sys.argv[1], sys.argv[2], sys.argv[3]
+wanted = set(sys.argv[4:])
+req = urllib.request.Request(url, headers={"User-Agent": "verifiers"})
+with urllib.request.urlopen(req, timeout=60) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tf:
+    found = set()
+    for m in tf:
+        if m.name in wanted and m.name.startswith(prefix):
+            rel = m.name[len(prefix):]
+            dest = os.path.join(stage, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            src = tf.extractfile(m)
+            if src is None:
+                sys.exit(1)
+            with open(dest, "wb") as f:
+                while chunk := src.read(1048576):
+                    f.write(chunk)
+            found.add(m.name)
+    if found != wanted:
+        sys.exit(1)
+' "$url" "$prefix" "$stage" "$@" 2>/dev/null && fetched=1
+    fi
+fi
+if [ "$fetched" -ne 1 ]; then
     if command -v gzip >/dev/null 2>&1; then echo gzip; else echo raw; fi
     exit 42
 fi
@@ -147,8 +174,20 @@ stage=$1; target=$2; check=$3; scratch=$4; suffix=$5; shift 5
 extra_check=""
 mkdir -p "$(dirname "$target")"
 for rel do
-    [ -z "$suffix" ] || gzip -d "$stage/$rel$suffix"
-    chmod 755 "$stage/$rel"
+    dest="$stage/$rel"
+    mkdir -p "$(dirname "$dest")"
+    parts_dir="$scratch/.parts/$rel"
+    if [ -d "$parts_dir" ]; then
+        if [ -n "$suffix" ]; then
+            cat "$parts_dir"/part-* | gzip -d > "$dest"
+        else
+            cat "$parts_dir"/part-* > "$dest"
+        fi
+        rm -rf "$parts_dir"
+    elif [ -n "$suffix" ]; then
+        gzip -d "$dest$suffix"
+    fi
+    chmod 755 "$dest"
 done
 """
     + _ATOMIC_PUBLISH
@@ -393,14 +432,34 @@ async def install_archive_binaries(
         cleaned = False
         try:
 
+            async def upload_payload(rel: str, payload: bytes) -> None:
+                if len(payload) <= _BUNDLE_MIN_CHUNK_BYTES:
+                    await _upload_file(runtime, str(staged / (rel + suffix)), payload)
+                    return
+                n = min(
+                    _BUNDLE_UPLOAD_CHUNKS,
+                    max(1, len(payload) // _BUNDLE_MIN_CHUNK_BYTES),
+                )
+                chunk_size = (len(payload) + n - 1) // n
+                parts_dir = scratch / ".parts" / rel
+                await asyncio.gather(
+                    *(
+                        _upload_file(
+                            runtime,
+                            str(parts_dir / f"part-{idx:03d}"),
+                            payload[offset : offset + chunk_size],
+                        )
+                        for idx, offset in enumerate(range(0, len(payload), chunk_size))
+                    )
+                )
+
             async def upload_member(rel: str, data: bytes) -> None:
-                dest = str(staged / (rel + suffix))
                 if suffix:
-                    await _upload_file(runtime, dest, data)
+                    await upload_payload(rel, data)
                 else:
                     async with raw_lock:
                         raw = await asyncio.to_thread(gzip.decompress, data)
-                        await _upload_file(runtime, dest, raw)
+                        await upload_payload(rel, raw)
 
             await asyncio.gather(
                 *(upload_member(rel, data) for rel, data in extracted.items())

@@ -370,13 +370,22 @@ class PrimeProcess(RuntimeProcess):
             return False
         self._detached = True
         await self._stop_pumps()
-        proc = self._process
+        proc, self._process = self._process, None
         if proc is not None:
-            # Stop the SDK pump FIRST (`proc.detach()`) so `_output_sequence` and
-            # `proc.stdout._queue`/`stderr._queue` are completely quiescent before we
-            # drain unread chunks into our local queues — zero chunks lost or raced.
-            with contextlib.suppress(Exception):
-                await run_shielded(proc.detach())
+            # Cancel the SDK pump first, then bound `proc.detach()` so an active h2c
+            # server-stream close over direct LAN never blocks snapshot quiescing.
+            proc._detaching = True
+            pump = getattr(proc, "_pump_task", None)
+            if pump is not None and not pump.done():
+                pump.cancel()
+            try:
+                await asyncio.wait_for(proc.detach(), timeout=1.0)
+            except BaseException:  # noqa: BLE001
+                release = getattr(proc, "_release_transport", None)
+                if callable(release):
+                    proc._release_transport = None
+                    with contextlib.suppress(Exception):
+                        release()
             for src, dst in (
                 (proc.stdout._queue, self._stdout_q),
                 (proc.stderr._queue, self._stderr_q),
@@ -387,7 +396,6 @@ class PrimeProcess(RuntimeProcess):
                         dst.put_nowait(item)
             seq = getattr(proc, "_output_sequence", self._after_sequence)
             self._after_sequence = max(self._after_sequence, seq)
-            self._process = None
         return True
 
     async def reattach(self) -> None:
@@ -491,11 +499,20 @@ class PrimeProcess(RuntimeProcess):
     async def abandon(self) -> None:
         self._closed = True
         await self._stop_pumps()
-        if self._process is not None:
-            self._process._remote_exited = True
-            with contextlib.suppress(Exception):
-                await self._process.aclose()
-            self._process = None
+        proc, self._process = self._process, None
+        if proc is not None:
+            proc._detaching = True
+            pump = getattr(proc, "_pump_task", None)
+            if pump is not None and not pump.done():
+                pump.cancel()
+            try:
+                await asyncio.wait_for(proc.detach(), timeout=1.0)
+            except BaseException:  # noqa: BLE001
+                release = getattr(proc, "_release_transport", None)
+                if callable(release):
+                    proc._release_transport = None
+                    with contextlib.suppress(Exception):
+                        release()
 
 
 async def _collect_tail(stream: AsyncIterator[bytes], tail: bytearray) -> None:
@@ -1651,14 +1668,18 @@ class PrimeBackend(RuntimeBackend):
                     client.delete_lan_network(self._expose_network_id)
 
     async def teardown(self) -> None:
-        # Best-effort, idempotent teardown: delete the sandbox (the costly resource). Runs via
-        # `stop`, shielded from cancellation, so it fires on success, error, and Ctrl-C.
+        # Best-effort, idempotent teardown: delete the sandbox and any expose LAN
+        # concurrently. Runs via `stop`, shielded from cancellation, so it fires on
+        # success, error, and Ctrl-C.
         client, self._client = self._client, None  # `_client` is the idempotency guard
         if client is None:
             return
         try:
-            try:
-                if self.info.id is not None:  # keep info.id available after teardown
+
+            async def _delete_sandbox() -> None:
+                if self.info.id is None:
+                    return
+                try:
                     async for attempt in retrying(
                         on=Exception,
                         retries=2,
@@ -1671,24 +1692,29 @@ class PrimeBackend(RuntimeBackend):
                                 if "HTTP 404" in str(e):
                                     break
                                 raise
-            except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
-                logger.warning(
-                    "Failed to delete prime runtime %s - %s: %s",
-                    self.info.id,
-                    type(e).__name__,
-                    e,
-                )
-            if self._expose_network_id is not None:
-                try:
-                    await client.delete_lan_network(self._expose_network_id)
-                    self._expose_network_id = None
                 except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
                     logger.warning(
-                        "Failed to delete LAN network %s - %s: %s",
-                        self._expose_network_id,
+                        "Failed to delete prime runtime %s - %s: %s",
+                        self.info.id,
                         type(e).__name__,
                         e,
                     )
+
+            async def _delete_expose_lan() -> None:
+                net_id, self._expose_network_id = self._expose_network_id, None
+                if net_id is None:
+                    return
+                try:
+                    await client.delete_lan_network(net_id)
+                except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
+                    logger.warning(
+                        "Failed to delete LAN network %s - %s: %s",
+                        net_id,
+                        type(e).__name__,
+                        e,
+                    )
+
+            await asyncio.gather(_delete_sandbox(), _delete_expose_lan())
         finally:
             await _release_client(client)
 
