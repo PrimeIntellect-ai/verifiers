@@ -96,9 +96,61 @@ class _SharedClient:
 _shared_clients: dict[asyncio.AbstractEventLoop, _SharedClient] = {}
 
 
+def _patch_connect_stream_cleanup() -> None:
+    """Ensure `ConnectClient.execute_server_stream` closes its HTTP stream on early exit.
+
+    `prime_sandboxes` breaks out of `async for event in stream:` in `execute_command`
+    once the `EndEvent` frame arrives without awaiting `stream.aclose()`, leaving the
+    underlying `pyqwest` HTTP/2 stream generator suspended at `yield message` until
+    transport or event-loop shutdown (where `GeneratorExit` triggers `RuntimeError:
+    generator didn't stop after athrow()`). Wrapping the returned iterator with
+    `contextlib.aclosing` closes the stream cleanly on every return/break/exception.
+    """
+    with contextlib.suppress(ImportError):
+        from connectrpc.client import ConnectClient
+
+        if getattr(ConnectClient, "_vf_stream_aclosing", False):
+            return
+        orig = ConnectClient.execute_server_stream
+
+        def _closing_server_stream(self: Any, *args: Any, **kwargs: Any):
+            raw = orig(self, *args, **kwargs)
+
+            async def _wrapped():
+                async with contextlib.aclosing(raw) as it:
+                    async for item in it:
+                        yield item
+
+            return _wrapped()
+
+        ConnectClient.execute_server_stream = _closing_server_stream  # type: ignore[method-assign]
+        ConnectClient._vf_stream_aclosing = True  # type: ignore[attr-defined]
+
+
+async def _guard_uncancelled(coro: Any, label: str) -> Any:
+    """Convert an uncancelled inner `CancelledError` into `SandboxError(unavailable)`.
+
+    When a pooled command stream or Rust future aborts without the calling asyncio
+    `Task` itself having been cancelled (`task.cancelling()` unchanged), surfacing a
+    bare `CancelledError` escapes `except Exception:` boundaries and aborts the test
+    or eval runner instead of triggering rollout/episode `SandboxError` retries.
+    """
+    task = asyncio.current_task()
+    cancels_before = task.cancelling() if task is not None else 0
+    try:
+        return await coro
+    except asyncio.CancelledError as err:
+        if task is not None and task.cancelling() > cancels_before:
+            raise
+        raise SandboxError(
+            f"{label}: command stream cancelled unexpectedly (unavailable)"
+        ) from err
+
+
 def _lease_client() -> Any:
     from prime_sandboxes import AsyncSandboxClient
 
+    _patch_connect_stream_cleanup()
     loop = asyncio.get_running_loop()
     shared = _shared_clients.get(loop)
     if shared is None:
@@ -1443,14 +1495,19 @@ class PrimeBackend(RuntimeBackend):
         try:
             # Command sessions survive task cleanup of shared scratch directories.
             # Close stdin explicitly: the live-process API keeps it open by default.
-            process = await self._client.open_process(
-                self.info.id,
-                "exec "
-                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-                working_dir=self.config.workdir,
-                env=runtime.process_env(env),
-                user=runtime.user,
+            process = await _guard_uncancelled(
+                self._client.open_process(
+                    self.info.id,
+                    "exec "
+                    + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
+                    working_dir=self.config.workdir,
+                    env=runtime.process_env(env),
+                    user=runtime.user,
+                ),
+                "prime exec failed",
             )
+        except SandboxError:
+            raise
         except Exception as e:
             raise SandboxError(f"prime exec failed: {e}") from e
         if program is not None:
@@ -1538,13 +1595,18 @@ class PrimeBackend(RuntimeBackend):
         assert self.info.id is not None
         await self._awake.wait()
         try:
-            process = await self._client.open_process(
-                self.info.id,
-                shlex.join(argv),
-                working_dir=self.config.workdir,
-                env=runtime.process_env(env),
-                user=runtime.user,
+            process = await _guard_uncancelled(
+                self._client.open_process(
+                    self.info.id,
+                    shlex.join(argv),
+                    working_dir=self.config.workdir,
+                    env=runtime.process_env(env),
+                    user=runtime.user,
+                ),
+                "prime streaming process failed to start",
             )
+        except SandboxError:
+            raise
         except Exception as e:
             raise SandboxError(f"prime streaming process failed to start: {e}") from e
         return PrimeProcess(process, self)

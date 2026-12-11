@@ -11,9 +11,12 @@ def test_openenv_wordle_config_defaults_app_and_uv_cooldown() -> None:
     assert config.provider_kwargs["app"] == "textarena_env.server.app:app"
     env_vars = config.provider_kwargs["env_vars"]
     assert env_vars["UV_EXCLUDE_NEWER"] == "7 days"
-    assert 'opentelemetry-api = "2026-12-05T00:00:00Z"' in Path(
-        env_vars["UV_CONFIG_FILE"]
-    ).read_text(encoding="utf-8")
+    uv_cfg = Path(env_vars["UV_CONFIG_FILE"])
+    assert uv_cfg.name == "uv.toml"
+    assert not uv_cfg.is_symlink()
+    assert 'opentelemetry-api = "2026-12-05T00:00:00Z"' in uv_cfg.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_openenv_wordle_config_preserves_caller_env_vars_and_overrides() -> None:

@@ -677,6 +677,15 @@ async def test_gateway_client_retries_401_until_reconfigured() -> None:
             bad_status, bad_body = await bad_gw.post_json("/gateway/turn", {"x": 2})
             assert bad_status == 401
             assert bad_body == {"error": "unauthorized"}
+
+            # Caller cancellation during 401 token-rotation wait propagates even if
+            # `configure()` concurrently sets `reconfig`.
+            waiting = asyncio.create_task(bad_gw.post_json("/gateway/turn", {"x": 3}))
+            await asyncio.sleep(0.01)
+            await bad_gw.configure(gateway_token="still-invalid")
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
         finally:
             await bad_gw.close()
     finally:

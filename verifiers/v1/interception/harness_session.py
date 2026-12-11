@@ -151,6 +151,7 @@ class GatewayClient:
         timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """POST JSON to the Host Gateway with edge-error retry and NDJSON keepalives."""
+        outer_task = asyncio.current_task()
         failing_since: float | None = None
         auth_failing_since: float | None = None
         delay = self.backoff_initial
@@ -163,6 +164,7 @@ class GatewayClient:
             if idempotency_key:
                 headers[IDEMPOTENCY_KEY_HEADER] = idempotency_key
             reconfig = self._reconfigured
+            cancels_before = outer_task.cancelling() if outer_task is not None else 0
 
             async def attempt(
                 target_url: str = url, target_headers: dict[str, str] = headers
@@ -196,56 +198,65 @@ class GatewayClient:
 
             task = asyncio.create_task(attempt())
             self._inflight.add(task)
+            status = 0
+            data: dict[str, Any] = {}
+            ok = False
+            reason = ""
             try:
                 status, data, ok = await task
-                if ok:
-                    if status == 401 and self.auth_retry_seconds > 0:
-                        # When a VM resumes from a memory snapshot slightly before
-                        # `control_configure` rotates `gateway_token`, wait briefly on
-                        # `reconfig` and return the real `(401, data)` if no rotation
-                        # arrives within `auth_retry_seconds`.
-                        now = time.monotonic()
-                        if auth_failing_since is None:
-                            auth_failing_since = now
-                        remaining_auth = self.auth_retry_seconds - (
-                            now - auth_failing_since
-                        )
-                        if remaining_auth <= 0 and not reconfig.is_set():
-                            return status, data
-                        if not reconfig.is_set():
-                            wait_auth = asyncio.create_task(reconfig.wait())
-                            try:
-                                await asyncio.wait(
-                                    {wait_auth}, timeout=min(delay, remaining_auth)
-                                )
-                            finally:
-                                wait_auth.cancel()
-                        if reconfig.is_set():
-                            auth_failing_since = None
-                            failing_since = None
-                            delay = self.backoff_initial
-                            continue
-                        if (
-                            time.monotonic() - auth_failing_since
-                            >= self.auth_retry_seconds
-                        ):
-                            return status, data
-                        delay = min(delay * 2, self.backoff_cap)
-                        continue
-                    return status, data
-                reason = f"tunnel edge answered {status}"
             except asyncio.CancelledError:
-                if reconfig.is_set():
+                caller_cancelled = (
+                    outer_task is not None and outer_task.cancelling() > cancels_before
+                )
+                if not caller_cancelled and reconfig.is_set():
                     # Reconfigured mid-flight (tunnel failover or restore): retry immediately.
                     failing_since = None
                     auth_failing_since = None
                     delay = self.backoff_initial
                     continue
+                if not task.done():
+                    task.cancel()
                 raise
             except (httpx.TransportError, json.JSONDecodeError) as err:
                 reason = f"{type(err).__name__}: {err}"
             finally:
                 self._inflight.discard(task)
+
+            if ok:
+                if status == 401 and self.auth_retry_seconds > 0:
+                    # When a VM resumes from a memory snapshot slightly before
+                    # `control_configure` rotates `gateway_token`, wait briefly on
+                    # `reconfig` (outside the `CancelledError` catch so caller
+                    # cancellation always propagates) and return `(401, data)` if no
+                    # rotation arrives within `auth_retry_seconds`.
+                    now = time.monotonic()
+                    if auth_failing_since is None:
+                        auth_failing_since = now
+                    remaining_auth = self.auth_retry_seconds - (
+                        now - auth_failing_since
+                    )
+                    if remaining_auth <= 0 and not reconfig.is_set():
+                        return status, data
+                    if not reconfig.is_set():
+                        wait_auth = asyncio.create_task(reconfig.wait())
+                        try:
+                            await asyncio.wait(
+                                {wait_auth}, timeout=min(delay, remaining_auth)
+                            )
+                        finally:
+                            wait_auth.cancel()
+                    if reconfig.is_set():
+                        auth_failing_since = None
+                        failing_since = None
+                        delay = self.backoff_initial
+                        continue
+                    if time.monotonic() - auth_failing_since >= self.auth_retry_seconds:
+                        return status, data
+                    delay = min(delay * 2, self.backoff_cap)
+                    continue
+                return status, data
+            if not reason:
+                reason = f"tunnel edge answered {status}"
 
             now = time.monotonic()
             if failing_since is None:

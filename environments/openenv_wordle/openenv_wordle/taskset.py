@@ -1,6 +1,5 @@
 """OpenEnv's official Wordle environment."""
 
-import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,21 +13,7 @@ from verifiers.v1.tasksets import (
 
 __all__ = ["OpenEnvEnv", "OpenEnvWordleConfig", "OpenEnvWordleTaskset"]
 
-_UV_CONFIG_PATH: str | None = None
-
-
-def _default_uv_config_path() -> str:
-    global _UV_CONFIG_PATH
-    content = '[exclude-newer-package]\nopentelemetry-api = "2026-12-05T00:00:00Z"\n'
-    if (
-        _UV_CONFIG_PATH is None
-        or not Path(_UV_CONFIG_PATH).is_file()
-        or Path(_UV_CONFIG_PATH).read_text(encoding="utf-8") != content
-    ):
-        path = Path(tempfile.gettempdir()) / "vf-openenv-wordle-uv.toml"
-        path.write_text(content, encoding="utf-8")
-        _UV_CONFIG_PATH = str(path)
-    return _UV_CONFIG_PATH
+_UV_CONFIG_PATH = str(Path(__file__).resolve().with_name("uv.toml"))
 
 
 class OpenEnvWordleConfig(OpenEnvConfig):
@@ -45,7 +30,7 @@ class OpenEnvWordleConfig(OpenEnvConfig):
         # the 7-day cutoff lands between 1.46.0 and 1.46.1).
         env_vars = dict(self.provider_kwargs.get("env_vars") or {})
         env_vars.setdefault("UV_EXCLUDE_NEWER", "7 days")
-        env_vars.setdefault("UV_CONFIG_FILE", _default_uv_config_path())
+        env_vars.setdefault("UV_CONFIG_FILE", _UV_CONFIG_PATH)
         self.provider_kwargs["env_vars"] = env_vars
 
 

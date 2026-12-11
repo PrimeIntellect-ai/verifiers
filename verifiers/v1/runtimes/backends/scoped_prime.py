@@ -172,6 +172,10 @@ def build_scoped_sandbox_client(
 
     from prime_sandboxes import AsyncSandboxClient
 
+    from verifiers.v1.runtimes.backends.prime import _patch_connect_stream_cleanup
+
+    _patch_connect_stream_cleanup()
+
     extra_kwargs: dict[str, Any] = {}
     if (
         direct_lan

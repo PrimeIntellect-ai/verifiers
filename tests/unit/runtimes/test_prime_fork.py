@@ -400,3 +400,40 @@ def test_prime_process_tracks_and_restores_replay_cursor_sequence(monkeypatch):
         await proc.detach()
 
     asyncio.run(scenario())
+
+
+def test_prime_run_converts_uncancelled_inner_cancel_to_sandbox_error(monkeypatch):
+    from verifiers.v1.utils.aio import run_shielded
+
+    class SpuriousCancelClient:
+        async def open_process(self, sandbox_id, command, **kwargs):
+            fut = asyncio.get_running_loop().create_future()
+            fut.cancel()
+            return await fut
+
+    async def scenario():
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = SpuriousCancelClient()
+        backend.info.id = "sb1"
+        rt = backend.bind()
+
+        # Inner cancelled future (without outer Task.cancel()) becomes SandboxError.
+        with pytest.raises(SandboxError, match=r"\(unavailable\)"):
+            await run_shielded(rt.run(["echo", "hi"], {}))
+
+        # Genuine outer task cancellation still propagates as CancelledError.
+        slow_client = SimpleNamespace()
+
+        async def slow_open(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        slow_client.open_process = slow_open
+        backend._client = slow_client
+        task = asyncio.create_task(rt.run(["sleep", "10"], {}))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
