@@ -593,6 +593,8 @@ class PrimeBackend(RuntimeBackend):
         self.boot_offline: bool = False
         self._gang_scheduled: bool = False
         self._egress_enforced: bool = False
+        self._applied_egress: dict[str, list[str]] | None = None
+        self._egress_lock = asyncio.Lock()
         # Exposure state: a LAN network created on the first `expose`, separate from
         # `lan`, and the ports its `internet` rule publishes.
         self._expose_network_id: str | None = None
@@ -684,10 +686,15 @@ class PrimeBackend(RuntimeBackend):
             )
 
     async def _prepare_booted(self) -> None:
+        # Check `/etc/hosts` directly rather than `getent hosts`: offline VMs
+        # (`boot_offline=True`) block DNS to `8.8.8.8`, so an NSS fallback to DNS
+        # stalls for 5–20 s on glibc's resolver timeout.
         init_cmd = (
             f"mkdir -p {shlex.quote(self.config.workdir)} && "
-            '({ getent hosts "$(cat /proc/sys/kernel/hostname)" >/dev/null || '
-            'printf "127.0.1.1 %s\\n" "$(cat /proc/sys/kernel/hostname)" >> /etc/hosts; } 2>/dev/null || true) && '
+            '({ h="$(cat /proc/sys/kernel/hostname)" && '
+            '(awk -v h="$h" \'{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) '
+            "if ($i == h) { ok = 1; exit } } END { exit !ok }' /etc/hosts 2>/dev/null || "
+            'printf "127.0.1.1 %s\\n" "$h" >> /etc/hosts); } 2>/dev/null || true) && '
             'printf "VF_ARCH=%s\\nVF_PYTHON=%s\\n" '
             '"$(uname -m)" "$(command -v python3 || command -v python || true)"'
         )
@@ -1309,29 +1316,63 @@ class PrimeBackend(RuntimeBackend):
                 )
                 if config.allow == ["*"]:
                     policy = (
-                        {"deny": config.block} if config.block else {"allow": ["*"]}
+                        {"deny": list(config.block)}
+                        if config.block
+                        else {"allow": ["*"]}
                     )
                 else:
                     entries = list(dict.fromkeys([*hosts, *config.allow]))
                     validate_egress_lists(entries, None)
                     policy = {"allow": entries} if entries else {"deny": ["*"]}
-            for attempt in range(2):
-                status = await self._client.set_network(self.info.id, **policy)
-                try:
-                    async with asyncio.timeout(45):
-                        delay = 0.1
-                        while not status.applied:
-                            await asyncio.sleep(delay)
-                            delay = min(delay * 1.5, 0.75)
-                            status = await self._client.get_network(self.info.id)
-                    break
-                except TimeoutError as e:
-                    if attempt == 0:
-                        continue
-                    raise SandboxError(
-                        "prime egress policy was not applied within 90s on sandbox "
-                        f"{self.info.id}; refusing to start the agent unrestricted"
-                    ) from e
+            async with self._egress_lock:
+                if policy == self._applied_egress:
+                    return
+                was_initial = self._applied_egress is None
+                self._applied_egress = None
+                if policy == {"deny": ["*"]} and self.boot_offline and was_initial:
+                    # Booted with `network_allowlist=[]` (deny-all); confirm the platform has
+                    # finished applying that initial policy instead of bumping its generation.
+                    status = await self._client.get_network(self.info.id)
+                    current = status.policy
+                    if (
+                        current.allowlist != []
+                        or current.denylist is not None
+                        or current.rules
+                    ):
+                        status = await self._client.set_network(self.info.id, **policy)
+                    try:
+                        async with asyncio.timeout(60):
+                            delay = 0.1
+                            while not status.applied:
+                                await asyncio.sleep(delay)
+                                delay = min(delay * 1.5, 0.75)
+                                status = await self._client.get_network(self.info.id)
+                    except TimeoutError as e:
+                        raise SandboxError(
+                            "prime egress policy was not applied within 60s on sandbox "
+                            f"{self.info.id}; refusing to start the agent unrestricted"
+                        ) from e
+                else:
+                    for attempt in range(2):
+                        status = await self._client.set_network(self.info.id, **policy)
+                        try:
+                            async with asyncio.timeout(45):
+                                delay = 0.1
+                                while not status.applied:
+                                    await asyncio.sleep(delay)
+                                    delay = min(delay * 1.5, 0.75)
+                                    status = await self._client.get_network(
+                                        self.info.id
+                                    )
+                            break
+                        except TimeoutError as e:
+                            if attempt == 0:
+                                continue
+                            raise SandboxError(
+                                "prime egress policy was not applied within 90s on sandbox "
+                                f"{self.info.id}; refusing to start the agent unrestricted"
+                            ) from e
+                self._applied_egress = policy
         except SandboxError:
             raise
         except Exception as e:
