@@ -60,6 +60,7 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 GATEWAY_RETRY_SECONDS = 5 * 60
+GATEWAY_AUTH_RETRY_SECONDS = 15.0
 GATEWAY_BACKOFF_INITIAL = 0.5
 GATEWAY_BACKOFF_CAP = 10.0
 TOOL_CONNECT_RETRY_SECONDS = 5 * 60
@@ -101,12 +102,14 @@ class GatewayClient:
         gateway_token: str,
         *,
         retry_seconds: float = GATEWAY_RETRY_SECONDS,
+        auth_retry_seconds: float = GATEWAY_AUTH_RETRY_SECONDS,
         backoff_initial: float = GATEWAY_BACKOFF_INITIAL,
         backoff_cap: float = GATEWAY_BACKOFF_CAP,
     ) -> None:
         self.gateway_url = gateway_url.rstrip("/")
         self.gateway_token = gateway_token
         self.retry_seconds = retry_seconds
+        self.auth_retry_seconds = auth_retry_seconds
         self.backoff_initial = backoff_initial
         self.backoff_cap = backoff_cap
         self._client = httpx.AsyncClient(
@@ -149,6 +152,7 @@ class GatewayClient:
     ) -> tuple[int, dict[str, Any]]:
         """POST JSON to the Host Gateway with edge-error retry and NDJSON keepalives."""
         failing_since: float | None = None
+        auth_failing_since: float | None = None
         delay = self.backoff_initial
         while True:
             url = f"{self.gateway_url}{path}"
@@ -173,12 +177,6 @@ class GatewayClient:
                     from_server = resp.headers.get(SERVER_HEADER) == "1"
                     if not from_server and resp.status_code in EDGE_STATUSES:
                         return resp.status_code, {}, False
-                    # When a VM resumes from a memory snapshot before `control_configure`
-                    # rotates `gateway_token`, an unquiesced or reconnecting request can
-                    # reach the replacement host gateway with the previous token (401);
-                    # retry until `configure()` supplies the new token or budget expires.
-                    if resp.status_code == 401:
-                        return resp.status_code, {}, False
                     ct = resp.headers.get("content-type", "")
                     if "application/x-ndjson" in ct:
                         async for line in resp.aiter_lines():
@@ -201,12 +199,46 @@ class GatewayClient:
             try:
                 status, data, ok = await task
                 if ok:
+                    if status == 401 and self.auth_retry_seconds > 0:
+                        # When a VM resumes from a memory snapshot slightly before
+                        # `control_configure` rotates `gateway_token`, wait briefly on
+                        # `reconfig` and return the real `(401, data)` if no rotation
+                        # arrives within `auth_retry_seconds`.
+                        now = time.monotonic()
+                        if auth_failing_since is None:
+                            auth_failing_since = now
+                        remaining_auth = self.auth_retry_seconds - (
+                            now - auth_failing_since
+                        )
+                        if remaining_auth <= 0 and not reconfig.is_set():
+                            return status, data
+                        if not reconfig.is_set():
+                            wait_auth = asyncio.create_task(reconfig.wait())
+                            try:
+                                await asyncio.wait(
+                                    {wait_auth}, timeout=min(delay, remaining_auth)
+                                )
+                            finally:
+                                wait_auth.cancel()
+                        if reconfig.is_set():
+                            auth_failing_since = None
+                            failing_since = None
+                            delay = self.backoff_initial
+                            continue
+                        if (
+                            time.monotonic() - auth_failing_since
+                            >= self.auth_retry_seconds
+                        ):
+                            return status, data
+                        delay = min(delay * 2, self.backoff_cap)
+                        continue
                     return status, data
                 reason = f"tunnel edge answered {status}"
             except asyncio.CancelledError:
                 if reconfig.is_set():
                     # Reconfigured mid-flight (tunnel failover or restore): retry immediately.
                     failing_since = None
+                    auth_failing_since = None
                     delay = self.backoff_initial
                     continue
                 raise

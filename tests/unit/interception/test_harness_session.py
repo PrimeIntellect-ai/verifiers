@@ -663,6 +663,22 @@ async def test_gateway_client_retries_401_until_reconfigured() -> None:
         assert status == 200
         assert body == {"ok": True}
         assert seen_tokens == ["Bearer stale-token", f"Bearer {current_token}"]
+
+        # A permanent 401 surfaces `(401, data)` once `auth_retry_seconds` expires
+        # instead of retrying for `retry_seconds` and raising `ConnectionError`.
+        bad_gw = GatewayClient(
+            f"http://127.0.0.1:{port}",
+            "permanently-invalid",
+            retry_seconds=60.0,
+            auth_retry_seconds=0.05,
+            backoff_initial=0.02,
+        )
+        try:
+            bad_status, bad_body = await bad_gw.post_json("/gateway/turn", {"x": 2})
+            assert bad_status == 401
+            assert bad_body == {"error": "unauthorized"}
+        finally:
+            await bad_gw.close()
     finally:
         await gw.close()
         await runner.cleanup()
@@ -692,6 +708,8 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
     try:
         target = tmp_path / "verdict.json"
         target.write_text('{"verdicts": []}\n')
+        tab_target = tmp_path / "\tleading\t\ttabs\t"
+        tab_target.write_text("tabs\n")
         missing = tmp_path / "missing.json"
 
         # Compile and load `RuntimeCodeExecToolProvider` from the rendered Stirrup program
@@ -739,6 +757,8 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
         provider._temp_dir = ws_dir
 
         assert await provider.file_exists(str(target)) is True
+        assert await provider.file_exists(str(tab_target)) is True
+        assert await provider.file_exists(str(tmp_path / "leading\ttabs")) is False
         assert await provider.file_exists(str(missing)) is False
         first_pid = provider._check_pid
 
