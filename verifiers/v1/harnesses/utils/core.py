@@ -32,8 +32,9 @@ from pydantic import AnyHttpUrl, ValidationError
 from tenacity import (
     AsyncRetrying,
     before_sleep_log,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
+    stop_after_delay,
     wait_random_exponential,
 )
 
@@ -417,6 +418,14 @@ def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
             reasoning_details.append(dict(detail))
 
 
+def _is_tunnel_gap(error: BaseException) -> bool:
+    """A dropped connection, or a tunnel edge answering while its client reconnects:
+    404 for a route with no client registered, 502-504 for one it cannot reach."""
+    if isinstance(error, APIStatusError):
+        return error.status_code in (404, 502, 503, 504)
+    return isinstance(error, (APIConnectionError, httpx.TransportError))
+
+
 async def chat(
     client: AsyncOpenAI,
     model: str,
@@ -431,9 +440,10 @@ async def chat(
     if tools and tool_choice is not None:
         kwargs["tool_choice"] = tool_choice
     try:
+        # Ride out a tunnel reconnect: keep retrying for at least two minutes.
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type((APIConnectionError, httpx.TransportError)),
-            stop=stop_after_attempt(client.max_retries + 1),
+            retry=retry_if_exception(_is_tunnel_gap),
+            stop=stop_after_attempt(client.max_retries + 1) & stop_after_delay(120),
             wait=wait_random_exponential(multiplier=0.5, max=8.0),
             before_sleep=before_sleep_log(logging.getLogger(__name__), logging.WARNING),
             reraise=True,
@@ -443,14 +453,13 @@ async def chat(
             headers = (
                 {"x-stainless-retry-count": str(retry_count)} if retry_count else omit
             )
-            raw_stream = await client.chat.completions.create(
-                **kwargs,
-                stream=True,
-                stream_options={"include_usage": True},
-                extra_headers=headers,
-            )
-            # The SDK retries request setup; only stream consumption is retried here.
             with attempt:
+                raw_stream = await client.chat.completions.create(
+                    **kwargs,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    extra_headers=headers,
+                )
                 return await _read_chat_completion(raw_stream)
     except (APIConnectionError, httpx.TransportError) as error:
         # Preserve the original transport error in stderr for the host's diagnostic.
