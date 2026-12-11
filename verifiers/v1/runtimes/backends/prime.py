@@ -258,9 +258,12 @@ class PrimeBackend(RuntimeBackend):
         # GB). gpu_type/region are only sent when set (else provider-chosen).
         gpu_type, gpu_count = parse_gpu(self.config.gpu)
         # prime's idle timeout is in whole minutes; convert from the seconds config surface
-        # (raised to the SDK's 1-minute minimum).
+        # (raised to the SDK's 1-minute minimum and clamped to timeout_minutes).
         idle_minutes = (
-            max(1, math.ceil(self.config.idle_timeout / 60))
+            min(
+                self.config.timeout_minutes,
+                max(1, math.ceil(self.config.idle_timeout / 60)),
+            )
             if self.config.idle_timeout is not None
             else None
         )
@@ -268,7 +271,7 @@ class PrimeBackend(RuntimeBackend):
             "cpu_cores": self.config.cpu,
             "memory_gb": self.config.memory,
             "gpu_count": gpu_count,
-            "timeout_minutes": -1,
+            "timeout_minutes": self.config.timeout_minutes,
             "idle_timeout_minutes": idle_minutes,
             "gpu_type": gpu_type,
             "region": self.config.region,
@@ -283,7 +286,10 @@ class PrimeBackend(RuntimeBackend):
             # The box continues the snapshot's own processes: the platform fixes its
             # shape, environment and volumes to the paused box's and refuses others.
             source = {"checkpoint_id": self.config.checkpoint, "restore_memory": True}
-            options = {"timeout_minutes": -1, "idle_timeout_minutes": idle_minutes}
+            options = {
+                "timeout_minutes": self.config.timeout_minutes,
+                "idle_timeout_minutes": idle_minutes,
+            }
         elif self.config.checkpoint:
             source = {"checkpoint_id": self.config.checkpoint}
         else:
