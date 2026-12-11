@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 BOXED_START = "\\boxed{"
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 PYTEST_OUTCOMES = ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS")
+PYTEST_OUTCOME_LINE_RE = re.compile(rf"^({'|'.join(PYTEST_OUTCOMES)}) (\S.*)$")
+PYTEST_SUMMARY_HEADER_RE = re.compile(r"^=+\s+short test summary info\s+=+$")
+PYTEST_SECTION_BANNER_RE = re.compile(r"^(?:=+.+=+|!+.+!+)$")
 
 
 def extract_boxed_answer(text: str, strict: bool = False) -> str:
@@ -150,16 +153,45 @@ def compare_stdout_results(
     )
 
 
+def _extract_pytest_summary_lines(lines: list[str]) -> list[str]:
+    summary_lines: list[str] = []
+    in_summary = False
+    found_summary = False
+    for line in lines:
+        stripped = line.strip()
+        if PYTEST_SUMMARY_HEADER_RE.match(stripped):
+            in_summary = True
+            found_summary = True
+            continue
+        if in_summary:
+            if PYTEST_SECTION_BANNER_RE.match(stripped):
+                in_summary = False
+                continue
+            summary_lines.append(line)
+    return summary_lines if found_summary else lines
+
+
+def _is_pytest_node_id(candidate: str) -> bool:
+    if not candidate or candidate.startswith("["):
+        return False
+    head = candidate.split("[", 1)[0]
+    if any(char.isspace() for char in head):
+        return False
+    if "::" in head:
+        path, item = head.split("::", 1)
+        return bool(path and item and any(sep in path for sep in (".", "/", "\\")))
+    return head.endswith(".py")
+
+
 def parse_pytest_outcomes(output: str | None) -> dict[str, str]:
     outcomes: dict[str, str] = {}
-    for raw_line in ANSI_RE.sub("", output or "").splitlines():
-        parts = raw_line.strip().split(maxsplit=1)
-        if len(parts) != 2:
+    lines = ANSI_RE.sub("", output or "").splitlines()
+    for raw_line in _extract_pytest_summary_lines(lines):
+        match = PYTEST_OUTCOME_LINE_RE.match(raw_line.rstrip())
+        if match is None:
             continue
 
-        outcome, test_id = parts
-        if outcome not in PYTEST_OUTCOMES:
-            continue
+        outcome, test_id = match.groups()
 
         # SKIPPED short-summary rows use "[N] file.py:line: reason", not a node id.
         if test_id.startswith("["):
@@ -173,5 +205,8 @@ def parse_pytest_outcomes(output: str | None) -> dict[str, str]:
                 if node_id.count("[") == node_id.count("]"):
                     test_id = node_id
                     break
-        outcomes[test_id.rstrip()] = outcome
+        test_id = test_id.rstrip()
+        if not _is_pytest_node_id(test_id):
+            continue
+        outcomes[test_id] = outcome
     return outcomes
