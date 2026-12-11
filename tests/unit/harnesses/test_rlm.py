@@ -125,6 +125,7 @@ def test_rlm_population_is_sent_and_recorded():
         population={
             "founders": 3,
             "max_agent_turns": 80,
+            "max_agent_tokens": 500_000,
             "scored_on": "workspace",
             "message_delivery": "push",
         },
@@ -132,6 +133,7 @@ def test_rlm_population_is_sent_and_recorded():
     assert _sent_policy(config, DockerConfig())["population"] == {
         "founders": 3,
         "max_agent_turns": 80,
+        "max_agent_tokens": 500_000,
         "scored_on": "workspace",
         "message_delivery": "push",
     }

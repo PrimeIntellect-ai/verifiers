@@ -100,6 +100,8 @@ class PopulationConfig(BaseConfig):
     (e.g. a repository's tests)."""
     max_agent_turns: PositiveInt | None = None
     """Model calls one agent may make over the episode."""
+    max_agent_tokens: PositiveInt | None = None
+    """New tokens one agent's model calls may spend over the episode."""
     artifacts: list[str] | None = None
     """Final files the task scores (relative to the working directory); agents replace
     them only through revision-checked publication."""
