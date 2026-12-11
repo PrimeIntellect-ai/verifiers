@@ -1015,15 +1015,19 @@ class PrimeBackend(RuntimeBackend):
             yield
 
     async def _resume(
-        self, peers: list[PrimeBackend], network_checkpoint: str | None
+        self,
+        peers: list[PrimeBackend],
+        network_checkpoint: str | None,
+        *,
+        retry_seconds: float = _RESUME_RETRY_SECONDS,
     ) -> None:
         """Resume the paused box, and its peers from their network pause. The pause
         freed their memory on their nodes, which other boxes may have taken: the
         platform then refuses a resume until there is room again, so ask until every
-        one runs or `_RESUME_RETRY_SECONDS` passed. A network resume that is refused
+        one runs or `retry_seconds` passed. A network resume that is refused
         for one member still resumes the others."""
         members = [self, *peers]
-        deadline = time.monotonic() + _RESUME_RETRY_SECONDS
+        deadline = time.monotonic() + retry_seconds
         lost_deadline = time.monotonic() + _LOST_PAUSE_SECONDS
         delay = 1.0
         already_resumed: set[str] = set()
@@ -1162,13 +1166,15 @@ class PrimeBackend(RuntimeBackend):
             await asyncio.sleep(delay)
             delay = min(delay * 2, 15)
 
-    async def ensure_running(self) -> None:
+    async def ensure_running(
+        self, *, retry_seconds: float = _RESUME_RETRY_SECONDS
+    ) -> None:
         """Resume this VM if Prime still reports it as PAUSED (e.g. after a failed
         network pause whose member pause landed asynchronously)."""
         if self._client is None or self.info.id is None:
             return
         if (await self._statuses([self]))[0] not in _NOT_PAUSED:
-            await self._resume([], None)
+            await self._resume([], None, retry_seconds=retry_seconds)
             join_lan = getattr(self._client, "_join_lan", None)
             if self.lan is not None and callable(join_lan):
                 await join_lan(self.lan[0], self.info.id, self.lan[1])

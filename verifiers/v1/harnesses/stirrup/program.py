@@ -12,7 +12,7 @@ import argparse
 import asyncio
 import json
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated
@@ -68,6 +68,8 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         self.workspace = Path(cwd)
         self.exec_url = exec_url
         self.exec_secret = exec_secret
+        self._check_lock = asyncio.Lock()
+        self._check_pid: str | None = None
 
     async def __aenter__(self):
         # The pinned local backend only exposes temporary directories and its
@@ -79,6 +81,25 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
+        await self._close_check_worker()
+
+    async def _close_check_worker(self) -> None:
+        pid, self._check_pid = self._check_pid, None
+        if not pid or not self.exec_url:
+            return
+        with suppress(Exception):
+            await asyncio.to_thread(
+                _vf_post_json,  # noqa: F821 - injected shared client
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "kill",
+                    "process_id": pid,
+                    "request_id": uuid4().hex,
+                },
+                retries=1,
+                timeout=10,
+            )
 
     async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
@@ -103,48 +124,59 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         import base64
 
         pid = f"vf-stirrup-check-{uuid4().hex}"
-        try:
-            await asyncio.to_thread(
-                _vf_post_json,  # noqa: F821 - injected shared client
-                self.exec_url,
-                self.exec_secret,
-                {
-                    "operation": "open",
-                    "process_id": pid,
-                    "request_id": uuid4().hex,
-                    "worker": "vf_stirrup_check",
-                },
-                retries=2,
-                timeout=30,
-            )
-            await asyncio.to_thread(
-                _vf_post_json,  # noqa: F821
-                self.exec_url,
-                self.exec_secret,
-                {
-                    "operation": "write",
-                    "process_id": pid,
-                    "request_id": uuid4().hex,
-                    "data": base64.b64encode((str(target) + "\n").encode()).decode(),
-                },
-                retries=2,
-                timeout=30,
-            )
-            waited = await asyncio.to_thread(
-                _vf_post_json,  # noqa: F821
-                self.exec_url,
-                self.exec_secret,
-                {
-                    "operation": "wait",
-                    "process_id": pid,
-                    "request_id": uuid4().hex,
-                },
-                retries=2,
-                timeout=30,
-            )
-            return int(waited.get("exit_code", 1)) == 0
-        except Exception:  # noqa: BLE001
-            return False
+        async with self._check_lock:
+            opened = False
+            try:
+                await asyncio.to_thread(
+                    _vf_post_json,  # noqa: F821
+                    self.exec_url,
+                    self.exec_secret,
+                    {
+                        "operation": "open",
+                        "process_id": pid,
+                        "request_id": uuid4().hex,
+                        "worker": "vf_stirrup_check",
+                    },
+                    retries=2,
+                    timeout=30,
+                )
+                opened = True
+                await asyncio.to_thread(
+                    _vf_post_json,  # noqa: F821
+                    self.exec_url,
+                    self.exec_secret,
+                    {
+                        "operation": "write",
+                        "process_id": pid,
+                        "request_id": uuid4().hex,
+                        "data": base64.b64encode(
+                            (str(target) + "\n").encode()
+                        ).decode(),
+                    },
+                    retries=2,
+                    timeout=30,
+                )
+                waited = await asyncio.to_thread(
+                    _vf_post_json,  # noqa: F821
+                    self.exec_url,
+                    self.exec_secret,
+                    {
+                        "operation": "wait",
+                        "process_id": pid,
+                        "request_id": uuid4().hex,
+                        "release": True,
+                    },
+                    retries=2,
+                    timeout=30,
+                )
+                opened = False
+                return int(waited.get("exit_code", 1)) == 0
+            except Exception:  # noqa: BLE001
+                return False
+            finally:
+                if opened:
+                    self._check_pid = pid
+                    await self._close_check_worker()
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(

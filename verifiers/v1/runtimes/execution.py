@@ -488,7 +488,11 @@ class ExecutionConnection:
         if operation in {"wait", "kill"}:
             if operation == "kill":
                 await worker.process.kill()
-            return {"exit_code": await worker.process.wait()}
+            code = await worker.process.wait()
+            if operation == "kill" or body.get("release"):
+                self.workers.pop(process_id, None)
+                await self._stop_worker_pumps(worker)
+            return {"exit_code": code}
         raise HarnessError(f"unknown split execution operation {operation!r}")
 
     async def start_background(

@@ -1124,6 +1124,7 @@ class Rollout:
         # or a member pause from a failed network checkpoint may land asynchronously.
         resume_backoffs = (*REATTACH_BACKOFFS, 1.0, 2.0, 4.0)
         total_attempts = 1 + len(resume_backoffs)
+        ensured = False
         for attempt in range(total_attempts):
             try:
                 await run_shielded(self._remote_session.resume())
@@ -1133,15 +1134,17 @@ class Rollout:
                 resume_error = error
                 if attempt < len(resume_backoffs) and not self._closed:
                     if (
-                        "sandbox is paused" in str(error).lower()
+                        not ensured
+                        and "sandbox is paused" in str(error).lower()
                         and self._agent_runtime is not None
                     ):
                         ensure = getattr(
                             self._agent_runtime.backend, "ensure_running", None
                         )
                         if callable(ensure):
+                            ensured = True
                             with contextlib.suppress(Exception):
-                                await ensure()
+                                await ensure(retry_seconds=120.0)
                     await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
         if resume_error is not None and not self._closed:
             abort_error = SandboxError(
