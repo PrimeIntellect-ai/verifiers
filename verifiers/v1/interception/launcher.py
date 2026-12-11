@@ -40,9 +40,9 @@ SESSION_ROOT = "/tmp/vf-session"
 SESSION_START_SECONDS = 90.0
 RELEASE_ATTEMPTS = 5
 """Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
+_FUSE_DEP = "fusepy==3.0.1"
 _SESSION_DEPS = (
     "aiohttp>=3.14.1",
-    "fusepy==3.0.1",
     "pydantic>=2.12.3",
     "prime-pydantic-config[toml]>=0.4.3",
     "prime-sandboxes>=0.5.24",
@@ -55,9 +55,10 @@ _SESSION_DEPS = (
 _SESSION_IMPORT_CHECK = (
     "import importlib.util as u; "
     "assert all(u.find_spec(m) is not None for m in ("
-    "'aiohttp','anthropic','fuse','httpx','loguru','numpy','openai',"
+    "'aiohttp','anthropic','httpx','loguru','numpy','openai',"
     "'prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w'))"
 )
+_FUSE_CHECK = "import importlib.util as u; assert u.find_spec('fuse')"
 _DIRECT_LAN_CHECK = (
     "import importlib.util as u; s = u.find_spec('prime_sandboxes'); "
     "assert s and s.submodule_search_locations and "
@@ -125,6 +126,7 @@ async def _ensure_session_runtime(
     runtime: Runtime,
     *,
     task_cls: type | None,
+    fuse_workspace: bool,
     harness_cls: type | None = None,
     direct_lan: bool = True,
 ) -> tuple[str, dict[str, str]]:
@@ -159,25 +161,18 @@ async def _ensure_session_runtime(
             python = await install_in_runtime(
                 task_cls, runtime, label="harness session server"
             )
-            # Ensure fusepy and prime-sandboxes>=0.5.24 are available in the isolated task venv.
             qpy = shlex.quote(python)
-            await runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    (
-                        f"{qpy} -c \"import importlib.util as u; assert u.find_spec('fuse')\" 2>/dev/null || "
-                        f"uv pip install --python {qpy} --no-cache fusepy==3.0.1; "
-                        + (
-                            f"{qpy} -c {shlex.quote(_DIRECT_LAN_CHECK)} 2>/dev/null || "
-                            f"uv pip install --python {qpy} --no-cache 'prime-sandboxes>=0.5.24'"
-                            if direct_lan
-                            else "true"
-                        )
-                    ),
-                ],
-                {},
-            )
+            checks = [
+                f"{qpy} -c {shlex.quote(check)} 2>/dev/null || "
+                f"uv pip install --python {qpy} --no-cache {shlex.quote(dep)}"
+                for needed, check, dep in (
+                    (fuse_workspace, _FUSE_CHECK, _FUSE_DEP),
+                    (direct_lan, _DIRECT_LAN_CHECK, "prime-sandboxes>=0.5.24"),
+                )
+                if needed
+            ]
+            if checks:
+                await runtime.run(["sh", "-c", "; ".join(checks)], {})
             env: dict[str, str] = {}
             if extra_overlay is not None:
                 edigest, earchive = extra_overlay
@@ -194,7 +189,9 @@ async def _ensure_session_runtime(
 
     # 1. Check if overlay + dependencies are already available (1 RTT when warm).
     # Also verify prime-sandboxes>=0.5.24 (`direct_lan` support) on pre-baked images.
-    q_check = shlex.quote(_SESSION_IMPORT_CHECK)
+    q_check = shlex.quote(
+        _SESSION_IMPORT_CHECK + (f"; {_FUSE_CHECK}" if fuse_workspace else "")
+    )
     q_lan = shlex.quote(_DIRECT_LAN_CHECK)
     q_venv_py = shlex.quote(venv_py)
     probe = await runtime.run(
@@ -233,7 +230,8 @@ async def _ensure_session_runtime(
 
     if python_bin is None:
         # Fallback when running on an older harness base image without session deps baked in.
-        deps_args = " ".join(shlex.quote(d) for d in _SESSION_DEPS)
+        deps = _SESSION_DEPS + ((_FUSE_DEP,) if fuse_workspace else ())
+        deps_args = shlex.join(deps)
         install = await runtime.run(
             [
                 "sh",
@@ -422,9 +420,11 @@ class HarnessSessionHandle:
         """Install runtime deps if needed, launch the daemon, and return its 127.0.0.1 URL."""
         needs_task_pkg = _task_needs_packaging(session)
         harness_is_custom = not type(harness).__module__.startswith("verifiers.")
+        fuse_workspace = self.runtime.type == "prime" and harness.needs_workspace_fs
         self._python, extra_env = await _ensure_session_runtime(
             self.runtime,
             task_cls=type(task) if needs_task_pkg else None,
+            fuse_workspace=fuse_workspace,
             harness_cls=type(harness) if harness_is_custom else None,
             direct_lan=direct_lan,
         )
@@ -468,10 +468,7 @@ class HarnessSessionHandle:
             "state": session.state_adapter.dump_python(
                 session.trace.state, mode="json"
             ),
-            "fuse_workspace": bool(
-                self.runtime.type == "prime"
-                and getattr(harness, "needs_workspace_fs", False)
-            ),
+            "fuse_workspace": fuse_workspace,
         }
         if needs_task_pkg:
             boot["task_cls"] = _symbol_ref(type(task))

@@ -38,7 +38,6 @@ class StirrupHarnessConfig(HarnessConfig):
 
 class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
     HARNESS_TARGET = "stirrup"
-    NEEDS_WORKSPACE_FS = True
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
@@ -128,19 +127,13 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_text_prompt(data)
-        state_dir = f"/tmp/vf-stirrup-{trace.id}"
-        skills_dir = f"{state_dir}/skills"
         program = await self._prepare_runner(env.harness)
-        cwd = env.workspace.info.workdir
-        created = await env.harness.run(["mkdir", "-p", "--", cwd], {})
-        if created.exit_code:
-            raise HarnessError(
-                "could not prepare the Stirrup supervisor working directory"
-            )
-        await self.install_skills(env, skills_dir, mirror=True)
+        # Stirrup discovers metadata locally but advertises skills/<name>/SKILL.md
+        # to code_exec. Install relative to each sandbox's own working directory.
+        await self.install_skills(env, "skills", mirror=True)
         return ACPConfig(
             env=self.config.resolved_env,
-            cwd=cwd,
+            cwd=env.harness.info.workdir,
             command=[
                 *program,
                 f"--base-url={endpoint}",
@@ -148,7 +141,7 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
                 f"--model={ctx.model}",
                 f"--context-window-tokens={self.config.context_window_tokens}",
                 f"--max-tokens={ctx.sampling.max_tokens or 8192}",
-                f"--skills-dir={skills_dir}",
+                *(["--skills-dir=skills"] if self.config.skills else []),
                 f"--tool-timeout={self.config.tool_timeout}",
                 "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
                 f"--tool-interception-url={env.gate_url}",

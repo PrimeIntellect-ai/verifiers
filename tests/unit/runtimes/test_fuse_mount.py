@@ -72,8 +72,9 @@ def test_harness_needs_workspace_fs_classification() -> None:
     assert not MiniSWEAgentHarness(MiniSWEAgentHarnessConfig()).needs_workspace_fs
     assert not BrowserUseHarness(BrowserUseHarnessConfig()).needs_workspace_fs
     assert not BashHarness(BashHarnessConfig(edit=False)).needs_workspace_fs
+    assert not BashHarness(BashHarnessConfig(edit=True)).needs_workspace_fs
+    assert not StirrupHarness(StirrupHarnessConfig()).needs_workspace_fs
 
-    assert BashHarness(BashHarnessConfig(edit=True)).needs_workspace_fs
     assert ClaudeCodeHarness(ClaudeCodeHarnessConfig()).needs_workspace_fs
     assert OpenCodeHarness(OpenCodeHarnessConfig()).needs_workspace_fs
     assert OpenClawHarness(OpenClawHarnessConfig()).needs_workspace_fs
@@ -82,7 +83,6 @@ def test_harness_needs_workspace_fs_classification() -> None:
     assert PiHarness(PiHarnessConfig()).needs_workspace_fs
     assert AntigravityHarness(AntigravityHarnessConfig()).needs_workspace_fs
     assert HermesAgentHarness(HermesAgentHarnessConfig()).needs_workspace_fs
-    assert StirrupHarness(StirrupHarnessConfig()).needs_workspace_fs
 
 
 def test_docker_skips_shared_volume_when_harness_does_not_need_workspace_fs() -> None:
@@ -185,120 +185,61 @@ class _LoopRPC:
             raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
 
 
-async def test_fuse_bounds_stale_stat_unknown_size_fifos_and_caches() -> None:
-    FuseOSError = _install_fuse_stub()
-    from verifiers.v1.runtimes.fuse_mount import (
-        _LARGE_FILE_THRESHOLD,
-        _MAX_STAT_CACHE_ENTRIES,
-        WorkspaceFSClient,
-        _make_fuse_ops,
-    )
+async def test_lost_workspace_reply_retries_reads_but_never_appends_twice():
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
 
-    loop = asyncio.get_running_loop()
-    big_payload = b"A" * (10 * 1024 * 1024)  # 10 MiB
+    from verifiers.v1.runtimes.fuse_mount import _HttpFSClient
 
-    class StaleGrowingRuntime:
-        def __init__(self) -> None:
-            self.read_max_bytes: list[int | None] = []
-            self.range_reads = 0
+    calls = []
 
-        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
-            cmd = argv[-1]
-            if "fifo" in cmd:
-                # S_IFIFO (0o010644 = 0x11a4)
-                return types.SimpleNamespace(
-                    exit_code=0, stdout="11a4 0 1 0 0 0 0 0\n", stderr=""
-                )
-            if "missing_stat" in cmd:
-                if "realpath" in cmd:
-                    return types.SimpleNamespace(
-                        exit_code=0, stdout="/workspace/sub/missing_stat.bin", stderr=""
-                    )
-                return types.SimpleNamespace(exit_code=1, stdout="", stderr="enoent")
-            if "realpath" in cmd:
-                return types.SimpleNamespace(
-                    exit_code=0, stdout="/workspace/sub/stale_big.bin", stderr=""
-                )
-            if "find ." in cmd:
-                lines = "\n".join(
-                    [
-                        "11a4 0 1 0 0 0 0 0\t./my_fifo",
-                        "81a4 100 1 0 0 0 0 0\t./stale_big.bin",
-                        *(
-                            f"81a4 64 1 0 0 0 0 0\t./f_{i:05d}.txt"
-                            for i in range(_MAX_STAT_CACHE_ENTRIES + 500)
-                        ),
+    async def handle(request):
+        op = (await request.json())["op"]
+        calls.append(op)
+        if calls.count(op) == 1:
+            request.transport.close()
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/workspace-fs", handle)
+    async with TestServer(app) as server:
+        client = _HttpFSClient(str(server.make_url("/workspace-fs")), "test")
+        with pytest.raises(OSError) as exc:
+            await asyncio.to_thread(client.call, "write", fh=1, offset=0, data="WA==")
+        assert exc.value.errno == errno.EIO
+        assert await asyncio.to_thread(client.call, "stat", "file") == {"ok": True}
+    assert calls == ["write", "stat", "stat"]
+
+
+def test_fuse_bounds_stat_cache_and_does_not_cache_absence() -> None:
+    _install_fuse_stub()
+    from verifiers.v1.runtimes.fuse_mount import _MAX_STAT_CACHE_ENTRIES, _make_fuse_ops
+
+    class Directory:
+        created = False
+
+        def call(self, op, path):
+            if op == "readdir":
+                return {
+                    "entries": [
+                        {"name": str(i), "st": {"mode": 0o100644}}
+                        for i in range(_MAX_STAT_CACHE_ENTRIES + 500)
                     ]
-                )
-                return types.SimpleNamespace(exit_code=0, stdout=lines, stderr="")
-            # Stale small size (100 bytes) while real file is 10 MiB
-            return types.SimpleNamespace(
-                exit_code=0, stdout="81a4 100 1 0 0 0 0 0\n", stderr=""
-            )
+                }
+            assert op == "stat" and path == "output"
+            if not self.created:
+                raise FileNotFoundError(errno.ENOENT, path)
+            return {"st": {"mode": 0o100644, "size": 42}}
 
-        async def read(self, path: str, max_bytes: int | None = None) -> bytes:
-            self.read_max_bytes.append(max_bytes)
-            if max_bytes is not None and len(big_payload) > max_bytes:
-                raise SandboxError(f"read {path!r}: over the {max_bytes} byte limit")
-            return big_payload
-
-        async def exec(self, argv: list[str], env: dict[str, str]) -> Any:
-            self.range_reads += 1
-            chunk = big_payload[: 1024 * 1024]
-
-            async def _gen(data: bytes):
-                yield data
-
-            async def _wait() -> int:
-                return 0
-
-            async def _abandon() -> None:
-                return None
-
-            return types.SimpleNamespace(
-                stdout=_gen(chunk),
-                stderr=_gen(b""),
-                wait=_wait,
-                abandon=_abandon,
-            )
-
-    rt = StaleGrowingRuntime()
-    fs = WorkspaceFSClient(rt, "/workspace")  # type: ignore[arg-type]
-    rpc = _LoopRPC(fs, loop, timeout=5.0)
-    ops = _make_fuse_ops(rpc, ready_path="/tmp/r", pid_path="/tmp/p")
-
-    def exercise() -> None:
-        # 1. Unknown stat size -> immediately ranged without unbounded read()
-        fh2 = ops.open("/sub/missing_stat.bin", os.O_RDONLY)
-        assert ops._handles[fh2].ranged is True
-        out2 = ops.read("/sub/missing_stat.bin", 1024, 0, fh2)
-        assert out2 == b"A" * 1024
-        ops.release("/sub/missing_stat.bin", fh2)
-
-        # 2. Stale small stat -> bounded read -> EFBIG -> automatic promotion to ranged!
-        ops._stat_cache.clear()
-        ops._dir_cache.clear()
-        fh = ops.open("/sub/stale_big.bin", os.O_RDONLY)
-        assert ops._handles[fh].ranged is False
-        out = ops.read("/sub/stale_big.bin", 4096, 0, fh)
-        assert out == b"A" * 4096
-        assert rt.read_max_bytes == [_LARGE_FILE_THRESHOLD]
-        assert ops._handles[fh].ranged is True
-        assert ops._handles[fh].buf is None
-        ops.release("/sub/stale_big.bin", fh)
-
-        # 3. Special file (FIFO) rejected on open()
-        with pytest.raises(FuseOSError) as exc_info:
-            ops.open("/sub/my_fifo", os.O_RDONLY)
-        assert exc_info.value.errno == errno.EINVAL
-
-        # 4. Huge readdir is bounded by _MAX_STAT_CACHE_ENTRIES LRU
-        entries = ops.readdir("/huge", 0)
-        assert len(entries) == _MAX_STAT_CACHE_ENTRIES + 502 + 2
-        assert len(ops._stat_cache) == _MAX_STAT_CACHE_ENTRIES
-
-    await asyncio.to_thread(exercise)
-    assert rt.range_reads >= 2
+    directory = Directory()
+    ops = _make_fuse_ops(directory)
+    assert len(ops.readdir("/", 0)) == _MAX_STAT_CACHE_ENTRIES + 502
+    assert len(ops._stat_cache) == _MAX_STAT_CACHE_ENTRIES
+    with pytest.raises(OSError) as exc:
+        ops.getattr("/output")
+    assert exc.value.errno == errno.ENOENT
+    directory.created = True
+    assert ops.getattr("/output")["st_size"] == 42
 
 
 async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() -> None:
@@ -429,15 +370,17 @@ async def test_fuse_confines_symlinks_and_unlinks_boot_config(tmp_path) -> None:
 
         # 4. WorkspaceFSClient blocks reading through workspace-side symlinks that escape root or hit /dev/zero
         with pytest.raises(OSError) as e4:
-            await fs.call("read_all", "escape_abs")
+            await fs.call("open", "escape_abs", flags=os.O_RDONLY, mode=0)
         assert e4.value.errno == errno.EACCES
 
         with pytest.raises(OSError) as e5:
-            await fs.call("read_all", "dev_zero")
+            await fs.call("open", "dev_zero", flags=os.O_RDONLY, mode=0)
         assert e5.value.errno in (errno.EACCES, errno.EINVAL)
 
-        ok = await fs.call("read_all", "safe_rel")
+        handle = await fs.call("open", "safe_rel", flags=os.O_RDONLY, mode=0)
+        ok = await fs.call("read", **handle, size=32, offset=0)
         assert base64.b64decode(ok["data"]) == b"hello safe"
+        await fs.call("release", **handle)
     finally:
         await backend.stop()
 
@@ -506,22 +449,27 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(tmp_path) -
             assert tricky_nl in names
 
             # 2. O_CREAT | O_EXCL succeeds once and fails with EEXIST on existing file
-            fh_excl = ops.open("/lockfile", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fh_excl = types.SimpleNamespace(flags=os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            ops.create("/lockfile", 0o644, fh_excl)
+            assert (ws_dir / "lockfile").is_file()
             ops.release("/lockfile", fh_excl)
             with pytest.raises(FuseOSError) as e_excl:
-                ops.open("/lockfile", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                ops.create("/lockfile", 0o644, fh_excl)
             assert e_excl.value.errno == errno.EEXIST
 
             # 3. O_APPEND appends to end even if caller passes offset=0
-            fh_init = ops.create("/log.txt", 0o644)
+            fh_init = types.SimpleNamespace(flags=os.O_WRONLY)
+            ops.create("/log.txt", 0o644, fh_init)
             ops.write("/log.txt", b"line1\n", 0, fh_init)
             ops.release("/log.txt", fh_init)
 
-            fh_app = ops.open("/log.txt", os.O_WRONLY | os.O_APPEND)
+            fh_app = types.SimpleNamespace(flags=os.O_WRONLY | os.O_APPEND)
+            ops.open("/log.txt", fh_app)
             ops.write("/log.txt", b"line2\n", 0, fh_app)
             ops.release("/log.txt", fh_app)
 
-            fh_rd = ops.open("/log.txt", os.O_RDONLY)
+            fh_rd = types.SimpleNamespace(flags=os.O_RDONLY)
+            ops.open("/log.txt", fh_rd)
             assert ops.read("/log.txt", 64, 0, fh_rd) == b"line1\nline2\n"
             ops.release("/log.txt", fh_rd)
 
@@ -570,28 +518,36 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None
             assert st["st"]["size"] == 11
             entries = await fs.call("readdir", "")
             assert any(e["name"] == "hello.txt" for e in entries["entries"])
+            handle = await fs.call(
+                "open", "out.bin", flags=os.O_CREAT | os.O_RDWR, mode=0o600
+            )
             await fs.call(
-                "write_all",
-                "sub/out.bin",
+                "write",
+                **handle,
+                offset=0,
                 data=base64.b64encode(b"0123456789").decode("ascii"),
             )
-            ranged = await fs.call("read_range", "sub/out.bin", offset=3, size=4)
+            ranged = await fs.call("read", **handle, offset=3, size=4)
             assert base64.b64decode(ranged["data"]) == b"3456"
-            assert fs.worker_calls == 4
+            await fs.call("release", **handle)
+            assert fs.worker_calls == 6
             assert fs.shell_calls == 0
+            assert not bridge.receipts
 
             # When persistent worker is unavailable, POSIX sh fallback handles the same ops
             fs_sh = WorkspaceFSClient(rt, str(ws_dir), bridge=None)
+            handle = await fs_sh.call("open", "out.bin", flags=os.O_RDWR, mode=0)
             await fs_sh.call(
-                "write_range",
-                "sub/out.bin",
+                "write",
+                **handle,
                 offset=5,
                 data=base64.b64encode(b"XYZ").decode("ascii"),
             )
-            sh_ranged = await fs_sh.call("read_range", "sub/out.bin", offset=3, size=6)
+            sh_ranged = await fs_sh.call("read", **handle, offset=3, size=6)
             assert base64.b64decode(sh_ranged["data"]) == b"34XYZ8"
+            await fs_sh.call("release", **handle)
             assert fs_sh.worker_calls == 0
-            assert fs_sh.shell_calls == 2
+            assert fs_sh.shell_calls == 4
 
             # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
             outside_dir = ws_dir.parent / f"outside-{ws_dir.name}"
@@ -621,12 +577,14 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback() -> None
         await backend.stop()
 
 
-async def test_fuse_ops_dir_cache_eviction_rename_and_ranged_mode() -> None:
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "sh"])
+async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(worker) -> None:
     _install_fuse_stub()
     from verifiers.v1.runtimes.backends.subprocess import (
         SubprocessBackend,
         SubprocessConfig,
     )
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.fuse_mount import (
         WorkspaceFSClient,
         _make_fuse_ops,
@@ -634,11 +592,15 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_ranged_mode() -> None:
 
     backend = SubprocessBackend(SubprocessConfig())
     await backend.start()
+    bridge = ExecutionConnection(backend.bind())
+    assert backend.workdir is not None
+    ws_dir = backend.workdir
+    fs = WorkspaceFSClient(
+        backend.bind(), str(ws_dir), bridge=bridge if worker else None
+    )
     try:
-        assert backend.workdir is not None
-        ws_dir = backend.workdir
         (ws_dir / "present.txt").write_text("abc")
-        fs = WorkspaceFSClient(backend.bind(), str(ws_dir))
+        os.mkfifo(ws_dir / "fifo")
         rpc = _LoopRPC(fs, asyncio.get_running_loop())
         ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir), cache_ttl=30.0)
 
@@ -648,10 +610,20 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_ranged_mode() -> None:
             ops._stat_cache.clear()
             assert ops.getattr("/present.txt")["st_size"] == 3
 
-            # 2. Renaming a flushed open handle retargets subsequent writes to the new path
-            fh = ops.create("/old.txt", 0o600)
+            with pytest.raises(OSError) as exc:
+                ops.open("/fifo", types.SimpleNamespace(flags=os.O_RDONLY))
+            assert exc.value.errno == errno.EINVAL
+            with pytest.raises(OSError) as exc:
+                ops.create(
+                    "/fifo", 0o600, types.SimpleNamespace(flags=os.O_EXCL | os.O_WRONLY)
+                )
+            assert exc.value.errno == errno.EEXIST
+
+            # 2. Writes after a rename still reach the original file.
+            fh = types.SimpleNamespace(flags=os.O_RDWR)
+            ops.create("/old.txt", 0o600, fh)
             ops.write("/old.txt", b"first", 0, fh)
-            ops.flush("/old.txt", fh)
+            ops.fsync("/old.txt", 0, fh)
             ops.rename("/old.txt", "/new.txt")
             ops.write("/old.txt", b"-second", 5, fh)
             ops.release("/new.txt", fh)
@@ -659,16 +631,21 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_ranged_mode() -> None:
             assert (ws_dir / "new.txt").read_bytes() == b"first-second"
             assert (ws_dir / "new.txt").stat().st_mode & 0o777 == 0o600
 
-            # 3. Promoting an inline handle with an even mode (0o600) preserves mode & updates stat size
-            fh_big = ops.create("/big.bin", 0o600)
-            ops._promote_to_ranged(ops._handles[fh_big])
-            assert ops._handles[fh_big].mode_dirty is True
-            ops.write("/big.bin", b"xyz", 0, fh_big)
-            ops._flush_dirty_range(ops._handles[fh_big])
-            assert ops.getattr("/big.bin")["st_size"] == 3
-            ops.release("/big.bin", fh_big)
-            assert (ws_dir / "big.bin").stat().st_mode & 0o777 == 0o600
+            # 3. A stale cached size must not limit a read or cause whole-file I/O.
+            offset = 10 * 1024 * 1024
+            ops.open("/present.txt", fh)
+            with (ws_dir / "present.txt").open("r+b") as f:
+                f.seek(offset)
+                f.write(b"xyz")
+            assert ops.read("/present.txt", 3, offset, fh) == b"xyz"
+            ops.write("/present.txt", b"Z", offset + 1, fh)
+            assert ops.getattr("/present.txt", fh)["st_size"] == offset + 3
+            ops.truncate("/present.txt", 3, fh)
+            ops.release("/present.txt", fh)
+            assert (ws_dir / "present.txt").read_bytes() == b"abc"
 
         await asyncio.to_thread(check_ops)
     finally:
+        await fs.close_reader()
+        await bridge.aclose()
         await backend.stop()

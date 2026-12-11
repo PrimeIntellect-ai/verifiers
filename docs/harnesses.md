@@ -18,9 +18,13 @@ Web search is disabled by default; setting `search = true` enables it and requir
 
 ## Split execution
 
-The harness runs the model loop in its own harness sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity, Stirrup, and Bash (`edit=true`) run their native file, search, patch, and media tools directly against a mounted workspace (FUSE on Prime, shared Docker volume on Docker) and send shell/background-job calls to `WorkspaceShellTools` in the worker sandbox. Mini-SWE-Agent and Browser Use omit the filesystem mount (`NEEDS_WORKSPACE_FS = False`) and execute commands in the worker sandbox over `/tool`. Codex uses its native exec-server in the worker sandbox, RLM its execution worker, and Prime Agent its remote kernel over `/execution`. `null` runs a tool-less model loop.
+The harness runs the model loop in its own sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Antigravity run their native file, search, patch, and media tools against a mounted workspace (FUSE on Prime, a shared volume on Docker). They send shell and background-job calls to `WorkspaceShellTools` in the workspace sandbox.
+
+Bash, Stirrup, Mini-SWE-Agent, and Browser Use execute commands in the workspace over `/tool` without a filesystem mount. Bash also routes `edit` through `/tool`. Stirrup checks output files in the workspace over `/execution` and stages skills in both sandboxes. Codex uses its native exec-server in the workspace, RLM its execution worker, and Prime Agent its remote kernel over `/execution`. `null` runs a tool-less model loop.
 
 On Prime, `HarnessSessionServer` runs inside the harness VM and reaches the co-located workspace VM's `sandboxd` directly over the rollout's private LAN on port `49983` (`AsyncSandboxClient(direct_lan=True)` with pooled HTTP/2 `h2c` streams), keeping shell tools, worker streams, and FUSE operations off both the evaluator tunnel and the public sandbox gateway.
+
+For mounted workspaces, the Prime filesystem worker holds open files across renames and replacements. Without Python 3 in the workspace, the shell fallback reopens files and returns `ESTALE` if it detects a replacement. The mount uses direct I/O, so run programs that require shared `mmap` in the workspace through the shell tool.
 
 Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). For Codex, RLM, and Prime Agent, the evaluator stages their prebuilt workers under `/var/tmp/agent-tools` without installing packages inside the workspace. The setup user needs write access there and the task user needs execute access. The worker can keep outbound network access disabled.
 

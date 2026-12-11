@@ -72,6 +72,16 @@ jobs:
           VF_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-unit-${{ matrix.python-version }}
         run: uv run pytest tests/unit -vv -n auto
 
+      - name: Exercise the Linux workspace mount
+        if: matrix.python-version == '3.13'
+        env:
+          VF_TEST_FUSE: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libfuse2t64 fuse3
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          uv run --with fusepy==3.0.1 python -m pytest tests/unit/interception/test_harness_session.py::test_kernel_workspace_mount -vv
+
   integration:
     name: Integration / ${{ matrix.behavior }}
     if: >-
@@ -212,4 +222,3 @@ jobs:
         with:
           name: integration-results-${{ strategy.job-index }}
           path: test-results.xml
-

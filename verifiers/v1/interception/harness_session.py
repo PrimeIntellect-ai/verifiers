@@ -805,9 +805,14 @@ class HarnessSessionServer:
         op = str(body.get("op", ""))
         path = str(body.get("path", ""))
         kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
+        # Enter the same barrier as tool calls. Quiesce must drain replies from
+        # the workspace worker before it can detach the stdout reader.
+        while not self.session.flowing.is_set():
+            await self.session.flowing.wait()
         t0 = time.perf_counter()
         try:
-            res = await fs.call(op, path, **kwargs)
+            with self.session.committing():
+                res = await fs.call(op, path, **kwargs)
             return web.json_response({"ok": True, **res})
         except OSError as exc:
             return web.json_response(
@@ -1162,10 +1167,10 @@ class HarnessSessionServer:
                     break
                 except Exception as exc:  # noqa: BLE001
                     if not reattach_delay:
-                        logger.warning(
-                            "Failed to reattach execution streams on resume: %s", exc
+                        return web.json_response(
+                            {"error": f"Failed to reattach execution streams: {exc}"},
+                            status=503,
                         )
-                        break
                     await asyncio.sleep(reattach_delay)
         if self.fuse_mount is not None:
             await self.fuse_mount.resume()

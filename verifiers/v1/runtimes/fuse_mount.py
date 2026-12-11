@@ -16,6 +16,7 @@ import base64
 import contextlib
 import errno
 import http.client
+import itertools
 import json
 import os
 import posixpath
@@ -29,7 +30,7 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,13 +38,8 @@ if TYPE_CHECKING:
     from verifiers.v1.runtimes.runtime import Runtime
 
 _DEFAULT_CACHE_TTL = 15.0
-_LARGE_FILE_THRESHOLD = 2 * 1024 * 1024
-_RANGE_CHUNK_SIZE = 1024 * 1024
-_RANGE_CACHE_CHUNKS = 4
-_WRITE_FLUSH_BYTES = 2 * 1024 * 1024
 _MAX_STAT_CACHE_ENTRIES = 8192
 _MAX_DIR_CACHE_ENTRIES = 512
-_MAX_TOTAL_BUFFERED_BYTES = 64 * 1024 * 1024
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 _FUSE_OP_TIMEOUT = 20.0
 _CIRCUIT_BREAKER_THRESHOLD = 3
@@ -116,9 +112,11 @@ def _to_fuse_stat(st: dict[str, Any]) -> dict[str, int]:
 _FS_WORKER_NAME = "vf_workspace_fs"
 _FS_WORKER_PID = "vf-workspace-fs-0"
 _FS_WORKER_SCRIPT = r"""
-import base64, errno, json, os, posixpath, stat, sys
+import base64, errno, itertools, json, os, posixpath, stat, sys
 
 ROOT = os.path.realpath(sys.argv[1])
+handles = {}
+next_handle = itertools.count(1)
 _ST_KEYS = ("mode", "size", "nlink", "uid", "gid", "atime", "mtime", "ctime")
 
 def _st_dict(s):
@@ -142,27 +140,47 @@ def _guard_resolved(full, must_exist, require_regular=False):
         raise OSError(errno.EINVAL, f"not a regular file: {full}")
     return resolved
 
-def _guard_parent(full, must_exist=True):
-    parent = os.path.dirname(full) or "/"
-    resolved_parent = os.path.realpath(parent)
-    if resolved_parent != ROOT and not resolved_parent.startswith(ROOT + "/"):
-        raise OSError(errno.EACCES, f"parent path escapes workspace root: {full}")
-    if must_exist and not os.path.exists(resolved_parent):
-        raise OSError(errno.ENOENT, parent)
-    base = os.path.basename(full)
-    return os.path.join(resolved_parent, base) if base else resolved_parent
-
-def _prep_write(full):
-    resolved = _guard_resolved(full, must_exist=False, require_regular=True)
-    os.makedirs(os.path.dirname(resolved) or "/", exist_ok=True)
-    return resolved
+def _guard_parent(full):
+    parent, base = os.path.split(full)
+    return os.path.join(_guard_resolved(parent, must_exist=True), base)
 
 def _handle(req):
     op = req["op"]
+    if op in ("read", "write", "fstat", "ftruncate", "fsync", "release"):
+        fh = req["fh"]
+        if fh not in handles:
+            raise OSError(errno.EBADF, "unknown workspace file handle")
+        fd = handles[fh]
+        if op == "read":
+            data = os.pread(fd, int(req["size"]), int(req["offset"]))
+            return {"data": base64.b64encode(data).decode("ascii")}
+        if op == "write":
+            data = base64.b64decode(req["data"])
+            # Linux honors O_APPEND on pwrite, including concurrent workspace appends.
+            return {"written": os.pwrite(fd, data, int(req["offset"]))}
+        if op == "fstat":
+            return {"st": _st_dict(os.fstat(fd))}
+        if op == "ftruncate":
+            os.ftruncate(fd, int(req["size"]))
+        elif op == "fsync":
+            (os.fdatasync if req["datasync"] else os.fsync)(fd)
+        else:
+            os.close(handles.pop(fh))
+        return {}
     full = _abs_path(req.get("path", ""))
+    if op == "open":
+        flags = int(req["flags"])
+        if flags & os.O_CREAT and flags & os.O_EXCL:
+            # Never follow a dangling symlink for exclusive creation.
+            safe = _guard_parent(full)
+        else:
+            safe = _guard_resolved(full, not flags & os.O_CREAT, require_regular=True)
+        fd = os.open(safe, flags | os.O_NOFOLLOW | os.O_NONBLOCK, int(req["mode"]) & 0o7777)
+        fh = next(next_handle)
+        handles[fh] = fd
+        return {"fh": fh}
     if op == "stat":
-        safe = _guard_parent(full, must_exist=True)
-        return {"st": _st_dict(os.lstat(safe))}
+        return {"st": _st_dict(os.lstat(_guard_parent(full)))}
     if op == "readdir":
         resolved = _guard_resolved(full, must_exist=True)
         entries = []
@@ -174,76 +192,35 @@ def _handle(req):
                     continue
                 entries.append({"name": entry.name, "st": _st_dict(s)})
         return {"entries": entries}
-    if op == "read_all":
-        resolved = _guard_resolved(full, must_exist=True, require_regular=True)
-        max_b = int(req.get("max_bytes", 2 * 1024 * 1024))
-        with open(resolved, "rb") as f:
-            data = f.read(max_b + 1)
-        if len(data) > max_b:
-            raise OSError(errno.EFBIG, "file exceeds inline buffer limit")
-        return {"data": base64.b64encode(data).decode("ascii")}
-    if op == "read_range":
-        resolved = _guard_resolved(full, must_exist=True, require_regular=True)
-        off, size = int(req.get("offset", 0)), int(req.get("size", 1048576))
-        if size <= 0:
-            return {"data": ""}
-        with open(resolved, "rb") as f:
-            f.seek(off)
-            data = f.read(size)
-        return {"data": base64.b64encode(data).decode("ascii")}
-    if op == "write_all":
-        resolved = _prep_write(full)
-        data = base64.b64decode(req["data"])
-        with open(resolved, "wb") as f:
-            f.write(data)
-        return {"size": len(data)}
-    if op == "write_range":
-        resolved = _prep_write(full)
-        off = int(req.get("offset", 0))
-        data = base64.b64decode(req["data"])
-        flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if req.get("truncate") else 0)
-        fd = os.open(resolved, flags, 0o644)
-        try:
-            if data:
-                os.lseek(fd, off, os.SEEK_SET)
-                mv = memoryview(data)
-                while mv:
-                    mv = mv[os.write(fd, mv):]
-        finally:
-            os.close(fd)
-        return {"written": len(data)}
-    if op == "create_excl":
-        os.close(os.open(_prep_write(full), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
-        return {}
     if op == "readlink":
-        return {"target": os.readlink(_guard_parent(full, must_exist=True))}
+        return {"target": os.readlink(_guard_parent(full))}
     if op == "truncate":
         os.truncate(_guard_resolved(full, must_exist=True, require_regular=True), int(req["size"]))
         return {}
     if op == "chmod":
         os.chmod(_guard_resolved(full, must_exist=True), int(req["mode"]) & 0o7777)
         return {}
+    if op == "chown":
+        os.lchown(_guard_parent(full), int(req["uid"]), int(req["gid"]))
+        return {}
+    if op == "utimens":
+        times = req["times"]
+        os.utime(_guard_parent(full), tuple(times) if times else None, follow_symlinks=False)
+        return {}
     if op == "mkdir":
-        os.mkdir(_guard_parent(full, must_exist=True), int(req.get("mode", 0o755)) & 0o7777)
+        os.mkdir(_guard_parent(full), int(req["mode"]) & 0o7777)
         return {}
     if op == "symlink":
-        os.symlink(req["target"], _guard_parent(full, must_exist=True))
+        os.symlink(req["target"], _guard_parent(full))
         return {}
     if op == "unlink":
-        safe = _guard_parent(full, must_exist=False)
-        try:
-            os.unlink(safe)
-        except FileNotFoundError:
-            pass
+        os.unlink(_guard_parent(full))
         return {}
     if op == "rmdir":
-        os.rmdir(_guard_parent(full, must_exist=True))
+        os.rmdir(_guard_parent(full))
         return {}
     if op == "rename":
-        os.replace(
-            _guard_parent(full, must_exist=True),
-            _guard_parent(_abs_path(req["dst"]), must_exist=True),
-        )
+        os.replace(_guard_parent(full), _guard_parent(_abs_path(req["dst"])))
         return {}
     raise OSError(errno.ENOSYS, op)
 
@@ -263,6 +240,23 @@ for raw in sys.stdin.buffer:
     out.write((json.dumps(resp) + "\n").encode())
     out.flush()
 """
+
+
+@dataclass
+class _ShellFile:
+    path: str
+    identity: str
+    flags: int
+
+    def pin(self, *, write: bool) -> str:
+        # Each shell invocation must reopen the file. Pin it for this command
+        # and fail stale rather than operate on a replacement at the same path.
+        q = shlex.quote(self.path)
+        redirect = ">>" if write else "<"
+        return (
+            f"[ -f {q} ] && exec 3{redirect}{q} || exit {errno.ESTALE}; "
+            f"[ \"$(stat -Lc '%d:%i' /proc/self/fd/3)\" = {shlex.quote(self.identity)} ] || exit {errno.ESTALE}; "
+        )
 
 
 class WorkspaceFSClient:
@@ -290,6 +284,9 @@ class WorkspaceFSClient:
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._stream_seq: int = 0
+        self._shell_files: dict[int, _ShellFile] = {}
+        # Disjoint from the worker's handles even if the worker exits mid-run.
+        self._next_shell_fh = itertools.count(1 << 63)
         self.worker_calls: int = 0
         self.shell_calls: int = 0
 
@@ -327,27 +324,26 @@ class WorkspaceFSClient:
             raise OSError(errno.EIO, res.stderr)
         return res.stdout or full
 
-    async def _guard_parent(self, full: str, *, must_exist: bool = True) -> str:
+    async def _guard_parent(self, full: str) -> str:
         """Confine `dirname(full)` within `self.root` without following a leaf symlink."""
-        parent = posixpath.dirname(full) or "/"
-        resolved_parent = await self._guard_resolved(parent, must_exist=must_exist)
-        base = posixpath.basename(full)
-        return posixpath.join(resolved_parent, base) if base else resolved_parent
+        parent, base = posixpath.split(full)
+        return posixpath.join(await self._guard_resolved(parent, must_exist=True), base)
 
     async def _sh(self, argv: list[str], err_no: int = errno.EIO) -> str:
         res = await self.runtime.run(argv, {})
+        if res.exit_code == errno.ESTALE:
+            raise OSError(errno.ESTALE, "workspace file was replaced")
         if res.exit_code != 0:
             raise OSError(err_no, res.stderr)
         return res.stdout
 
-    async def _read_range(self, full: str, offset: int, size: int) -> bytes:
+    async def _read_range(self, file: _ShellFile, offset: int, size: int) -> bytes:
         if size <= 0:
             return b""
-        q = shlex.quote(full)
-        script = (
-            f"dd if={q} bs=65536 iflag=skip_bytes,count_bytes "
+        script = file.pin(write=False) + (
+            "dd if=/proc/self/fd/3 bs=65536 iflag=skip_bytes,count_bytes "
             f"skip={offset} count={size} status=none 2>/dev/null || "
-            f"tail -c +{offset + 1} -- {q} | head -c {size}"
+            f"tail -c +{offset + 1} -- /proc/self/fd/3 | head -c {size}"
         )
         proc = await self.runtime.exec(["sh", "-c", script], {})
         chunks: list[bytes] = []
@@ -363,6 +359,8 @@ class WorkspaceFSClient:
                 _drain(proc.stderr, stderr_chunks),
                 proc.wait(),
             )
+            if rc == errno.ESTALE:
+                raise OSError(errno.ESTALE, file.path)
             if rc != 0:
                 err = b"".join(stderr_chunks).decode(errors="replace")
                 raise OSError(errno.EIO, err or f"read_range failed ({rc})")
@@ -371,28 +369,20 @@ class WorkspaceFSClient:
             with contextlib.suppress(Exception):
                 await proc.abandon()
 
-    async def _write_range(
-        self, full: str, offset: int, data: bytes, *, truncate: bool = False
-    ) -> int:
-        if not data and not truncate:
-            return 0
-        if offset == 0 and truncate:
-            await self.runtime.write(full, data)
-            return len(data)
-        q = shlex.quote(full)
+    async def _write_range(self, file: _ShellFile, offset: int, data: bytes) -> int:
         tmp = f"/tmp/.vf-wr-{uuid.uuid4().hex}"
         qt = shlex.quote(tmp)
         try:
             await self.runtime.write(tmp, data)
-            if truncate:
-                await self._sh(["sh", "-c", f"truncate -s 0 -- {q}"])
-            if not data:
-                return 0
-            script = (
-                f"dd if={qt} of={q} bs=65536 seek={offset} "
-                "oflag=seek_bytes conv=notrunc status=none 2>/dev/null || "
-                f"dd if={qt} of={q} bs=1 seek={offset} conv=notrunc 2>/dev/null"
-            )
+            script = file.pin(write=True)
+            if file.flags & os.O_APPEND:
+                script += f"cat {qt} >&3"
+            else:
+                script += (
+                    f"dd if={qt} of=/proc/self/fd/3 bs=65536 seek={offset} "
+                    "oflag=seek_bytes conv=notrunc status=none 2>/dev/null || "
+                    f"dd if={qt} of=/proc/self/fd/3 bs=1 seek={offset} conv=notrunc"
+                )
             await self._sh(["sh", "-c", script])
             return len(data)
         finally:
@@ -454,7 +444,8 @@ class WorkspaceFSClient:
                         "operation": "open",
                         "process_id": _FS_WORKER_PID,
                         "worker": _FS_WORKER_NAME,
-                    }
+                    },
+                    retain_receipt=False,
                 )
             except Exception:  # noqa: BLE001
                 self._worker_state = "disabled"
@@ -515,7 +506,8 @@ class WorkspaceFSClient:
                     "operation": "write",
                     "process_id": _FS_WORKER_PID,
                     "data": _b64e(line),
-                }
+                },
+                retain_receipt=False,
             )
             resp = await fut
         finally:
@@ -533,11 +525,7 @@ class WorkspaceFSClient:
         try:
             async with asyncio.timeout(self.op_timeout):
                 if await self._ensure_worker():
-                    try:
-                        return await self._call_worker(op, path, **kwargs)
-                    except OSError as exc:
-                        if exc.errno != errno.EIO or self._worker_state != "disabled":
-                            raise
+                    return await self._call_worker(op, path, **kwargs)
                 self.shell_calls += 1
                 return await self._call_inner(op, path, **kwargs)
         except TimeoutError as exc:
@@ -547,8 +535,87 @@ class WorkspaceFSClient:
         self, op: str, path: str = "", **kwargs: Any
     ) -> dict[str, Any]:
         full = self._abs_path(path)
+        if op == "open":
+            flags = int(kwargs["flags"])
+            create = bool(flags & os.O_CREAT)
+            exclusive = create and bool(flags & os.O_EXCL)
+            if exclusive:
+                safe = await self._guard_parent(full)
+            else:
+                safe = await self._guard_resolved(
+                    full, must_exist=not create, require_regular=True
+                )
+            q = shlex.quote(safe)
+            script = ""
+            if create:
+                mode = int(kwargs["mode"]) & 0o7777
+                # Shell noclobber only protects regular files. Never redirect
+                # into an existing FIFO or follow a dangling symlink.
+                script = (
+                    f"if [ ! -e {q} ] && [ ! -L {q} ] && "
+                    f"(umask 077; set -C; : > {q}) 2>/dev/null; then "
+                    f"chmod {mode:o} -- {q} || exit 1; "
+                )
+                if exclusive:
+                    script += (
+                        f"elif [ -e {q} ] || [ -L {q} ]; then exit {errno.EEXIST}; "
+                    )
+                script += "fi; "
+            else:
+                script += f"[ -e {q} ] || exit {errno.ENOENT}; "
+            if flags & os.O_TRUNC:
+                script += f"truncate -c -s 0 -- {q} || exit 1; "
+            if flags & os.O_ACCMODE != os.O_WRONLY:
+                script += f"[ -r {q} ] || exit 1; "
+            if flags & os.O_ACCMODE != os.O_RDONLY:
+                script += f"[ -w {q} ] || exit 1; "
+            res = await self.runtime.run(
+                ["sh", "-c", script + f"stat -Lc '%d:%i' -- {q}"], {}
+            )
+            if res.exit_code in (errno.EEXIST, errno.ENOENT):
+                raise OSError(res.exit_code, full)
+            if res.exit_code:
+                raise OSError(errno.EACCES, full)
+            fh = next(self._next_shell_fh)
+            self._shell_files[fh] = _ShellFile(safe, res.stdout.strip(), flags)
+            return {"fh": fh}
+        if op in ("read", "write", "fstat", "ftruncate", "fsync", "release"):
+            fh = kwargs["fh"]
+            file = self._shell_files.get(fh)
+            if file is None:
+                raise OSError(errno.EBADF, "unknown workspace file handle")
+            if op == "release":
+                del self._shell_files[fh]
+                return {}
+            access = file.flags & os.O_ACCMODE
+            if op == "read":
+                if access == os.O_WRONLY:
+                    raise OSError(errno.EBADF, file.path)
+                data = await self._read_range(
+                    file, int(kwargs["offset"]), int(kwargs["size"])
+                )
+                return {"data": _b64e(data)}
+            if op in ("write", "ftruncate") and access == os.O_RDONLY:
+                raise OSError(errno.EBADF, file.path)
+            if op == "write":
+                written = await self._write_range(
+                    file, int(kwargs["offset"]), base64.b64decode(kwargs["data"])
+                )
+                return {"written": written}
+            script = file.pin(write=access != os.O_RDONLY)
+            if op == "fstat":
+                out = await self._sh(
+                    ["sh", "-c", script + f"stat -Lc '{_STAT_FMT}' /proc/self/fd/3"]
+                )
+                return {"st": _parse_stat_line(out)}
+            if op == "fsync":
+                script += "sync /proc/self/fd/3"
+            else:
+                script += f"truncate -s {int(kwargs['size'])} /proc/self/fd/3"
+            await self._sh(["sh", "-c", script])
+            return {}
         if op == "stat":
-            safe = await self._guard_parent(full, must_exist=True)
+            safe = await self._guard_parent(full)
             sq = shlex.quote(safe)
             res = await self.runtime.run(
                 ["sh", "-c", f"stat -c '{_STAT_FMT}' -- {sq} 2>/dev/null"], {}
@@ -580,67 +647,14 @@ class WorkspaceFSClient:
                     for meta, name in (rec.split("\t", 1),)
                 ]
             }
-        if op in ("read_all", "read_range", "truncate"):
+        if op == "truncate":
             resolved = await self._guard_resolved(
                 full, must_exist=True, require_regular=True
             )
-            if op == "read_all":
-                max_b = int(kwargs.get("max_bytes", _LARGE_FILE_THRESHOLD))
-                try:
-                    data = await self.runtime.read(resolved, max_bytes=max_b)
-                except Exception as exc:
-                    if "byte limit" in str(exc).lower():
-                        raise OSError(errno.EFBIG, str(exc)) from exc
-                    raise
-                return {"data": _b64e(data)}
-            if op == "read_range":
-                data = await self._read_range(
-                    resolved,
-                    int(kwargs.get("offset", 0)),
-                    int(kwargs.get("size", _RANGE_CHUNK_SIZE)),
-                )
-                return {"data": _b64e(data)}
-            await self._sh(
-                [
-                    "sh",
-                    "-c",
-                    f"truncate -s {int(kwargs['size'])} -- {shlex.quote(resolved)}",
-                ]
-            )
-            return {}
-        if op in ("write_all", "write_range", "create_excl"):
-            resolved = await self._guard_resolved(
-                full, must_exist=False, require_regular=True
-            )
-            if op == "write_all":
-                data = base64.b64decode(kwargs["data"])
-                await self.runtime.write(resolved, data)
-                return {"size": len(data)}
-            if op == "write_range":
-                written = await self._write_range(
-                    resolved,
-                    int(kwargs.get("offset", 0)),
-                    base64.b64decode(kwargs["data"]),
-                    truncate=bool(kwargs.get("truncate", False)),
-                )
-                return {"written": written}
-            rq, parent_q = (
-                shlex.quote(resolved),
-                shlex.quote(posixpath.dirname(resolved)),
-            )
-            res = await self.runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    f"mkdir -p -- {parent_q} && (set -C; : > {rq}) 2>/dev/null",
-                ],
-                {},
-            )
-            if res.exit_code != 0:
-                raise OSError(errno.EEXIST, full)
+            await self._sh(["truncate", "-s", str(int(kwargs["size"])), "--", resolved])
             return {}
         if op == "readlink":
-            safe = await self._guard_parent(full, must_exist=True)
+            safe = await self._guard_parent(full)
             out = await self._sh(["readlink", "--", safe], errno.EINVAL)
             return {"target": out.rstrip("\n")}
         if op == "chmod":
@@ -649,28 +663,44 @@ class WorkspaceFSClient:
                 ["chmod", f"{int(kwargs['mode']) & 0o7777:o}", "--", resolved]
             )
             return {}
+        if op == "chown":
+            safe = await self._guard_parent(full)
+            uid, gid = int(kwargs["uid"]), int(kwargs["gid"])
+            owner = f"{uid if uid != -1 else ''}:{gid if gid != -1 else ''}"
+            await self._sh(["chown", "-h", owner, "--", safe], errno.EPERM)
+            return {}
+        if op == "utimens":
+            safe = await self._guard_parent(full)
+            if times := kwargs["times"]:
+                for flag, t in zip(("-a", "-m"), times, strict=True):
+                    await self._sh(["touch", "-ch", flag, "-d", f"@{t}", "--", safe])
+            else:
+                await self._sh(["touch", "-ch", "--", safe])
+            return {}
         if op == "mkdir":
-            safe = await self._guard_parent(full, must_exist=True)
-            await self._sh(["mkdir", "--", safe], errno.EEXIST)
+            safe = await self._guard_parent(full)
+            mode = int(kwargs["mode"]) & 0o7777
+            await self._sh(["mkdir", "-m", f"{mode:o}", "--", safe], errno.EEXIST)
             return {}
         if op == "symlink":
-            safe = await self._guard_parent(full, must_exist=True)
+            safe = await self._guard_parent(full)
             await self._sh(["ln", "-s", "--", kwargs["target"], safe])
             return {}
         if op == "unlink":
-            safe = await self._guard_parent(full, must_exist=False)
-            await self._sh(["rm", "-f", "--", safe])
+            safe = await self._guard_parent(full)
+            await self._sh(["unlink", "--", safe], errno.EACCES)
             return {}
         if op == "rmdir":
-            safe = await self._guard_parent(full, must_exist=True)
+            safe = await self._guard_parent(full)
             await self._sh(["rmdir", "--", safe], errno.ENOTEMPTY)
             return {}
         if op == "rename":
-            safe_src = await self._guard_parent(full, must_exist=True)
-            safe_dst = await self._guard_parent(
-                self._abs_path(kwargs["dst"]), must_exist=True
-            )
-            await self._sh(["mv", "-f", "--", safe_src, safe_dst])
+            safe_src = await self._guard_parent(full)
+            safe_dst = await self._guard_parent(self._abs_path(kwargs["dst"]))
+            await self._sh(["mv", "-fT", "--", safe_src, safe_dst])
+            for file in self._shell_files.values():
+                if _within_root(file.path, safe_src):
+                    file.path = safe_dst + file.path[len(safe_src) :]
             return {}
         raise OSError(errno.ENOSYS, op)
 
@@ -684,26 +714,6 @@ class WorkspaceFSClient:
 class _CacheEntry:
     value: Any
     expires_at: float
-
-
-@dataclass
-class _OpenFile:
-    path: str
-    buf: bytearray | None = None
-    dirty: bool = False
-    truncated: bool = False
-    append: bool = False
-    uid: int = 0
-    gid: int = 0
-    mode: int = 0o644
-    ranged: bool = False
-    known_size: int | None = None
-    chunks: OrderedDict[int, bytes] = field(default_factory=OrderedDict)
-    dirty_offset: int | None = None
-    dirty_buf: bytearray = field(default_factory=bytearray)
-    pending_truncate: bool = False
-    mode_dirty: bool = False
-    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _HttpFSClient:
@@ -725,7 +735,6 @@ class _HttpFSClient:
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         body = json.dumps({"op": op, "path": path, **kwargs}).encode()
-        last_err: Exception | None = None
         for attempt in range(2):
             try:
                 conn = getattr(self._local, "conn", None)
@@ -736,34 +745,31 @@ class _HttpFSClient:
                     self._local.conn = conn
                 conn.request("POST", self._path, body=body, headers=self._headers)
                 resp = conn.getresponse()
-                raw = resp.read()
-                data = json.loads(raw) if raw else {}
-                if resp.status >= 400 or not data.get("ok", True):
-                    raise OSError(
-                        int(data.get("errno") or errno.EIO),
-                        str(data.get("error") or f"HTTP {resp.status}"),
-                    )
-                return data
+                data = json.loads(resp.read())
+                break
             except TimeoutError as exc:
                 self._reset()
                 raise OSError(
                     errno.ETIMEDOUT, str(exc or "workspace-fs timeout")
                 ) from exc
-            except OSError as exc:
-                if (
-                    exc.errno
-                    and exc.errno != errno.EPIPE
-                    and not isinstance(exc, ConnectionError)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                self._reset()
+                # A lost reply doesn't mean the workspace didn't apply the
+                # request. Replaying even an open can leak a handle or truncate.
+                if attempt or op not in (
+                    "stat",
+                    "fstat",
+                    "readdir",
+                    "readlink",
+                    "read",
                 ):
-                    raise
-                last_err = exc
-                self._reset()
-                if attempt == 1:
-                    break
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                self._reset()
-        raise OSError(errno.EIO, str(last_err or "workspace-fs rpc failed"))
+                    raise OSError(errno.EIO, str(exc)) from exc
+        if resp.status >= 400 or not data.get("ok"):
+            raise OSError(
+                int(data.get("errno") or errno.EIO),
+                str(data.get("error") or f"HTTP {resp.status}"),
+            )
+        return data
 
     def _reset(self) -> None:
         conn, self._local.conn = getattr(self._local, "conn", None), None
@@ -777,21 +783,6 @@ def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> No
     cache.move_to_end(key)
     while len(cache) > cap:
         cache.popitem(last=False)
-
-
-def _handle_fuse_stat(handle: _OpenFile, size: int) -> dict[str, int]:
-    now = int(time.time())
-    return _to_fuse_stat(
-        {
-            "mode": stat_mod.S_IFREG | (handle.mode & 0o7777),
-            "size": size,
-            "uid": handle.uid,
-            "gid": handle.gid,
-            "atime": now,
-            "mtime": now,
-            "ctime": now,
-        }
-    )
 
 
 def _make_fuse_ops(
@@ -821,16 +812,8 @@ def _make_fuse_ops(
             self._cache_lock = threading.Lock()
             self._stat_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
             self._dir_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
-            self._next_fh = 1
-            self._handles: dict[int, _OpenFile] = {}
             self._consecutive_failures = 0
             self._circuit_open_until = 0.0
-
-        def _total_buffered_bytes(self) -> int:
-            with self._cache_lock:
-                return sum(
-                    len(h.buf) for h in self._handles.values() if h.buf is not None
-                )
 
         def init(self, path: str) -> None:
             if self.pid_path:
@@ -839,195 +822,6 @@ def _make_fuse_ops(
                 ready_tmp = f"{self.ready_path}.tmp"
                 Path(ready_tmp).write_text("OK\n")
                 os.replace(ready_tmp, self.ready_path)
-
-        def _alloc_handle(self, handle: _OpenFile) -> int:
-            with self._cache_lock:
-                fh = self._next_fh
-                self._next_fh += 1
-                self._handles[fh] = handle
-                return fh
-
-        def _get_handle(self, fh: int, path: str) -> _OpenFile:
-            with self._cache_lock:
-                handle = self._handles.get(fh)
-            return handle if handle is not None else _OpenFile(path=path)
-
-        def _active_dirty_handle(self, path: str) -> _OpenFile | None:
-            rel = path.lstrip("/")
-            with self._cache_lock:
-                for h in reversed(self._handles.values()):
-                    if h.path.lstrip("/") == rel and (
-                        (h.dirty and h.buf is not None)
-                        or (
-                            h.ranged
-                            and (
-                                bool(h.dirty_buf) or h.pending_truncate or h.mode_dirty
-                            )
-                        )
-                    ):
-                        return h
-            return None
-
-        def _handle_size(self, handle: _OpenFile) -> int:
-            if not handle.ranged and handle.buf is not None:
-                return len(handle.buf)
-            size = handle.known_size or 0
-            if handle.dirty_offset is not None and handle.dirty_buf:
-                size = max(size, handle.dirty_offset + len(handle.dirty_buf))
-            return size
-
-        def _rpc_read_range(self, path: str, offset: int, size: int) -> bytes:
-            return base64.b64decode(
-                self._rpc("read_range", path, offset=offset, size=size)["data"]
-            )
-
-        def _rpc_write_range(
-            self, path: str, offset: int, data: bytes, *, truncate: bool = False
-        ) -> None:
-            self._rpc(
-                "write_range",
-                path,
-                offset=offset,
-                data=_b64e(data),
-                truncate=truncate,
-            )
-
-        def _flush_dirty_range(self, handle: _OpenFile) -> None:
-            if not handle.dirty_buf and not handle.pending_truncate:
-                return
-            off = handle.dirty_offset if handle.dirty_offset is not None else 0
-            data = bytes(handle.dirty_buf)
-            trunc = handle.pending_truncate
-            self._rpc_write_range(handle.path, off, data, truncate=trunc)
-            handle.dirty_offset = None
-            handle.dirty_buf.clear()
-            handle.pending_truncate = False
-            handle.chunks.clear()
-            if trunc:
-                handle.known_size = off + len(data)
-            elif handle.known_size is not None:
-                handle.known_size = max(handle.known_size, off + len(data))
-            if handle.known_size is not None:
-                self._update_stat_after_write(handle, handle.known_size)
-            else:
-                self._invalidate(handle.path)
-
-        def _promote_to_ranged(self, handle: _OpenFile) -> None:
-            assert handle.buf is not None
-            data = bytes(handle.buf)
-            handle.buf = None
-            handle.dirty = False
-            handle.ranged = True
-            handle.chunks.clear()
-            handle.pending_truncate = False
-            self._rpc_write_range(handle.path, 0, data, truncate=True)
-            handle.known_size = len(data)
-            if (handle.mode & 0o7777) != 0o644:
-                handle.mode_dirty = True
-            self._update_stat_after_write(handle, len(data))
-
-        def _read_ranged(self, handle: _OpenFile, offset: int, size: int) -> bytes:
-            if size <= 0:
-                return b""
-            if handle.dirty_buf or handle.pending_truncate:
-                self._flush_dirty_range(handle)
-            out = bytearray()
-            pos, remaining = offset, size
-            while remaining > 0:
-                if handle.known_size is not None and pos >= handle.known_size:
-                    break
-                chunk_idx = pos // _RANGE_CHUNK_SIZE
-                chunk_start = chunk_idx * _RANGE_CHUNK_SIZE
-                chunk = handle.chunks.get(chunk_idx)
-                if chunk is None:
-                    chunk = self._rpc_read_range(
-                        handle.path, chunk_start, _RANGE_CHUNK_SIZE
-                    )
-                    _lru_put(handle.chunks, chunk_idx, chunk, _RANGE_CACHE_CHUNKS)
-                else:
-                    handle.chunks.move_to_end(chunk_idx)
-                in_off = pos - chunk_start
-                if in_off >= len(chunk):
-                    break
-                take = min(remaining, len(chunk) - in_off)
-                out.extend(chunk[in_off : in_off + take])
-                pos += take
-                remaining -= take
-                if len(chunk) < _RANGE_CHUNK_SIZE:
-                    break
-            return bytes(out)
-
-        def _write_ranged(self, handle: _OpenFile, data: bytes, offset: int) -> int:
-            if not data:
-                return 0
-            if handle.dirty_offset is not None and offset != handle.dirty_offset + len(
-                handle.dirty_buf
-            ):
-                self._flush_dirty_range(handle)
-            if handle.dirty_offset is None:
-                handle.dirty_offset = offset
-            handle.dirty_buf.extend(data)
-            if handle.known_size is not None:
-                handle.known_size = max(handle.known_size, offset + len(data))
-            if len(handle.dirty_buf) >= _WRITE_FLUSH_BYTES:
-                self._flush_dirty_range(handle)
-            return len(data)
-
-        def _load_buf(self, handle: _OpenFile) -> bytearray | None:
-            if handle.buf is not None:
-                return handle.buf
-            if handle.truncated:
-                handle.buf = bytearray()
-                return handle.buf
-            if self._total_buffered_bytes() >= _MAX_TOTAL_BUFFERED_BYTES:
-                handle.ranged = True
-                handle.known_size = None
-                return None
-            try:
-                resp = self._rpc(
-                    "read_all", handle.path, max_bytes=_LARGE_FILE_THRESHOLD
-                )
-                handle.buf = bytearray(base64.b64decode(resp["data"]))
-            except FuseOSError as exc:
-                if exc.errno == errno.EFBIG:
-                    handle.ranged = True
-                    handle.known_size = None
-                    return None
-                raise
-            return handle.buf
-
-        def _update_stat_after_write(self, handle: _OpenFile, size: int) -> None:
-            rel = handle.path.lstrip("/")
-            parent = posixpath.dirname(rel) if rel else ""
-            entry = _CacheEntry(
-                _handle_fuse_stat(handle, size), time.monotonic() + self.cache_ttl
-            )
-            with self._cache_lock:
-                _lru_put(self._stat_cache, rel, entry, _MAX_STAT_CACHE_ENTRIES)
-                self._dir_cache.pop(parent, None)
-
-        def _flush_handle(self, handle: _OpenFile) -> None:
-            with handle.lock:
-                if handle.ranged:
-                    changed = bool(handle.dirty_buf) or handle.pending_truncate
-                    self._flush_dirty_range(handle)
-                    if handle.mode_dirty:
-                        with contextlib.suppress(FuseOSError):
-                            self._rpc("chmod", handle.path, mode=handle.mode)
-                        handle.mode_dirty = False
-                        changed = True
-                    if changed and handle.known_size is not None:
-                        self._update_stat_after_write(handle, handle.known_size)
-                    return
-                if not handle.dirty or handle.buf is None:
-                    return
-                data = bytes(handle.buf)
-                self._rpc("write_all", handle.path, data=_b64e(data))
-                if (handle.mode & 0o7777) != 0o644:
-                    with contextlib.suppress(FuseOSError):
-                        self._rpc("chmod", handle.path, mode=handle.mode)
-                handle.dirty = False
-                self._update_stat_after_write(handle, len(data))
 
         def _check_invalidation(self) -> None:
             if not self.invalidate_file:
@@ -1084,7 +878,7 @@ def _make_fuse_ops(
 
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
             with self._cache_lock:
-                if time.monotonic() < self._circuit_open_until:
+                if op != "release" and time.monotonic() < self._circuit_open_until:
                     raise FuseOSError(errno.EIO)
             try:
                 res = self.rpc.call(op, path.lstrip("/"), **kwargs)
@@ -1107,8 +901,6 @@ def _make_fuse_ops(
                 cached = self._stat_cache.get(rel)
                 dir_cached = self._dir_cache.get(parent) if rel else None
             if cached is not None and cached.expires_at > now:
-                if cached.value is None:
-                    raise FuseOSError(errno.ENOENT)
                 return cached.value
             if dir_cached is not None and dir_cached.expires_at > now:
                 leaf = posixpath.basename(rel)
@@ -1123,7 +915,8 @@ def _make_fuse_ops(
                                 _MAX_STAT_CACHE_ENTRIES,
                             )
                         return st
-                raise FuseOSError(errno.ENOENT)
+            # A background workspace job can create files between tool calls.
+            # A cached directory listing is never authoritative for absence.
             return None
 
         def _cached_stat(self, path: str) -> dict[str, int]:
@@ -1144,20 +937,7 @@ def _make_fuse_ops(
                         return hit
             with self._cache_lock:
                 epoch = self._cache_epoch
-            try:
-                st = _to_fuse_stat(self._rpc("stat", rel)["st"])
-            except FuseOSError as exc:
-                if exc.errno == errno.ENOENT:
-                    self._check_invalidation()
-                    with self._cache_lock:
-                        if self._cache_epoch == epoch:
-                            _lru_put(
-                                self._stat_cache,
-                                rel,
-                                _CacheEntry(None, now + self.cache_ttl),
-                                _MAX_STAT_CACHE_ENTRIES,
-                            )
-                raise
+            st = _to_fuse_stat(self._rpc("stat", rel)["st"])
             self._check_invalidation()
             with self._cache_lock:
                 if self._cache_epoch == epoch:
@@ -1199,193 +979,68 @@ def _make_fuse_ops(
                         )
             return entries
 
-        def _known_file_stat(self, path: str) -> dict[str, int] | None:
-            rel = path.lstrip("/")
-            now = time.monotonic()
-            with self._cache_lock:
-                cached = self._stat_cache.get(rel)
-            if (
-                cached is not None
-                and cached.expires_at > now
-                and cached.value is not None
-            ):
-                return cached.value
-            with contextlib.suppress(FuseOSError):
-                return self._cached_stat(path)
-            return None
-
-        def getattr(self, path: str, fh: int | None = None) -> dict[str, int]:
+        def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
             if path == "/":
                 return dict(_ROOT_SYNTHETIC_ST)
-            if (dirty := self._active_dirty_handle(path)) is not None:
-                return _handle_fuse_stat(dirty, self._handle_size(dirty))
+            if fi and fi.fh:
+                return _to_fuse_stat(self._rpc("fstat", fh=fi.fh)["st"])
             return self._cached_stat(path)
 
         def access(self, path: str, amode: int) -> int:
-            if path != "/" and self._active_dirty_handle(path) is None:
+            if path != "/":
                 self._cached_stat(path)
             return 0
 
         def readdir(self, path: str, fh: int) -> list[str]:
             return [".", "..", *(item["name"] for item in self._cached_readdir(path))]
 
-        def _create_excl_remote(self, path: str, st: dict[str, int] | None) -> None:
-            if st is not None or self._active_dirty_handle(path) is not None:
-                raise FuseOSError(errno.EEXIST)
-            self._rpc("create_excl", path)
+        def open(self, path: str, fi: Any) -> int:
+            fi.fh = self._rpc("open", path, flags=fi.flags, mode=0o666)["fh"]
+            if fi.flags & (os.O_TRUNC | os.O_CREAT):
+                self._invalidate(path)
+            return 0
+
+        def create(self, path: str, mode: int, fi: Any) -> int:
+            # Reserve the name in the workspace before returning success to the kernel.
+            fi.fh = self._rpc("open", path, flags=fi.flags | os.O_CREAT, mode=mode)[
+                "fh"
+            ]
             self._invalidate(path)
+            return 0
 
-        def open(self, path: str, flags: int) -> int:
-            st = self._known_file_stat(path)
-            is_append = bool(flags & os.O_APPEND)
-            if (flags & os.O_CREAT) and (flags & os.O_EXCL):
-                self._create_excl_remote(path, st)
-                return self._alloc_handle(
-                    _OpenFile(
-                        path=path,
-                        buf=bytearray(),
-                        truncated=True,
-                        append=is_append,
-                    )
-                )
-            if st is not None:
-                fmode = int(st["st_mode"])
-                if stat_mod.S_ISDIR(fmode):
-                    raise FuseOSError(errno.EISDIR)
-                if not stat_mod.S_ISREG(fmode) and not stat_mod.S_ISLNK(fmode):
-                    raise FuseOSError(errno.EINVAL)
-            mode = (int(st["st_mode"]) & 0o7777) if st is not None else 0o644
-            uid = int(st.get("st_uid", 0)) if st is not None else 0
-            gid = int(st.get("st_gid", 0)) if st is not None else 0
-            size = (
-                int(st["st_size"])
-                if st is not None and stat_mod.S_ISREG(int(st["st_mode"]))
-                else None
-            )
-            handle = _OpenFile(path=path, append=is_append, uid=uid, gid=gid, mode=mode)
-            if flags & os.O_TRUNC:
-                handle.buf = bytearray()
-                handle.dirty = True
-                handle.truncated = True
+        def read(self, path: str, size: int, offset: int, fi: Any) -> bytes:
+            res = self._rpc("read", fh=fi.fh, offset=offset, size=size)
+            return base64.b64decode(res["data"])
+
+        def write(self, path: str, data: bytes, offset: int, fi: Any) -> int:
+            res = self._rpc("write", fh=fi.fh, offset=offset, data=_b64e(data))
+            self._invalidate(path)
+            return res["written"]
+
+        def release(self, path: str, fi: Any) -> int:
+            self._rpc("release", fh=fi.fh)
+            return 0
+
+        def truncate(self, path: str, length: int, fi: Any = None) -> int:
+            if fi is None:
+                self._rpc("truncate", path, size=length)
             else:
-                handle.known_size = size
-                handle.ranged = (
-                    size is None
-                    or size > _LARGE_FILE_THRESHOLD
-                    or self._total_buffered_bytes() >= _MAX_TOTAL_BUFFERED_BYTES
-                )
-            return self._alloc_handle(handle)
-
-        def create(self, path: str, mode: int, fi: Any = None) -> int:
-            flags = int(getattr(fi, "flags", 0)) if fi is not None else 0
-            if flags & os.O_EXCL:
-                self._create_excl_remote(path, self._known_file_stat(path))
-            return self._alloc_handle(
-                _OpenFile(
-                    path=path,
-                    buf=bytearray(),
-                    dirty=True,
-                    truncated=True,
-                    append=bool(flags & os.O_APPEND),
-                    mode=mode,
-                )
-            )
-
-        def read(self, path: str, size: int, offset: int, fh: int) -> bytes:
-            handle = self._get_handle(fh, path)
-            with handle.lock:
-                buf = None if handle.ranged else self._load_buf(handle)
-                if buf is None:
-                    return self._read_ranged(handle, offset, size)
-                return bytes(buf[offset : offset + size])
-
-        def write(self, path: str, data: bytes, offset: int, fh: int) -> int:
-            handle = self._get_handle(fh, path)
-            with handle.lock:
-                buf = None if handle.ranged else self._load_buf(handle)
-                if buf is None:
-                    if handle.append:
-                        if handle.known_size is None:
-                            st = self._known_file_stat(handle.path)
-                            handle.known_size = int(st["st_size"]) if st else 0
-                        offset = self._handle_size(handle)
-                    return self._write_ranged(handle, data, offset)
-                if handle.append:
-                    offset = len(buf)
-                end = offset + len(data)
-                if end > _LARGE_FILE_THRESHOLD:
-                    if handle.truncated or handle.dirty:
-                        self._promote_to_ranged(handle)
-                    else:
-                        handle.known_size = len(buf)
-                        handle.buf = None
-                        handle.ranged = True
-                    return self._write_ranged(handle, data, offset)
-                if end > len(buf):
-                    buf.extend(b"\x00" * (end - len(buf)))
-                buf[offset:end] = data
-                handle.dirty = True
-                return len(data)
-
-        def flush(self, path: str, fh: int) -> int:
-            with self._cache_lock:
-                handle = self._handles.get(fh)
-            if handle is not None:
-                self._flush_handle(handle)
-            return 0
-
-        def release(self, path: str, fh: int) -> int:
-            with self._cache_lock:
-                handle = self._handles.pop(fh, None)
-            if handle is not None:
-                self._flush_handle(handle)
-            return 0
-
-        def truncate(self, path: str, length: int, fh: int | None = None) -> int:
-            target = None
-            if fh is not None:
-                with self._cache_lock:
-                    target = self._handles.get(fh)
-            if target is None:
-                target = self._active_dirty_handle(path)
-            if target is not None:
-                with target.lock:
-                    if not target.ranged:
-                        buf = self._load_buf(target)
-                        if buf is not None and length <= _LARGE_FILE_THRESHOLD:
-                            if length < len(buf):
-                                del buf[length:]
-                            elif length > len(buf):
-                                buf.extend(b"\x00" * (length - len(buf)))
-                            target.dirty = True
-                            return 0
-                        if buf is not None:
-                            self._promote_to_ranged(target)
-                    self._flush_dirty_range(target)
-                    self._rpc("truncate", path, size=length)
-                    target.known_size = length
-                    target.chunks.clear()
-                    self._invalidate(path)
-                    return 0
-            self._rpc("truncate", path, size=length)
+                self._rpc("ftruncate", fh=fi.fh, size=length)
             self._invalidate(path)
             return 0
 
         def chmod(self, path: str, mode: int) -> int:
-            if (dirty := self._active_dirty_handle(path)) is not None:
-                with dirty.lock:
-                    dirty.mode = mode & 0o7777
-                    if dirty.ranged:
-                        dirty.mode_dirty = True
-                return 0
             self._rpc("chmod", path, mode=mode)
             self._invalidate(path)
             return 0
 
-        def fsync(self, path: str, datasync: int, fh: int) -> int:
-            return self.flush(path, fh)
+        def fsync(self, path: str, datasync: int, fi: Any) -> int:
+            self._rpc("fsync", fh=fi.fh, datasync=datasync)
+            return 0
 
         def chown(self, path: str, uid: int, gid: int) -> int:
+            self._rpc("chown", path, uid=uid, gid=gid)
+            self._invalidate(path)
             return 0
 
         def mkdir(self, path: str, mode: int) -> int:
@@ -1394,17 +1049,7 @@ def _make_fuse_ops(
             return 0
 
         def unlink(self, path: str) -> int:
-            rel = path.lstrip("/")
-            with self._cache_lock:
-                for h in self._handles.values():
-                    if h.path.lstrip("/") == rel:
-                        h.dirty = False
-                        h.dirty_buf.clear()
-                        h.dirty_offset = None
-                        h.pending_truncate = False
-                        h.mode_dirty = False
-            with contextlib.suppress(FuseOSError):
-                self._rpc("unlink", path)
+            self._rpc("unlink", path)
             self._invalidate(path)
             return 0
 
@@ -1414,19 +1059,7 @@ def _make_fuse_ops(
             return 0
 
         def rename(self, old: str, new: str) -> int:
-            if (dirty := self._active_dirty_handle(old)) is not None:
-                self._flush_handle(dirty)
-            old_rel, new_rel = old.lstrip("/"), new.lstrip("/")
-            self._rpc("rename", old, dst=new_rel)
-            if old_rel:
-                old_prefix = f"{old_rel}/"
-                with self._cache_lock:
-                    for h in self._handles.values():
-                        h_rel = h.path.lstrip("/")
-                        if h_rel == old_rel:
-                            h.path = f"/{new_rel}"
-                        elif h_rel.startswith(old_prefix):
-                            h.path = f"/{new_rel}/{h_rel[len(old_prefix) :]}"
+            self._rpc("rename", old, dst=new.lstrip("/"))
             self._invalidate(old, subtree=True)
             self._invalidate(new, subtree=True)
             return 0
@@ -1462,6 +1095,8 @@ def _make_fuse_ops(
             return 0
 
         def utimens(self, path: str, times: Any = None) -> int:
+            self._rpc("utimens", path, times=times)
+            self._invalidate(path)
             return 0
 
         def getxattr(self, path: str, name: str, position: int = 0) -> bytes:
@@ -1678,6 +1313,7 @@ def _main() -> None:
     FUSE(
         ops,
         mountpoint,
+        raw_fi=True,
         foreground=True,
         nothreads=False,
         allow_other=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import subprocess
 import sys
@@ -40,26 +41,11 @@ def test_launcher_probe_uses_find_spec_without_importing_heavy_packages() -> Non
     `importlib.util.find_spec` without importing heavy modules like `anthropic`,
     `openai`, `numpy`, or `renderers`."""
     check = (
-        f"import sys\n{_SESSION_IMPORT_CHECK}\n{_DIRECT_LAN_CHECK}\n"
+        "import sys\nsys.modules['fuse'] = None\n"
+        f"{_SESSION_IMPORT_CHECK}\n{_DIRECT_LAN_CHECK}\n"
         "for heavy in ('anthropic', 'numpy', 'openai', 'renderers'):\n"
         "    assert heavy not in sys.modules, f'{heavy} was imported'\n"
     )
-    probe = "import importlib.util as u; print(all(u.find_spec(m) is not None for m in ('aiohttp','anthropic','fuse','httpx','loguru','numpy','openai','prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w')))"
-    has_all = (
-        subprocess.run(
-            [sys.executable, "-c", probe],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        == "True"
-    )
-    if not has_all:
-        # Stub `fuse` if fusepy is absent in the host test env while checking the rest.
-        check = (
-            "import sys, types; sys.modules.setdefault('fuse', types.ModuleType('fuse')); import importlib.machinery as m; sys.modules['fuse'].__spec__ = m.ModuleSpec('fuse', None)\n"
-            + check
-        )
     subprocess.run([sys.executable, "-c", check], check=True)
 
 
@@ -233,6 +219,182 @@ def _make_session_server(
     )
     handle._python = sys.executable
     return server, sock_path, handle
+
+
+async def test_workspace_fs_drains_before_detach_and_holds_until_resume(tmp_path):
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    calls = []
+
+    class BlockingFS:
+        async def call(self, op, path):
+            calls.append(path)
+            entered.set()
+            await finish.wait()
+            return {}
+
+        async def close_reader(self):
+            calls.append("detach")
+
+    server, _, handle = _make_session_server(tmp_path)
+    server.workspace_fs = BlockingFS()
+    url = await server.start()
+    try:
+        async with aiohttp.ClientSession(
+            headers={"Authorization": "Bearer box-secret"}
+        ) as client:
+
+            async def write(path):
+                async with client.post(
+                    f"{url}/workspace-fs", json={"op": "write", "path": path}
+                ) as response:
+                    assert (await response.json())["ok"]
+
+            async with asyncio.timeout(10):
+                first = asyncio.create_task(write("first"))
+                await entered.wait()
+                pause = asyncio.create_task(handle.quiesce())
+                while server.session.flowing.is_set():
+                    await asyncio.sleep(0.01)
+                assert calls == ["first"]
+                finish.set()
+                await first
+                await pause
+                late = asyncio.create_task(write("late"))
+                await asyncio.wait({late}, timeout=0.1)
+                assert calls == ["first", "detach"]
+                await handle.resume()
+                await late
+                assert calls == ["first", "detach", "late"]
+    finally:
+        finish.set()
+        server.session.resume()
+        await server.stop()
+
+
+async def test_failed_reattach_leaves_session_held(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    server, _, handle = _make_session_server(tmp_path)
+    await server.start()
+    try:
+        await handle.quiesce()
+        reattach = AsyncMock(side_effect=OSError("worker unavailable"))
+        server.session.execution_bridge = SimpleNamespace(reattach=reattach)
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "sleep", AsyncMock())
+            with pytest.raises(RelayError, match="worker unavailable"):
+                await handle.resume()
+        assert not server.session.flowing.is_set()
+        reattach.side_effect = None
+        await handle.resume()
+        assert server.session.flowing.is_set()
+    finally:
+        await server.stop()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("VF_TEST_FUSE"), reason="requires a Linux FUSE mount"
+)
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "sh"])
+async def test_kernel_workspace_mount(tmp_path, worker):
+    """Exercise fusepy's real create/open callbacks and their file flags."""
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.execution import ExecutionConnection
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    workspace = backend.workdir
+    assert workspace is not None
+    runtime = backend.bind()
+    bridge = ExecutionConnection(runtime)
+    server, _, _ = _make_session_server(tmp_path)
+    fs = WorkspaceFSClient(runtime, str(workspace), bridge=bridge if worker else None)
+    server.session.execution_bridge = bridge
+    server.workspace_fs = fs
+    base = await server.start()
+    view = tmp_path / "mnt"
+    mount = WorkspaceFuseMount(
+        remote_root=str(workspace),
+        mountpoint=str(view),
+        url=f"{base}/workspace-fs",
+        secret="box-secret",
+    )
+    server.fuse_mount = mount
+
+    def exercise():
+        with (view / "lock").open("xb"), pytest.raises(FileExistsError):
+            (workspace / "lock").open("xb").close()
+        assert not (view / "output").exists()
+        (workspace / "output").write_bytes(b"job result")
+        with pytest.raises(FileExistsError):
+            (view / "output").open("xb").close()
+        assert (workspace / "output").read_bytes() == b"job result"
+        with (view / "output").open("ab", buffering=0) as log:
+            with (workspace / "output").open("ab") as other:
+                other.write(b" 1")
+            log.write(b" 2")
+        assert (workspace / "output").read_bytes() == b"job result 1 2"
+        os.utime(view / "output", (1_700_000_000, 1_710_000_000))
+        assert (workspace / "output").stat().st_mtime == 1_710_000_000
+
+        data = workspace / "data"
+        data.write_bytes(b"abcd")
+        data.chmod(0o755)
+        with (
+            (view / "data").open("r+b", buffering=0) as a,
+            (view / "data").open("r+b", buffering=0) as b,
+        ):
+            os.pwrite(a.fileno(), b"X", 0)
+            os.pwrite(b.fileno(), b"Y", 3)
+            os.fchmod(a.fileno(), 0o644)
+            os.fsync(a.fileno())
+            os.fsync(b.fileno())
+            assert data.read_bytes() == b"XbcY"
+            assert data.stat().st_mode & 0o777 == 0o644
+            assert a.read() == b"XbcY"
+            data.write_bytes(b"1234")
+            mount.invalidate_cache()
+            os.pwrite(a.fileno(), b"Z", 1)
+            assert data.read_bytes() == b"1Z34"
+            (workspace / "new").write_bytes(b"new!")
+            (workspace / "new").replace(data)
+            if worker:
+                os.pwrite(b.fileno(), b"K", 2)
+                assert os.pread(a.fileno(), 4, 0) == b"1ZK4"
+            else:
+                with pytest.raises(OSError) as stale:
+                    os.pwrite(b.fileno(), b"K", 2)
+                assert stale.value.errno == errno.ESTALE
+        assert data.read_bytes() == b"new!"
+
+        protected = workspace / "protected"
+        (view / "protected").mkdir(mode=0o700)
+        assert protected.stat().st_mode & 0o777 == 0o700
+        (protected / "file").touch()
+        protected.chmod(0o555)
+        try:
+            if not os.access(protected, os.W_OK):
+                with pytest.raises(PermissionError):
+                    (view / "protected" / "file").unlink()
+        finally:
+            protected.chmod(0o755)
+
+    try:
+        await mount.mount()
+        await asyncio.to_thread(exercise)
+        assert bool(fs.worker_calls) == worker
+        assert not bridge.receipts
+    finally:
+        await mount.unmount()
+        await server.stop()
+        await fs.close_reader()
+        await bridge.aclose()
+        await backend.stop()
 
 
 async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
@@ -706,10 +868,14 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
     )
     from verifiers.v1.runtimes.execution import ExecutionConnection
 
+    # The check worker needs only sh, not Python or an installed Stirrup runtime.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sh").symlink_to("/bin/sh")
     ws_backend = SubprocessBackend(SubprocessConfig())
     await ws_backend.start()
     server, _sock, _handle = _make_session_server(tmp_path)
-    bridge = ExecutionConnection(ws_backend.bind())
+    bridge = ExecutionConnection(ws_backend.bind(env={"PATH": str(bin_dir)}))
     harness = StirrupHarness(StirrupHarnessConfig())
     await harness.setup_execution(ws_backend.bind(), bridge)
     server.session.execution_bridge = bridge
@@ -756,20 +922,31 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
         provider_cls = ns["RuntimeCodeExecToolProvider"]
         post_json = ns["_vf_post_json"]
 
-        ws_dir = tmp_path / "workspace"
-        ws_dir.mkdir()
         provider = provider_cls(
-            str(ws_dir),
             exec_url=f"{url}/execution",
             exec_secret="box-secret",
         )
-        provider._temp_dir = ws_dir
+        provider._temp_dir = tmp_path / "harness"
+        provider._temp_dir.mkdir()
+        (provider._temp_dir / "local-only").touch()
+        assert ws_backend.workdir is not None
+        output = ws_backend.workdir / "output.txt"
+        output.write_text("workspace result")
+        (ws_backend.workdir / "link").symlink_to(output.name)
 
+        assert await provider.file_exists("output.txt") is True
+        assert await provider.file_exists(str(output)) is True
+        assert await provider.file_exists("link") is True
+        assert await provider.file_exists(".") is False
+        assert await provider.file_exists("local-only") is False
+        assert await provider.file_exists("output.\x00txt") is False
+        assert await provider.file_exists("output.txt\nmissing") is False
         assert await provider.file_exists(str(target)) is True
         assert await provider.file_exists(str(tab_target)) is True
         assert await provider.file_exists(str(tmp_path / "leading\ttabs")) is False
         assert await provider.file_exists(str(missing)) is False
         first_pid = provider._check_pid
+        assert list(bridge.workers) == [first_pid]
 
         # Inject a stale unread output line into the worker stream: nonce framing must skip it.
         await asyncio.to_thread(
@@ -799,6 +976,8 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
         )
         assert await provider.file_exists(str(target)) is True
         assert provider._check_pid != first_pid
+        output.unlink()
+        assert await provider.file_exists("output.txt") is False
         await provider._close_check_worker()
     finally:
         await bridge.aclose()

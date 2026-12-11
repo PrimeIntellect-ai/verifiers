@@ -9,11 +9,12 @@ from verifiers.v1.harnesses.utils.launch import (
     compaction_args,
     launch_chat_program,
 )
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
-# Frames the model as a coding agent and names its local tools (a pure-text chat loop gets no
+# Frames the model as a coding agent and names its tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when enabled.
 BASH_SYSTEM_PROMPT = (
     "You are a coding agent. You have access to a bash tool for running shell commands."
@@ -26,7 +27,7 @@ EDIT_SYSTEM_PROMPT = (
 class BashHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     edit: bool = True
-    """Offer the local `edit` tool (single-occurrence string replacement in a file) alongside
+    """Offer the workspace `edit` tool (single-occurrence string replacement in a file) alongside
     `bash`. On by default; set `--env.agent.harness.edit false` for a bash-only agent."""
 
     compaction: CompactionConfig | None = CompactionConfig()
@@ -41,9 +42,15 @@ class BashHarness(Harness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
     SUPPORTS_TOOL_INTERCEPTION = True
 
-    @property
-    def needs_workspace_fs(self) -> bool:
-        return bool(self.config.edit)
+    async def remote_tools(
+        self, runtime: Runtime, data: TaskData
+    ) -> WorkspaceShellTools:
+        tools = WorkspaceShellTools(
+            runtime, "bash", tuple(self.config.disabled_tools or ())
+        )
+        if self.config.edit:
+            tools.native_tools |= {"edit"}
+        return tools
 
     async def setup(self, runtime: Runtime) -> None:
         await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)

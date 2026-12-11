@@ -112,7 +112,14 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     ]
 
 
-async def test_run_chat_loop_refuses_ungated_local_edit(tmp_path):
+@pytest.mark.parametrize(
+    "url,error",
+    [
+        ("", "tool call has no gate"),
+        ("https://gate.test/tool", "allowed local execution"),
+    ],
+)
+async def test_run_chat_loop_refuses_local_edit(tmp_path, url, error):
     target = tmp_path / "note.txt"
     target.write_text("before")
     call = SimpleNamespace(
@@ -138,7 +145,13 @@ async def test_run_chat_loop_refuses_ungated_local_edit(tmp_path):
         async def complete(self, messages):
             return completion, messages
 
-    args = SimpleNamespace(tool_interception_url="", api_key="k", edit=True)
-    with pytest.raises(RuntimeError, match="tool call has no gate"):
-        await run_chat_loop(args, FakeCompactor(), [], {}, {}, None)
+    args = SimpleNamespace(tool_interception_url=url, api_key="k", edit=True)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"action": "allow"})
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(RuntimeError, match=error):
+            await run_chat_loop(
+                args, FakeCompactor(), [], {}, {}, client if url else None
+            )
     assert target.read_text() == "before"

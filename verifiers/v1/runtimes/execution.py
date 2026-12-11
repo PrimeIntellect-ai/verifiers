@@ -409,7 +409,7 @@ class ExecutionConnection:
         if first_error is not None:
             raise first_error
 
-    async def handle(self, body: dict) -> dict:
+    async def handle(self, body: dict, *, retain_receipt: bool = True) -> dict:
         if self.closed:
             raise HarnessError("split execution bridge is closed")
         request_id = body.get("request_id")
@@ -418,7 +418,9 @@ class ExecutionConnection:
         operation = body.get("operation")
         if operation == "wait":
             return await self._handle(body, request_id)
-        if operation == "kill":
+        if operation == "kill" or not retain_receipt:
+            # In-process submissions have no HTTP reply to acknowledge or replay,
+            # but still need to drain before a snapshot.
             task = asyncio.create_task(self._handle(body, request_id))
             self._track_mutation(task)
             return await asyncio.shield(task)
@@ -522,6 +524,7 @@ class ExecutionConnection:
         tasks: list[asyncio.Future[Any]] = [
             rec.task for rec in self.receipts.values() if rec.task is not None
         ]
+        tasks.extend(self._active_mutations.difference(tasks))
         for worker in self.workers.values():
             for buf in worker.streams.values():
                 if buf.pump is not None:

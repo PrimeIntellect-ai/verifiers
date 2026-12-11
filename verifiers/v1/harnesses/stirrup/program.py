@@ -63,9 +63,8 @@ class RuntimeCodeExecutionParams(BaseModel):
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
-    def __init__(self, cwd: str, *, exec_url: str = "", exec_secret: str = ""):
+    def __init__(self, *, exec_url: str, exec_secret: str):
         super().__init__()
-        self.workspace = Path(cwd)
         self.exec_url = exec_url
         self.exec_secret = exec_secret
         self._check_lock = asyncio.Lock()
@@ -74,16 +73,19 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         self._check_seq = 0
 
     async def __aenter__(self):
-        # The pinned local backend only exposes temporary directories and its
-        # default parameter schema forbids absolute paths. Verifiers owns
-        # sandbox isolation, so expose an unrestricted schema for this workspace.
-        self._temp_dir = self.workspace
+        # Stirrup uploads skills to the provider on entry. Keep that copy in
+        # its own scratch directory, separate from the discovery source.
+        await super().__aenter__()
+        # Don't advertise the local backend's uv instructions or path limits
+        # for commands that actually run in the task's workspace.
         tool = self.get_code_exec_tool()
         return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        self._temp_dir = None
-        await self._close_check_worker()
+        try:
+            await self._close_check_worker()
+        finally:
+            await super().__aexit__(exc_type, exc_val, exc_tb)
 
     async def _close_check_worker(self) -> None:
         if not self._check_opened or not self.exec_url:
@@ -141,7 +143,7 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                 out.extend(part)
             return bytes(out)
 
-        if "\n" in path_str or "\r" in path_str:
+        if "\n" in path_str or "\r" in path_str or "\x00" in path_str:
             return False
         if not self._check_opened:
             _vf_post_json(  # noqa: F821
@@ -225,29 +227,12 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
             raise RuntimeError("ExecutionEnvironment not started.")
-        target = Path(path)
-        if not target.is_absolute():
-            target = self._temp_dir / target
-        try:
-            resolved = target.resolve()
-            in_workspace = resolved.is_relative_to(self._temp_dir.resolve())
-        except OSError:
-            in_workspace = False
-        if in_workspace:
-            return resolved.exists() and resolved.is_file()
-        # Files outside the mounted workspace (e.g. `/tmp/verdict.json` in an
-        # agentic judge) live in the worker sandbox; verify existence through one
-        # persistent `vf_stirrup_check` worker on `/execution` (without going through
-        # the sampled `/tool` gate) while keeping local `read_file_bytes` /
-        # `write_file_bytes` confined by `super()._resolve_and_validate_path`.
-        if not self.exec_url:
-            return False
+        # finish.paths belongs to the workspace, including relative paths and
+        # symlinks. The check worker starts in the same cwd as remote code_exec.
         async with self._check_lock:
             for attempt in range(2):
                 try:
-                    return await asyncio.to_thread(
-                        self._query_check_worker_sync, str(target)
-                    )
+                    return await asyncio.to_thread(self._query_check_worker_sync, path)
                 except Exception:  # noqa: BLE001
                     await asyncio.to_thread(self._reset_check_worker_sync)
                     if attempt == 1:
@@ -379,9 +364,8 @@ class Session:
     session/close's separate RPC task would violate their lifetime rules.
     """
 
-    def __init__(self, args, cwd, servers, system_prompt=None):
+    def __init__(self, args, servers, system_prompt=None):
         self.args = args
-        self.cwd = cwd
         self.servers = servers
         self.system_prompt = system_prompt
         self.queue = asyncio.Queue()
@@ -403,7 +387,6 @@ class Session:
             )
             tools = [
                 RuntimeCodeExecToolProvider(
-                    self.cwd,
                     exec_url=args.execution_url,
                     exec_secret=args.api_key,
                 ),
@@ -427,7 +410,7 @@ class Session:
                 max_turns=sys.maxsize,  # Verifiers owns per-run limits.
             )
             async with agent.session(
-                skills_dir=args.skills_dir if Path(args.skills_dir).is_dir() else None,
+                skills_dir=args.skills_dir,
                 cache_on_interrupt=False,
             ) as active_session:
                 # The pinned API requires the parent and its live session state.
@@ -545,7 +528,7 @@ class StirrupACPAgent:
                 "sse_read_timeout": self.args.tool_timeout,
             }
         session_id = uuid4().hex
-        session = Session(self.args, cwd, servers, system_prompt=prompt_text)
+        session = Session(self.args, servers, system_prompt=prompt_text)
         self.sessions[session_id] = session
         try:
             await session.ready
@@ -608,11 +591,11 @@ async def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--context-window-tokens", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, required=True)
-    parser.add_argument("--skills-dir", required=True)
+    parser.add_argument("--skills-dir")
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
     parser.add_argument("--tool-interception-url", required=True)
-    parser.add_argument("--execution-url", default="")
+    parser.add_argument("--execution-url", required=True)
     args = parser.parse_args()
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()
