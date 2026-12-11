@@ -106,7 +106,13 @@ class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
             [
                 "sh",
                 "-c",
-                'while IFS= read -r p; do if [ -f "$p" ]; then printf "1\\n"; else printf "0\\n"; fi; done',
+                (
+                    "tab=$(printf '\\t'); "
+                    'while IFS="$tab" read -r nonce p; do '
+                    'if [ -f "$p" ]; then printf "%s\\t1\\n" "$nonce"; '
+                    'else printf "%s\\t0\\n" "$nonce"; fi; '
+                    "done"
+                ),
             ],
             {},
         )

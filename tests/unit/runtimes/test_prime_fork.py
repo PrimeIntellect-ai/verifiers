@@ -304,3 +304,99 @@ def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
         assert downloads.count("/tmp/missing") == 1
 
     asyncio.run(scenario())
+
+
+def test_prime_process_tracks_and_restores_replay_cursor_sequence(monkeypatch):
+    from prime_sandboxes import process as proc_mod
+    from prime_sandboxes import sandbox as sb_mod
+
+    connect_calls: list[tuple[str, int]] = []
+
+    class FakeCursor:
+        def __init__(self, seq: int = 0) -> None:
+            self.sequence = seq
+
+    class FakeStream:
+        def __init__(self, gen_factory) -> None:
+            self._queue: asyncio.Queue = asyncio.Queue()
+            self._gen = gen_factory()
+
+        def __aiter__(self):
+            return self._gen
+
+    class FakeSDKProcess:
+        def __init__(self, session_uuid: str, chunks: list[tuple[int, bytes]]) -> None:
+            self.session_uuid = session_uuid
+            self._cursor = FakeCursor(0)
+            self._chunks = chunks
+            self._detaching = False
+            self._pump_task = None
+            self._release_transport = None
+            self._done = asyncio.Event()
+
+            async def _iter_stdout():
+                for seq, data in self._chunks:
+                    self._cursor.sequence = seq
+                    yield data
+                await self._done.wait()
+
+            async def _iter_stderr():
+                await self._done.wait()
+                if False:
+                    yield b""
+
+            self.stdout = FakeStream(_iter_stdout)
+            self.stderr = FakeStream(_iter_stderr)
+
+        async def wait(self) -> int:
+            await self._done.wait()
+            return 0
+
+        async def detach(self) -> None:
+            self._done.set()
+
+    class AttachClient:
+        async def attach_process(self, sandbox_id: str, session_uuid: str):
+            sb_mod.build_command_session_connect_request(
+                session_uuid=session_uuid, after_sequence=0
+            )
+            reattached = FakeSDKProcess(session_uuid, [(5, b"after-restore\n")])
+            proc_mod.AsyncSandboxProcess.__init__(reattached)
+            assert reattached._cursor.sequence == 4
+            return reattached
+
+    def fake_build_connect(session_uuid: str, after_sequence: int = 0):
+        connect_calls.append((session_uuid, after_sequence))
+        return (session_uuid, after_sequence)
+
+    async def scenario():
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        monkeypatch.setattr(
+            sb_mod, "build_command_session_connect_request", fake_build_connect
+        )
+        monkeypatch.setattr(
+            proc_mod.AsyncSandboxProcess, "__init__", lambda self, *a, **kw: None
+        )
+
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = AttachClient()
+        backend.info.id = "sb1"
+
+        initial = FakeSDKProcess("sess-42", [(1, b"a"), (4, b"b")])
+        proc = prime.PrimeProcess(initial, backend)
+        out_iter = proc.stdout.__aiter__()
+        assert await out_iter.__anext__() == b"a"
+        assert await out_iter.__anext__() == b"b"
+        assert proc._after_sequence == 4
+
+        assert await proc.detach() is True
+        assert proc._after_sequence == 4
+
+        await proc.reattach()
+        assert connect_calls == [("sess-42", 4)]
+        out_iter2 = proc.stdout.__aiter__()
+        assert await out_iter2.__anext__() == b"after-restore\n"
+        assert proc._after_sequence == 5
+        await proc.detach()
+
+    asyncio.run(scenario())

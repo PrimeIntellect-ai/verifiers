@@ -291,10 +291,24 @@ async def _stream_execution_response(
     # Flush an initial zero-length ready frame (seq=1<<63) so intermediate proxies
     # emit response headers immediately before the worker writes its first byte.
     await response.write((1 << 63).to_bytes(8, "big") + (0).to_bytes(4, "big"))
+    stream_gen = session.execution_bridge.iter_stream(
+        process_id, stream_name, after_seq=after_seq
+    ).__aiter__()
+    next_item: asyncio.Task[tuple[int, bytes]] | None = None
     try:
-        async for seq, chunk in session.execution_bridge.iter_stream(
-            process_id, stream_name, after_seq=after_seq
-        ):
+        while True:
+            next_item = asyncio.create_task(stream_gen.__anext__())
+            while not next_item.done():
+                await asyncio.wait({next_item}, timeout=0.25)
+                if request.transport is None or request.transport.is_closing():
+                    next_item.cancel()
+                    with contextlib.suppress(BaseException):
+                        await next_item
+                    return response
+            try:
+                seq, chunk = next_item.result()
+            except StopAsyncIteration:
+                break
             await session.flowing.wait()
             header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
             await response.write(header + chunk)
@@ -316,6 +330,13 @@ async def _stream_execution_response(
             await response.write_eof()
     except ConnectionResetError:
         pass
+    finally:
+        if next_item is not None and not next_item.done():
+            next_item.cancel()
+            with contextlib.suppress(BaseException):
+                await next_item
+        with contextlib.suppress(BaseException):
+            await stream_gen.aclose()
     return response
 
 

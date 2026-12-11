@@ -88,7 +88,10 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     async def _close_check_worker(self) -> None:
         if not self._check_opened or not self.exec_url:
             return
+        old_pid = self._check_pid
         self._check_opened = False
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_seq = 0
         with suppress(Exception):
             await asyncio.to_thread(
                 _vf_post_json,  # noqa: F821 - injected shared client
@@ -96,12 +99,32 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                 self.exec_secret,
                 {
                     "operation": "kill",
-                    "process_id": self._check_pid,
+                    "process_id": old_pid,
                     "request_id": uuid4().hex,
                 },
                 retries=1,
                 timeout=10,
             )
+
+    def _reset_check_worker_sync(self) -> None:
+        old_pid = self._check_pid
+        was_opened = self._check_opened
+        self._check_opened = False
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_seq = 0
+        if was_opened and self.exec_url:
+            with suppress(Exception):
+                _vf_post_json(  # noqa: F821
+                    self.exec_url,
+                    self.exec_secret,
+                    {
+                        "operation": "kill",
+                        "process_id": old_pid,
+                        "request_id": uuid4().hex,
+                    },
+                    retries=1,
+                    timeout=5,
+                )
 
     def _query_check_worker_sync(self, path_str: str) -> bool:
         import base64
@@ -109,6 +132,17 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         import struct
         import urllib.parse
 
+        def _read_exact_stream(resp, n: int) -> bytes | None:
+            out = bytearray()
+            while len(out) < n:
+                part = resp.read1(n - len(out))
+                if not part:
+                    return None
+                out.extend(part)
+            return bytes(out)
+
+        if "\n" in path_str or "\r" in path_str:
+            return False
         if not self._check_opened:
             _vf_post_json(  # noqa: F821
                 self.exec_url,
@@ -123,6 +157,8 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                 timeout=30,
             )
             self._check_opened = True
+            self._check_seq = 0
+        nonce = uuid4().hex
         _vf_post_json(  # noqa: F821
             self.exec_url,
             self.exec_secret,
@@ -130,7 +166,7 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                 "operation": "write",
                 "process_id": self._check_pid,
                 "request_id": uuid4().hex,
-                "data": base64.b64encode((path_str + "\n").encode()).decode(),
+                "data": base64.b64encode(f"{nonce}\t{path_str}\n".encode()).decode(),
             },
             retries=2,
             timeout=30,
@@ -151,6 +187,7 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         )
         conn = cls(parts.hostname, parts.port, timeout=30)
         buf = bytearray()
+        prefix = f"{nonce}\t".encode()
         try:
             conn.request(
                 "GET",
@@ -159,24 +196,31 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
             )
             resp = conn.getresponse()
             if resp.status != 200:
-                return False
-            while b"\n" not in buf:
-                hdr = resp.read(12)
-                if len(hdr) < 12:
-                    return False
+                raise RuntimeError(
+                    f"vf_stirrup_check stream returned HTTP {resp.status}"
+                )
+            while True:
+                while b"\n" in buf:
+                    idx = buf.index(b"\n")
+                    line = bytes(buf[:idx]).rstrip(b"\r")
+                    del buf[: idx + 1]
+                    if line.startswith(prefix):
+                        return line[len(prefix) :].strip() == b"1"
+                hdr = _read_exact_stream(resp, 12)
+                if hdr is None:
+                    raise EOFError("vf_stirrup_check stream ended before reply")
                 seq, size = struct.unpack("!QI", hdr)
                 if (seq == 0 and size == 0) or seq == (1 << 64) - 1:
-                    return False
+                    raise EOFError("vf_stirrup_check worker exited")
                 if size == 0:
                     continue
-                chunk = resp.read(size)
-                if len(chunk) < size:
-                    return False
+                chunk = _read_exact_stream(resp, size)
+                if chunk is None:
+                    raise EOFError("vf_stirrup_check frame truncated")
                 self._check_seq = seq
                 buf.extend(chunk)
         finally:
             conn.close()
-        return buf.splitlines()[0].strip() == b"1"
 
     async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
@@ -199,13 +243,16 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         if not self.exec_url:
             return False
         async with self._check_lock:
-            try:
-                return await asyncio.to_thread(
-                    self._query_check_worker_sync, str(target)
-                )
-            except Exception:  # noqa: BLE001
-                self._check_opened = False
-                return False
+            for attempt in range(2):
+                try:
+                    return await asyncio.to_thread(
+                        self._query_check_worker_sync, str(target)
+                    )
+                except Exception:  # noqa: BLE001
+                    await asyncio.to_thread(self._reset_check_worker_sync)
+                    if attempt == 1:
+                        return False
+        return False
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(

@@ -615,3 +615,163 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
     finally:
         await ws_backend.stop()
         await h_backend.stop()
+
+
+async def test_gateway_client_retries_401_until_reconfigured() -> None:
+    from aiohttp import web
+
+    from verifiers.v1.interception.harness_session import GatewayClient
+    from verifiers.v1.interception.server import SERVER_HEADER
+
+    current_token = "new-token"
+    seen_tokens: list[str] = []
+
+    async def handle_turn(request: web.Request) -> web.Response:
+        auth = request.headers.get("Authorization", "")
+        seen_tokens.append(auth)
+        if auth != f"Bearer {current_token}":
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers={SERVER_HEADER: "1"},
+            )
+        return web.json_response(
+            {"ok": True},
+            status=200,
+            headers={SERVER_HEADER: "1"},
+        )
+
+    app = web.Application()
+    app.router.add_post("/gateway/turn", handle_turn)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    gw = GatewayClient(
+        f"http://127.0.0.1:{port}",
+        "stale-token",
+        retry_seconds=5.0,
+        backoff_initial=2.0,
+    )
+    try:
+        call_task = asyncio.create_task(gw.post_json("/gateway/turn", {"x": 1}))
+        while not seen_tokens:
+            await asyncio.sleep(0.01)
+        await gw.configure(gateway_token=current_token, abort_inflight=True)
+        status, body = await call_task
+        assert status == 200
+        assert body == {"ok": True}
+        assert seen_tokens == ["Bearer stale-token", f"Bearer {current_token}"]
+    finally:
+        await gw.close()
+        await runner.cleanup()
+
+
+async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
+    tmp_path: Path,
+) -> None:
+    from verifiers.v1.harnesses.stirrup.harness import (
+        StirrupHarness,
+        StirrupHarnessConfig,
+    )
+    from verifiers.v1.runtimes.backends.subprocess import (
+        SubprocessBackend,
+        SubprocessConfig,
+    )
+    from verifiers.v1.runtimes.execution import ExecutionConnection
+
+    ws_backend = SubprocessBackend(SubprocessConfig())
+    await ws_backend.start()
+    server, _sock, _handle = _make_session_server(tmp_path)
+    bridge = ExecutionConnection(ws_backend.bind())
+    harness = StirrupHarness(StirrupHarnessConfig())
+    await harness.setup_execution(ws_backend.bind(), bridge)
+    server.session.execution_bridge = bridge
+    url = await server.start()
+    try:
+        target = tmp_path / "verdict.json"
+        target.write_text('{"verdicts": []}\n')
+        missing = tmp_path / "missing.json"
+
+        # Compile and load `RuntimeCodeExecToolProvider` from the rendered Stirrup program
+        # without requiring Stirrup's external runtime dependencies in the host venv.
+        import ast
+        import base64
+        from contextlib import suppress
+        from uuid import uuid4
+
+        src = harness._source()
+        tree = ast.parse(src)
+        keep_nodes = [
+            node
+            for node in tree.body
+            if (isinstance(node, ast.FunctionDef) and node.name == "_vf_post_json")
+            or (
+                isinstance(node, ast.ClassDef)
+                and node.name == "RuntimeCodeExecToolProvider"
+            )
+        ]
+
+        class _FakeLocalProvider:
+            def __init__(self) -> None:
+                self._temp_dir: Path | None = None
+
+        ns: dict = {
+            "LocalCodeExecToolProvider": _FakeLocalProvider,
+            "Path": Path,
+            "asyncio": asyncio,
+            "suppress": suppress,
+            "uuid4": uuid4,
+        }
+        mod = ast.Module(body=keep_nodes, type_ignores=[])
+        exec(compile(mod, "<stirrup-program>", "exec"), ns)  # noqa: S102
+        provider_cls = ns["RuntimeCodeExecToolProvider"]
+        post_json = ns["_vf_post_json"]
+
+        ws_dir = tmp_path / "workspace"
+        ws_dir.mkdir()
+        provider = provider_cls(
+            str(ws_dir),
+            exec_url=f"{url}/execution",
+            exec_secret="box-secret",
+        )
+        provider._temp_dir = ws_dir
+
+        assert await provider.file_exists(str(target)) is True
+        assert await provider.file_exists(str(missing)) is False
+        first_pid = provider._check_pid
+
+        # Inject a stale unread output line into the worker stream: nonce framing must skip it.
+        await asyncio.to_thread(
+            post_json,
+            f"{url}/execution",
+            "box-secret",
+            {
+                "operation": "write",
+                "process_id": first_pid,
+                "request_id": uuid4().hex,
+                "data": base64.b64encode(f"stale-nonce\t{target}\n".encode()).decode(),
+            },
+        )
+        assert await provider.file_exists(str(missing)) is False
+        assert await provider.file_exists(str(target)) is True
+
+        # Kill the worker out-of-band: `file_exists` must rotate `_check_pid` and recover cleanly.
+        await asyncio.to_thread(
+            post_json,
+            f"{url}/execution",
+            "box-secret",
+            {
+                "operation": "kill",
+                "process_id": first_pid,
+                "request_id": uuid4().hex,
+            },
+        )
+        assert await provider.file_exists(str(target)) is True
+        assert provider._check_pid != first_pid
+        await provider._close_check_worker()
+    finally:
+        await bridge.aclose()
+        await server.stop()
+        await ws_backend.stop()

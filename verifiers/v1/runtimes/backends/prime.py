@@ -193,6 +193,15 @@ _ATTACH_LOCK: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
 )
 
 
+def _process_sequence(proc: Any, default: int = 0) -> int:
+    cursor = getattr(proc, "_cursor", None)
+    seq = getattr(cursor, "sequence", None)
+    if isinstance(seq, int):
+        return seq
+    legacy = getattr(proc, "_output_sequence", None)
+    return legacy if isinstance(legacy, int) else default
+
+
 async def _attach_process_at(
     client: Any,
     sandbox_id: str,
@@ -227,7 +236,11 @@ async def _attach_process_at(
         def patched_init(self, *args, **kwargs):
             orig_init(self, *args, **kwargs)
             if self.session_uuid == target_session:
-                self._output_sequence = target_seq
+                cursor = getattr(self, "_cursor", None)
+                if cursor is not None and hasattr(cursor, "sequence"):
+                    cursor.sequence = target_seq
+                else:
+                    self._output_sequence = target_seq
 
         sb_mod.build_command_session_connect_request = patched_build
         proc_mod.AsyncSandboxProcess.__init__ = patched_init
@@ -306,7 +319,7 @@ class PrimeProcess(RuntimeProcess):
                 async for chunk in stream:
                     if self._detached or self._closed:
                         return
-                    seq = getattr(proc, "_output_sequence", self._after_sequence)
+                    seq = _process_sequence(proc, self._after_sequence)
                     self._after_sequence = max(self._after_sequence, seq)
                     target.put_nowait(chunk)
             except asyncio.CancelledError:
@@ -394,7 +407,7 @@ class PrimeProcess(RuntimeProcess):
                     item = src.get_nowait()
                     if isinstance(item, bytes):
                         dst.put_nowait(item)
-            seq = getattr(proc, "_output_sequence", self._after_sequence)
+            seq = _process_sequence(proc, self._after_sequence)
             self._after_sequence = max(self._after_sequence, seq)
         return True
 

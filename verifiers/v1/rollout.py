@@ -1047,21 +1047,14 @@ class Rollout:
                                     allowed_tool_roots=skill_roots
                                 )
 
-                # Adapter and session configuration are trusted setup. They run while
-                # policy is applying, and no harness process starts until all succeed.
-                try:
-                    async with asyncio.TaskGroup() as group:
-                        group.create_task(
-                            self.deployment.prepare_execution(
-                                framework_routes,
-                                state_route=f"{upstream}/state",
-                                control_routes=control_routes,
-                            )
-                        )
-                        group.create_task(open_session())
-                except ExceptionGroup as failed:
-                    raise failed.exceptions[0]
-                if restored and self._remote_session is not None:
+                # Adapter and session configuration are trusted setup. When restoring a
+                # memory snapshot, reconfigure and resume the in-VM `HarnessSessionServer`
+                # once egress routes (`prepare_execution`) are open and concurrently with
+                # `open_session()`, so an in-flight model call resumed from the snapshot
+                # never hits the host gateway with the stale pre-snapshot token (401).
+                async def reconnect_remote_session() -> None:
+                    if not restored or self._remote_session is None:
+                        return
                     async with boundary(
                         RelayError, "reconnecting the harness session server"
                     ):
@@ -1082,6 +1075,21 @@ class Rollout:
                         if self.deployment.tool_vms:
                             # The snapshot held `/tool-vm/*` (`_capture`).
                             await self._remote_session.release_tools()
+
+                async def prepare_and_reconnect() -> None:
+                    await self.deployment.prepare_execution(
+                        framework_routes,
+                        state_route=f"{upstream}/state",
+                        control_routes=control_routes,
+                    )
+                    await reconnect_remote_session()
+
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(prepare_and_reconnect())
+                        group.create_task(open_session())
+                except ExceptionGroup as failed:
+                    raise failed.exceptions[0]
                 self.trace.agent.runtime = runtime.info.model_copy()
                 if self._borrowed_runtime is not None:
                     self.trace.agent.runtime.borrowed = True

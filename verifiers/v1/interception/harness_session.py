@@ -173,6 +173,12 @@ class GatewayClient:
                     from_server = resp.headers.get(SERVER_HEADER) == "1"
                     if not from_server and resp.status_code in EDGE_STATUSES:
                         return resp.status_code, {}, False
+                    # When a VM resumes from a memory snapshot before `control_configure`
+                    # rotates `gateway_token`, an unquiesced or reconnecting request can
+                    # reach the replacement host gateway with the previous token (401);
+                    # retry until `configure()` supplies the new token or budget expires.
+                    if resp.status_code == 401:
+                        return resp.status_code, {}, False
                     ct = resp.headers.get("content-type", "")
                     if "application/x-ndjson" in ct:
                         async for line in resp.aiter_lines():
