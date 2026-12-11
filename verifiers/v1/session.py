@@ -1312,10 +1312,13 @@ class RolloutSession:
         the nested tool gate."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
+        # Compaction leaves a completed summary on its own branch. Only turns
+        # with tool calls can issue a gate request, even when replaying a trace.
         leaves = [
             (leaf, message)
             for leaf in graph.leaves(self.trace)
             if isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
+            and message.tool_calls
         ]
         known_codex_thread = bool(
             self.codex_version
@@ -1380,11 +1383,6 @@ class RolloutSession:
                 f"{len(matches)} proposed calls"
             )
         else:
-            if self.codex_version:
-                # A completed summary is an assistant leaf too, but cannot issue a hook.
-                leaves = [
-                    (leaf, message) for leaf, message in leaves if message.tool_calls
-                ]
             if self._legacy_codex_gate and self.open_legacy_execs:
                 leaves = self._legacy_nested_candidates(
                     leaves, codex_thread_id if known_codex_thread else None
