@@ -1168,16 +1168,19 @@ class PrimeBackend(RuntimeBackend):
 
     async def ensure_running(
         self, *, retry_seconds: float = _RESUME_RETRY_SECONDS
-    ) -> None:
+    ) -> bool:
         """Resume this VM if Prime still reports it as PAUSED (e.g. after a failed
-        network pause whose member pause landed asynchronously)."""
+        network pause whose member pause landed asynchronously). Returns whether a
+        resume was performed."""
         if self._client is None or self.info.id is None:
-            return
+            return False
         if (await self._statuses([self]))[0] not in _NOT_PAUSED:
             await self._resume([], None, retry_seconds=retry_seconds)
             join_lan = getattr(self._client, "_join_lan", None)
             if self.lan is not None and callable(join_lan):
                 await join_lan(self.lan[0], self.info.id, self.lan[1])
+            return True
+        return False
 
     def _stopped_by_snapshot(self, error: Exception) -> bool:
         """Whether a call failed because a memory snapshot had stopped the box: the

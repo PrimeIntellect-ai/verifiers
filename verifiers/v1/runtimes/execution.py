@@ -386,7 +386,13 @@ class ExecutionConnection:
         """Reattach every detached worker stream after a VM pause/resume or restore."""
         if not self.workers:
             return
-        workers = list(self.workers.values())
+        workers = [
+            worker
+            for worker in self.workers.values()
+            if getattr(worker.process, "_detached", True)
+        ]
+        if not workers:
+            return
         results = await asyncio.gather(
             *(worker.process.reattach() for worker in workers),
             return_exceptions=True,
@@ -488,11 +494,7 @@ class ExecutionConnection:
         if operation in {"wait", "kill"}:
             if operation == "kill":
                 await worker.process.kill()
-            code = await worker.process.wait()
-            if operation == "kill" or body.get("release"):
-                self.workers.pop(process_id, None)
-                await self._stop_worker_pumps(worker)
-            return {"exit_code": code}
+            return {"exit_code": await worker.process.wait()}
         raise HarnessError(f"unknown split execution operation {operation!r}")
 
     async def start_background(

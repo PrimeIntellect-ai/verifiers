@@ -384,7 +384,7 @@ def copy_output(stream, output):
             # before reconnecting so a rapid drop doesn't spin.
             conn = _vf_make_conn(_exec_parts, timeout=3600)
             opened = time.monotonic()
-            progressed = False
+            acked = False
             try:
                 query = urllib.parse.urlencode(
                     {"process_id": process_id, "stream": stream, "after_seq": cursor}
@@ -412,17 +412,19 @@ def copy_output(stream, output):
                         detail = (err or b"stream error").decode("utf-8", errors="replace")
                         raise RuntimeError(f"execution stream error: {detail}")
                     if size == 0:
+                        acked = True
                         continue
                     data = _read_exact(response, size)
                     if data is None:
                         raise OSError("execution stream truncated mid-frame")
                     retries = 0
-                    progressed = True
                     cursor = seq
                     _deliver_output(stream, output, pending, data)
             except (OSError, http.client.HTTPException):
-                if progressed and time.monotonic() - opened >= 2.0:
-                    retries = 0
+                # Checkpoints drop idle `/execution/stream` sockets >2s after the 200
+                # ready frame: reconnect quickly without resetting prior quick-drop
+                # counts, while still capping rapid broken-stream drops at 60.
+                if acked and time.monotonic() - opened >= 2.0:
                     time.sleep(0.1)
                     continue
                 retries += 1

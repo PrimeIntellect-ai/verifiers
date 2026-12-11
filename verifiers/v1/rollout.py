@@ -1142,9 +1142,9 @@ class Rollout:
                             self._agent_runtime.backend, "ensure_running", None
                         )
                         if callable(ensure):
-                            ensured = True
                             with contextlib.suppress(Exception):
-                                await ensure(retry_seconds=120.0)
+                                if await ensure(retry_seconds=120.0):
+                                    ensured = True
                     await run_shielded(asyncio.sleep(resume_backoffs[attempt]))
         if resume_error is not None and not self._closed:
             abort_error = SandboxError(

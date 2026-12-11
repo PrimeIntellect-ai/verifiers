@@ -69,7 +69,9 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         self.exec_url = exec_url
         self.exec_secret = exec_secret
         self._check_lock = asyncio.Lock()
-        self._check_pid: str | None = None
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_opened = False
+        self._check_seq = 0
 
     async def __aenter__(self):
         # The pinned local backend only exposes temporary directories and its
@@ -84,9 +86,9 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         await self._close_check_worker()
 
     async def _close_check_worker(self) -> None:
-        pid, self._check_pid = self._check_pid, None
-        if not pid or not self.exec_url:
+        if not self._check_opened or not self.exec_url:
             return
+        self._check_opened = False
         with suppress(Exception):
             await asyncio.to_thread(
                 _vf_post_json,  # noqa: F821 - injected shared client
@@ -94,12 +96,87 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                 self.exec_secret,
                 {
                     "operation": "kill",
-                    "process_id": pid,
+                    "process_id": self._check_pid,
                     "request_id": uuid4().hex,
                 },
                 retries=1,
                 timeout=10,
             )
+
+    def _query_check_worker_sync(self, path_str: str) -> bool:
+        import base64
+        import http.client
+        import struct
+        import urllib.parse
+
+        if not self._check_opened:
+            _vf_post_json(  # noqa: F821
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "open",
+                    "process_id": self._check_pid,
+                    "request_id": uuid4().hex,
+                    "worker": "vf_stirrup_check",
+                },
+                retries=2,
+                timeout=30,
+            )
+            self._check_opened = True
+        _vf_post_json(  # noqa: F821
+            self.exec_url,
+            self.exec_secret,
+            {
+                "operation": "write",
+                "process_id": self._check_pid,
+                "request_id": uuid4().hex,
+                "data": base64.b64encode((path_str + "\n").encode()).decode(),
+            },
+            retries=2,
+            timeout=30,
+        )
+        parts = urllib.parse.urlsplit(self.exec_url)
+        stream_path = (parts.path or "/execution").rstrip("/") + "/stream"
+        query = urllib.parse.urlencode(
+            {
+                "process_id": self._check_pid,
+                "stream": "stdout",
+                "after_seq": self._check_seq,
+            }
+        )
+        cls = (
+            http.client.HTTPSConnection
+            if parts.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = cls(parts.hostname, parts.port, timeout=30)
+        buf = bytearray()
+        try:
+            conn.request(
+                "GET",
+                f"{stream_path}?{query}",
+                headers={"Authorization": f"Bearer {self.exec_secret}"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return False
+            while b"\n" not in buf:
+                hdr = resp.read(12)
+                if len(hdr) < 12:
+                    return False
+                seq, size = struct.unpack("!QI", hdr)
+                if (seq == 0 and size == 0) or seq == (1 << 64) - 1:
+                    return False
+                if size == 0:
+                    continue
+                chunk = resp.read(size)
+                if len(chunk) < size:
+                    return False
+                self._check_seq = seq
+                buf.extend(chunk)
+        finally:
+            conn.close()
+        return buf.splitlines()[0].strip() == b"1"
 
     async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
@@ -115,68 +192,20 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         if in_workspace:
             return resolved.exists() and resolved.is_file()
         # Files outside the mounted workspace (e.g. `/tmp/verdict.json` in an
-        # agentic judge) live in the worker sandbox; verify existence through the
-        # registered `vf_stirrup_check` worker on `/execution` (without going through
+        # agentic judge) live in the worker sandbox; verify existence through one
+        # persistent `vf_stirrup_check` worker on `/execution` (without going through
         # the sampled `/tool` gate) while keeping local `read_file_bytes` /
         # `write_file_bytes` confined by `super()._resolve_and_validate_path`.
         if not self.exec_url:
             return False
-        import base64
-
-        pid = f"vf-stirrup-check-{uuid4().hex}"
         async with self._check_lock:
-            opened = False
             try:
-                await asyncio.to_thread(
-                    _vf_post_json,  # noqa: F821
-                    self.exec_url,
-                    self.exec_secret,
-                    {
-                        "operation": "open",
-                        "process_id": pid,
-                        "request_id": uuid4().hex,
-                        "worker": "vf_stirrup_check",
-                    },
-                    retries=2,
-                    timeout=30,
+                return await asyncio.to_thread(
+                    self._query_check_worker_sync, str(target)
                 )
-                opened = True
-                await asyncio.to_thread(
-                    _vf_post_json,  # noqa: F821
-                    self.exec_url,
-                    self.exec_secret,
-                    {
-                        "operation": "write",
-                        "process_id": pid,
-                        "request_id": uuid4().hex,
-                        "data": base64.b64encode(
-                            (str(target) + "\n").encode()
-                        ).decode(),
-                    },
-                    retries=2,
-                    timeout=30,
-                )
-                waited = await asyncio.to_thread(
-                    _vf_post_json,  # noqa: F821
-                    self.exec_url,
-                    self.exec_secret,
-                    {
-                        "operation": "wait",
-                        "process_id": pid,
-                        "request_id": uuid4().hex,
-                        "release": True,
-                    },
-                    retries=2,
-                    timeout=30,
-                )
-                opened = False
-                return int(waited.get("exit_code", 1)) == 0
             except Exception:  # noqa: BLE001
+                self._check_opened = False
                 return False
-            finally:
-                if opened:
-                    self._check_pid = pid
-                    await self._close_check_worker()
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(

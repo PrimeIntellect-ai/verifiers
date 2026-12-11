@@ -1107,8 +1107,17 @@ class HarnessSessionServer:
             self._on_workspace_reset()
         await self._rotate_tool_client()
         if session.execution_bridge is not None:
-            with contextlib.suppress(Exception):
-                await session.execution_bridge.reattach()
+            for reattach_delay in (0.1, 0.3, 0.75, 1.5, 3.0, 0.0):
+                try:
+                    await session.execution_bridge.reattach()
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if not reattach_delay:
+                        logger.warning(
+                            "Failed to reattach execution streams on resume: %s", exc
+                        )
+                        break
+                    await asyncio.sleep(reattach_delay)
         if self.fuse_mount is not None:
             await self.fuse_mount.resume()
         session.resume()
