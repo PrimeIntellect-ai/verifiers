@@ -25,7 +25,7 @@ class TerminalBench2Taskset(
     pass
 ```
 
-`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
+`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. `prime_taskset` downloads a pinned taskset release from the Prime Hub instead (`owner/name@release`), with the `prime-hub` package. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
 
 Export the taskset in your package's `__init__.py` and install the package before running it by taskset ID:
 
