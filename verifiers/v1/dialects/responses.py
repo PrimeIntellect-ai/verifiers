@@ -37,6 +37,7 @@ from verifiers.v1.types import (
     FinishReason,
     ImageUrlContentPart,
     ImageUrlSource,
+    MessageContent,
     Messages,
     Request,
     Response,
@@ -105,6 +106,16 @@ _SAFE_INPUT_TYPES = (
     "compaction_trigger",
 )
 TEXT_TOOL_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
+_NATIVE_CALL_TYPES = (
+    "local_shell_call",
+    "apply_patch_call",
+    "shell_call",
+    "computer_call",
+)
+_TOOL_OUTPUT_TYPES = (
+    *TEXT_TOOL_OUTPUT_TYPES,
+    *(f"{kind}_output" for kind in _NATIVE_CALL_TYPES),
+)
 BLANK_PNG = (
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
     "AAAADUlEQVR42mNk+M/wHwAF/gL+Xw4AAAAASUVORK5CYII="
@@ -156,6 +167,130 @@ def parse_content(content) -> str | list[ContentPart]:
                 )
             )
     return parts
+
+
+def _encode_content(content: MessageContent) -> str | list[dict]:
+    if isinstance(content, str):
+        return content
+    return [
+        {"type": "input_text", "text": part.text}
+        if isinstance(part, TextContentPart)
+        else {"type": "input_image", "image_url": part.image_url.url}
+        for part in content
+    ]
+
+
+def _rewrite_content(
+    raw: str | list[dict] | None, old: MessageContent, new: MessageContent
+) -> str | list[dict]:
+    """Patch visible parts in place in the wire layout, retaining native attachments."""
+    if not isinstance(raw, list) or not isinstance(old, list):
+        return _encode_content(new)
+    if (
+        isinstance(new, list)
+        and len(old) == len(new)
+        and all(type(a) is type(b) for a, b in zip(old, new))
+    ):
+        updated = raw.copy()
+        positions = (
+            i
+            for i, part in enumerate(raw)
+            if part.get("type") in ("input_text", "output_text", "input_image")
+        )
+        for pos, before, after in zip(positions, old, new, strict=True):
+            if before == after:
+                continue
+            original = raw[pos]
+            if isinstance(after, TextContentPart):
+                updated[pos] = {**original, "text": after.text}
+            elif original.get("file_id"):
+                raise ValueError(
+                    "cannot change a file-backed image through an image URL"
+                )
+            else:
+                updated[pos] = {**original, "image_url": after.image_url.url}
+        return updated
+    if raw != _encode_content(old):
+        raise ValueError(
+            "cannot change the layout of content with native Responses fields"
+        )
+    return _encode_content(new)
+
+
+def _tool_result(item: dict) -> ToolMessage:
+    kind = item["type"]
+    output = item.get("output")
+    name = None
+    content: MessageContent
+    if kind in TEXT_TOOL_OUTPUT_TYPES:
+        content = (
+            parse_content(output)
+            if isinstance(output, (str, list))
+            else json.dumps(output)
+        )
+    else:
+        name = kind.removesuffix("_call_output")
+        # Native shell chunks include exit status and stderr. Keep the full structured
+        # result visible to hooks, including file-backed computer screenshots.
+        if (
+            kind == "computer_call_output"
+            and isinstance(output, dict)
+            and output.get("image_url")
+        ):
+            content = [
+                ImageUrlContentPart(image_url=ImageUrlSource(url=output["image_url"]))
+            ]
+        elif isinstance(output, str):
+            content = output
+        else:
+            content = json.dumps(output) if output is not None else ""
+    return ToolMessage(
+        tool_call_id=item.get("call_id") or item.get("id") or "",
+        name=name,
+        content=content,
+    )
+
+
+def _rewrite_output(
+    item: dict, old: MessageContent, new: MessageContent
+) -> str | list[dict] | dict:
+    kind = item["type"]
+    raw = item.get("output")
+    if kind in TEXT_TOOL_OUTPUT_TYPES:
+        return _rewrite_content(raw, old, new)
+    if kind == "computer_call_output":
+        if (
+            isinstance(raw, dict)
+            and raw.get("image_url")
+            and not raw.get("file_id")
+            and isinstance(new, list)
+            and len(new) == 1
+            and isinstance(new[0], ImageUrlContentPart)
+        ):
+            return {**raw, "image_url": new[0].image_url.url}
+        raise ValueError("a computer result needs one screenshot with an image URL")
+    if not isinstance(new, str):
+        raise TypeError(f"{kind} requires text")
+    if kind != "shell_call_output":
+        return new
+    edited = json.loads(new)
+    if (
+        not isinstance(edited, list)
+        or not isinstance(raw, list)
+        or len(edited) != len(raw)
+    ):
+        raise ValueError("a shell result must keep its output chunks")
+    updated = []
+    for original, replacement in zip(raw, edited):
+        if not isinstance(replacement, dict) or not isinstance(original, dict):
+            raise TypeError("expected a shell output chunk")
+        fields = {key: replacement.get(key) for key in ("stdout", "stderr")}
+        if not all(
+            isinstance(value, str) for value in fields.values()
+        ) or replacement != {**original, **fields}:
+            raise ValueError("only shell stdout and stderr may change")
+        updated.append({**original, **fields})
+    return updated
 
 
 class ResponsesRequestFilter(RequestFilter):
@@ -251,6 +386,16 @@ def fold_assistant(items: list[dict] | None) -> AssistantMessage:
                     name=item.get("name", ""),
                     namespace=item.get("namespace"),
                     arguments=item.get("arguments", item.get("input", "")),
+                )
+            )
+        elif kind in _NATIVE_CALL_TYPES:
+            action = item.get("actions") or item.get("action") or item.get("operation")
+            calls.append(
+                ToolCall(
+                    id=item.get("call_id") or item.get("id") or "",
+                    type="custom",
+                    name=kind.removesuffix("_call"),
+                    arguments=json.dumps(action),
                 )
             )
         else:
@@ -541,19 +686,8 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
                 run = []
             if assistant:
                 run.append(item)
-            elif item.get("type") in TEXT_TOOL_OUTPUT_TYPES:
-                output = item.get("output")
-                content = (
-                    parse_content(output)
-                    if isinstance(output, (str, list))
-                    else json.dumps(output)
-                )
-                prompt.append(
-                    ToolMessage(
-                        tool_call_id=item.get("call_id", ""),
-                        content=content,
-                    )
-                )
+            elif item.get("type") in _TOOL_OUTPUT_TYPES:
+                prompt.append(_tool_result(item))
             elif item.get("role") in ("system", "developer"):
                 prompt.append(SystemMessage(content=parse_content(item.get("content"))))
             else:
@@ -606,20 +740,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         items = body.get("input")
         if isinstance(items, str):
             if original != rewritten:
-                message = rewritten[0]
-                content = (
-                    message.content
-                    if isinstance(message.content, str)
-                    else [
-                        {"type": "input_text", "text": part.text}
-                        if isinstance(part, TextContentPart)
-                        else {
-                            "type": "input_image",
-                            "image_url": part.image_url.url,
-                        }
-                        for part in message.content
-                    ]
-                )
+                content = _encode_content(rewritten[0].content)
                 body["input"] = (
                     content
                     if isinstance(content, str)
@@ -637,23 +758,21 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             if assistant or role in ("system", "developer"):
                 continue
             targets.append(item)
+        # Validate every edit before changing the caller's request.
+        updates = []
         for item, old, new in zip(targets, original, rewritten, strict=True):
             if old == new:
                 continue
-            content = (
-                new.content
-                if isinstance(new.content, str)
-                else [
-                    {"type": "input_text", "text": part.text}
-                    if isinstance(part, TextContentPart)
-                    else {
-                        "type": "input_image",
-                        "image_url": part.image_url.url,
-                    }
-                    for part in new.content
-                ]
-            )
-            item["output" if isinstance(new, ToolMessage) else "content"] = content
+            if isinstance(new, ToolMessage):
+                output = _rewrite_output(item, old.content, new.content)
+                updates.append((item, "output", output))
+            else:
+                content = _rewrite_content(
+                    item.get("content"), old.content, new.content
+                )
+                updates.append((item, "content", content))
+        for item, key, replacement in updates:
+            item[key] = replacement
 
     def rewrite_response(self, raw: dict, text: str) -> None:
         original = next(
