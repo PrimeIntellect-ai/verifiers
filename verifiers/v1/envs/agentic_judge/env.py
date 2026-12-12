@@ -114,6 +114,28 @@ HINT_SECTION = """\
 {hint}"""
 
 
+def judge_record(trace: vf.Trace, *, include_hidden_reasoning: bool = False) -> bytes:
+    """Export the observable attempt before its final grading result is known."""
+    exclude: dict = {"ok": True}
+    if not include_hidden_reasoning:
+        exclude["nodes"] = {"__all__": {"message": HIDDEN_REASONING}}
+        exclude["task"] = {"data": {"prompt": {"__all__": HIDDEN_REASONING}}}
+    return trace.to_json(exclude=exclude)
+
+
+async def clear_judge_files(
+    runtime: vf.Runtime, *paths: str, recursive: bool = False
+) -> None:
+    """Fail setup if a previous verdict or upload could survive this attempt."""
+    result = await runtime.run(
+        ["rm", "-rf" if recursive else "-f", "--", VERDICT_FILE, *paths], env={}
+    )
+    if result.exit_code:
+        raise RuntimeError(
+            f"failed to clear judge files: {(result.stderr or result.stdout).strip()[-500:]}"
+        )
+
+
 class JudgeTask(vf.Task):
     """The judge's verdict task: the solver task's world mirrored onto the minted
     row, the trace record written (and any stale verdict removed) before the
@@ -140,12 +162,11 @@ class JudgeTask(vf.Task):
     ) -> "JudgeTask":
         """Build the verdict task for the already prepared scoring workspace."""
         solved = solution.task.data
-        # This snapshot is evidence for verification, not its final outcome.
-        # stop() marks the agent loop completed before rollout scoring finishes.
-        exclude: dict = {"ok": True}
-        if not config.include_hidden_reasoning:
-            exclude["nodes"] = {"__all__": {"message": HIDDEN_REASONING}}
-        files = {TRACE_FILE: solution.to_json(exclude=exclude)}
+        files = {
+            TRACE_FILE: judge_record(
+                solution, include_hidden_reasoning=config.include_hidden_reasoning
+            )
+        }
         template = config.build_prompt()
         body = _render(template, prompt=solved.prompt_text)
         if "{prompt}" not in template:
@@ -173,7 +194,7 @@ class JudgeTask(vf.Task):
         # the judge's own, and a file (or planted symlink) at an upload path must
         # never survive it — a symlinked TRACE_FILE would redirect the write onto
         # any file the solver chose.
-        await runtime.run(["rm", "-f", VERDICT_FILE, *self.files], env={})
+        await clear_judge_files(runtime, *self.files)
         for path, content in self.files.items():
             await runtime.write(path, content)
 
