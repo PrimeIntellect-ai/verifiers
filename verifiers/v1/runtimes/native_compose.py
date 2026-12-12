@@ -141,6 +141,35 @@ class NativeService:
     image_env: dict[str, str] = field(default_factory=dict)
     localhost_forwards: dict[int, str] = field(default_factory=dict)
 
+    @classmethod
+    def from_process(
+        cls,
+        *,
+        argv: list[str],
+        env: dict[str, str],
+        user: str | None,
+        shell: list[str],
+        health: dict,
+        depends_on: dict,
+        aliases: list[str],
+        min_health_timeout_ns: int = 0,
+    ) -> "NativeService":
+        """Build a service on the default network from an already resolved image command.
+
+        Remote checks include the trip to the backend. Callers may set a floor
+        in Docker nanoseconds, leaving disabled checks and longer timeouts intact.
+        """
+        if min_health_timeout_ns > 0 and (health.get("Test") or ["NONE"])[0] != "NONE":
+            health = {
+                **health,
+                "Timeout": max(health.get("Timeout") or 0, min_health_timeout_ns),
+            }
+        definition = {
+            "networks": {"default": {"aliases": aliases}},
+            "depends_on": depends_on,
+        }
+        return cls(PrimeConfig(), argv, env, health, shell, definition, user)
+
 
 def validate_native(project) -> dict[str, str]:
     config = project.config
