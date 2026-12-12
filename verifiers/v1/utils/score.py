@@ -48,13 +48,19 @@ async def read_answer_file_or_last_reply(
     return answer or trace.last_reply
 
 
+def _answer_text(content: str | None) -> str:
+    """Discard reasoning, including an unfinished block after a completed one."""
+    text = (content or "").rsplit("</think>", 1)[-1]
+    return "" if "<think>" in text else text
+
+
 def parse_judge_choice(
     content: str | None, choices: Sequence[str] = ("A", "B", "C")
 ) -> str | None:
-    if not content or ("<think>" in content and "</think>" not in content):
+    text = _answer_text(content).strip()
+    if not text:
         return None
 
-    text = content.rsplit("</think>", 1)[-1].strip()
     text_upper = text.upper()
     choices_by_upper = {choice.upper(): choice for choice in choices}
     allowed = "|".join(re.escape(choice) for choice in choices_by_upper)
@@ -89,10 +95,10 @@ def parse_judge_choice(
 def verify_boxed_math_answer(
     response: str | None, answer: str, *, timeout_seconds: int = 5
 ) -> float:
-    if not response or ("<think>" in response and "</think>" not in response):
+    prediction_text = _answer_text(response)
+    if not prediction_text:
         return 0.0
 
-    prediction_text = response.rsplit("</think>", 1)[-1]
     prediction = extract_boxed_answer(prediction_text, strict=True).strip()
     gold = (extract_boxed_answer(answer, strict=True) or answer).strip()
     if not prediction or not gold:

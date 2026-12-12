@@ -27,6 +27,18 @@ def test_parse_pytest_outcomes_strips_xfail_xpass_reasons() -> None:
     }
 
 
+def test_judge_ignores_an_unfinished_second_think_block() -> None:
+    text = "<think>draft</think><think>Final verdict: B"
+    assert vf.parse_judge_choice(text) is None
+    assert vf.parse_judge_choice(text + "</think>Final verdict: A") == "A"
+
+
+def test_boxed_math_ignores_an_unfinished_second_think_block() -> None:
+    text = r"<think>draft</think><think>\boxed{2}"
+    assert vf.verify_boxed_math_answer(text, "2") == 0.0
+    assert vf.verify_boxed_math_answer(text + r"</think>\boxed{2}", "2") == 1.0
+
+
 def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice(
