@@ -212,11 +212,13 @@ class Runtime:
                     # keep task offline settings on the returned program's processes.
                     # Scripts prepare in parallel once uv is there; until then one at
                     # a time, so only one bootstraps curl/uv.
+                    uv_env = {
+                        "UV_CACHE_DIR": f"{directory}/.uv-cache",
+                        **(env or {}),
+                        "UV_OFFLINE": "false",
+                    }
                     if user in cache.uv_ready:
-                        result = await self.run(
-                            ["sh", "-c", command],
-                            {**(env or {}), "UV_OFFLINE": "false"},
-                        )
+                        result = await self.run(["sh", "-c", command], uv_env)
                     else:
                         async with cache.uv_bootstrap_lock():
                             if user not in cache.uv_ready:
@@ -226,19 +228,13 @@ class Runtime:
                                         ["sh", "-c", _INSTALL_CURL], {}
                                     )
                                     cache.curl_ready = curl.exit_code == 0
-                                result = await self.run(
-                                    ["sh", "-c", command],
-                                    {**(env or {}), "UV_OFFLINE": "false"},
-                                )
+                                result = await self.run(["sh", "-c", command], uv_env)
                                 if result.exit_code == 0:
                                     cache.uv_ready.add(user)
                             else:
                                 result = None
                         if result is None:
-                            result = await self.run(
-                                ["sh", "-c", command],
-                                {**(env or {}), "UV_OFFLINE": "false"},
-                            )
+                            result = await self.run(["sh", "-c", command], uv_env)
                     if result.exit_code != 0:
                         raise RuntimeError(
                             "failed to prepare uv script: "
