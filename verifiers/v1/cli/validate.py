@@ -41,9 +41,10 @@ from verifiers.v1.trace import Trace, TraceTask
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import collect
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
 from verifiers.v1.utils.format import format_time
-from verifiers.v1.utils.interrupt import install_interrupt
+from verifiers.v1.utils.interrupt import run_interruptible
 from verifiers.v1.utils.logging import get_logger, setup_logging
 
 logger = get_logger(__name__)
@@ -500,7 +501,7 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     if not plan:
         logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
         return rows
-    await asyncio.gather(*(_one(position, task, key) for position, task, key in plan))
+    await gather_owned(_one(position, task, key) for position, task, key in plan)
     rows.sort(key=lambda row: row["task_position"])
     return rows
 
@@ -546,11 +547,8 @@ def main(argv: list[str] | None = None) -> None:
             "its missing/errored tasks, overwrite it with --clean, or pick another --run.name"
         )
     setup_logging("DEBUG" if config.verbose else "INFO", log_file=str(out / LOG_FILE))
-    # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`
-    # (containers/sandboxes); a second is swallowed so it can't orphan them mid-cleanup.
-    install_interrupt()
     try:
-        asyncio.run(run_validate(config))
+        run_interruptible(run_validate(config))
     except KeyboardInterrupt:
         print(f"interrupted; partial results: {out}", file=sys.stderr)
         raise SystemExit(130)

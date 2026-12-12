@@ -29,8 +29,9 @@ from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
 from verifiers.v1.trace import AgentInfo, Error, Trace, TraceTask
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
-from verifiers.v1.utils.interrupt import install_interrupt
+from verifiers.v1.utils.interrupt import run_interruptible
 from verifiers.v1.utils.logging import get_logger, setup_logging
 from verifiers.v1.utils.trace_store import append_trace
 
@@ -303,7 +304,7 @@ async def run_debug(config: DebugConfig) -> list[Trace]:
             raise asyncio.CancelledError
         return trace
 
-    return await asyncio.gather(*(one(task) for task in tasks))
+    return await gather_owned(one(task) for task in tasks)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -327,10 +328,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.argv = [sys.argv[0], *argv]
         config = cli(config_type)
     setup_logging("DEBUG" if config.verbose else "INFO")
-    # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`;
-    # a second is swallowed so it can't orphan containers/sandboxes mid-cleanup.
-    install_interrupt()
-    asyncio.run(run_debug(config))
+    try:
+        run_interruptible(run_debug(config))
+    except KeyboardInterrupt:
+        raise SystemExit(130)
 
 
 if __name__ == "__main__":
