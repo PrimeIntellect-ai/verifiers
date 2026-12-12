@@ -19,7 +19,7 @@ from typing import Any, Self
 
 from pydantic import BaseModel
 
-from verifiers.v1.trace import Trace
+from verifiers.v1.trace import TRAINING_ARRAY_FIELDS, Trace
 from verifiers.v1.utils.blobs import externalize_blobs
 from verifiers.v1.utils.logging import clip, get_logger
 
@@ -45,9 +45,6 @@ SCALAR_FIELDS = tuple(
     )
 )
 """Every other serialized field, derived values included: re-sent whole whenever its value changes."""
-
-TRAINING_ARRAY_FIELDS = frozenset({"routed_experts", "sampler_support"})
-"""Node fields holding per-token training arrays; never streamed."""
 
 
 def dump(model: BaseModel, **kwargs: Any) -> dict:
