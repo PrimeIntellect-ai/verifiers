@@ -7,7 +7,6 @@ import os
 import shutil
 import sys
 import time
-import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -26,7 +25,6 @@ from verifiers.v1.cli.resolve import (
     references_config_file,
     with_positional_taskset,
 )
-from verifiers.v1.cli.resume import distribute
 from verifiers.v1.configs.cli.validate import ValidateConfig
 from verifiers.v1.errors import TaskError, boundary
 from verifiers.v1.grading import (
@@ -100,27 +98,26 @@ def append_result(results_dir: Path, row: ResultRow) -> None:
         f.write(data + b"\n")
 
 
-def _is_final(row: object, key: str, mode: str) -> bool:
-    if not isinstance(row, dict):
-        return False
+def _is_final(row: ResultRow, mode: str) -> bool:
     reason = row.get("reason")
     # A noop check records its untouched scoring; a row without it never scored.
     noop = row.get("noop") if mode == "all" else row
     return (
-        row.get("task_key") == key
-        and row.get("mode") == mode
+        row.get("mode") == mode
         and reason in FINAL_VALUES
         and row.get("valid") is FINAL_VALUES[reason]
-        and (mode in ("gold", "setup") or isinstance(noop, dict) and "rewards" in noop)
+        and (
+            mode in ("gold", "setup") or (isinstance(noop, dict) and "rewards" in noop)
+        )
     )
 
 
 def load_results(
     results_dir: Path, selected_keys: list[str], mode: str
-) -> tuple[list[ResultRow], dict[str, int]]:
-    """Keep final rows by eval task-content key; return counts owed per key."""
+) -> list[ResultRow]:
+    """Keep final rows by task hash, assigning each to one selected occurrence."""
     path = results_dir / RESULTS_FILE
-    targets = Counter(selected_keys)
+    remaining = Counter(selected_keys)
     good: dict[str, list[ResultRow]] = defaultdict(list)
     if path.exists():
         with path.open("rb") as f:
@@ -136,62 +133,65 @@ def load_results(
                 key = row.get("task_key")
                 if (
                     isinstance(key, str)
-                    and key in targets
-                    and len(good[key]) < targets[key]
-                    and _is_final(row, key, mode)
+                    and key in remaining
+                    and _is_final(row, mode)
+                    and len(good[key]) < remaining[key]
                 ):
                     good[key].append(row)
 
-    owed = {
-        key: target - len(good.get(key, []))
-        for key, target in targets.items()
-        if len(good.get(key, [])) < target
-    }
-    # Eval spreads debt over content-identical selected tasks in order. Assign the
-    # interchangeable kept rows to the remaining positions so reporting positions
-    # stay unique even when duplicate task content exists.
-    counts = distribute(selected_keys, owed, 1)
+    # Reserve the earliest occurrences for retries when selected tasks share a hash.
     rows = []
-    used = Counter()
-    for position, (key, count) in enumerate(zip(selected_keys, counts)):
-        if count:
-            continue
-        row = good[key][used[key]]
-        used[key] += 1
-        rows.append({**row, "task_position": position})
+    for position, key in enumerate(selected_keys):
+        saved = good.get(key)
+        if saved and len(saved) >= remaining[key]:
+            row = saved[len(saved) - remaining[key]]
+            row["task_position"] = position
+            rows.append(row)
+        remaining[key] -= 1
     _write_rows(path, rows)
-    return rows, owed
+    return rows
 
 
 def summarize(rows: Sequence[ResultRow], total: int, mode: str) -> dict[str, Any]:
-    counts = Counter(row.get("reason") for row in rows)
-    missing = max(0, total - len(rows))
-    outcomes = {reason: counts[reason] for reason in REASONS}
-    outcomes["missing"] = missing
-    checked = outcomes["valid"] + outcomes["invalid"]
-    rate_total = total - outcomes["unchecked"]
-    terminal = checked + outcomes["unchecked"]
+    """Seed the running summary from the rows retained on resume."""
+    outcomes = dict.fromkeys(REASONS, 0)
+    outcomes["missing"] = total
     summary: dict[str, Any] = {
         "mode": mode,
         "total": total,
-        "recorded": len(rows),
-        "terminal": terminal,
-        "owed": missing + outcomes["error"] + outcomes["timeout"],
+        "recorded": 0,
+        "terminal": 0,
+        "owed": total,
         "outcomes": outcomes,
-        "valid_rate": round(outcomes["valid"] / rate_total, 6) if checked else None,
+        "valid_rate": None,
     }
     if mode == "all":
-        checks: dict[str, dict[str, int]] = {}
-        for check in ("gold", "noop"):
-            check_counts = Counter(
-                row.get(check, {}).get("reason")
-                for row in rows
-                if isinstance(row.get(check), dict)
-            )
-            checks[check] = {reason: check_counts[reason] for reason in REASONS}
-            checks[check]["missing"] = missing
-        summary["checks"] = checks
+        summary["checks"] = {check: outcomes.copy() for check in ("gold", "noop")}
+    for row in rows:
+        _add_result(summary, row)
     return summary
+
+
+def _add_result(summary: dict[str, Any], row: ResultRow) -> None:
+    """Count one persisted result without scanning the previous rows."""
+    summary["recorded"] += 1
+    missing = max(0, summary["total"] - summary["recorded"])
+    outcomes = summary["outcomes"]
+    outcomes["missing"] = missing
+    if (reason := row.get("reason")) in REASONS:
+        outcomes[reason] += 1
+    for check, counts in summary.get("checks", {}).items():
+        counts["missing"] = missing
+        result = row.get(check)
+        if isinstance(result, dict) and (reason := result.get("reason")) in REASONS:
+            counts[reason] += 1
+    checked = outcomes["valid"] + outcomes["invalid"]
+    summary["terminal"] = checked + outcomes["unchecked"]
+    summary["owed"] = missing + outcomes["error"] + outcomes["timeout"]
+    if checked:
+        summary["valid_rate"] = round(
+            outcomes["valid"] / (summary["total"] - outcomes["unchecked"]), 6
+        )
 
 
 def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
@@ -199,12 +199,6 @@ def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     tmp.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     tmp.replace(path)
-
-
-def save_run(config: ValidateConfig, results_dir: Path, total: int) -> None:
-    write_config(config, results_dir, "validate.json")
-    (results_dir / RESULTS_FILE).write_text("")
-    write_summary(results_dir, summarize([], total, validation_mode(config)))
 
 
 def _classify(valid: bool | None, exc: BaseException | None) -> str:
@@ -234,7 +228,7 @@ def _row(
     }
 
 
-async def _setup_only(task: Task, trace: Trace, runtime) -> bool:
+async def _setup_only() -> bool:
     """Setup completing is the whole check."""
     return True
 
@@ -447,18 +441,19 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     checks = "gold+noop" if mode == "all" else mode
     out = output_path(config)
     selected_keys = [task.hash for task in tasks]
-    if not config.resume:
-        save_run(config, out, len(tasks))
-        rows: list[ResultRow] = []
-        counts = [1] * len(tasks)
+    if config.resume:
+        rows = load_results(out, selected_keys, mode)
     else:
-        rows, owed = load_results(out, selected_keys, mode)
-        counts = distribute(selected_keys, owed, 1)
-        write_summary(out, summarize(rows, len(tasks), mode))
+        write_config(config, out, "validate.json")
+        (out / RESULTS_FILE).write_text("")
+        rows = []
+    summary = summarize(rows, len(tasks), mode)
+    write_summary(out, summary)
+    completed = {row["task_position"] for row in rows}
     plan = [
         (position, task, key)
-        for position, (task, key, count) in enumerate(zip(tasks, selected_keys, counts))
-        if count
+        for position, (task, key) in enumerate(zip(tasks, selected_keys))
+        if position not in completed
     ]
     logger.info(
         "%s %d/%d task(s) from %s on the %s runtime (%s)",
@@ -474,28 +469,21 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     sem = asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
     write_lock = asyncio.Lock()
 
-    async def _one(position: int, task: Task, key: str) -> ResultRow:
+    async def _one(position: int, task: Task, key: str) -> None:
         async with sem or contextlib.nullcontext():
             row = await _validate_task(task, config)
         row["task_position"] = position
         row["task_key"] = key
 
+        def flush() -> None:
+            append_result(out, row)
+            rows.append(row)
+            _add_result(summary, row)
+            write_summary(out, summary)
+
         async def persist() -> None:
             async with write_lock:
-                summary = summarize([*rows, row], len(tasks), mode)
-                appended = False
-
-                def flush() -> None:
-                    nonlocal appended
-                    append_result(out, row)
-                    appended = True
-                    write_summary(out, summary)
-
-                try:
-                    await asyncio.to_thread(flush)
-                finally:
-                    if appended:
-                        rows.append(row)
+                await asyncio.to_thread(flush)
 
         await run_shielded(persist())
         detail = f" - {note}" if (note := _describe(row)) else ""
@@ -507,20 +495,18 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
             format_time(row["elapsed"]),
             detail,
         )
-        return row
 
     if not plan:
         logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
         return rows
     await asyncio.gather(*(_one(position, task, key) for position, task, key in plan))
     rows.sort(key=lambda row: row["task_position"])
-    write_summary(out, summarize(rows, len(tasks), mode))
     return rows
 
 
 def main(argv: list[str] | None = None) -> None:
     # The run identity: every process this run spawns inherits it.
-    os.environ.setdefault("VF_RUN_ID", uuid.uuid4().hex)
+    os.environ.setdefault("VF_RUN_ID", uuid4().hex)
     argv = with_positional_taskset(
         list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
     )
