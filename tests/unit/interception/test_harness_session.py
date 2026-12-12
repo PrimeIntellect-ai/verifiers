@@ -419,7 +419,7 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
 
     await mount.mount()
     await asyncio.to_thread(exercise)
-    assert bool(fs.worker_calls) == worker
+    assert bool(fs._stream_seq) == worker
     assert not bridge.receipts
 
 

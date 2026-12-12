@@ -42,6 +42,7 @@ _MAX_STAT_CACHE_ENTRIES = 8192
 _MAX_DIR_CACHE_ENTRIES = 512
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 _FUSE_OP_TIMEOUT = 20.0
+_RETRYABLE_READS = {"stat", "fstat", "readdir", "readlink", "read"}
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
 _STAT_FMT = "%f %s %h %u %g %X %Y %Z"
@@ -273,12 +274,10 @@ class WorkspaceFSClient:
         root: str,
         *,
         bridge: ExecutionConnection | None = None,
-        op_timeout: float = _FUSE_OP_TIMEOUT,
     ) -> None:
         self.runtime = runtime
         self.root = posixpath.normpath(root or "/app")
         self.bridge = bridge
-        self.op_timeout = op_timeout
         self._worker_state: str = "unprobed" if bridge is not None else "disabled"
         self._worker_init_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -287,8 +286,6 @@ class WorkspaceFSClient:
         self._shell_files: dict[int, _ShellFile] = {}
         # Disjoint from the worker's handles even if the worker exits mid-run.
         self._next_shell_fh = itertools.count(1 << 63)
-        self.worker_calls: int = 0
-        self.shell_calls: int = 0
 
     def _abs_path(self, rel: str) -> str:
         rel = (rel or "").lstrip("/")
@@ -489,17 +486,15 @@ class WorkspaceFSClient:
             raise OSError(
                 int(resp.get("errno") or errno.EIO), str(resp.get("error") or op)
             )
-        self.worker_calls += 1
         resp.pop("id", None)
         resp.pop("ok", None)
         return resp
 
     async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         try:
-            async with asyncio.timeout(self.op_timeout):
+            async with asyncio.timeout(_FUSE_OP_TIMEOUT):
                 if await self._ensure_worker():
                     return await self._call_worker(op, path, **kwargs)
-                self.shell_calls += 1
                 return await self._call_inner(op, path, **kwargs)
         except TimeoutError as exc:
             raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
@@ -536,12 +531,12 @@ class WorkspaceFSClient:
                 script += "fi; "
             else:
                 script += f"[ -e {q} ] || exit {errno.ENOENT}; "
-            if flags & os.O_TRUNC:
-                script += f"truncate -c -s 0 -- {q} || exit 1; "
             if flags & os.O_ACCMODE != os.O_WRONLY:
                 script += f"[ -r {q} ] || exit 1; "
             if flags & os.O_ACCMODE != os.O_RDONLY:
                 script += f"[ -w {q} ] || exit 1; "
+            if flags & os.O_TRUNC:
+                script += f"truncate -c -s 0 -- {q} || exit 1; "
             res = await self.runtime.run(
                 ["sh", "-c", script + f"stat -Lc '%d:%i' -- {q}"], {}
             )
@@ -661,7 +656,12 @@ class WorkspaceFSClient:
             return {}
         if op == "unlink":
             safe = await self._guard_parent(full)
-            await self._sh(["unlink", "--", safe], errno.EACCES)
+            try:
+                await self._sh(["unlink", "--", safe], errno.EACCES)
+            except PermissionError:
+                # Check only on failure. stat without -L includes dangling symlinks.
+                await self._sh(["stat", "--", safe], errno.ENOENT)
+                raise
             return {}
         if op == "rmdir":
             safe = await self._guard_parent(full)
@@ -692,14 +692,11 @@ class _CacheEntry:
 class _HttpFSClient:
     """Thread-safe keep-alive HTTP client posting FUSE ops to local `/workspace-fs`."""
 
-    def __init__(
-        self, url: str, secret: str, *, timeout: float = _FUSE_OP_TIMEOUT + 5.0
-    ) -> None:
+    def __init__(self, url: str, secret: str) -> None:
         parts = urllib.parse.urlsplit(url)
         self._host = parts.hostname or "127.0.0.1"
         self._port = parts.port or 80
         self._path = parts.path or "/workspace-fs"
-        self._timeout = timeout
         self._headers = {
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
@@ -708,34 +705,27 @@ class _HttpFSClient:
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         body = json.dumps({"op": op, "path": path, **kwargs}).encode()
+        if not hasattr(self._local, "conn"):
+            self._local.conn = http.client.HTTPConnection(
+                self._host, self._port, timeout=_FUSE_OP_TIMEOUT + 5
+            )
+        conn = self._local.conn
         for attempt in range(2):
             try:
-                conn = getattr(self._local, "conn", None)
-                if conn is None:
-                    conn = http.client.HTTPConnection(
-                        self._host, self._port, timeout=self._timeout
-                    )
-                    self._local.conn = conn
                 conn.request("POST", self._path, body=body, headers=self._headers)
                 resp = conn.getresponse()
                 data = json.loads(resp.read())
                 break
-            except TimeoutError as exc:
-                self._reset()
-                raise OSError(
-                    errno.ETIMEDOUT, str(exc or "workspace-fs timeout")
-                ) from exc
             except (OSError, http.client.HTTPException, ValueError) as exc:
-                self._reset()
-                # A lost reply doesn't mean the workspace didn't apply the
-                # request. Replaying even an open can leak a handle or truncate.
-                if attempt or op not in (
-                    "stat",
-                    "fstat",
-                    "readdir",
-                    "readlink",
-                    "read",
-                ):
+                # close() resets HTTPConnection. The next request reconnects.
+                with contextlib.suppress(OSError):
+                    conn.close()
+                if isinstance(exc, TimeoutError):
+                    raise OSError(
+                        errno.ETIMEDOUT, str(exc) or "workspace-fs timeout"
+                    ) from exc
+                # A lost reply can mean a mutation already ran. Even open can truncate.
+                if attempt or op not in _RETRYABLE_READS:
                     raise OSError(errno.EIO, str(exc)) from exc
         if resp.status >= 400 or not data.get("ok"):
             raise OSError(
@@ -743,12 +733,6 @@ class _HttpFSClient:
                 str(data.get("error") or f"HTTP {resp.status}"),
             )
         return data
-
-    def _reset(self) -> None:
-        conn, self._local.conn = getattr(self._local, "conn", None), None
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
 
 
 def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> None:
@@ -772,9 +756,6 @@ def _make_fuse_ops(
 
     class _WorkspaceFuseOps(Operations):
         def __init__(self) -> None:
-            self.rpc = rpc
-            self.mountpoint = mount_root
-            self.invalidate_file = invalidate_file
             self._seen_invalidate_ns = 0
             self._cache_epoch = 0
             self._cache_lock = threading.Lock()
@@ -788,10 +769,10 @@ def _make_fuse_ops(
                 Path(ready_path).touch()
 
         def _check_invalidation(self) -> None:
-            if not self.invalidate_file:
+            if not invalidate_file:
                 return
             try:
-                mtime = os.stat(self.invalidate_file).st_mtime_ns
+                mtime = os.stat(invalidate_file).st_mtime_ns
             except OSError:
                 return
             with self._cache_lock:
@@ -833,14 +814,13 @@ def _make_fuse_ops(
                 if op != "release" and time.monotonic() < self._circuit_open_until:
                     raise FuseOSError(errno.EIO)
             try:
-                res = self.rpc.call(op, path.lstrip("/"), **kwargs)
-            except OSError as exc:
-                code = exc.errno or errno.EIO
+                res = rpc.call(op, path.lstrip("/"), **kwargs)
+            except Exception as exc:
+                code = (
+                    exc.errno if isinstance(exc, OSError) and exc.errno else errno.EIO
+                )
                 self._record_failure(code in (errno.EIO, errno.ETIMEDOUT))
                 raise FuseOSError(code) from exc
-            except Exception as exc:
-                self._record_failure(True)
-                raise FuseOSError(errno.EIO) from exc
             with self._cache_lock:
                 self._consecutive_failures = 0
                 self._circuit_open_until = 0.0
@@ -995,21 +975,14 @@ def _make_fuse_ops(
             return 0
 
         def _confine_symlink_target(self, link_path: str, raw_target: str) -> str:
-            """Ensure a symlink resolved by the harness kernel stays inside `self.mountpoint`."""
+            """Confine both relative and absolute symlinks to the mounted workspace."""
             if not raw_target:
                 raise FuseOSError(errno.EINVAL)
             rel_dir = posixpath.dirname(link_path.lstrip("/"))
-            link_dir = (
-                posixpath.normpath(posixpath.join(self.mountpoint, rel_dir))
-                if rel_dir
-                else self.mountpoint
+            resolved = posixpath.normpath(
+                posixpath.join(mount_root, rel_dir, raw_target)
             )
-            resolved = (
-                posixpath.normpath(raw_target)
-                if raw_target.startswith("/")
-                else posixpath.normpath(posixpath.join(link_dir, raw_target))
-            )
-            if not _within_root(resolved, self.mountpoint):
+            if not _within_root(resolved, mount_root):
                 raise FuseOSError(errno.EACCES)
             return raw_target
 

@@ -32,12 +32,11 @@ async def run_shielded(coro: Awaitable[T]) -> T:
 
 
 async def run_concurrently(*calls: Coroutine[Any, Any, object]) -> None:
-    """Cancel and join siblings on failure, preserving a single error for retry rules."""
+    """Cancel and join siblings, keeping the first failure catchable by retry rules."""
     try:
         async with asyncio.TaskGroup() as group:
             for call in calls:
                 group.create_task(call)
     except ExceptionGroup as failed:
-        if len(failed.exceptions) == 1:
-            raise failed.exceptions[0] from None
-        raise
+        first = failed.exceptions[0]
+        raise first from (failed if len(failed.exceptions) > 1 else first.__cause__)

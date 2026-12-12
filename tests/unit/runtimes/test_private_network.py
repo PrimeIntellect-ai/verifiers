@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import verifiers.v1 as vf
-from verifiers.v1.errors import ToolsetError
+from verifiers.v1.errors import SandboxError, ToolsetError
 from verifiers.v1.mcp import launch
 from verifiers.v1.runtimes import (
     DockerBackend,
@@ -70,6 +70,18 @@ def test_deploy_defaults_to_a_prime_pair_on_one_lan_or_a_docker_pair(monkeypatch
     assert isinstance(
         docker.deploy(spec=vf.ComposeSpec("task"))._strategy, _ContainerDeployment
     )
+
+
+async def test_pair_start_failures_keep_a_retryable_sandbox_error(monkeypatch):
+    async def fail(backend):
+        raise SandboxError(backend.name)
+
+    monkeypatch.setattr(DockerBackend, "start", fail)
+    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
+    with pytest.raises(SandboxError) as exc:
+        await DockerBackend(DockerConfig()).deploy().start()
+    assert isinstance(exc.value.__cause__, ExceptionGroup)
+    assert len(exc.value.__cause__.exceptions) == 2
 
 
 def test_the_private_network_needs_a_prime_workspace():
@@ -184,7 +196,6 @@ def test_split_harness_joins_lan_with_sandboxd_port_49983_rule(monkeypatch):
 
 
 async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_workspace():
-    from verifiers.v1.errors import SandboxError
     from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
 
     auth = {

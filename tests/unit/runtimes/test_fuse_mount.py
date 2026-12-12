@@ -285,8 +285,7 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
                 raise
 
     hung = HangingRuntime()
-    # Keep fs op_timeout > rpc timeout so _LoopRPC exercises fut.cancel()
-    fs_hung = WorkspaceFSClient(hung, "/workspace", op_timeout=5.0)  # type: ignore[arg-type]
+    fs_hung = WorkspaceFSClient(hung, "/workspace")  # type: ignore[arg-type]
     rpc_hung = _LoopRPC(fs_hung, loop, timeout=0.1)
     ops_hung = _make_fuse_ops(rpc_hung)
 
@@ -485,8 +484,7 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback(
         ranged = await fs.call("read", **handle, offset=3, size=4)
         assert base64.b64decode(ranged["data"]) == b"3456"
         await fs.call("release", **handle)
-        assert fs.worker_calls == 6
-        assert fs.shell_calls == 0
+        assert fs._worker_state == "ready"
         assert not bridge.receipts
         (worker,) = bridge.workers.values()
         assert not worker.streams["stdout"].chunks
@@ -503,8 +501,7 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback(
         sh_ranged = await fs_sh.call("read", **handle, offset=3, size=6)
         assert base64.b64decode(sh_ranged["data"]) == b"34XYZ8"
         await fs_sh.call("release", **handle)
-        assert fs_sh.worker_calls == 0
-        assert fs_sh.shell_calls == 4
+        assert not fs_sh._shell_files
 
         # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
         outside_dir = tmp_path / "outside"
@@ -539,6 +536,7 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(
     try:
         (ws_dir / "present.txt").write_text("abc")
         os.mkfifo(ws_dir / "fifo")
+        (ws_dir / "broken").symlink_to("missing")
         rpc = _LoopRPC(fs, asyncio.get_running_loop())
         ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
 
@@ -551,11 +549,28 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(
             with pytest.raises(OSError) as exc:
                 ops.open("/fifo", types.SimpleNamespace(flags=os.O_RDONLY))
             assert exc.value.errno == errno.EINVAL
+            for path in ("/fifo", "/broken"):
+                with pytest.raises(OSError) as exc:
+                    ops.create(
+                        path,
+                        0o600,
+                        types.SimpleNamespace(flags=os.O_EXCL | os.O_WRONLY),
+                    )
+                assert exc.value.errno == errno.EEXIST
             with pytest.raises(OSError) as exc:
-                ops.create(
-                    "/fifo", 0o600, types.SimpleNamespace(flags=os.O_EXCL | os.O_WRONLY)
-                )
-            assert exc.value.errno == errno.EEXIST
+                ops.unlink("/missing")
+            assert exc.value.errno == errno.ENOENT
+
+            if os.geteuid() != 0:
+                target = ws_dir / "present.txt"
+                target.chmod(0o200)
+                with pytest.raises(OSError) as exc:
+                    ops.open(
+                        "/present.txt",
+                        types.SimpleNamespace(flags=os.O_RDWR | os.O_TRUNC),
+                    )
+                target.chmod(0o600)
+                assert exc.value.errno == errno.EACCES and target.read_bytes() == b"abc"
 
             # 2. Writes after a rename still reach the original file.
             fh = types.SimpleNamespace(flags=os.O_RDWR)
