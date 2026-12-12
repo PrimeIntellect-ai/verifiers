@@ -58,9 +58,7 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-xdist>=3.8.0",
 ]
-# V1 examples and support packages, resolved from their local sources below.
-# Installed by default (tool.uv.default-groups) so the v1 CLIs (eval <id>, validate) run straight
-# from this repo. The built-in tasksets/harnesses ship inside verifiers (verifiers/v1/...).
+# Install local tasksets by default for vf-run, vf-validate and vf-debug.
 examples = [
     "compact",
     "gsm8k",
@@ -267,6 +265,4 @@ unknown-argument = "warn"
 redundant-cast = "ignore"
 
 [tool.ty.src]
-# verifiers/v1 is vendored (heavily typed upstream for a different checker); it is not part
-# of verifiers' ty gate. environments/ are user-authored envs, also out of scope.
 exclude = ["environments", "verifiers/v1"]
