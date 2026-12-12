@@ -1486,10 +1486,13 @@ class RolloutSession:
         the nested tool gate."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
+        # Compaction leaves a completed summary on its own branch. Only turns
+        # with tool calls can issue a gate request, even when replaying a trace.
         leaves = [
             (leaf, message)
             for leaf in graph.leaves(self.trace)
             if isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
+            and message.tool_calls
         ]
         known_codex_thread = bool(
             self.codex_version
@@ -1567,30 +1570,17 @@ class RolloutSession:
                 f"{len(matches)} proposed calls"
             )
         else:
-            if self.remote_tool_handler is not None:
+            if handler is not None:
                 raise HarnessError("split tool gate received an unsampled call")
-            if self.codex_version:
-                # A completed summary is an assistant leaf too, but cannot issue a hook.
-                leaves = [
-                    (leaf, message) for leaf, message in leaves if message.tool_calls
-                ]
             if self._legacy_codex_gate and self.open_legacy_execs:
                 leaves = self._legacy_nested_candidates(
                     leaves, codex_thread_id if known_codex_thread else None
                 )
-            # Non-matching native calls (e.g. RLM `jobs.start` / `services.start` or
-            # Codex Code Mode nested tools) have no single sampled model tool_call.
-            native_worker = (
-                self.remote_tool_handler is None
-                and self.execution_bridge is not None
-                and bool(self.execution_bridge.commands)
-                and not self.codex_version
-            )
-            assistant_leaves = [leaf for leaf, _ in leaves]
-            native_leaves = (
-                graph.leaves(self.trace) if native_worker else assistant_leaves
-            )
-            if self.codex_version:
+            # A nested call must identify one issuing turn. Native workers
+            # such as RLM can also initiate calls without a sampled tool.
+            if self.codex_version or not (
+                self.execution_bridge and self.execution_bridge.commands
+            ):
                 if len(leaves) != 1:
                     raise HarnessError(
                         f"Cannot identify the issuing turn for nested tool {tool_call_id!r}: {len(leaves)} candidate turns"
@@ -1604,17 +1594,10 @@ class RolloutSession:
                 return await self._decide_native_tool(
                     spawn_node, tool_call_id, name, arguments
                 )
-            if not native_leaves and not native_worker:
-                raise HarnessError(
-                    "native tool gate requires one active conversation branch"
-                )
+            native_leaves = graph.leaves(self.trace)
             if len(native_leaves) > 1:
-                if not native_worker:
-                    raise HarnessError(
-                        "native tool gate requires one active conversation branch"
-                    )
-                if len(assistant_leaves) == 1:
-                    target_leaf = assistant_leaves[0]
+                if len(leaves) == 1:
+                    target_leaf = leaves[0][0]
                 elif self.request_interceptors or self.request_stops:
                     raise HarnessError(
                         "native tool gate cannot determine conversation branch "

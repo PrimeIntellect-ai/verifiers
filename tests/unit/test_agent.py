@@ -244,6 +244,34 @@ def running_result(cell_id: str) -> str:
     return f"Script running with cell ID {cell_id}\nWall time 0.1 seconds\nOutput:\n"
 
 
+@pytest.mark.parametrize("version", [None, "0.172.0"])
+async def test_nested_gate_ignores_compaction_summary(version):
+    session = code_mode_session(version)
+    root = vf.UserMessage(content="task")
+    session.trace.nodes = [
+        MessageNode(message=root),
+        MessageNode(
+            parent=0, message=AssistantMessage(content="summary"), sampled=True
+        ),
+    ]
+    with pytest.raises(HarnessError, match="0 candidate turns"):
+        await session.decide_tool("orphan", "Bash", {})
+
+    call = vf.ToolCall(id="outer", name="exec", type="custom", arguments="run()")
+    await propose_tools(
+        session, [call], messages=[root, vf.UserMessage(content="summary")]
+    )
+    assert graph.leaves(session.trace) == [1, 3]
+    verdict = await session.decide_tool("blocked", "Bash", {"command": "pwd"})
+    assert verdict["action"] == "deny"
+    assert session.trace.request_rewrites[-1].node == 3
+
+    other = call.model_copy(update={"id": "sibling"})
+    await propose_tools(session, [other], messages=[root])
+    with pytest.raises(HarnessError, match="2 candidate turns"):
+        await session.decide_tool("ambiguous", "Bash", {})
+
+
 @pytest.mark.parametrize("namespace", [None, "", "functions"])
 async def test_legacy_codex_exec_requires_a_denied_nested_call(namespace):
     session = code_mode_session("0.172.0")
