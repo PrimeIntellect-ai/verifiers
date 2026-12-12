@@ -27,6 +27,8 @@ class TerminalBench2Taskset(
 
 `dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
 
+Verifiers caches the downloaded export by the full dataset reference and registry settings under `~/.cache/harbor/verifiers-v2`. The first load after upgrading downloads a new copy. Older cache directories are left untouched. Pin a revision or digest if you need a reproducible export.
+
 Export the taskset in your package's `__init__.py` and install the package before running it by taskset ID:
 
 ```python
