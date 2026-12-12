@@ -419,6 +419,8 @@ reply_length = { fn = "my_hooks.py:reply_length", priority = 10 }
 exact_match = { fn = "my_hooks.py:exact_match", weight = 0.5 }
 ```
 
+A relative file name such as `my_hooks.py` starts in the working directory where the config is loaded, including when you pass `@ file.toml`. The resolved run config saves an absolute path so reloading it from another directory uses the same file. Workers loading that config need access to that path. A module reference such as `my_package.hooks:exact_match` uses normal Python imports.
+
 Plugged hooks merge with the task's decorated `@vf.stop`, `@vf.metric`, and `@vf.reward` methods; a plugged hook replaces a decorated method with the same name, making it easy to swap out an existing signal (such as `single_turn` above). Rewards accept a `weight`, stops accept `skip_scoring`, and every hook accepts a `priority`, while any omitted fields preserve the replaced method's existing settings.
 
 Leaving `fn` out keeps the task's own decorated method and overrides only its metadata — for example, turning an existing zero-weight reward into an active training signal:
