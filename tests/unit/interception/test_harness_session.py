@@ -111,12 +111,22 @@ async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
     monkeypatch.setattr(launcher, "_stage_overlay", stage)
     runtime = SimpleNamespace(
         type="prime",
-        run=AsyncMock(return_value=SimpleNamespace(stdout="/venv/bin/python\n")),
+        run=AsyncMock(
+            return_value=SimpleNamespace(exit_code=0, stdout="/venv/bin/python\n")
+        ),
     )
-    python, env = await launcher._ensure_session_runtime(runtime, task_cls=hook)
+    python, env = await launcher._ensure_session_runtime(
+        runtime, "/tmp/session", task_cls=hook
+    )
     assert python == "/venv/bin/python"
     stage.assert_awaited_once()
     assert env["PYTHONPATH"].startswith("/var/tmp/vf-extra-")
+    runtime.run.assert_awaited_once()
+    assert "chmod 700 -- /tmp/session" in runtime.run.await_args.args[0][-1]
+    runtime.run.return_value.exit_code = 1
+    with pytest.raises(RelayError, match="private harness session directory"):
+        await launcher._ensure_session_runtime(runtime, "/tmp/session", task_cls=hook)
+    stage.assert_awaited_once()
 
 
 async def test_daemon_requires_the_harness_for_tool_policy():
@@ -187,8 +197,10 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
         def __init__(self) -> None:
             self.closed = 0
 
-        async def call(self, op: str, path: str = "", **kwargs):
-            return {"op": op, "path": path, "extra": kwargs}
+        async def request(self, op: str, path: str = "", **kwargs):
+            return json.dumps(
+                {"ok": True, "op": op, "path": path, "extra": kwargs}
+            ).encode()
 
         async def close_reader(self) -> None:
             self.closed += 1
@@ -196,14 +208,15 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
     server, handle = session_server
     fs = server.workspace_fs = FakeFS()
     headers = {"Authorization": "Bearer box-secret"}
+    name = os.fsdecode(b"raw-\xff.txt")
     async with aiohttp.ClientSession(headers=headers) as http:
         async with http.post(
             f"{handle.url}/workspace-fs",
-            json={"op": "stat", "path": "foo.txt"},
+            json={"op": "stat", "path": name},
         ) as resp:
             assert resp.status == 200
             data = await resp.json()
-            assert data["ok"] is True and data["path"] == "foo.txt"
+            assert data["ok"] is True and data["path"] == name
         async with http.get(f"{handle.url}/state") as resp:
             assert resp.status == 404
 
@@ -290,11 +303,11 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(session_
     calls = []
 
     class BlockingFS:
-        async def call(self, op, path):
+        async def request(self, op, path):
             calls.append(path)
             entered.set()
             await finish.wait()
-            return {}
+            return b'{"ok":true}'
 
         async def close_reader(self):
             calls.append("detach")
@@ -334,6 +347,157 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(session_
         server.session.resume()
 
 
+async def test_another_hold_before_dispatch_keeps_the_request_waiting(session):
+    session.hold()
+    pending = asyncio.create_task(session.flowing.wait())
+    await asyncio.sleep(0)
+    session.resume()
+    session.hold()
+    await asyncio.sleep(0)
+    assert not pending.done()
+    session.resume()
+    await pending
+
+
+async def test_resume_cannot_overtake_a_delayed_detach(session_server):
+    server, _ = session_server
+    bridge = server.session.execution_bridge = AsyncMock()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    calls = []
+
+    async def detach():
+        started.set()
+        await finish.wait()
+        calls.append("detach")
+
+    bridge.detach_streams.side_effect = detach
+    bridge.reattach.side_effect = lambda: calls.append("reattach")
+    async with asyncio.timeout(2):
+        pause = asyncio.create_task(server.control_quiesce(None))
+        await started.wait()
+        # The host always resumes after a lost quiesce reply.
+        resume = asyncio.create_task(server.control_resume(None))
+        await asyncio.sleep(0)
+        finish.set()
+        await asyncio.gather(pause, resume)
+    assert calls == ["detach", "reattach"]
+    assert server.session.flowing.is_set()
+
+
+async def test_disconnected_tool_cannot_be_snapshotted_mid_command(session):
+    call = vf.ToolCall(id="detached", name="bash", arguments="{}")
+    running, finish = asyncio.Event(), asyncio.Event()
+
+    async def execute(*args):
+        assert not running.is_set()
+        running.set()
+        await finish.wait()
+        return {"action": "result"}
+
+    async def request():
+        with session.committing():
+            return await session._tool_once(0, call, execute)
+
+    first = asyncio.create_task(request())
+    async with asyncio.timeout(2):
+        await running.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        session.hold()
+        try:
+            assert not await session.wait_settled()
+        finally:
+            session.resume()
+            finish.set()
+        assert await request() == {"action": "result"}
+        assert await session.wait_settled()
+
+
+async def test_stalled_worker_skips_checkpoint_without_cancelling_command(
+    session_server, monkeypatch
+):
+    from verifiers.v1.runtimes.execution import ExecutionConnection
+
+    server, handle = session_server
+    bridge = server.session.execution_bridge = ExecutionConnection(SimpleNamespace())
+    fs = server.workspace_fs = AsyncMock()
+    resume = asyncio.Event()
+
+    async def write():
+        await resume.wait()
+        return {}
+
+    pending = bridge._mutate(write())
+    monkeypatch.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.05)
+    async with asyncio.timeout(3):
+        assert await handle.quiesce() == {"settled": False}
+        assert server.session.flowing.is_set()
+        assert not pending.done()
+        fs.close_reader.assert_not_awaited()
+        resume.set()
+        await pending
+        assert (await handle.quiesce())["settled"]
+        fs.close_reader.assert_awaited_once()
+        await handle.resume()
+
+
+@pytest.mark.parametrize("worker", [True, False])
+async def test_close_during_snapshot_reclaims_descriptor(
+    local_runtime, session_server, monkeypatch, worker
+):
+    from verifiers.v1.runtimes.execution import ExecutionConnection
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
+
+    server, handle = session_server
+    root = local_runtime.backend.workdir
+    (root / "open").touch()
+    bridge = ExecutionConnection(local_runtime) if worker else None
+    server.session.execution_bridge = bridge
+    fs = server.workspace_fs = WorkspaceFSClient(
+        local_runtime, str(root), bridge=bridge
+    )
+    opened = await fs.call("open", "open", flags=os.O_RDONLY, mode=0)
+    with monkeypatch.context() as patch:
+        patch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
+        server.session.hold()
+        async with (
+            aiohttp.ClientSession(
+                headers={"Authorization": "Bearer box-secret"}
+            ) as client,
+            client.post(
+                f"{handle.url}/workspace-fs", json={"op": "release", **opened}
+            ) as response,
+        ):
+            result = await response.json()
+        server.session.resume()
+    # Linux sends release once. Losing it leaks a descriptor on every checkpoint.
+    with pytest.raises(OSError) as closed:
+        await fs.call("fstat", **opened)
+    assert closed.value.errno == errno.EBADF
+    assert result["ok"]
+
+
+async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
+    session_server, monkeypatch
+):
+    server, handle = session_server
+    fs = server.workspace_fs = AsyncMock()
+    monkeypatch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
+    await handle.quiesce()
+    async with (
+        asyncio.timeout(3),
+        aiohttp.ClientSession(headers={"Authorization": "Bearer box-secret"}) as client,
+        client.post(
+            f"{handle.url}/workspace-fs", json={"op": "unlink", "path": "file"}
+        ) as response,
+    ):
+        assert (await response.json())["errno"] == errno.ETIMEDOUT
+    await handle.resume()
+    fs.request.assert_not_awaited()
+
+
 @pytest.mark.skipif(
     not os.environ.get("VF_TEST_FUSE"), reason="requires a Linux FUSE mount"
 )
@@ -360,6 +524,29 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
     server.fuse_mount = mount
 
     def exercise():
+        # A job can change a directory between shell calls. A confirmed
+        # lookup or a failed open must correct an older listing.
+        assert "job" not in os.listdir(view)
+        (workspace / "job").touch()
+        assert (view / "job").exists()
+        assert "job" in os.listdir(view)
+        (workspace / "job").unlink()
+        with pytest.raises(FileNotFoundError):
+            (view / "job").read_bytes()
+        assert not (view / "job").exists()
+        assert "job" not in os.listdir(view)
+        if worker:
+            # One non-UTF-8 name must not make the whole directory unreadable.
+            name = os.fsdecode(b"raw-\xff.txt")
+            (workspace / name).write_bytes(b"raw")
+            assert (view / name).exists()
+            assert name in os.listdir(view)
+            assert (view / name).read_bytes() == b"raw"
+        os.mkfifo(workspace / "pipe")
+        # O_NONBLOCK makes a regression fail rather than hang the test.
+        with pytest.raises(OSError) as pipe:
+            os.open(view / "pipe", os.O_RDONLY | os.O_NONBLOCK)
+        assert pipe.value.errno == errno.EINVAL
         with (view / "lock").open("xb"), pytest.raises(FileExistsError):
             (workspace / "lock").open("xb").close()
         assert not (view / "output").exists()
@@ -439,6 +626,32 @@ async def test_resume_holds_replies_until_reattached_and_shutdown_reaps_workers(
     bridge.aclose.assert_awaited_once()
     await server.stop()
     bridge.aclose.assert_awaited_once()
+
+
+async def test_shutdown_reaps_workers_even_when_workspace_tool_cleanup_hangs(
+    session_server, monkeypatch
+):
+    server, handle = session_server
+    bridge = server.session.execution_bridge = AsyncMock()
+    tools = server.session.remote_tool_handler = AsyncMock()
+    stalled = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hang():
+        try:
+            await stalled.wait()
+        finally:
+            cancelled.set()
+
+    tools.aclose.side_effect = hang
+    monkeypatch.setattr("verifiers.v1.interception.harness_session._REAP_SECONDS", 0.1)
+    try:
+        async with asyncio.timeout(2):
+            await handle._call("/shutdown", {})
+            await cancelled.wait()
+            bridge.aclose.assert_awaited_once()
+    finally:
+        stalled.set()
 
 
 async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
@@ -667,9 +880,42 @@ async def test_route_update_is_checked(tmp_path, local_runtime, monkeypatch):
     assert read_route(route_path) == ("https://host/base", {"state": "s1"})
 
 
+async def test_background_status_batches_and_ignores_blocking_pipes(
+    local_runtime, tmp_path, monkeypatch
+):
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, _Job
+
+    tools = WorkspaceShellTools(local_runtime, "hermes_agent")
+    jobs = [_Job(str(tmp_path / "log"), "", str(tmp_path / str(i))) for i in range(3)]
+    Path(jobs[0].exit_file).write_text("0\n")
+    Path(jobs[2].exit_file).write_text("7\n")
+    run = AsyncMock(wraps=local_runtime.backend.run)
+    monkeypatch.setattr(local_runtime.backend, "run", run)
+    await tools._wait_jobs(jobs)
+    run.assert_awaited_once()
+    assert [job.status for job in jobs] == [0, None, 7]
+
+    job = jobs[1]
+    Path(job.log).write_bytes(b"before\0after")
+    run.reset_mock()
+    assert await tools._poll_jobs([job], read="poll") == "before\0after"
+    run.assert_awaited_once()
+    Path(job.log).unlink()
+    os.mkfifo(job.log)
+    async with asyncio.timeout(2):
+        assert await tools._poll_jobs([job], read="tail") == ""
+        os.mkfifo(job.exit_file)
+        with pytest.raises(ValueError, match="job status"):
+            await tools._wait_jobs([job], timeout=None)
+
+
 async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
     local_runtime, tmp_path
 ):
+    from verifiers.v1.harnesses.utils.compaction import (
+        TOOL_OUTPUT_MAX_BYTES,
+        bound_tool_message,
+    )
     from verifiers.v1.harnesses.utils.remote_shell import (
         _JOB_MAX_BYTES,
         WorkspaceShellTools,
@@ -690,8 +936,9 @@ async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
             name="process",
             arguments=json.dumps({"action": "poll", "session_id": task_id}),
         )
-        output = json.loads((await tools(poll)).content)["output"]
-        assert output == "x" * (_JOB_MAX_BYTES - 4) + "done"
+        result = bound_tool_message((await tools(poll)).model_dump())["content"]
+        assert len(result.encode()) <= TOOL_OUTPUT_MAX_BYTES
+        assert json.loads(result)["output"] == "x" * (_JOB_MAX_BYTES - 4) + "done"
         assert json.loads((await tools(poll)).content)["output"] == ""
         await local_runtime.run(["sh", "-c", 'printf "☃" >> "$1"', "sh", job.log], {})
         assert json.loads((await tools(poll)).content)["output"] == "☃"
@@ -709,9 +956,18 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
 ) -> None:
     from verifiers.v1.harnesses.utils.remote_shell import validate_workspace_tool_paths
 
+    check_volume = AsyncMock(return_value=False)
+    reason = await validate_workspace_tool_paths(
+        {"path": "pipe", "patch": "*** Update File: second"},
+        "/app",
+        check_volume=check_volume,
+    )
+    assert reason and "named pipes" in reason
+    check_volume.assert_awaited_once_with(["/app/pipe", "/app/second"])
+
     skill_root = "/tmp/vf-pi-runs/t1/skills"
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"path": f"{skill_root}/project-codeword/SKILL.md"},
             "/app",
             tool_name="read",
@@ -720,7 +976,7 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         is None
     )
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"path": f"{skill_root}/project-codeword/SKILL.md"},
             "/app",
             tool_name="write",
@@ -730,7 +986,7 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     )
     # Unclassified tool names or write-payload keys must never receive skill_root write access.
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"path": f"{skill_root}/project-codeword/SKILL.md", "content": "overwrite"},
             "/app",
             tool_name="custom_save",
@@ -739,7 +995,7 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         is not None
     )
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"path": f"{skill_root}/project-codeword/SKILL.md"},
             "/app",
             tool_name="delete_file",
@@ -748,7 +1004,7 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         is not None
     )
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"path": "/tmp/vf-pi-runs/t1/models.json"},
             "/app",
             tool_name="read",
@@ -757,7 +1013,7 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         is not None
     )
     assert (
-        validate_workspace_tool_paths(
+        await validate_workspace_tool_paths(
             {"patch": f"*** Update File: {skill_root}/project-codeword/SKILL.md\n"},
             "/app",
             allowed_roots=(skill_root,),

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from verifiers.v1.errors import RelayError, ToolsetError
+from verifiers.v1.runtimes.runtime import run_control
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
@@ -115,12 +116,13 @@ def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None
 
 async def _ensure_session_runtime(
     runtime: Runtime,
+    session_dir: str,
     *,
     task_cls: type | None,
     fuse_workspace: bool = False,
     harness_cls: type | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Probe the image and all source markers in one call, uploading only missing overlays."""
+    """Prepare the private boot directory and probe the image and overlays in one call."""
     task_python = None
     if task_cls is not None and not task_cls.__module__.startswith("verifiers."):
         from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
@@ -157,11 +159,13 @@ async def _ensure_session_runtime(
         check += "assert find_spec('fuse')"
         deps += ("fusepy==3.0.1",)
     markers = "".join(f"test -f {path}/.ready && echo {path}; " for path in overlays)
+    directory = shlex.quote(session_dir)
     probe = await runtime.run(
         [
             "sh",
             "-c",
             (
+                f"mkdir -p -m 700 -- {directory} && chmod 700 -- {directory} || exit 1; "
                 f"{markers}for py in {shlex.join(candidates)}; do "
                 f'if "$py" -I -c {shlex.quote(check)} 2>/dev/null; '
                 'then echo "$py"; break; fi; done'
@@ -169,6 +173,8 @@ async def _ensure_session_runtime(
         ],
         {},
     )
+    if probe.exit_code:
+        raise RelayError("failed to prepare private harness session directory")
     ready = set(probe.stdout.splitlines())
     python = next((py for py in candidates if py in ready), None)
     if python is None:
@@ -296,17 +302,6 @@ class HarnessSessionHandle:
             "control_socket": self.control_socket,
         }
 
-    async def _run_root(self, argv: list[str], env: dict[str, str]) -> Any:
-        """Execute a control command on the harness VM with `working_dir='/'` so
-        `sandboxd` never `chdir`s into the FUSE mountpoint on `workdir` while the
-        session server is starting, quiescing, or tearing down."""
-        from verifiers.v1.runtimes.backends.prime import PrimeBackend
-
-        backend = getattr(self.runtime, "backend", None)
-        if isinstance(backend, PrimeBackend):
-            return await backend.run(self.runtime, argv, env, working_dir="/")
-        return await self.runtime.run(argv, env)
-
     async def start(
         self,
         *,
@@ -325,6 +320,7 @@ class HarnessSessionHandle:
         harness_is_custom = not type(harness).__module__.startswith("verifiers.")
         self._python, extra_env = await _ensure_session_runtime(
             self.runtime,
+            self.dir,
             task_cls=type(task) if needs_task_pkg else None,
             fuse_workspace=harness.needs_workspace_fs,
             harness_cls=type(harness) if harness_is_custom else None,
@@ -371,11 +367,7 @@ class HarnessSessionHandle:
             boot["task_config"] = task.config.model_dump(mode="json")
 
         ready = f"{self.dir}/port-{uuid.uuid4().hex}"
-        q_dir = shlex.quote(self.dir)
         q_cfg = shlex.quote(self.config_path)
-        await self.runtime.run(
-            ["sh", "-c", f"mkdir -p -m 700 -- {q_dir} && chmod 700 -- {q_dir}"], {}
-        )
         await self.runtime.write(self.config_path, json.dumps(boot).encode())
         await self.runtime.run_background(
             [
@@ -396,7 +388,8 @@ class HarnessSessionHandle:
         deadline = time.monotonic() + SESSION_START_SECONDS
         while True:
             wait_s = max(0.2, min(10.0, deadline - time.monotonic()))
-            res = await self._run_root(
+            res = await run_control(
+                self.runtime,
                 [
                     "sh",
                     "-c",
@@ -412,7 +405,6 @@ class HarnessSessionHandle:
                     ready,
                     str(int(time.time() + wait_s) + 1),
                 ],
-                {},
             )
             raw_ready = res.stdout.strip()
             if raw_ready.isdecimal():
@@ -422,7 +414,10 @@ class HarnessSessionHandle:
                 return self.url
             if raw_ready.startswith("ERR:") or time.monotonic() > deadline:
                 log = (
-                    await self._run_root(["tail", "-n", "60", self.log_path], {})
+                    await run_control(
+                        self.runtime,
+                        ["tail", "-n", "60", self.log_path],
+                    )
                 ).stdout
                 raise RelayError(
                     f"harness session server failed to start ({raw_ready or 'timeout'}): "
@@ -437,7 +432,8 @@ class HarnessSessionHandle:
             payload_arg = f"@{payload_path}"
         else:
             payload_arg = encoded
-        result = await self._run_root(
+        result = await run_control(
+            self.runtime,
             [
                 self._python if self.runtime.type == "subprocess" else "python3",
                 "-I",
@@ -447,7 +443,6 @@ class HarnessSessionHandle:
                 route,
                 payload_arg,
             ],
-            {},
         )
         if result.exit_code != 0:
             raise RelayError(
@@ -532,7 +527,7 @@ class HarnessSessionHandle:
             "fi"
         )
         with contextlib.suppress(Exception):
-            result = await self._run_root(["sh", "-c", check], {})
+            result = await run_control(self.runtime, ["sh", "-c", check])
             lines = result.stdout.splitlines()
             if lines and lines[0] == "DEAD":
                 tail = "\n".join(lines[1:]).strip()
@@ -550,13 +545,13 @@ class HarnessSessionHandle:
         with contextlib.suppress(Exception):
             await self._call("/shutdown", {})
         with contextlib.suppress(Exception):
-            await self._run_root(
+            await run_control(
+                self.runtime,
                 [
                     "sh",
                     "-c",
                     f'kill "$(cat {shlex.quote(self.pid_path)})" 2>/dev/null; rm -rf {shlex.quote(self.dir)}',
                 ],
-                {},
             )
 
 

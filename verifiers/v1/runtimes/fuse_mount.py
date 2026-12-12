@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import posixpath
+import select
 import shlex
 import shutil
 import stat as stat_mod
@@ -29,6 +30,7 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,8 +42,10 @@ if TYPE_CHECKING:
 _CACHE_TTL = 15.0
 _MAX_STAT_CACHE_ENTRIES = 8192
 _MAX_DIR_CACHE_ENTRIES = 512
+_MAX_FS_REPLY_BYTES = 16 * 1024 * 1024
+_MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
-_FUSE_OP_TIMEOUT = 20.0
+FUSE_OP_TIMEOUT = 5.0
 _RETRYABLE_READS = {"stat", "fstat", "readdir", "readlink", "read"}
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
@@ -60,6 +64,13 @@ _ROOT_SYNTHETIC_ST = {
 FUSE_START_SECONDS = 30
 
 
+def fs_time_left(expires: float | None) -> float:
+    """Share a single request budget across loopback retries and snapshot holds."""
+    if expires is None:
+        return FUSE_OP_TIMEOUT
+    return min(FUSE_OP_TIMEOUT, expires - time.time())
+
+
 def _b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -76,33 +87,29 @@ def _prepare_mountpoint(mountpoint: str) -> None:
     os.makedirs(mountpoint, exist_ok=True)
 
 
-def _parse_stat_line(line: str) -> dict[str, int]:
-    f_hex, sz, nl, uid, gid, at, mt, ct = line.split()[:8]
-    return {
-        "mode": int(f_hex, 16),
-        "size": int(sz),
-        "nlink": int(nl),
-        "uid": int(uid),
-        "gid": int(gid),
-        "atime": int(at),
-        "mtime": int(mt),
-        "ctime": int(ct),
-    }
+def _parse_stat_line(line: str) -> list[int]:
+    mode, *fields = line.split()
+    return [int(mode, 16), *map(int, fields)]
 
 
-def _to_fuse_stat(st: dict[str, Any]) -> dict[str, int]:
-    size = int(st.get("size", 0))
-    mtime = int(st.get("mtime", 0))
+def _to_fuse_stat(values: list[int]) -> dict[str, int]:
+    # Both executors send one compact record per file in _STAT_FMT order.
+    mode, size, nlink, uid, gid, atime, mtime, ctime = values
+    # Linux opens a FIFO inside the harness without ever calling FUSE.open.
+    # Keep the name visible but route opens through the workspace's regular-file
+    # check, which rejects the pipe instead of waiting for a local writer.
+    if stat_mod.S_ISFIFO(mode):
+        mode = stat_mod.S_IFREG
     return {
-        "st_mode": int(st["mode"]),
+        "st_mode": mode,
         "st_size": size,
         "st_blocks": (size + 511) // 512,
-        "st_nlink": int(st.get("nlink", 1)),
-        "st_uid": int(st.get("uid", 0)),
-        "st_gid": int(st.get("gid", 0)),
-        "st_atime": int(st.get("atime", 0)),
+        "st_nlink": nlink,
+        "st_uid": uid,
+        "st_gid": gid,
+        "st_atime": atime,
         "st_mtime": mtime,
-        "st_ctime": int(st.get("ctime", mtime)),
+        "st_ctime": ctime,
     }
 
 
@@ -113,15 +120,16 @@ def _to_fuse_stat(st: dict[str, Any]) -> dict[str, int]:
 _FS_WORKER_NAME = "vf_workspace_fs"
 _FS_WORKER_PID = "vf-workspace-fs-0"
 _FS_WORKER_SCRIPT = r"""
-import base64, errno, itertools, json, os, posixpath, stat, sys
+import base64, errno, itertools, json, os, posixpath, stat, sys, time
 
 ROOT = os.path.realpath(sys.argv[1])
 handles = {}
-next_handle = itertools.count(1)
-_ST_KEYS = ("mode", "size", "nlink", "uid", "gid", "atime", "mtime", "ctime")
+last_dir, looked_up = None, set()
+MAX_CHILDREN, MAX_REPLY = map(int, sys.argv[2:])
 
-def _st_dict(s):
-    return {k: int(getattr(s, f"st_{k}")) for k in _ST_KEYS}
+def _metadata(s):
+    return (s.st_mode, s.st_size, s.st_nlink, s.st_uid, s.st_gid,
+            int(s.st_atime), int(s.st_mtime), int(s.st_ctime))
 
 def _abs_path(rel):
     rel = (rel or "").lstrip("/")
@@ -145,9 +153,41 @@ def _guard_parent(full):
     parent, base = os.path.split(full)
     return os.path.join(_guard_resolved(parent, must_exist=True), base)
 
+def _listing(directory, prefetch=False):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if prefetch:
+            limit = min(8192, MAX_CHILDREN)
+            with os.scandir(fd) as it:
+                names = [e.name for e in itertools.islice(it, limit + 1)]
+            if len(names) > limit:
+                return {}
+        else:
+            names = os.listdir(fd)
+        if len(names) > MAX_CHILDREN:
+            return {"names": names}
+        entries = {}
+        for name in names:
+            try:
+                entries[name] = _metadata(os.lstat(name, dir_fd=fd))
+            except OSError:
+                continue
+        return {"peers" if prefetch else "entries": entries}
+    finally:
+        os.close(fd)
+
 def _handle(req):
     op = req["op"]
-    if op in ("read", "write", "fstat", "ftruncate", "fsync", "release"):
+    # Input accepted by sandboxd can still be queued behind a stopped worker.
+    # Drop expired work before executing it, but always close descriptors.
+    if op == "release":
+        for fh in req["handles"]:
+            if fh in handles:
+                os.close(handles.pop(fh))
+        return None
+    if time.time() >= req["expires"]:
+        raise OSError(errno.ETIMEDOUT, "expired workspace-fs request")
+    if op in ("read", "write", "fstat", "ftruncate", "fsync"):
         fh = req["fh"]
         if fh not in handles:
             raise OSError(errno.EBADF, "unknown workspace file handle")
@@ -160,13 +200,11 @@ def _handle(req):
             # Linux honors O_APPEND on pwrite, including concurrent workspace appends.
             return {"written": os.pwrite(fd, data, int(req["offset"]))}
         if op == "fstat":
-            return {"st": _st_dict(os.fstat(fd))}
+            return {"st": _metadata(os.fstat(fd))}
         if op == "ftruncate":
             os.ftruncate(fd, int(req["size"]))
         elif op == "fsync":
             (os.fdatasync if req["datasync"] else os.fsync)(fd)
-        else:
-            os.close(handles.pop(fh))
         return {}
     full = _abs_path(req.get("path", ""))
     if op == "open":
@@ -177,22 +215,28 @@ def _handle(req):
         else:
             safe = _guard_resolved(full, not flags & os.O_CREAT, require_regular=True)
         fd = os.open(safe, flags | os.O_NOFOLLOW | os.O_NONBLOCK, int(req["mode"]) & 0o7777)
-        fh = next(next_handle)
+        fh = req["fh"]
         handles[fh] = fd
         return {"fh": fh}
     if op == "stat":
-        return {"st": _st_dict(os.lstat(_guard_parent(full)))}
-    if op == "readdir":
-        resolved = _guard_resolved(full, must_exist=True)
-        entries = []
-        with os.scandir(resolved) as it:
-            for entry in it:
+        global last_dir
+        path = _guard_parent(full)
+        result = {"st": _metadata(os.lstat(path))}
+        # Only read ahead on a run of distinct, successful sibling lookups.
+        parent, name = posixpath.split(path)
+        if parent != last_dir:
+            last_dir = parent
+            looked_up.clear()
+        if len(looked_up) < 4:
+            looked_up.add(name)
+            if len(looked_up) == 4:
                 try:
-                    s = entry.stat(follow_symlinks=False)
+                    result.update(_listing(parent, prefetch=True))
                 except OSError:
-                    continue
-                entries.append({"name": entry.name, "st": _st_dict(s)})
-        return {"entries": entries}
+                    pass  # A single lookup need not have permission to list.
+        return result
+    if op == "readdir":
+        return _listing(_guard_resolved(full, must_exist=True))
     if op == "readlink":
         return {"target": os.readlink(_guard_parent(full))}
     if op == "truncate":
@@ -225,21 +269,35 @@ def _handle(req):
         return {}
     raise OSError(errno.ENOSYS, op)
 
-out = sys.stdout.buffer
-for raw in sys.stdin.buffer:
-    if not raw.strip():
-        continue
-    req_id = ""
+def _encode(resp):
+    data = json.dumps(resp, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+    if len(data) <= MAX_REPLY:
+        return data
+    if "peers" in resp:
+        del resp["peers"]
+        return _encode(resp)
+    if "entries" in resp:
+        # Long names can hit the byte budget before the entry count.
+        return _encode({"ok": True, "names": list(resp["entries"])})
+    return json.dumps({"ok": False, "errno": errno.EOVERFLOW}).encode()
+
+def _serve(raw):
+    key, _, body = raw.partition(b" ")
     try:
-        req = json.loads(raw)
-        req_id = req.get("id", "")
-        resp = {"id": req_id, "ok": True, **_handle(req)}
+        result = _handle(json.loads(body))
+        if result is None:  # release is complete at the transport acknowledgement
+            return
+        resp = {"ok": True, **result}
     except OSError as exc:
-        resp = {"id": req_id, "ok": False, "errno": exc.errno or errno.EIO, "error": str(exc)}
+        resp = {"ok": False, "errno": exc.errno or errno.EIO, "error": str(exc)}
     except Exception as exc:
-        resp = {"id": req_id, "ok": False, "errno": errno.EIO, "error": str(exc)}
-    out.write((json.dumps(resp) + "\n").encode())
-    out.flush()
+        resp = {"ok": False, "errno": errno.EIO, "error": str(exc)}
+    out.write(key + b" " + _encode(resp) + b"\n")
+
+out = sys.stdout.buffer
+out.write(b"1")  # Ready. No request has been submitted yet.
+for raw in sys.stdin.buffer:
+    _serve(raw)
 """
 
 
@@ -258,6 +316,10 @@ class _ShellFile:
             f"[ -f {q} ] && exec 3{redirect}{q} || exit {errno.ESTALE}; "
             f"[ \"$(stat -Lc '%d:%i' /proc/self/fd/3)\" = {shlex.quote(self.identity)} ] || exit {errno.ESTALE}; "
         )
+
+
+def _fs_error(code: int, message: str) -> bytes:
+    return json.dumps({"ok": False, "errno": code, "error": message}).encode()
 
 
 class WorkspaceFSClient:
@@ -280,12 +342,17 @@ class WorkspaceFSClient:
         self.bridge = bridge
         self._worker_state: str = "unprobed" if bridge is not None else "disabled"
         self._worker_init_lock = asyncio.Lock()
-        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._opening: asyncio.Task[dict] | None = None
+        self._pending: dict[bytes, asyncio.Future[bytes]] = {}
         self._reader_task: asyncio.Task[None] | None = None
+        self._slots = asyncio.Semaphore(16)
+        self._sending = asyncio.Lock()
+        self._batch: dict[bytes, bytes] = {}
         self._stream_seq: int = 0
         self._shell_files: dict[int, _ShellFile] = {}
-        # Disjoint from the worker's handles even if the worker exits mid-run.
-        self._next_shell_fh = itertools.count(1 << 63)
+        # Unique across worker and fallback, even if a reply gets lost.
+        self._next_fh = itertools.count(1)
+        self._releases: set[int] = set()
 
     def _abs_path(self, rel: str) -> str:
         rel = (rel or "").lstrip("/")
@@ -299,27 +366,27 @@ class WorkspaceFSClient:
     ) -> str:
         """Ensure symlinks inside the workspace cannot escape `self.root` or target special files."""
         q, root_q = shlex.quote(full), shlex.quote(self.root)
-        check_reg = (
-            ' && { [ ! -e "$r" ] || [ -f "$r" ] || exit 4; }' if require_regular else ""
-        )
-        mode = "-e" if must_exist else "-m"
+        # readlink -f handles a missing final component on both GNU and BusyBox.
+        # Mark the end so shell substitution preserves trailing newlines.
         script = (
-            f"r=$(realpath {mode} -- {q} 2>/dev/null || readlink -f -- {q} 2>/dev/null) || exit 2; "
-            f'case "$r" in {root_q}|{root_q}/*) ;; *) exit 3;; esac'
-            f"{check_reg}; printf '%s' \"$r\""
+            f"r=$(readlink -fn -- {q} 2>/dev/null && printf .) || exit 2; "
+            "r=${r%.}; "
+            f'case "$r" in {root_q}|{root_q}/*) ;; *) exit 3;; esac; '
         )
-        res = await self.runtime.run(["sh", "-c", script], {})
+        if must_exist:
+            script += '[ -e "$r" ] || exit 2; '
+        if require_regular:
+            script += '[ ! -e "$r" ] || [ -f "$r" ] || exit 4; '
+        res = await self.runtime.run(["sh", "-c", script + 'printf %s "$r"'], {})
         if res.exit_code == 2:
-            if must_exist:
-                raise OSError(errno.ENOENT, full)
-            return full
+            raise OSError(errno.ENOENT, full)
         if res.exit_code == 3:
             raise OSError(errno.EACCES, f"resolved path escapes workspace root: {full}")
         if res.exit_code == 4:
             raise OSError(errno.EINVAL, f"not a regular file: {full}")
         if res.exit_code != 0:
             raise OSError(errno.EIO, res.stderr)
-        return res.stdout or full
+        return res.stdout
 
     async def _guard_parent(self, full: str) -> str:
         """Confine `dirname(full)` within `self.root` without following a leaf symlink."""
@@ -334,52 +401,57 @@ class WorkspaceFSClient:
             raise OSError(err_no, res.stderr)
         return res.stdout
 
-    async def _read_range(self, file: _ShellFile, offset: int, size: int) -> bytes:
-        from verifiers.v1.runtimes.base import _drain
+    async def _transfer(
+        self, file: _ShellFile, offset: int, *, size: int = 0, data: str | None = None
+    ) -> dict[str, Any]:
+        from verifiers.v1.runtimes.base import collect_process
 
-        if size <= 0:
-            return b""
-        script = file.pin(write=False) + (
-            "dd if=/proc/self/fd/3 bs=65536 iflag=skip_bytes,count_bytes "
-            f"skip={offset} count={size} status=none 2>/dev/null || "
-            f"tail -c +{offset + 1} -- /proc/self/fd/3 | head -c {size}"
-        )
-        proc = await self.runtime.exec(["sh", "-c", script], {})
-        try:
-            data, stderr, rc = await asyncio.gather(
-                _drain(proc.stdout), _drain(proc.stderr), proc.wait()
+        stdin = b""
+        script = file.pin(write=data is not None)
+        if data is None:
+            if size <= 0:
+                return {"data": ""}
+            script += (
+                "dd if=/proc/self/fd/3 bs=65536 iflag=skip_bytes,count_bytes "
+                f"skip={offset} count={size} status=none || "
+                f"tail -c +{offset + 1} -- /proc/self/fd/3 | head -c {size}"
             )
-            if rc == errno.ESTALE:
-                raise OSError(errno.ESTALE, file.path)
-            if rc:
-                raise OSError(
-                    errno.EIO,
-                    stderr.decode(errors="replace") or f"read_range failed ({rc})",
-                )
-            return data
-        finally:
-            with contextlib.suppress(Exception):
-                await proc.abandon()
+        else:
+            stdin = base64.b64decode(data)
+            if not stdin:
+                return {"written": 0}
+            # Live sessions have no stdin EOF. Probe the dd flags before
+            # consuming input, then read exactly one block without a temp file.
+            target = (
+                ">&3"
+                if file.flags & os.O_APPEND
+                else f"of=/proc/self/fd/3 seek={offset} conv=notrunc"
+            )
+            # Drain rejected input too, so a broken pipe cannot hide ESTALE.
+            script = f"trap 'head -c {len(stdin)} >/dev/null' EXIT; " + script
+            script += (
+                "trap - EXIT; "
+                "if dd if=/dev/null iflag=fullblock oflag=seek_bytes; then "
+                f"set -- bs={len(stdin)} count=1 iflag=fullblock oflag=seek_bytes; "
+                f"else set -- bs=1 count={len(stdin)}; fi; "
+                f'dd "$@" {target}'
+            )
 
-    async def _write_range(self, file: _ShellFile, offset: int, data: bytes) -> int:
-        tmp = f"/tmp/.vf-wr-{uuid.uuid4().hex}"
-        qt = shlex.quote(tmp)
-        try:
-            await self.runtime.write(tmp, data)
-            script = file.pin(write=True)
-            if file.flags & os.O_APPEND:
-                script += f"cat {qt} >&3"
-            else:
-                script += (
-                    f"dd if={qt} of=/proc/self/fd/3 bs=65536 seek={offset} "
-                    "oflag=seek_bytes conv=notrunc status=none 2>/dev/null || "
-                    f"dd if={qt} of=/proc/self/fd/3 bs=1 seek={offset} conv=notrunc"
-                )
-            await self._sh(["sh", "-c", script])
-            return len(data)
-        finally:
-            with contextlib.suppress(Exception):
-                await self.runtime.run(["rm", "-f", "--", tmp], {})
+        async def encode(stream: AsyncIterator[bytes]) -> bytes:
+            buf = bytearray()
+            async for chunk in stream:
+                if len(buf) + len(chunk) > size:
+                    raise OSError(errno.EOVERFLOW, file.path)
+                buf.extend(chunk)
+            return base64.b64encode(buf)
+
+        proc = await self.runtime.exec(["sh", "-c", "exec 2>/dev/null; " + script], {})
+        res = await collect_process(proc, collect=encode, stdin=stdin)
+        if res.exit_code:
+            raise OSError(
+                errno.ESTALE if res.exit_code == errno.ESTALE else errno.EIO, file.path
+            )
+        return {"written": len(stdin)} if data is not None else {"data": res.stdout}
 
     async def close_reader(self) -> None:
         task, self._reader_task = self._reader_task, None
@@ -401,103 +473,211 @@ class WorkspaceFSClient:
             self._reader_task = asyncio.create_task(self._pump_worker_stdout())
         return True
 
-    async def _open_worker(self, bridge: ExecutionConnection) -> None:
-        probe = await self.runtime.run(
+    def start_worker(self) -> None:
+        if self.bridge is None or self._opening is not None:
+            return
+        # Resolve the interpreter and start the worker in one workspace exec.
+        self.bridge.register(
+            _FS_WORKER_NAME,
             [
                 "sh",
                 "-c",
-                "command -v python3 || command -v /usr/bin/python3 || command -v /usr/local/bin/python3",
+                (
+                    # Keep sitecustomize out of the protocol and diagnostics
+                    # out of the SDK's unconsumed stderr queue.
+                    "exec 2>/dev/null; "
+                    "py=$(command -v python3 || command -v /usr/bin/python3 || "
+                    "command -v /usr/local/bin/python3) || exit 1; "
+                    'exec "$py" -I -S -u -c "$@"'
+                ),
+                _FS_WORKER_NAME,
+                _FS_WORKER_SCRIPT,
+                self.root,
+                str(_MAX_CACHED_CHILDREN),
+                str(_MAX_FS_REPLY_BYTES - 33),  # Request UUID and separator.
             ],
             {},
         )
-        if probe.exit_code or not probe.stdout.strip():
-            self._worker_state = "disabled"
-            return
-        py = probe.stdout.strip().splitlines()[0]
-        if _FS_WORKER_NAME not in bridge.commands:
-            bridge.register(
-                _FS_WORKER_NAME,
-                [py, "-I", "-u", "-c", _FS_WORKER_SCRIPT, self.root],
-                {},
-            )
+        self._opening = self.bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME)
+        # A harness may never touch the mount. Observe even an unused start.
+        self._opening.add_done_callback(
+            lambda task: task.exception() if not task.cancelled() else None
+        )
+
+    async def _open_worker(self, bridge: ExecutionConnection) -> None:
+        self.start_worker()
+        assert self._opening is not None
         try:
-            await asyncio.shield(bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME))
+            await asyncio.shield(self._opening)
+            # A single byte distinguishes a live worker from a shell without
+            # Python before we send anything that could modify the workspace.
+            stream = bridge.iter_stream(_FS_WORKER_PID, "stdout", replay=False)
+            async with contextlib.aclosing(stream):
+                self._stream_seq, ready = await anext(stream, (0, b""))
+            self._worker_state = "ready" if ready == b"1" else "disabled"
         except Exception:  # noqa: BLE001 - minimal images use the POSIX fallback
             self._worker_state = "disabled"
+
+    def _deliver(self, frame: bytearray, *, oversized: bool = False) -> None:
+        # The prefix is the 32-byte request UUID and a space. Leave the JSON
+        # (possibly a large directory) to the isolated FUSE process.
+        if frame[32:33] != b" ":
+            return
+        key = bytes(frame[:32])
+        future = self._pending.get(key)
+        if future is None or future.done():
+            return  # The caller still has to clean up an expired open.
+        del self._pending[key]
+        if oversized:
+            future.set_result(
+                _fs_error(errno.EOVERFLOW, "workspace-fs reply too large")
+            )
         else:
-            self._worker_state = "ready"
+            future.set_result(bytes(memoryview(frame)[33:]))
+
+    def _fail_pending(self, keys: Iterable[bytes], reason: str) -> None:
+        for key in keys:
+            future = self._pending.get(key)
+            if future is not None and not future.done():
+                future.set_result(_fs_error(errno.EIO, reason))
 
     async def _pump_worker_stdout(self) -> None:
-        buf = bytearray()
+        assert self.bridge is not None
+        frame: bytearray | None = bytearray()
+        reason = "workspace fs worker stream closed"
         try:
-            assert self.bridge is not None
-            while not self.bridge.closed:
-                try:
-                    async for seq, chunk in self.bridge.iter_stream(
-                        _FS_WORKER_PID,
-                        "stdout",
-                        after_seq=self._stream_seq,
-                        replay=False,
-                    ):
-                        self._stream_seq = seq
-                        buf.extend(chunk)
-                        while (nl := buf.find(b"\n")) != -1:
-                            line = bytes(buf[:nl])
-                            del buf[: nl + 1]
-                            if not line.strip():
-                                continue
-                            try:
-                                msg = json.loads(line)
-                            except ValueError:
-                                continue
-                            fut = self._pending.pop(str(msg.get("id", "")), None)
-                            if fut is not None and not fut.done():
-                                fut.set_result(msg)
-                    self._worker_state = "disabled"
-                    break
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001
-                    await asyncio.sleep(0.05)
+            async for seq, chunk in self.bridge.iter_stream(
+                _FS_WORKER_PID, "stdout", after_seq=self._stream_seq, replay=False
+            ):
+                self._stream_seq = seq
+                # Scan each chunk once. Discard an oversized frame up to its
+                # newline so it cannot consume the harness heap or break later I/O.
+                for index, part in enumerate(chunk.split(b"\n")):
+                    if index:
+                        if frame is not None:
+                            self._deliver(frame)
+                        frame = bytearray()
+                    if frame is not None:
+                        frame.extend(part)
+                        if len(frame) > _MAX_FS_REPLY_BYTES:
+                            self._deliver(frame, oversized=True)
+                            frame = None
+        except Exception as exc:  # noqa: BLE001 - only future calls may use the fallback
+            reason = f"workspace fs worker stream failed: {type(exc).__name__}"
         finally:
-            for fut in list(self._pending.values()):
-                if not fut.done():
-                    fut.set_exception(
-                        OSError(errno.EIO, "workspace fs worker stream closed")
-                    )
+            self._fail_pending(self._pending, reason)
             self._pending.clear()
+        # A checkpoint cancels just the reader and leaves the worker live.
+        self._worker_state = "disabled"
+
+    async def _send(self, payload: bytes, req_id: str) -> None:
+        assert self.bridge is not None
+        # Keep idempotent closes until accepted. The next request also
+        # collects abandoned opens even if their reply was lost.
+        releasing = list(self._releases)
+        if releasing:
+            close = json.dumps({"op": "release", "handles": releasing}).encode()
+            payload = b"- " + close + b"\n" + payload
+        await self.bridge.write_worker(_FS_WORKER_PID, payload, req_id)
+        self._releases.difference_update(releasing)
 
     async def _call_worker(
-        self, op: str, path: str = "", **kwargs: Any
-    ) -> dict[str, Any]:
-        assert self.bridge is not None
+        self, op: str, path: str, fut: asyncio.Future[bytes], **kwargs: Any
+    ) -> bytes:
+        if op == "release":
+            # Let another request carry the close without delaying that request.
+            await asyncio.sleep(0.001)
+            async with self._sending:
+                if self._releases:
+                    await self._send(b"", uuid.uuid4().hex)
+            return b'{"ok":true}'
         req_id = uuid.uuid4().hex
-        line = (
-            json.dumps({"id": req_id, "op": op, "path": path, **kwargs}) + "\n"
-        ).encode()
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending[req_id] = fut
+        key = req_id.encode()
+        # Share a send for adjacent reads queued behind an RPC.
+        # Never batch a filesystem mutation or retry an open with a lost reply.
+        if op in _RETRYABLE_READS or (
+            op == "open"
+            and not kwargs["flags"] & (os.O_ACCMODE | os.O_TRUNC | os.O_CREAT)
+        ):
+            batch = self._batch
+        else:
+            batch, self._batch = {}, {}
+        batch[key] = (
+            key + b" " + json.dumps({"op": op, "path": path, **kwargs}).encode() + b"\n"
+        )
+        self._pending[key] = fut
         try:
-            await asyncio.shield(self.bridge.write_worker(_FS_WORKER_PID, line, req_id))
-            resp = await fut
+            async with self._sending:
+                if batch and not fut.done():
+                    if batch is self._batch:
+                        self._batch = {}
+                    try:
+                        await self._send(b"".join(batch.values()), req_id)
+                    except BaseException:
+                        batch.pop(key, None)
+                        self._fail_pending(batch, "workspace fs input interrupted")
+                        raise
+                    finally:
+                        batch.clear()
+            return await fut
         finally:
-            self._pending.pop(req_id, None)
-        if not resp.get("ok", False):
-            raise OSError(
-                int(resp.get("errno") or errno.EIO), str(resp.get("error") or op)
-            )
-        resp.pop("id", None)
-        resp.pop("ok", None)
-        return resp
+            batch.pop(key, None)
+            # _deliver removes the key only when an actual reply arrives.
+            # A timed-out or interrupted send can still have opened a file.
+            if self._pending.pop(key, None) is not None and op == "open":
+                self._releases.add(kwargs["fh"])
+
+    def defer_release(self, fh: int) -> None:
+        """Remember a kernel close even when a checkpoint has detached the worker."""
+        if self._worker_state == "ready":
+            self._releases.add(fh)
+        else:
+            self._shell_files.pop(fh, None)
+
+    async def request(self, op: str, path: str = "", **kwargs: Any) -> bytes:
+        """Return the JSON reply ready for the loopback HTTP response."""
+        reply = asyncio.get_running_loop().create_future()
+        if op == "open":
+            kwargs["fh"] = next(self._next_fh)
+        elif op == "release":
+            self.defer_release(kwargs["fh"])
+            if self._worker_state != "ready":
+                return b'{"ok":true}'
+        try:
+            timeout = fs_time_left(kwargs.pop("expires", None))
+            if timeout <= 0:
+                raise TimeoutError
+            # The two VMs have different monotonic clock origins.
+            expires = time.time() + timeout
+            async with asyncio.timeout(timeout), self._slots:
+                if await self._ensure_worker():
+                    return await self._call_worker(
+                        op, path, reply, expires=expires, **kwargs
+                    )
+                result = await self._call_inner(op, path, **kwargs)
+                return json.dumps({"ok": True, **result}).encode()
+        except asyncio.CancelledError:
+            # A cancelled caller cannot use even an already delivered handle.
+            if op == "open":
+                self.defer_release(kwargs["fh"])
+            raise
+        except Exception as exc:
+            # A worker reply can beat a lost or timed-out stdin acknowledgement.
+            # Discarding it would, for example, leak a successful open.
+            if reply.done() and not reply.cancelled():
+                return reply.result()
+            if isinstance(exc, TimeoutError):
+                raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
+            raise
 
     async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
-        try:
-            async with asyncio.timeout(_FUSE_OP_TIMEOUT):
-                if await self._ensure_worker():
-                    return await self._call_worker(op, path, **kwargs)
-                return await self._call_inner(op, path, **kwargs)
-        except TimeoutError as exc:
-            raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
+        """Decode a reply for in-process users."""
+        result = json.loads(await self.request(op, path, **kwargs))
+        if not result.pop("ok"):
+            raise OSError(
+                int(result.get("errno") or errno.EIO), str(result.get("error") or op)
+            )
+        return result
 
     async def _call_inner(
         self, op: str, path: str = "", **kwargs: Any
@@ -544,32 +724,27 @@ class WorkspaceFSClient:
                 raise OSError(res.exit_code, full)
             if res.exit_code:
                 raise OSError(errno.EACCES, full)
-            fh = next(self._next_shell_fh)
+            fh = kwargs["fh"]
             self._shell_files[fh] = _ShellFile(safe, res.stdout.strip(), flags)
             return {"fh": fh}
-        if op in ("read", "write", "fstat", "ftruncate", "fsync", "release"):
+        if op in ("read", "write", "fstat", "ftruncate", "fsync"):
             fh = kwargs["fh"]
             file = self._shell_files.get(fh)
             if file is None:
                 raise OSError(errno.EBADF, "unknown workspace file handle")
-            if op == "release":
-                del self._shell_files[fh]
-                return {}
             access = file.flags & os.O_ACCMODE
             if op == "read":
                 if access == os.O_WRONLY:
                     raise OSError(errno.EBADF, file.path)
-                data = await self._read_range(
-                    file, int(kwargs["offset"]), int(kwargs["size"])
+                return await self._transfer(
+                    file, int(kwargs["offset"]), size=int(kwargs["size"])
                 )
-                return {"data": _b64e(data)}
             if op in ("write", "ftruncate") and access == os.O_RDONLY:
                 raise OSError(errno.EBADF, file.path)
             if op == "write":
-                written = await self._write_range(
-                    file, int(kwargs["offset"]), base64.b64decode(kwargs["data"])
+                return await self._transfer(
+                    file, int(kwargs["offset"]), data=kwargs["data"]
                 )
-                return {"written": written}
             script = file.pin(write=access != os.O_RDONLY)
             if op == "fstat":
                 out = await self._sh(
@@ -592,6 +767,8 @@ class WorkspaceFSClient:
                 raise OSError(errno.ENOENT, full)
             return {"st": _parse_stat_line(res.stdout.strip())}
         if op == "readdir":
+            from verifiers.v1.runtimes.base import OUTPUT_TAIL_BYTES
+
             resolved = await self._guard_resolved(full, must_exist=True)
             rq = shlex.quote(resolved)
             script = (
@@ -605,15 +782,30 @@ class WorkspaceFSClient:
             res = await self.runtime.run(["sh", "-c", script], {})
             if res.exit_code == 2:
                 raise OSError(errno.ENOENT, full)
-            raw_out = res.stdout
-            records = raw_out.split("\0") if "\0" in raw_out else raw_out.splitlines()
+            if res.exit_code:
+                raise OSError(errno.EIO, res.stderr)
+            # Prime keeps the tail of run() output. A partial listing could
+            # silently hide files. Retry without metadata before failing closed.
+            if len(res.stdout.encode()) >= OUTPUT_TAIL_BYTES:
+                names = await self._sh(
+                    [
+                        "sh",
+                        "-c",
+                        f"cd -- {rq} && find . -maxdepth 1 -mindepth 1 -print0",
+                    ]
+                )
+                if len(names.encode()) >= OUTPUT_TAIL_BYTES:
+                    raise OSError(errno.EOVERFLOW, full)
+                return {"names": [n.removeprefix("./") for n in names.split("\0") if n]}
+            records = res.stdout.split("\0")
+            pairs = (r.split("\t", 1) for r in records if "\t" in r)
+            if len(records) > _MAX_CACHED_CHILDREN + 1:
+                return {"names": [n.removeprefix("./") for _, n in pairs]}
             return {
-                "entries": [
-                    {"name": name.removeprefix("./"), "st": _parse_stat_line(meta)}
-                    for rec in records
-                    if "\t" in rec
-                    for meta, name in (rec.split("\t", 1),)
-                ]
+                "entries": {
+                    name.removeprefix("./"): _parse_stat_line(meta)
+                    for meta, name in pairs
+                }
             }
         if op == "truncate":
             resolved = await self._guard_resolved(
@@ -624,7 +816,7 @@ class WorkspaceFSClient:
         if op == "readlink":
             safe = await self._guard_parent(full)
             out = await self._sh(["readlink", "--", safe], errno.EINVAL)
-            return {"target": out.rstrip("\n")}
+            return {"target": out.removesuffix("\n")}
         if op == "chmod":
             resolved = await self._guard_resolved(full, must_exist=True)
             await self._sh(
@@ -701,20 +893,34 @@ class _HttpFSClient:
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
         }
-        self._local = threading.local()
+        # libfuse threads enter Python via ctypes. Thread-local values can
+        # disappear at every callback, opening a new socket for each syscall.
+        self._idle: list[http.client.HTTPConnection] = []
+        self._lock = threading.Lock()
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
-        body = json.dumps({"op": op, "path": path, **kwargs}).encode()
-        if not hasattr(self._local, "conn"):
-            self._local.conn = http.client.HTTPConnection(
-                self._host, self._port, timeout=_FUSE_OP_TIMEOUT + 5
+        body = json.dumps(
+            {"op": op, "path": path, "expires": time.time() + FUSE_OP_TIMEOUT, **kwargs}
+        ).encode()
+        with self._lock:
+            conn = self._idle.pop() if self._idle else None
+        if conn is None:
+            conn = http.client.HTTPConnection(
+                self._host, self._port, timeout=FUSE_OP_TIMEOUT + 5
             )
-        conn = self._local.conn
+        elif conn.sock is not None and select.select([conn.sock], [], [], 0)[0]:
+            # No reply is pending. Readability means the peer closed it.
+            conn.close()
         for attempt in range(2):
             try:
                 conn.request("POST", self._path, body=body, headers=self._headers)
                 resp = conn.getresponse()
                 data = json.loads(resp.read())
+                with self._lock:
+                    if len(self._idle) < 16:
+                        self._idle.append(conn)
+                    else:
+                        conn.close()
                 break
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 # close() resets HTTPConnection. The next request reconnects.
@@ -761,6 +967,8 @@ def _make_fuse_ops(
             self._cache_lock = threading.Lock()
             self._stat_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
             self._dir_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+            # Keep one short-lived batch of positive hints, never a directory listing.
+            self._peers: dict[tuple[int, str], _CacheEntry] = {}
             self._consecutive_failures = 0
             self._circuit_open_until = 0.0
 
@@ -778,11 +986,16 @@ def _make_fuse_ops(
             with self._cache_lock:
                 if mtime != self._seen_invalidate_ns:
                     self._seen_invalidate_ns = mtime
-                    self._cache_epoch += 1
-                    self._stat_cache.clear()
-                    self._dir_cache.clear()
+                    self._clear_cache()
                     self._consecutive_failures = 0
                     self._circuit_open_until = 0.0
+
+        def _clear_cache(self) -> None:
+            # Caller holds _cache_lock. Discard replies already in flight too.
+            self._cache_epoch += 1
+            self._stat_cache.clear()
+            self._dir_cache.clear()
+            self._peers.clear()
 
         def _invalidate(self, rel_path: str, *, subtree: bool = False) -> None:
             with self._cache_lock:
@@ -798,33 +1011,46 @@ def _make_fuse_ops(
                         for k in [k for k in cache if k.startswith(prefix)]:
                             cache.pop(k, None)
 
-        def _record_failure(self, transport_error: bool) -> None:
-            with self._cache_lock:
-                if transport_error:
-                    self._consecutive_failures += 1
-                    if self._consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
-                        self._circuit_open_until = (
-                            time.monotonic() + _CIRCUIT_BREAKER_COOLDOWN
-                        )
-                else:
-                    self._consecutive_failures = 0
-
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
+            # Retrying an open descriptor can bypass path lookups after a
+            # workspace command signals recovery.
+            if self._circuit_open_until and op != "release":
+                self._check_invalidation()
             with self._cache_lock:
-                if op != "release" and time.monotonic() < self._circuit_open_until:
-                    raise FuseOSError(errno.EIO)
+                probe = op != "release" and self._circuit_open_until != 0
+                if probe:
+                    if time.monotonic() < self._circuit_open_until:
+                        raise FuseOSError(errno.EIO)
+                    # Allow just one probe after cooldown, even under parallel I/O.
+                    self._circuit_open_until = float("inf")
+            code = 0
             try:
-                res = rpc.call(op, path.lstrip("/"), **kwargs)
+                return rpc.call(op, path.lstrip("/"), **kwargs)
             except Exception as exc:
                 code = (
                     exc.errno if isinstance(exc, OSError) and exc.errno else errno.EIO
                 )
-                self._record_failure(code in (errno.EIO, errno.ETIMEDOUT))
+                if code == errno.ENOENT and op == "open":
+                    self._invalidate(path)
                 raise FuseOSError(code) from exc
-            with self._cache_lock:
-                self._consecutive_failures = 0
-                self._circuit_open_until = 0.0
-            return res
+            finally:
+                with self._cache_lock:
+                    if code in (errno.EIO, errno.ETIMEDOUT):
+                        # A lost reply can hide a successful edit.
+                        self._clear_cache()
+                        self._consecutive_failures += 1
+                        if (
+                            probe
+                            or code == errno.ETIMEDOUT
+                            or self._consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD
+                        ):
+                            self._circuit_open_until = (
+                                time.monotonic() + _CIRCUIT_BREAKER_COOLDOWN
+                            )
+                    else:
+                        self._consecutive_failures = 0
+                        if probe:
+                            self._circuit_open_until = 0.0
 
         def _cached_stat(self, path: str) -> dict[str, int]:
             self._check_invalidation()
@@ -835,26 +1061,25 @@ def _make_fuse_ops(
                 listing = self._dir_cache.get(parent)
                 cached = self._stat_cache.get(rel)
                 epoch = self._cache_epoch
-            if listing and listing.expires_at > now:
-                if name in listing.value:
-                    return listing.value[name]
-            elif not parent:
-                # Fetch the root listing once for subsequent sibling lookups.
-                try:
-                    entries = self._cached_readdir("")
-                except FuseOSError as exc:
-                    if exc.errno in (errno.ETIMEDOUT, errno.EIO):
-                        raise
-                else:
-                    if name in entries:
-                        return entries[name]
+                peers = self._peers.get((epoch, parent))
+            for group in (listing, peers):
+                if group and group.expires_at > now and name in group.value:
+                    return _to_fuse_stat(group.value[name])
             if cached and cached.expires_at > now:
                 return cached.value
             # Background jobs create files between tool calls. Never cache an absence.
-            st = _to_fuse_stat(self._rpc("stat", rel)["st"])
+            reply = self._rpc("stat", rel)
+            st = _to_fuse_stat(reply["st"])
             self._check_invalidation()
             with self._cache_lock:
                 if self._cache_epoch == epoch:
+                    if listing and name not in listing.value:
+                        # A background job created a file after readdir.
+                        self._dir_cache.pop(parent, None)
+                    if "peers" in reply:
+                        self._peers = {
+                            (epoch, parent): _CacheEntry(reply["peers"], now + 0.5)
+                        }
                     _lru_put(
                         self._stat_cache,
                         rel,
@@ -863,7 +1088,7 @@ def _make_fuse_ops(
                     )
             return st
 
-        def _cached_readdir(self, path: str) -> dict[str, dict[str, int]]:
+        def _cached_readdir(self, path: str) -> Iterable[str]:
             self._check_invalidation()
             rel = path.lstrip("/")
             now = time.monotonic()
@@ -872,21 +1097,24 @@ def _make_fuse_ops(
                 epoch = self._cache_epoch
             if cached and cached.expires_at > now:
                 return cached.value
-            # Index once, in directory order. Avoid duplicating every child in
-            # the individual stat cache or scanning the listing on a negative hit.
-            entries = {
-                item["name"]: _to_fuse_stat(item["st"])
-                for item in self._rpc("readdir", rel)["entries"]
-            }
+            reply = self._rpc("readdir", rel)
+            if "names" in reply:
+                return reply["names"]
+            entries = reply["entries"]
             self._check_invalidation()
             with self._cache_lock:
-                if self._cache_epoch == epoch:
+                if self._cache_epoch == epoch and len(entries) <= _MAX_CACHED_CHILDREN:
                     _lru_put(
                         self._dir_cache,
                         rel,
                         _CacheEntry(entries, now + _CACHE_TTL),
                         _MAX_DIR_CACHE_ENTRIES,
                     )
+                    # Bound the number of stat records, not just directory names.
+                    count = sum(len(e.value) for e in self._dir_cache.values())
+                    while count > _MAX_CACHED_CHILDREN:
+                        _, evicted = self._dir_cache.popitem(last=False)
+                        count -= len(evicted.value)
             return entries
 
         def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
@@ -1131,12 +1359,26 @@ class WorkspaceFuseMount:
 
 
 def _main() -> None:
+    import codecs
+
     from fuse import FUSE
+
+    # fusepy accepts a codec name but no error policy. Use the same lossless
+    # filename conversion as os.listdir, only inside this isolated process.
+    paths = codecs.CodecInfo(
+        name="vf_fs",
+        encode=lambda s, *_: (os.fsencode(s), len(s)),
+        decode=lambda b, *_: (os.fsdecode(bytes(b)), len(b)),
+    )
+    codecs.register(lambda name: paths if name == paths.name else None)
 
     mountpoint, url, tmp_dir = sys.argv[1:]
     with contextlib.suppress(OSError, ValueError):
         import resource
 
+        # The default 8 MiB per libfuse thread could exhaust the data limit
+        # with fewer than 64 blocked reads even on an otherwise empty mount.
+        os.environ["FUSE_THREAD_STACK"] = str(2 * 1024 * 1024)
         _, hard = resource.getrlimit(resource.RLIMIT_DATA)
         cap = _FUSE_SUBPROCESS_MEMORY_BYTES
         if hard != resource.RLIM_INFINITY:
@@ -1153,6 +1395,7 @@ def _main() -> None:
     FUSE(
         ops,
         mountpoint,
+        encoding=paths.name,
         raw_fi=True,
         foreground=True,
         nothreads=False,

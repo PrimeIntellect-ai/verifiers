@@ -1002,6 +1002,25 @@ async def test_an_owners_snapshot_outlives_the_end_of_its_program():
     assert session.flowing.is_set()
 
 
+@pytest.mark.parametrize("remote", [True, False])
+async def test_busy_save_skips_snapshot_and_releases_hold(remote, monkeypatch):
+    run, backend, session = make_rollout()
+    monkeypatch.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.05)
+    if remote:
+
+        async def busy():
+            return {"settled": False}
+
+        monkeypatch.setattr(run._remote_session, "quiesce", busy)
+        assert await run.save(hold=True) is None
+    else:
+        with session.committing():
+            assert await run.save(hold=True) is None
+    assert session.flowing.is_set()
+    assert backend.taken == 0
+    assert run.save_skipped == "a tool call was under way throughout the save"
+
+
 async def test_a_failed_held_save_does_not_hold_the_box():
     run, backend, session = make_rollout()
 

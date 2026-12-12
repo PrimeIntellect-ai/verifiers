@@ -12,6 +12,7 @@ import sys
 import traceback
 from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -448,6 +449,12 @@ class Server:
             if operation == "prompt":
                 async with self.prompt_lock:
                     result = asdict(await session.run(request["config"]))
+            elif operation == "check_paths":
+                # In a Docker volume a native open of a FIFO can block
+                # indefinitely. Stat in the harness's own mount namespace.
+                result = await asyncio.to_thread(
+                    lambda: not any(Path(p).is_fifo() for p in request["paths"])
+                )
             elif operation == "steer":
                 result = await session.steer(
                     request["message"], request.get("message_id")

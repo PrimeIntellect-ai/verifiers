@@ -43,6 +43,17 @@ print(sys.executable)
 """
 
 
+async def run_control(runtime: Runtime, argv: list[str]) -> ProgramResult:
+    """Keep health checks and cleanup independent of FUSE and a missing workdir."""
+    from verifiers.v1.runtimes.backends.docker import DockerBackend
+    from verifiers.v1.runtimes.backends.prime import PrimeBackend
+
+    backend = getattr(runtime, "backend", None)
+    if isinstance(backend, (DockerBackend, PrimeBackend)):
+        return await backend.run(runtime, argv, {}, working_dir="/")
+    return await runtime.run(argv, {})
+
+
 @dataclass(frozen=True, eq=False)
 class Runtime:
     """Command and file access with immutable user and environment bindings.
@@ -178,7 +189,7 @@ class Runtime:
         indistinguishable from the command failing. One probe on the failure path
         tells the two apart before we blame anyone."""
         try:
-            return (await self.run(["true"], {})).exit_code == 0
+            return (await run_control(self.with_env({}), ["true"])).exit_code == 0
         except Exception:  # noqa: BLE001 - failing to exec at all means the box is gone
             return False
 

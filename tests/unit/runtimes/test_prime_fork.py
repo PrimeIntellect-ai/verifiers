@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from prime_sandboxes import SandboxNotRunningError
@@ -34,6 +35,24 @@ class FakeClient:
 
     async def delete(self, sandbox_id):
         self.deleted.append(sandbox_id)
+
+
+async def test_loss_probe_survives_a_broken_workdir_and_transient_failure(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    backend = PrimeBackend(PrimeConfig(workdir="/work"))
+    backend.info.id = "workspace"
+    backend._client = SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(status="RUNNING"))
+    )
+    probe = AsyncMock(
+        side_effect=[SandboxError("offline"), SimpleNamespace(exit_code=0)]
+    )
+    monkeypatch.setattr(backend, "run", probe)
+    monkeypatch.setattr(prime.asyncio, "sleep", AsyncMock())
+    async with asyncio.timeout(1):
+        assert await backend.lost() is None
+    assert probe.await_count == 2
+    assert all(c.kwargs["working_dir"] == "/" for c in probe.await_args_list)
 
 
 def test_a_memory_restore_retry_deletes_the_box_that_died(monkeypatch):

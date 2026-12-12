@@ -326,10 +326,12 @@ async def _rewrite_response(
     return response, events, records, stopped
 
 
-async def _read_json_object(request: web.Request) -> dict | web.Response:
+async def _read_json_object(
+    request: web.Request, *, loads: Callable[[bytes], Any] = from_json
+) -> dict | web.Response:
     """Read and parse a JSON object body, returning a 400 response on malformed input."""
     try:
-        body = from_json(await request.read())
+        body = loads(await request.read())
     except (ConnectionError, ValueError):
         return web.json_response({"error": "incomplete or invalid request"}, status=400)
     if not isinstance(body, dict):
@@ -366,11 +368,12 @@ async def _handle_tool_request(
                 validate_workspace_tool_paths,
             )
 
-            deny_reason = validate_workspace_tool_paths(
+            deny_reason = await validate_workspace_tool_paths(
                 body.get("arguments"),
                 session.workspace_root,
                 tool_name=str(body["name"]) if body.get("name") is not None else None,
                 allowed_roots=session.allowed_tool_roots,
+                check_volume=session.check_volume_paths,
             )
             if deny_reason is not None:
                 verdict = {

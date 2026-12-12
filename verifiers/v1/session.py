@@ -380,9 +380,19 @@ class ReplayResponse:
     content_type: str
 
 
+_SETTLE_SECONDS = 5.0
+
 REPLAY_SECONDS = 30
 """A memory checkpoint keeps the replies the server sent this recently: one of them may
 not have reached the box when the snapshot stopped it."""
+
+
+class _FlowGate(asyncio.Event):
+    async def wait(self) -> Literal[True]:
+        # Another checkpoint can start between a wake-up and dispatch.
+        while not self.is_set():
+            await super().wait()
+        return True
 
 
 @dataclass
@@ -456,6 +466,9 @@ class RolloutSession:
     workspace_root: str | None = None
     """Mounted workspace directory inside the Harness VM (Prime FUSE or Docker volume).
     When set, `/tool` blocks harness-local file tools whose path arguments escape it."""
+    check_volume_paths: Callable[[list[str]], Awaitable[bool]] | None = field(
+        default=None, init=False, repr=False
+    )
     allowed_tool_roots: tuple[str, ...] = ()
     """Additional harness-local directories (such as installed `skills` roots) that
     file-reading tools are permitted to access alongside `workspace_root`."""
@@ -505,7 +518,7 @@ class RolloutSession:
         default=None, repr=False
     )
     """Optional live network policy reader (e.g. when a task lifts egress mid-scoring)."""
-    flowing: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    flowing: asyncio.Event = field(default_factory=_FlowGate, repr=False)
     """Cleared while a memory snapshot of the box is taken (`hold`): nothing the box
     asked for is answered or written until it is set again, so the box the snapshot
     stops has seen exactly what the trace held when the hold began."""
@@ -575,6 +588,24 @@ class RolloutSession:
     def hold(self) -> None:
         """Stop answering the box: replies, tool verdicts and state writes wait."""
         self.flowing.clear()
+
+    async def wait_settled(self) -> bool:
+        """Skip the snapshot if a running tool or worker write would hold up the box."""
+        try:
+            async with asyncio.timeout(_SETTLE_SECONDS):
+                while True:
+                    await self.settled.wait()
+                    if self.execution_bridge is not None:
+                        await self.execution_bridge.drain()
+                    # Another commit may have begun since we were woken.
+                    if self.settled.is_set():
+                        # A disconnected caller can leave a shielded tool
+                        # running. Only finished receipts survive restore.
+                        return all(
+                            task.done() for _, task in self._tool_receipts.values()
+                        )
+        except TimeoutError:
+            return False
 
     def resume(self) -> None:
         self.flowing.set()

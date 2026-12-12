@@ -16,7 +16,7 @@ from typing import Any
 
 from verifiers.v1.errors import HarnessError, SandboxError
 from verifiers.v1.runtimes.base import RuntimeProcess
-from verifiers.v1.runtimes.runtime import Runtime
+from verifiers.v1.runtimes.runtime import Runtime, run_control
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import clip, get_logger
 
@@ -111,7 +111,7 @@ class WorkerGroup:
                 *([_WRAPPER] if keep_detached else []),
             ]
             try:
-                result = await runtime.run(argv, {})
+                result = await run_control(runtime, argv)
                 if result.exit_code:
                     logger.warning(
                         "Failed to stop execution worker - %s",
@@ -343,10 +343,13 @@ class ExecutionConnection:
                 chunk = buf.chunks[cursor]
             yield cursor, chunk
 
-    async def detach_streams(self) -> None:
-        """Detach every live worker stream before a VM memory snapshot."""
+    async def drain(self) -> None:
+        """A cancelled checkpoint must leave in-flight commands running."""
         while self._active_mutations:
-            await asyncio.gather(*list(self._active_mutations), return_exceptions=True)
+            await asyncio.wait(self._active_mutations)
+
+    async def detach_streams(self) -> None:
+        """Detach every live worker stream once the held session has drained."""
         for worker in self.workers.values():
             await self._stop_worker_pumps(worker)
             if not await worker.process.detach():

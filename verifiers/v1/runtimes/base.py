@@ -12,7 +12,7 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -120,15 +120,58 @@ class RuntimeProcess(ABC):
         """Reconnect a detached process stream after a VM pause/resume or restore."""
 
 
-async def collect_process(process: RuntimeProcess) -> ProgramResult:
-    """Drain both streams and reap a process, including on cancellation."""
+OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
+
+
+async def _drain(stream: AsyncIterator[bytes]) -> bytes:
+    return b"".join([chunk async for chunk in stream])
+
+
+async def collect_tail(stream: AsyncIterator[bytes]) -> bytearray:
+    """Drain continuously but retain only the last 10 MiB of command output."""
+    data = bytearray()
+    async for chunk in stream:
+        data.extend(chunk[-OUTPUT_TAIL_BYTES:])
+        del data[:-OUTPUT_TAIL_BYTES]
+    return data
+
+
+async def collect_process(
+    process: RuntimeProcess,
+    *,
+    collect: Callable[[AsyncIterator[bytes]], Awaitable[bytes | bytearray]] = _drain,
+    stdin: bytes = b"",
+) -> ProgramResult:
+    """Drain while sending input and reap the process, including on cancellation."""
+    tasks = (
+        asyncio.ensure_future(collect(process.stdout)),
+        asyncio.ensure_future(collect(process.stderr)),
+        asyncio.create_task(process.wait()),
+    )
+    drain = asyncio.gather(*tasks)
+
+    async def stop() -> None:
+        # Keep draining while stopping the guest. A full output pipe can
+        # prevent Docker from completing even the exec that sends the signal.
+        try:
+            async with asyncio.timeout(5):
+                await process.kill()
+                await drain
+        except Exception:  # noqa: BLE001 - preserve the original command failure
+            await process.abandon()
+        finally:
+            # On a stream error gather leaves its other readers running.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(drain, *tasks, return_exceptions=True)
+
     try:
-        stdout, stderr, exit_code = await asyncio.gather(
-            _drain(process.stdout), _drain(process.stderr), process.wait()
-        )
+        for offset in range(0, len(stdin), 65536):
+            await process.write(stdin[offset : offset + 65536])
+        stdout, stderr, exit_code = await asyncio.shield(drain)
     except BaseException:
         with contextlib.suppress(Exception):
-            await run_shielded(process.kill())
+            await run_shielded(stop())
         raise
     return ProgramResult(
         exit_code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
@@ -644,7 +687,3 @@ class RuntimeBackend(ABC):
         down with the sandbox in `stop()`. The reverse of a
         host `Tunnel` (interception.tunnel, which reaches a host port from inside a runtime)."""
         return f"http://127.0.0.1:{port}"
-
-
-async def _drain(stream: AsyncIterator[bytes]) -> bytes:
-    return b"".join([chunk async for chunk in stream])

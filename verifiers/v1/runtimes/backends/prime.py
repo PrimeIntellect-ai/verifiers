@@ -33,6 +33,7 @@ from verifiers.v1.runtimes.base import (
     RuntimeLoss,
     RuntimeProcess,
     Snapshot,
+    collect_tail,
     parse_gpu,
 )
 from verifiers.v1.runtimes.limiters import creation_limiter
@@ -72,8 +73,6 @@ node, and the node may have no room until other boxes leave."""
 _LOST_PAUSE_SECONDS = 30
 """How long a lost network pause answer is looked for: the platform may still be taking
 the request that the client gave up on."""
-_OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
-"""Maximum retained bytes per command output stream."""
 _PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
 """Domain of the public URLs `https://<port>-<sandbox-id>.<domain>` that a LAN network's
 `internet` rule publishes ports at."""
@@ -452,12 +451,6 @@ class PrimeProcess(RuntimeProcess):
     async def abandon(self) -> None:
         await self._disconnect()
         self._attached.set()
-
-
-async def _collect_tail(stream: AsyncIterator[bytes], tail: bytearray) -> None:
-    async for chunk in stream:
-        tail.extend(chunk[-_OUTPUT_TAIL_BYTES:])
-        del tail[:-_OUTPUT_TAIL_BYTES]
 
 
 async def _ensure_volumes(client: Any, backends: list[PrimeBackend]) -> None:
@@ -1197,16 +1190,16 @@ class PrimeBackend(RuntimeBackend):
         # bounded window to confirm a loss only when the guest no longer responds.
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(120):
-                loss = await self._reported_loss()
-                if loss is None:
+                while True:
+                    if loss := await self._reported_loss():
+                        return loss
+                    # A transient command failure must not cost the entire
+                    # provider grace period if the guest is reachable again.
                     with contextlib.suppress(TimeoutError):
                         async with asyncio.timeout(5):
                             if await self.bind().alive():
                                 return None
-                while loss is None:
                     await asyncio.sleep(2)
-                    loss = await self._reported_loss()
-                return loss
         return None
 
     async def _reported_loss(self) -> RuntimeLoss | None:
@@ -1416,14 +1409,13 @@ class PrimeBackend(RuntimeBackend):
         """Wait for `process` and keep the tail of each output stream. A memory
         snapshot stops the box, which ends the stream but not the process: attach to
         it again when the box runs."""
-        stdout, stderr = bytearray(), bytearray()
         try:
             while True:
                 snapshots = self._snapshots
                 try:
-                    *_, exit_code = await asyncio.gather(
-                        _collect_tail(process.stdout, stdout),
-                        _collect_tail(process.stderr, stderr),
+                    stdout, stderr, exit_code = await asyncio.gather(
+                        collect_tail(process.stdout),
+                        collect_tail(process.stderr),
                         process.wait(),
                     )
                     break
@@ -1437,9 +1429,6 @@ class PrimeBackend(RuntimeBackend):
                     await run_shielded(process.detach())
                     await self._awake.wait()
                     process = await self._client.attach_process(self.info.id, session)
-                    # The new stream replays the output sandboxd kept from the start.
-                    stdout.clear()
-                    stderr.clear()
         except (
             Exception
         ) as e:  # a sandbox/API failure is one rollout's problem, not the eval's
@@ -1454,7 +1443,12 @@ class PrimeBackend(RuntimeBackend):
         )
 
     async def exec(
-        self, runtime: Runtime, argv: list[str], env: dict[str, str]
+        self,
+        runtime: Runtime,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        working_dir: str | None = None,
     ) -> RuntimeProcess:
         assert self.info.id is not None
         await self._awake.wait()
@@ -1463,7 +1457,7 @@ class PrimeBackend(RuntimeBackend):
                 self._client.open_process(
                     self.info.id,
                     shlex.join(argv),
-                    working_dir=self.config.workdir,
+                    working_dir=working_dir or self.config.workdir,
                     env=runtime.process_env(env),
                     user=runtime.user,
                 ),

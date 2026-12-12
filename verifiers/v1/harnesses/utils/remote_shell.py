@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import fnmatch
 import json
 import posixpath
 import shlex
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import collect_process
+from verifiers.v1.harnesses.utils.compaction import TOOL_OUTPUT_MAX_BYTES
+from verifiers.v1.runtimes import DockerBackend, PrimeBackend, Runtime, base
+from verifiers.v1.runtimes.runtime import run_control
 from verifiers.v1.types import ToolCall, ToolMessage
 
-_JOB_MAX_BYTES = 100_000
+# Leave room for the job identifier, status and exit code inside the tool
+# message budget. Escaping can expand the output further (see _shell_result).
+_JOB_MAX_BYTES = TOOL_OUTPUT_MAX_BYTES - 256
 # Used by both the timeout watchdog and an explicit stop. Include descendants
 # when setsid is unavailable in the workspace.
 _STOP_JOB = """
@@ -29,21 +32,62 @@ for signal in TERM KILL; do
     if [ "$signal" = TERM ]; then sleep 0.2; fi
 done
 """
-# Frame just the requested tail with the byte offset to resume at. Bound the
-# read at the sampled size even when a running process keeps appending.
-_JOB_TAIL = r"""
-size=$(wc -c < "$1") || exit 1
-start=$((size - $2))
-if [ "$start" -lt "$3" ]; then start=$3; fi
+# Read all active exit files in one exec. A single-job poll can also return
+# the new log bytes. Never wait for a writer if a job replaced a file with a pipe.
+_JOB_QUERY = r"""
+log=$1; limit=$2; cursor=$3; shift 3
+for file do
+    code=
+    if [ -e "$file" ]; then
+        [ -f "$file" ] && code=$(head -c 32 < "$file") || exit 1
+    fi
+    printf '%s\0' "$code"
+done
+[ -f "$log" ] || exit 0
+size=$(wc -c < "$log") || exit 1
+start=$((size - limit))
+if [ "$start" -lt "$cursor" ]; then start=$cursor; fi
 printf '%s\n' "$size"
 if [ "$start" -lt "$size" ]; then
-    tail -c "+$((start + 1))" "$1" | head -c "$((size - start))"
+    tail -c "+$((start + 1))" "$log" | head -c "$((size - start))"
 fi
 """
 
 
 def _with_cwd(command: str, cwd: str | None) -> str:
-    return f"cd -- {shlex.quote(cwd)} && {command}" if cwd else command
+    return f"cd -- {shlex.quote(cwd)} || exit 1\n{command}" if cwd else command
+
+
+async def _shell_output(stream: AsyncIterator[bytes]) -> bytearray:
+    """Keep the beginning and end of the stream within the tool output budget."""
+    data = bytearray()
+    size = 0
+    half = _JOB_MAX_BYTES // 2
+    async for chunk in stream:
+        size += len(chunk)
+        data.extend(chunk)
+        del data[half:-half]
+    if size > len(data):
+        note = f"\n[... output truncated from {size} bytes ...]\n".encode()
+        keep = (_JOB_MAX_BYTES - len(note)) // 2
+        data[keep:-keep] = note
+    return data
+
+
+def _shell_result(fields: dict[str, Any]) -> str:
+    # Bound the output before the tool gate truncates the JSON itself. Allow
+    # for escaping in the final payload so the agent still sees the exit code.
+    while len(encoded := json.dumps(fields)) > TOOL_OUTPUT_MAX_BYTES:
+        key = max(("stdout", "stderr", "output"), key=lambda k: len(fields.get(k, "")))
+        text = fields.get(key, "")
+        if len(text) < 64:
+            break
+        # Remove just the excess plus space for the marker for plain ASCII.
+        # Escaped strings may need another pass.
+        excess = len(encoded) - TOOL_OUTPUT_MAX_BYTES
+        keep = max(len(text) // 4, (len(text) - excess - 32) // 2)
+        fields[key] = text[:keep] + "\n[... output truncated ...]\n" + text[-keep:]
+    return encoded
 
 
 async def run_shell(
@@ -55,21 +99,32 @@ async def run_shell(
     cwd: str | None = None,
 ):
     """Run a shell command, piping oversized scripts on stdin to avoid MAX_ARG_STRLEN."""
+    backend = getattr(runtime, "backend", None)
+    if isinstance(backend, (PrimeBackend, DockerBackend)):
+        # A missing workdir should fail the tool, not process startup. An
+        # explicit absolute cwd can then repair it, even in an oversized script.
+        cwd = posixpath.join(backend.config.workdir or "/", cwd or "")
+    else:
+        backend = None
     command = _with_cwd(command, cwd)
     data = command.encode()
     if len(data) <= 65536:
-        return await runtime.run([shell, "-c", command], env)
-    process = await runtime.exec([shell, "-s"], env)
-    drain = asyncio.create_task(collect_process(process))
-    try:
-        payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
-        for offset in range(0, len(payload), 65536):
-            await process.write(payload[offset : offset + 65536])
-        return await drain
-    finally:
-        if not drain.done():
-            drain.cancel()
-            await asyncio.gather(drain, return_exceptions=True)
+        if backend is None:
+            return await runtime.run([shell, "-c", command], env)
+        argv = [shell, "-c", "exec </dev/null\n" + command]
+        stdin = b""
+    else:
+        # Parse the complete script before executing it. A command reading
+        # stdin must see EOF, not consume the rest of the script or block.
+        argv = [shell, "-s"]
+        stdin = b"{ :\n" + data + b"\n\n} </dev/null\nexit $?\n"
+    # Retain a process handle to stop the guest on timeout. Dropping the
+    # Docker CLI alone would leave the command running.
+    if backend is not None:
+        process = await backend.exec(runtime, argv, env, working_dir="/")
+    else:
+        process = await runtime.exec(argv, env)
+    return await base.collect_process(process, collect=_shell_output, stdin=stdin)
 
 
 class _Arguments(BaseModel):
@@ -258,14 +313,15 @@ _READ_ONLY_TOOL_NAMES = frozenset(
 )
 
 
-def validate_workspace_tool_paths(
+async def validate_workspace_tool_paths(
     arguments: object,
     workspace_root: str,
     *,
     tool_name: str | None = None,
     allowed_roots: tuple[str, ...] = (),
+    check_volume: Callable[[list[str]], Awaitable[bool]] | None = None,
 ) -> str | None:
-    """Return an error reason if any path argument escapes `workspace_root` (or read-only `allowed_roots`)."""
+    """Confine native tool paths and check Docker volumes for blocking pipes."""
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
@@ -296,9 +352,13 @@ def validate_workspace_tool_paths(
         and not has_write_key
     )
     roots = allowed_roots if is_read_only else ()
+    paths = []
     for key in _PATH_KEYS:
         val = arguments.get(key)
-        if isinstance(val, str) and not _path_within_roots(val, workspace_root, roots):
+        if not isinstance(val, str) or not val:
+            continue
+        paths.append(val)
+        if not _path_within_roots(val, workspace_root, roots):
             return (
                 f"access denied: path {val!r} is outside workspace {workspace_root!r}"
             )
@@ -317,6 +377,16 @@ def validate_workspace_tool_paths(
                     target = line[len(prefix) :].strip()
                     if target and not _path_within_roots(target, workspace_root):
                         return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
+                    if target:
+                        paths.append(target)
+    if check_volume and paths:
+        try:
+            if not await check_volume(
+                [posixpath.join(workspace_root, p) for p in paths]
+            ):
+                return "access denied: use a workspace shell for named pipes"
+        except (RuntimeError, OSError):
+            return "access denied: could not check the shared workspace"
     return None
 
 
@@ -342,47 +412,57 @@ class WorkspaceShellTools:
                 return_exceptions=True,
             )
 
-    async def _poll_job(self, job: _Job) -> int | None:
-        if job.status is not None:
-            return job.status
-        with contextlib.suppress(Exception):
-            job.status = int(await self.runtime.read(job.exit_file, max_bytes=32))
-        return job.status
+    async def _job_command(self, script: str, *args: str) -> str:
+        async with asyncio.timeout(5):
+            result = await run_control(self.runtime, ["sh", "-c", script, "sh", *args])
+        if result.exit_code:
+            raise ValueError("could not access background job status")
+        return result.stdout
+
+    async def _poll_jobs(
+        self, jobs: list[_Job], *, read: Literal["tail", "poll"] | None = None
+    ) -> str:
+        pending = [j for j in jobs if j.status is None]
+        if not pending and read is None:
+            return ""
+        log = jobs[0].log if read else ""
+        cursor = jobs[0].cursor if read == "poll" else 0
+        result = await self._job_command(
+            _JOB_QUERY,
+            log,
+            str(_JOB_MAX_BYTES),
+            str(cursor),
+            *(j.exit_file for j in pending),
+        )
+        *statuses, tail = result.split("\0", len(pending))
+        for job, code in zip(pending, statuses, strict=True):
+            if code:
+                job.status = int(code)
+        size, sep, output = tail.partition("\n")
+        if sep and read == "poll":
+            jobs[0].cursor = int(size)
+        return output
 
     async def _wait_jobs(self, jobs: list[_Job], timeout: float | None = 0) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else float("inf")
         while jobs:
-            statuses = await asyncio.gather(*(self._poll_job(job) for job in jobs))
+            await self._poll_jobs(jobs)
             remaining = deadline - loop.time()
-            if remaining <= 0 or any(status is not None for status in statuses):
+            if remaining <= 0 or any(j.status is not None for j in jobs):
                 return
             await asyncio.sleep(min(0.2, remaining))
-
-    async def _read_job_output(self, job: _Job, *, poll: bool = False) -> str:
-        start = job.cursor if poll else 0
-        result = await self.runtime.run(
-            ["sh", "-c", _JOB_TAIL, "sh", job.log, str(_JOB_MAX_BYTES), str(start)], {}
-        )
-        size, separator, output = result.stdout.partition("\n")
-        if result.exit_code or not separator:
-            return ""
-        if poll:
-            job.cursor = int(size)
-        return output
 
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
             return
         script = (
-            'if [ ! -s "$2" ] && [ -s "$1" ]; then pid=$(cat "$1"); '
+            'if [ ! -s "$2" ] && [ -f "$1" ] && [ -s "$1" ]; then '
+            'pid=$(head -c 16 < "$1"); case "$pid" in ""|0*|1|*[!0-9]*) exit 1;; esac; '
             + _STOP_JOB
-            + 'fi; [ -f "$2" ] || echo -9 > "$2"'
+            + 'fi; [ -e "$2" ] || echo -9 > "$2"'
         )
-        await self.runtime.run(
-            ["sh", "-c", script, "sh", job.pid_file, job.exit_file], {}
-        )
-        await self._poll_job(job)
+        await self._job_command(script, job.pid_file, job.exit_file)
 
     async def _background(
         self, command: str, timeout: float, cwd: str | None = None
@@ -444,7 +524,7 @@ class WorkspaceShellTools:
                 result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
             content = result.stdout + result.stderr
             if self.harness == "openclaw":
-                return json.dumps(
+                return _shell_result(
                     {
                         "status": "completed",
                         "exitCode": result.exit_code,
@@ -469,15 +549,21 @@ class WorkspaceShellTools:
         if (
             root
             and root != "/"
-            and (reason := validate_workspace_tool_paths({"path": path}, root))
+            and (reason := await validate_workspace_tool_paths({"path": path}, root))
         ):
             return f"error: {reason}"
 
-        # Keep all I/O on the user-bound runtime. The workspace needn't have
-        # Python, and streaming avoids Prime's run() output-tail truncation.
+        # Bound the encoded input before it leaves the workspace. Never
+        # interpret a truncated base64 tail as the entire file.
         guard = f"path={shlex.quote(path)}\n{_OPEN_EDIT_FILE}"
-        process = await self.runtime.exec(["sh", "-c", guard + "base64 <&3"], {})
-        read = await collect_process(process)
+        read_cmd = (
+            "if command -v head >/dev/null; then "
+            f"base64 <&3 | head -c {base.OUTPUT_TAIL_BYTES}; else base64 <&3; fi"
+        )
+        process = await self.runtime.exec(["sh", "-c", guard + read_cmd], {})
+        read = await base.collect_process(process, collect=base.collect_tail)
+        if len(read.stdout) >= base.OUTPUT_TAIL_BYTES:
+            return "error: file too large for edit. Use a workspace shell command."
         if read.exit_code == 10:
             return f"error: {path} not found"
         if read.exit_code == 11:
@@ -546,7 +632,7 @@ class WorkspaceShellTools:
                 "returncode": -1,
                 "exception_info": "Command timed out",
             }
-        return json.dumps({"_vf_shell_result": True, **output})
+        return _shell_result({"_vf_shell_result": True, **output})
 
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
         is_openclaw = self.harness == "openclaw"
@@ -573,7 +659,7 @@ class WorkspaceShellTools:
         if args.action in {"kill", "close", "remove"}:
             await self._kill_job(job)
         if args.action in {"clear", "remove"}:
-            await self._poll_job(job)
+            await self._poll_jobs([job])
             if job.status is None:
                 return json.dumps({"error": "cannot clear a running session"})
             del self._jobs[sid]
@@ -587,9 +673,9 @@ class WorkspaceShellTools:
             await self._wait_jobs([job], wait_s)
         elif args.action == "poll" and is_openclaw and args.timeout:
             await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
-        else:
-            await self._poll_job(job)
-        output = await self._read_job_output(job, poll=args.action == "poll")
+        output = await self._poll_jobs(
+            [job], read="poll" if args.action == "poll" else "tail"
+        )
         if args.action != "poll":
             lines = output.splitlines()
             start = (
@@ -599,7 +685,7 @@ class WorkspaceShellTools:
             )
             output = "\n".join(lines[start : start + args.limit])
         if is_openclaw:
-            return json.dumps(
+            return _shell_result(
                 {
                     "sessionId": sid,
                     "status": job.state,
@@ -607,24 +693,20 @@ class WorkspaceShellTools:
                     "output": output,
                 }
             )
-        return json.dumps(
+        return _shell_result(
             {"status": job.state, "exit_code": job.status, "output": output}
         )
 
     async def _exec_directory(self, args: _Directory) -> str:
-        if args.cd is None:
-            res = await run_shell(self.runtime, "pwd -P", {}, cwd=self._cwd)
-            return res.stdout.strip()
-        res = await run_shell(
-            self.runtime,
-            f"cd -- {shlex.quote(args.cd)} && pwd -P",
-            {},
-            cwd=self._cwd,
-        )
-        if res.exit_code != 0:
-            return f"error: {res.stderr.strip() or f'cannot cd to {args.cd}'}"
-        self._cwd = res.stdout.strip()
-        return self._cwd
+        # An absolute cd must still work if a workspace job moved the old cwd.
+        cwd = posixpath.join(self._cwd or "", args.cd or "")
+        res = await run_shell(self.runtime, "pwd -P", {}, cwd=cwd)
+        if res.exit_code:
+            return f"error: {res.stderr.strip() or f'cannot cd to {cwd}'}"
+        path = res.stdout.removesuffix("\n")
+        if args.cd is not None:
+            self._cwd = path
+        return path
 
     async def _execute(self, call: ToolCall) -> str:
         if any(
@@ -656,9 +738,7 @@ class WorkspaceShellTools:
                 await self._kill_job(job)
             elif args.block:
                 await self._wait_jobs([job], args.timeout / 1000)
-            else:
-                await self._poll_job(job)
-            output = await self._read_job_output(job)
+            output = await self._poll_jobs([job], read="tail")
             return f"task_id: {args.task_id}\nstatus: {job.state}\nexit_code: {job.status}\n{output}"
 
         jobs = self._jobs
@@ -677,6 +757,8 @@ class WorkspaceShellTools:
     async def __call__(self, call: ToolCall) -> ToolMessage:
         try:
             content = await self._execute(call)
+        except TimeoutError:
+            content = f"error: {call.name} timed out"
         except ValueError as error:
             content = f"error: invalid arguments for {call.name}: {error}"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)

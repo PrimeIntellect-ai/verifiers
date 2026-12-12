@@ -1,5 +1,6 @@
 """Bash's edit is a gated workspace operation, never a harness filesystem edit."""
 
+import asyncio
 import json
 import shutil
 from types import SimpleNamespace
@@ -11,7 +12,12 @@ import verifiers.v1 as vf
 from verifiers.v1 import graph
 from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
 from verifiers.v1.harnesses.bash import BashHarness, BashHarnessConfig
+from verifiers.v1.harnesses.utils.compaction import (
+    TOOL_OUTPUT_MAX_BYTES,
+    bound_tool_message,
+)
 from verifiers.v1.harnesses.utils.core import gate_tool_call
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, run_shell
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
 from verifiers.v1.session import RolloutSession
@@ -28,6 +34,70 @@ async def workspace(tmp_path):
         # Docker and Prime publish their working directory on the runtime info.
         rt.backend.info = rt.info.model_copy(update={"workdir": rt.info.id})
         yield rt
+
+
+async def test_failed_cwd_stops_the_whole_script(workspace):
+    result = await run_shell(
+        workspace, "true; printf misplaced > output", {}, shell="sh", cwd="missing"
+    )
+    assert result.exit_code != 0
+    assert not (workspace.backend.workdir / "output").exists()
+
+
+async def test_working_directory_recovers_after_a_job_moves_it():
+    async with provision_runtime(SubprocessConfig()) as rt:
+        tools = WorkspaceShellTools(rt, "deepseek")
+        root = rt.backend.workdir
+        (root / "job").mkdir()
+
+        async def cd(path):
+            call = vf.ToolCall(
+                id="cd", name="working_directory", arguments=json.dumps({"cd": path})
+            )
+            return (await tools(call)).content
+
+        assert await cd("job") == str(root / "job")
+        (root / "job").rename(root / "renamed")
+        assert await cd(str(root)) == str(root)
+
+
+async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspace):
+    command = "#" + "x" * 70000 + "\nread line && exit 91\n"
+    async with asyncio.timeout(5):
+        result = await run_shell(
+            workspace,
+            command
+            + "printf 'out%080000dend' 1; printf 'err%080000dend' 2 >&2; exit 7",
+            {},
+            shell="sh",
+        )
+    assert result.exit_code == 7
+    for stream, prefix in ((result.stdout, "out"), (result.stderr, "err")):
+        assert stream.startswith(prefix) and stream.endswith("end")
+        assert "truncated" in stream
+        assert len(stream) <= TOOL_OUTPUT_MAX_BYTES
+
+
+@pytest.mark.parametrize(
+    ("harness", "name", "status", "output"),
+    [
+        ("mini_swe_agent", "bash", "returncode", "stdout"),
+        ("openclaw", "exec", "exitCode", "output"),
+    ],
+)
+async def test_noisy_shell_preserves_structured_exit_code(
+    harness, name, status, output
+):
+    async with provision_runtime(SubprocessConfig()) as rt:
+        handler = WorkspaceShellTools(rt, harness)
+        script = "printf 'head%080000dtail' 1; exit 7"
+        call = vf.ToolCall(
+            id="test", name=name, arguments=json.dumps({"command": script})
+        )
+        message = bound_tool_message((await handler(call)).model_dump())
+    result = json.loads(message["content"])
+    assert result[status] == 7
+    assert result[output].startswith("head") and result[output].endswith("tail")
 
 
 def edit(path="note", old="before", new="after", call_id="edit-1"):
@@ -143,6 +213,19 @@ async def test_edit_refuses_to_clobber_a_replacement(workspace, monkeypatch):
     monkeypatch.setattr(workspace.backend, "run", replace_before_write)
     assert "changed since it was read" in (await handler(edit())).content
     assert await workspace.read("note") == b"before\r\n"
+
+
+async def test_edit_rejects_a_truncated_base64_tail(workspace, monkeypatch):
+    handler = await BashHarness(BashHarnessConfig()).remote_tools(
+        workspace, vf.TaskData()
+    )
+    monkeypatch.setattr("verifiers.v1.runtimes.base.OUTPUT_TAIL_BYTES", 16)
+    data = b"prefix-to-preserve before"
+    await workspace.write("note", data)
+    assert "too large" in (await handler(edit())).content
+    assert await workspace.read("note") == data
+    await workspace.write("note", b"before")
+    assert (await handler(edit())).content == "Edited note"
 
 
 async def test_edit_failures_leave_file_untouched(workspace):

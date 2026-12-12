@@ -19,11 +19,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +72,7 @@ logger = get_logger(__name__)
 
 GATEWAY_RETRY_SECONDS = 5 * 60
 GATEWAY_AUTH_RETRY_SECONDS = 15.0
+_REAP_SECONDS = 15.0
 GATEWAY_BACKOFF_INITIAL = 0.5
 GATEWAY_BACKOFF_CAP = 10.0
 TOOL_CONNECT_RETRY_SECONDS = 5 * 60
@@ -308,6 +310,9 @@ class HarnessSessionServer:
             session.trace.state, mode="json"
         )
         self._shutdown_event = asyncio.Event()
+        # The host can retry resume while a quiesce with a lost reply is
+        # still detaching streams. Keep other control routes independent.
+        self._checkpoint_lock = asyncio.Lock()
         self._judge_token: Any = None
         self._tool_upstreams: dict[str, str] = {}
         self._tools_flowing = asyncio.Event()
@@ -404,13 +409,25 @@ class HarnessSessionServer:
         if self.workspace_fs is not None:
             with contextlib.suppress(Exception):
                 await self.workspace_fs.close_reader()
-        for handler in (
-            self.session.remote_tool_handler,
-            self.session.execution_bridge,
-        ):
-            if handler is not None:
-                with contextlib.suppress(Exception):
-                    await handler.aclose()
+        # Give worker cleanup its own chance even if the workspace stops
+        # answering shell calls. A shielded process start can outlive cancellation.
+        cleanup = [
+            asyncio.create_task(handler.aclose())
+            for handler in (
+                self.session.remote_tool_handler,
+                self.session.execution_bridge,
+            )
+            if handler is not None
+        ]
+        if cleanup:
+            done, pending = await asyncio.wait(cleanup, timeout=_REAP_SECONDS)
+            for task in done:
+                if not task.cancelled() and (error := task.exception()):
+                    logger.warning("Workspace cleanup failed: %s", type(error).__name__)
+            if pending:
+                logger.warning("Timed out closing workspace workers")
+                for task in pending:
+                    task.cancel()
 
     async def stop(self) -> None:
         await self._release_workspace()
@@ -440,12 +457,15 @@ class HarnessSessionServer:
         token = _bearer_token(request)
         return bool(token) and token == self.box_secret
 
-    async def _read_authorized_json(self, request: web.Request) -> dict | web.Response:
+    async def _read_authorized_json(
+        self, request: web.Request, *, loads: Callable[[bytes], Any] = from_json
+    ) -> dict | web.Response:
         if not self._authorized_bearer(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         if self.session.released:
             return web.json_response({"error": "rollout concluded"}, status=409)
-        return await _read_json_object(request)
+        self.session.adopt(asyncio.current_task())
+        return await _read_json_object(request, loads=loads)
 
     def _model_handler(self, dialect: Dialect):
         async def handler(request: web.Request) -> web.StreamResponse:
@@ -692,7 +712,9 @@ class HarnessSessionServer:
 
     async def handle_workspace_fs(self, request: web.Request) -> web.Response:
         """Local `/workspace-fs`: serve POSIX workspace FS ops for the FUSE subprocess (0 host hops)."""
-        body = await self._read_authorized_json(request)
+        # POSIX names can contain raw bytes carried as escaped surrogates.
+        # pydantic_core rejects these, but the stdlib round-trips them.
+        body = await self._read_authorized_json(request, loads=json.loads)
         if isinstance(body, web.Response):
             return body
         fs = self.workspace_fs
@@ -705,13 +727,24 @@ class HarnessSessionServer:
         kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
         # Enter the same barrier as tool calls. Quiesce must drain replies from
         # the workspace worker before it can detach the stdout reader.
-        while not self.session.flowing.is_set():
-            await self.session.flowing.wait()
         t0 = time.perf_counter()
         try:
+            if not self.session.flowing.is_set():
+                from verifiers.v1.runtimes.fuse_mount import fs_time_left
+
+                if op == "release":
+                    fs.defer_release(kwargs["fh"])
+                    return web.json_response({"ok": True})
+                budget = fs_time_left(kwargs.get("expires"))
+                if not await _wait_for_event(self.session.flowing, budget):
+                    raise OSError(errno.ETIMEDOUT, "workspace-fs held for snapshot")
+            if op != "release" and (
+                request.transport is None or request.transport.is_closing()
+            ):
+                raise asyncio.CancelledError
             with self.session.committing():
-                res = await fs.call(op, path, **kwargs)
-            return web.json_response({"ok": True, **res})
+                data = await fs.request(op, path, **kwargs)
+            return web.Response(body=data, content_type="application/json")
         except OSError as exc:
             return web.json_response(
                 {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
@@ -733,6 +766,7 @@ class HarnessSessionServer:
         """Local `/execution/stream`: binary-framed workspace stdout/stderr (0 tunnel hops)."""
         if not self._authorized_bearer(request):
             return web.json_response({"error": "unauthorized"}, status=401)
+        self.session.adopt(asyncio.current_task())
         return await _stream_execution_response(request, self.session)
 
     async def handle_tool_vm(self, request: web.Request) -> web.StreamResponse:
@@ -925,38 +959,41 @@ class HarnessSessionServer:
 
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request
-        session = self.session
-        session.hold()
-        while not session.settled.is_set():
-            await session.settled.wait()
-        if self.workspace_fs is not None:
-            await self.workspace_fs.close_reader()
-        if session.execution_bridge is not None:
-            await session.execution_bridge.detach_streams()
-        if self.fuse_mount is not None:
-            self.fuse_mount.invalidate_cache()
-        if self.workspace is not None:
-            self.workspace.pause()
-        return web.json_response({"settled": True, **self._snapshot_state()})
+        async with self._checkpoint_lock:
+            session = self.session
+            session.hold()
+            if not await session.wait_settled():
+                session.resume()
+                return web.json_response({"settled": False})
+            if self.workspace_fs is not None:
+                await self.workspace_fs.close_reader()
+            if session.execution_bridge is not None:
+                await session.execution_bridge.detach_streams()
+            if self.fuse_mount is not None:
+                self.fuse_mount.invalidate_cache()
+            if self.workspace is not None:
+                self.workspace.pause()
+            return web.json_response({"settled": True, **self._snapshot_state()})
 
     async def control_resume(self, request: web.Request) -> web.Response:
         del request
-        session = self.session
-        if self.workspace is not None:
-            self.workspace.resume()
-        await self._rotate_tool_client()
-        if session.execution_bridge is not None:
-            try:
-                await session.execution_bridge.reattach()
-            except Exception as error:  # noqa: BLE001 - reported to the host
-                # Keep replies held. The host retries both restored and in-place resumes.
-                return web.json_response(
-                    {"error": f"worker reattach failed: {error}"}, status=503
-                )
-        if self.fuse_mount is not None:
-            self.fuse_mount.invalidate_cache()
-        session.resume()
-        return web.json_response({"ok": True})
+        async with self._checkpoint_lock:
+            session = self.session
+            if self.workspace is not None:
+                self.workspace.resume()
+            await self._rotate_tool_client()
+            if session.execution_bridge is not None:
+                try:
+                    await session.execution_bridge.reattach()
+                except Exception as error:  # noqa: BLE001 - reported to the host
+                    # Keep replies held. The host retries both restored and in-place resumes.
+                    return web.json_response(
+                        {"error": f"worker reattach failed: {error}"}, status=503
+                    )
+            if self.fuse_mount is not None:
+                self.fuse_mount.invalidate_cache()
+            session.resume()
+            return web.json_response({"ok": True})
 
     async def control_finalize(self, request: web.Request) -> web.Response:
         del request
@@ -1109,6 +1146,8 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
                 url=f"{server.base_url}/workspace-fs",
                 secret=server.box_secret,
             )
+            # Let the bridge start the workspace worker during mount and CLI startup.
+            workspace_fs.start_worker()
             await server.fuse_mount.mount()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):

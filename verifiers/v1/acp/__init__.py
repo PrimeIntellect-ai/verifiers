@@ -414,6 +414,12 @@ class ACPHarnessSession(HarnessSession):
             if not future.done():
                 future.cancel()
 
+    async def check_volume_paths(self, paths: list[str]) -> bool:
+        """Check Docker's shared files over the existing ACP stream."""
+        async with asyncio.timeout(5):
+            reply = await self._request("check_paths", paths=paths)
+        return reply.get("ok") is True and reply.get("result") is True
+
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         if self._closed:
             raise RuntimeError("ACP session is closed")

@@ -40,11 +40,12 @@ from verifiers.v1.runtimes.base import (
     BaseRuntimeInfo,
     ProgramResult,
     RuntimeBackend,
+    RuntimeLoss,
     RuntimeProcess,
     parse_gpu,
 )
 from verifiers.v1.runtimes.egress import EgressProxy, NetworkPolicy, is_loopback_host
-from verifiers.v1.runtimes.runtime import Runtime
+from verifiers.v1.runtimes.runtime import Runtime, run_control
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import validate_runtime_mounts
 from verifiers.v1.utils.format import format_time
@@ -136,24 +137,17 @@ class ContainerProcess(RuntimeProcess):
         process: RuntimeProcess,
         runtime: Runtime,
         pid: int,
-        pidfile: str,
     ) -> None:
         self._process = process
         self._runtime = runtime.backend.bind(env={}).with_user(runtime.user)
         self._pid = pid
-        self._pidfile = pidfile
         self.stdout, self.stderr = process.stdout, process.stderr
 
     async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         await self._process.write(data, input_uuid=input_uuid)
 
     async def wait(self) -> int:
-        try:
-            return await self._process.wait()
-        finally:
-            # Removing bookkeeping files must not replace the process result.
-            with contextlib.suppress(Exception):
-                await run_shielded(self._runtime.run(["rm", "-f", self._pidfile], {}))
+        return await self._process.wait()
 
     async def poll(self) -> int | None:
         return await self._process.poll()
@@ -164,10 +158,14 @@ class ContainerProcess(RuntimeProcess):
     async def kill(self) -> None:
         await self._signal("KILL")
 
+    async def abandon(self) -> None:
+        await self._process.kill()  # Drop the CLI even if the container is hung.
+
     async def _signal(self, signal: str) -> None:
         if await self.poll() is not None:
             return
-        result = await self._runtime.run(
+        result = await run_control(
+            self._runtime,
             [
                 "sh",
                 "-c",
@@ -176,55 +174,11 @@ class ContainerProcess(RuntimeProcess):
                 signal,
                 str(self._pid),
             ],
-            {},
         )
         if result.exit_code != 0 and await self.poll() is None:
             raise SandboxError(
                 f"container process signal failed: {result.stderr.strip()}"
             )
-
-
-async def _abort_process_startup(
-    proc: RuntimeProcess, runtime: Runtime, pidfile: str
-) -> str:
-    """Kill a partially opened container process and reap its CLI client."""
-    runtime = runtime.backend.bind(env={}).with_user(runtime.user)
-    # The target normally writes its PID immediately, but cancellation can win
-    # that race. Wait briefly for the file before signalling the process group.
-    cleanup = (
-        'i=0; while [ "$i" -lt 20 ]; do '
-        'if [ -s "$1" ]; then pid=$(cat "$1"); '
-        'kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; '
-        'rm -f "$1"; exit 0; fi; '
-        "i=$((i + 1)); sleep 0.05; done; exit 1"
-    )
-    try:
-        with contextlib.suppress(Exception):
-            # An exited CLI client may have left its inner process running.
-            await asyncio.wait_for(
-                runtime.run(
-                    [
-                        "sh",
-                        "-c",
-                        cleanup,
-                        "process-cleanup",
-                        pidfile,
-                    ],
-                    {},
-                ),
-                timeout=5,
-            )
-    finally:
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.kill(), 5)
-        stderr = b""
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(5):
-                async for _ in proc.stdout:
-                    pass
-                stderr = b"".join([chunk async for chunk in proc.stderr])
-                await proc.wait()
-    return stderr.decode(errors="replace").strip()
 
 
 class DockerBackend(RuntimeBackend):
@@ -314,16 +268,42 @@ class DockerBackend(RuntimeBackend):
     def published_port(self) -> int:
         return SERVICE_PORT
 
-    async def _inspect_container(self) -> dict:
+    async def _inspect_container(self, section: str = "Config") -> dict:
         assert self._container is not None
         result = await cli(
-            "docker", "inspect", "--format", "{{json .Config}}", self._container
+            "docker",
+            "container",
+            "inspect",
+            "--format",
+            "{{json ." + section + "}}",
+            self._container,
         )
         if result.exit_code:
             raise SandboxError(f"Container inspection failed: {result.stderr.strip()}")
         info = json.loads(result.stdout)
-        self._image_env = dict(entry.split("=", 1) for entry in info["Env"] or [])
+        if section == "Config":
+            self._image_env = dict(entry.split("=", 1) for entry in info["Env"] or [])
         return info
+
+    async def lost(self) -> RuntimeLoss | None:
+        # The harness can finish using the shared volume after the workspace
+        # exits. Confirm the exit before attempting to grade in that container.
+        if self._container is None or self.stopped:
+            return None
+        try:
+            async with asyncio.timeout(5):
+                state = await self._inspect_container("State")
+        except (SandboxError, OSError, ValueError):
+            return None
+        status = state.get("Status")
+        if status not in ("exited", "dead"):
+            return None
+        oom = state.get("OOMKilled", False)
+        return RuntimeLoss(
+            "oom_killed" if oom else f"container_{status}",
+            infra=oom or status == "dead" or bool(state.get("Error")),
+            evidence={"status": status, "exit_code": state.get("ExitCode")},
+        )
 
     async def start(self) -> None:
         started = time.perf_counter()
@@ -672,10 +652,7 @@ class DockerBackend(RuntimeBackend):
             return
         raise SandboxError("could not confirm Docker container removal")
 
-    def _exec_argv(
-        self, env: dict[str, str], *, stdin: bool = False, user: str | None = None
-    ) -> list[str]:
-        assert self._container is not None
+    def _exec_env(self, env: dict[str, str]) -> dict[str, str]:
         if self._proxy is not None and self._restricted:
             # Every process goes through the proxy, so one started during setup keeps
             # its allowed egress after the cut.
@@ -683,7 +660,7 @@ class DockerBackend(RuntimeBackend):
             # strip secret-looking variables would drop a URL that carried them.
             proxy = f"http://{self._proxy_host}:{self._proxy.port}"
             exclusions = f"localhost,127.0.0.1,{_HOST_ALIAS}"
-            env = {
+            return {
                 **env,
                 **dict.fromkeys(
                     ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), proxy
@@ -691,7 +668,6 @@ class DockerBackend(RuntimeBackend):
                 "NO_PROXY": exclusions,
                 "no_proxy": exclusions,
             }
-            return self._exec_command(env, stdin=stdin, user=user)
         # Callback URLs must bypass any proxy the image or task configures.
         values = {**self._image_env, **env}
         exclusions = dict.fromkeys(
@@ -701,16 +677,21 @@ class DockerBackend(RuntimeBackend):
             if entry.strip()
         )
         exclusions.update(dict.fromkeys(("localhost", "127.0.0.1", _HOST_ALIAS)))
-        env = {
+        return {
             **env,
             "NO_PROXY": ",".join(exclusions),
             "no_proxy": ",".join(exclusions),
         }
-        return self._exec_command(env, stdin=stdin, user=user)
 
-    def _exec_command(
-        self, env: dict[str, str], *, stdin: bool, user: str | None
+    def _exec_argv(
+        self,
+        env: dict[str, str],
+        *,
+        stdin: bool = False,
+        user: str | None = None,
+        working_dir: str | None = None,
     ) -> list[str]:
+        env = self._exec_env(env)
         assert self._container is not None
         assert self.config.workdir is not None
         return [
@@ -720,7 +701,7 @@ class DockerBackend(RuntimeBackend):
             *(arg for key, value in env.items() for arg in ("--env", f"{key}={value}")),
             *(("--user", user) if user is not None else ()),
             "--workdir",
-            self.config.workdir,
+            working_dir or self.config.workdir,
             self._container,
         ]
 
@@ -752,77 +733,78 @@ class DockerBackend(RuntimeBackend):
                     self._owns_workspace_volume = False
 
     async def run(
-        self, runtime: Runtime, argv: list[str], env: dict[str, str]
+        self,
+        runtime: Runtime,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        working_dir: str | None = None,
     ) -> ProgramResult:
         return await cli(
-            *self._exec_argv(runtime.process_env(env), user=runtime.user), *argv
+            *self._exec_argv(
+                runtime.process_env(env), user=runtime.user, working_dir=working_dir
+            ),
+            *argv,
         )
 
     async def exec(
-        self, runtime: Runtime, argv: list[str], env: dict[str, str]
+        self,
+        runtime: Runtime,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        working_dir: str | None = None,
     ) -> RuntimeProcess:
-        pidfile = f"/tmp/runtime-process-{uuid.uuid4().hex}.pid"
-        # Give the target its own process group when `setsid -w` is available so
-        # terminate()/kill() reap its descendants while the CLI client remains
-        # attached if setsid needs to fork. The inner shell records the
-        # post-setsid PID before exec preserves it as the target PID.
+        # Return the post-setsid PID on the existing stdout pipe, then wait
+        # for our acknowledgement. If startup is cancelled, stdin closes
+        # before the target can run. No pidfile or extra docker exec is needed.
+        start = 'echo "$$"; IFS= read -r ack || exit 1; exec "$@"'
         wrapper = (
             "if setsid -w true >/dev/null 2>&1; then "
-            'exec setsid -w sh -c \'echo $$ > "$1"; shift; exec "$@"\' '
-            'runtime-process "$@"; '
-            'fi; echo $$ > "$1"; shift; exec "$@"'
+            f'exec setsid -w sh -c {shlex.quote(start)} runtime-process "$@"; '
+            f"fi; {start}"
         )
-        command = [
-            *self._exec_argv(runtime.process_env(env), user=runtime.user, stdin=True),
+        client = await asyncio.create_subprocess_exec(
+            *self._exec_argv(
+                runtime.process_env(env),
+                user=runtime.user,
+                stdin=True,
+                working_dir=working_dir,
+            ),
             "sh",
             "-c",
             wrapper,
             "runtime-process",
-            pidfile,
             *argv,
-        ]
-        proc = SubprocessProcess(
-            await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5
+        assert client.stdin is not None and client.stdout is not None
+        proc = SubprocessProcess(client)
         try:
-            async with asyncio.timeout_at(deadline):
-                while True:
-                    # An exited client gets one final PID read: short commands may
-                    # have written their PID and finished before the first poll.
-                    returncode = await proc.poll()
-                    ready = await cli(
-                        *self._exec_argv({}, user=runtime.user),
-                        "cat",
-                        pidfile,
-                    )
-                    if ready.exit_code == 0 and ready.stdout.strip().isdigit():
-                        return ContainerProcess(
-                            proc, runtime, int(ready.stdout.strip()), pidfile
-                        )
-                    if returncode is not None:
-                        break
-                    await asyncio.sleep(0.05)
-        except TimeoutError as error:
-            stderr = await run_shielded(_abort_process_startup(proc, runtime, pidfile))
+            async with asyncio.timeout(5):
+                pid = (await client.stdout.readline()).strip()
+            if not pid.isdigit() or int(pid) <= 1:
+                raise ValueError("PID unavailable")
+            handle = ContainerProcess(proc, runtime, int(pid))
+            client.stdin.write(b"\n")
+            return handle
+        except BaseException as error:
+            client.stdin.close()
+            await proc.kill()
+            _, stderr = await run_shielded(client.communicate())
+            if not isinstance(error, Exception):
+                raise
+            detail = (
+                stderr.decode(errors="replace").strip()
+                or str(error)
+                or "PID unavailable"
+            )
             raise SandboxError(
-                f"container streaming process failed to start: {stderr or 'PID unavailable'}"
+                f"container streaming process failed to start: {detail}"
             ) from error
-        except BaseException:
-            await run_shielded(_abort_process_startup(proc, runtime, pidfile))
-            raise
-        stderr = await run_shielded(_abort_process_startup(proc, runtime, pidfile))
-        raise SandboxError(
-            f"container client exited with code {returncode} before reporting its PID: "
-            f"{stderr or ready.stderr.strip()}"
-        )
 
     async def run_background(
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str

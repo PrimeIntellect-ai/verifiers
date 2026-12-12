@@ -936,6 +936,16 @@ class Rollout:
                         )
                         self._stack.push_async_callback(self._harness_session.close)
                         self._harness_session.memory = self._memory
+                        if (
+                            self._session.workspace_root
+                            and self._harness_runtime.type == "docker"
+                        ):
+                            from verifiers.v1.acp import ACPHarnessSession
+
+                            if isinstance(self._harness_session, ACPHarnessSession):
+                                self._session.check_volume_paths = (
+                                    self._harness_session.check_volume_paths
+                                )
                         skill_roots = tuple(getattr(self.harness, "skill_roots", ()))
                         if skill_roots:
                             self._session.allowed_tool_roots = skill_roots
@@ -1596,9 +1606,9 @@ class Rollout:
                     return None
             session.hold()
             try:
-                # Another commit can begin after the previous one wakes this waiter.
-                while not session.settled.is_set():
-                    await session.settled.wait()
+                if not await session.wait_settled():
+                    self._tools_busy = not self._closed
+                    return None
                 quiesced_remote = False
                 try:
                     program = self._harness_session.memory_state()
@@ -1606,6 +1616,10 @@ class Rollout:
                         return None
                     quiesced_remote = True
                     quiesce_info = await remote_session.quiesce()
+                    if not quiesce_info["settled"]:
+                        quiesced_remote = False
+                        self._tools_busy = not self._closed
+                        return None
                     self._apply_remote_state(quiesce_info)
                     node = self._last_node()
                     try:
