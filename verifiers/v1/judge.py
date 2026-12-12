@@ -49,8 +49,12 @@ pre-plug them as class defaults) — and `Task.score` builds and runs it after t
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 from openai.types.chat.completion_create_params import (
@@ -60,6 +64,7 @@ from pydantic import BaseModel
 from typing_extensions import TypeVar
 
 from verifiers.v1.clients.base import build_async_openai
+from verifiers.v1.configs.client import resolve_api_key, resolve_headers
 from verifiers.v1.configs.judge import (
     JudgeConfig,
     judge_key,
@@ -67,10 +72,13 @@ from verifiers.v1.configs.judge import (
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.types import Messages, Usage
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.generic import concrete_type, merge_defaults
 from verifiers.v1.utils.score import parse_judge_choice
 
 if TYPE_CHECKING:
+    from openai import AsyncOpenAI
+
     from verifiers.v1.task import TaskData
     from verifiers.v1.trace import Trace
 
@@ -119,6 +127,16 @@ def judge_config_cls(cls: type) -> type[JudgeConfig]:
     return concrete_type(cls, JudgeConfig) or JudgeConfig
 
 
+@dataclass(repr=False)
+class _BatchClient:
+    owner: Judge[Any, Any] | None
+    settings: tuple | None = None
+    client: AsyncOpenAI | None = None
+
+
+_batch: ContextVar[_BatchClient | None] = ContextVar("judge_batch", default=None)
+
+
 class Judge(Generic[ParsedT, ConfigT]):
     prompt: str | None = None
     """Default prompt template, overridden by a config `prompt` file."""
@@ -164,6 +182,42 @@ class Judge(Generic[ParsedT, ConfigT]):
             return cast(ParsedT, response.parsed)
         return cast(ParsedT, response.text)
 
+    @asynccontextmanager
+    async def _share_client(self) -> AsyncIterator[None]:
+        """Share one lazy client among this score's child tasks only."""
+        batch = _BatchClient(self)
+        token = _batch.set(batch)
+        try:
+            yield
+        finally:
+            _batch.reset(token)
+            # A custom hook can spawn a task that inherits this context and
+            # outlives the score. It must acquire a new client after exit.
+            batch.owner = batch.settings = None
+            if batch.client is not None:
+                client, batch.client = batch.client, None
+                await run_shielded(client.close())
+
+    def _completion_client(self) -> AbstractAsyncContextManager[AsyncOpenAI]:
+        batch = _batch.get()
+        if batch is None or batch.owner is not self:
+            return build_async_openai(self.config)
+        # Check resolved credentials too. A hook may change the endpoint or
+        # environment between batches even when the config object is the same.
+        settings = (
+            asyncio.get_running_loop(),
+            self.config.base_url,
+            resolve_api_key(self.config),
+            resolve_headers(self.config),
+            self.config.timeout.model_dump(),
+        )
+        if batch.client is None:
+            batch.client = build_async_openai(self.config)
+            batch.settings = settings
+        if batch.settings != settings:
+            return build_async_openai(self.config)
+        return nullcontext(batch.client)
+
     async def complete(
         self,
         messages: str | Messages,
@@ -201,7 +255,7 @@ class Judge(Generic[ParsedT, ConfigT]):
 
         response: JudgeResponse[Any] | None = None
         try:
-            async with build_async_openai(self.config) as client:
+            async with self._completion_client() as client:
                 if schema is not None:
                     completion = await client.beta.chat.completions.parse(
                         response_format=schema, **kwargs

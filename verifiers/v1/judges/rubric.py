@@ -5,6 +5,7 @@ import json
 import math
 import re
 import tomllib
+from contextlib import nullcontext
 from functools import cached_property
 from pathlib import Path
 from typing import Annotated, cast
@@ -16,6 +17,7 @@ from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import Judge, JudgeView, judge_question, judge_response
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.utils.aio import run_shielded
 
 CriterionWeight = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -341,17 +343,20 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
         )
         # Fan out one call per batch; if any fails, cancel the siblings so a judge failure
         # doesn't keep billing the remaining batches.
-        tasks = [
-            asyncio.ensure_future(self.grade_batch(task, trace, batch))
-            for batch in batches
-        ]
-        try:
-            results = await asyncio.gather(*tasks)
-        except BaseException:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        async with self._share_client() if len(batches) > 1 else nullcontext():
+            tasks = []
+            try:
+                for batch in batches:
+                    tasks.append(
+                        asyncio.ensure_future(self.grade_batch(task, trace, batch))
+                    )
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not isinstance(t, asyncio.Task) or not t.cancelling():
+                        t.cancel()
+                await run_shielded(asyncio.gather(*tasks, return_exceptions=True))
+                raise
         verdicts = [verdict for batch_verdicts in results for verdict in batch_verdicts]
         if (reason := drop_reason(self.reward_name, verdicts, criteria)) is not None:
             trace.drop(reason)
