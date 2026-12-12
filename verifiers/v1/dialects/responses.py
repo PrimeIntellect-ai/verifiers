@@ -289,7 +289,9 @@ def edited_shell_output(raw: object, new: str) -> list[dict]:
     for original, replacement in zip(raw, edited):
         if not isinstance(replacement, dict) or not isinstance(original, dict):
             raise TypeError("expected a shell output chunk")
-        fields = {key: replacement.get(key) for key in ("stdout", "stderr")}
+        fields = {
+            key: replacement[key] for key in ("stdout", "stderr") if key in replacement
+        }
         if not all(
             isinstance(value, str) for value in fields.values()
         ) or replacement != {**original, **fields}:

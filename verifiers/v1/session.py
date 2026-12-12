@@ -234,15 +234,40 @@ def _align_nodes(
     return mapping
 
 
+def _issued_shell_call(request: Request, pos: int, call_id: str) -> bool:
+    """Prompt preparation precedes dialect selection. Check the issuing call."""
+    for index in range(pos - 1, -1, -1):
+        message = request.messages[index]
+        if isinstance(message, AssistantMessage) and any(
+            call.id == call_id for call in message.tool_calls or ()
+        ):
+            return any(
+                item.get("type") == "shell_call"
+                and (item.get("call_id") or item.get("id")) == call_id
+                for item in message.provider_state or ()
+            )
+    return False
+
+
 def _bound_tool_edit(
-    before: ToolMessage, after: ToolMessage, dialect: DialectName | None
+    request: Request,
+    pos: int,
+    before: ToolMessage,
+    after: ToolMessage,
+    dialect: DialectName | None,
 ) -> ToolMessage:
     if (
-        dialect == "responses"
-        and before.name == "shell"
+        before.name == "shell"
         and isinstance(before.content, str)
         and before.content.startswith("[")
         and isinstance(after.content, str)
+        and (
+            dialect == "responses"
+            or (
+                dialect is None
+                and _issued_shell_call(request, pos, before.tool_call_id)
+            )
+        )
     ):
         # Truncating the JSON envelope can turn a valid edit into invalid JSON.
         # Bound changed fields and pin the exact representation parsed on replay.
@@ -250,7 +275,7 @@ def _bound_tool_edit(
         chunks = edited_shell_output(original, after.content)
         for old, new in zip(original, chunks, strict=True):
             for field in ("stdout", "stderr"):
-                if old[field] != new[field]:
+                if field in new and old.get(field) != new[field]:
                     new[field] = truncate_tool_output(new[field])
         return after.model_copy(update={"content": json.dumps(chunks, sort_keys=True)})
     return ToolMessage.model_validate(bound_tool_message(after.model_dump()))
@@ -283,7 +308,7 @@ def _diff_request_rewrite(
             )
         if isinstance(after, ToolMessage):
             assert isinstance(before, ToolMessage)
-            after = _bound_tool_edit(before, after, dialect)
+            after = _bound_tool_edit(current, pos, before, after, dialect)
             result.messages[pos] = after
             if after.tool_call_id != before.tool_call_id or after.name != before.name:
                 raise ValueError(
