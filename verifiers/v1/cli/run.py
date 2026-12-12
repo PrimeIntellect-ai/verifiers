@@ -99,11 +99,20 @@ async def run_episodes(
         slot.traces.clear()
         return None
 
+    def slots():
+        for task in taskset:
+            yield from env.slots(task, config.num_rollouts)
+
     def rollouts():
-        with preparing_taskset():
-            for task in taskset:
-                for slot in env.slots(task, config.num_rollouts):
-                    yield run_one(slot)
+        pending = slots()
+        while True:
+            # Keep the synchronous interrupt scope out of create_task and the
+            # handoff to gather_owned. A generator keeps its context across yield.
+            with preparing_taskset():
+                slot = next(pending, None)
+            if slot is None:
+                return
+            yield run_one(slot)
 
     async with env.serving():
         results = await gather_owned(rollouts())
