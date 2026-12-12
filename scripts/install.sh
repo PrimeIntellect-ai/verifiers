@@ -12,25 +12,15 @@ log_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 REPO_ID="verifiers"
 
 has_ssh_access() {
-    # Probe SSH auth to GitHub without prompting; treat any nonzero as "no ssh"
-    # We try a quick ls-remote to avoid cloning on failure.
-    # Disable -e for the probe so the script doesn't exit on a failed test.
-    set +e
     timeout 5s git ls-remote --heads git@github.com:PrimeIntellect-ai/${REPO_ID}.git >/dev/null 2>&1
-    rc=$?
-    set -e
-    return $rc
 }
 
 ensure_known_hosts() {
-    # Make sure ~/.ssh exists with the right perms, then add GitHub host key.
     mkdir -p "${HOME}/.ssh"
     chmod 700 "${HOME}/.ssh"
-    # Use -H to hash hostnames; merge uniquely to avoid dupes.
     if command -v ssh-keyscan >/dev/null 2>&1; then
-    ssh-keyscan -H github.com 2>/dev/null | sort -u \
-        | tee -a "${HOME}/.ssh/known_hosts" >/dev/null
-    chmod 600 "${HOME}/.ssh/known_hosts"
+        ssh-keyscan -H github.com 2>/dev/null | sort -u >>"${HOME}/.ssh/known_hosts"
+        chmod 600 "${HOME}/.ssh/known_hosts"
     fi
 }
 
@@ -64,7 +54,7 @@ main() {
 
     log_info "Sourcing uv environment..."
     if ! command -v uv &> /dev/null; then
-        source $HOME/.local/bin/env
+        source "$HOME/.local/bin/env"
     fi
 
     log_info "Syncing virtual environment..."
