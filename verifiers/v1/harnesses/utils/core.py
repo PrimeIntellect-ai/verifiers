@@ -338,6 +338,31 @@ def run_bash(command: str) -> str:
         return f"error: {e}"
 
 
+def _edit_permissions(path: Path, original: os.stat_result, fd: int) -> None:
+    created = os.fstat(fd)
+    if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+        try:
+            os.fchown(fd, original.st_uid, original.st_gid)
+        except PermissionError as error:
+            raise PermissionError(
+                "cannot atomically edit without changing file ownership"
+            ) from error
+
+    if hasattr(os, "listxattr"):
+        # The group mode bits of an extended ACL are its mask. Restoring just
+        # those bits can grant the owning group access the original ACL denied.
+        # A new file can also inherit a different ACL from its directory.
+        source = set(os.listxattr(path))
+        inherited = set(os.listxattr(fd))
+        for key in inherited - source:
+            os.removexattr(fd, key)
+        for key in source:
+            value = os.getxattr(path, key)
+            if key not in inherited or os.getxattr(fd, key) != value:
+                os.setxattr(fd, key, value)
+    os.fchmod(fd, stat.S_IMODE(original.st_mode))
+
+
 def _replace_file(path: Path, original: os.stat_result, content: bytes) -> None:
     """Keep the old file in place until its complete replacement has closed."""
     temporary = None
@@ -347,10 +372,9 @@ def _replace_file(path: Path, original: os.stat_result, content: bytes) -> None:
             if staged.write(content) != len(content):
                 raise OSError("incomplete edit")
             staged.flush()
-            os.fchown(staged.fileno(), original.st_uid, original.st_gid)
-            os.fchmod(staged.fileno(), stat.S_IMODE(original.st_mode))
+            _edit_permissions(path, original, staged.fileno())
             os.fsync(staged.fileno())
-        current = path.stat()
+        current = path.lstat()
         if (
             not os.path.samestat(current, original)
             or current.st_ctime_ns != original.st_ctime_ns
