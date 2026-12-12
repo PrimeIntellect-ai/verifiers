@@ -32,8 +32,7 @@ class DeepWikiTask(vf.Task[DeepWikiTaskData, vf.State, DeepWikiTaskConfig]):
 
     @vf.reward(weight=1.0)
     async def answered(self, trace: vf.Trace) -> float:
-        last = trace.last_reply
-        return float(self.data.answer.lower() in (last or "").lower())
+        return float(self.data.answer.lower() in trace.last_reply.lower())
 
 
 class DeepWikiConfig(vf.TasksetConfig):
