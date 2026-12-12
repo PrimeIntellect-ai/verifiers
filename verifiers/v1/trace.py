@@ -13,7 +13,9 @@ import numpy as np
 from pydantic import (
     BaseModel,
     Field,
+    PlainSerializer,
     PrivateAttr,
+    SerializationInfo,
     TypeAdapter,
     computed_field,
     field_serializer,
@@ -60,7 +62,7 @@ RECORD_DUMP_EXCLUDE: dict = {
     "nodes": {"__all__": set(graph.RECORD_STREAMS) | TRAINING_ARRAY_FIELDS}
 }
 """What `to_record` leaves out of its pydantic dump: the wire-only tensors, and the per-token
-streams, which `add_record_streams` adds as numpy arrays. Pydantic's JSON mode cannot emit
+streams, which the record encoder adds as numpy arrays. Pydantic's JSON mode cannot emit
 numpy arrays, and building the streams as lists of Python numbers would be most of the cost
 of a record."""
 
@@ -80,17 +82,6 @@ def merge_exclude(*excludes: dict | set | None) -> dict:
             else:
                 merged[key] = merge_exclude(current, value)
     return merged
-
-
-def add_record_streams(
-    record: dict[str, Any],
-    trace: Trace,
-    float_decimals: int | None,
-    exclude_none: bool,
-) -> None:
-    """Join a trace's record (dumped with `RECORD_DUMP_EXCLUDE`) with its node streams."""
-    for node_record, node in zip(record["nodes"], trace.nodes, strict=True):
-        node_record.update(node.record_streams(float_decimals, exclude_none))
 
 
 def _json_fallback(value: Any) -> Any:
@@ -121,12 +112,40 @@ def item_adapter(model: type[BaseModel], field: str) -> TypeAdapter:
     return TypeAdapter(get_args(model.model_fields[field].annotation)[0])
 
 
-def item_exclude(exclude: dict, field: str, index: int) -> dict | None:
-    """The part of the pydantic `exclude` spec that applies to item `index` of `field`."""
-    spec = exclude.get(field)
-    if not isinstance(spec, dict):
-        return None
-    return merge_exclude(spec.get("__all__"), spec.get(index)) or None
+def _item_mask(index: int, info: SerializationInfo) -> tuple[int, Any]:
+    return index, info.exclude
+
+
+_Item = TypeVar("_Item")
+_INDEX_MASKS = TypeAdapter(list[Annotated[int, PlainSerializer(_item_mask)]])
+
+
+def record_items(
+    items: list[_Item], exclude: dict, field: str
+) -> Iterator[tuple[_Item, dict]]:
+    """Pair each surviving item with its own exclusion mask.
+
+    Let Pydantic resolve indexed overrides, including negative and overlapping
+    indices, on positions only. The common uniform case needs no index list.
+    """
+    spec = exclude.get(field, {})
+    if spec is True:
+        return
+    if spec.keys() <= {"__all__"}:
+        mask = spec.get("__all__", {})
+        if mask is not True:
+            for item in items:
+                yield item, mask
+        return
+    for index, mask in _INDEX_MASKS.dump_python(list(range(len(items))), exclude=spec):
+        yield items[index], mask or {}
+
+
+def head_exclude(exclude: dict, field: str) -> dict:
+    """Leave an empty list to splice into, unless the field itself was removed."""
+    if exclude.get(field) is True:
+        return exclude
+    return {**exclude, field: {"__all__": True}}
 
 
 def splice_json(head: dict, field: str, items: Iterable[list[bytes]]) -> list[bytes]:
@@ -145,41 +164,85 @@ def splice_json(head: dict, field: str, items: Iterable[list[bytes]]) -> list[by
     return parts
 
 
+def trace_record_parts(
+    trace: Trace[Any, Any, Any],
+    dump: Callable[..., dict[str, Any]],
+    exclude: dict,
+    float_decimals: int | None,
+    exclude_none: bool,
+) -> tuple[dict, Iterator[dict]]:
+    """Dump the record head and encode the selected nodes in source order."""
+    head = dump(
+        mode="json",
+        exclude=head_exclude(exclude, "nodes"),
+        exclude_none=exclude_none,
+    )
+
+    def nodes() -> Iterator[dict]:
+        adapter = item_adapter(type(trace), "nodes")
+        skipped = dict.fromkeys(RECORD_DUMP_EXCLUDE["nodes"]["__all__"], True)
+        for node, mask in record_items(trace.nodes, exclude, "nodes"):
+            record = adapter.dump_python(
+                node,
+                mode="json",
+                exclude=mask | skipped if mask else skipped,
+                exclude_none=exclude_none,
+            )
+            record.update(node.record_streams(float_decimals, exclude_none))
+            yield record
+
+    return head, nodes()
+
+
+def trace_record(
+    trace: Trace[Any, Any, Any],
+    dump: Callable[..., dict[str, Any]],
+    exclude: dict,
+    float_decimals: int | None,
+    exclude_none: bool,
+) -> dict:
+    # A common field mask keeps all nodes in order, so one bulk dump is safe.
+    spec = exclude.get("nodes", {})
+    if (
+        spec is not True
+        and spec.keys() <= {"__all__"}
+        and spec.get("__all__") is not True
+    ):
+        record = dump(
+            mode="json",
+            exclude=merge_exclude(RECORD_DUMP_EXCLUDE, exclude),
+            exclude_none=exclude_none,
+        )
+        for fields, node in zip(record["nodes"], trace.nodes, strict=True):
+            fields.update(node.record_streams(float_decimals, exclude_none))
+        return record
+
+    head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
+    if "nodes" in head:
+        head["nodes"] = list(nodes)
+    return head
+
+
 def trace_json_parts(
-    trace: Trace,
+    trace: Trace[Any, Any, Any],
     dump: Callable[..., dict[str, Any]],
     exclude: dict,
     float_decimals: int | None,
     exclude_none: bool,
 ) -> list[bytes]:
-    """A trace's record as JSON parts, one per node: `dump` (the trace's pydantic dump
-    with `exclude`) gives the head."""
-    head = dump(
-        mode="json",
-        exclude=merge_exclude(exclude, {"nodes": {"__all__": True}}),
-        exclude_none=exclude_none,
-    )
-    adapter = item_adapter(type(trace), "nodes")
+    head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
 
-    def nodes() -> Iterator[list[bytes]]:
+    def encoded_nodes() -> Iterator[list[bytes]]:
         last_yield = time.perf_counter()
-        for index, node in enumerate(trace.nodes):
-            # A busy thread keeps the GIL until CPython's switch interval forces a
-            # handoff, so another thread (an event loop) waits that long each time it
-            # wakes. Releasing the GIL every millisecond lets it run at once.
+        for record in nodes:
+            # Release the GIL periodically so a waking event loop needn't wait for
+            # CPython's full switch interval on each turn.
             if time.perf_counter() - last_yield > YIELD_INTERVAL_S:
                 time.sleep(0)
                 last_yield = time.perf_counter()
-            record = adapter.dump_python(
-                node,
-                mode="json",
-                exclude=item_exclude(exclude, "nodes", index),
-                exclude_none=exclude_none,
-            )
-            record.update(node.record_streams(float_decimals, exclude_none))
             yield [encode_record_json(record)]
 
-    return splice_json(head, "nodes", nodes())
+    return splice_json(head, "nodes", encoded_nodes())
 
 
 class PolicySpan(BaseModel):
@@ -1226,11 +1289,13 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         `to_json` or `encode_record_json`. Per-token float streams are
         rounded to `float_decimals` (`None` keeps every digit). `exclude` is a pydantic
         exclude spec for the other fields; the streams are always included."""
-        record = self.model_dump(
-            mode="json", exclude=merge_exclude(RECORD_DUMP_EXCLUDE, exclude)
+        return trace_record(
+            self,
+            self.model_dump,
+            merge_exclude(exclude),
+            float_decimals,
+            exclude_none=False,
         )
-        add_record_streams(record, self, float_decimals, exclude_none=False)
-        return record
 
     def to_json(
         self,
@@ -1243,7 +1308,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         parts = trace_json_parts(
             self,
             self.model_dump,
-            merge_exclude(RECORD_DUMP_EXCLUDE, exclude),
+            merge_exclude(exclude),
             float_decimals,
             exclude_none=False,
         )
