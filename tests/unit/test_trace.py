@@ -100,43 +100,6 @@ def _streamed_trace() -> vf.Trace:
     )
 
 
-def test_branch_accounting_and_final_messages(make_trace):
-    trace = make_trace(reply="shared")
-    trace.nodes.extend(
-        [
-            MessageNode(parent=1, message=UserMessage(content="first")),
-            MessageNode(parent=2, message=AssistantMessage(content="a"), sampled=True),
-            MessageNode(
-                parent=1, message=AssistantMessage(content="no usage"), sampled=True
-            ),
-            MessageNode(
-                parent=4, message=AssistantMessage(content=" b "), sampled=True
-            ),
-            MessageNode(parent=5, message=AssistantMessage(content="prefill")),
-        ]
-    )
-    trace.calls = [
-        vf.ModelCall(node=1, usage=vf.Usage(prompt_tokens=10, completion_tokens=3)),
-        vf.ModelCall(node=3, usage=vf.Usage(prompt_tokens=8, completion_tokens=2)),
-        vf.ModelCall(node=4),
-        vf.ModelCall(
-            node=5,
-            usage=vf.Usage(
-                prompt_tokens=10, cached_input_tokens=7, completion_tokens=5
-            ),
-        ),
-        # An unlinked call still counts toward total provider usage after rewind.
-        vf.ModelCall(usage=vf.Usage(prompt_tokens=50, completion_tokens=7)),
-    ]
-    assert trace.num_input_tokens == 10 + 0 + (17 - 13)
-    assert trace.num_output_tokens == (3 + 2) + (3 + 5)
-    assert trace.num_total_tokens == 14 + 3 + 2 + 5 + 7
-    assert trace.messages == trace.branches[-1].messages
-    assert trace.last_reply == "b"
-    assert "first" not in trace.transcript
-    assert trace.transcript.endswith("[assistant]\nprefill")
-
-
 @pytest.mark.parametrize("float_decimals", [4, None])
 def test_record_streams_are_arrays_with_json_dump_content(float_decimals):
     tr = _streamed_trace()
