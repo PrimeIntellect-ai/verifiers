@@ -892,7 +892,7 @@ class Agent:
         run: Rollout | None = None
         # The `finally` also covers a cancellation between attempts, when no rollout is
         # open to delete them on abort.
-        spent = sum(retry_state.used)
+        spent = retry_state.spent
         budget = retry_state.max_retries - spent
         # Built once: every attempt runs the same harness instance, so per-run harness
         # state (RLM's skill home) is the one a restored box holds.

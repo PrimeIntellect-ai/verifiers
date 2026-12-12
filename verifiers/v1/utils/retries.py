@@ -42,7 +42,7 @@ logger = get_logger(__name__)
 
 def backoff(attempt: int) -> float:
     """Exponential backoff with full jitter (same curve as `retrying()`'s)."""
-    return min(0.5 * 2**attempt, 30.0) * (0.5 + random.random())
+    return min(0.5 * 2 ** min(attempt, 6), 30.0) * (0.5 + random.random())
 
 
 def retrying(
@@ -85,6 +85,7 @@ class RetryState:
         # Each retry consumes one finite budget, so their sum bounds the run.
         self.max_retries = sum(rule.max_retries for rule in self.rules)
         self.used = [0] * len(self.rules)
+        self._inactive: dict[str, int] = {}
         self.patterns = [
             re.compile(rule.message) if rule.message is not None else None
             for rule in self.rules
@@ -106,14 +107,25 @@ class RetryState:
 
     def snapshot(self) -> dict[str, int]:
         """Counters for the retry rules that admitted another attempt."""
-        return {self._key(i): n for i, n in enumerate(self.used) if n}
+        return self._inactive | {self._key(i): n for i, n in enumerate(self.used) if n}
 
     def restore(self, usage: dict[str, int]) -> None:
-        for i, rule in enumerate(self.rules):
-            count = usage.get(self._key(i), 0)
+        for key, count in usage.items():
+            if key != "default" and not re.fullmatch("[a-f0-9]{64}", key):
+                raise ValueError("invalid saved retry rule")
             if type(count) is not int or count < 0:
                 raise ValueError("invalid saved retry count")
-            self.used[i] = min(rule.max_retries, count)
+        # Keep history even if a rule is disabled or removed temporarily.
+        # Only the first of two identical matchers can admit a retry.
+        self._inactive = usage.copy()
+        self.used = [
+            self._inactive.pop(self._key(i), 0) for i in range(len(self.rules))
+        ]
+
+    @property
+    def spent(self) -> int:
+        """Count only the current budget consumed by each rule."""
+        return sum(min(n, rule.max_retries) for n, rule in zip(self.used, self.rules))
 
     def next_error(self, errors: Iterable[Error]) -> Error | None:
         """Consume one retry for the first eligible error in capture order.
