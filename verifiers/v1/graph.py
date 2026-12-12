@@ -25,7 +25,7 @@ import hashlib
 import json
 import time
 import weakref
-from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -426,6 +426,10 @@ def replay_message_hash(
     return message_hash(view(message, dialect) if view is not None else message)
 
 
+_NodeKey = tuple[int | None, str | None, str]
+_Variants = int | list[int]
+
+
 def _node_key(
     trace: Trace,
     parent: int | None,
@@ -433,7 +437,7 @@ def _node_key(
     tools: list[Tool] | None = None,
     *,
     dialect: DialectName | None,
-) -> tuple[int | None, str | None, str]:
+) -> _NodeKey:
     return (
         parent,
         _tools_hash(tools) if parent is None else None,
@@ -441,19 +445,38 @@ def _node_key(
     )
 
 
-def _head_index(
-    trace: Trace, dialect: DialectName | None
-) -> dict[tuple[int | None, str | None, str], list[int]]:
+def _remember(index: dict[_NodeKey, _Variants], key: _NodeKey, node_id: int) -> None:
+    """Store one ID directly until the same replay key has another tokenization."""
+    variants = index.get(key)
+    if variants is None:
+        index[key] = node_id
+    elif isinstance(variants, int):
+        index[key] = [variants, node_id]
+    else:
+        variants.append(node_id)
+
+
+def _recent(variants: _Variants | None) -> Iterable[int]:
+    if variants is None:
+        return ()
+    return (variants,) if isinstance(variants, int) else reversed(variants)
+
+
+def _latest(variants: _Variants) -> int:
+    return variants if isinstance(variants, int) else variants[-1]
+
+
+def _head_index(trace: Trace, dialect: DialectName | None) -> dict[_NodeKey, _Variants]:
     """Group physical variants by replay key, oldest first. A renderer can give
     the same message under the same parent different token spans."""
     index = trace._head_index.get(dialect)
     if index is None:
-        index = defaultdict(list)
+        index = {}
         for nid, node in enumerate(trace.nodes):
             key = _node_key(
                 trace, node.parent, node.message, node.tools, dialect=dialect
             )
-            index[key].append(nid)
+            _remember(index, key, nid)
         trace._head_index[dialect] = index
     return index
 
@@ -463,7 +486,7 @@ def _index_node(trace: Trace, node_id: int) -> None:
     node = trace.nodes[node_id]
     for dialect, index in trace._head_index.items():
         key = _node_key(trace, node.parent, node.message, node.tools, dialect=dialect)
-        index[key].append(node_id)
+        _remember(index, key, node_id)
 
 
 def message_prefix_len(
@@ -502,7 +525,7 @@ def _matching_node(
 ) -> int | None:
     """Find the newest matching child, optionally requiring exact token spans."""
     key = _node_key(trace, parent, message, tools, dialect=dialect)
-    for node_id in reversed(_head_index(trace, dialect).get(key, ())):
+    for node_id in _recent(_head_index(trace, dialect).get(key)):
         node = trace.nodes[node_id]
         if (token_ids is None or same_tokens(node.token_ids, token_ids)) and (
             renderer_token_ids is None
@@ -536,7 +559,7 @@ def _matching_prefix_node(
     key = _node_key(trace, parent, message, tools, dialect=dialect)
     best = None
     best_length = -1
-    for node_id in reversed(_head_index(trace, dialect).get(key, ())):
+    for node_id in _recent(_head_index(trace, dialect).get(key)):
         node = trace.nodes[node_id]
         length = len(node.token_ids)
         renderer_end = renderer_start + len(node.logical_ids)
@@ -689,7 +712,7 @@ def prepare_turn(
             and any(part.type == "image_url" for part in msg.content)
         ):
             children = [
-                variants[-1]
+                _latest(variants)
                 for (node_parent, node_tools_hash, _), variants in idx.items()
                 if node_parent == parent
                 and (parent is not None or node_tools_hash == tools_hash)
@@ -703,8 +726,8 @@ def prepare_turn(
             variants = idx.get(
                 (parent, tools_hash if parent is None else None, message_key)
             )
-            if variants:
-                existing = variants[-1]
+            if variants is not None:
+                existing = _latest(variants)
         if existing is None:
             break
         prefix_node_ids.append(existing)

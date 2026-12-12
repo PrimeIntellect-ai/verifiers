@@ -294,8 +294,16 @@ class ElasticRendererPool:
         self.renderers = self._renderers.setdefault(self.key, [])
 
     def _pick(self) -> RendererSlot | None:
-        slot = min(self.renderers, key=lambda slot: slot.load, default=None)
-        return slot if slot is not None and slot.load < self.multiplex else None
+        best = None
+        limit = self.multiplex
+        for slot in self.renderers:
+            load = slot.load
+            if load < limit:
+                if load == 0:
+                    return slot
+                best = slot
+                limit = load
+        return best
 
     def _lock(self) -> asyncio.Lock:
         return loop_lock(self._locks, self.key)
