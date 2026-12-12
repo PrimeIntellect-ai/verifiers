@@ -3,26 +3,48 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
-from verifiers.v1.configs.deployment import DeploymentConfig
+from verifiers.v1.configs.deployment import DeploymentConfig, harness_image
 from verifiers.v1.runtimes import (
+    DockerBackend,
+    PrimeBackend,
     PrimeConfig,
     Runtime,
     RuntimeBackend,
     RuntimeConfig,
     provision_backend,
 )
-from verifiers.v1.runtimes.base import (
-    register,
-)
+from verifiers.v1.runtimes.base import Snapshot, register
 from verifiers.v1.runtimes.compose import ComposeSpec
+from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
+__all__ = [
+    "Deployment",
+    "ExecutionConnection",
+    "HarnessSpec",
+    "ServicesSpec",
+]
+
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    """Split-execution harness specification passed to `Deployment`."""
+
+    image: Callable[[str], str] = harness_image
+    restore: Snapshot | None = None
+    needs_workspace_fs: bool = False
+
+
+_DEFAULT_HARNESS = HarnessSpec()
 
 
 @dataclass(frozen=True)
@@ -105,28 +127,29 @@ class ServicesSpec:
 class _DeploymentStrategy:
     """Placement, connectivity and lifecycle hooks for one deployment attempt."""
 
-    async def start(self, deployment: Deployment) -> None:
+    async def start(self, deployment: Deployment, /) -> None:
         raise NotImplementedError
 
     async def prepare_execution(
-        self, deployment: Deployment, routes: list[str], state_route: str | None = None
+        self,
+        deployment: Deployment,
+        /,
+        routes: list[str],
+        state_route: str | None = None,
+        control_routes: list[str] | None = None,
     ) -> None:
+        assert deployment.harness_backend is not None
         await deployment.harness_backend.prepare_execution(routes)
 
-    async def stop_execution(self, deployment: Deployment) -> None:
-        return
-
-    async def close(self, deployment: Deployment) -> None:
-        return
-
-    async def prepare_verifier(self, deployment: Deployment) -> None:
-        return
+    async def stop_execution(self, deployment: Deployment, /) -> None:
+        if deployment.borrowed_runtime is None:
+            await deployment.execution_backend.stop()
 
     @asynccontextmanager
     async def verifier(
         self, deployment: Deployment, config: RuntimeConfig, env: dict[str, str]
     ) -> AsyncIterator[RuntimeBackend]:
-        async with provision_backend(config, env=env) as backend:
+        async with provision_backend(config, env=env, workspace=True) as backend:
             yield backend
 
 
@@ -135,7 +158,8 @@ class Deployment:
 
     Provisions and connects the harness, task workspace, and supporting services,
     and cleans up resources it acquires, including fresh verification environments.
-    Runtimes implement resource operations; the rollout controls agent execution.
+    A dedicated harness is the default. Validation and grading can pass
+    `harness=None` when there is no agent to run.
     """
 
     def __init__(
@@ -144,85 +168,73 @@ class Deployment:
         *,
         spec: ComposeSpec | ServicesSpec | None = None,
         tool_vms: Mapping[str, PrimeConfig] | None = None,
+        tool_services: Collection[str] = (),
         env: dict[str, str] | None = None,
         config: DeploymentConfig | None = None,
         borrowed_runtime: Runtime | None = None,
+        harness: HarnessSpec | None = _DEFAULT_HARNESS,
     ):
-        self.backend = backend
+        self.execution_backend = (
+            backend if borrowed_runtime is None else borrowed_runtime.backend
+        )
         self.spec = spec
         self.tool_vms = dict(tool_vms or {})
         """Tool servers on Prime runtimes of their own, by server name, which join the
         workspace over the rollout's private network."""
+        self.tool_services = frozenset(tool_services)
+        """Task services that host tool servers, which the harness connects to."""
         self.env = dict(env or {})
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
+        self.harness = harness
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
-        self._strategy = _deployment_strategy(self.config, backend, spec, self.tool_vms)
+        self._strategy = _deployment_strategy(self)
         self.target_backends: dict[str, RuntimeBackend] = {}
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
         self.harness_backend: RuntimeBackend | None = None
-        self.execution_backend: RuntimeBackend | None = None
-        self._stack = AsyncExitStack()
-        self._owned: set[int] = set()
+        self.resources = AsyncExitStack()
         self._close_task: asyncio.Task[None] | None = None
 
-    async def own(
-        self, backend: RuntimeBackend, *, start: bool = True
-    ) -> RuntimeBackend:
-        """Acquire a target; register cleanup before startup can partially fail."""
-        if id(backend) in self._owned:
-            raise ValueError("runtime already owned by this deployment")
-        self._owned.add(id(backend))
-        register(backend)
-        self._stack.push_async_callback(backend.stop)
-        if start:
-            await backend.start()
-        return backend
+    @property
+    def destroys_workspace_on_close(self) -> bool:
+        """Whether closing this deployment deletes the workspace VM outright (so
+        host-side worker cleanup can be skipped on shutdown)."""
+        return self.borrowed_runtime is None and self.execution_backend.type == "prime"
 
-    async def enter(self, resource):
-        """Own a provider resource such as a network or composed service group."""
-        return await self._stack.enter_async_context(resource)
+    async def own(self, backend: RuntimeBackend) -> None:
+        """Register cleanup before startup can partially fail."""
+        register(backend)
+        self.resources.push_async_callback(backend.stop)
+        await backend.start()
 
     async def start(self) -> None:
         try:
             await self._strategy.start(self)
-            if self.harness_backend is None or self.execution_backend is None:
+            if self.harness is not None and (
+                self.harness_backend is None
+                or self.harness_backend is self.execution_backend
+            ):
                 raise ValueError(
-                    "deployment strategy must bind harness and execution roles"
+                    "the harness requires its own runtime apart from the workspace"
                 )
         except BaseException:
-            try:
-                await self.close()
-            except Exception:
-                logger.warning(
-                    "Failed to tear down the deployment after a startup error",
-                    exc_info=True,
-                )
+            await self.close()
             raise
 
     @property
-    def execution_name(self) -> str:
-        return next(
-            (
-                name
-                for name, target_backend in self.target_backends.items()
-                if target_backend is self.execution_backend
-            ),
-            "main",
-        )
-
-    @property
     def workspace(self) -> Runtime:
-        """Runtime view where task commands execute and task files live.
-
-        This is the single runtime for ordinary tasks, or the selected Compose
-        service; it names an execution role rather than a separate resource type.
-        """
+        """Runtime view where task commands execute and task files live."""
         if self.borrowed_runtime is not None:
             return self.borrowed_runtime.with_env(self.env)
         return self.execution_backend.bind(env=self.env)
+
+    @property
+    def harness_runtime(self) -> Runtime:
+        """The trusted harness view, separate from the task workspace."""
+        assert self.harness_backend is not None
+        return self.harness_backend.bind(env={})
 
     def target(self, name: str) -> Runtime:
         """Access a named service or workspace through an execution view."""
@@ -238,7 +250,7 @@ class Deployment:
     ) -> AsyncIterator[Runtime]:
         # Parent ownership is registered before acquisition, including cancellation.
         stack = AsyncExitStack()
-        self._stack.push_async_callback(stack.aclose)
+        self.resources.push_async_callback(stack.aclose)
         async with stack:
             backend = await stack.enter_async_context(
                 self._strategy.verifier(self, config, env)
@@ -246,29 +258,117 @@ class Deployment:
             yield backend.bind()
 
     async def prepare_verifier(self) -> None:
-        """Release solver resources after collection, outside verifier budgets.
+        """Release solver resources in reverse acquisition order, before grading."""
+        await run_shielded(self._release_resources())
 
-        Finish cleanup even if the caller is cancelled, then propagate cancellation.
-        """
-        await run_shielded(self._strategy.prepare_verifier(self))
+    async def _release_resources(self) -> None:
+        try:
+            await self.resources.aclose()
+        except Exception:
+            logger.warning("Failed to tear down deployment resources", exc_info=True)
 
     async def stop_execution(self) -> None:
-        await self._strategy.stop_execution(self)
+        """Stop the harness and solver workspace while keeping service targets alive."""
+        harness = self.harness_backend
+        if harness is None or harness.stopped:
+            await self._strategy.stop_execution(self)
+        elif isinstance(harness, DockerBackend):
+            # Release the shared volume before the workspace owner removes it.
+            try:
+                await harness.stop()
+            finally:
+                await self._strategy.stop_execution(self)
+        else:
+            await asyncio.gather(harness.stop(), self._strategy.stop_execution(self))
 
     async def prepare_execution(
-        self, routes: list[str], *, state_route: str | None = None
+        self,
+        routes: list[str],
+        *,
+        state_route: str | None = None,
+        control_routes: list[str] | None = None,
     ) -> None:
-        """Apply each target's execution policy: the harness's keeps `routes`, and a tool
-        server's own VM keeps only `state_route`, its state channel."""
-        await self._strategy.prepare_execution(self, routes, state_route)
+        """Allow the harness to reach `routes`, block `control_routes` in the
+        workspace and give tool VMs only their state channel."""
+        await self._strategy.prepare_execution(
+            self,
+            routes,
+            state_route=state_route,
+            control_routes=control_routes,
+        )
+
+    async def update_harness_routes(self, routes: list[str]) -> None:
+        """Update only the harness runtime's egress routes (e.g. after tunnel reroute)."""
+        assert self.harness_backend is not None
+        await self.harness_backend.prepare_execution(routes)
+
+    @property
+    def snapshot_backends(self) -> dict[str, RuntimeBackend]:
+        """Live rollout roles, also available during cleanup after partial startup."""
+        roles = {WORKSPACE: self.execution_backend}
+        if self.harness_backend is not None:
+            roles[HARNESS] = self.harness_backend
+        for name in self.tool_vms:
+            if name in self.target_backends:
+                roles[tool_snapshot_key(name)] = self.target_backends[name]
+        return roles
+
+    async def snapshot(
+        self, on_taken: Callable[[dict[str, Snapshot]], None] | None = None
+    ) -> dict[str, Snapshot]:
+        """Name the complete live rollout checkpoint before its VMs finish pausing."""
+        roles = self.snapshot_backends
+        if HARNESS not in roles:
+            raise ValueError("a live checkpoint requires both workspace and harness")
+        workspace = roles[WORKSPACE]
+        if self.borrowed_runtime is None:
+            # The workspace leads one atomic network pause of all the owned VMs.
+            def named(parts: list[Snapshot]) -> dict[str, Snapshot]:
+                return dict(zip(roles, parts, strict=True))
+
+            members = cast(list[PrimeBackend], list(roles.values()))
+            parts = await members[0].snapshot_network(
+                members[1:],
+                (lambda parts: on_taken(named(parts))) if on_taken else None,
+            )
+            return named(parts)
+
+        # A borrowed workspace cannot join a new LAN. Let each VM finish its pause
+        # and resume even if the other fails. The workspace tracks both uploads.
+        snapshots: dict[str, Snapshot] = {}
+
+        async def capture(role: str, backend: RuntimeBackend) -> None:
+            def record(part: Snapshot) -> None:
+                if role in snapshots:
+                    return
+                snapshots[role] = part
+                if backend is not workspace:
+                    if part in backend.stray_snapshots:
+                        backend.stray_snapshots.remove(part)
+                    workspace.stray_snapshots.append(part)
+                if len(snapshots) == len(roles) and on_taken is not None:
+                    on_taken(snapshots)
+
+            record(await backend.snapshot(record))
+
+        results = await asyncio.gather(
+            *(capture(key, vm) for key, vm in roles.items()), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return snapshots
+
+    def stray_snapshots(self) -> list[Snapshot]:
+        return list(
+            {
+                snap.id: snap
+                for vm in self.snapshot_backends.values()
+                for snap in vm.stray_snapshots
+            }.values()
+        )
 
     async def close(self) -> None:
-        async def release():
-            try:
-                await self._strategy.close(self)
-            finally:
-                await self._stack.aclose()
-
         if self._close_task is None:
-            self._close_task = asyncio.create_task(release())
+            self._close_task = asyncio.create_task(self._release_resources())
         await run_shielded(self._close_task)

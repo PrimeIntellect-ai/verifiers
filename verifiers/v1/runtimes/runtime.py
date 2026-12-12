@@ -15,12 +15,43 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.base import (
     _ENSURE_UV,
-    _INSTALL_CURL,
     Program,
     ProgramResult,
     RuntimeBackend,
     RuntimeProcess,
 )
+
+# Prepared harness images ship the script dependencies. Check them in the image,
+# falling back to uv for missing packages or requirements that need a resolver.
+_SCRIPT_PYTHON = r"""
+import re, sys, tomllib
+from importlib.metadata import version
+from pathlib import Path
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+
+text = Path(sys.argv[1]).read_text()
+block = re.search(r"(?m)^# /// script\n((?:#.*\n)+?)# ///$", text)
+meta = tomllib.loads(re.sub(r"(?m)^# ?", "", block[1]))
+if ".".join(map(str, sys.version_info[:3])) not in SpecifierSet(meta.get("requires-python", "")):
+    sys.exit(1)
+for raw in meta["dependencies"]:
+    dep = Requirement(raw)
+    if dep.extras or dep.url or dep.marker or version(dep.name) not in dep.specifier:
+        sys.exit(1)
+print(sys.executable)
+"""
+
+
+async def run_control(runtime: Runtime, argv: list[str]) -> ProgramResult:
+    """Keep health checks and cleanup independent of FUSE and a missing workdir."""
+    from verifiers.v1.runtimes.backends.docker import DockerBackend
+    from verifiers.v1.runtimes.backends.prime import PrimeBackend
+
+    backend = getattr(runtime, "backend", None)
+    if isinstance(backend, (DockerBackend, PrimeBackend)):
+        return await backend.run(runtime, argv, {}, working_dir="/")
+    return await runtime.run(argv, {})
 
 
 @dataclass(frozen=True, eq=False)
@@ -97,23 +128,28 @@ class Runtime:
         on the whole runtime rather than only this view; return once the provider
         enforces it. Framework routes are only added when passed in `routes`. A runtime
         that started without a policy can only stay open."""
-        if not network.network_restricted:
-            await self.backend.prepare_execution(None)
-            self.backend.active_network = NetworkPolicyConfig()
-            return
-        config = self.backend.config
-        if not self.backend.network_restricted or not isinstance(
-            config, NetworkPolicyConfig
-        ):
-            raise SandboxError(
-                f"runtime {self.name!r} started without a network policy, so it cannot "
-                "take one"
+        async with self.backend._workspace_network_lock:
+            if self.backend._workspace_routes and not routes:
+                await self.backend._apply_workspace_network(network)
+                self.backend.active_network = network
+                return
+            if not network.network_restricted:
+                await self.backend.prepare_execution(None)
+                self.backend.active_network = NetworkPolicyConfig()
+                return
+            config = self.backend.config
+            if not self.backend.network_restricted or not isinstance(
+                config, NetworkPolicyConfig
+            ):
+                raise SandboxError(
+                    f"runtime {self.name!r} started without a network policy, so it cannot "
+                    "take one"
+                )
+            policy = type(config).model_validate(
+                {**config.model_dump(), "allow": network.allow, "block": network.block}
             )
-        policy = type(config).model_validate(
-            {**config.model_dump(), "allow": network.allow, "block": network.block}
-        )
-        await self.backend.prepare_execution(list(routes), policy)
-        self.backend.active_network = network
+            await self.backend.prepare_execution(list(routes), policy)
+            self.backend.active_network = network
 
     async def run(
         self, argv: list[str], env: dict[str, str], *, program: Program | None = None
@@ -153,7 +189,7 @@ class Runtime:
         indistinguishable from the command failing. One probe on the failure path
         tells the two apart before we blame anyone."""
         try:
-            return (await self.run(["true"], {})).exit_code == 0
+            return (await run_control(self.with_env({}), ["true"])).exit_code == 0
         except Exception:  # noqa: BLE001 - failing to exec at all means the box is gone
             return False
 
@@ -167,13 +203,56 @@ class Runtime:
 
         Without TMPDIR, an established ``default`` path is retained. Callers choose
         it from task configuration so setup, execution and cleanup agree across views.
-        The selected directory still needs to exist and be writable in the view;
-        this never adds a filesystem-policy exception.
+        The selected directory still needs to exist and be writable in the view.
         """
         directory = (env or {}).get("TMPDIR") or self.env.get("TMPDIR")
         if not directory and default is not None:
             return default
+        if (
+            not directory
+            and getattr(self, "type", None) == "subprocess"
+            and getattr(getattr(self, "backend", None), "info", None) is not None
+            and self.backend.info.id
+        ):
+            directory = self.backend.info.id
         return str(PurePosixPath(directory or "/tmp").joinpath(*parts))
+
+    async def resolve_python(self) -> str:
+        """Locate a Python 3 interpreter in this runtime without bootstrapping `uv`."""
+        if self.backend.cache.system_python:
+            return self.backend.cache.system_python
+        async with self.backend.cache.setup_lock:
+            if self.backend.cache.system_python:
+                return self.backend.cache.system_python
+            probe = await self.with_user(None).run(
+                [
+                    "sh",
+                    "-c",
+                    (
+                        'printf "%s\\n%s\\n" "$(uname -m)" '
+                        '"$(command -v python3 || command -v python || true)"'
+                    ),
+                ],
+                {},
+            )
+            lines = probe.stdout.splitlines()
+            if lines and lines[0].strip() and not self.backend.cache.arch:
+                self.backend.cache.arch = lines[0].strip()
+            python = lines[1].strip() if len(lines) > 1 else ""
+            if not python:
+                raise SandboxError(
+                    f"no Python 3 interpreter available in runtime {self.name!r}"
+                )
+            self.backend.cache.system_python = python
+            return python
+
+    def _script_directory(self) -> str:
+        directory = self.backend.scripts_dir
+        if self.user is not None:
+            directory += f"-{self.user}"
+        if self.home is not None:
+            directory += "-" + hashlib.sha256(self.home.encode()).hexdigest()[:16]
+        return directory
 
     async def prepare_uv_script(
         self,
@@ -190,61 +269,91 @@ class Runtime:
         data = script.encode() if isinstance(script, str) else script
         digest = hashlib.sha256(data).hexdigest()
         # Each user needs its own writable script dir and uv environment.
-        directory = (
-            self.backend.scripts_dir
-            if self.user is None
-            else f"{self.backend.scripts_dir}-{self.user}"
-        )
+        directory = self._script_directory()
         path = f"{directory}/{digest}.py"
+        ready_path = f"{path}.ready"
         if path not in self.backend.cache.uv_interpreters:
             cache, user = self.backend.cache, self.user or ""
             async with cache.uv_lock(path):
                 if path not in cache.uv_interpreters:
-                    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
-                    await self.write(tmp, data)
-                    command = (
-                        f"mv -f {shlex.quote(tmp)} {shlex.quote(path)} "
-                        f"&& {{ {_ENSURE_UV}; }} "
-                        f"&& uv sync --script {shlex.quote(path)} -q --no-config "
-                        f"&& uv python find --script {shlex.quote(path)} --no-config"
+                    path_q = shlex.quote(path)
+                    ready_q = shlex.quote(ready_path)
+                    # Check whether a prepared image or checkpoint already synced this script.
+                    probe = await self.run(
+                        [
+                            "sh",
+                            "-c",
+                            (
+                                f"[ -f {path_q} ] && [ -r {ready_q} ] "
+                                f'&& py=$(cat {ready_q}) && [ -x "$py" ] '
+                                '&& printf "%s\\n" "$py"'
+                            ),
+                        ],
+                        {},
                     )
-                    # Bootstrap dependencies before task networking is restricted;
-                    # keep task offline settings on the returned program's processes.
-                    # Scripts prepare in parallel once uv is there; until then one at
-                    # a time, so only one bootstraps curl/uv.
-                    if user in cache.uv_ready:
-                        result = await self.run(
-                            ["sh", "-c", command],
-                            {**(env or {}), "UV_OFFLINE": "false"},
-                        )
+                    if probe.exit_code == 0 and probe.stdout.strip():
+                        cache.uv_interpreters[path] = probe.stdout.strip().splitlines()[
+                            -1
+                        ]
                     else:
-                        async with cache.uv_bootstrap_lock():
-                            if user not in cache.uv_ready:
-                                if self.user is not None and not cache.curl_ready:
-                                    # Only root can install a downloader for the user's uv bootstrap.
-                                    curl = await self.with_user(None).run(
-                                        ["sh", "-c", _INSTALL_CURL], {}
-                                    )
-                                    cache.curl_ready = curl.exit_code == 0
-                                result = await self.run(
-                                    ["sh", "-c", command],
-                                    {**(env or {}), "UV_OFFLINE": "false"},
-                                )
-                                if result.exit_code == 0:
-                                    cache.uv_ready.add(user)
-                            else:
-                                result = None
-                        if result is None:
-                            result = await self.run(
-                                ["sh", "-c", command],
-                                {**(env or {}), "UV_OFFLINE": "false"},
-                            )
-                    if result.exit_code != 0:
-                        raise RuntimeError(
-                            "failed to prepare uv script: "
-                            f"{result.stderr.strip()[-2000:]}"
+                        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+                        await self.write(tmp, data)
+                        share_py = (
+                            {
+                                "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
+                                "UV_CACHE_DIR": f"{directory}/uv-cache",
+                            }
+                            if self.user is None
+                            else {}
                         )
-                    cache.uv_interpreters[path] = result.stdout.strip().splitlines()[-1]
+                        chmod_cmd = (
+                            f" && chmod -R a+rX {shlex.quote(directory)}"
+                            if self.user is None
+                            else ""
+                        )
+                        probe_system = (
+                            f"python3 -I -c {shlex.quote(_SCRIPT_PYTHON)} {path_q} 2>/dev/null"
+                            if self.type in {"prime", "docker"}
+                            else "false"
+                        )
+                        command = (
+                            f"mv -f {shlex.quote(tmp)} {path_q} && "
+                            f"if ! python=$({probe_system}); then "
+                            f"{{ {_ENSURE_UV}; }} "
+                            f"&& uv sync --script {path_q} -q --no-config "
+                            f"&& python=$(uv python find --script {path_q} --no-config) "
+                            '&& venv=$(dirname "$(dirname "$python")") '
+                            '&& chmod -R a+rX "$venv"; fi '
+                            f'{chmod_cmd} && printf "%s" "$python" > {ready_q} '
+                            '&& printf "%s\n" "$python"'
+                        )
+                        run_env = {**share_py, **(env or {}), "UV_OFFLINE": "false"}
+                        # Bootstrap dependencies before task networking is restricted;
+                        # keep task offline settings on the returned program's processes.
+                        # Scripts prepare in parallel once uv is there; until then one at
+                        # a time, so only one bootstraps it.
+                        if user in cache.uv_ready:
+                            result = await self.run(["sh", "-c", command], run_env)
+                        else:
+                            async with cache.uv_bootstrap_lock():
+                                if user not in cache.uv_ready:
+                                    result = await self.run(
+                                        ["sh", "-c", command], run_env
+                                    )
+                                    if result.exit_code == 0:
+                                        cache.uv_ready.add(user)
+                                else:
+                                    result = None
+                            if result is None:
+                                result = await self.run(["sh", "-c", command], run_env)
+                        if result.exit_code != 0:
+                            raise RuntimeError(
+                                "failed to prepare uv script: "
+                                f"{result.stderr.strip()[-2000:]}"
+                            )
+                        cache.uv_interpreters[path] = (
+                            result.stdout.strip().splitlines()[-1]
+                        )
         interpreter = self.backend.cache.uv_interpreters[path]
         if not activate:
             return [interpreter, path]

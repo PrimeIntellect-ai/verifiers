@@ -1,26 +1,33 @@
 import inspect
 import json
 import logging
+import shlex
 import uuid
+from abc import abstractmethod
 from collections.abc import Sequence
 from types import ModuleType
+from typing import ClassVar, TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
 
+from verifiers.v1.acp import ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import compaction, core, mcp
-from verifiers.v1.harnesses.utils.install import remove_dir
+from verifiers.v1.harnesses.utils.install import require_prebaked
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
-from verifiers.v1.utils import network
+from verifiers.v1.utils.aio import run_concurrently
 from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
+ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 PEP_723_END = "# ///\n"
 
@@ -32,7 +39,7 @@ def bundle_program(program: str, *modules: ModuleType) -> str:
     return f"{metadata}{PEP_723_END}{sources}\n{body}"
 
 
-# The shared Null/Bash chat program is the utils modules themselves: `core` ends with
+# The shared Null/Bash/Browser Use chat program is the utils modules themselves: `core` ends with
 # the `__main__` entry point, so the program text is only the script metadata. Secrets
 # use argv so tools do not inherit them.
 CHAT_PROGRAM = (
@@ -40,7 +47,7 @@ CHAT_PROGRAM = (
     '# dependencies = ["openai", "mcp==2.3.0", "httpx", "httpx2", "tenacity", "certifi"]\n'
     "# ///\n"
 )
-CHAT_PROGRAM_SOURCE = bundle_program(CHAT_PROGRAM, network, mcp, compaction, core)
+CHAT_PROGRAM_SOURCE = bundle_program(CHAT_PROGRAM, mcp, compaction, core)
 
 
 class CompactionConfig(BaseConfig):
@@ -68,6 +75,101 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
     return args
 
 
+class PrebakedACPHarness(ACPHarness[ConfigT]):
+    """ACP CLIs installed by images/harness/Dockerfile, with versioned paths."""
+
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+    IMAGE_LABEL: ClassVar[str]
+    READY_DIR: ClassVar[str | None] = None
+    EXECUTABLES: ClassVar[tuple[str, ...]] = ()
+    VERSION_FILE: ClassVar[str | None] = None
+    ADAPTER_VERSION: ClassVar[str | None] = None
+
+    async def setup(self, runtime: Runtime) -> None:
+        version = getattr(self.config, "version", None)
+        if not version:
+            raise ValueError(f"{self.IMAGE_LABEL} requires a pinned version")
+        adapter = self.ADAPTER_VERSION
+
+        def path(template: str) -> str:
+            return shlex.quote(template.format(version=version, acp_version=adapter))
+
+        checks = [f"test -x {path(binary)}" for binary in self.EXECUTABLES]
+        if self.READY_DIR:
+            checks.append(f"test -f {path(self.READY_DIR + '/.ready')}")
+        if self.VERSION_FILE:
+            expected = f"{version}:{adapter}" if adapter else version
+            checks.append(
+                f'test "$(cat {path(self.VERSION_FILE)} 2>/dev/null)" = {shlex.quote(expected)}'
+            )
+        await run_concurrently(
+            require_prebaked(
+                runtime,
+                check=" && ".join(checks),
+                label=self.IMAGE_LABEL,
+                version=f"{version} / {adapter}" if adapter else version,
+            ),
+            super().setup(runtime),
+        )
+
+
+class ChatHarness(Harness[ConfigT]):
+    """Built-in harnesses that use the same chat loop and tool gate."""
+
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
+    SUPPORTS_RESUME = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    @abstractmethod
+    def _chat_options(self) -> tuple[str | None, list[str]]:
+        """Additional system prompt and flags for this harness."""
+
+    async def setup(self, runtime: Runtime) -> None:
+        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
+
+    async def launch(
+        self,
+        ctx: ModelContext,
+        trace: Trace,
+        env: ExecutionEnv,
+        endpoint: str,
+        secret: str,
+        data: TaskData,
+    ) -> ProgramResult:
+        system, prompt = self.resolve_prompt(data)
+        preamble, args = self._chat_options()
+        # On default resume the transcript can already include the harness prompt.
+        if preamble and not (
+            system is None
+            and isinstance(prompt, list)
+            and any(m.role == "system" and m.content == preamble for m in prompt)
+        ):
+            system = f"{preamble}\n\n{system}" if system else preamble
+        return await launch_chat_program(
+            self.config,
+            ctx,
+            trace,
+            env,
+            endpoint,
+            secret,
+            system,
+            prompt,
+            extra_args=args,
+        )
+
+
+def _prompt_path(
+    runtime: Runtime, trace: Trace, name: str, env: dict[str, str] | None
+) -> str:
+    stem, dot, suffix = name.partition(".")
+    return runtime.temp_path(
+        f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
+    )
+
+
 async def stage_text(
     runtime: Runtime,
     trace: Trace,
@@ -82,82 +184,79 @@ async def stage_text(
     kills every process whose command line contains the word, and Linux caps one
     argument at 128 KiB. Each call gets its own path, so concurrent launches on one
     trace do not collide. The program that reads the file deletes it."""
-    stem, dot, suffix = name.partition(".")
-    path = runtime.temp_path(
-        f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
-    )
+    path = _prompt_path(runtime, trace, name, env)
     await runtime.write(path, text.encode())
     return path
 
 
 async def launch_chat_program(
-    source: str,
     config: HarnessConfig,
     ctx: ModelContext,
     trace: Trace,
-    runtime: Runtime,
+    env: ExecutionEnv,
     endpoint: str,
     secret: str,
-    mcp_urls: dict[str, str],
     system_prompt: str | None,
     prompt: str | Messages | None,
     *,
     extra_args: Sequence[str] = (),
-    env: dict[str, str] | None = None,
-    activate: bool = True,
 ) -> ProgramResult:
-    """Prepare and run a standalone chat program with the shared wire arguments."""
+    """Run the shared chat loop in the harness, with every tool call gated."""
+    runtime = env.harness
     args = [
         f"--base-url={endpoint}",
         f"--api-key={secret}",
         f"--model={ctx.model}",
+        f"--tool-interception-url={env.gate_url}",
         *extra_args,
     ]
-    process_env = env if env is not None else {**config.resolved_env}
-    prompt_files = []
+    process_env = config.resolved_env
+    if env.mcp:
+        headers = config.resolve_mcp_headers(env.mcp)
+        servers = {
+            name: {
+                "url": ep.url,
+                "headers": headers.get(name, {}),
+                "timeout": config.tool_timeout,
+            }
+            for name, ep in env.mcp.items()
+        }
+        args.append("--mcp-config=" + json.dumps({"mcpServers": servers}))
+
+    if isinstance(prompt, str):
+        initial = [{"role": "user", "content": prompt}] if prompt else []
+    else:
+        initial = [message_to_wire(message) for message in prompt or []]
+    program = await runtime.prepare_uv_script(
+        CHAT_PROGRAM_SOURCE, process_env, activate=False
+    )
+    # Track paths before writing so a failed sibling upload cannot leave prompts behind.
+    prompt_files = {}
+    for flag, filename, text in (
+        ("--system-prompt-file", "system-prompt.txt", system_prompt),
+        (
+            "--initial-messages-file",
+            "initial-messages.json",
+            json.dumps(initial) if initial else None,
+        ),
+    ):
+        if text:
+            path = _prompt_path(runtime, trace, filename, process_env)
+            prompt_files[path] = text.encode()
+            args.append(f"{flag}={path}")
     try:
-        if system_prompt:
-            path = await stage_text(
-                runtime, trace, "system-prompt.txt", system_prompt, env=process_env
-            )
-            prompt_files.append(path)
-            args.append(f"--system-prompt-file={path}")
-        if mcp_urls:
-            args.append(
-                "--mcp-config="
-                + json.dumps(
-                    {
-                        "mcpServers": {
-                            name: {"url": url, "timeout": config.tool_timeout}
-                            for name, url in mcp_urls.items()
-                        }
-                    }
-                )
-            )
-        if isinstance(prompt, str):
-            initial = [{"role": "user", "content": prompt}] if prompt else []
-        else:
-            initial = [message_to_wire(message) for message in prompt or []]
-        if initial:
-            path = await stage_text(
-                runtime,
-                trace,
-                "initial-messages.json",
-                json.dumps(initial),
-                env=process_env,
-            )
-            prompt_files.append(path)
-            args.append(f"--initial-messages-file={path}")
-        program = await runtime.prepare_uv_script(
-            source, config.resolved_env, activate=activate
+        await run_concurrently(
+            *(runtime.write(path, data) for path, data in prompt_files.items())
         )
         return await runtime.run(
             [*program, *args], process_env, program=current_program.get()
         )
     finally:
-        for path in prompt_files:
+        if prompt_files:
             try:
-                await remove_dir(runtime, path, "prompt file")
+                result = await runtime.run(["rm", "-f", "--", *prompt_files], {})
+                if result.exit_code != 0:
+                    raise RuntimeError(result.stderr.strip()[-500:])
             except Exception as error:
                 # Teardown is the backstop if the runtime is gone or the agent
                 # changed permissions. Preserve the result or original failure.

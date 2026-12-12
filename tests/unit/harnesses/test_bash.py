@@ -1,220 +1,256 @@
-"""The bash tool returns when bash exits, even if a background job holds its pipes."""
+"""Bash's edit is a gated workspace operation, never a harness filesystem edit."""
 
-import os
-import resource
-import signal
-import subprocess
-import sys
-import threading
-import time
-import uuid
+import asyncio
+import json
+import shutil
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM_SOURCE
-
-# The real chat program, with compaction bundled into core as the harness runs it.
-PROGRAM = {"__name__": "chat_program"}
-exec(  # noqa: S102 - the bundled program is this repo's own code
-    compile(CHAT_PROGRAM_SOURCE, "chat_program.py", "exec"), PROGRAM
+import verifiers.v1 as vf
+from verifiers.v1 import graph
+from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
+from verifiers.v1.harnesses.bash import BashHarness, BashHarnessConfig
+from verifiers.v1.harnesses.utils.compaction import (
+    TOOL_OUTPUT_MAX_BYTES,
+    bound_tool_message,
 )
-NOTE = PROGRAM["BACKGROUND_NOTE"]
+from verifiers.v1.harnesses.utils.core import gate_tool_call
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, run_shell
+from verifiers.v1.interception import InterceptionServer
+from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.session import RolloutSession
 
 
 @pytest.fixture
-def new_length():
-    """Sleep lengths unique to the test, to find and stop its processes."""
-    made = []
-
-    def make() -> str:
-        made.append(f"{300 + uuid.uuid4().int % 10**6 / 10**6:.6f}")
-        return made[-1]
-
-    yield make
-    for value in made:
-        subprocess.run(["pkill", "-f", value], check=False)
-
-
-@pytest.fixture
-def length(new_length):
-    return new_length()
+async def workspace(tmp_path):
+    # No Python (or even Bash) in the workspace PATH.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("sh", "readlink", "base64"):
+        (tools / name).symlink_to(shutil.which(name))
+    async with provision_runtime(SubprocessConfig(), env={"PATH": str(tools)}) as rt:
+        # Docker and Prime publish their working directory on the runtime info.
+        rt.backend.info = rt.info.model_copy(update={"workdir": rt.info.id})
+        yield rt
 
 
-def running(pattern: str) -> bool:
-    found = subprocess.run(["pgrep", "-f", pattern], capture_output=True, check=False)
-    return found.returncode == 0
-
-
-def gone(pattern: str, within: float = 3) -> bool:
-    deadline = time.monotonic() + within
-    while running(pattern):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.05)
-    return True
-
-
-def timed(command: str) -> tuple[float, str]:
-    start = time.monotonic()
-    out = PROGRAM["run_bash"](command)
-    return time.monotonic() - start, out
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        # bash forks a subshell for the backgrounded && list, which keeps the pipes.
-        "cd /tmp && nohup sleep {s} >/dev/null 2>&1 &",
-        "sleep {s} &",
-        "nohup sleep {s} &",
-        "sleep {s} >/dev/null &",
-    ],
-)
-def test_background_job_does_not_hold_the_call_open(command, length):
-    elapsed, out = timed(command.format(s=length))
-    assert 0.5 <= elapsed < 2
-    assert out == NOTE
-    assert running(f"sleep {length}")
-
-
-@pytest.mark.parametrize(
-    "command, expected",
-    [
-        ("echo hello > >(sleep 0.2; cat)", "hello\n"),
-        ("exec > >(sleep 0.2; cat) 2>&1; echo ok", "ok\n"),
-        ("echo now; (sleep 0.2; echo later) &", "now\nlater\n"),
-    ],
-)
-def test_output_of_processes_bash_does_not_wait_for_is_kept(command, expected):
-    elapsed, out = timed(command)
-    assert out == expected
-    assert elapsed < 0.5
-
-
-def test_output_bounded_with_the_note(length):
-    size = 300_000
-    out = PROGRAM["run_bash"](
-        f"head -c {size} /dev/zero | tr '\\0' a; head -c {size} /dev/zero | tr '\\0' b >&2;"
-        f" sleep {length} &"
+async def test_failed_cwd_stops_the_whole_script(workspace):
+    result = await run_shell(
+        workspace, "true; printf misplaced > output", {}, shell="sh", cwd="missing"
     )
-    assert f"[... bash output truncated; {2 * size} bytes total ...]" in out
-    assert out.startswith("a") and out.endswith("b\n" + NOTE)
-    message = {"role": "tool", "content": out}
-    assert PROGRAM["bound_tool_message"](message) == message
+    assert result.exit_code != 0
+    assert not (workspace.backend.workdir / "output").exists()
 
 
-def test_job_writing_after_the_call_runs_to_completion(tmp_path):
-    rc = tmp_path / "rc"
-    try:
-        elapsed, out = timed(
-            f"echo fg; (sleep 0.8; head -c 3000000 /dev/zero; echo $? > {rc}) &"
+async def test_working_directory_recovers_after_a_job_moves_it():
+    async with provision_runtime(SubprocessConfig()) as rt:
+        tools = WorkspaceShellTools(rt, "deepseek")
+        root = rt.backend.workdir
+        (root / "job").mkdir()
+
+        async def cd(path):
+            call = vf.ToolCall(
+                id="cd", name="working_directory", arguments=json.dumps({"cd": path})
+            )
+            return (await tools(call)).content
+
+        assert await cd("job") == str(root / "job")
+        (root / "job").rename(root / "renamed")
+        assert await cd(str(root)) == str(root)
+
+
+async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspace):
+    command = "#" + "x" * 70000 + "\nread line && exit 91\n"
+    async with asyncio.timeout(5):
+        result = await run_shell(
+            workspace,
+            command
+            + "printf 'out%080000dend' 1; printf 'err%080000dend' 2 >&2; exit 7",
+            {},
+            shell="sh",
         )
-        assert out == "fg\n" + NOTE
-        assert elapsed < 0.8
-        for _ in range(100):
-            if rc.exists() and rc.read_text():
-                break
-            time.sleep(0.1)
-        assert rc.read_text() == "0\n"
-    finally:
-        subprocess.run(["pkill", "-f", str(rc)], check=False)
+    assert result.exit_code == 7
+    for stream, prefix in ((result.stdout, "out"), (result.stderr, "err")):
+        assert stream.startswith(prefix) and stream.endswith("end")
+        assert "truncated" in stream
+        assert len(stream) <= TOOL_OUTPUT_MAX_BYTES
 
 
-def test_timeout_closes_the_pipes(monkeypatch, length):
-    # `; true` keeps bash from exec'ing the writer.
-    ticker = f"import time\nwhile True: print({length}, flush=True); time.sleep(0.05)"
-    monkeypatch.setitem(PROGRAM, "BASH_TIMEOUT", 1)
-    elapsed, out = timed(f'python3 -c "{ticker}"; true')
-    assert out.endswith("timed out after 1 seconds")
-    assert elapsed < 2
-    assert gone(length)
+@pytest.mark.parametrize(
+    ("harness", "name", "status", "output"),
+    [
+        ("mini_swe_agent", "bash", "returncode", "stdout"),
+        ("openclaw", "exec", "exitCode", "output"),
+    ],
+)
+async def test_noisy_shell_preserves_structured_exit_code(
+    harness, name, status, output
+):
+    async with provision_runtime(SubprocessConfig()) as rt:
+        handler = WorkspaceShellTools(rt, harness)
+        script = "printf 'head%080000dtail' 1; exit 7"
+        call = vf.ToolCall(
+            id="test", name=name, arguments=json.dumps({"command": script})
+        )
+        message = bound_tool_message((await handler(call)).model_dump())
+    result = json.loads(message["content"])
+    assert result[status] == 7
+    assert result[output].startswith("head") and result[output].endswith("tail")
 
 
-def test_runtime_reaping_the_program_stops_its_jobs(tmp_path, new_length):
-    # The subprocess runtime kills the chat program's process group on cancel.
-    job, in_flight = new_length(), new_length()
-    program = tmp_path / "program.py"
-    program.write_text(
-        f"program = {{'__name__': 'chat_program'}}\n"
-        f"exec(compile({CHAT_PROGRAM_SOURCE!r}, 'chat_program.py', 'exec'), program)\n"
-        f"print(repr(program['run_bash']('echo started; sleep {job} &')), flush=True)\n"
-        f"program['run_bash']('sleep {in_flight}; echo done')\n"
+def edit(path="note", old="before", new="after", call_id="edit-1"):
+    return vf.ToolCall(
+        id=call_id,
+        name="edit",
+        arguments=json.dumps({"path": path, "old_str": old, "new_str": new}),
     )
-    proc = subprocess.Popen(
-        [sys.executable, str(program)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        start_new_session=True,
+
+
+async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    local = tmp_path / "note"
+    local.write_text("before")
+    await workspace.write("note", b"before\n")
+    harness = BashHarness(BashHarnessConfig())
+    data = vf.TaskData(prompt="go")
+    handler = await harness.remote_tools(workspace, data)
+    assert handler.native_tools == {"bash", "edit"}
+
+    def policy(request: vf.Request):
+        probe = request.messages[-1]
+        if isinstance(probe, vf.ToolMessage) and probe.tool_call_id == "blocked":
+            probe.content = "Blocked by policy"
+            return request
+
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
     )
-    try:
-        assert proc.stdout is not None
-        assert proc.stdout.readline().decode() == repr("started\n" + NOTE) + "\n"
-        for _ in range(100):
-            if running(f"sleep {in_flight}"):
-                break
-            time.sleep(0.05)
-        assert running(f"sleep {job}") and running(f"sleep {in_flight}")
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
-        assert gone(f"sleep {job}") and gone(f"sleep {in_flight}")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
-
-
-def test_job_holding_fds_above_1024(length):
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
-    held = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
-    try:
-        assert PROGRAM["run_bash"](f"echo hi; sleep {length} &") == "hi\n" + NOTE
-    finally:
-        for fd in held:
-            os.close(fd)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-
-
-def test_character_cut_at_the_hand_off_is_replaced(length):
-    writer = (
-        "import os, time; os.write(1, ('\u00e9' * 3000).encode()[:4095]);"
-        f" time.sleep({length})"
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        trace,
+        gates_tools=True,
+        request_interceptors=[policy],
+        remote_tool_handler=handler,
     )
-    out = PROGRAM["run_bash"](f'echo start; python3 -c "{writer}" &')
-    assert out == "start\n" + "\u00e9" * 2047 + "\ufffd\n" + NOTE
+    blocked, allowed = edit(call_id="blocked"), edit()
+    turn = graph.prepare_turn(
+        trace, [vf.UserMessage(content="go")], dialect="chat_completions"
+    )
+    node = turn.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            finish_reason="tool_calls",
+            message=vf.AssistantMessage(tool_calls=[blocked, allowed]),
+        )
+    )
+    await session.gate_tool_calls(node, "chat_completions")
+    async with (
+        InterceptionServer() as server,
+        server.acquire(session) as (base, key, _),
+        httpx.AsyncClient() as client,
+    ):
+
+        async def gate(call):
+            return await gate_tool_call(
+                client, f"{base}/tool", key, SimpleNamespace(id=call.id, function=call)
+            )
+
+        denied = await gate(blocked)
+        assert denied["action"] == "deny"
+        assert denied["message"]["content"] == "Blocked by policy"
+        assert await workspace.read("note") == b"before\n"
+        result = await gate(allowed)
+        assert result["action"] == "result"
+        assert result["message"]["content"] == "Edited note"
+        assert await gate(allowed) == result
+    assert await workspace.read("note") == b"after\n"
+    assert local.read_text() == "before"
 
 
-def test_at_end_tells_a_closed_pipe_from_a_held_one():
-    read, write = os.pipe()
-    try:
-        assert not PROGRAM["_at_end"](read)
-        os.write(write, b"late")
-        assert not PROGRAM["_at_end"](read)
-        os.close(write)
-        write = None
-        assert PROGRAM["_at_end"](read)
-    finally:
-        os.close(read)
-        if write is not None:
-            os.close(write)
+async def test_edit_confines_paths_and_follows_in_workspace_symlinks(
+    workspace, tmp_path
+):
+    handler = await BashHarness(BashHarnessConfig()).remote_tools(
+        workspace, vf.TaskData()
+    )
+    root = workspace.backend.workdir
+    outside = tmp_path / "other"
+    outside.write_text("before")
+    (root / "escape").symlink_to(outside)
+    (root / "dir").symlink_to(tmp_path)
+    for path in [str(outside), "../other", "escape", "dir/other", "."]:
+        assert "access denied" in (await handler(edit(path))).content
+    assert outside.read_text() == "before"
+
+    name = "it's a $(bad) file"
+    (root / name).symlink_to("note")
+    await workspace.write("note", b"a\r\nb\r\n")
+    replacement = "'$(bad)'\nλ" * 10000
+    result = await handler(edit(str(root / name), "a\nb", replacement))
+    assert result.content == f"Edited {root / name}"
+    assert (root / name).is_symlink()
+    assert await workspace.read("note") == (replacement + "\n").encode()
 
 
-def test_failed_cleanup_keeps_the_result(monkeypatch, length):
-    def fail(self):
-        raise RuntimeError("can't start new thread")
+async def test_edit_refuses_to_clobber_a_replacement(workspace, monkeypatch):
+    handler = await BashHarness(BashHarnessConfig()).remote_tools(
+        workspace, vf.TaskData()
+    )
+    await workspace.write("note", b"before\n")
+    await workspace.write("replacement", b"before\r\n")
+    root = workspace.backend.workdir
+    run = workspace.backend.run
 
-    monkeypatch.setattr(threading.Thread, "start", fail)
-    assert PROGRAM["run_bash"](f"echo hi; sleep {length} &") == "hi\n" + NOTE
+    async def replace_before_write(*args, **kwargs):
+        (root / "replacement").replace(root / "note")
+        return await run(*args, **kwargs)
+
+    monkeypatch.setattr(workspace.backend, "run", replace_before_write)
+    assert "changed since it was read" in (await handler(edit())).content
+    assert await workspace.read("note") == b"before\r\n"
 
 
-def test_wait_still_waits_for_background_jobs():
-    elapsed, out = timed("(sleep 1; echo late) & wait; echo done")
-    assert out == "late\ndone\n"
-    assert elapsed >= 1
+async def test_edit_rejects_a_truncated_base64_tail(workspace, monkeypatch):
+    handler = await BashHarness(BashHarnessConfig()).remote_tools(
+        workspace, vf.TaskData()
+    )
+    monkeypatch.setattr("verifiers.v1.runtimes.base.OUTPUT_TAIL_BYTES", 16)
+    data = b"prefix-to-preserve before"
+    await workspace.write("note", data)
+    assert "too large" in (await handler(edit())).content
+    assert await workspace.read("note") == data
+    await workspace.write("note", b"before")
+    assert (await handler(edit())).content == "Edited note"
 
 
-def test_foreground_output_and_order_are_unchanged():
-    elapsed, out = timed("echo a; echo b >&2; echo c")
-    assert out == "a\nc\nb\n"
-    assert elapsed < 0.4
+async def test_edit_failures_leave_file_untouched(workspace):
+    handler = await BashHarness(BashHarnessConfig()).remote_tools(
+        workspace, vf.TaskData()
+    )
+    await workspace.write("note", b"before before")
+    for call, error in [
+        (edit("missing"), "not found"),
+        (edit(old=""), "non-empty string"),
+        (edit(old="absent"), "found 0"),
+        (edit(), "found 2"),
+        (edit(new=42), "invalid arguments"),
+    ]:
+        assert error in (await handler(call)).content
+    assert await workspace.read("note") == b"before before"
+
+
+@pytest.mark.parametrize(
+    "config", [BashHarnessConfig(edit=False), BashHarnessConfig(disabled_tools=["ed*"])]
+)
+async def test_disabled_edit_cannot_write(workspace, config):
+    await workspace.write("note", b"before")
+    handler = await BashHarness(config).remote_tools(workspace, vf.TaskData())
+    if not config.edit:
+        assert handler.native_tools == {"bash"}
+    assert (await handler(edit())).content.startswith("error:")
+    assert await workspace.read("note") == b"before"

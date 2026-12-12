@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from prime_sandboxes import SandboxNotRunningError
@@ -34,6 +35,24 @@ class FakeClient:
 
     async def delete(self, sandbox_id):
         self.deleted.append(sandbox_id)
+
+
+async def test_loss_probe_survives_a_broken_workdir_and_transient_failure(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    backend = PrimeBackend(PrimeConfig(workdir="/work"))
+    backend.info.id = "workspace"
+    backend._client = SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(status="RUNNING"))
+    )
+    probe = AsyncMock(
+        side_effect=[SandboxError("offline"), SimpleNamespace(exit_code=0)]
+    )
+    monkeypatch.setattr(backend, "run", probe)
+    monkeypatch.setattr(prime.asyncio, "sleep", AsyncMock())
+    async with asyncio.timeout(1):
+        assert await backend.lost() is None
+    assert probe.await_count == 2
+    assert all(c.kwargs["working_dir"] == "/" for c in probe.await_args_list)
 
 
 def test_a_memory_restore_retry_deletes_the_box_that_died(monkeypatch):
@@ -302,5 +321,113 @@ def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
         with pytest.raises(SandboxError, match="not found"):
             await backend.read(rt, "/tmp/missing")
         assert downloads.count("/tmp/missing") == 1
+
+    asyncio.run(scenario())
+
+
+async def test_prime_process_tracks_and_restores_replay_cursor_sequence(monkeypatch):
+    from prime_sandboxes import process as proc_mod
+    from prime_sandboxes import sandbox as sb_mod
+
+    class Process:
+        session_uuid = "sess-42"
+        returncode = None
+
+        def __init__(self, sequence):
+            self._cursor = SimpleNamespace(sequence=sequence)
+            self.stdout = proc_mod._AsyncProcessStream()
+            self.stderr = proc_mod._AsyncProcessStream()
+            self.done = asyncio.Event()
+
+        async def wait(self):
+            await self.done.wait()
+            if self.returncode is None:
+                raise RuntimeError("detached")
+            return self.returncode
+
+        async def detach(self):
+            self.stdout.close()
+            self.stderr.close()
+            self.done.set()
+
+    class AttachClient:
+        async def attach_process(self, sandbox_id, session_uuid):
+            assert (sandbox_id, session_uuid) == ("sb1", "sess-42")
+            connect = sb_mod.build_command_session_connect_request(
+                session_uuid=session_uuid, after_sequence=0
+            )
+            assert connect.after_sequence == 4
+            proc_mod.AsyncSandboxProcess.__init__(resumed)
+            assert resumed._cursor.sequence == 4
+            return resumed
+
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    monkeypatch.setattr(proc_mod.AsyncSandboxProcess, "__init__", lambda self: None)
+    backend = PrimeBackend(PrimeConfig())
+    backend._client = AttachClient()
+    backend.info.id = "sb1"
+
+    initial, resumed = Process(4), Process(0)
+    initial.stdout.feed(b"a")
+    initial.stderr.feed(b"warning")
+    initial.stdout.feed(b"b")
+    initial.stderr.feed(b"!")
+    proc = prime.PrimeProcess(initial, backend)
+    out = proc.stdout
+    assert await anext(out) == b"a"
+    waiting = asyncio.create_task(proc.wait())
+    await asyncio.sleep(0)
+    assert await proc.detach()
+    assert proc._after_sequence == 4
+    await proc.reattach()
+    resumed.stdout.feed(b"after")
+    resumed.stderr.feed(b"restored")
+    resumed._cursor.sequence = 6
+    resumed.returncode = 7
+    await resumed.detach()
+    assert await asyncio.wait_for(waiting, 1) == 7
+    # A second snapshot after exit has no live worker to attach to. It
+    # preserves both pipes even when some of the first snapshot is still unread.
+    assert await proc.detach()
+    await proc.reattach()
+    assert proc._after_sequence == 6
+    assert [chunk async for chunk in out] == [b"b", b"after"]
+    assert [chunk async for chunk in proc.stderr] == [b"warning", b"!", b"restored"]
+    assert await proc.wait() == await proc.poll() == 7
+
+
+def test_prime_run_converts_uncancelled_inner_cancel_to_sandbox_error(monkeypatch):
+    from verifiers.v1.utils.aio import run_shielded
+
+    class SpuriousCancelClient:
+        async def open_process(self, sandbox_id, command, **kwargs):
+            fut = asyncio.get_running_loop().create_future()
+            fut.cancel()
+            return await fut
+
+    async def scenario():
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = SpuriousCancelClient()
+        backend.info.id = "sb1"
+        rt = backend.bind()
+
+        # Inner cancelled future (without outer Task.cancel()) becomes SandboxError.
+        with pytest.raises(SandboxError, match=r"\(unavailable\)"):
+            await run_shielded(rt.run(["echo", "hi"], {}))
+
+        # Genuine outer task cancellation still propagates as CancelledError.
+        slow_client = SimpleNamespace()
+
+        async def slow_open(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        slow_client.open_process = slow_open
+        backend._client = slow_client
+        task = asyncio.create_task(rt.run(["sleep", "10"], {}))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     asyncio.run(scenario())

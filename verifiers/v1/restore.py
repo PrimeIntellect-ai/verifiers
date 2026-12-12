@@ -418,7 +418,7 @@ def episode_restore_point(
                 and saved_child is not None
                 and runtime is not None
             ):
-                workspace = _snapshots(restore_entry(saved_child))[WORKSPACE]
+                workspace = restore_entry(saved_child)["snapshots"][WORKSPACE]
                 return workspace, runtime.id == box
         return None
 
@@ -466,7 +466,7 @@ def episode_restore_point(
     snapshots: list[dict[str, Any]] = []
 
     def keep(point: dict[str, Any]) -> None:
-        for snapshot in _snapshots(restore_entry(point)).values():
+        for snapshot in restore_entry(point)["snapshots"].values():
             if all(s["id"] != snapshot["id"] for s in snapshots):
                 snapshots.append(snapshot)
 
@@ -569,13 +569,6 @@ def restorable(trace: Trace, checkpoint: Checkpoint) -> dict[str, Any]:
     data["checkpoints"] = [entry]
     entry["session"] = checkpoint.session
     return data
-
-
-def _snapshots(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """A checkpoint entry's snapshots by role (`Checkpoint.snapshots`)."""
-    if "snapshots" in entry:
-        return entry["snapshots"]
-    return {WORKSPACE: entry["snapshot"]}
 
 
 def restore_entry(trace: dict[str, Any]) -> dict[str, Any]:

@@ -15,7 +15,7 @@ A model in its harness solving a task produces a **rollout**. Each rollout has a
 
 The `subprocess` and `docker` runtimes are for quick local testing without billing, and support fewer features. `subprocess` refuses tasks that need an image, a network policy, or Compose services. Docker runs Compose services only for trusted tasks, with unrestricted networking. On Linux, an unrestricted Docker container shares the host network. On other platforms, Docker containers reach host services through `host.docker.internal`. A Docker container with a network policy runs on the bridge network, and its traffic goes through a verifiers proxy that enforces the policy.
 
-The harness runs inside the rollout runtime to interact with the task. Rather than calling the model provider directly, the harness sends model traffic through verifiers' **interception server** over a local connection or [Prime Tunnel](https://docs.primeintellect.ai/sandboxes/tunnel).
+Docker and Prime run the harness and the task workspace in separate sandboxes. The harness sends model requests through the **interception server**. Docker uses the evaluator’s authenticated relay for workspace tools. On Prime, the harness VM handles workspace tools locally and sends model turns to the evaluator through [Prime Tunnel](https://docs.primeintellect.ai/sandboxes/tunnel).
 
 The interception server receives these requests and forwards them to the upstream provider using the API surface that the harness expects, such as OpenAI Responses for Codex or Anthropic Messages for Claude Code.
 
@@ -25,16 +25,14 @@ Routing traffic through the interception server enables several things beyond fo
 - Applying sampling parameters in harnesses that don't expose those settings directly
 - Running the task's [stop and interception hooks](tasksets.md#stops-and-interception) to inspect or rewrite tool responses and server-side web search results (for example, to block reward hacks)
 
-## Relay
+## Harness session server
 
-A Prime tunnel can drop for a while (its client reconnects) or for good (the tunnel service drops its registration). A harness in a remote box therefore reaches the interception server through a relay in its own box, at `127.0.0.1`, not at the tunnel URL:
+On Prime, `HarnessSessionServer` listens on the harness VM’s loopback interface. It gates tools, manages any FUSE mount, and connects to the workspace using credentials scoped to that VM. Model turns cross the tunnel via `POST /gateway/turn`. The evaluator handles a dropped tunnel as follows.
 
-- While the tunnel cannot be reached, the relay retries the model call for up to 5 minutes, so the harness does not see a tunnel that reconnects.
-- When a tunnel is lost for good, its interception server opens a new tunnel and points each relay at the new URL. A model call that was in flight goes through the new tunnel; the server joins it to the call it already serves, so the trace gets no second turn.
+- While the tunnel cannot be reached, `HarnessSessionServer` retries the model call for up to 5 minutes, so the harness does not see a tunnel that reconnects.
+- When a tunnel is lost for good, its interception server opens a new tunnel and reconfigures each session server with the new URL. A model call that was in flight retries with the same idempotency key; the host joins it to the call it already serves, so the trace gets no second turn.
 
-A box restored from a memory snapshot (`agent.checkpoint`) still runs its relay. The new rollout points that relay at its own interception server and maps the secret the harness holds to the new session's secret, so the harness keeps its URL and its secret. Model calls that were open when the snapshot stopped the box go to the new server.
-
-A rollout with tool servers or deployment services still fails on a lost tunnel, because they reach the interception server at the tunnel URL. The relay is a uv script, like the harness programs and tool servers verifiers already runs in the box. A relay that does not start, gives up on a request or exits fails the rollout with a `RelayError`.
+A harness VM restored from a memory snapshot (`agent.checkpoint`) still runs `HarnessSessionServer`. The new rollout reconfigures it with its own host gateway URL, gateway token, and restored workspace auth (and updates any `/tool-vm/<name>/*` proxies to the restored tool VMs), so the harness process keeps its loopback URL and secret across the restore. A session server that fails to start or exits unexpectedly fails the rollout with a `RelayError`.
 
 ## Finishing a rollout
 

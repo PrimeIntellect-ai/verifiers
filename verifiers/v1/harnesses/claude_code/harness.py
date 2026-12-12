@@ -3,13 +3,12 @@
 import json
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -19,19 +18,9 @@ PACKAGES_DIR = f"{CLAUDE_ACP_DIR}/packages"
 ACP_VERSION = "0.108.1"
 CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
-CLAUDE_CONFIG_ROOT = ".vf-claude"
+CLAUDE_CONFIG_ROOT = "/tmp/vf-claude"
 # Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
 CLAUDE_PERMISSIONS = {"defaultMode": "default"}
-ACP_INSTALL = r"""
-set -e
-export PATH="/var/tmp/vf-node/bin:$PATH"
-rm -f {ready}
-npm install --prefix {packages} --no-audit --no-fund \
-    --omit=dev \
-    "@anthropic-ai/claude-code@$AGENT_CLAUDE_CODE_VERSION" \
-    "@agentclientprotocol/claude-agent-acp@$AGENT_CLAUDE_ACP_VERSION" >/dev/null
-touch {ready}
-"""
 
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
@@ -40,56 +29,36 @@ class ClaudeCodeHarnessConfig(HarnessConfig):
     """Claude Code release to install, pinned for reproducibility."""
 
 
-class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
+class ClaudeCodeHarness(PrebakedACPHarness[ClaudeCodeHarnessConfig]):
+    HARNESS_TARGET = "claude-code"
+    IMAGE_LABEL = "Claude Agent ACP"
+    READY_DIR = CLAUDE_ACP_DIR
+    EXECUTABLES = (CLAUDE_BIN, ACP_BIN)
+    ADAPTER_VERSION = ACP_VERSION
+    NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     # Claude Code 2.1.327 filters each whitespace-only text block on replay.
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text_blocks(message)
 
-    async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CLAUDE_ACP_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
-        claude_bin = CLAUDE_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        script = ACP_INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
-            runtime,
-            directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {claude_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CLAUDE_CODE_VERSION": self.config.version,
-                "AGENT_CLAUDE_ACP_VERSION": ACP_VERSION,
-            },
-            label="Claude Agent ACP",
-        )
-        await super().setup(runtime)
-
     async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
-        config_dir = self.config_dir(trace)
-        await runtime.write(
+        config_dir = f"{CLAUDE_CONFIG_ROOT}/{trace.id}"
+        permissions = {**CLAUDE_PERMISSIONS, "ask": ["*"]}
+        await env.harness.write(
             f"{config_dir}/settings.json",
-            json.dumps({"permissions": CLAUDE_PERMISSIONS}).encode(),
+            json.dumps({"permissions": permissions}).encode(),
         )
-        await self.install_skills(runtime, f"{config_dir}/skills")
+        await self.install_skills(env, f"{config_dir}/skills")
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         session_meta = {
             "claudeCode": {
@@ -103,7 +72,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
                 }
             },
         }
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "ANTHROPIC_BASE_URL": endpoint.removesuffix("/v1"),
             "ANTHROPIC_API_KEY": secret,
@@ -117,27 +86,9 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             "IS_SANDBOX": "1",
         }
         return ACPConfig(
-            env=env,
-            command=[f"{NODE_BIN_DIR}/node", ACP_BIN.format(**versions)],
+            env=process_env,
+            command=["node", ACP_BIN.format(**versions)],
             prompt=prompt or "",
             system_prompt=system_prompt,
             session_meta=session_meta,
         )
-
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        # An `ask` rule on every tool makes Claude Code raise a permission request for
-        # each call, read-only tools included; the ACP adapter hands it to the runner.
-        # `CLAUDE_CONFIG_DIR` holds the user settings, which the adapter loads by default.
-        await runtime.write(
-            f"{config.env['CLAUDE_CONFIG_DIR']}/settings.json",
-            json.dumps({"permissions": {**CLAUDE_PERMISSIONS, "ask": ["*"]}}).encode(),
-        )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, self.config_dir(trace), "Claude config")
-
-    @staticmethod
-    def config_dir(trace: Trace) -> str:
-        return f"{CLAUDE_CONFIG_ROOT}/{trace.id}"

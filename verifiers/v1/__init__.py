@@ -87,7 +87,12 @@ if TYPE_CHECKING:
     )
     from verifiers.v1.grading import grade_submission
     from verifiers.v1.graph import MessageNode
-    from verifiers.v1.harness import Harness, HarnessSession
+    from verifiers.v1.harness import (
+        ExecutionEnv,
+        Harness,
+        HarnessSession,
+        RemoteToolHandler,
+    )
     from verifiers.v1.judge import Judge, JudgeResponse, JudgeView
     from verifiers.v1.judges import (
         Criterion,
@@ -99,6 +104,7 @@ if TYPE_CHECKING:
         RubricJudgeConfig,
     )
     from verifiers.v1.mcp import (
+        MCPEndpoint,
         SharedToolsetConfig,
         Toolset,
         ToolsetConfig,
@@ -112,7 +118,12 @@ if TYPE_CHECKING:
         Snapshot,
     )
     from verifiers.v1.runtimes.compose import ComposeSpec
-    from verifiers.v1.runtimes.deployment import Deployment, ServicesSpec
+    from verifiers.v1.runtimes.deployment import (
+        Deployment,
+        ExecutionConnection,
+        HarnessSpec,
+        ServicesSpec,
+    )
     from verifiers.v1.semantic import (
         ACP_SEMANTIC_EDGES_METADATA_KEY,
         ACPInfo,
@@ -249,11 +260,14 @@ _NAME_TO_MODULE = {
     "EvalClientConfig": "verifiers.v1.configs.client",
     "EvalRunInfo": "verifiers.v1.trace",
     "EvalWorkInfo": "verifiers.v1.trace",
+    "ExecutionConnection": "verifiers.v1.runtimes.deployment",
+    "ExecutionEnv": "verifiers.v1.harness",
     "GroupInfo": "verifiers.v1.episode",
     "Harness": "verifiers.v1.harness",
     "HarnessConfig": "verifiers.v1.configs.harness",
     "HarnessError": "verifiers.v1.errors",
     "HarnessSession": "verifiers.v1.harness",
+    "HarnessSpec": "verifiers.v1.runtimes.deployment",
     "ID": "verifiers.v1.configs.harness",
     "ImageUrlContentPart": "verifiers.v1.types",
     "ImageUrlSource": "verifiers.v1.types",
@@ -265,6 +279,7 @@ _NAME_TO_MODULE = {
     "JudgeResponse": "verifiers.v1.judge",
     "JudgeView": "verifiers.v1.judge",
     "Judges": "verifiers.v1.configs.judge",
+    "MCPEndpoint": "verifiers.v1.mcp",
     "Message": "verifiers.v1.types",
     "MessageContent": "verifiers.v1.types",
     "MessageNode": "verifiers.v1.graph",
@@ -284,6 +299,7 @@ _NAME_TO_MODULE = {
     "ProviderError": "verifiers.v1.errors",
     "ReferenceJudge": "verifiers.v1.judges",
     "ReferenceJudgeConfig": "verifiers.v1.judges",
+    "RemoteToolHandler": "verifiers.v1.harness",
     "Request": "verifiers.v1.types",
     "Response": "verifiers.v1.types",
     "RetryConfig": "verifiers.v1.configs.retries",
@@ -500,6 +516,8 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "Harness",
     "HarnessSession",
     "HarnessConfig",
+    "ExecutionEnv",
+    "RemoteToolHandler",
     "ACPConfig",
     "ACPHarness",
     "ACPTurn",
@@ -585,6 +603,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "read_answer_file_or_last_reply",
     "verify_boxed_math_answer",
     # mcp
+    "MCPEndpoint",
     "Toolset",
     "SharedToolsetConfig",
     "ToolsetConfig",
@@ -596,6 +615,8 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "ComposeSpec",
     "Deployment",
     "DeploymentConfig",
+    "ExecutionConnection",
+    "HarnessSpec",
     "ServicesSpec",
     "ScoringConfig",
     "ScoringJudgeConfig",

@@ -1,78 +1,827 @@
-"""Host-side helpers for installing a harness's program into a runtime."""
+"""Host-side helpers for installing harness programs and workspace binaries into a runtime."""
 
-import shlex
+from __future__ import annotations
 
+import asyncio
+import contextlib
+import gzip
+import hashlib
+import io
+import os
+import platform as host_platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import uuid
+import zipfile
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+from weakref import WeakValueDictionary
+
+import httpx
+
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
+
+_CACHE_ROOT = Path.home() / ".cache" / "verifiers"
+_ARCHIVE_DISK_CACHE = _CACHE_ROOT / "archives"
+_BUNDLE_DISK_CACHE = _CACHE_ROOT / "worker-bundles"
+_UPLOAD_SEMAPHORES: WeakValueDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = WeakValueDictionary()
+_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+
+_BUNDLE_UPLOAD_CHUNKS = 16
+_BUNDLE_MIN_CHUNK_BYTES = 2 * 1024 * 1024
+_MAX_CONCURRENT_UPLOADS = 64
+
+_BUNDLE_STDLIB_SKIP = frozenset(
+    {
+        "distutils",
+        "ensurepip",
+        "idlelib",
+        "lib2to3",
+        "pydoc_data",
+        "site-packages",
+        "test",
+        "tests",
+        "tkinter",
+        "turtledemo",
+        "unittest",
+    }
+)
+
+_WORKER_FILES = ("venv/bin/python", "venv/bin/uv")
+_INSTALL_CHECK = r"""
+prefix=
+ready() {
+    root=$1; shift
+    for file do [ -x "$root/${file#"$prefix"}" ] || return 1; done
+}
+"""
+
+# Move into the parent so an existing target can never swallow the staging directory.
+_ATOMIC_PUBLISH = r"""
+if ! ready "$target" "$@"; then
+    chmod -R a+rX "$stage"
+    ready "$stage" "$@" || exit 1
+    if [ -e "$target" ]; then mv "$target" "$scratch/stale"; fi
+    mv "$stage" "$(dirname "$target")/" || ready "$target" "$@"
+fi
+rm -rf "$scratch"
+"""
+
+_BUNDLE_PROBE = (
+    _INSTALL_CHECK
+    + r"""
+target=$1; shift
+if ready "$target" "$@"; then exit 0; fi
+os_name=$(uname -s)
+arch=$(uname -m)
+libc=gnu
+if [ "$os_name" = "Linux" ]; then
+    set -- /lib/ld-musl-*.so*
+    if [ -e "$1" ] || (ldd --version 2>&1 | grep -qi musl); then libc=musl; fi
+elif [ "$os_name" = "Darwin" ]; then
+    libc=none
+fi
+if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then mode=tar; else mode=python; fi
+printf '%s %s %s %s\n' "$mode" "$os_name" "$arch" "$libc"
+exit 42
+"""
+)
+
+# Use a direct download when the workspace has tar and a downloader. Otherwise
+# reuse the host's cached archive, including on offline or Python-free images.
+_FETCH_ARCHIVE = (
+    _INSTALL_CHECK
+    + r"""
+target=$1; url=$2; prefix=$3; strip=$4; shift 4
+if ready "$target" "$@"; then exit 0; fi
+parent=$(dirname "$target")
+mkdir -p "$parent"
+scratch="$parent/.vf-fetch-$$"
+stage="$scratch/out/${target##*/}"
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$stage"
+fetched=0
+if command -v tar >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 --max-time 60 "$url" | tar -xz -C "$stage" --strip-components="$strip" "$@" && fetched=1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- -T 15 "$url" | tar -xz -C "$stage" --strip-components="$strip" "$@" && fetched=1
+    fi
+fi
+if [ "$fetched" -ne 1 ]; then
+    if command -v gzip >/dev/null 2>&1; then echo gzip; else echo raw; fi
+    exit 42
+fi
+for entry do chmod 755 "$stage/${entry#"$prefix"}" || exit 1; done
+"""
+    + _ATOMIC_PUBLISH
+)
+
+_PUBLISH_UPLOAD = (
+    _INSTALL_CHECK
+    + r"""
+scratch=$1; target=$2; mode=$3; shift 3
+stage="$scratch/out/${target##*/}"
+mkdir -p "$stage"
+case "$mode" in
+tar)
+    cat "$scratch"/part-* | tar -xz -C "$stage" ;;
+python)
+    boot_py="$scratch/boot/bin/python"
+    chmod 755 "$boot_py"
+    cat "$scratch"/part-* | "$boot_py" -S -c '
+import sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
+    tf.extractall(sys.argv[1])
+' "$stage" ;;
+gzip|raw)
+    for rel do
+        dest="$stage/$rel"
+        mkdir -p "$(dirname "$dest")"
+        if [ "$mode" = gzip ]; then
+            cat "$scratch/parts/$rel"/part-* | gzip -d > "$dest"
+        else
+            cat "$scratch/parts/$rel"/part-* > "$dest"
+        fi
+        chmod 755 "$dest"
+    done ;;
+esac
+"""
+    + _ATOMIC_PUBLISH
+)
 
 
-async def ensure_installed(
+def _loop_lock(key: str) -> asyncio.Lock:
+    return _LOCKS.setdefault((asyncio.get_running_loop(), key), asyncio.Lock())
+
+
+async def _upload_file(runtime: Runtime, dest: str, data: bytes) -> None:
+    sem = _UPLOAD_SEMAPHORES.setdefault(
+        asyncio.get_running_loop(), asyncio.Semaphore(_MAX_CONCURRENT_UPLOADS)
+    )
+    for attempt in range(3):
+        try:
+            async with sem:
+                await runtime.write(dest, data)
+            return
+        except Exception:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0.25 * (attempt + 1))
+
+
+def _chunk_size(size: int) -> int:
+    count = min(_BUNDLE_UPLOAD_CHUNKS, max(1, size // _BUNDLE_MIN_CHUNK_BYTES))
+    return max(1, (size + count - 1) // count)
+
+
+async def _upload_parts(
+    runtime: Runtime, directory: PurePosixPath, parts: Iterable[bytes]
+) -> None:
+    await run_concurrently(
+        *(
+            _upload_file(runtime, str(directory / f"part-{i:03d}"), part)
+            for i, part in enumerate(parts)
+        )
+    )
+
+
+@contextlib.asynccontextmanager
+async def _stage_install(
+    runtime: Runtime,
+    target: PurePosixPath,
+    label: str,
+    mode: str,
+    *files: str,
+) -> AsyncIterator[PurePosixPath]:
+    """Publish only after all uploads finish. On failure, reap the staging tree."""
+    scratch = target.parent / f".vf-install-{uuid.uuid4().hex}"
+    try:
+        yield scratch
+        result = await runtime.run(
+            [
+                "sh",
+                "-ec",
+                _PUBLISH_UPLOAD,
+                "vf-install",
+                str(scratch),
+                str(target),
+                mode,
+                *files,
+            ],
+            {},
+        )
+        if result.exit_code:
+            raise HarnessError(
+                f"{label} install failed: {(result.stderr or result.stdout).strip()[-500:]}"
+            )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
+        raise
+
+
+@dataclass(frozen=True)
+class _WorkerPlatform:
+    """Target OS/architecture/libc detected in a workspace sandbox."""
+
+    os_name: str
+    arch: str
+    libc: str
+
+    @property
+    def uv_python_spec(self) -> str:
+        if self.os_name == "Linux":
+            return f"linux-{self.arch}-{self.libc}"
+        return f"macos-{self.arch}-none"
+
+    @property
+    def uv_pip_platform(self) -> str:
+        if self.os_name == "Linux":
+            return f"{self.arch}-unknown-linux-{self.libc}"
+        return f"{self.arch}-apple-darwin"
+
+    @property
+    def key(self) -> str:
+        return f"{self.os_name.lower()}-{self.arch}-{self.libc}"
+
+
+def _normalize_arch(raw: str) -> str:
+    return {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }.get(raw, raw)
+
+
+def _parse_worker_platform(os_name: str, raw_arch: str, libc: str) -> _WorkerPlatform:
+    arch = _normalize_arch(raw_arch)
+    if arch not in ("x86_64", "aarch64") or os_name not in ("Linux", "Darwin"):
+        raise HarnessError(
+            f"unsupported worker platform: {os_name} {raw_arch} ({libc})"
+        )
+    return _WorkerPlatform(os_name=os_name, arch=arch, libc=libc)
+
+
+def _host_matches_platform(platform: _WorkerPlatform) -> bool:
+    return (
+        host_platform.system() == platform.os_name
+        and _normalize_arch(host_platform.machine()) == platform.arch
+        and (
+            platform.os_name != "Linux"
+            or (platform.libc == "musl") == any(Path("/lib").glob("ld-musl-*.so*"))
+        )
+    )
+
+
+async def require_prebaked(
+    runtime: Runtime,
+    *,
+    check: str,
+    label: str,
+    version: str | None = None,
+) -> None:
+    """Verify a harness's pre-baked binary/directory is present in `runtime`."""
+    cache = runtime.backend.cache
+    key = f"prebaked:{hashlib.sha256(check.encode()).hexdigest()[:16]}"
+    if key in cache.installed:
+        return
+    async with cache.setup_lock:
+        if key in cache.installed:
+            return
+        result = await runtime.run(["sh", "-c", check], {})
+        if result.exit_code == 0:
+            cache.installed.add(key)
+            return
+    subject = f"{label} {version}" if version else label
+    raise HarnessError(
+        f"{subject} is not pre-installed in the harness image "
+        f"(check failed: {check}). Use the matching pre-baked harness image "
+        "or rebuild images/harness/Dockerfile for this version."
+    )
+
+
+def _download_tar_gz_bytes(
+    url: str, *, expected_sha256: str | None = None, label: str = "archive"
+) -> bytes:
+    with httpx.Client(
+        timeout=60.0, follow_redirects=True, headers={"User-Agent": "verifiers"}
+    ) as client:
+        response = client.get(url)
+        response.raise_for_status()
+        data = response.content
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected_sha256:
+            raise HarnessError(
+                f"{label}: checksum mismatch (expected {expected_sha256}, got {actual})"
+            )
+    return data
+
+
+@lru_cache(maxsize=2)
+def _fetch_archive_files(
+    url: str, prefix: str, files: tuple[str, ...], label: str
+) -> dict[str, bytes]:
+    """Share the compressed executables across rollouts, keeping two architectures hot."""
+    digest = hashlib.sha256(f"{url}\0{prefix}\0{'|'.join(files)}".encode()).hexdigest()
+    cache_dir = _ARCHIVE_DISK_CACHE / digest[:24]
+    if (cache_dir / ".ready").is_file():
+        with contextlib.suppress(OSError):
+            return {rel: (cache_dir / f"{rel}.gz").read_bytes() for rel in files}
+
+    raw = _download_tar_gz_bytes(url, label=label)
+    wanted = {prefix + rel: rel for rel in files}
+    extracted = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r|gz") as archive:
+        for member in archive:
+            if member.name not in wanted or not member.isfile():
+                continue
+            source = archive.extractfile(member)
+            assert source is not None
+            extracted[wanted.pop(member.name)] = gzip.compress(
+                source.read(), compresslevel=1
+            )
+            if not wanted:
+                break
+    if wanted:
+        raise HarnessError(
+            f"{label}: archive missing expected files {sorted(wanted.values())}"
+        )
+    with contextlib.suppress(OSError):
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_dir.parent) as tmp:
+            for rel, data in extracted.items():
+                path = Path(tmp) / f"{rel}.gz"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            (Path(tmp) / ".ready").touch()
+            Path(tmp).rename(cache_dir)
+    return extracted
+
+
+async def install_archive_binaries(
     runtime: Runtime,
     *,
     directory: str,
-    install: str,
-    env: dict[str, str],
+    url: str,
+    prefix: str,
+    files: Sequence[str],
     label: str,
-    ready: str | None = None,
-    lock: str | None = None,
-    shell: tuple[str, ...] = ("sh", "-c"),
 ) -> None:
-    """Run `install` in `runtime` under a lock, so concurrent rollouts sharing the runtime
-    install once and the rest wait. `ready` is a shell test that skips the install when it
-    already holds. The lock is `directory/install.lock` unless the install replaces
-    `directory` itself, in which case pass a `lock` path beside it. `shell` runs the script
-    (e.g. `bash -o pipefail -c` for pipelines).
-
-    The lock is `flock` (Linux, busybox) or `lockf` (macOS/BSD), both released when the holder
-    dies; an image with neither falls back to a symlink spinlock whose owner is recorded as
-    `pid:starttime` so a dead holder is reaped even if its pid was reused."""
-    lock = shlex.quote(lock or f"{directory}/install.lock")
-    script = f"{ready} || ({install})" if ready else install
-    run = f"{shlex.join(shell)} {shlex.quote(script)}"
-    # The owner token is pid:starttime (starttime from /proc where readable), so a reused pid
-    # does not pass as the live holder. A lock that is not a symlink (left behind by
-    # flock/lockf) or whose owner is gone is stale and reaped; `kill -0 ""` succeeds under
-    # busybox ash, hence the explicit -z.
-    ident = (
-        'ident() { if [ -r "/proc/$1/stat" ] && s=$(sed "s/^.*) //" "/proc/$1/stat" '
-        '| cut -d" " -f20) && [ -n "$s" ]; then echo "$1:$s"; else echo "$1"; fi; }; '
-        "me=$(ident $$); "
-    )
-    unlock = f'[ "$(readlink {lock} 2>/dev/null)" != "$me" ] || rm -f {lock}'
-    spinlock = (
-        f"{ident}"
-        f'until ln -s "$me" {lock} 2>/dev/null; do owner=$(readlink {lock} 2>/dev/null); '
-        f'pid=${{owner%%:*}}; if [ -z "$owner" ] || ! kill -0 "$pid" 2>/dev/null '
-        f'|| [ "$(ident "$pid")" != "$owner" ]; then '
-        f'[ "$(readlink {lock} 2>/dev/null)" != "$owner" ] || rm -f {lock}; fi; '
-        f"sleep 0.1; done; "
-        f"trap {shlex.quote(unlock)} EXIT; {run}"
-    )
-    guarded = (
-        f'mkdir -p "$(dirname {lock})" && '
-        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} {run}; else {spinlock}; fi'
-    )
-    if runtime.user is None:
-        result = await runtime.run(["sh", "-c", guarded], env)
-    else:
-        # Install as root (system packages), keeping uv's Python in `directory`, then
-        # open it to the agent user: some installers leave it private.
-        python_dir = {
-            "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
-            "UV_CACHE_DIR": f"{directory}/uv-cache",
-        }
-        shareable = f"{guarded} && chmod -R a+rX {shlex.quote(directory)}"
-        result = await runtime.with_user(None).run(
-            ["sh", "-c", shareable], {**python_dir, **env}
+    """Install executable files from a remote `.tar.gz` into `directory`."""
+    target = PurePosixPath(directory)
+    prefix = prefix.rstrip("/") + "/" if prefix else ""
+    wanted = tuple(files)
+    strip = len(PurePosixPath(prefix).parts)
+    cache = runtime.backend.cache
+    key = f"archive:{target}:{hashlib.sha256(url.encode()).hexdigest()[:16]}"
+    async with cache.setup_lock:
+        if key in cache.installed:
+            return
+        fetch = await runtime.run(
+            [
+                "sh",
+                "-ec",
+                _FETCH_ARCHIVE,
+                "vf-archive",
+                str(target),
+                url,
+                prefix,
+                str(strip),
+                *(f"{prefix}{rel}" for rel in wanted),
+            ],
+            {},
         )
-    if result.exit_code != 0:
-        detail = (result.stderr.strip() or result.stdout.strip())[-500:]
-        raise RuntimeError(f"{label} install failed: {detail}")
+        if fetch.exit_code == 0:
+            cache.installed.add(key)
+            return
+        mode = fetch.stdout.strip().splitlines()[-1] if fetch.stdout.strip() else ""
+        if fetch.exit_code != 42 or mode not in ("gzip", "raw"):
+            raise HarnessError(
+                f"{label} install failed: {(fetch.stderr or fetch.stdout).strip()[-500:]}"
+            )
+
+        async with _loop_lock(url):
+            extracted = await asyncio.to_thread(
+                _fetch_archive_files, url, prefix, wanted, label
+            )
+        async with _stage_install(runtime, target, label, mode, *extracted) as scratch:
+
+            async def upload(rel: str, data: bytes) -> None:
+                size = _chunk_size(len(data))
+                parts = (data[i : i + size] for i in range(0, max(1, len(data)), size))
+                await _upload_parts(runtime, scratch / "parts" / rel, parts)
+
+            if mode == "gzip":
+                await run_concurrently(
+                    *(upload(rel, data) for rel, data in extracted.items())
+                )
+            else:
+                # Bound peak host memory to one decompressed binary per install key.
+                async with _loop_lock(f"raw:{key}"):
+                    for rel, data in extracted.items():
+                        await upload(
+                            rel, await asyncio.to_thread(gzip.decompress, data)
+                        )
+        cache.installed.add(key)
 
 
-async def remove_dir(runtime: Runtime, path: str, label: str) -> None:
-    """Delete `path` in `runtime`; a failure names `label` (what the path held)."""
-    result = await runtime.run(["rm", "-rf", path], {})
-    if result.exit_code != 0:
-        raise RuntimeError(
-            f"failed to clean up {label}: {result.stderr.strip()[-500:]}"
+@dataclass(frozen=True)
+class _BuiltPythonBundle:
+    archive_path: Path
+    boot_python_path: Path
+    boot_stdlib_zip_path: Path
+
+
+# Bundle paths contain a digest of the inputs. Share immutable chunks across
+# rollouts while bounding the number of worker variants resident on the host.
+@lru_cache(maxsize=8)
+def _split_archive_chunks(path: Path) -> tuple[bytes, ...]:
+    size = _chunk_size(path.stat().st_size)
+    with path.open("rb") as file:
+        return tuple(iter(lambda: file.read(size), b""))
+
+
+@lru_cache(maxsize=8)
+def _boot_files(built: _BuiltPythonBundle) -> dict[str, bytes]:
+    """Minimal images extract the bundle with its own Python and zipped stdlib."""
+    stdlib = built.boot_stdlib_zip_path
+    return {
+        "boot/bin/python": built.boot_python_path.read_bytes(),
+        f"boot/lib/{stdlib.name}": stdlib.read_bytes(),
+    }
+
+
+def _run_host_uv(args: Sequence[str], *, env: dict[str, str], label: str) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        raise HarnessError(
+            f"{label}: host `uv` executable is required to build worker bundle"
         )
+    result = subprocess.run(
+        [uv, *args], env=env, capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[-1000:]
+        raise HarnessError(f"{label}: uv {args[0]} failed: {detail}")
+
+
+def _rewrite_target_scripts(site: Path, venv_bin: Path, python_version: str) -> None:
+    """Move `--target` console scripts into `venv/bin` with a relocatable shebang."""
+    target_bin = site / "bin"
+    shebang = (
+        "#!/bin/sh\n"
+        f'\'\'\'exec\' "$(dirname -- "$0")/python{python_version}" "$0" "$@"\n'
+        "' '''\n"
+    )
+    for script in sorted(target_bin.iterdir()):
+        if not script.is_file() or script.name == "uvx":
+            continue
+        dest = venv_bin / script.name
+        # Move native binaries without reading the whole executable into memory.
+        with script.open("rb") as f:
+            if f.read(2) != b"#!":
+                script.replace(dest)
+            else:
+                interpreter = f.readline()
+                body = f.read()
+                # uv can wrap long interpreter paths in a three-line shell script.
+                if interpreter.startswith(b"/bin/sh") and body.startswith(b"'''exec'"):
+                    lines = body.split(b"\n", 2)
+                    if len(lines) == 3 and lines[1].startswith(b"' '''"):
+                        body = lines[2]
+                dest.write_bytes(shebang.encode() + body)
+        dest.chmod(0o755)
+    shutil.rmtree(target_bin)
+
+
+def _strip_standalone_python(py_dir: Path, python_version: str) -> None:
+    """Remove GUI, tests, headers, pip, and redundant shared libraries from standalone CPython."""
+    major = python_version.split(".", 1)[0]
+    for rel in (
+        "include",
+        "share",
+        "lib/tcl9",
+        "lib/tcl9.0",
+        "lib/tk9.0",
+        "lib/itcl4.3.8",
+        "lib/thread3.0.6",
+        "lib/libtcl9.0.so",
+        "lib/libtcl9tk9.0.so",
+        f"lib/libpython{python_version}.so",
+        f"lib/libpython{python_version}.so.1.0",
+        f"lib/libpython{major}.so",
+        f"lib/python{python_version}/ensurepip",
+        f"lib/python{python_version}/idlelib",
+        f"lib/python{python_version}/tkinter",
+        f"lib/python{python_version}/turtledemo",
+        f"lib/python{python_version}/pydoc_data",
+        f"lib/python{python_version}/site-packages",
+    ):
+        target = py_dir / rel
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+
+
+def _strip_site_packages(site: Path) -> None:
+    """Drop test suites, IDE stubs, and vendored debugger binaries from `site-packages`."""
+    for rel in (
+        "jedi/third_party/typeshed",
+        "jedi/third_party/django-stubs",
+        "debugpy/_vendored",
+    ):
+        if (target := site / rel).is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    for tests_dir in list(site.rglob("tests")):
+        if tests_dir.is_dir():
+            shutil.rmtree(tests_dir, ignore_errors=True)
+    for stub in list(site.rglob("*.pyi")):
+        if stub.is_file():
+            stub.unlink()
+
+
+def _pack_tar_gz_fast(source_dir: Path, archive_path: Path) -> None:
+    """Create a `.tar.gz` with fast compression (`gzip -1` when available)."""
+    tar_bin, gzip_bin = shutil.which("tar"), shutil.which("gzip")
+    if tar_bin and gzip_bin:
+        with archive_path.open("wb") as out:
+            tar_proc = subprocess.Popen(
+                [tar_bin, "-cf", "-", "-C", str(source_dir), "."],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            assert tar_proc.stdout is not None
+            try:
+                gzip_proc = subprocess.Popen(
+                    [gzip_bin, "-1"],
+                    stdin=tar_proc.stdout,
+                    stdout=out,
+                    stderr=subprocess.DEVNULL,
+                )
+            except BaseException:
+                tar_proc.stdout.close()
+                tar_proc.kill()
+                tar_proc.wait()
+                raise
+            tar_proc.stdout.close()
+            if gzip_proc.wait() == 0 and tar_proc.wait() == 0:
+                return
+    with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
+        tf.add(source_dir, arcname=".")
+
+
+def download_and_extract_tar_gz(
+    url: str,
+    dest: Path,
+    *,
+    strip_components: int = 0,
+    expected_sha256: str | None = None,
+    label: str = "archive",
+) -> None:
+    """Download a `.tar.gz` on the host, optionally verify sha256, and extract to `dest`."""
+    data = _download_tar_gz_bytes(url, expected_sha256=expected_sha256, label=label)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        if strip_components == 0:
+            archive.extractall(dest, filter="data")
+            return
+        for member in archive:
+            parts = PurePosixPath(member.name).parts
+            if len(parts) > strip_components:
+                member.name = "/".join(parts[strip_components:])
+                archive.extract(member, dest, filter="data")
+
+
+def _build_python_worker_bundle_sync(
+    *,
+    cache_dir: Path,
+    python_version: str,
+    platform: _WorkerPlatform,
+    prepare_requirements: Callable[[Path], Sequence[str]],
+    precompile: Sequence[str],
+    label: str,
+) -> _BuiltPythonBundle:
+    archive_path = cache_dir / "bundle.tar.gz"
+    boot_python_path = cache_dir / f"python{python_version}"
+    zip_name = f"python{python_version.replace('.', '')}.zip"
+    boot_stdlib_zip_path = cache_dir / zip_name
+    ready_path = cache_dir / ".ready"
+    built = _BuiltPythonBundle(archive_path, boot_python_path, boot_stdlib_zip_path)
+    if (
+        ready_path.is_file()
+        and archive_path.is_file()
+        and boot_python_path.is_file()
+        and boot_stdlib_zip_path.is_file()
+    ):
+        return built
+
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=".build-", dir=str(cache_dir.parent)
+    ) as tmp_str:
+        tmp = Path(tmp_str)
+        py_install = tmp / "py-install"
+        bundle_root = tmp / "bundle"
+        stage_sources = tmp / "sources"
+        stage_sources.mkdir()
+        uv_env = {**os.environ, "UV_PYTHON_INSTALL_DIR": str(py_install)}
+
+        _run_host_uv(
+            [
+                "python",
+                "install",
+                f"cpython-{python_version}-{platform.uv_python_spec}",
+            ],
+            env=uv_env,
+            label=label,
+        )
+        py_real = next(
+            (
+                entry
+                for entry in py_install.iterdir()
+                if entry.is_dir()
+                and not entry.is_symlink()
+                and entry.name.startswith("cpython-")
+            ),
+            None,
+        )
+        if py_real is None:
+            raise HarnessError(
+                f"{label}: uv did not install standalone CPython {python_version} for {platform.key}"
+            )
+        py_dir = bundle_root / "py"
+        py_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(py_real), str(py_dir))
+        _strip_standalone_python(py_dir, python_version)
+
+        venv = bundle_root / "venv"
+        venv_bin = venv / "bin"
+        venv_bin.mkdir(parents=True)
+        site = venv / "lib" / f"python{python_version}" / "site-packages"
+        site.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text(
+            "home = ../py/bin\n"
+            "include-system-site-packages = false\n"
+            f"version = {python_version}\n"
+        )
+        (venv_bin / "python").symlink_to(f"../../py/bin/python{python_version}")
+        (venv_bin / "python3").symlink_to("python")
+        (venv_bin / f"python{python_version}").symlink_to("python")
+
+        # Both kernels use uv. Resolve its target wheel with the kernel packages,
+        # so even a workspace without Python can run the complete bundle.
+        _run_host_uv(
+            [
+                "pip",
+                "install",
+                "--target",
+                str(site),
+                "--python-platform",
+                platform.uv_pip_platform,
+                "--python-version",
+                python_version,
+                "uv",
+                *prepare_requirements(stage_sources),
+            ],
+            env=uv_env,
+            label=label,
+        )
+        _rewrite_target_scripts(site, venv_bin, python_version)
+        if not (venv_bin / "uv").is_file():
+            raise HarnessError(
+                f"{label}: uv wheel did not provide bin/uv for {platform.key}"
+            )
+        _strip_site_packages(site)
+
+        for pycache in list(bundle_root.rglob("__pycache__")):
+            shutil.rmtree(pycache, ignore_errors=True)
+        if (
+            precompile
+            and _host_matches_platform(platform)
+            and (targets := [str(site / m) for m in precompile if (site / m).exists()])
+        ):
+            subprocess.run(
+                [
+                    str(venv_bin / "python"),
+                    "-P",
+                    "-s",
+                    "-m",
+                    "compileall",
+                    "-q",
+                    *targets,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+        out = tmp / "out"
+        out.mkdir()
+        _pack_tar_gz_fast(bundle_root, out / "bundle.tar.gz")
+        shutil.copy2(
+            py_dir / "bin" / f"python{python_version}", out / f"python{python_version}"
+        )
+        stdlib_dir = py_dir / "lib" / f"python{python_version}"
+        with zipfile.ZipFile(out / zip_name, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file in sorted(stdlib_dir.rglob("*.py")):
+                rel = file.relative_to(stdlib_dir)
+                if rel.parts[0] not in _BUNDLE_STDLIB_SKIP:
+                    zf.write(file, rel.as_posix())
+        (out / ".ready").write_bytes(b"")
+
+        if not cache_dir.exists():
+            try:
+                out.rename(cache_dir)
+            except OSError:
+                if not ready_path.is_file():
+                    raise
+    return built
+
+
+async def install_python_worker_bundle(
+    runtime: Runtime,
+    *,
+    directory: str,
+    cache_id: str,
+    python_version: str,
+    prepare_requirements: Callable[[Path], Sequence[str]],
+    precompile: Sequence[str],
+    label: str,
+) -> str:
+    """Build a relocatable standalone Python worker bundle on the host and stage it into `runtime`.
+
+    Zero dependency installation runs inside `runtime`: the workspace needs no `uv`,
+    no Python, no `tar`, and no outbound internet access. Returns `<directory>/venv/bin/python`.
+    """
+    target = PurePosixPath(directory)
+    python = str(target / _WORKER_FILES[0])
+    precompile_key = ",".join(sorted(precompile))
+    cache = runtime.backend.cache
+    key = f"pybundle:{target}:{cache_id}:{python_version}:{precompile_key}"
+    async with cache.setup_lock:
+        if key in cache.installed:
+            return python
+        probe = await runtime.run(
+            ["sh", "-c", _BUNDLE_PROBE, "vf-bundle", str(target), *_WORKER_FILES],
+            {},
+        )
+        if probe.exit_code == 0:
+            cache.installed.add(key)
+            return python
+        line = probe.stdout.strip().splitlines()[-1] if probe.stdout.strip() else ""
+        parts = line.split()
+        if (
+            probe.exit_code != 42
+            or len(parts) != 4
+            or parts[0] not in ("tar", "python")
+        ):
+            raise HarnessError(
+                f"{label} worker check failed: {(probe.stderr or probe.stdout).strip()[-500:]}"
+            )
+        mode, os_name, raw_arch, libc = parts
+        platform = _parse_worker_platform(os_name, raw_arch, libc)
+        digest = hashlib.sha256(
+            f"v3\0{cache_id}\0{python_version}\0{platform.key}\0{precompile_key}".encode()
+        ).hexdigest()[:24]
+        async with _loop_lock(f"bundle:{digest}"):
+            built = await asyncio.to_thread(
+                _build_python_worker_bundle_sync,
+                cache_dir=_BUNDLE_DISK_CACHE / digest,
+                python_version=python_version,
+                platform=platform,
+                prepare_requirements=prepare_requirements,
+                precompile=precompile,
+                label=label,
+            )
+
+            chunks = await asyncio.to_thread(_split_archive_chunks, built.archive_path)
+            boot = (
+                await asyncio.to_thread(_boot_files, built) if mode == "python" else {}
+            )
+
+        async with _stage_install(
+            runtime, target, f"{label} worker bundle", mode, *_WORKER_FILES
+        ) as scratch:
+            await run_concurrently(
+                _upload_parts(runtime, scratch, chunks),
+                *(
+                    _upload_file(runtime, str(scratch / path), data)
+                    for path, data in boot.items()
+                ),
+            )
+        cache.installed.add(key)
+    return python

@@ -433,7 +433,7 @@ async def grade_submission(
     grader = task.grading_task(runtime, scoring=policy)
     config = verifier_runtime(grader, runtime, trace.agent.config.runtime, policy)
     deployment = Deployment(
-        runtime.backend, borrowed_runtime=runtime, env=dict(runtime.env)
+        runtime.backend, borrowed_runtime=runtime, harness=None, env=dict(runtime.env)
     )
     await deployment.start()
     try:

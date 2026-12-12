@@ -35,6 +35,7 @@ from pydantic import TypeAdapter, ValidationError
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError, ToolsetError
+from verifiers.v1.harnesses.utils.remote_shell import run_shell
 from verifiers.v1.mcp import launch
 from verifiers.v1.mcp.toolset import ToolsetConfig
 from verifiers.v1.runtimes import (
@@ -49,8 +50,8 @@ from verifiers.v1.runtimes import (
     provision_runtime,
 )
 from verifiers.v1.runtimes.backends.subprocess import signal_process
+from verifiers.v1.runtimes.base import collect_process
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
-from verifiers.v1.runtimes.strategies import _deployment_strategy
 from verifiers.v1.utils.compile import resolve_runtime_config
 
 RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
@@ -220,6 +221,84 @@ async def test_exec(runtime) -> None:
             assert await sleeper.wait() != 0
 
 
+async def test_cancel_keeps_both_pipes_draining_until_the_process_stops():
+    ready, stopping, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    drained = set()
+
+    async def pipe(name):
+        ready.set()
+        await stopping.wait()
+        yield b"trailing output"
+        drained.add(name)
+        if len(drained) == 2:
+            stopped.set()
+
+    async def kill():
+        stopping.set()
+        await asyncio.wait_for(stopped.wait(), 1)
+
+    process = SimpleNamespace(
+        stdout=pipe("out"), stderr=pipe("err"), wait=stopped.wait, kill=kill
+    )
+    command = asyncio.create_task(collect_process(process))
+    await ready.wait()
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    assert drained == {"out", "err"}
+
+
+async def test_docker_loss_requires_a_confirmed_exit(monkeypatch):
+    from verifiers.v1.runtimes.backends.docker import DockerBackend
+
+    backend = DockerBackend(vf.DockerConfig())
+    backend._container = "workspace"
+    state = {"Status": "running", "ExitCode": 0, "OOMKilled": False}
+
+    async def inspect(*args):
+        assert args[-2:] == ("{{json .State}}", "workspace")
+        if not state:
+            raise TimeoutError
+        return SimpleNamespace(exit_code=0, stdout=json.dumps(state))
+
+    monkeypatch.setattr("verifiers.v1.runtimes.backends.docker.cli", inspect)
+    assert await backend.lost() is None
+    state.update(Status="exited", ExitCode=137)
+    loss = await backend.lost()
+    assert loss and not loss.infra and loss.evidence["exit_code"] == 137
+    state["OOMKilled"] = True
+    assert (await backend.lost()).infra
+    state.clear()
+    assert await backend.lost() is None
+
+
+async def test_docker_shell_cancellation_stops_the_container_command() -> None:
+    async with provisioned(vf.DockerConfig(image="python:3.11-slim")) as view:
+        command = asyncio.create_task(
+            run_shell(view, 'echo "$$" > tool-pid; exec sleep 60', {})
+        )
+        async with asyncio.timeout(10):
+            result = await view.run(
+                [
+                    "sh",
+                    "-ec",
+                    "until [ -s tool-pid ]; do sleep 0.05; done; cat tool-pid",
+                ],
+                {},
+            )
+        assert result.stdout.strip().isdigit()
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+        pid = int(result.stdout)
+
+        async def stopped() -> bool:
+            probe = await view.run(["sh", "-c", f"kill -0 {pid}"], {})
+            return probe.exit_code != 0
+
+        await wait_for(stopped, timeout=5)
+
+
 async def test_run_background(runtime) -> None:
     async with provisioned(runtime) as view:
         await view.run_background(["sh", "-c", "echo up; sleep 600"], {}, "bg.log")
@@ -309,7 +388,7 @@ async def test_compose(runtime, tmp_path) -> None:
     if not backend_cls(runtime).SUPPORTS_COMPOSE:
         backend = SimpleNamespace(type=runtime.type, SUPPORTS_COMPOSE=False)
         with refused(runtime, ValueError, "cannot run Compose services"):
-            _deployment_strategy(None, backend, ComposeSpec(directory="."))
+            vf.Deployment(backend, spec=ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
     if not docker_available():
@@ -323,7 +402,7 @@ async def test_compose(runtime, tmp_path) -> None:
     )
     spec = ComposeSpec(directory=str(tmp_path), file="docker-compose.yaml")
     deployment = make_backend(runtime).deploy(
-        spec=spec, config=vf.DeploymentConfig(trust_compose=True)
+        spec=spec, harness=None, config=vf.DeploymentConfig(trust_compose=True)
     )
     try:
         async with asyncio.timeout(TIMEOUT):

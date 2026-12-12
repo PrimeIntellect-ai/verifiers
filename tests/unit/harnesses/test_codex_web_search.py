@@ -4,7 +4,7 @@
 import tomllib
 
 import pytest
-from test_prompt_transport import RecordingRuntime
+from test_prompt_transport import RecordingRuntime, make_exec_env
 
 import verifiers.v1 as vf
 from verifiers.v1.clients import EvalClientConfig, ModelContext
@@ -25,6 +25,12 @@ async def test_codex_web_search_is_off_unless_asked(config, expected):
         task=vf.TraceTask(type="Task", data=data),
     )
     ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
-    await harness.build_env(ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {})
+    await harness.build_env(
+        ctx,
+        trace,
+        make_exec_env(runtime),
+        "http://127.0.0.1:1/v1",
+        "secret",
+    )
     written = runtime.files[f"{harness.trace_home(trace)}/config.toml"]
     assert tomllib.loads(written.decode())["web_search"] == expected

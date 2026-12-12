@@ -7,6 +7,9 @@ import pickle
 import time
 from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import AsyncMock
+
+import pytest
 
 import verifiers.v1 as vf
 import verifiers.v1.agent as agent_module
@@ -18,6 +21,7 @@ from verifiers.v1.restore import open_restore, restorable, restore_entry, unsave
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
 from verifiers.v1.runtimes.base import Program
+from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
 from verifiers.v1.trace import (
     Checkpoint,
@@ -178,19 +182,20 @@ class SlowBackend:
     def snapshot_pace(self, vms=1):
         return contextlib.nullcontext()
 
-    async def snapshot(self, taken=None) -> vf.Snapshot:
+    async def snapshot_network(self, peers, taken=None) -> list[vf.Snapshot]:
+        assert len(peers) == 1
         self.taken += 1
-        snapshot = vf.Snapshot(id=f"ck{self.taken}")
+        parts = [vf.Snapshot(id=f"ck{self.taken}{suffix}") for suffix in ("", "-h")]
         # Like a Prime box: the snapshot is named before the box stops, and teardown
         # frees it until it is durable.
-        self.stray_snapshots.append(snapshot)
+        self.stray_snapshots.extend(parts)
         if taken is not None:
-            taken(snapshot)
+            taken(parts)
         self.stopped.set()
         await self.running.wait()
         if self.stop_fails:
             raise RuntimeError("pause failed")
-        return snapshot
+        return parts
 
     async def wait_snapshot(self, snapshot: vf.Snapshot) -> int | None:
         await self.durable.wait()
@@ -205,16 +210,43 @@ class SlowBackend:
         return ids
 
 
-class FakeRelay:
+class FakeSessionHandle:
     upstream = "https://tunnel.example"
 
     def __init__(self) -> None:
-        self.state = {"dir": "/tmp/vf-relay/t", "url": "http://127.0.0.1:4000"}
+        self.state = {
+            "dir": "/tmp/vf-session/t",
+            "url": "http://127.0.0.1:4000",
+            "control_socket": "/tmp/vf-session/t/control.sock",
+        }
         self.rerouted: list[str] = []
 
-    async def reroute(self, upstream: str | None = None) -> None:
-        # Without an upstream the relay reloads where it is.
-        self.rerouted.append(upstream or self.upstream)
+    async def quiesce(self) -> dict:
+        return {"settled": True, "state_dirty": False, "pending_outcomes": []}
+
+    async def resume(self) -> None:
+        return None
+
+    async def configure(
+        self,
+        *,
+        gateway_url: str | None = None,
+        gateway_token: str | None = None,
+        workspace_auth: dict | None = None,
+        abort_inflight: bool = False,
+    ) -> None:
+        del gateway_token, workspace_auth, abort_inflight
+        self.rerouted.append(gateway_url or self.upstream)
+
+    async def hold_tools(self, timeout: float) -> bool:
+        del timeout
+        return True
+
+    async def release_tools(self, *, attempts: int = 5) -> None:
+        del attempts
+
+    async def failure(self):
+        return None
 
 
 def make_rollout(
@@ -242,13 +274,14 @@ def make_rollout(
     run._harness_session = SimpleNamespace(  # type: ignore[assignment]
         memory_state=lambda: None if job is None else {"job": job}
     )
-    run._relay = FakeRelay()  # type: ignore[assignment]
+    run._remote_session = FakeSessionHandle()  # type: ignore[assignment]
     run._secret = "box-secret"
     run._checkpointing = RolloutCheckpointConfig(interval=interval, keep=keep)
     run._inherited_checkpoints = 0
     run._durable = {}
     run._captures = set()
     run._closed = False
+    run._closing = asyncio.Event()
     run._opened = True
     run._memory = True
     run.unsaveable = None
@@ -269,14 +302,57 @@ def make_rollout(
     run._capturing = asyncio.Lock()
     run._state_unsaved = None
     run._tools_busy = False
-    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = backend  # type: ignore[assignment]
+    deployment.harness_backend = SlowBackend()  # type: ignore[assignment]
+    deployment.borrowed_runtime = None
+    deployment.tool_vms = {}
+    deployment.target_backends = {"main": backend}  # type: ignore[assignment]
+    run.deployment = deployment
+    run._components = []
     run._urls = {}
-    run._tool_relays = {}
+    run._tool_endpoints = {}
+    run._remote_session_finalized = False
+    run._harness_runtime = None
     run._pruning = asyncio.Lock()
     run.deleted_snapshots = set()
     run.rewound_snapshots = []
     run.restored_turns = None
     return run, backend, session
+
+
+async def test_harness_metrics_never_run_in_the_workspace():
+    run, _, _ = make_rollout()
+    run.harness = AsyncMock()
+    await run._score_harness()
+    run.harness.score.assert_not_awaited()
+    run._harness_runtime = object()
+    run._timeouts = SimpleNamespace(scoring=None)
+    await run._score_harness()
+    run.harness.score.assert_awaited_once_with(run.trace, run._harness_runtime)
+
+
+def test_replayed_hook_updates_are_atomic_and_applied_once():
+    run, _, _ = make_rollout()
+    outcome = {
+        "node": 1,
+        "outcome_id": "id",
+        "response_rewrites": [{"handler": "trim"}],
+    }
+    state = {"pending_outcomes": [outcome]}
+    outcome["metrics"] = {"score": "bad"}
+    with pytest.raises(ValueError):
+        run._apply_remote_state(state)
+    assert not run.trace.response_rewrites
+    outcome["metrics"] = {"score": 1}
+    run._apply_remote_state(state)
+    # A gateway request in flight during the pause can report this outcome again.
+    saved = run._session.checkpoint()
+    run._session.applied_outcome_ids.clear()
+    run._session.restore(saved)
+    run._apply_remote_state(state)
+    assert run.trace.metrics["score"] == 1
+    assert [r.handler for r in run.trace.response_rewrites] == ["trim"]
 
 
 async def test_timer_captures_without_a_model_call_and_owner_reuses_it():
@@ -365,7 +441,7 @@ async def test_a_save_returns_before_the_box_stops():
     backend.running.set()
     await run._settle_checkpoints(wait=True)
     assert session.flowing.is_set() and checkpoint.time.end
-    assert run._relay.rerouted == [FakeRelay.upstream]
+    assert run._remote_session.rerouted == [FakeSessionHandle.upstream]
 
 
 async def test_a_snapshot_that_fails_after_it_was_named_is_freed_with_the_box():
@@ -379,7 +455,7 @@ async def test_a_snapshot_that_fails_after_it_was_named_is_freed_with_the_box():
     backend.running.set()
     await asyncio.gather(*run._captures)
     assert not run.trace.checkpoints and run._durable == {}
-    assert backend.stray_snapshots == [vf.Snapshot(id="ck1")]
+    assert backend.stray_snapshots == [vf.Snapshot(id="ck1"), vf.Snapshot(id="ck1-h")]
     assert not session.flowing.is_set()
     run.release()
     assert session.flowing.is_set()
@@ -425,7 +501,7 @@ async def test_checkpoint_becomes_durable_in_the_background():
     assert checkpoint.time.end == 0 and checkpoint.bytes is None
     backend.durable.set()
     await run._settle_checkpoints(wait=True)
-    assert checkpoint.time.end and checkpoint.bytes == 1024
+    assert checkpoint.time.end and checkpoint.bytes == 2048
     assert run.trace.checkpoints == [checkpoint]
 
 
@@ -571,18 +647,19 @@ async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     await backend.stopped.wait()
     # The box is stopped: nothing it asked for may be answered.
     assert not session.flowing.is_set()
-    assert run._relay.rerouted == []
+    assert run._remote_session.rerouted == []
     backend.running.set()
     checkpoint = await capture
+    await asyncio.gather(*run._captures)
     assert session.flowing.is_set()
-    # The stop killed the box's connections: its relay opens new ones.
-    assert run._relay.rerouted == ["https://tunnel.example"]
+    # The stop killed the box's connections: its session daemon opens new ones.
+    assert run._remote_session.rerouted == ["https://tunnel.example"]
     assert checkpoint.workspace == vf.Snapshot(id="ck1")
     assert checkpoint.node == len(run.trace.nodes) - 1
     assert checkpoint.session is not None
     assert checkpoint.session["live"] == {
         "program": {"job": {"job_id": "j1"}},
-        "relay": run._relay.state,
+        "harness_session": run._remote_session.state,
         "secret": "box-secret",
     }
     # Only a reply the box may not have received yet is kept for its restore.
@@ -599,10 +676,10 @@ async def test_no_memory_snapshot_without_a_running_segment():
 async def test_a_failed_memory_snapshot_lets_replies_flow_again():
     run, backend, session = make_rollout()
 
-    async def failing(taken=None):
+    async def failing(peers, taken=None):
         raise vf.SandboxError("pause refused")
 
-    backend.snapshot = failing  # type: ignore[method-assign]
+    backend.snapshot_network = failing  # type: ignore[method-assign]
     assert await run._checkpoint() is None
     assert session.flowing.is_set() and run.trace.checkpoints == []
 
@@ -631,7 +708,10 @@ async def test_save_returns_a_trace_another_process_can_continue():
     run.trace.request_rewrites.append(InterceptRecord(handler="after"))
     saved = pickle.loads(pickle.dumps(restorable(run.trace, checkpoint)))
     assert saved["id"] == run.trace.id
-    assert restore_entry(saved)["snapshots"] == {"workspace": {"id": "ck1"}}
+    assert restore_entry(saved)["snapshots"] == {
+        "workspace": {"id": "ck1"},
+        "harness": {"id": "ck1-h"},
+    }
     task = vf.Task(vf.TaskData(idx=0, prompt="q"))
     trace, restored = open_restore(saved, task)
     assert trace.id == run.trace.id and trace.num_turns == run.trace.num_turns
@@ -696,6 +776,7 @@ async def test_a_held_save_answers_the_box_only_after_release():
     assert not session.flowing.is_set()
     # A checkpoint of the run's own under the hold does not end it.
     await run._checkpoint()
+    await asyncio.gather(*run._captures)
     assert not session.flowing.is_set()
     run.release()
     assert session.flowing.is_set() and run._release_timer is None
@@ -769,6 +850,7 @@ async def test_a_release_does_not_answer_a_box_that_another_snapshot_stops():
     assert not session.flowing.is_set()
     backend.running.set()
     assert await capture is not None
+    await asyncio.gather(*run._captures)
     assert session.flowing.is_set()
 
 
@@ -851,7 +933,14 @@ async def test_a_finished_segment_waits_for_the_owners_release():
 async def test_a_save_whose_program_ended_is_skipped():
     run, backend, session = make_rollout()
     backend.durable.set()
-    states = iter([{"job": {"job_id": "j1"}}, {"job": {"job_id": "j1"}}])
+    states = iter(
+        [
+            {"job": {"job_id": "j1"}},
+            {"job": {"job_id": "j1"}},
+            None,
+            {"job": {"job_id": "j1"}},
+        ]
+    )
     run._harness_session = SimpleNamespace(memory_state=lambda: next(states, None))  # type: ignore[assignment]
     assert await run.save(hold=True) is None
     assert run.save_skipped == "its harness program ended during the save"
@@ -866,17 +955,19 @@ async def test_a_snapshot_dropped_before_the_save_resumes_is_no_restore_point():
     then returns no restore point, and the box's teardown frees the snapshot."""
     run, backend, session = make_rollout()
 
-    async def named_then_failed(taken=None):
-        snapshot = vf.Snapshot(id="ck1")
-        backend.stray_snapshots.append(snapshot)
-        taken(snapshot)
+    async def named_then_failed(peers, taken=None):
+        parts = [vf.Snapshot(id="ck1"), vf.Snapshot(id="ck1-h")]
+        backend.stray_snapshots.extend(parts)
+        taken(parts)
         raise vf.SandboxError("pause failed")
 
-    backend.snapshot = named_then_failed  # type: ignore[method-assign]
+    backend.snapshot_network = named_then_failed  # type: ignore[method-assign]
     assert await run.save(hold=True) is None
+    await asyncio.gather(*run._captures)
     assert run.save_skipped == "its memory snapshot failed"
     assert not run.trace.checkpoints and backend.stray_snapshots == [
-        vf.Snapshot(id="ck1")
+        vf.Snapshot(id="ck1"),
+        vf.Snapshot(id="ck1-h"),
     ]
     assert session.flowing.is_set() and run._hold_id is None
 
@@ -890,7 +981,7 @@ async def test_a_timed_snapshot_whose_program_ends_while_the_box_stops_is_droppe
     backend.running.set()
     await asyncio.gather(*run._captures)
     assert not run.trace.checkpoints and run._durable == {}
-    assert backend.stray_snapshots == [vf.Snapshot(id="ck1")]
+    assert backend.stray_snapshots == [vf.Snapshot(id="ck1"), vf.Snapshot(id="ck1-h")]
     assert session.flowing.is_set()
 
 
@@ -911,13 +1002,32 @@ async def test_an_owners_snapshot_outlives_the_end_of_its_program():
     assert session.flowing.is_set()
 
 
+@pytest.mark.parametrize("remote", [True, False])
+async def test_busy_save_skips_snapshot_and_releases_hold(remote, monkeypatch):
+    run, backend, session = make_rollout()
+    monkeypatch.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.05)
+    if remote:
+
+        async def busy():
+            return {"settled": False}
+
+        monkeypatch.setattr(run._remote_session, "quiesce", busy)
+        assert await run.save(hold=True) is None
+    else:
+        with session.committing():
+            assert await run.save(hold=True) is None
+    assert session.flowing.is_set()
+    assert backend.taken == 0
+    assert run.save_skipped == "a tool call was under way throughout the save"
+
+
 async def test_a_failed_held_save_does_not_hold_the_box():
     run, backend, session = make_rollout()
 
-    async def failing(taken=None):
+    async def failing(peers, taken=None):
         raise vf.SandboxError("pause refused")
 
-    backend.snapshot = failing  # type: ignore[method-assign]
+    backend.snapshot_network = failing  # type: ignore[method-assign]
     assert await run.save(hold=True) is None
     assert session.flowing.is_set()
     assert run.save_skipped == "its memory snapshot failed"
@@ -1017,10 +1127,11 @@ async def test_an_attached_program_can_be_snapshotted_again():
     assert program.job is None
 
 
-async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
-    """On restore, prepare_execution must allow the new tunnel host before Relay.connect
-    reloads the already-running relay."""
+async def test_restore_applies_egress_before_reconnecting_harness_session(monkeypatch):
+    """On restore, prepare_execution must allow the new tunnel host before
+    HarnessSessionHandle.configure reconnects the already-running session server."""
     import verifiers.v1.rollout as rollout_module
+    from verifiers.v1.runtimes.backends import scoped_prime as scoped_prime_module
     from verifiers.v1.runtimes.backends.prime import PrimeRuntimeInfo
     from verifiers.v1.runtimes.base import RuntimeBackend
 
@@ -1070,21 +1181,28 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
         def restore_config(cls, config, snapshot):
             return config
 
-    class FakeRelayClient:
+    class FakeSessionClient:
         def __init__(self, runtime, name, *, running=None):
             self.url = running["url"]
-            self.upstream = ""
 
-        async def installed(self):
+        async def configure(self, *, gateway_url=None, **kwargs):
+            events.append(f"session.configure:{gateway_url}")
+
+        async def resume(self):
+            events.append("session.resume")
+
+        async def wait_connected(self):
             return None
 
-        async def connect(self, upstream, tokens):
-            self.upstream = upstream
-            events.append(f"relay.connect:{upstream}")
-            return self.url
+        async def finalize(self):
+            return {"state_dirty": False}
 
-        async def stop(self):
-            return None
+        async def stop(self, *, abandon: bool = False):
+            pass
+
+    async def fake_mint_workspace_auth(backend):
+        del backend
+        return {"gateway_url": "https://ws-gw.example", "token": "ws-tok"}
 
     @contextlib.asynccontextmanager
     async def fake_serve_interception(*args, **kwargs):
@@ -1092,26 +1210,27 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
 
     @contextlib.asynccontextmanager
     async def fake_serve_tools(*args, **kwargs):
-        yield {}
+        from verifiers.v1.mcp import MCPEndpoint
+
+        yield {"external": MCPEndpoint("https://tools.example/mcp")}
 
     async def fake_resolve_agent_runtime(runtime, *args):
         return runtime
 
-    class FakeHarness:
-        SUPPORTS_MEMORY_RESTORE = True
-        SUPPORTS_TOOL_INTERCEPTION = False
-        replay_view = None
-        config = SimpleNamespace(id="bash", name="bash")
+    import verifiers.v1.runtimes as runtimes_module
+    import verifiers.v1.runtimes.strategies as strategies_module
+    from verifiers.v1.harnesses import BashHarness, BashHarnessConfig
 
-        async def session(self, *args, **kwargs):
-            return SimpleNamespace(memory=False, close=lambda: asyncio.sleep(0))
-
-        async def cleanup(self, *args):
-            return None
-
+    monkeypatch.setattr(runtimes_module, "PrimeBackend", FakeBackend)
+    monkeypatch.setattr(
+        scoped_prime_module, "mint_workspace_auth", fake_mint_workspace_auth
+    )
     monkeypatch.setattr(rollout_module, "backend_cls", lambda cfg: FakeBackend)
     monkeypatch.setattr(rollout_module, "make_backend", lambda cfg, name: FakeBackend())
-    monkeypatch.setattr(rollout_module, "Relay", FakeRelayClient)
+    monkeypatch.setattr(
+        strategies_module, "make_backend", lambda cfg, name: FakeBackend()
+    )
+    monkeypatch.setattr(rollout_module, "HarnessSessionHandle", FakeSessionClient)
     monkeypatch.setattr(rollout_module, "serve_interception", fake_serve_interception)
     monkeypatch.setattr(rollout_module, "serve_tools", fake_serve_tools)
     monkeypatch.setattr(
@@ -1121,7 +1240,10 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
     trace = make_trace()
     ckpt = Checkpoint(
         id="ck1",
-        snapshots={"workspace": vf.Snapshot(id="ck1")},
+        snapshots={
+            "workspace": vf.Snapshot(id="ck1"),
+            "harness": vf.Snapshot(id="ck1-h"),
+        },
         node=1,
         time=TimeSpan(start=1.0, end=2.0),
         session={
@@ -1133,7 +1255,11 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
             "replays": {},
             "live": {
                 "program": {"job": {"session": "s1"}},
-                "relay": {"dir": "/tmp/vf-relay/t", "url": "http://127.0.0.1:4000"},
+                "harness_session": {
+                    "dir": "/tmp/vf-session/t",
+                    "url": "http://127.0.0.1:4000",
+                    "control_socket": "/tmp/vf-session/t/control.sock",
+                },
                 "secret": "old-secret",
             },
         },
@@ -1145,7 +1271,7 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
 
     run = Rollout(
         task=vf.Task(vf.TaskData(idx=0, prompt="q")),
-        harness=FakeHarness(),  # type: ignore[arg-type]
+        harness=BashHarness(BashHarnessConfig()),
         runtime_config=vf.PrimeConfig(),
         agent_config=vf.AgentConfig(runtime=vf.PrimeConfig()),
         route=ModelRoute(ModelContext(model="m", client=EvalClientConfig())),
@@ -1157,12 +1283,23 @@ async def test_restore_applies_egress_before_connecting_relay(monkeypatch):
     try:
         opened = await run.open()
         assert opened, (run.failure, run.trace.errors)
+        assert run._session.reroute is not None
+        await run._session.reroute("https://replacement.example/")
     finally:
         await run.abort()
 
+    fixed = [
+        "http://127.0.0.1:4000/v1",
+        "https://tools.example/mcp",
+        "https://ws-gw.example",
+    ]
     assert events == [
-        "prepare_execution:['http://127.0.0.1:4000/v1', 'https://new-tunnel.example']",
-        "relay.connect:https://new-tunnel.example",
+        f"prepare_execution:{[*fixed, 'https://new-tunnel.example']}",
+        "prepare_execution:[]",
+        "session.configure:https://new-tunnel.example",
+        "session.resume",
+        f"prepare_execution:{[*fixed, 'https://replacement.example']}",
+        "session.configure:https://replacement.example",
     ]
 
 

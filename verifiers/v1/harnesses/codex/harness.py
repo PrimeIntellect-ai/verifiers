@@ -1,51 +1,47 @@
 """Run Codex through its App Server-backed ACP adapter."""
 
+import asyncio
 import hashlib
 import json
-import tomllib
 from pathlib import Path
 from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import install_archive_binaries
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
+from verifiers.v1.types import ToolCall
 
 CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
 PACKAGES_DIR = f"{CODEX_DIR}/acp"
 ACP_VERSION = "2.7.0"
 CODEX_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex-acp"
-INSTALL = r"""
-set -e
-export PATH="/var/tmp/vf-node/bin:$PATH"
-rm -f {ready}
-# Resolve the adapter's bundled CLI to the harness pin, including across minor releases.
-mkdir -p {packages}
-cd {packages}
-printf '{"overrides":{"@agentclientprotocol/codex-acp":{"@openai/codex":"%s"}}}\n' \
-    "$AGENT_CODEX_VERSION" > package.json
-npm install --ignore-scripts --no-audit --no-fund \
-    --omit=dev \
-    "@agentclientprotocol/codex-acp@$AGENT_CODEX_ACP_VERSION" \
-    "@openai/codex@$AGENT_CODEX_VERSION" >/dev/null
-touch {ready}
-"""
+EXECUTOR_DIR = "/var/tmp/agent-tools/codex-executor-{version}"
+NATIVE_EXECUTOR_BIN = f"{EXECUTOR_DIR}/bin/codex"
+_LINUX_VENDOR = {
+    "x86_64": ("linux-x64", "x86_64-unknown-linux-musl"),
+    "amd64": ("linux-x64", "x86_64-unknown-linux-musl"),
+    "aarch64": ("linux-arm64", "aarch64-unknown-linux-musl"),
+    "arm64": ("linux-arm64", "aarch64-unknown-linux-musl"),
+}
+_EXECUTOR_FILES = ("bin/codex", "codex-resources/bwrap", "codex-path/rg")
 
 
 GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 GATE_HANDLER = {
     "type": "command",
-    "command": f'{NODE_BIN_DIR}/node "$CODEX_HOME/tool-gate.mjs"',
+    "command": 'node "$CODEX_HOME/tool-gate.mjs"',
     "timeout": 120,
     "async": False,
 }
@@ -68,11 +64,25 @@ class CodexHarnessConfig(HarnessConfig):
     carries it."""
 
 
-class CodexHarness(ACPHarness[CodexHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
+class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
+    HARNESS_TARGET = "codex"
+    IMAGE_LABEL = "Codex"
+    READY_DIR = CODEX_DIR
+    EXECUTABLES = (CODEX_BIN, ACP_BIN)
+    ADAPTER_VERSION = ACP_VERSION
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
+
+    def can_gate_tool(self, call: ToolCall) -> bool:
+        # 0.166.0 deliberately omits PreToolUse for write_stdin. Only these
+        # native tools have a synchronous veto hook that can carry a replacement.
+        return call.name in {"exec_command", "shell", "shell_command", "apply_patch"}
+
+    def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
+        if intercepted and call.name in {"exec", "wait"}:
+            raise HarnessError(
+                "Codex Code Mode cannot enforce request interception on nested "
+                "write_stdin calls; use a model with direct tools for this task"
+            )
 
     def acp_turn_result(self, trace: Trace, result: ACPTurn) -> None:
         # codex-acp returns terminal failures in metadata with stop_reason=end_turn; a
@@ -85,55 +95,66 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
-    async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
-        logger.debug(
-            "Ensuring Codex %s and codex-acp %s are installed",
-            self.config.version,
-            ACP_VERSION,
-        )
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CODEX_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
-        codex_bin = CODEX_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        script = INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
-            runtime,
+    async def setup_execution(
+        self, runtime: Runtime, connection: ExecutionConnection
+    ) -> None:
+        """Install the static musl Codex binary in the worker sandbox without Node or npm."""
+        target_root = connection.runtime.with_user(None)
+        arch = target_root.backend.cache.arch
+        if not arch:
+            arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
+        b_vendor = _LINUX_VENDOR.get(arch)
+        if b_vendor is None:
+            raise HarnessError(
+                f"unsupported worker architecture for Codex executor: {arch!r}"
+            )
+        tarball_suffix, triple = b_vendor
+        directory = EXECUTOR_DIR.format(version=self.config.version)
+        native_bin = NATIVE_EXECUTOR_BIN.format(version=self.config.version)
+        await install_archive_binaries(
+            target_root,
             directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {codex_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CODEX_VERSION": self.config.version,
-                "AGENT_CODEX_ACP_VERSION": ACP_VERSION,
-            },
-            label="codex",
+            url=f"https://registry.npmjs.org/@openai/codex/-/codex-{self.config.version}-{tarball_suffix}.tgz",
+            prefix=f"package/vendor/{triple}/",
+            files=_EXECUTOR_FILES,
+            label="Codex executor",
         )
-        await super().setup(runtime)
+        connection.register(
+            "codex",
+            [native_bin, "exec-server", "--listen", "stdio"],
+            {
+                "CODEX_MANAGED_PACKAGE_ROOT": directory,
+                "CODEX_MANAGED_BY_NPM": "1",
+            },
+        )
 
     async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
-        env = await self.build_env(ctx, trace, runtime, endpoint, secret, mcp_urls)
+        process_env = await self.build_env(
+            ctx,
+            trace,
+            env,
+            endpoint,
+            secret,
+        )
         return ACPConfig(
-            env=env,
+            env=process_env,
             command=[
-                f"{NODE_BIN_DIR}/node",
+                "node",
                 ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
             ],
             prompt=prompt,
+            cwd=env.workspace.info.workdir,
             # Codex reads MCP servers from the config written by build_env().
-            mcp_urls={},
+            mcp={},
             system_prompt=system_prompt,
             # An untitled session starts a separate model turn to generate a UI title.
             session_title=f"Verifiers rollout {trace.id}",
@@ -149,41 +170,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             },
         )
 
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        # Codex asks its ACP client only when a command escapes the sandbox, and never in
-        # full access, so the gate is a PreToolUse hook instead.
-        await runtime.write(
-            f"{config.env['CODEX_HOME']}/tool-gate.mjs",
-            GATE_HOOK.replace("__URL__", json.dumps(url))
-            .replace("__SECRET__", json.dumps(secret))
-            .encode(),
-        )
-        # Codex keys hook trust by the config's canonical path, resolving symlinks.
-        home = await runtime.run(
-            ["sh", "-c", 'cd "$1" && pwd -P', "tool-gate", config.env["CODEX_HOME"]],
-            {},
-        )
-        if home.exit_code:
-            raise RuntimeError(f"could not resolve Codex home: {home.stderr}")
-        path = f"{home.stdout.strip()}/config.toml"
-        settings = tomllib.loads((await runtime.read(path)).decode())
-        # User hooks require a hash of Codex's normalized definition. Keeping the
-        # definition and its trust entry in this rollout's home avoids shared state.
-        identity = {"event_name": "pre_tool_use", "hooks": [GATE_HANDLER]}
-        digest = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        settings["hooks"] = {
-            "PreToolUse": [{"hooks": [GATE_HANDLER]}],
-            "state": {f"{path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"}},
-        }
-        await runtime.write(path, tomli_w.dumps(settings).encode())
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, self.trace_home(trace), "Codex home")
-
     @staticmethod
     def trace_home(trace: Trace) -> str:
         return f"/tmp/vf-codex-home-{trace.id}"
@@ -192,15 +178,38 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
     ) -> dict[str, str]:
         home = self.trace_home(trace)
-        await self.install_skills(runtime, f"{home}/skills")
+        await self.install_skills(env, f"{home}/skills", mirror=True)
+        command = await prepare_remote_bridge(
+            env.harness,
+            f"{endpoint.removesuffix('/v1')}/execution",
+            secret,
+            "codex",
+            protocol="codex",
+        )
+        # The pinned native environment provider routes every filesystem and
+        # process operation through this stdio worker. Removing the local
+        # environment also prevents explicit environment_id="local" fallback.
+        environments = {
+            "default": "task",
+            "include_local": False,
+            "environments": [
+                {"id": "task", "program": command[0], "args": command[1:]}
+            ],
+        }
+        writes = [
+            env.harness.write(
+                f"{home}/environments.toml", tomli_w.dumps(environments).encode()
+            )
+        ]
+        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
+        config_path = f"{home}/config.toml"
         # The app server and its ACP sessions must start with the same provider.
-        settings = {
+        settings: dict[str, object] = {
             "model_provider": "custom-gateway",
             "model_providers": {
                 "custom-gateway": {
@@ -215,28 +224,51 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             "web_search": self.config.web_search,
             "mcp_servers": {
                 name: {
-                    "url": url,
+                    "url": ep.url,
                     "required": True,
+                    "http_headers": mcp_headers.get(name, {}),
                     "omit_tools_from": ["deferred", "code_mode"],
                     "startup_timeout_sec": 60.0,
                     "tool_timeout_sec": self.config.tool_timeout,
                 }
-                for name, url in mcp_urls.items()
+                for name, ep in env.mcp.items()
             },
         }
-        await runtime.write(f"{home}/config.toml", tomli_w.dumps(settings).encode())
-
+        # Codex asks its ACP client only when a command escapes the sandbox, and never in
+        # full access, so the gate is a PreToolUse hook instead.
+        identity = {"event_name": "pre_tool_use", "hooks": [GATE_HANDLER]}
+        digest = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        settings["hooks"] = {
+            "PreToolUse": [{"hooks": [GATE_HANDLER]}],
+            "state": {
+                f"{config_path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"}
+            },
+        }
+        writes.append(
+            env.harness.write(
+                f"{home}/tool-gate.mjs",
+                GATE_HOOK.replace("__URL__", json.dumps(env.gate_url))
+                .replace("__SECRET__", json.dumps(secret))
+                .encode(),
+            )
+        )
+        writes.append(env.harness.write(config_path, tomli_w.dumps(settings).encode()))
+        await asyncio.gather(*writes)
+        disabled = set(self.config.disabled_tools or ())
         features: dict[str, object] = {
             "apps": False,
             "plugins": False,
             "code_mode": self.config.code_mode,
             "multi_agent": False,
             "multi_agent_v2": {"enabled": self.config.multi_agent},
-            **{tool: False for tool in self.config.disabled_tools or []},
+            **{tool: False for tool in disabled - {"web_search"}},
         }
-        config = {
+        config: dict[str, object] = {
             "model": ctx.model,
             "features": features,
+            **({"web_search": "disabled"} if "web_search" in disabled else {}),
         }
         return {
             **self.config.resolved_env,

@@ -11,8 +11,6 @@
 import argparse
 import asyncio
 import json
-import os
-import signal
 import sys
 from contextlib import redirect_stdout, suppress
 from contextvars import ContextVar
@@ -46,12 +44,11 @@ from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.clients.chat_completions_client import ChatCompletionsClient
 from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
-from stirrup.core.models import UserMessage
+from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
-from stirrup.tools.code_backends.base import CommandResult
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
-COMMAND_CLEANUP_TIMEOUT = 5.0
+# REMOTE_TOOL_CLIENT
 
 
 class RuntimeCodeExecutionParams(BaseModel):
@@ -64,84 +61,188 @@ class RuntimeCodeExecutionParams(BaseModel):
 
 
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
-    """Borrow the container workspace; its lifetime belongs to Verifiers."""
+    """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
-    def __init__(self, cwd: str):
+    def __init__(self, *, exec_url: str, exec_secret: str):
         super().__init__()
-        self.workspace = Path(cwd)
+        self.exec_url = exec_url
+        self.exec_secret = exec_secret
+        self._check_lock = asyncio.Lock()
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_opened = False
+        self._check_seq = 0
 
     async def __aenter__(self):
-        # The pinned local backend only exposes temporary directories and its
-        # default parameter schema forbids absolute paths. Verifiers owns
-        # sandbox isolation, so expose an unrestricted schema for this workspace.
-        self._temp_dir = self.workspace
+        # Stirrup uploads skills to the provider on entry. Keep that copy in
+        # its own scratch directory, separate from the discovery source.
+        await super().__aenter__()
+        # Don't advertise the local backend's uv instructions or path limits
+        # for commands that actually run in the task's workspace.
         tool = self.get_code_exec_tool()
         return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        self._temp_dir = None
+        try:
+            await self._close_check_worker()
+        finally:
+            await super().__aexit__(exc_type, exc_val, exc_tb)
 
-    def _resolve_and_validate_path(self, path: str) -> Path:
-        # Commands and file helpers share the container filesystem. The cwd is
-        # only the base for relative paths; Verifiers owns sandbox isolation.
+    async def _close_check_worker(self) -> None:
+        if not self._check_opened or not self.exec_url:
+            return
+        old_pid = self._check_pid
+        self._check_opened = False
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_seq = 0
+        with suppress(Exception):
+            await asyncio.to_thread(
+                _vf_post_json,  # noqa: F821 - injected shared client
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "kill",
+                    "process_id": old_pid,
+                    "request_id": uuid4().hex,
+                },
+                retries=1,
+                timeout=10,
+            )
+
+    def _reset_check_worker_sync(self) -> None:
+        old_pid = self._check_pid
+        was_opened = self._check_opened
+        self._check_opened = False
+        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
+        self._check_seq = 0
+        if was_opened and self.exec_url:
+            with suppress(Exception):
+                _vf_post_json(  # noqa: F821
+                    self.exec_url,
+                    self.exec_secret,
+                    {
+                        "operation": "kill",
+                        "process_id": old_pid,
+                        "request_id": uuid4().hex,
+                    },
+                    retries=1,
+                    timeout=5,
+                )
+
+    def _query_check_worker_sync(self, path_str: str) -> bool:
+        import base64
+        import http.client
+        import struct
+        import urllib.parse
+
+        def _read_exact_stream(resp, n: int) -> bytes | None:
+            out = bytearray()
+            while len(out) < n:
+                part = resp.read1(n - len(out))
+                if not part:
+                    return None
+                out.extend(part)
+            return bytes(out)
+
+        if "\n" in path_str or "\r" in path_str or "\x00" in path_str:
+            return False
+        if not self._check_opened:
+            _vf_post_json(  # noqa: F821
+                self.exec_url,
+                self.exec_secret,
+                {
+                    "operation": "open",
+                    "process_id": self._check_pid,
+                    "request_id": uuid4().hex,
+                    "worker": "vf_stirrup_check",
+                },
+                retries=2,
+                timeout=30,
+            )
+            self._check_opened = True
+            self._check_seq = 0
+        nonce = uuid4().hex
+        _vf_post_json(  # noqa: F821
+            self.exec_url,
+            self.exec_secret,
+            {
+                "operation": "write",
+                "process_id": self._check_pid,
+                "request_id": uuid4().hex,
+                "data": base64.b64encode(f"{nonce}\t{path_str}\n".encode()).decode(),
+            },
+            retries=2,
+            timeout=30,
+        )
+        parts = urllib.parse.urlsplit(self.exec_url)
+        stream_path = (parts.path or "/execution").rstrip("/") + "/stream"
+        query = urllib.parse.urlencode(
+            {
+                "process_id": self._check_pid,
+                "stream": "stdout",
+                "after_seq": self._check_seq,
+            }
+        )
+        cls = (
+            http.client.HTTPSConnection
+            if parts.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = cls(parts.hostname, parts.port, timeout=30)
+        buf = bytearray()
+        prefix = f"{nonce}\t".encode()
+        try:
+            conn.request(
+                "GET",
+                f"{stream_path}?{query}",
+                headers={"Authorization": f"Bearer {self.exec_secret}"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError(
+                    f"vf_stirrup_check stream returned HTTP {resp.status}"
+                )
+            while True:
+                while b"\n" in buf:
+                    idx = buf.index(b"\n")
+                    line = bytes(buf[:idx]).rstrip(b"\r")
+                    del buf[: idx + 1]
+                    if line.startswith(prefix):
+                        return line[len(prefix) :].strip() == b"1"
+                hdr = _read_exact_stream(resp, 12)
+                if hdr is None:
+                    raise EOFError("vf_stirrup_check stream ended before reply")
+                seq, size = struct.unpack("!QI", hdr)
+                if (seq == 0 and size == 0) or seq == (1 << 64) - 1:
+                    raise EOFError("vf_stirrup_check worker exited")
+                if size == 0:
+                    continue
+                chunk = _read_exact_stream(resp, size)
+                if chunk is None:
+                    raise EOFError("vf_stirrup_check frame truncated")
+                self._check_seq = seq
+                buf.extend(chunk)
+        finally:
+            conn.close()
+
+    async def file_exists(self, path: str) -> bool:
         if self._temp_dir is None:
             raise RuntimeError("ExecutionEnvironment not started.")
-        resolved = Path(path)
-        return resolved if resolved.is_absolute() else self._temp_dir / resolved
+        # finish.paths belongs to the workspace, including relative paths and
+        # symlinks. The check worker starts in the same cwd as remote code_exec.
+        async with self._check_lock:
+            for attempt in range(2):
+                try:
+                    return await asyncio.to_thread(self._query_check_worker_sync, path)
+                except Exception:  # noqa: BLE001
+                    await asyncio.to_thread(self._reset_check_worker_sync)
+                    if attempt == 1:
+                        return False
+        return False
 
     async def run_command(self, cmd, *, timeout=None):
-        # The pinned local backend cleans up on timeouts, but not task
-        # cancellation. ACP cancellation must also stop the command's children.
-        process = None
-        completed = False
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "bash",
-                "-c",
-                cmd,
-                cwd=self.workspace,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                self._shell_timeout if timeout is None else timeout,
-            )
-            completed = True
-            return CommandResult(
-                exit_code=process.returncode,
-                stdout=stdout.decode(errors="replace"),
-                stderr=stderr.decode(errors="replace"),
-            )
-        except TimeoutError:
-            return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr="Command timed out",
-                error_kind="timeout",
-            )
-        except Exception as error:  # noqa: BLE001 - shell execution failures are recoverable tool results
-            return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr=str(error),
-                error_kind="execution_error",
-            )
-        finally:
-            if process is not None and not completed:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                try:
-                    await asyncio.wait_for(process.wait(), COMMAND_CLEANUP_TIMEOUT)
-                except TimeoutError:
-                    # A detached child can retain the pipes after Bash exits.
-                    # asyncio has no public API to close subprocess read pipes.
-                    for stream in (process.stdout, process.stderr):
-                        stream._transport.close()
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(process.wait(), COMMAND_CLEANUP_TIMEOUT)
+        raise RuntimeError(
+            "Stirrup code_exec must execute through the remote tool gate"
+        )
 
 
 _RAW_REASONING_KEY = "_vf_raw_reasoning"
@@ -213,6 +314,33 @@ class _ReasoningChatClient(ChatCompletionsClient):
 class RuntimeSessionAgent(SessionAgent):
     """Retain accepted history when a model or summarizer hits its output limit."""
 
+    async def run_tool(self, tool_call, run_metadata):
+        if tool_call.name not in ("code_exec", "fetch_web_page"):
+            return await super().run_tool(tool_call, run_metadata)
+        try:
+            arguments = json.loads(tool_call.arguments)
+        except json.JSONDecodeError:
+            arguments = tool_call.arguments
+        decision = await asyncio.to_thread(
+            remote_tool_decision,  # noqa: F821 - injected shared client
+            self.gate_url,
+            self.gate_secret,
+            tool_call.name,
+            arguments,
+            tool_call.tool_call_id,
+        )
+        if decision["action"] in ("result", "deny"):
+            content = decision["message"]["content"]
+            return ToolMessage(
+                content=content if isinstance(content, str) else json.dumps(content),
+                tool_call_id=tool_call.tool_call_id,
+                name=tool_call.name,
+                success=decision["action"] == "result",
+            )
+        if decision["action"] != "allow" or tool_call.name == "code_exec":
+            raise RuntimeError("Tool gate did not return a remote result for code_exec")
+        return await super().run_tool(tool_call, run_metadata)
+
     async def step(self, messages, *args, **kwargs):
         self.accepted_history = list(messages[1:])
         result = await super().step(messages, *args, **kwargs)
@@ -236,9 +364,8 @@ class Session:
     session/close's separate RPC task would violate their lifetime rules.
     """
 
-    def __init__(self, args, cwd, servers, system_prompt=None):
+    def __init__(self, args, servers, system_prompt=None):
         self.args = args
-        self.cwd = cwd
         self.servers = servers
         self.system_prompt = system_prompt
         self.queue = asyncio.Queue()
@@ -258,7 +385,13 @@ class Session:
                 context_window_tokens=args.context_window_tokens,
                 max_retries=0,  # Verifiers owns request recovery.
             )
-            tools = [RuntimeCodeExecToolProvider(self.cwd), WebToolProvider()]
+            tools = [
+                RuntimeCodeExecToolProvider(
+                    exec_url=args.execution_url,
+                    exec_secret=args.api_key,
+                ),
+                WebToolProvider(),
+            ]
             if self.servers:
                 tools.append(
                     MCPToolProvider(
@@ -277,13 +410,15 @@ class Session:
                 max_turns=sys.maxsize,  # Verifiers owns per-run limits.
             )
             async with agent.session(
-                skills_dir=args.skills_dir if Path(args.skills_dir).is_dir() else None,
+                skills_dir=args.skills_dir,
                 cache_on_interrupt=False,
             ) as active_session:
                 # The pinned API requires the parent and its live session state.
                 session = RuntimeSessionAgent.from_agent(
                     active_session, active_session._output_state
                 )
+                session.gate_url = args.tool_interception_url
+                session.gate_secret = args.api_key
                 for name in json.loads(args.disabled_tools):
                     session.tools.pop(name, None)
                 self.ready.set_result(None)
@@ -393,7 +528,7 @@ class StirrupACPAgent:
                 "sse_read_timeout": self.args.tool_timeout,
             }
         session_id = uuid4().hex
-        session = Session(self.args, cwd, servers, system_prompt=prompt_text)
+        session = Session(self.args, servers, system_prompt=prompt_text)
         self.sessions[session_id] = session
         try:
             await session.ready
@@ -456,9 +591,11 @@ async def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--context-window-tokens", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, required=True)
-    parser.add_argument("--skills-dir", required=True)
+    parser.add_argument("--skills-dir")
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
+    parser.add_argument("--tool-interception-url", required=True)
+    parser.add_argument("--execution-url", required=True)
     args = parser.parse_args()
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()

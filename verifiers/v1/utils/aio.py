@@ -1,8 +1,8 @@
 """Asyncio helpers shared across the framework."""
 
 import asyncio
-from collections.abc import Awaitable
-from typing import TypeVar
+from collections.abc import Awaitable, Coroutine
+from typing import Any, TypeVar
 
 T = TypeVar("T")
 
@@ -29,3 +29,14 @@ async def run_shielded(coro: Awaitable[T]) -> T:
     if cancelled is not None:
         raise cancelled from (None if task.cancelled() else task.exception())
     return task.result()
+
+
+async def run_concurrently(*calls: Coroutine[Any, Any, object]) -> None:
+    """Cancel and join siblings, keeping the first failure catchable by retry rules."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            for call in calls:
+                group.create_task(call)
+    except ExceptionGroup as failed:
+        first = failed.exceptions[0]
+        raise first from (failed if len(failed.exceptions) > 1 else first.__cause__)

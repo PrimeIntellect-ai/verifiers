@@ -6,9 +6,9 @@ A `Runtime` provides command and file access inside a sandbox with immutable use
 
 Every runtime runs commands, reads and writes files, and starts background services. The runtimes differ in where they run and which features they support:
 
-- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for fast local debugging with lightweight harnesses such as `bash` or `null`.
-- **`docker`** runs each rollout in a local container. Use it for local testing of tasks that need an image or a container-only harness. CPU, memory, and GPU limits depend on the host; GPU pass-through requires the NVIDIA Container Toolkit.
-- **`prime`** runs each rollout in a remote Prime sandbox, built for high-concurrency evaluation and RL training. It uses your Prime Intellect credentials, and it is the only runtime that enforces hard `disk` limits.
+- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
+- **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
+- **`prime`** runs the harness and workspace in separate Prime VMs. It uses your Prime Intellect credentials, supports high-concurrency evaluation and training, and enforces hard `disk` limits.
 - **`custom`** loads a runtime from your own package. See [runtime plugins](#runtime-plugins).
 
 Each runtime declares its features through its backend's class attributes, and network policy support through its config. Before it provisions anything, the framework refuses a run that needs a feature the runtime does not declare. The error names the runtime and the missing feature.
@@ -47,7 +47,7 @@ Timeouts and token budgets can be tuned at evaluation time under `env.agent`:
 
 ## Execution users
 
-On `docker` and `prime`, you can set `TaskData.agent_user` to run the agent under an existing non-root user account in the container image (with a writable home directory). Task `setup` still runs as the container's default user, after which harness setup, the agent process itself, and Harbor MCP adapters execute as `agent_user`. Once the agent finishes, `finalize`, scoring, and artifact collection switch back to the default user.
+On `docker` and `prime`, you can set `TaskData.agent_user` to run the agent's tools under an existing non-root user account in the container image (with a writable home directory). Task `setup` runs as the container's default user, tools execute as `agent_user` in the workspace while the harness runs in its own sandbox, and `finalize`, scoring, and artifact collection switch back to the default user.
 
 Calling `runtime.with_user(...)` or `runtime.with_env(...)` returns an independent view over the same underlying resource without mutating existing views. Under the hood, a `RuntimeBackend` (such as `DockerBackend` or `PrimeBackend`) owns the provider lifecycle, including container startup, network policy, and teardown; `backend.bind()` creates a `Runtime` view without provisioning a new resource, and `runtime.backend` exposes the backend when explicit infrastructure operations are needed. `Agent.provision()` lends a runtime whose cleanup remains owned by the caller's context.
 
@@ -189,7 +189,15 @@ expect `sh` and Python 3 in the runtime's default image.
 
 A `Deployment` coordinates all execution resources for a single rollout attempt: provisioning, placement, connectivity, and cleanup of the harness environment, the task workspace, supporting sidecar services, and fresh verification targets.
 
-The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live; setting `agent.deployment.mode = "colocated"` places the harness inside that same workspace. Toolsets run in their own runtimes or named task services.
+The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live. Toolsets run in their own runtimes or named task services.
+
+On Prime and Docker, each agent runs in a dedicated harness sandbox configured with 1 vCPU, 4 GB of memory, and 4 GB of disk. Docker treats the disk size as advisory. The harness owns the model loop and interception credentials. Task setup, shell commands, artifacts, and scoring use the workspace. Traces record both `agent.runtime` and `agent.harness_runtime`.
+
+Select the provider and workspace resources under `env.agent.runtime`. Remove `env.agent.deployment.mode` and any `[env.agent.deployment.harness]` overrides from older configs. Only `trust_compose` remains under `env.agent.deployment`. The harness picks its own image from `prime/primeintellect/verifiers-harness-<target>:<tag>` on Prime or `ghcr.io/primeintellect-ai/verifiers-harness-<target>:<tag>` on Docker. Bash and Null share the `-base:v1` image.
+
+Managed workspaces enforce task network rules and exclude framework control endpoints. A trusted local Docker Compose project owns its service networks and requires unrestricted workspace egress. When lending a workspace to `agent.run(task, runtime=...)`, the caller controls its lifetime. Use `agent.provision()` or `verifiers.v1.runtimes.provision_runtime()` for a Docker workspace that can enforce the policy at rollout start.
+
+Only harnesses with `needs_workspace_fs` mount the workspace. Prime uses FUSE. Docker shares a volume at the workspace’s resolved working directory, seeded from the task image. Shell and worker commands run in the workspace. On Prime, owned pairs and any service or tool VMs join one private LAN. See [split harness execution](harnesses.md#split-execution).
 
 On Prime, return a `ServicesSpec` from `deployment_spec()` to provision one native VM per named service beside the task's `main` workspace. Each service has its own image, resources, filesystem, and egress policy. The VMs join a private LAN for the rollout; by default every target can reach every other through the names in `deployment.hosts`. Pass `networks` (mapping network names to lists of member targets in `{"main", *services}`) to partition the LAN before boot so only targets sharing a network can reach each other, and `internal` (a collection of service names) to keep backend services completely offline from startup through execution, with neither setup internet nor framework egress routes. Services bind to `0.0.0.0`, since each VM has its own loopback interface. No Docker daemon runs inside these VMs.
 

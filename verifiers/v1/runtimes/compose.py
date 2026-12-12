@@ -14,10 +14,11 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
-from verifiers.v1.runtimes.backends.docker import cli
+from verifiers.v1.runtimes.backends.docker import cli, image_workdir
 from verifiers.v1.runtimes.base import SERVICE_PORT
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -283,6 +284,7 @@ async def compose_services(
     *,
     trust_compose: bool = False,
     setup_timeout: float | None = None,
+    workspace_volume: str | None = None,
 ) -> AsyncIterator[tuple[dict[str, DockerBackend], Callable[[], Awaitable[str]]]]:
     """Own one Compose attempt and lend its services until the context exits."""
     if not isinstance(config, DockerConfig):
@@ -346,7 +348,26 @@ async def compose_services(
                 main.pop("image", None)
             if "workdir" in main:
                 main["working_dir"] = main.pop("workdir")
-            overlay = {"services": {spec.workspace: main}}
+            overlay: dict[str, Any] = {"services": {spec.workspace: main}}
+            if workspace_volume:
+                service = services[spec.workspace]
+                workdir = config.workdir or service.get("working_dir")
+                if not workdir:
+                    image = main.get("image") or service.get("image")
+                    if "build" in service and not spec.image_override:
+                        await compose("build", spec.workspace)
+                        image = image or f"{project.config['name']}-{spec.workspace}"
+                    workdir = await image_workdir(image)
+                if workdir == "/" or any(
+                    m["target"] == workdir for m in service.get("volumes", [])
+                ):
+                    raise SandboxError(
+                        "Compose workspace volume requires a non-root workdir without another mount"
+                    )
+                main.update(
+                    working_dir=workdir, volumes=[f"{workspace_volume}:{workdir}"]
+                )
+                overlay["volumes"] = {workspace_volume: {"name": workspace_volume}}
             # Port publication belongs to the service that owns main's network.
             publish = overlay["services"].setdefault(owner, {})
             if config.cpu is not None:
@@ -391,6 +412,7 @@ async def compose_services(
                 raise SandboxError(
                     f"Compose requires workspace service {spec.workspace!r}"
                 )
+            backends[spec.workspace]._workspace_volume = workspace_volume
         yield (
             backends,
             partial(compose, "stop", spec.workspace, timeout=60),

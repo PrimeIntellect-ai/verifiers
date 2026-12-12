@@ -74,6 +74,7 @@ class RecordingRuntime:
 
     def __init__(self) -> None:
         self.config = SimpleNamespace(type="docker", workdir="/app")
+        self.info = SimpleNamespace(type="docker", workdir="/app", id="rec-1")
         self.env: dict[str, str] = {}
         self.user = None
         self.argvs: list[list[str]] = []
@@ -84,6 +85,9 @@ class RecordingRuntime:
     def host_url(self, url: str) -> str:
         return url
 
+    async def resolve_python(self) -> str:
+        return "python3"
+
     async def prepare_uv_script(self, script, env=None, *, activate=True):
         return ["python", "/scripts/program.py"]
 
@@ -91,11 +95,34 @@ class RecordingRuntime:
         self.argvs.append(list(argv))
         return ProgramResult(exit_code=0, stdout="/app\n", stderr="")
 
+    async def run_background(self, argv, env, log):
+        self.argvs.append(list(argv))
+
     async def write(self, path: str, data: bytes) -> None:
         self.files[path] = data
 
     async def read(self, path: str, max_bytes: int | None = None) -> bytes:
         return self.files.get(path, b"")
+
+
+def make_exec_env(
+    runtime: RecordingRuntime | None = None,
+    *,
+    gate_url: str = "http://127.0.0.1:1/tool",
+) -> vf.ExecutionEnv:
+    harness = runtime or RecordingRuntime()
+    workspace = RecordingRuntime()
+    bridge = SimpleNamespace(
+        runtime=workspace,
+        commands={},
+        register=lambda *args, **kwargs: None,
+    )
+    return vf.ExecutionEnv(
+        harness=harness,  # type: ignore[arg-type]
+        workspace=workspace,  # type: ignore[arg-type]
+        bridge=bridge,  # type: ignore[arg-type]
+        gate_url=gate_url,
+    )
 
 
 @pytest.mark.parametrize("name", HARNESSES)
@@ -112,12 +139,10 @@ async def test_prompt_text_stays_off_argv(name):
     session = await harness.session(
         ctx,
         trace,
-        runtime,
+        make_exec_env(runtime),
         "http://127.0.0.1:1/v1",
         "secret",
-        {},
         data,
-        tool_interception_url="http://127.0.0.1:1/tool",
     )
     protocol = ""
     if isinstance(harness, ACPHarness):

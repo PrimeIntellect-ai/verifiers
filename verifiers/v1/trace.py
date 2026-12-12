@@ -328,6 +328,8 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
     """The resolved config that rebuilds the agent (`Agent(trace.agent.config)`)."""
     runtime: RuntimeInfo | None = None
     """The box the rollout ran in; None until provisioning."""
+    harness_runtime: RuntimeInfo | None = None
+    """A split deployment's harness VM, where the program ran apart from `runtime`."""
     name: str = "agent"
     """The env agent that produced this trace (the config field name, e.g. `solver`)."""
     trainable: bool = True
@@ -422,7 +424,9 @@ def min_new_input_tokens(calls: Iterable[ModelCall]) -> Iterator[tuple[ModelCall
 
 
 WORKSPACE = "workspace"
-"""The key of the box's own snapshot in `Checkpoint.snapshots`."""
+"""The key of the workspace box's own snapshot in `Checkpoint.snapshots`."""
+HARNESS = "harness"
+"""The key of the split harness VM's snapshot in `Checkpoint.snapshots`."""
 
 
 def tool_snapshot_key(server: str) -> str:
@@ -448,9 +452,9 @@ class Checkpoint(BaseModel):
     """What the host held beside the trace when the snapshot was taken, as plain data
     (`RolloutSession.checkpoint`): the trace's state, `info` and rewrite counts, the
     pinned tool results, tool verdicts, prepared user messages, the replies not yet in
-    the box, and under `live` what continues the restored box (its program, relay and
-    the harness's secret). A trace saved for another process carries it on the
-    checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
+    the box, and under `live` what continues the restored box (its program, harness
+    session server and the harness's secret). A trace saved for another process carries
+    it on the checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
     agent_time: float = 0.0
     """Seconds of the agent's time budget the rollout had spent when the snapshot was
     taken; a restore gets the rest."""
@@ -475,19 +479,15 @@ class Checkpoint(BaseModel):
     `RolloutCheckpointConfig.keep`, or once the run is final): it can no longer be
     restored."""
 
-    @model_validator(mode="before")
-    @classmethod
-    def _legacy_snapshot(cls, data: Any) -> Any:
-        # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
-        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
-            data = {**data, "snapshots": {WORKSPACE: data["snapshot"]}}
-            del data["snapshot"]
-        return data
-
     @property
     def workspace(self) -> Snapshot:
         """The box's snapshot."""
         return self.snapshots[WORKSPACE]
+
+    @property
+    def harness(self) -> Snapshot | None:
+        """The split harness VM's snapshot, when present."""
+        return self.snapshots.get(HARNESS)
 
     def tool_snapshots(self) -> dict[str, Snapshot]:
         """The tool server VMs' snapshots, by server name."""

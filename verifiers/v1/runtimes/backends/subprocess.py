@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import platform
 import shutil
 import signal
 import stat
+import sys
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -62,7 +64,8 @@ class SubprocessProcess(RuntimeProcess):
         self.stdout = read_stream(process.stdout)
         self.stderr = read_stream(process.stderr)
 
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+        del input_uuid
         self._stdin.write(data)
         await self._stdin.drain()
 
@@ -98,6 +101,8 @@ class SubprocessBackend(RuntimeBackend):
         self.cache.uv_locks = _UV_LOCKS
         self.cache.uv_ready = _UV_READY
         self.cache.uv_bootstrap_locks = _UV_BOOTSTRAP_LOCKS
+        self.cache.system_python = sys.executable
+        self.cache.arch = platform.machine()
         self.config = config
         self.info = SubprocessRuntimeInfo(**config.model_dump())
         self.workdir: Path | None = None

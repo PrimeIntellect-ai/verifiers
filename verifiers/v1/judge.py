@@ -50,7 +50,8 @@ pre-plug them as class defaults) — and `Task.score` builds and runs it after t
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 from openai.types.chat.completion_create_params import (
@@ -84,6 +85,15 @@ class JudgeResponse(BaseModel, Generic[ParsedT]):
 
 
 JudgeView = Literal["last_reply", "full_trace"]
+
+JudgeGatewayProxy = Callable[
+    [JudgeConfig, dict[str, Any], str], Awaitable[dict[str, Any]]
+]
+_judge_gateway_proxy: ContextVar[JudgeGatewayProxy | None] = ContextVar(
+    "vf_judge_gateway_proxy", default=None
+)
+"""Optional gateway proxy for `Judge.complete()` when running inside a harness sandbox
+without provider API keys."""
 
 
 def judge_question(task: TaskData, question_field: str) -> str:
@@ -200,32 +210,61 @@ class Judge(Generic[ParsedT, ConfigT]):
         kwargs.update(request_options)
 
         response: JudgeResponse[Any] | None = None
+        proxy = _judge_gateway_proxy.get()
         try:
-            async with build_async_openai(self.config) as client:
+            if proxy is not None:
+                proxy_kwargs = dict(kwargs)
                 if schema is not None:
-                    completion = await client.beta.chat.completions.parse(
-                        response_format=schema, **kwargs
+                    from openai.lib._parsing._completions import (
+                        type_to_response_format_param,
                     )
-                    choice = completion.choices[0]
-                    response = JudgeResponse(
-                        text=choice.message.content or "",
-                        parsed=choice.message.parsed,
-                        usage=Usage.from_openai(completion.usage),
+
+                    proxy_kwargs["response_format"] = type_to_response_format_param(
+                        schema
                     )
-                    if choice.message.refusal is not None:
+                proxied = await proxy(self.config, proxy_kwargs, self.reward_name)
+                usage = (
+                    Usage.model_validate(proxied["usage"])
+                    if proxied.get("usage") is not None
+                    else None
+                )
+                text = str(proxied.get("text") or "")
+                refusal = proxied.get("refusal")
+                if schema is not None:
+                    if refusal is not None:
                         raise RuntimeError(
-                            f"judge refused structured output: {choice.message.refusal}"
+                            f"judge refused structured output: {refusal}"
                         )
-                    if response.parsed is None:
-                        raise RuntimeError(
-                            f"judge returned no parseable structured output (finish_reason={choice.finish_reason})"
-                        )
+                    parsed_obj = schema.model_validate_json(text)
+                    response = JudgeResponse(text=text, parsed=parsed_obj, usage=usage)
                 else:
-                    completion = await client.chat.completions.create(**kwargs)
-                    response = JudgeResponse(
-                        text=completion.choices[0].message.content or "",
-                        usage=Usage.from_openai(completion.usage),
-                    )
+                    response = JudgeResponse(text=text, usage=usage)
+            else:
+                async with build_async_openai(self.config) as client:
+                    if schema is not None:
+                        completion = await client.beta.chat.completions.parse(
+                            response_format=schema, **kwargs
+                        )
+                        choice = completion.choices[0]
+                        response = JudgeResponse(
+                            text=choice.message.content or "",
+                            parsed=choice.message.parsed,
+                            usage=Usage.from_openai(completion.usage),
+                        )
+                        if choice.message.refusal is not None:
+                            raise RuntimeError(
+                                f"judge refused structured output: {choice.message.refusal}"
+                            )
+                        if response.parsed is None:
+                            raise RuntimeError(
+                                f"judge returned no parseable structured output (finish_reason={choice.finish_reason})"
+                            )
+                    else:
+                        completion = await client.chat.completions.create(**kwargs)
+                        response = JudgeResponse(
+                            text=completion.choices[0].message.content or "",
+                            usage=Usage.from_openai(completion.usage),
+                        )
             if parse is not None:
                 response.parsed = parse(response)
             return response

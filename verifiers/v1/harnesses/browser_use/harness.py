@@ -1,3 +1,7 @@
+import contextlib
+import json
+import secrets
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -5,18 +9,59 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import model_validator
 
-from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
-from verifiers.v1.harnesses.utils import mcp
-from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
-
-PROGRAM_SOURCE = bundle_program(
-    (Path(__file__).resolve().parent / "program.py").read_text(), mcp
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.utils.launch import (
+    ChatHarness,
 )
+from verifiers.v1.runtimes import Runtime
+from verifiers.v1.task import TaskData
+from verifiers.v1.types import ToolCall, ToolMessage
+
+
+@dataclass
+class _BrowserRemoteTools:
+    runtime: Runtime
+    program: list[str]
+    env: dict[str, str]
+    native_tools: frozenset[str] = frozenset({"browser"})
+
+    async def aclose(self, *, abandon: bool = False) -> None:
+        return None
+
+    async def __call__(self, call: ToolCall) -> ToolMessage:
+        if call.name != "browser":
+            return ToolMessage(
+                tool_call_id=call.id,
+                name=call.name,
+                content=f"error: browser-use has no built-in tool {call.name!r}",
+            )
+        try:
+            arguments = json.loads(call.arguments or "{}")
+            if not isinstance(arguments, dict) or not isinstance(
+                arguments.get("code"), str
+            ):
+                raise TypeError("browser code must be a string")
+        except (json.JSONDecodeError, TypeError) as error:
+            content = f"error: {error}"
+        else:
+            code = arguments["code"]
+            if len(code.encode()) <= 65536 and "\x00" not in code:
+                result = await self.runtime.run(
+                    [*self.program, f"--execute-code={code}"], self.env
+                )
+            else:
+                script_file = self.runtime.temp_path(
+                    f"vf-browser-code-{call.id}.py", env=self.env
+                )
+                await self.runtime.write(script_file, code.encode())
+                result = await self.runtime.run(
+                    [*self.program, f"--execute-file={script_file}"], self.env
+                )
+            content = result.stdout + result.stderr
+        return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
+
+
+PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
 
 # The helper names and persistence rules the model needs to use the local tool.
 BROWSER_SYSTEM_PROMPT = """You are a browser automation agent. Your `browser` tool executes Python code that controls a real Chromium over CDP through browser-harness; its helpers are pre-imported.
@@ -33,6 +78,8 @@ Finding elements: prefer the accessibility tree over screenshots. cdp("Accessibi
 
 class BrowserUseHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
+    version: PinnedVersion = "0.1.13"
+    """browser-harness release to install, pinned for reproducibility."""
     browser: Literal["chromium", "cdp"] = "chromium"
     """`chromium` launches locally; `cdp` attaches to `cdp_url` without owning it."""
 
@@ -52,72 +99,55 @@ class BrowserUseHarnessConfig(HarnessConfig):
         return self
 
 
-class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_RESUME = True
-    # The browser tool executes model-authored Python through a third-party daemon.
-    NEEDS_CONTAINER = True
+class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
+    HARNESS_TARGET = "browser-use"
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
+    def _source(self) -> str:
+        return PROGRAM_SOURCE.replace("{version}", self.config.version)
 
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
-        system_prompt = "\n\n".join(
-            p for p in (BROWSER_SYSTEM_PROMPT, system_prompt) if p
-        )
-        # Default resume replays the transcript. If there was no task system
-        # prompt, that transcript already contains this harness prompt.
-        replaying_browser_prompt = (
-            data.system_prompt is None
-            and prompt is not None
-            and not isinstance(prompt, str)
-            and any(
-                message.role == "system" and message.content == BROWSER_SYSTEM_PROMPT
-                for message in prompt
-            )
-        )
-        env = {**self.config.resolved_env}
-        state = f".vf-browser-{trace.id}"
-        args = [
-            f"--browser={self.config.browser}",
-            # A resumed segment reuses this trace's browser and profile.
-            f"--state-dir={state}",
-        ]
+    async def remote_tools(self, runtime: Runtime, data: TaskData):
+        # Keep harness-only credentials out of the untrusted workspace browser process.
+        program = await runtime.prepare_uv_script(self._source(), {})
+        state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}")
+        args = await self._browser_args(runtime, state)
+        return _BrowserRemoteTools(runtime, [*program, *args], {})
+
+    async def _browser_args(self, runtime: Runtime, state: str) -> list[str]:
+        args = [f"--browser={self.config.browser}", f"--state-dir={state}"]
         if self.config.cdp_url:
             cdp_url = runtime.host_url(self.config.cdp_url)
             if cdp_url != self.config.cdp_url and urlsplit(
                 self.config.cdp_url
             ).scheme in ("http", "https"):
-                # CDP discovery returns a host-side WebSocket URL; translate that too.
-                async with httpx.AsyncClient() as client:
-                    response = await client.get(
-                        f"{self.config.cdp_url.rstrip('/')}/json/version"
+                ws_url = ""
+                with contextlib.suppress(Exception):
+                    async with httpx.AsyncClient() as client:
+                        response = await client.get(
+                            f"{self.config.cdp_url.rstrip('/')}/json/version"
+                        )
+                        response.raise_for_status()
+                    ws_url = response.json()["webSocketDebuggerUrl"]
+                if not ws_url:
+                    probe = await runtime.run(
+                        [
+                            "python3",
+                            "-I",
+                            "-c",
+                            (
+                                "import json, sys, urllib.request\n"
+                                "with urllib.request.urlopen(sys.argv[1], timeout=10) as r:\n"
+                                "    print(json.load(r)['webSocketDebuggerUrl'])\n"
+                            ),
+                            f"{cdp_url.rstrip('/')}/json/version",
+                        ],
+                        {},
                     )
-                    response.raise_for_status()
-                cdp_url = runtime.host_url(response.json()["webSocketDebuggerUrl"])
+                    if probe.exit_code == 0 and probe.stdout.strip():
+                        ws_url = probe.stdout.strip()
+                if ws_url:
+                    cdp_url = runtime.host_url(ws_url)
             args.append(f"--cdp-url={cdp_url}")
-        return await launch_chat_program(
-            PROGRAM_SOURCE,
-            self.config,
-            ctx,
-            trace,
-            runtime,
-            endpoint,
-            secret,
-            mcp_urls,
-            None if replaying_browser_prompt else system_prompt,
-            prompt,
-            extra_args=args,
-            env=env,
-        )
+        return args
+
+    def _chat_options(self) -> tuple[str | None, list[str]]:
+        return BROWSER_SYSTEM_PROMPT, ["--browser"]

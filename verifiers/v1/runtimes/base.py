@@ -6,16 +6,18 @@ import asyncio
 import atexit
 import base64
 import contextlib
+import logging
 import shlex
 import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 from pydantic_config import BaseConfig
@@ -31,26 +33,22 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Ensure `uv` supports both script commands used below. Reuse a compatible installation;
-# upgrade older binaries bundled in task images. Prefer pip on
-# Python images, then fall back to the standalone installer (curl/wget), installing curl + CA
-# certs when a bare image has no downloader. Both install paths land in ~/.local/bin, which we
-# prepend to PATH first. (Installing needs network + one of pip / curl / wget / apt-get / apk.)
-# The standalone installer runs unmanaged (UV_UNMANAGED_INSTALL): it then only places the
-# binaries, without editing shell profiles or writing its self-update receipt to
-# ${XDG_CONFIG_HOME:-$HOME/.config}/uv. That receipt is shared by every user with the same
-# HOME (a task image can give root and the agent user one), and an installer that cannot
-# overwrite another user's receipt fails after it has already installed uv.
-_INSTALL_CURL = (  # only when the image has no downloader; needs a known package manager
-    "{ command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; } "
-    "|| { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } "
-    "|| apk add --no-cache curl ca-certificates"
-)
+# Ensure `uv` supports `--script` commands. Prefer pip on Python images, then fall back to
+# downloading uv directly into ~/.local/bin (unmanaged so no shared receipt is written under
+# $HOME/.config/uv when root and an agent user share HOME).
 _DOWNLOAD_UV = (
     "{ command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh "
     '| UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh; } '
-    "|| { command -v wget >/dev/null 2>&1 && wget -qO- https://astral.sh/uv/install.sh "
-    '| UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh; }'
+    "|| $(command -v python3 || command -v python) -c '"
+    "import io, os, platform, tarfile, urllib.request; "
+    "m = platform.machine().lower(); s = platform.system(); "
+    'arch = "aarch64" if m in ("aarch64", "arm64") else "x86_64"; '
+    'target = f"{arch}-apple-darwin" if s == "Darwin" else f"{arch}-unknown-linux-musl"; '
+    'req = urllib.request.Request(f"https://github.com/astral-sh/uv/releases/latest/download/uv-{target}.tar.gz", headers={"User-Agent": "verifiers"}); '
+    'dest = os.path.expanduser("~/.local/bin"); os.makedirs(dest, exist_ok=True); '
+    'tf = tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(req, timeout=60).read()), mode="r:gz"); '
+    '[open(os.path.join(dest, os.path.basename(e.name)), "wb").write(tf.extractfile(e).read()) and os.chmod(os.path.join(dest, os.path.basename(e.name)), 0o755) for e in tf if e.isfile()]'
+    "'"
 )
 _ENSURE_UV = (
     'export PATH="$HOME/.local/bin:$PATH" UV_INSTALL_DIR="$HOME/.local/bin"; '
@@ -59,7 +57,7 @@ _ENSURE_UV = (
     "&& uv python find --help 2>/dev/null | grep -q -- '--script'; }; "
     "uv_supports_scripts "
     "|| { pip install -q -U --user uv 2>/dev/null && hash -r && uv_supports_scripts; } "
-    f"|| {{ {{ {_INSTALL_CURL}; {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts; }}"
+    f"|| {{ {_DOWNLOAD_UV} && hash -r && uv_supports_scripts; }}"
 )
 
 # The single port a sandbox runtime forwards out for a server hosted in it, e.g. a host
@@ -75,6 +73,16 @@ class ProgramResult:
     stderr: str
 
 
+@dataclass(frozen=True)
+class RuntimeLoss:
+    """A runtime its provider reports gone, as the provider explains it."""
+
+    cause: str
+    infra: bool
+    """Whether the provider's own infrastructure lost it, such as a lost host."""
+    evidence: dict = field(default_factory=dict)
+
+
 class RuntimeProcess(ABC):
     """A process whose stdio streams across a runtime boundary."""
 
@@ -82,7 +90,7 @@ class RuntimeProcess(ABC):
     stderr: AsyncIterator[bytes]
 
     @abstractmethod
-    async def write(self, data: bytes) -> None:
+    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         pass
 
     @abstractmethod
@@ -100,6 +108,74 @@ class RuntimeProcess(ABC):
     @abstractmethod
     async def kill(self) -> None:
         pass
+
+    async def abandon(self) -> None:
+        """Release local client resources without remote signals when the VM is stopping."""
+
+    async def detach(self) -> bool:
+        """Release the stream while leaving the remote process running for `reattach()`."""
+        return False
+
+    async def reattach(self) -> None:
+        """Reconnect a detached process stream after a VM pause/resume or restore."""
+
+
+OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
+
+
+async def _drain(stream: AsyncIterator[bytes]) -> bytes:
+    return b"".join([chunk async for chunk in stream])
+
+
+async def collect_tail(stream: AsyncIterator[bytes]) -> bytearray:
+    """Drain continuously but retain only the last 10 MiB of command output."""
+    data = bytearray()
+    async for chunk in stream:
+        data.extend(chunk[-OUTPUT_TAIL_BYTES:])
+        del data[:-OUTPUT_TAIL_BYTES]
+    return data
+
+
+async def collect_process(
+    process: RuntimeProcess,
+    *,
+    collect: Callable[[AsyncIterator[bytes]], Awaitable[bytes | bytearray]] = _drain,
+    stdin: bytes = b"",
+) -> ProgramResult:
+    """Drain while sending input and reap the process, including on cancellation."""
+    tasks = (
+        asyncio.ensure_future(collect(process.stdout)),
+        asyncio.ensure_future(collect(process.stderr)),
+        asyncio.create_task(process.wait()),
+    )
+    drain = asyncio.gather(*tasks)
+
+    async def stop() -> None:
+        # Keep draining while stopping the guest. A full output pipe can
+        # prevent Docker from completing even the exec that sends the signal.
+        try:
+            async with asyncio.timeout(5):
+                await process.kill()
+                await drain
+        except Exception:  # noqa: BLE001 - preserve the original command failure
+            await process.abandon()
+        finally:
+            # On a stream error gather leaves its other readers running.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(drain, *tasks, return_exceptions=True)
+
+    try:
+        for offset in range(0, len(stdin), 65536):
+            await process.write(stdin[offset : offset + 65536])
+        stdout, stderr, exit_code = await asyncio.shield(drain)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await run_shielded(stop())
+        raise
+    return ProgramResult(
+        exit_code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+    )
 
 
 def parse_gpu(gpu: str | None) -> tuple[str | None, int]:
@@ -199,6 +275,10 @@ class RuntimeCache:
     mcp_sources: set[str] = field(default_factory=set)
     mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    setup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    system_python: str | None = None
+    arch: str | None = None
+    installed: set[str] = field(default_factory=set)
 
     def uv_lock(self, path: str) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -259,7 +339,8 @@ class RuntimeBackend(ABC):
     SUPPORTS_COMPOSE: ClassVar[bool] = False
     """Whether the runtime can run a task's Docker Compose services."""
 
-    scripts_dir: ClassVar[str] = "/tmp/vf-scripts"
+    # Prime mounts /tmp separately, so image-baked scripts must live on the rootfs.
+    scripts_dir: ClassVar[str] = "/var/tmp/vf-scripts"
     """Digest-keyed PEP 723 scripts inside the runtime. Sandboxes own their `/tmp`;
     the host subprocess runtime overrides this with its per-user cache."""
 
@@ -281,7 +362,10 @@ class RuntimeBackend(ABC):
         """Snapshots this box took that never became restorable (a failed or cancelled
         durability wait), so no trace records them; freed after the box is gone."""
         self._setup_claimed = False
+        self._workspace_routes: dict[object, tuple[str, ...]] = {}
+        self._workspace_network_lock = asyncio.Lock()
         self._background: list[RuntimeProcess] = []
+        self._stop_task: asyncio.Task[None] | None = None
         self.stopped = False
         """Whether teardown has begun (set by `stop`). A stopped runtime is dead: a rollout
         refuses to borrow one — the owner tore it down, so any use is a lifetime bug in the
@@ -371,18 +455,22 @@ class RuntimeBackend(ABC):
         and an interrupted teardown leaks the container / paid sandbox. Runs `teardown`
         to completion, then re-raises the cancellation. Framework method — override
         `teardown`, not this."""
-        first = not self.stopped
         self.stopped = True  # before the await: no new borrows once teardown begins
-        started = time.perf_counter()
-        await run_shielded(self.teardown())
-        if first:
-            # A local runtime's id is its working directory; its last part is the name.
-            logger.debug(
-                "Stopped %s runtime %s in %s",
-                self.config.type,
-                (self.info.id or self.name).rsplit("/", 1)[-1],
-                format_time(time.perf_counter() - started),
-            )
+        if self._stop_task is None:
+
+            async def _run_stop() -> None:
+                started = time.perf_counter()
+                await self.teardown()
+                # A local runtime's id is its working directory; its last part is the name.
+                logger.debug(
+                    "Stopped %s runtime %s in %s",
+                    self.config.type,
+                    (self.info.id or self.name).rsplit("/", 1)[-1],
+                    format_time(time.perf_counter() - started),
+                )
+
+            self._stop_task = asyncio.create_task(_run_stop())
+        await run_shielded(self._stop_task)
 
     async def teardown(self) -> None:
         """Free the provisioned resource, off the event loop. Override only for teardown
@@ -427,17 +515,7 @@ class RuntimeBackend(ABC):
         process = await self.exec(
             runtime, ["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv], env
         )
-        try:
-            stdout, stderr, exit_code = await asyncio.gather(
-                _drain(process.stdout), _drain(process.stderr), process.wait()
-            )
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await run_shielded(process.kill())
-            raise
-        return ProgramResult(
-            exit_code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
-        )
+        return await collect_process(process)
 
     async def run_background(
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str
@@ -498,9 +576,84 @@ class RuntimeBackend(ABC):
         """Open egress for trusted setup when reusing a restricted runtime."""
         if not self.network_restricted:
             return
-        if self._setup_claimed:
+        async with self._workspace_network_lock:
+            if self._setup_claimed and not self._workspace_routes:
+                await self.prepare_execution(None)
+            self._setup_claimed = True
+
+    @contextlib.asynccontextmanager
+    async def workspace_network(
+        self, policy: NetworkPolicyConfig, routes: list[str], *, borrowed: bool
+    ):
+        """Reserve evaluator routes while a rollout uses this workspace."""
+        if not routes:
+            raise SandboxError("workspace has no control-plane routes")
+        key = object()
+        previous_policy: NetworkPolicyConfig | None = None
+        try:
+            async with self._workspace_network_lock:
+                if borrowed:
+                    previous_policy = NetworkPolicyConfig(
+                        allow=list(self.config.allow),
+                        block=list(self.config.block),
+                    )
+                self._workspace_routes[key] = tuple(routes)
+                await self._apply_workspace_network(policy)
+            yield
+        finally:
+            async with self._workspace_network_lock:
+                self._workspace_routes.pop(key, None)
+                if borrowed and not self.stopped:
+                    assert previous_policy is not None
+                    try:
+                        await self._apply_workspace_network(previous_policy)
+                    except Exception:
+                        logger.warning(
+                            "Failed to restore borrowed workspace egress",
+                            exc_info=logger.isEnabledFor(logging.DEBUG),
+                        )
+
+    async def _apply_workspace_network(self, policy: NetworkPolicyConfig) -> None:
+        # The caller holds the lock across the provider update. Multiple borrows,
+        # including a nested judge, must retain every live evaluator endpoint.
+        hosts = set()
+        for routes in self._workspace_routes.values():
+            for route in routes:
+                parsed = urlsplit(route)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    raise SandboxError("workspace has an invalid control-plane route")
+                if policy.allow != ["*"] and policy.permits(
+                    parsed.scheme,
+                    parsed.hostname,
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                ):
+                    raise SandboxError(
+                        "task network allowlist includes a framework endpoint"
+                    )
+                if not parsed.hostname.endswith(".sandbox.internal"):
+                    hosts.add(parsed.hostname)
+        block = (
+            list(dict.fromkeys([*policy.block, *sorted(hosts)]))
+            if policy.allow == ["*"]
+            else policy.block
+        )
+        effective = type(self.config).model_validate(
+            {**self.config.model_dump(), "allow": policy.allow, "block": block}
+        )
+        if effective.network_restricted:
+            await self.prepare_execution([], effective)
+        else:
             await self.prepare_execution(None)
-        self._setup_claimed = True
+        # The config describes task requirements; the trace records the applied rules.
+        self.config = self.config.model_copy(
+            update={"allow": policy.allow, "block": policy.block}
+        )
+        self.info.allow, self.info.block = effective.allow, effective.block
+
+    async def lost(self) -> RuntimeLoss | None:
+        """The provider's report that this runtime is gone; None while it runs, and
+        whenever the provider cannot say: an unreachable provider proves nothing."""
+        return None
 
     async def prepare_execution(
         self, routes: list[str] | None, network: NetworkPolicyConfig | None = None
@@ -534,7 +687,3 @@ class RuntimeBackend(ABC):
         down with the sandbox in `stop()`. The reverse of a
         host `Tunnel` (interception.tunnel, which reaches a host port from inside a runtime)."""
         return f"http://127.0.0.1:{port}"
-
-
-async def _drain(stream: AsyncIterator[bytes]) -> bytes:
-    return b"".join([chunk async for chunk in stream])

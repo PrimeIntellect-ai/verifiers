@@ -1,11 +1,14 @@
+import asyncio
 from math import ceil
 from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import stage_text
+from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
@@ -26,12 +29,26 @@ class MiniSWEAgentHarnessConfig(HarnessConfig):
 
 
 class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
+    HARNESS_TARGET = "mini-swe-agent"
     APPENDS_SYSTEM_PROMPT = False
     SUPPORTS_MCP = False
     SUPPORTS_MEMORY_RESTORE = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    def _source(self) -> str:
+        return PROGRAM_SOURCE.replace("{version}", self.config.version).replace(
+            "# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE
+        )
+
+    async def remote_tools(self, runtime: Runtime, data: TaskData):
+        return WorkspaceShellTools(
+            runtime,
+            "mini_swe_agent",
+            timeout=float(ceil(self.config.tool_timeout)),
+        )
 
     async def setup(self, runtime: Runtime) -> None:
-        source = PROGRAM_SOURCE.replace("{version}", self.config.version)
+        source = self._source()
         await runtime.prepare_uv_script(source, self.config.resolved_env)
 
     async def _check_result(
@@ -46,10 +63,9 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         self,
         ctx: ModelContext,
         trace: Trace,
-        runtime: Runtime,
+        env: ExecutionEnv,
         endpoint: str,
         secret: str,
-        mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
         if self.config.disabled_tools:
@@ -57,16 +73,20 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         _, prompt = self.resolve_text_prompt(data)
         if prompt is None:
             raise ValueError("mini-swe-agent requires a task prompt")
-        source = PROGRAM_SOURCE.replace("{version}", self.config.version)
+        source = self._source()
+        program, task_file = await asyncio.gather(
+            env.harness.prepare_uv_script(source, self.config.resolved_env),
+            stage_text(
+                env.harness, trace, "task.txt", prompt, env=self.config.resolved_env
+            ),
+        )
         args = [
             "--model",
             ctx.model,
             "--model-class",
             "litellm",
             "--task-file",
-            await stage_text(
-                runtime, trace, "task.txt", prompt, env=self.config.resolved_env
-            ),
+            task_file,
             "--exit-immediately",
             "--yolo",
             "-c",
@@ -87,10 +107,13 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "-c",
             f"model.model_kwargs.api_key={secret}",
         ]
-        env = {
+        process_env = {
             **self.config.resolved_env,
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
+            "VF_REMOTE_TOOL_URL": env.gate_url,
+            "VF_REMOTE_TOOL_SECRET": secret,
         }
-        program = await runtime.prepare_uv_script(source, self.config.resolved_env)
-        return await runtime.run([*program, *args], env, program=current_program.get())
+        return await env.harness.run(
+            [*program, *args], process_env, program=current_program.get()
+        )

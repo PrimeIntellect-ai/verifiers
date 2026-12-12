@@ -97,6 +97,117 @@ async def test_a_failed_network_pause_still_resumes_every_member(monkeypatch):
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
+async def test_a_failed_network_pause_waits_for_pending_member_and_falls_back_to_vm_resume(
+    monkeypatch,
+):
+    """When a network checkpoint reports FAILED while one member is still PENDING (or
+    its sandbox status briefly lags as RUNNING after FROZEN) and `resume_lan_network`
+    returns 409, `_resume` must wait for the member to settle and resume it directly."""
+
+    class LaggingFailedNetwork(Network):
+        def __init__(self):
+            super().__init__(status="FAILED")
+            self.polls = 0
+            self.status_checks = 0
+            self.running = {"a": True, "b": True}
+
+        async def pause_lan_network(self, network):
+            self.calls.append("pause")
+            return self.checkpoint("PENDING")
+
+        async def get_lan_network_checkpoint(self, network, checkpoint_id):
+            self.polls += 1
+            self.calls.append(f"poll:{self.polls}")
+            # Poll 1 (_wait_network_pause): cp is FAILED, member `a` failed immediately,
+            # member `b` is still PENDING.
+            # Poll 2 (_resume): member `b` still PENDING.
+            # Poll 3 (_resume): member `b` reaches FROZEN while sandbox API still lags as RUNNING.
+            b_state = "PENDING" if self.polls < 3 else "FROZEN"
+            return SimpleNamespace(
+                id=checkpoint_id,
+                status="FAILED",
+                members=[
+                    SimpleNamespace(
+                        sandbox_id="a",
+                        checkpoint_id="s-a",
+                        state="FAILED",
+                        error="platform_interrupted: sandbox stopped running",
+                    ),
+                    SimpleNamespace(
+                        sandbox_id="b",
+                        checkpoint_id="s-b",
+                        state=b_state,
+                        error=None,
+                    ),
+                ],
+            )
+
+        async def get(self, sandbox_id):
+            if sandbox_id == "b":
+                self.status_checks += 1
+                # First status check after FROZEN still lags as RUNNING; second flips to PAUSED.
+                if self.status_checks == 2:
+                    self.running["b"] = False
+            return await super().get(sandbox_id)
+
+        async def resume_lan_network(self, network, checkpoint_id):
+            self.calls.append(f"resume_lan:{checkpoint_id}")
+            raise RuntimeError(
+                "HTTP 409: Network checkpoint cannot be resumed while FAILED"
+            )
+
+        async def resume(self, sandbox_id):
+            self.calls.append(f"resume_vm:{sandbox_id}")
+            self.running[sandbox_id] = True
+
+    client = LaggingFailedNetwork()
+    box, vm = members(monkeypatch, client)
+    with pytest.raises(SandboxError, match="platform_interrupted"):
+        await box.snapshot_network([vm])
+    assert "resume_lan:n1" in client.calls
+    assert "resume_vm:b" in client.calls
+    assert client.running == {"a": True, "b": True}
+
+
+async def test_ensure_running_resumes_paused_sandbox(monkeypatch):
+    class Single(Network):
+        def __init__(self):
+            super().__init__()
+            self.running = {"a": False, "b": True}
+
+        async def resume(self, sandbox_id):
+            self.calls.append(f"resume_vm:{sandbox_id}")
+            self.running[sandbox_id] = True
+
+    client = Single()
+    box, _ = members(monkeypatch, client)
+    await box.ensure_running()
+    assert client.calls == ["resume_vm:a"]
+    assert client.running["a"] is True
+
+
+async def test_network_pause_retries_transient_already_queued_409(monkeypatch):
+    class QueuedOnce(Network):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        async def pause_lan_network(self, network):
+            self.attempts += 1
+            if self.attempts == 1:
+                self.calls.append("pause:409")
+                raise RuntimeError(
+                    "HTTP 409: Failed to network pause sandbox: Checkpoint is already queued as a checkpoint"
+                )
+            return await super().pause_lan_network(network)
+
+    client = QueuedOnce()
+    box, vm = members(monkeypatch, client)
+    snapshots = await box.snapshot_network([vm])
+    assert [s.id for s in snapshots] == ["s-a", "s-b"]
+    assert client.calls[:2] == ["pause:409", "pause"]
+
+
 async def test_a_lost_network_pause_resumes_the_newest_network_checkpoint(
     monkeypatch,
 ):
@@ -221,13 +332,16 @@ async def test_a_cancelled_network_snapshot_still_resumes_and_keeps_its_parts(
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
-def make_rollout(box, vms: dict) -> Rollout:
-    run = Rollout.__new__(Rollout)
-    run.runtime = SimpleNamespace(backend=box)  # type: ignore[assignment]
-    run.deployment = SimpleNamespace(  # type: ignore[assignment]
-        tool_vms=dict.fromkeys(vms), target_backends=vms
-    )
-    return run
+def make_deployment(box, vms: dict):
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = box
+    deployment.harness_backend = "s-harness"
+    deployment.borrowed_runtime = None
+    deployment.tool_vms = dict.fromkeys(vms)
+    deployment.target_backends = vms
+    return deployment
 
 
 async def test_a_rollout_snapshot_names_each_part_by_role():
@@ -238,25 +352,68 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
             return snapshots
 
     named: list = []
-    snapshots = await make_rollout(Box(), {"t": "s-tool"})._snapshot(named.append)
+    snapshots = await make_deployment(Box(), {"t": "s-tool"}).snapshot(named.append)
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
+        "harness": Snapshot(id="s-harness"),
         "tool:t": Snapshot(id="s-tool"),
     }
     assert named == [snapshots]
 
 
-def test_a_checkpoint_from_before_snapshots_loads_as_the_box_alone():
-    checkpoint = Checkpoint.model_validate({"id": "s-box", "snapshot": {"id": "s-box"}})
-    assert checkpoint.snapshots == {"workspace": Snapshot(id="s-box")}
+@pytest.mark.parametrize("fail", [False, True])
+async def test_borrowed_snapshot_waits_for_both_vms_and_tracks_every_upload(fail):
+    resumed, named = [], []
+
+    class VM:
+        def __init__(self, name):
+            self.name, self.stray_snapshots = name, []
+
+        async def snapshot(self, taken):
+            part = Snapshot(id=self.name)
+            self.stray_snapshots.append(part)
+            taken(part)
+            if self.name == "harness":
+                await asyncio.sleep(0)
+            resumed.append(self.name)
+            if fail and self.name == "workspace":
+                raise SandboxError("pause failed")
+            return part
+
+    d = make_deployment(VM("workspace"), {})
+    d.harness_backend = None
+    with pytest.raises(ValueError, match="both workspace and harness"):
+        await d.snapshot()
+    d.borrowed_runtime = object()
+    d.harness_backend = VM("harness")
+    if fail:
+        with pytest.raises(SandboxError, match="pause failed"):
+            await d.snapshot(named.append)
+    else:
+        parts = await d.snapshot(named.append)
+        assert named == [parts]
+    assert resumed == ["workspace", "harness"]
+    assert len(named) == 1 and set(named[0]) == set(resumed)
+    assert d.execution_backend.stray_snapshots == list(named[0].values())
+    assert not d.harness_backend.stray_snapshots
+
+
+def test_checkpoint_snapshots_round_trip_by_role():
+    solo = Checkpoint(id="s-box", snapshots={"workspace": Snapshot(id="s-box")})
     assert (
-        checkpoint.workspace == Snapshot(id="s-box")
-        and checkpoint.tool_snapshots() == {}
+        solo.workspace == Snapshot(id="s-box")
+        and solo.harness is None
+        and solo.tool_snapshots() == {}
     )
     split = Checkpoint(
         id="s-box",
-        snapshots={"workspace": Snapshot(id="s-box"), "tool:t": Snapshot(id="s-tool")},
+        snapshots={
+            "workspace": Snapshot(id="s-box"),
+            "harness": Snapshot(id="s-harness"),
+            "tool:t": Snapshot(id="s-tool"),
+        },
     )
+    assert split.harness == Snapshot(id="s-harness")
     assert split.tool_snapshots() == {"t": Snapshot(id="s-tool")}
     assert Checkpoint.model_validate(split.model_dump()) == split
 
@@ -273,21 +430,29 @@ def test_a_checkpoint_missing_any_snapshot_restores_no_more():
     assert checkpoint.deleted and checkpoint.session is None
 
 
-async def test_a_relay_release_is_retried(monkeypatch):
-    from verifiers.v1.interception import relay as relay_module
+async def test_a_tool_proxy_release_is_retried(monkeypatch):
+    from verifiers.v1.interception import launcher as launcher_module
 
     attempts: list[int] = []
 
     class Runtime:
+        type = "prime"
+
         async def run(self, argv, env):
             attempts.append(1)
             failed = len(attempts) < 3
-            return SimpleNamespace(exit_code=int(failed), stderr="busy", stdout="")
+            return SimpleNamespace(
+                exit_code=int(failed), stderr="busy", stdout="{}" if not failed else ""
+            )
 
     async def sleep(seconds):
         return None
 
-    monkeypatch.setattr(relay_module.asyncio, "sleep", sleep)
-    relay = relay_module.Relay(Runtime(), "t", running={"dir": "/r", "url": ""})
-    await relay.release()
+    monkeypatch.setattr(launcher_module.asyncio, "sleep", sleep)
+    handle = launcher_module.HarnessSessionHandle(
+        Runtime(),  # type: ignore[arg-type]
+        "t",
+        running={"dir": "/r", "url": "", "control_socket": "/r/control.sock"},
+    )
+    await handle.release_tools()
     assert len(attempts) == 3

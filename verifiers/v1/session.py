@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import cached_property
 from itertools import chain
-from typing import Any, TypeVar, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_origin, get_type_hints
 
 from pydantic import TypeAdapter
 
@@ -40,6 +40,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
 from verifiers.v1.errors import HarnessError, RolloutError, TaskError
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
+from verifiers.v1.runtimes.deployment import ExecutionConnection
 from verifiers.v1.trace import InterceptRecord, ModelCall, Trace
 from verifiers.v1.types import (
     AssistantMessage,
@@ -53,7 +54,7 @@ from verifiers.v1.types import (
     UserMessage,
     content_text,
 )
-from verifiers.v1.utils.decorators import invoke
+from verifiers.v1.utils.decorators import discover_decorated, invoke
 from verifiers.v1.utils.logging import (
     LogScope,
     current_scope,
@@ -61,9 +62,13 @@ from verifiers.v1.utils.logging import (
     get_logger,
 )
 
+if TYPE_CHECKING:
+    from verifiers.v1.harness import Harness, RemoteToolHandler
+    from verifiers.v1.task import Task
+
 logger = get_logger(__name__)
 
-MCPProxy = Callable[[str], AbstractAsyncContextManager[str]]
+MCPProxy = Callable[[str, str], AbstractAsyncContextManager[str]]
 ToolResultKey = tuple[int | str, str]
 # These Codex releases give brokered calls an exec-prefixed v4 UUID.
 _CODEX_NESTED_ID = re.compile(
@@ -76,6 +81,10 @@ _LEGACY_RUNNING_PREFIX = "Script running with cell ID "
 StopVerdict = tuple[str, dict[str, Any]]
 PendingRewrite = tuple[int | None, InterceptRecord]
 HookT = TypeVar("HookT", Request, Response, bool)
+
+
+def _hook_name(fn: Callable) -> str:
+    return getattr(fn, "__name__", type(fn).__name__)
 
 
 def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
@@ -92,7 +101,7 @@ def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     if not boundaries and allow_trace and annotations.count(Trace) == 1:
         return Trace
     expected = "Request, Response, or Trace" if allow_trace else "Request or Response"
-    raise TypeError(f"{handler.__name__} must have exactly one {expected} parameter")
+    raise TypeError(f"{_hook_name(handler)} must have exactly one {expected} parameter")
 
 
 async def call_hook(handler: Callable, available: dict[type, object]) -> object:
@@ -156,7 +165,7 @@ def _make_record(
     info: dict[str, Any],
 ) -> PendingRewrite:
     rec = InterceptRecord(
-        handler=handler.__name__,
+        handler=_hook_name(handler),
         node=node,
         tool_call=_tool_call(calls, message),
         info=copy.deepcopy(info),
@@ -371,9 +380,19 @@ class ReplayResponse:
     content_type: str
 
 
+_SETTLE_SECONDS = 5.0
+
 REPLAY_SECONDS = 30
 """A memory checkpoint keeps the replies the server sent this recently: one of them may
 not have reached the box when the snapshot stopped it."""
+
+
+class _FlowGate(asyncio.Event):
+    async def wait(self) -> Literal[True]:
+        # Another checkpoint can start between a wake-up and dispatch.
+        while not self.is_set():
+            await super().wait()
+        return True
 
 
 @dataclass
@@ -419,6 +438,8 @@ class RolloutSession:
     abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     idempotent_requests: dict[str, IdempotentRequest] = field(default_factory=dict)
     """Explicit keys or marked SDK retries mapped to their replay state."""
+    applied_outcome_ids: set[str] = field(default_factory=set, repr=False)
+    """Hook outcomes already applied to the host trace, including retried deliveries."""
     released: bool = False
     """Set when the rollout unregisters the session: the trace is sealed (its conclusion is
     what scored and persisted), so a handler still in flight must not commit turns, record
@@ -431,12 +452,37 @@ class RolloutSession:
         default_factory=dict
     )
     """The pre-execution verdict per proposed call occurrence: None to run it, else the result
-    the policy put in its place — that call must not execute."""
+    to return in place of local execution (a policy replacement or a remote execution result)."""
+    remote_tool_results: set[ToolResultKey] = field(default_factory=set)
+    """Keys in `tool_decisions` whose stored message came from remote execution (`"result"`)
+    rather than a policy replacement (`"deny"`)."""
+    remote_tool_handler: "RemoteToolHandler | None" = None
+    execution_bridge: ExecutionConnection | None = None
+    workspace_auth_provider: Callable[[], Awaitable[dict[str, Any]]] | None = field(
+        default=None, repr=False
+    )
+    """Host callback that mints/refreshes a per-sandbox scoped gateway auth blob for the
+    rollout's workspace VM (`POST /gateway/workspace-auth`)."""
+    workspace_root: str | None = None
+    """Mounted workspace directory inside the Harness VM (Prime FUSE or Docker volume).
+    When set, `/tool` blocks harness-local file tools whose path arguments escape it."""
+    check_volume_paths: Callable[[list[str]], Awaitable[bool]] | None = field(
+        default=None, init=False, repr=False
+    )
+    allowed_tool_roots: tuple[str, ...] = ()
+    """Additional harness-local directories (such as installed `skills` roots) that
+    file-reading tools are permitted to access alongside `workspace_root`."""
+    tool_gate_can_deny: Callable[[ToolCall], bool] | None = None
+    check_tool_call: Callable | None = None
+    # Retries for one call await the same task. Independent calls can run in parallel.
+    _tool_receipts: dict[ToolResultKey, tuple[ToolCall, asyncio.Task[dict]]] = field(
+        default_factory=dict
+    )
     pinned_tool_results: dict[ToolResultKey, ToolMessage] = field(default_factory=dict)
-    """The results the model must see, by conversation prefix and call id: rewrites and results it
-    substituted for blocked calls. The harness keeps its own copy of each in its history and
-    re-sends it forever, so every request has these re-applied before the graph is matched —
-    the trace holds the pinned version, and a differing copy would fork it at that node."""
+    """The results the model must see, by issuing turn (or prefix) and call id: rewrites and
+    results it substituted for blocked calls. The harness keeps its own copy of each in its
+    history and re-sends it forever, so every request has these re-applied before the graph is
+    matched — the trace holds the pinned version, and a differing copy would fork it at that node."""
     gated_tools: set[ToolResultKey] = field(default_factory=set)
     """Calls the harness's gate asked about before executing."""
     codex_version: str | None = None
@@ -472,7 +518,7 @@ class RolloutSession:
         default=None, repr=False
     )
     """Optional live network policy reader (e.g. when a task lifts egress mid-scoring)."""
-    flowing: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    flowing: asyncio.Event = field(default_factory=_FlowGate, repr=False)
     """Cleared while a memory snapshot of the box is taken (`hold`): nothing the box
     asked for is answered or written until it is set again, so the box the snapshot
     stops has seen exactly what the trace held when the hold began."""
@@ -491,6 +537,29 @@ class RolloutSession:
     def __post_init__(self) -> None:
         self.flowing.set()
         self.settled.set()
+
+    def bind_hooks(self, task: "Task", harness: "Harness") -> dict[str, float | None]:
+        """Use identical hook boundaries in the evaluator and the harness VM."""
+        interceptors: dict[type, list[Callable]] = {
+            Request: self.request_interceptors,
+            Response: self.response_interceptors,
+        }
+        stops: dict[type, list[Callable]] = {
+            Request: self.request_stops,
+            Response: self.response_stops,
+            Trace: self.trace_stops,
+        }
+        for fn in discover_decorated(task, "intercept"):
+            interceptors[hook_boundary(fn, allow_trace=False)].append(fn)
+        skip_scoring = {}
+        for fn in task.hooks("stop"):
+            stops[hook_boundary(fn, allow_trace=True)].append(fn)
+            if (skip := getattr(fn, "stop_skip_scoring", False)) is not False:
+                skip_scoring[_hook_name(fn)] = None if skip is True else float(skip)
+        self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
+        self.tool_gate_can_deny = harness.can_gate_tool
+        self.check_tool_call = harness.check_tool_call
+        return skip_scoring
 
     @contextlib.contextmanager
     def waits(self) -> Iterator[None]:
@@ -519,6 +588,24 @@ class RolloutSession:
     def hold(self) -> None:
         """Stop answering the box: replies, tool verdicts and state writes wait."""
         self.flowing.clear()
+
+    async def wait_settled(self) -> bool:
+        """Skip the snapshot if a running tool or worker write would hold up the box."""
+        try:
+            async with asyncio.timeout(_SETTLE_SECONDS):
+                while True:
+                    await self.settled.wait()
+                    if self.execution_bridge is not None:
+                        await self.execution_bridge.drain()
+                    # Another commit may have begun since we were woken.
+                    if self.settled.is_set():
+                        # A disconnected caller can leave a shielded tool
+                        # running. Only finished receipts survive restore.
+                        return all(
+                            task.done() for _, task in self._tool_receipts.values()
+                        )
+        except TimeoutError:
+            return False
 
     def resume(self) -> None:
         self.flowing.set()
@@ -549,6 +636,8 @@ class RolloutSession:
                 )
                 for (prefix, call_id), verdict in self.tool_decisions.items()
             ],
+            "remote_results": sorted(self.remote_tool_results),
+            "outcomes": sorted(self.applied_outcome_ids),
             "gated": sorted(self.gated_tools),
             "codex_threads": list(self.codex_threads.items()),
             "delegated_denials": sorted(self.delegated_denials),
@@ -577,6 +666,16 @@ class RolloutSession:
                 # One that still waits for the box, or that may be on its way.
                 and (not request.sent or now - request.completed_at <= REPLAY_SECONDS)
             },
+            "tool_receipts": [
+                (
+                    leaf,
+                    call_id,
+                    call.model_dump(mode="json"),
+                    task.result(),
+                )
+                for (leaf, call_id), (call, task) in self._tool_receipts.items()
+                if task.done() and not task.cancelled() and task.exception() is None
+            ],
         }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -595,6 +694,10 @@ class RolloutSession:
                 )
                 for prefix, call_id, verdict in data["decisions"]
             }
+        )
+        self.applied_outcome_ids.update(data.get("outcomes", ()))
+        self.remote_tool_results.update(
+            (prefix, call_id) for prefix, call_id in data.get("remote_results", ())
         )
         self.gated_tools.update((prefix, call_id) for prefix, call_id in data["gated"])
         self.codex_threads.update(data.get("codex_threads", []))
@@ -617,6 +720,13 @@ class RolloutSession:
                 binding=(path, digest),
                 response=ReplayResponse(status, body, content_type),
                 completed_at=now,
+            )
+        for leaf, call_id, call_data, decision in data.get("tool_receipts", ()):
+            fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+            fut.set_result(decision)
+            self._tool_receipts[(leaf, call_id)] = (
+                ToolCall.model_validate(call_data),
+                fut,  # type: ignore[arg-type]
             )
 
     @property
@@ -673,14 +783,13 @@ class RolloutSession:
                     else (known_path[position] if position < len(known_path) else None)
                 )
                 for call in message.tool_calls:
-                    alias = (prefix_hash, call.id)
                     if (
                         issuer_node is not None
                         and self.trace.nodes[issuer_node].sampled
                     ):
                         calls[call.id] = (issuer_node, call.id)
                     else:
-                        calls[call.id] = alias
+                        calls[call.id] = (prefix_hash, call.id)
         return keys
 
     @property
@@ -906,7 +1015,7 @@ class RolloutSession:
                 bool,
             )
             if triggered:
-                return stop.__name__, info
+                return _hook_name(stop), info
         return None
 
     async def rewrite_request(
@@ -1195,7 +1304,7 @@ class RolloutSession:
                 response = response.model_copy(
                     update={"message": result.message, "finish_reason": "stop"}
                 )
-                records.append(InterceptRecord(handler=handler.__name__, info=info))
+                records.append(InterceptRecord(handler=_hook_name(handler), info=info))
 
             for stop in self.response_stops:
                 candidate = _hook_copy(response)
@@ -1204,7 +1313,7 @@ class RolloutSession:
                     bool,
                 )
                 if triggered:
-                    return response, records, (stop.__name__, info)
+                    return response, records, (_hook_name(stop), info)
         except RolloutError:
             raise
         except Exception as error:
@@ -1227,12 +1336,14 @@ class RolloutSession:
         harness's gate denies it and the model sees the rewritten result instead. Returns
         the stop verdict that fired, if any."""
         assistant = self.trace.nodes[node].message
-        if not (self.request_interceptors or self.request_stops):
-            return None
         if dialect is not None:
             self.tool_dialects[node] = dialect
-        if not isinstance(assistant, AssistantMessage) or not assistant.tool_calls:
+        if not (
+            self.request_interceptors or self.request_stops or self.remote_tool_handler
+        ) or not (isinstance(assistant, AssistantMessage) and assistant.tool_calls):
             return None
+        if self.remote_tool_handler is not None and not self.gates_tools:
+            raise HarnessError("split tool execution requires a harness tool gate")
         if self.codex_version and dialect == "responses" and codex_thread_id:
             self.codex_threads[node] = codex_thread_id
         known_path = graph.path_node_ids(self.trace, node)
@@ -1253,9 +1364,14 @@ class RolloutSession:
             for call in assistant.tool_calls:
                 self.tool_issuers.setdefault((prefix_hash, call.id), set()).add(node)
         for call in assistant.tool_calls:
+            if self.check_tool_call is not None:
+                self.check_tool_call(
+                    call,
+                    intercepted=bool(self.request_interceptors or self.request_stops),
+                )
             probe = ToolMessage(tool_call_id=call.id, content="", name=call.name)
             request = Request(messages=[*branch, probe], tools=tools or None)
-            key = (node, call.id)
+            key: ToolResultKey = (node, call.id)
             if key in self.tool_decisions:
                 raise HarnessError(
                     f"tool call id {call.id!r} was reused in the same assistant turn"
@@ -1272,17 +1388,24 @@ class RolloutSession:
             if verdict == probe:
                 self.tool_decisions[key] = None
                 continue
-            if not self.gates_tools or (
-                self._legacy_codex_gate
-                and dialect == "responses"
-                and _is_code_mode_wrapper(call)
-                and (
-                    call.name == "wait"
-                    or len(assistant.tool_calls) != 1
-                    or any(
-                        codex_thread_id is None
-                        or self.codex_threads.get(origin) in (None, codex_thread_id)
-                        for origin, _ in self.open_legacy_execs
+            if (
+                not self.gates_tools
+                or (
+                    self.tool_gate_can_deny is not None
+                    and not self.tool_gate_can_deny(call)
+                )
+                or (
+                    self._legacy_codex_gate
+                    and dialect == "responses"
+                    and _is_code_mode_wrapper(call)
+                    and (
+                        call.name == "wait"
+                        or len(assistant.tool_calls) != 1
+                        or any(
+                            codex_thread_id is None
+                            or self.codex_threads.get(origin) in (None, codex_thread_id)
+                            for origin, _ in self.open_legacy_execs
+                        )
                     )
                 )
             ):
@@ -1296,6 +1419,57 @@ class RolloutSession:
                 if _is_code_mode_wrapper(call, "exec"):
                     self.open_legacy_execs[node, call.id] = None
         return None
+
+    @staticmethod
+    def _decision_payload(
+        verdict: ToolMessage | None, *, action: Literal["deny", "result"] = "deny"
+    ) -> dict:
+        if verdict is None:
+            return {"action": "allow"}
+        return {"action": action, "message": verdict.model_dump(exclude_none=True)}
+
+    async def _run_remote_tool(self, call: ToolCall) -> ToolMessage:
+        assert self.remote_tool_handler is not None
+        verdict = await self.remote_tool_handler(call)
+        if verdict.tool_call_id != call.id or verdict.name != call.name:
+            raise HarnessError("remote tool handler returned the wrong call")
+        return ToolMessage.model_validate(
+            bound_tool_message(verdict.model_dump(exclude_none=True))
+        )
+
+    async def _tool_once(
+        self,
+        leaf: int,
+        call: ToolCall,
+        decide: Callable[[int, ToolCall], Awaitable[dict]],
+    ) -> dict:
+        key = (leaf, call.id)
+        receipt = self._tool_receipts.get(key)
+        if receipt is not None:
+            previous, task = receipt
+            if task.done() and (task.cancelled() or task.exception() is not None):
+                self._tool_receipts.pop(key, None)
+                receipt = None
+            elif previous != call:
+                raise HarnessError("tool call id was reused with different arguments")
+        if receipt is None:
+            task = asyncio.create_task(decide(leaf, call))
+            self.adopt(task)
+            self._tool_receipts[key] = (call, task)
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            if task.done() and (task.cancelled() or task.exception() is not None):
+                self._tool_receipts.pop(key, None)
+            raise
+
+    async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
+        verdict = await self._run_remote_tool(call)
+        key: ToolResultKey = (leaf, call.id)
+        self.tool_decisions[key] = verdict
+        self.remote_tool_results.add(key)
+        self.pinned_tool_results[key] = verdict
+        return self._decision_payload(verdict, action="result")
 
     async def decide_tool(
         self,
@@ -1372,66 +1546,139 @@ class RolloutSession:
                 if (name is None or call.name == name)
                 and same_arguments(call, arguments)
             ] or matches
+        handler = self.remote_tool_handler
         if len(matches) == 1:
             leaf, call = matches[0]
-            key = (leaf, call.id)
+            if handler is not None and name is not None and name != call.name:
+                raise HarnessError("split tool gate call differs from the sampled call")
+            key: ToolResultKey = (leaf, call.id)
             self.gated_tools.add(key)
             verdict = self.tool_decisions.get(key)
+            if verdict is None and handler is not None:
+                native_tools = handler.native_tools
+                if native_tools is None or call.name in native_tools:
+                    if key not in self.tool_decisions:
+                        raise HarnessError("split tool gate has no policy decision")
+                    return await self._tool_once(leaf, call, self._execute_sampled_tool)
+            action: Literal["deny", "result"] = (
+                "result" if key in self.remote_tool_results else "deny"
+            )
+            return self._decision_payload(verdict, action=action)
         elif matches or not name or (self.codex_version and name in ("exec", "wait")):
             raise HarnessError(
                 f"tool gate asked about {tool_call_id!r}, which matches "
                 f"{len(matches)} proposed calls"
             )
         else:
+            if handler is not None:
+                raise HarnessError("split tool gate received an unsampled call")
             if self._legacy_codex_gate and self.open_legacy_execs:
                 leaves = self._legacy_nested_candidates(
                     leaves, codex_thread_id if known_codex_thread else None
                 )
-            if len(leaves) != 1:
-                raise HarnessError(
-                    f"Cannot identify the issuing turn for nested tool {tool_call_id!r}: {len(leaves)} candidate turns"
+            # A nested call must identify one issuing turn. Native workers
+            # such as RLM can also initiate calls without a sampled tool.
+            if self.codex_version or not (
+                self.execution_bridge and self.execution_bridge.commands
+            ):
+                if len(leaves) != 1:
+                    raise HarnessError(
+                        f"Cannot identify the issuing turn for nested tool {tool_call_id!r}: {len(leaves)} candidate turns"
+                    )
+                spawn_node, spawn_message = leaves[0]
+                verdict = self._legacy_delegated_denial(
+                    spawn_node, spawn_message, tool_call_id, name
                 )
-            spawn_node, spawn_message = leaves[0]
-            verdict = self._legacy_delegated_denial(
-                spawn_node, spawn_message, tool_call_id, name
+                if verdict is not None:
+                    return self._decision_payload(verdict, action="deny")
+                return await self._decide_native_tool(
+                    spawn_node, tool_call_id, name, arguments
+                )
+            native_leaves = graph.leaves(self.trace)
+            if len(native_leaves) > 1:
+                if len(leaves) == 1:
+                    target_leaf = leaves[0][0]
+                elif self.request_interceptors or self.request_stops:
+                    raise HarnessError(
+                        "native tool gate cannot determine conversation branch "
+                        "across multiple active branches"
+                    )
+                else:
+                    return {"action": "allow"}
+            else:
+                target_leaf = native_leaves[0] if native_leaves else -1
+            return await self._decide_native_tool(
+                target_leaf, tool_call_id, name, arguments
             )
-            if verdict is None:
-                known_path = graph.path_node_ids(self.trace, spawn_node)
-                *branch, assistant = [self.trace.nodes[i].message for i in known_path]
-                assert isinstance(assistant, AssistantMessage)
-                args = (
-                    arguments if isinstance(arguments, str) else json.dumps(arguments)
-                )
-                call = ToolCall(id=tool_call_id, name=name, arguments=args)
-                assistant = assistant.model_copy(
-                    update={"tool_calls": [*(assistant.tool_calls or []), call]}
-                )
-                probe = ToolMessage(tool_call_id=call.id, content="", name=name)
-                request, pending, stopped = await self.rewrite_request(
-                    Request(
-                        messages=[*branch, assistant, probe],
-                        tools=self.trace.nodes[known_path[0]].tools or None,
-                    ),
-                    dialect=self.tool_dialects.get(spawn_node),
-                    known_path=known_path[:-1],
-                    node=spawn_node,
-                )
-                records = [rec for _, rec in pending]
-                self.trace.request_rewrites.extend(records)
-                if stopped is not None:
-                    stop_name, stop_info = stopped
-                    self.trace.stop(stop_name, info=stop_info)
-                    self.trace.notify()
-                    return {"action": "stop", "reason": stop_name}
-                if records:
-                    self.trace.notify()
-                verdict = request.messages[-1]
-                assert isinstance(verdict, ToolMessage)
-                if verdict == probe:
-                    verdict = None
-        if verdict is None:
-            return {"action": "allow"}
-        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
+
+    async def _decide_native_tool(
+        self, leaf: int, tool_call_id: str, name: str, arguments: object
+    ) -> dict:
+        """Judge native commands after their harness has resolved arguments.
+
+        Some environments also issue setup commands before the first model turn.
+        These use the same policy boundary and retry receipts as sampled calls.
+        """
+        args = (
+            arguments
+            if isinstance(arguments, str)
+            else json.dumps(arguments, sort_keys=True)
+        )
+        call = ToolCall(id=tool_call_id, name=name, arguments=args)
+        return await self._tool_once(leaf, call, self._judge_native_tool)
+
+    async def _judge_native_tool(self, leaf: int, call: ToolCall) -> dict:
+        known_path = graph.path_node_ids(self.trace, leaf) if leaf >= 0 else []
+        branch = [self.trace.nodes[i].message for i in known_path]
+        tools = (
+            self.trace.nodes[known_path[0]].tools if known_path else self.trace.tools
+        )
+        if branch and isinstance(branch[-1], AssistantMessage):
+            assistant = branch.pop()
+            known_path = known_path[:-1]
+            assistant = assistant.model_copy(
+                update={
+                    "tool_calls": [
+                        *(
+                            previous
+                            for previous in assistant.tool_calls or []
+                            if previous.id != call.id
+                        ),
+                        call,
+                    ]
+                }
+            )
+        else:
+            assistant = AssistantMessage(content="", tool_calls=[call])
+        probe = ToolMessage(tool_call_id=call.id, content="", name=call.name)
+        request, pending, stopped = await self.rewrite_request(
+            Request(messages=[*branch, assistant, probe], tools=tools or None),
+            dialect=self.tool_dialects.get(leaf),
+            known_path=known_path,
+            node=leaf if leaf >= 0 else None,
+        )
+        records = [rec for _, rec in pending]
+        self.trace.request_rewrites.extend(records)
+        if stopped is not None:
+            stop_name, stop_info = stopped
+            self.trace.stop(stop_name, info=stop_info)
+            self.trace.notify()
+            decision = {"action": "stop", "reason": stop_name}
+        else:
+            if records:
+                self.trace.notify()
+            verdict = request.messages[-1]
+            assert isinstance(verdict, ToolMessage)
+            if verdict == probe:
+                if self.remote_tool_handler is not None:
+                    decision = self._decision_payload(
+                        await self._run_remote_tool(call), action="result"
+                    )
+                else:
+                    decision = self._decision_payload(None)
+            else:
+                decision = self._decision_payload(verdict, action="deny")
+        return decision
 
     @cached_property
     def state_adapter(self) -> TypeAdapter:
@@ -1486,10 +1733,10 @@ class RolloutSession:
                 raise
             except Exception as error:
                 raise TaskError(
-                    f"@stop {stop.__name__} failed: {type(error).__name__}: {error}"
+                    f"@stop {_hook_name(stop)} failed: {type(error).__name__}: {error}"
                 ) from error
             if triggered:
-                self.trace.stop(stop.__name__, info=info)
-                logger.debug("Stopped by @stop %s", stop.__name__)
-                return stop.__name__
+                self.trace.stop(_hook_name(stop), info=info)
+                logger.debug("Stopped by @stop %s", _hook_name(stop))
+                return _hook_name(stop)
         return None
