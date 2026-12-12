@@ -44,7 +44,7 @@ from verifiers.v1.utils.compile import resolve_runtime_config
 from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
 from verifiers.v1.utils.format import format_time
-from verifiers.v1.utils.interrupt import run_interruptible
+from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
 from verifiers.v1.utils.logging import get_logger, setup_logging
 
 logger = get_logger(__name__)
@@ -427,12 +427,13 @@ async def _validate_task(task: Task, config: ValidateConfig) -> ResultRow:
 
 
 async def run_validate(config: ValidateConfig) -> list[dict]:
-    taskset = vf.load_taskset(config.taskset).select(config.select)
-    if not taskset.bounded:
-        raise ValueError(
-            f"{type(taskset).__name__} is infinite - bound the run with -n"
-        )
-    tasks = list(taskset)
+    with preparing_taskset():
+        taskset = vf.load_taskset(config.taskset).select(config.select)
+        if not taskset.bounded:
+            raise ValueError(
+                f"{type(taskset).__name__} is infinite - bound the run with -n"
+            )
+        tasks = list(taskset)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):

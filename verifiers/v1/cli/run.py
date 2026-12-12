@@ -25,7 +25,7 @@ from verifiers.v1.configs.cli.run import RunnerConfig
 from verifiers.v1.episode import Episode
 from verifiers.v1.trace import EvalRunInfo
 from verifiers.v1.utils.concurrency import gather_owned
-from verifiers.v1.utils.interrupt import run_interruptible
+from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
 from verifiers.v1.utils.loaders import load_environment
 from verifiers.v1.utils.logging import get_logger, setup_logging
 from verifiers.v1.utils.trace_store import TRACES_FILE, append_episode
@@ -62,8 +62,9 @@ async def run_episodes(
     """Run `num_rollouts` episodes per selected task and append each to `traces.jsonl`
     as it completes. With `collect=False`, stream-aggregate `(ok, episodes, mean_reward)`
     and drop each finished episode immediately instead of keeping them all in memory."""
-    env = load_environment(config.env)
-    taskset = env.taskset.select(config.select)
+    with preparing_taskset():
+        env = load_environment(config.env)
+        taskset = env.taskset.select(config.select)
     if not taskset.bounded:
         raise ValueError(
             f"{type(taskset).__name__} is infinite - bound the run with -n"
@@ -98,12 +99,14 @@ async def run_episodes(
         slot.traces.clear()
         return None
 
+    def rollouts():
+        with preparing_taskset():
+            for task in taskset:
+                for slot in env.slots(task, config.num_rollouts):
+                    yield run_one(slot)
+
     async with env.serving():
-        results = await gather_owned(
-            run_one(slot)
-            for task in taskset
-            for slot in env.slots(task, config.num_rollouts)
-        )
+        results = await gather_owned(rollouts())
     if collect:
         return [episode for episode in results if episode is not None]
     return ok, episodes, reward_sum / traces if traces else 0.0
