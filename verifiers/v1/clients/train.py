@@ -39,7 +39,7 @@ from verifiers.v1.types import (
     Usage,
     WeightVersionSpan,
 )
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.logging import get_logger, isolated
 
 logger = get_logger(__name__)
@@ -248,19 +248,12 @@ class RendererSlot:
     )
 
     async def run(self, fn: Callable[[], T]) -> T:
-        loop = asyncio.get_running_loop()
-        lock = self._locks.get(loop)
-        if lock is None:
-            for stale in [k for k in list(self._locks) if k.is_closed()]:
-                self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, asyncio.Lock())
-
         def locked() -> T:
             with self._thread_lock:
                 return fn()
 
-        async with lock:
-            # Wait for the worker thread before releasing `lock`: cancelling `to_thread`
+        async with loop_resource(self._locks, asyncio.Lock):
+            # Wait for the worker thread before releasing the lock. Cancelling `to_thread`
             # does not stop the running thread, which is still mutating the tokenizer.
             return await run_shielded(asyncio.to_thread(locked))
 
@@ -301,20 +294,11 @@ class ElasticRendererPool:
         self.renderers = self._renderers.setdefault(self.key, [])
 
     def _pick(self) -> RendererSlot | None:
-        available = [slot for slot in self.renderers if slot.load < self.multiplex]
-        return min(available, key=lambda slot: slot.load) if available else None
+        slot = min(self.renderers, key=lambda slot: slot.load, default=None)
+        return slot if slot is not None and slot.load < self.multiplex else None
 
     def _lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        locks = self._locks.get(loop)
-        if locks is None:
-            for stale in [k for k in list(self._locks) if k.is_closed()]:
-                self._locks.pop(stale, None)
-            locks = self._locks.setdefault(loop, {})
-        lock = locks.get(self.key)
-        if lock is None:
-            lock = locks[self.key] = asyncio.Lock()
-        return lock
+        return loop_lock(self._locks, self.key)
 
     async def _grow_locked(self) -> RendererSlot:
         if (slot := self._pick()) is not None:
