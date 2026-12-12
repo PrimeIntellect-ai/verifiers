@@ -171,10 +171,9 @@ validation imports the backend. The capability flags and `is_local` default to o
 
 ### Checking a runtime
 
-`tests/unit/test_runtimes.py` tests the backend contract and every runtime feature. A
-feature the runtime declares must work, and a feature it does not declare must be
-refused before anything is provisioned. Pass your plugin's config with `--runtime` to
-run the tests against it. Run them before you use the plugin, and after you change it:
+`tests/unit/test_runtimes.py` checks the backend contract and selected features.
+Pass your plugin's config with `--runtime` to exercise the applicable tests.
+Add coverage for any other capabilities your plugin declares.
 
 ```bash
 uv run pytest tests/unit/test_runtimes.py --runtime \

@@ -43,7 +43,7 @@ def extract_program(trace: vf.Trace) -> str:
 
 class CodeGolfData(vf.TaskData):
     expected: str
-    """The exact stdout the program must produce."""
+    """Expected text compared with stdout after stripping outer whitespace."""
 
 
 class CodeGolfTask(vf.Task[CodeGolfData]):

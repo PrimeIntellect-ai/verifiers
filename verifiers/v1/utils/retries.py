@@ -1,13 +1,9 @@
-"""Whole-rollout retries (per-call model/runtime retries are owned by the SDKs, not us).
+"""Retry policy for calls, agent rollouts and whole episodes.
 
-Transient model-call and runtime faults are retried by the harness/runtime SDKs; the
-framework adds targeted retries only where no SDK sits underneath (`retrying()`).
-Two opt-in whole-run retry atoms sit above that: `Agent.run` reruns ITS OWN rollout
-while the trace ends with a retryable error (`--env.<agent>.retries` — a flaky
-grader retries without re-burning the solver), and `run_episode_with_retry` reruns
-the entire episode (`--env.retries`) — the coarse fallback for faults no agent
-owns: the env's own hooks, cross-agent state. Both use ordered retry rules;
-both off by default.
+Individual calls may use `retrying()` or client-specific policies. `Agent.run`
+uses `--env.<agent>.retries` to repeat that agent's rollout. The outer
+`run_episode_with_retry` uses `--env.retries` to repeat the whole episode.
+Both rollout and episode retries use ordered rules and default to off.
 """
 
 from __future__ import annotations

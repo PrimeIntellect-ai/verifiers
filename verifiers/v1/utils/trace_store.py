@@ -77,9 +77,8 @@ async def append_episode(
     *,
     blobs_dir: Path | None = None,
 ) -> None:
-    """Append one finished rollout episode without blocking the event loop. Serialization
-    and per-trace artifact writes run concurrently; the shared lock only serializes the
-    `traces.jsonl` append so whole lines stay intact."""
+    """Prepare episodes concurrently in workers. Each worker serializes its episode
+    and then saves its trace artifacts in order. The lock protects the line append."""
 
     async def persist() -> None:
         line = await asyncio.to_thread(
@@ -88,9 +87,8 @@ async def append_episode(
         async with lock:
             await asyncio.to_thread(_append_line, results_dir, line)
 
-    # Run preparation, lock acquisition, and the append to completion even under
-    # cancellation, so finalized episodes are never lost mid-write (`run_shielded`
-    # re-raises the cancellation).
+    # Wait through caller cancellation while the loop is running. An independent
+    # cancellation of the writer during shutdown can still interrupt persistence.
     await run_shielded(persist())
 
 

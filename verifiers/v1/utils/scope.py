@@ -11,9 +11,7 @@ _process_scope: str | None = None
 
 
 def run_scope() -> str:
-    """``$VF_RUN_ID``, set by every entrypoint (the `vf-*` CLIs and the prime-rl launchers)
-    and inherited by every process they spawn. A process started without one
-    gets a scope of its own, minted once per process."""
+    """Use a nonempty inherited VF_RUN_ID or mint one scope per process."""
     global _process_scope
     run_id = os.environ.get("VF_RUN_ID")
     if run_id:

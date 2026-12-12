@@ -37,8 +37,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _WARNED_SYSTEM_PROMPT: set[str] = set()
-"""Harness ids already warned about folding the system prompt: the warning is per
-config, so it fires once per process, not once per rollout."""
+"""Warn once per harness ID in this process when folding the system prompt."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)

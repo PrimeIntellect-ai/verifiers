@@ -164,9 +164,9 @@ class Env(ABC, Generic[ConfigT]):
         every finished run joins the episode automatically, stamped with its seat's
         standing. An agent-run failure is data on its trace (this hook decides what
         it means); an exception raised here is the episode itself failing.
-        Independent agents are written as such (`asyncio.gather`); how many of them
-        actually run at once is the run's bound, not this hook's
-        (`--env.max-concurrent-agents`, one at a time by default)."""
+        For independent agents, use `asyncio.TaskGroup` to join siblings even
+        when one raises. The concurrency limit is `--env.max-concurrent-agents`
+        (one by default, unlimited when set to `None`)."""
 
     async def finalize(self, task: Task, episode: Episode) -> None:
         """Cross-agent judgement — THE programmable judgement surface: plain
@@ -251,9 +251,9 @@ class Env(ABC, Generic[ConfigT]):
         calls: EpisodeCalls | None = None,
     ) -> Episode:
         """One episode of `task`, minted as the wire atom: `setup()` then `run()`
-        over fresh agents, then `finalize()`. Its agents run one at a time
-        (`--env.max-concurrent-agents`), so one live episode is one live agent run
-        however `run()` fans out.
+        over fresh agents, then `finalize()`. Each episode runs one agent at
+        a time by default. Set `--env.max-concurrent-agents` to raise the
+        limit or use `None` to remove it.
         Traces join the episode as runs complete — a hook raising mid-way yields the
         completed subset, its exception on the episode's `errors`. `on_trace` observes
         each agent-run's trace at mint; `on_discard` its abandonment (a per-agent

@@ -186,11 +186,9 @@ class RubricJudgeConfig(JudgeConfig):
     Batches are graded concurrently and merged. Smaller batches trade more calls for focus/
     robustness. Must be >= 1."""
     structured_output: bool = False
-    """Grade via JSON-schema structured output (`response_format`) when `True`; grade via plain-text
-    output parsed as JSON when `False` (the default). Plain text is far more reliable on endpoints
-    whose structured decoding is flaky (e.g. GLM-5.2 and other non-OpenAI models on some providers
-    return empty completions for structured calls, especially over long transcripts); OpenAI models
-    handle either. Transient HTTP failures are already retried by the OpenAI client."""
+    """Request JSON Schema output via `response_format` when enabled. By default
+    the judge parses JSON from plain text, which also supports endpoints without
+    structured decoding."""
 
 
 class CriterionVerdict(BaseModel):

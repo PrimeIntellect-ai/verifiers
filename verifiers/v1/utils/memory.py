@@ -6,10 +6,8 @@ import ctypes
 # Resolved once on first use: glibc's malloc_trim, or False where it isn't available.
 _malloc_trim: object = None
 
-# A rollout parses large request bodies (base64 images) per turn and frees them, but glibc
-# keeps the freed arenas, so a long-lived worker's resting RSS climbs and never drops. An
-# occasional malloc_trim hands those arenas back to the OS; trimming every Nth rollout (not
-# every one) keeps the per-trim arena walk off the hot path.
+# Large requests can leave free memory in glibc arenas. Trim occasionally
+# after an episode finishes to limit how often we walk those arenas.
 _TRIM_EVERY_ROLLOUTS = 16
 _rollouts_since_trim = 0
 
@@ -30,10 +28,8 @@ def trim_memory() -> None:
 
 
 async def trim_memory_periodically() -> None:
-    """Call `trim_memory` once every `_TRIM_EVERY_ROLLOUTS` invocations. Invoked per finished
-    rollout so a worker's resting RSS is bounded without trimming on every single one. The
-    trim runs in a worker thread — `ctypes` releases the GIL during the call, so the heap walk
-    doesn't block the event loop (and every other in-flight rollout with it)."""
+    """Count finished episodes and periodically call `trim_memory` in a worker
+    thread so the heap walk leaves the event loop responsive."""
     global _rollouts_since_trim
     if _malloc_trim is False:
         return
