@@ -9,6 +9,7 @@ the final codeword; a partial-match metric tracks per-position accuracy. Images 
 the v1 message graph as `mm_kwargs` for training.
 """
 
+import functools
 import random
 import re
 from collections.abc import Iterator
@@ -55,6 +56,11 @@ After each turn, output your accumulated codeword so far. Output ONLY the letter
 MAX_TURNS = 3
 # RNG seed for reproducible color sequences.
 SEED = 42
+
+
+@functools.lru_cache(maxsize=len(COLOR_RGB))
+def _color_url(rgb: tuple[int, int, int]) -> str:
+    return image_data_url(Image.new("RGB", (100, 100), rgb))
 
 
 def turn_text(turn: int, count: int, max_turns: int, total: int) -> str:
@@ -130,11 +136,7 @@ class ColorCodewordEnv(vf.SingleAgentEnv):
                 total = sum(len(colors_per_turn[t]) for t in range(turns + 1))
                 parts = [
                     vf.ImageUrlContentPart(
-                        image_url=vf.ImageUrlSource(
-                            url=image_data_url(
-                                Image.new("RGB", (100, 100), COLOR_RGB[color])
-                            )
-                        )
+                        image_url=vf.ImageUrlSource(url=_color_url(COLOR_RGB[color]))
                     )
                     for color in colors
                 ] + [
@@ -152,10 +154,7 @@ class ColorCodewordTaskset(vf.Taskset[ColorCodewordTask, ColorCodewordConfig]):
         c = self.config
         rng = random.Random(SEED)
         colors = list(COLOR_MAP)
-        color_urls = {
-            color: image_data_url(Image.new("RGB", (100, 100), COLOR_RGB[color]))
-            for color in colors
-        }
+        color_urls = {color: _color_url(COLOR_RGB[color]) for color in colors}
         length = c.images_per_turn * MAX_TURNS
         while True:
             sequence = [rng.choice(colors) for _ in range(length)]

@@ -5,11 +5,6 @@ from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
-from math_verify import parse, verify
-from math_verify.errors import TimeoutException as MathVerifyTimeout
-
-from verifiers.v1.errors import SandboxError
-
 if TYPE_CHECKING:
     from verifiers.v1.runtimes import Runtime
     from verifiers.v1.trace import Trace
@@ -41,6 +36,8 @@ def extract_boxed_answer(text: str, strict: bool = False) -> str:
 async def read_answer_file_or_last_reply(
     runtime: Runtime, path: str, trace: Trace
 ) -> str:
+    from verifiers.v1.errors import SandboxError
+
     try:
         answer = (await runtime.read(path)).decode(errors="replace").strip()
     except (FileNotFoundError, OSError, SandboxError):
@@ -97,6 +94,9 @@ def verify_boxed_math_answer(
     gold = (extract_boxed_answer(answer, strict=True) or answer).strip()
     if not prediction or not gold:
         return 0.0
+
+    from math_verify import parse, verify
+    from math_verify.errors import TimeoutException as MathVerifyTimeout
 
     # math-verify expects both sides as boxed math expressions.
     try:
