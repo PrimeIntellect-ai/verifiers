@@ -141,7 +141,6 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     async def setup(self, runtime: Runtime) -> None:
-        self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
         logger.debug("Ensuring OpenClaw %s is installed", self.config.version)

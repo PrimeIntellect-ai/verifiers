@@ -22,7 +22,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 
@@ -117,11 +117,8 @@ def parse_gpu(gpu: str | None) -> tuple[str | None, int]:
 
 
 # `stop()` frees a runtime's external resource on the normal path (the rollout's `finally`),
-# shielded so a Ctrl-C / SIGTERM task cancellation can't cut it short. A second Ctrl-C
-# raises KeyboardInterrupt out of the event loop itself — no task-level shield survives
-# that — so runtimes are also tracked in `_LIVE` and freed by a *synchronous* `atexit`
-# hook (`cleanup`), sync because the loop is gone at interpreter shutdown. SIGKILL runs
-# none of this.
+# shielded against cancellation. If the loop exits before teardown finishes, a
+# synchronous atexit hook cleans up any runtimes still tracked in `_LIVE`.
 _LIVE: weakref.WeakSet[RuntimeBackend] = weakref.WeakSet()
 _atexit_armed = False
 
@@ -201,25 +198,10 @@ class RuntimeCache:
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def uv_lock(self, path: str) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        locks = self.uv_locks.get(loop)
-        if locks is None:
-            for stale in [k for k in list(self.uv_locks) if k.is_closed()]:
-                self.uv_locks.pop(stale, None)
-            locks = self.uv_locks.setdefault(loop, {})
-        lock = locks.get(path)
-        if lock is None:
-            lock = locks[path] = asyncio.Lock()
-        return lock
+        return loop_lock(self.uv_locks, path)
 
     def uv_bootstrap_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self.uv_bootstrap_locks.get(loop)
-        if lock is None:
-            for stale in [k for k in list(self.uv_bootstrap_locks) if k.is_closed()]:
-                self.uv_bootstrap_locks.pop(stale, None)
-            lock = self.uv_bootstrap_locks.setdefault(loop, asyncio.Lock())
-        return lock
+        return loop_resource(self.uv_bootstrap_locks, asyncio.Lock)
 
 
 class RuntimeBackend(ABC):

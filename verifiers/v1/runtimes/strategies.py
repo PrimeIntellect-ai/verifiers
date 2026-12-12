@@ -221,7 +221,7 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
             )
 
 
-def _deployment_strategy(config, backend, spec, tool_vms=None):
+def _deployment_strategy(backend, spec, tool_vms=None):
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")
