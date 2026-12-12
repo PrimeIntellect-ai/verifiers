@@ -502,7 +502,12 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     if not plan:
         logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
         return rows
-    await gather_owned(_one(position, task, key) for position, task, key in plan)
+    # Bound work waiting for the single writer as well as active checks.
+    await gather_owned(
+        (_one(position, task, key) for position, task, key in plan),
+        max_pending=2 * config.max_concurrent if config.max_concurrent else None,
+        collect=False,
+    )
     rows.sort(key=lambda row: row["task_position"])
     return rows
 

@@ -9,17 +9,46 @@ from verifiers.v1.utils.aio import run_shielded
 T = TypeVar("T")
 
 
-async def gather_owned(coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+async def gather_owned(
+    coros: Iterable[Coroutine[Any, Any, T]],
+    *,
+    max_pending: int | None = None,
+    collect: bool = True,
+) -> list[T]:
     """Gather in order and join all children before propagating a failure.
 
     A plain gather can return as soon as one child fails or finishes cancelling,
     while its siblings still need their runtime or have a pending write.
+    With a limit, pull work only when a slot frees up, including any time
+    spent writing the result. With collect=False, discard each result.
     """
-    tasks: list[asyncio.Task[T]] = []
+    if max_pending is not None and max_pending < 1:
+        raise ValueError("max_pending must be positive")
+    tasks: dict[asyncio.Task[T], int] = {}
+    finished: asyncio.Queue[asyncio.Task[T]] = asyncio.Queue()
+    results: dict[int, T] = {}
+
+    async def reap() -> None:
+        task = await finished.get()
+        index = tasks.pop(task)
+        value = task.result()
+        if collect:
+            results[index] = value
+
     try:
-        for coro in coros:
-            tasks.append(asyncio.create_task(coro))
-        return await asyncio.gather(*tasks)
+        for index, coro in enumerate(coros):
+            task = asyncio.create_task(coro)
+            tasks[task] = index
+            if max_pending is not None:
+                task.add_done_callback(finished.put_nowait)
+                if len(tasks) == max_pending:
+                    await reap()
+        if max_pending is None:
+            values = await asyncio.gather(*tasks)
+            return values if collect else []
+        while tasks:
+            await reap()
+        return [results[i] for i in range(len(results))]
     except BaseException:
         for task in tasks:
             # Gather may have already delivered cancellation. Don't interrupt
