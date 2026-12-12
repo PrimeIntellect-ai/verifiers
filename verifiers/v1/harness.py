@@ -4,6 +4,7 @@ import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from verifiers.v1.clients import ModelContext
@@ -42,6 +43,27 @@ config, so it fires once per process, not once per rollout."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
+
+
+_UPLOAD_BATCH = 64
+
+
+def _read_skill(skill: Path, dest: str) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """Stage the whole folder before the first write, off the event loop."""
+    skill = skill.resolve()
+    if not skill.is_dir():
+        raise ValueError(f"skill {str(skill)!r} is not a folder")
+    target_dir = skill_destination(skill, dest)
+    uploads = []
+    executables = []
+    for file in skill.rglob("*"):
+        if not file.is_file():
+            continue
+        target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
+        uploads.append((target, file.read_bytes()))
+        if os.access(file, os.X_OK):
+            executables.append(target)
+    return uploads, executables
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -139,8 +161,8 @@ class Harness(ABC, Generic[ConfigT]):
         """Install `config.skills` in the program's discovery directory.
         Runtime roots are copied in place; host skill folders are uploaded."""
         for skill in self.config.skills:
-            target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
+                target_dir = skill_destination(skill, dest)
                 result = await runtime.run(
                     [
                         "sh",
@@ -173,28 +195,21 @@ copy_failed=$(
                         f"installing runtime skills from {skill['runtime']!r} failed: {result.stderr}"
                     )
                 continue
-            # Resolve so `.`/`..` entries get their real folder name (and can't
-            # place files outside `dest`).
-            skill = skill.resolve()
-            if not skill.is_dir():
-                raise ValueError(f"skill {str(skill)!r} is not a folder")
-            uploads = []
-            executables = []
-            for file in skill.rglob("*"):
-                if not file.is_file():
-                    continue
-                target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
-                uploads.append((target, file.read_bytes()))
-                if os.access(file, os.X_OK):
-                    executables.append(target)
-            # Finish this source before the next one overwrites matching files.
-            results = await asyncio.gather(
-                *(runtime.write(target, data) for target, data in uploads),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            uploads, executables = await asyncio.to_thread(_read_skill, skill, dest)
+            # Bound outstanding writes (one process per file on Docker). Finish
+            # this source before the next one overwrites matching files.
+            failure = None
+            for start in range(0, len(uploads), _UPLOAD_BATCH):
+                batch = uploads[start : start + _UPLOAD_BATCH]
+                results = await asyncio.gather(
+                    *(runtime.write(target, data) for target, data in batch),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if failure is None and isinstance(result, BaseException):
+                        failure = result
+            if failure is not None:
+                raise failure
             if executables:
                 # `write` moves bytes, not modes; restore the execute bits scripts need.
                 await runtime.run(["chmod", "+x", *executables], {})
