@@ -19,7 +19,7 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
         if self.data.scenario == "boundary":
             await runtime.write("work.txt", b"before\n")
             return
-        await runtime.write("input.txt", b"workspace-only-input")
+        await runtime.write("input.txt", b"workspace-only-input\n")
         if self.data.scenario == "loss":
             # Powers the VM off as soon as the agent touches vf-poweroff. A model may
             # balk at running a poweroff itself, but not at `touch`, and the provider
