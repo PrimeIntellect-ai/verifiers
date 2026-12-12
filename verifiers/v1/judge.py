@@ -130,6 +130,7 @@ def judge_config_cls(cls: type) -> type[JudgeConfig]:
 @dataclass(repr=False)
 class _BatchClient:
     owner: Judge[Any, Any] | None
+    loop: asyncio.AbstractEventLoop | None
     settings: tuple | None = None
     client: AsyncOpenAI | None = None
     active: int = 0
@@ -203,7 +204,7 @@ class Judge(Generic[ParsedT, ConfigT]):
     @asynccontextmanager
     async def _share_client(self) -> AsyncIterator[None]:
         """Share one lazy client among this score's child tasks only."""
-        batch = _BatchClient(self)
+        batch = _BatchClient(self, asyncio.get_running_loop())
         token = _batch.set(batch)
         try:
             yield
@@ -211,17 +212,22 @@ class Judge(Generic[ParsedT, ConfigT]):
             _batch.reset(token)
             # A custom hook can spawn a task that inherits this context and
             # outlives the score. It must acquire a new client after exit.
-            batch.owner = batch.settings = None
+            batch.owner = batch.loop = batch.settings = None
             await batch.close_if_idle()
 
     def _completion_client(self) -> AbstractAsyncContextManager[AsyncOpenAI]:
         batch = _batch.get()
-        if batch is None or batch.owner is not self:
+        # A hook may copy this context to a worker thread. Only the scoring
+        # loop can own the shared transport, even on the first request.
+        if (
+            batch is None
+            or batch.owner is not self
+            or batch.loop is not asyncio.get_running_loop()
+        ):
             return build_async_openai(self.config)
         # Check resolved credentials too. A hook may change the endpoint or
         # environment between batches even when the config object is the same.
         settings = (
-            asyncio.get_running_loop(),
             self.config.base_url,
             resolve_api_key(self.config),
             resolve_headers(self.config),
