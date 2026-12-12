@@ -149,13 +149,16 @@ class DeltaStreamer:
         changes = self._changes
 
         def finished(task: asyncio.Task[None]) -> None:
-            self._flushing = None
             if not task.cancelled() and (error := task.exception()) is not None:
                 logger.warning("Failed to flush trace deltas: %s", clip(str(error)))
             # Coalesce changes during a slow send into one follow-up. A failed
             # send remains dirty but must not cause a retry loop by itself.
             if not self._closed and self._changes != changes:
+                # Keep this task registered until its successor takes over.
+                # An eager task can notify before create_task returns.
                 self._start_flush()
+            else:
+                self._flushing = None
 
         self._flushing = asyncio.create_task(self.flush())
         self._flushing.add_done_callback(finished)
