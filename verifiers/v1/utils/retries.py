@@ -41,8 +41,9 @@ logger = get_logger(__name__)
 
 
 def backoff(attempt: int) -> float:
-    """Exponential backoff with full jitter (same curve as `retrying()`'s)."""
-    return min(0.5 * 2 ** min(attempt, 6), 30.0) * (0.5 + random.random())
+    """Multiply the capped exponential delay (up to 30 s) by a factor in [0.5, 1.5)."""
+    delay = 30.0 if attempt >= 6 else 0.5 * 2**attempt
+    return delay * (0.5 + random.random())
 
 
 def retrying(
