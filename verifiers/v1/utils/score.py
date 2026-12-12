@@ -43,7 +43,7 @@ async def read_answer_file_or_last_reply(
 ) -> str:
     try:
         answer = (await runtime.read(path)).decode(errors="replace").strip()
-    except (FileNotFoundError, OSError, SandboxError):
+    except (OSError, SandboxError):
         answer = ""
     return answer or trace.last_reply
 
@@ -131,7 +131,7 @@ def compare_stdout_results(
     expected_tokens = [token for line in expected_lines for token in line.split()]
     if actual_tokens == expected_tokens:
         return True
-    if len(actual_tokens) != len(expected_tokens) or not actual_tokens:
+    if len(actual_tokens) != len(expected_tokens):
         return False
 
     # Code datasets often allow tiny floating-point drift in stdout.

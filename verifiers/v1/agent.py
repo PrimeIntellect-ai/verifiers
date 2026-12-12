@@ -403,8 +403,6 @@ class Interaction:
                 receipt = {"outcome": "promptRequired", "reason": "noRunningTurn"}
             if wake and receipt.get("outcome") == "promptRequired":
                 receipt = await self._resume_messages(message, message_id)
-            if receipt.get("outcome") == "injected" and message_id is not None:
-                self._steering_receipts[message_id] = (message, dict(receipt))
             return receipt
 
     async def _deliver_steer(self, message: str, message_id: str | None) -> dict:

@@ -235,8 +235,7 @@ class Env(ABC, Generic[ConfigT]):
                 calls=calls,
             )
 
-        agents = Agents(self.config, make)
-        return agents
+        return Agents(self.config, make)
 
     async def run_episode(
         self,

@@ -280,7 +280,7 @@ class EgressProxy:
                         _HEADER_TIMEOUT,
                     )
                     break
-                except (OSError, TimeoutError):
+                except OSError:
                     continue
             if upstream_reader is None or upstream_writer is None:
                 raise ConnectionError(f"could not connect to {host}:{port}")

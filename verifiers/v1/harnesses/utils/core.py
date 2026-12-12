@@ -327,8 +327,7 @@ def run_bash(command: str) -> str:
             # Preserve stdout-then-stderr ordering, including when just one is large.
             head = (stdout.head + stderr.head)[:keep].decode(errors="ignore")
             tail = (stdout.tail + stderr.tail)[-keep:].decode(errors="ignore")
-            text = head + marker + tail
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
+            text = (head + marker + tail).replace("\r\n", "\n").replace("\r", "\n")
         if held_open:
             text += ("\n" if text and not text.endswith("\n") else "") + BACKGROUND_NOTE
         return text

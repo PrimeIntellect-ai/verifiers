@@ -1146,8 +1146,6 @@ class InterceptionServer(Interception):
                     f"model boundary hook failed: {type(error).__name__}: {error}"
                 ),
             )
-        except BaseException:
-            raise
         if stopped is not None:
             # After any snapshot under way: it records the trace from before the stop,
             # and the box it stops has not seen the stop either.
@@ -1187,7 +1185,6 @@ class InterceptionServer(Interception):
         async def sample() -> web.Response:
             session.error = None
             call_response: Response | None = None
-            events: bytes | None = None
             served: web.Response | None = None
             node: int | None = None
             error: Exception | None = None

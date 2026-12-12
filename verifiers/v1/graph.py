@@ -305,7 +305,7 @@ def _canonical_tool_arguments(arguments: str) -> str:
     # Ignore JSON key order and whitespace when hashing equivalent tool calls.
     try:
         return json.dumps(json.loads(arguments), sort_keys=True, separators=(",", ":"))
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         return arguments
 
 

@@ -13,7 +13,6 @@ both `vf-blob://` references and inline `data:image/` URIs.
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import os
 import re
@@ -92,7 +91,7 @@ def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     payload = match.group(2).translate(_ASCII_WHITESPACE)
     try:
         raw = base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return None
     if not raw:
         return None

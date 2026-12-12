@@ -4,7 +4,6 @@ import re
 from collections.abc import Mapping
 
 import httpx
-from pydantic import ValidationError
 from pydantic_core import from_json, to_json
 
 from verifiers.v1.clients.base import build_async_httpx, join_url
@@ -105,7 +104,7 @@ class EvalClient(Client):
         try:
             raw = from_json(resp.content)
             response = dialect.parse_response(dialect.validate_response(raw))
-        except (ValueError, ValidationError) as e:
+        except ValueError as e:
             raise model_error(
                 f"malformed upstream response: {type(e).__name__}: {e}",
                 status_code=502,
