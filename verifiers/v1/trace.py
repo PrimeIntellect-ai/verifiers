@@ -117,7 +117,23 @@ def _item_mask(index: int, info: SerializationInfo) -> tuple[int, Any]:
 
 
 _Item = TypeVar("_Item")
-_INDEX_MASKS = TypeAdapter(list[Annotated[int, PlainSerializer(_item_mask)]])
+_Position = Annotated[int, PlainSerializer(_item_mask)]
+_INDEX_MASKS = TypeAdapter(list[_Position])
+_FIELD_MASKS = TypeAdapter(dict[str, _Position])
+
+
+def record_exclude(model: BaseModel, exclude: dict) -> dict:
+    """Resolve a model-wide wildcard before splitting out its list field."""
+    if "__all__" not in exclude:
+        return exclude
+    cls = type(model)
+    fields = dict.fromkeys(
+        [*cls.model_fields, *cls.model_computed_fields, *(model.model_extra or {})], 0
+    )
+    selected = _FIELD_MASKS.dump_python(fields, exclude=exclude)
+    return {
+        key: (selected[key][1] or {}) if key in selected else True for key in fields
+    }
 
 
 def record_items(
@@ -201,12 +217,14 @@ def trace_record(
     float_decimals: int | None,
     exclude_none: bool,
 ) -> dict:
-    # A common field mask keeps all nodes in order, so one bulk dump is safe.
+    exclude = record_exclude(trace, exclude)
+    # Dump together when all nodes survive and no indexed rule overrides
+    # the array exclusions. The streams are attached in source order below.
     spec = exclude.get("nodes", {})
-    if (
-        spec is not True
-        and spec.keys() <= {"__all__"}
-        and spec.get("__all__") is not True
+    arrays = RECORD_DUMP_EXCLUDE["nodes"]["__all__"]
+    if spec is not True and all(
+        mask is not True and (key == "__all__" or arrays.isdisjoint(mask))
+        for key, mask in spec.items()
     ):
         record = dump(
             mode="json",
@@ -230,6 +248,7 @@ def trace_json_parts(
     float_decimals: int | None,
     exclude_none: bool,
 ) -> list[bytes]:
+    exclude = record_exclude(trace, exclude)
     head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
 
     def encoded_nodes() -> Iterator[list[bytes]]:

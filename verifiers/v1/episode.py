@@ -20,6 +20,7 @@ from verifiers.v1.trace import (
     head_exclude,
     item_adapter,
     merge_exclude,
+    record_exclude,
     record_items,
     splice_json,
     trace_json_parts,
@@ -127,7 +128,7 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         float_decimals: int | None,
         exclude: dict | set | None,
     ) -> tuple[dict, Iterator[_Record]]:
-        spec = merge_exclude(exclude)
+        spec = record_exclude(self, merge_exclude(exclude))
         head = self.model_dump(
             mode="json", exclude=head_exclude(spec, "traces"), exclude_none=True
         )
