@@ -212,11 +212,9 @@ class Runtime:
                     # keep task offline settings on the returned program's processes.
                     # Scripts prepare in parallel once uv is there; until then one at
                     # a time, so only one bootstraps curl/uv.
-                    uv_env = {
-                        "UV_CACHE_DIR": f"{directory}/.uv-cache",
-                        **(env or {}),
-                        "UV_OFFLINE": "false",
-                    }
+                    uv_env = {**(env or {}), "UV_OFFLINE": "false"}
+                    if "UV_CACHE_DIR" not in self.env and "UV_CACHE_DIR" not in uv_env:
+                        uv_env["UV_CACHE_DIR"] = f"{directory}/.uv-cache"
                     if user in cache.uv_ready:
                         result = await self.run(["sh", "-c", command], uv_env)
                     else:
