@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Self
@@ -105,7 +106,7 @@ class DeltaStreamer:
         change came in while it was being sent."""
         self._changes = 0
         self._scheduled: asyncio.Handle | None = None
-        self._flushes: set[asyncio.Task] = set()
+        self._flushing: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -117,30 +118,48 @@ class DeltaStreamer:
         if self._scheduled is not None:
             self._scheduled.cancel()
             self._scheduled = None
-        if exc_type is not None:
-            for task in self._flushes:
-                task.cancel()
-        await asyncio.gather(*self._flushes, return_exceptions=True)
+        if self._flushing is not None:
+            if exc_type is not None:
+                self._flushing.cancel()
+            await asyncio.gather(self._flushing, return_exceptions=True)
         if exc_type is None:
             await self.flush(everything=True)
 
     def watch(self, trace: Trace) -> None:
-        # A plain function, not the bound method: grading deep-copies traces mid-run, and a
-        # bound method would drag this streamer (and its asyncio tasks) into the copy.
-        trace.watch(lambda changed: self._changed(changed))
+        # A plain function survives grading's deep copies. A retained trace
+        # should not keep the streamer and all its sibling traces alive.
+        owner = weakref.ref(self)
+
+        def notify(changed: Trace) -> None:
+            if (streamer := owner()) is not None:
+                streamer._changed(changed)
+
+        trace.watch(notify)
         self._changed(trace)
 
     def _changed(self, trace: Trace) -> None:
+        if self._closed:
+            return
         self._changes += 1
         self._dirty[trace.id] = self._changes
-        if self._scheduled is None and not self._closed:
+        if self._scheduled is None and self._flushing is None:
             self._scheduled = asyncio.get_running_loop().call_soon(self._start_flush)
 
     def _start_flush(self) -> None:
+        changes = self._changes
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._flushing = None
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.warning("Failed to flush trace deltas: %s", clip(str(error)))
+            # Coalesce changes during a slow send into one follow-up. A failed
+            # send remains dirty but must not cause a retry loop by itself.
+            if not self._closed and self._changes != changes:
+                self._start_flush()
+
+        self._flushing = asyncio.create_task(self.flush())
+        self._flushing.add_done_callback(finished)
         self._scheduled = None
-        task = asyncio.create_task(self.flush())
-        self._flushes.add(task)
-        task.add_done_callback(self._flushes.discard)
 
     async def flush(self, everything: bool = False) -> None:
         """Send the deltas of the traces that notified; `everything`: of every trace, for a
