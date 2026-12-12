@@ -344,6 +344,9 @@ class PrimeBackend(RuntimeBackend):
                 await self._wait_durable(self.config.checkpoint)
             attempts = _FORK_ATTEMPTS if memory else 1
             for attempt in range(attempts):
+                # Volume setup can block. Reserve the sandbox start after it
+                # finishes so several ready requests cannot spend stale slots.
+                await self._ensure_volumes()
                 async with (
                     creation_limiter(
                         (self.config.creates_per_min or 0) / 60,
@@ -352,8 +355,6 @@ class PrimeBackend(RuntimeBackend):
                     )
                     or contextlib.nullcontext()
                 ):
-                    await self._ensure_volumes()
-
                     # Shielded through the id capture: a cancel that aborts the POST
                     # mid-flight leaves the platform creating a sandbox this side
                     # never learned the id of — teardown() then cannot delete it
@@ -417,19 +418,19 @@ class PrimeBackend(RuntimeBackend):
         client = backends[0]._client
         try:
             requests = [backend._create_request(scope) for backend in backends]
+            for backend in backends:
+                await backend._ensure_volumes()
             # Reserve one creation slot per VM before the single `create_gang` call
             # so aggregate sandbox creation rate still respects `creates_per_min`
             # (same leaky-bucket pattern as `snapshot_pace(vms=...)`).
             for backend in backends:
-                async with (
-                    creation_limiter(
-                        (backend.config.creates_per_min or 0) / 60,
-                        "prime-sandbox",
-                        scope,
-                    )
-                    or contextlib.nullcontext()
-                ):
-                    await backend._ensure_volumes()
+                limiter = creation_limiter(
+                    (backend.config.creates_per_min or 0) / 60,
+                    "prime-sandbox",
+                    scope,
+                )
+                if limiter is not None:
+                    await limiter.wait()
 
             # Shielded through the id capture: a cancel that aborts the POST
             # mid-flight leaves the platform creating sandboxes this side never
