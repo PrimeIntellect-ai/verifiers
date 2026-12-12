@@ -10,6 +10,7 @@ as native JSON (an `aux_route`), never recorded.
 
 import json
 import re
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -349,8 +350,8 @@ def parse_messages(body: dict[str, Any]) -> Messages:
     elif isinstance(system, str) and system:
         prompt.append(SystemMessage(content=system))
 
-    # Track recent functionCall ids by name so unnamed functionResponse parts match.
-    pending_ids: dict[str, list[str]] = {}
+    # Responses without an id match outstanding calls of the same name in order.
+    pending_ids: dict[str, deque[str]] = defaultdict(deque)
     for content_obj in body.get("contents") or []:
         if not isinstance(content_obj, dict):
             continue
@@ -359,7 +360,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
         if role == "model":
             msg = _fold_model_parts(parts)
             for call in msg.tool_calls or []:
-                pending_ids.setdefault(call.name, []).append(call.id)
+                pending_ids[call.name].append(call.id)
             prompt.append(msg)
             continue
 
@@ -377,7 +378,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
                         if call_id_str in pending_ids[name]:
                             pending_ids[name].remove(call_id_str)
                     else:
-                        call_id = pending_ids[name].pop(0)
+                        call_id = pending_ids[name].popleft()
                 prompt.append(
                     ToolMessage(
                         tool_call_id=str(call_id or ""),

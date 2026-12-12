@@ -43,7 +43,9 @@ def strip_text(message: Message) -> Message:
         return message
     update: dict = {}
     if isinstance(message.content, str):
-        update["content"] = message.content.strip() or None
+        content = message.content.strip() or None
+        if content != message.content:
+            update["content"] = content
     if message.reasoning_content is not None and not message.reasoning_content.strip():
         update["reasoning_content"] = None
     if message.provider_state and any(

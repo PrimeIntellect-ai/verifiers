@@ -217,39 +217,39 @@ def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
     can be longer than the cache's lifetime. Without the replay, the retry would commit a
     second reply under the same parent, and the lost reply would end its own branch.
     """
+    requests = session.idempotent_requests
+    # When the cache fits and nothing has expired, we need no graph walk.
+    if len(requests) <= IDEMPOTENCY_CACHE_MAX_COMPLETED and all(
+        request.response is None
+        or now - (request.completed_at or 0.0) < IDEMPOTENCY_CACHE_TTL_SECONDS
+        for request in requests.values()
+    ):
+        return
     nodes = session.trace.nodes
     parents = {node.parent for node in nodes}
-    completed = [
-        (key, request)
-        for key, request in session.idempotent_requests.items()
-        if request.response is not None
-        and request.inflight is None
-        and (
-            request.node is None
-            # A rewind cut the reply from the trace.
-            or request.node >= len(nodes)
-            or request.node in parents
-        )
-    ]
-    for key, request in completed:
-        completed_at = request.completed_at or 0.0
+    expired = []
+    completed = []
+    for key, request in requests.items():
+        if request.response is None or request.inflight is not None:
+            continue
         if (
-            now - completed_at >= IDEMPOTENCY_CACHE_TTL_SECONDS
-            and session.idempotent_requests.get(key) is request
+            request.node is not None
+            and request.node < len(nodes)
+            and request.node not in parents
         ):
-            session.idempotent_requests.pop(key)
-    completed = [
-        (key, request)
-        for key, request in completed
-        if session.idempotent_requests.get(key) is request
-    ]
+            continue
+        completed_at = request.completed_at or 0.0
+        if now - completed_at >= IDEMPOTENCY_CACHE_TTL_SECONDS:
+            expired.append(key)
+        else:
+            completed.append((key, completed_at))
+    for key in expired:
+        del requests[key]
     excess = len(completed) - IDEMPOTENCY_CACHE_MAX_COMPLETED
     if excess > 0:
-        for key, request in sorted(
-            completed, key=lambda item: item[1].completed_at or 0.0
-        )[:excess]:
-            if session.idempotent_requests.get(key) is request:
-                session.idempotent_requests.pop(key)
+        completed.sort(key=lambda item: item[1])
+        for key, _ in completed[:excess]:
+            del requests[key]
 
 
 async def _collect_stream(
@@ -285,7 +285,6 @@ async def _buffered_stream(
     request: web.Request,
     dialect: Dialect,
     pending: Awaitable[web.Response],
-    trace_id: str,
 ) -> web.StreamResponse:
     """Serve a turn to an SSE client once it is committed, keeping the connection alive
     while it is produced. A result within the grace period is served as is; after it the
@@ -1008,9 +1007,9 @@ class InterceptionServer(Interception):
             idempotent.completed_at = time.monotonic()
             return _replay_response(response)
 
-        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.Response]:
+        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.StreamResponse]:
             if streaming:
-                return _buffered_stream(request, dialect, pending, session.trace.id)
+                return _buffered_stream(request, dialect, pending)
             return pending
 
         if idempotent.inflight is not None:
