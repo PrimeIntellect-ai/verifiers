@@ -198,7 +198,6 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             python_version=WORKER_PYTHON_VERSION,
             prepare_requirements=prepare_requirements,
             precompile=_PRIME_AGENT_PRECOMPILE_MODULES,
-            include_uv=True,
             label="prime-agent",
         )
         connection.register(

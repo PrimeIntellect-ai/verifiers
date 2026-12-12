@@ -341,7 +341,6 @@ async def _handle_tool_request(
     session: RolloutSession,
     body: dict,
     *,
-    workspace_root: str | None = None,
     on_result: Callable[[], None] | None = None,
 ) -> web.Response:
     """Shared `/tool` handler for both host `InterceptionServer` and VM `HarnessSessionServer`."""
@@ -362,14 +361,14 @@ async def _handle_tool_request(
             session.error = error
             await session.flowing.wait()
             return web.json_response({"error": str(error)}, status=400)
-        if verdict.get("action") == "allow" and workspace_root:
+        if verdict.get("action") == "allow" and session.workspace_root:
             from verifiers.v1.harnesses.utils.remote_shell import (
                 validate_workspace_tool_paths,
             )
 
             deny_reason = validate_workspace_tool_paths(
                 body.get("arguments"),
-                workspace_root,
+                session.workspace_root,
                 tool_name=str(body["name"]) if body.get("name") is not None else None,
                 allowed_roots=session.allowed_tool_roots,
             )
@@ -1240,9 +1239,7 @@ class InterceptionServer(Interception):
         if isinstance(parsed, web.Response):
             return parsed
         session, body = parsed
-        return await _handle_tool_request(
-            session, body, workspace_root=session.workspace_root
-        )
+        return await _handle_tool_request(session, body)
 
     async def handle_execution(self, request: web.Request) -> web.Response:
         """Proxy registered workspace process control RPCs with the rollout bearer."""

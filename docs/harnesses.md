@@ -4,7 +4,7 @@ verifiers ships with a range of harnesses out of the box, including Claude Code,
 
 ## Bash harness
 
-The built-in `bash` harness provides shell execution and file-editing tools, task MCP support, multi-turn conversation resume, and tool interception (though not harness skills). On Docker and Prime, its model loop and Bash/edit execution run in separate sandboxes; it can also run on `subprocess` for trusted local work.
+The built-in `bash` harness provides shell execution and file-editing tools, task MCP support, multi-turn conversation resume, and tool interception (though not harness skills). It requires a container runtime such as Prime or Docker.
 
 Context compaction is enabled by default: when the model provider reports a context window size, `bash` automatically summarizes older context once roughly 16,000 tokens remain. You can set a fixed token threshold in your config, or set `compaction = "None"` to disable compaction altogether:
 
@@ -18,7 +18,7 @@ Web search is disabled by default; setting `search = true` enables it and requir
 
 ## Split execution
 
-The harness runs the model loop in its own sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Antigravity use a mounted workspace for native file, search, patch, and media tools. Prime uses FUSE and Docker uses a shared volume. `WorkspaceShellTools` runs shell commands and background jobs in the workspace sandbox.
+On Docker and Prime, every agent runs the model loop in a dedicated harness sandbox and executes task commands in a separate workspace. No deployment flag is required. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Antigravity use a mounted workspace for native file, search, patch, and media tools. Prime uses FUSE and Docker uses a shared volume. `WorkspaceShellTools` runs shell commands and background jobs in the workspace sandbox.
 
 Bash, Stirrup, Mini-SWE-Agent, and Browser Use execute commands in the workspace over `/tool` without a filesystem mount. Bash also routes `edit` through `/tool`. Stirrup checks output files in the workspace over `/execution` and stages skills in both sandboxes. Codex uses its native exec-server in the workspace, RLM its execution worker, and Prime Agent its remote kernel over `/execution`. `null` runs a tool-less model loop.
 

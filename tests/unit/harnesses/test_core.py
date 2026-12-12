@@ -2,6 +2,8 @@
 streamed reasoning fields of the successful attempt into one assistant message."""
 
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -10,6 +12,7 @@ from openai import AsyncOpenAI
 
 from verifiers.v1.harnesses.utils.compaction import Compactor
 from verifiers.v1.harnesses.utils.core import chat, run_chat_loop
+from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM_SOURCE
 
 
 def chunk(text: str, finish_reason: str | None = None) -> dict:
@@ -112,14 +115,25 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     ]
 
 
-@pytest.mark.parametrize(
-    "url,error",
-    [
-        ("", "tool call has no gate"),
-        ("https://gate.test/tool", "allowed local execution"),
-    ],
-)
-async def test_run_chat_loop_refuses_local_edit(tmp_path, url, error):
+def test_chat_requires_a_tool_gate():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            "--base-url=http://host/v1",
+            "--api-key=k",
+            "--model=test",
+        ],
+        input=CHAT_PROGRAM_SOURCE,
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 2 and "--tool-interception-url" in result.stderr
+
+
+async def test_run_chat_loop_refuses_local_edit(tmp_path):
     target = tmp_path / "note.txt"
     target.write_text("before")
     call = SimpleNamespace(
@@ -145,13 +159,11 @@ async def test_run_chat_loop_refuses_local_edit(tmp_path, url, error):
         async def complete(self, messages):
             return completion, messages
 
-    args = SimpleNamespace(tool_interception_url=url, api_key="k", edit=True)
+    args = SimpleNamespace(tool_interception_url="https://gate.test/tool", api_key="k")
     transport = httpx.MockTransport(
         lambda _: httpx.Response(200, json={"action": "allow"})
     )
     async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(RuntimeError, match=error):
-            await run_chat_loop(
-                args, FakeCompactor(), [], {}, {}, client if url else None
-            )
+        with pytest.raises(RuntimeError, match="allowed local execution"):
+            await run_chat_loop(args, FakeCompactor(), [], {}, {}, client)
     assert target.read_text() == "before"

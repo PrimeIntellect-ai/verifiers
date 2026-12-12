@@ -74,7 +74,7 @@ class AgentConfig(BaseConfig):
     """Scoring overrides; unset fields inherit the task’s scoring defaults."""
 
     deployment: DeploymentConfig = DeploymentConfig()
-    """Harness sandbox overrides and trust settings for local Compose tasks."""
+    """Trust settings for local Compose tasks."""
 
     model: str | None = None
     """Model id (None = the run's model, i.e. the policy under evaluation/training)."""

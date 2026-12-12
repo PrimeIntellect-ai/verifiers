@@ -18,12 +18,7 @@ from typing import (
 )
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.deployment import (
-    DOCKER_HARNESS_IMAGE,
-    DOCKER_HARNESS_IMAGE_PREFIX,
-    HARNESS_IMAGE,
-    HARNESS_IMAGE_PREFIX,
-)
+from verifiers.v1.configs.deployment import harness_image
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.errors import (
     COMPACTION_FAILED_EXIT_CODE,
@@ -135,34 +130,20 @@ class Harness(ABC, Generic[ConfigT]):
         """Whether this harness instance needs the workspace filesystem mounted."""
         return bool(self.EXECUTES_CODE and self.NEEDS_WORKSPACE_FS)
 
-    @property
-    def harness_target(self) -> str:
-        """Dockerfile build target for this harness's sandbox image."""
-        return self.HARNESS_TARGET or "base"
-
-    @property
-    def harness_tag(self) -> str:
-        """Image tag corresponding to this harness's default pinned version."""
+    def harness_image(self, runtime_type: str = "prime") -> str:
+        """Prepared sandbox image for the harness's pinned default version."""
+        if not self.HARNESS_TARGET:
+            return harness_image(runtime_type)
         default_cfg = type(self.config).model_construct()
         raw = getattr(default_cfg, "version", getattr(default_cfg, "commit", None))
         if not raw:
-            return "v1"
+            return harness_image(runtime_type, self.HARNESS_TARGET)
         tag = "".join(c if c.isalnum() or c in "._-" else "-" for c in str(raw)).strip(
             ".-"
         )
-        return tag[:24] if len(tag) == 40 else tag
-
-    def harness_image(self, runtime_type: str = "prime") -> str:
-        """Prepared container image for this harness's dedicated sandbox."""
-        prefix = (
-            DOCKER_HARNESS_IMAGE_PREFIX
-            if runtime_type == "docker"
-            else HARNESS_IMAGE_PREFIX
+        return harness_image(
+            runtime_type, self.HARNESS_TARGET, tag[:24] if len(tag) == 40 else tag
         )
-        target = self.harness_target
-        if target == "base":
-            return DOCKER_HARNESS_IMAGE if runtime_type == "docker" else HARNESS_IMAGE
-        return f"{prefix}-{target}:{self.harness_tag}"
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         """`message` as this harness re-sends it on later requests over `dialect` (None

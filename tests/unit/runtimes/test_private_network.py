@@ -17,7 +17,6 @@ from verifiers.v1.runtimes import (
 from verifiers.v1.runtimes.backends import prime
 from verifiers.v1.runtimes.strategies import (
     _ContainerDeployment,
-    _deployment_strategy,
     _DirectDeployment,
     _PrivateNetworkDeployment,
 )
@@ -54,32 +53,23 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         )
 
 
-def test_the_deployment_joins_prime_split_and_tool_vms_over_a_private_network():
-    monkey_prime = PrimeBackend.__new__(PrimeBackend)
+def test_deploy_defaults_to_a_prime_pair_on_one_lan_or_a_docker_pair(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    workspace = PrimeBackend(PrimeConfig())
+    docker = DockerBackend(DockerConfig())
+    assert isinstance(workspace.deploy()._strategy, _PrivateNetworkDeployment)
     assert isinstance(
-        _deployment_strategy(monkey_prime, None, {"atlas": ATLAS}),
+        workspace.deploy(borrowed_runtime=workspace.bind())._strategy, _DirectDeployment
+    )
+    assert isinstance(workspace.deploy(harness=None)._strategy, _DirectDeployment)
+    assert isinstance(
+        workspace.deploy(harness=None, tool_vms={"atlas": ATLAS})._strategy,
         _PrivateNetworkDeployment,
     )
-    # Every owned Prime split rollout (even with no tool VMs) joins a private LAN.
+    assert isinstance(docker.deploy()._strategy, _DirectDeployment)
     assert isinstance(
-        _deployment_strategy(monkey_prime, None, {}, has_harness=True),
-        _PrivateNetworkDeployment,
+        docker.deploy(spec=vf.ComposeSpec("task"))._strategy, _ContainerDeployment
     )
-    # Borrowed Prime workspaces and standalone (no-harness) Prime workspaces stay direct.
-    assert isinstance(
-        _deployment_strategy(monkey_prime, None, {}, has_harness=True, borrowed=True),
-        _DirectDeployment,
-    )
-    assert isinstance(
-        _deployment_strategy(monkey_prime, None, {}),
-        _DirectDeployment,
-    )
-    assert isinstance(
-        _deployment_strategy(DockerBackend, None, {}, has_harness=True),
-        _DirectDeployment,
-    )
-    spec = vf.ComposeSpec("task")
-    assert isinstance(_deployment_strategy(DockerBackend, spec), _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
@@ -116,7 +106,7 @@ def boot(monkeypatch, members, **kwargs):
     async def leased_client():
         yield FakeLanClient(events)
 
-    async def start_gang(cls, backends, **gang_kwargs):
+    async def start_gang(cls, backends):
         for backend in backends:
             events.append(("boot", backend.name, backend.config, backend.lan))
         raise RuntimeError("booted")
@@ -208,9 +198,12 @@ async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_worksp
     async def fetcher():
         return dict(auth)
 
-    backend = ScopedPrimeBackend("sbx-ws", fetcher=fetcher, initial_auth=auth)
+    backend = ScopedPrimeBackend(
+        fetcher=fetcher, initial_auth=auth, workdir="/app", direct_lan=True
+    )
+    await backend.start()
     try:
-        client = backend._ensure_client()
+        client = backend._client
         assert client._direct_lan is not None
         assert not backend.direct_lan_active()
         client._direct_lan._ok.add("sbx-ws")
@@ -221,11 +214,11 @@ async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_worksp
         restored = {**auth, "sandbox_id": "new-ws", "job_id": "new-ws"}
         backend.restore_auth(restored)
         backend.resume()
-        fresh = backend._ensure_client()
+        fresh = backend._client
         assert fresh is not client and not backend.direct_lan_active()
         assert await fresh._auth_cache.get_or_refresh("new-ws") == restored
         backend.resume()
-        assert backend._ensure_client() is fresh
+        assert backend._client is fresh
     finally:
         await backend.teardown()
 
@@ -249,6 +242,7 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
             prepare_execution=prepare_execution,
             host_url=host_url,
             workspace_network=workspace_network,
+            config=PrimeConfig(),
         )
 
     strategy = _PrivateNetworkDeployment()
@@ -256,7 +250,6 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
     deployment = SimpleNamespace(
         harness_backend=backend("harness"),
         execution_backend=main,
-        execution_network=PrimeConfig(),
         borrowed_runtime=None,
         resources=AsyncExitStack(),
         target_backends={"main": main, "forth": backend("forth")},
@@ -395,7 +388,6 @@ async def test_borrowed_workspace_restores_each_rollouts_network(monkeypatch):
 async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
     active = 0
     peak_active = 0
-    started = asyncio.Event()
     all_entered = asyncio.Event()
     expected = 3  # workspace + harness + network delete
 
@@ -403,7 +395,6 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
         nonlocal active, peak_active
         active += 1
         peak_active = max(peak_active, active)
-        started.set()
         if active >= expected:
             all_entered.set()
         try:
@@ -424,8 +415,7 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
     async def leased_client():
         yield ConcurrentLanClient()
 
-    async def start_gang(cls, backends, **gang_kwargs):
-        del cls, gang_kwargs
+    async def start_gang(cls, backends):
         for b in backends:
             b.info.id = f"sbx-{b.name}"
 
@@ -434,55 +424,45 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
     monkeypatch.setattr(PrimeBackend, "start_gang", classmethod(start_gang))
     monkeypatch.setattr(PrimeBackend, "teardown", lambda self: overlap_step())
 
-    workspace = PrimeBackend(PrimeConfig(), name="ws")
-    harness = PrimeBackend(PrimeConfig(), name="ws-harness")
-    async with private_network.private_network(workspace, {}, harness=harness):
-        pass
+    workspace = PrimeBackend(
+        PrimeConfig(image="task", cpu=6, memory=12, labels=["test"], allow=[]),
+        name="ws",
+    )
+    deployment = workspace.deploy(env={"TASK_ONLY": "yes"})
+    try:
+        await deployment.start()
+        harness = deployment.harness_runtime
+        assert harness.info.id != deployment.workspace.info.id
+        assert harness.config.image == "prime/primeintellect/verifiers-harness-base:v1"
+        assert (harness.config.cpu, harness.config.memory) == (2, 4)
+        assert harness.config.labels == ["test"] and harness.config.allow == []
+        assert harness.env == {} and deployment.workspace.env == {"TASK_ONLY": "yes"}
+    finally:
+        await deployment.close()
     assert peak_active == expected
 
 
-async def test_install_archive_binaries_python_fetch_and_parallel_chunk_upload(
-    monkeypatch, tmp_path
-):
-    import gzip
+@pytest.mark.parametrize("mode", ["tar", "gzip", "raw"])
+async def test_worker_archive_install(monkeypatch, tmp_path, mode):
+    """Direct tar downloads and both offline paths work without guest Python."""
     import io
     import shutil
     import tarfile
 
-    from verifiers.v1.harnesses.utils import install as install_mod
-    from verifiers.v1.runtimes import SubprocessBackend, SubprocessConfig
+    from verifiers.v1.harnesses.utils import install
+    from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
 
-    tar_buf = io.BytesIO()
-    payload_bytes = b"A" * 1024 + b"B" * 2048 + b"C" * 777
-    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
-        for rel, content in (
-            ("bin/worker", payload_bytes),
-            ("res/helper", b"#!/bin/sh\necho ok\n"),
-        ):
-            info = tarfile.TarInfo(f"package/vendor/x86_64/{rel}")
+    files = {"bin/worker": b"A" * 1024 + b"B" * 2048, "res/helper": b"echo ok\n"}
+    prefix = "package/vendor/x86_64/"
+    archive = tmp_path / "package.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(prefix + name)
             info.size = len(content)
-            info.mode = 0o755
-            tf.addfile(info, io.BytesIO(content))
-    archive_bytes = tar_buf.getvalue()
+            tar.addfile(info, io.BytesIO(content))
 
-    # 1. In-VM python3 fallback when curl and wget are absent.
-    from aiohttp import web
-
-    app = web.Application()
-    app.router.add_get(
-        "/pkg.tgz",
-        lambda _req: web.Response(body=archive_bytes, content_type="application/gzip"),
-    )
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    url = f"http://127.0.0.1:{port}/pkg.tgz"
-
-    # Build a minimal PATH directory exposing python3 + core POSIX tools, without curl/wget.
-    bin_dir = tmp_path / "no-curl-bin"
-    bin_dir.mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
     for tool in (
         "sh",
         "mkdir",
@@ -492,65 +472,57 @@ async def test_install_archive_binaries_python_fetch_and_parallel_chunk_upload(
         "cat",
         "dirname",
         "gzip",
-        "python3",
+        "tar",
     ):
-        found = shutil.which(tool)
-        if found:
-            (bin_dir / tool).symlink_to(found)
+        if tool == "gzip" and mode == "raw" or tool == "tar" and mode != "tar":
+            continue
+        (tools / tool).symlink_to(shutil.which(tool))
+    if mode == "tar":
+        curl = tools / "curl"
+        curl.write_text('#!/bin/sh\ncat "$ARCHIVE"\n')
+        curl.chmod(0o755)
 
-    backend = SubprocessBackend(SubprocessConfig())
-    await backend.start()
-    try:
-        rt = backend.bind(env={"PATH": str(bin_dir)})
-        target_py = str(tmp_path / "out-py")
-        install_mod._ARCHIVE_CACHE.clear()
-        await install_mod.install_archive_binaries(
-            rt,
-            directory=target_py,
-            url=url,
-            prefix="package/vendor/x86_64/",
-            files=("bin/worker", "res/helper"),
-            check="bin/worker",
-            label="test worker",
-        )
-        assert (tmp_path / "out-py" / "bin" / "worker").read_bytes() == payload_bytes
-        assert (tmp_path / "out-py" / "res" / "helper").exists()
+    downloads = []
 
-        # 2. Parallel chunked host upload fallback when curl, wget, AND python3 are absent.
-        (bin_dir / "python3").unlink()
-        monkeypatch.setattr(install_mod, "_BUNDLE_MIN_CHUNK_BYTES", 8)
-        monkeypatch.setattr(install_mod, "_BUNDLE_UPLOAD_CHUNKS", 4)
-        install_mod._ARCHIVE_CACHE[
-            (url, "package/vendor/x86_64/", ("bin/worker", "res/helper"))
-        ] = {
-            "bin/worker": gzip.compress(payload_bytes, compresslevel=1),
-            "res/helper": gzip.compress(b"#!/bin/sh\necho ok\n", compresslevel=1),
-        }
-        writes: list[str] = []
-        orig_upload = install_mod._upload_file
+    def fetch(url, **kwargs):
+        downloads.append(url)
+        return archive.read_bytes()
 
-        async def recording_upload(runtime, dest, data):
-            writes.append(dest)
-            await orig_upload(runtime, dest, data)
+    monkeypatch.setattr(install, "_download_tar_gz_bytes", fetch)
+    monkeypatch.setattr(install, "_ARCHIVE_DISK_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(install, "_BUNDLE_MIN_CHUNK_BYTES", 8)
+    writes = []
+    upload = install._upload_file
 
-        monkeypatch.setattr(install_mod, "_upload_file", recording_upload)
-        target_chunks = str(tmp_path / "out-chunks")
-        await install_mod.install_archive_binaries(
-            rt,
-            directory=target_chunks,
-            url=url,
-            prefix="package/vendor/x86_64/",
-            files=("bin/worker", "res/helper"),
-            check="bin/worker",
-            label="test worker",
-        )
-        part_writes = [w for w in writes if "/part-" in w]
-        assert len(part_writes) >= 2
-        assert (
-            tmp_path / "out-chunks" / "bin" / "worker"
-        ).read_bytes() == payload_bytes
-        assert not list((tmp_path).rglob("part-*"))
-    finally:
-        install_mod._ARCHIVE_CACHE.clear()
-        await backend.stop()
-        await runner.cleanup()
+    async def record(runtime, path, data):
+        writes.append(path)
+        await upload(runtime, path, data)
+
+    monkeypatch.setattr(install, "_upload_file", record)
+    url = archive.as_uri()
+    async with provision_runtime(
+        SubprocessConfig(), env={"PATH": str(tools), "ARCHIVE": str(archive)}
+    ) as rt:
+        # One executable alone must not make a partial install look complete.
+        partial = tmp_path / "second/bin/worker"
+        partial.parent.mkdir(parents=True)
+        partial.touch(mode=0o755)
+        for target in (tmp_path / "first", tmp_path / "second"):
+            await install.install_archive_binaries(
+                rt,
+                directory=str(target),
+                url=url,
+                prefix=prefix,
+                files=tuple(files),
+                label="test worker",
+            )
+            for name, content in files.items():
+                assert (target / name).read_bytes() == content
+                assert (target / name).stat().st_mode & 0o111
+            install._fetch_archive_files.cache_clear()  # force a disk cache hit
+    if mode == "tar":
+        assert not downloads and not writes
+    else:
+        assert downloads == [url]
+        assert len(writes) > 2 * len(files)
+    assert not list(tmp_path.rglob("part-*"))

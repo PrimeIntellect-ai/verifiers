@@ -107,28 +107,15 @@ class GatewayClient:
 
     Implements Prime Tunnel resilience:
     - Retries connection errors and tunnel-edge 404/502/503/504 responses (missing
-      `x-vf-interception`) for up to `retry_seconds`.
+      `x-vf-interception`) for up to five minutes.
     - Supports live reconfiguration (`configure`) when the host replaces a lost tunnel
       or restores from a memory snapshot, aborting in-flight requests so they retry with
       the same `Idempotency-Key` against the new gateway URL.
     """
 
-    def __init__(
-        self,
-        gateway_url: str,
-        gateway_token: str,
-        *,
-        retry_seconds: float = GATEWAY_RETRY_SECONDS,
-        auth_retry_seconds: float = GATEWAY_AUTH_RETRY_SECONDS,
-        backoff_initial: float = GATEWAY_BACKOFF_INITIAL,
-        backoff_cap: float = GATEWAY_BACKOFF_CAP,
-    ) -> None:
+    def __init__(self, gateway_url: str, gateway_token: str) -> None:
         self.gateway_url = gateway_url.rstrip("/")
         self.gateway_token = gateway_token
-        self.retry_seconds = retry_seconds
-        self.auth_retry_seconds = auth_retry_seconds
-        self.backoff_initial = backoff_initial
-        self.backoff_cap = backoff_cap
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(None, connect=10.0),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
@@ -171,7 +158,7 @@ class GatewayClient:
         caller = asyncio.current_task()
         assert caller is not None
         deadline = auth_deadline = None
-        delay = self.backoff_initial
+        delay = GATEWAY_BACKOFF_INITIAL
         while True:
             reconfig = self._reconfigured
             cancels_before = caller.cancelling()
@@ -189,18 +176,18 @@ class GatewayClient:
                 reason = f"{type(err).__name__}: {err}"
             else:
                 if data is not None:
-                    if status != 401 or self.auth_retry_seconds <= 0:
+                    if status != 401:
                         return status, data
                     # A restored VM may briefly run with the previous gateway token.
                     now = time.monotonic()
                     if auth_deadline is None:
-                        auth_deadline = now + self.auth_retry_seconds
+                        auth_deadline = now + GATEWAY_AUTH_RETRY_SECONDS
                     if not await _wait_for_event(
                         reconfig, min(delay, auth_deadline - now)
                     ):
                         if time.monotonic() >= auth_deadline:
                             return status, data
-                        delay = min(delay * 2, self.backoff_cap)
+                        delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
                         continue
                 reason = f"tunnel edge answered {status}"
             finally:
@@ -209,10 +196,10 @@ class GatewayClient:
             if not reconfig.is_set():
                 now = time.monotonic()
                 if deadline is None:
-                    deadline = now + self.retry_seconds
+                    deadline = now + GATEWAY_RETRY_SECONDS
                 if now >= deadline:
                     raise ConnectionError(
-                        f"host gateway unreachable for {self.retry_seconds:g}s: {reason}"
+                        f"host gateway unreachable for {GATEWAY_RETRY_SECONDS:g}s: {reason}"
                     )
                 logger.warning(
                     "Host gateway %s unreachable (%s); retrying in %.1fs",
@@ -221,10 +208,10 @@ class GatewayClient:
                     delay,
                 )
                 if not await _wait_for_event(reconfig, min(delay, deadline - now)):
-                    delay = min(delay * 2, self.backoff_cap)
+                    delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
                     continue
             deadline = auth_deadline = None
-            delay = self.backoff_initial
+            delay = GATEWAY_BACKOFF_INITIAL
 
     async def _post(
         self,
@@ -303,7 +290,6 @@ class HarnessSessionServer:
         workspace: ScopedPrimeBackend | None = None,
         control_socket_path: str | None = None,
         workspace_fs: WorkspaceFSClient | None = None,
-        fuse_mount: WorkspaceFuseMount | None = None,
     ) -> None:
         self.session = session
         self.box_secret = box_secret
@@ -311,7 +297,7 @@ class HarnessSessionServer:
         self.workspace = workspace
         self.control_socket_path = control_socket_path
         self.workspace_fs = workspace_fs
-        self.fuse_mount = fuse_mount
+        self.fuse_mount: WorkspaceFuseMount | None = None
         self.host = "127.0.0.1"
         self.port = 0
         self.base_url = ""
@@ -701,16 +687,7 @@ class HarnessSessionServer:
         return await _handle_tool_request(
             self.session,
             body,
-            workspace_root=(
-                self.fuse_mount.mountpoint
-                if self.fuse_mount is not None
-                else self.session.workspace_root
-            ),
-            on_result=(
-                self.fuse_mount.invalidate_cache
-                if self.fuse_mount is not None
-                else None
-            ),
+            on_result=self.fuse_mount.invalidate_cache if self.fuse_mount else None,
         )
 
     async def handle_workspace_fs(self, request: web.Request) -> web.Response:
@@ -742,7 +719,7 @@ class HarnessSessionServer:
         except Exception as exc:  # noqa: BLE001
             return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
         finally:
-            if self.fuse_mount is not None and hasattr(self.fuse_mount, "record_op"):
+            if self.fuse_mount is not None:
                 self.fuse_mount.record_op(op, time.perf_counter() - t0)
 
     async def handle_execution(self, request: web.Request) -> web.Response:
@@ -957,7 +934,7 @@ class HarnessSessionServer:
         if session.execution_bridge is not None:
             await session.execution_bridge.detach_streams()
         if self.fuse_mount is not None:
-            await self.fuse_mount.pause()
+            self.fuse_mount.invalidate_cache()
         if self.workspace is not None:
             self.workspace.pause()
         return web.json_response({"settled": True, **self._snapshot_state()})
@@ -977,7 +954,7 @@ class HarnessSessionServer:
                     {"error": f"worker reattach failed: {error}"}, status=503
                 )
         if self.fuse_mount is not None:
-            await self.fuse_mount.resume()
+            self.fuse_mount.invalidate_cache()
         session.resume()
         return web.json_response({"ok": True})
 
@@ -985,7 +962,7 @@ class HarnessSessionServer:
         del request
         session = self.session
         info = dict(session.trace.info)
-        if self.fuse_mount is not None and hasattr(self.fuse_mount, "snapshot_stats"):
+        if self.fuse_mount is not None:
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()
         if self.workspace is not None:
             info["workspace_direct_lan"] = self.workspace.direct_lan_active()
@@ -995,14 +972,6 @@ class HarnessSessionServer:
                 "info": info,
                 "stop_condition": session.trace.stop_condition,
                 "stop_info": session.trace.stop_info,
-                "error": (
-                    {
-                        "type": type(session.error).__name__,
-                        "message": str(session.error),
-                    }
-                    if session.error is not None
-                    else None
-                ),
             }
         )
 
@@ -1035,42 +1004,25 @@ async def _build_daemon_session(
     from verifiers.v1.task import Task, TaskData
     from verifiers.v1.trace import AgentInfo, Trace, TraceTask
 
+    # Missing harness code must fail startup. A stub would silently skip tool gates.
+    harness_cls = _import_symbol(boot["harness_cls"])
+    harness_cfg_cls = _import_symbol(boot["harness_config_cls"])
+    harness = harness_cls(harness_cfg_cls.model_validate(boot["harness_config"]))
+
     ws_info = boot["workspace"]
-    workspace_id = str(ws_info["sandbox_id"])
     ws_backend = ScopedPrimeBackend(
-        workspace_id,
-        workdir=str(ws_info.get("workdir") or "/app"),
-        user=ws_info.get("user"),
+        initial_auth=boot["workspace_auth"],
+        workdir=ws_info["workdir"],
         fetcher=gateway.workspace_auth,
-        initial_auth=boot.get("workspace_auth"),
-        direct_lan=bool(ws_info.get("direct_lan", True)),
+        direct_lan=ws_info["direct_lan"],
     )
     await ws_backend.start()
-    ws_runtime = ws_backend.bind(env=ws_info.get("env") or {})
-    if ws_info.get("user") is not None:
-        ws_runtime = ws_runtime.with_user(ws_info["user"], ws_info.get("home"))
-
+    ws_runtime = ws_backend.bind(env=ws_info["env"]).with_user(
+        ws_info["user"], ws_info["home"]
+    )
     bridge = ExecutionConnection(ws_runtime)
     for name, (argv, env) in boot["workers"].items():
         bridge.register(name, argv, env)
-
-    # Reconstruct Harness directly by class reference (avoids importing unrelated
-    # scoring/loader deps like math_verify inside the harness VM). For custom
-    # harnesses defined inside test files that aren't importable inside the sandbox,
-    # fall back cleanly to a lightweight default harness stub (no remote_tools).
-    harness_cfg_data = boot["harness_config"]
-    harness: Any = None
-    if harness_cls_ref := boot.get("harness_cls"):
-        try:
-            harness_cls = _import_symbol(harness_cls_ref)
-            harness_cfg_cls = _import_symbol(boot["harness_config_cls"])
-            harness = harness_cls(harness_cfg_cls.model_validate(harness_cfg_data))
-        except Exception as exc:  # noqa: BLE001 - custom test harness not packaged
-            logger.debug(
-                "Custom harness %s unavailable in harness VM (%s); using stub",
-                harness_cls_ref,
-                exc,
-            )
 
     # Reconstruct Task + hooks (only when the task defines @intercept or @stop hooks,
     # or custom State; otherwise a plain Task(TaskData) suffices).
@@ -1105,34 +1057,23 @@ async def _build_daemon_session(
         state=state_cls(type(task))(),
         agent=AgentInfo(config=agent_cfg),
     )
-    if harness is not None:
-        trace._replay_view = harness.replay_view
-    if boot.get("state") is not None:
-        trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
+    trace._replay_view = harness.replay_view
+    trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
 
-    remote_tool_handler = (
-        await harness.remote_tools(ws_runtime, task.data)
-        if harness is not None
-        else None
-    )
+    workspace_fs = None
+    if harness.needs_workspace_fs:
+        from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
 
-    mountpoint = str(ws_info.get("workdir") or "/app")
-    want_fuse = bool(boot.get("fuse_workspace")) and mountpoint != "/"
-    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
-
-    workspace_fs = (
-        WorkspaceFSClient(ws_runtime, mountpoint, bridge=bridge) if want_fuse else None
-    )
+        workspace_fs = WorkspaceFSClient(ws_runtime, ws_info["workdir"], bridge=bridge)
     session = RolloutSession(
         route=model_route,
         trace=trace,
         network_policy=network_policy,
         limits=limits,
-        gates_tools=bool(boot.get("harness_supports_tool_interception")),
         codex_version=boot.get("codex_version"),
-        remote_tool_handler=remote_tool_handler,
+        remote_tool_handler=await harness.remote_tools(ws_runtime, task.data),
         execution_bridge=bridge,
-        workspace_root=mountpoint if want_fuse else None,
+        workspace_root=ws_info["workdir"] if workspace_fs else None,
     )
     session.bind_hooks(task, harness)
     return session, ws_backend, workspace_fs
@@ -1164,7 +1105,6 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
             from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
             server.fuse_mount = WorkspaceFuseMount(
-                remote_root=session.workspace_root,
                 mountpoint=session.workspace_root,
                 url=f"{server.base_url}/workspace-fs",
                 secret=server.box_secret,
@@ -1177,11 +1117,7 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
 
         Path(pid_path).write_text(str(os.getpid()))
         ready_tmp = Path(f"{ready_path}.tmp")
-        ready_tmp.write_text(
-            json.dumps(
-                {"port": server.port, "fuse_mounted": server.fuse_mount is not None}
-            )
-        )
+        ready_tmp.write_text(str(server.port))
         ready_tmp.replace(ready_path)
         await server._shutdown_event.wait()
 

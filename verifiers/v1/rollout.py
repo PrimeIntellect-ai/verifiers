@@ -46,7 +46,7 @@ from verifiers.v1.runtimes import (
     backend_cls,
     make_backend,
 )
-from verifiers.v1.runtimes.deployment import HarnessSpec
+from verifiers.v1.runtimes.deployment import ExecutionConnection, HarnessSpec
 from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
@@ -560,7 +560,6 @@ class Rollout:
                         else HarnessSpec(
                             image=self.harness.harness_image,
                             restore=harness_restore,
-                            network=self.runtime_config,
                             needs_workspace_fs=self.harness.needs_workspace_fs,
                         )
                     ),
@@ -717,14 +716,9 @@ class Rollout:
                 else:
                     assert self._session.workspace_auth_provider is not None
                     workspace_auth = await self._session.workspace_auth_provider()
-                    direct_lan = (
-                        getattr(workspace.backend, "lan", None) is not None
-                        and getattr(self._harness_runtime.backend, "lan", None)
-                        is not None
-                    )
-                    # Only co-scheduled LAN pairs can omit public gateway egress.
-                    if not direct_lan or not getattr(
-                        workspace.backend, "_gang_scheduled", False
+                    # Only a harness scheduled with its workspace can skip gateway egress.
+                    if not getattr(
+                        self._harness_runtime.backend, "_gang_scheduled", False
                     ):
                         workspace_gateway = workspace_auth.get("gateway_url")
                     if live:
@@ -743,7 +737,6 @@ class Rollout:
                                 task=self.task,
                                 session=self._session,
                                 workers=bridge.commands,
-                                direct_lan=direct_lan,
                             )
                 self._endpoint = f"{harness_base}/v1"
                 services = (
@@ -1095,7 +1088,7 @@ class Rollout:
                     "workdir (got '/') to mount the workspace filesystem"
                 )
             self._session.workspace_root = workdir
-        bridge = self._session.execution_bridge = self.deployment.connection(workspace)
+        bridge = self._session.execution_bridge = ExecutionConnection(workspace)
         self._components = [("execution", bridge)]
         if isinstance(backend := workspace.backend, PrimeBackend):
             from verifiers.v1.runtimes.backends.scoped_prime import mint_workspace_auth

@@ -16,7 +16,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.base import RuntimeProcess, collect_process
+from verifiers.v1.runtimes.base import collect_process
 from verifiers.v1.types import ToolCall, ToolMessage
 
 _JOB_MAX_BYTES = 100_000
@@ -42,13 +42,6 @@ fi
 """
 
 
-async def _write_chunks(
-    process: RuntimeProcess, data: bytes, *, chunk_size: int = 65536
-) -> None:
-    for offset in range(0, len(data), chunk_size):
-        await process.write(data[offset : offset + chunk_size])
-
-
 def _with_cwd(command: str, cwd: str | None) -> str:
     return f"cd -- {shlex.quote(cwd)} && {command}" if cwd else command
 
@@ -70,7 +63,8 @@ async def run_shell(
     drain = asyncio.create_task(collect_process(process))
     try:
         payload = data + (b"" if data.endswith(b"\n") else b"\n") + b"\nexit $?\n"
-        await _write_chunks(process, payload)
+        for offset in range(0, len(payload), 65536):
+            await process.write(payload[offset : offset + 65536])
         return await drain
     finally:
         if not drain.done():
@@ -333,14 +327,13 @@ class WorkspaceShellTools:
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
-    native_tools: frozenset[str] = frozenset()
+    native_tools: frozenset[str] = field(init=False)
     timeout: float | None = None
-    _cwd: str = ""
+    _cwd: str | None = field(default=None, init=False)
     _jobs: dict[str, _Job] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.native_tools:
-            self.native_tools = shell_tool_names(self.harness)
+        self.native_tools = shell_tool_names(self.harness)
 
     async def aclose(self, *, abandon: bool = False) -> None:
         if not abandon:
@@ -430,7 +423,7 @@ class WorkspaceShellTools:
             timeout = args.timeout / 1000
         else:
             timeout = args.timeout
-        cwd = args.cwd or self._cwd or None
+        cwd = args.cwd or self._cwd
         if args.run_in_background:
             task_id, job = await self._background(args.command, timeout, cwd=cwd)
             if self.harness == "openclaw":
@@ -620,13 +613,13 @@ class WorkspaceShellTools:
 
     async def _exec_directory(self, args: _Directory) -> str:
         if args.cd is None:
-            res = await run_shell(self.runtime, "pwd -P", {}, cwd=self._cwd or None)
+            res = await run_shell(self.runtime, "pwd -P", {}, cwd=self._cwd)
             return res.stdout.strip()
         res = await run_shell(
             self.runtime,
             f"cd -- {shlex.quote(args.cd)} && pwd -P",
             {},
-            cwd=self._cwd or None,
+            cwd=self._cwd,
         )
         if res.exit_code != 0:
             return f"error: {res.stderr.strip() or f'cannot cd to {args.cd}'}"

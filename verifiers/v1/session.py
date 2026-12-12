@@ -525,9 +525,7 @@ class RolloutSession:
         self.flowing.set()
         self.settled.set()
 
-    def bind_hooks(
-        self, task: "Task", harness: "Harness | None"
-    ) -> dict[str, float | None]:
+    def bind_hooks(self, task: "Task", harness: "Harness") -> dict[str, float | None]:
         """Use identical hook boundaries in the evaluator and the harness VM."""
         interceptors: dict[type, list[Callable]] = {
             Request: self.request_interceptors,
@@ -545,10 +543,9 @@ class RolloutSession:
             stops[hook_boundary(fn, allow_trace=True)].append(fn)
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False:
                 skip_scoring[_hook_name(fn)] = None if skip is True else float(skip)
-        if harness is not None:
-            self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
-            self.tool_gate_can_deny = harness.can_gate_tool
-            self.check_tool_call = harness.check_tool_call
+        self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
+        self.tool_gate_can_deny = harness.can_gate_tool
+        self.check_tool_call = harness.check_tool_call
         return skip_scoring
 
     @contextlib.contextmanager

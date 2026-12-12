@@ -218,7 +218,6 @@ class FakeSessionHandle:
             "dir": "/tmp/vf-session/t",
             "url": "http://127.0.0.1:4000",
             "control_socket": "/tmp/vf-session/t/control.sock",
-            "fuse_mounted": False,
         }
         self.rerouted: list[str] = []
 

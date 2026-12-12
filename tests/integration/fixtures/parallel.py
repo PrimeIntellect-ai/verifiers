@@ -49,14 +49,12 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
         results = await asyncio.gather(
             *(
                 launch_chat_program(
-                    CHAT_PROGRAM_SOURCE,
                     self.config,
                     ctx,
                     trace,
-                    env.harness,
+                    env,
                     endpoint,
                     secret,
-                    env.mcp,
                     system_prompt,
                     copy_prompt(i),
                 )

@@ -313,6 +313,7 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
     try:
         toolsets = task.toolsets(task.config)
         deployment = backend.deploy(
+            harness=None,
             spec=task.deployment_spec(),
             tool_vms=tool_vms(toolsets, backend.config, borrowed=False),
             env=task.runtime_env(),

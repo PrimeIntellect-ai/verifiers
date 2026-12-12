@@ -30,7 +30,6 @@ from verifiers.v1.utils.aio import run_concurrently, run_shielded
 _CACHE_ROOT = Path.home() / ".cache" / "verifiers"
 _ARCHIVE_DISK_CACHE = _CACHE_ROOT / "archives"
 _BUNDLE_DISK_CACHE = _CACHE_ROOT / "worker-bundles"
-_ARCHIVE_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, bytes]] = {}
 _UPLOAD_SEMAPHORES: WeakValueDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = WeakValueDictionary()
@@ -58,22 +57,31 @@ _BUNDLE_STDLIB_SKIP = frozenset(
     }
 )
 
-_ATOMIC_PUBLISH = r"""
-chmod -R a+rX "$stage"
-if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then
-    rm -rf "$scratch"
-else
-    if ! mv -n "$stage" "$target" 2>/dev/null && ! { [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; }; then
-        rm -rf "$target"
-        mv "$stage" "$target"
-    fi
-    rm -rf "$scratch"
-fi
+_WORKER_FILES = ("venv/bin/python", "venv/bin/uv")
+_INSTALL_CHECK = r"""
+prefix=
+ready() {
+    root=$1; shift
+    for file do [ -x "$root/${file#"$prefix"}" ] || return 1; done
+}
 """
 
-_BUNDLE_PROBE = r"""
-target=$1; check=$2; extra_check=$3
-if [ -x "$target/$check" ] && { [ -z "$extra_check" ] || [ -x "$target/$extra_check" ]; }; then exit 0; fi
+# Move into the parent so an existing target can never swallow the staging directory.
+_ATOMIC_PUBLISH = r"""
+if ! ready "$target" "$@"; then
+    chmod -R a+rX "$stage"
+    ready "$stage" "$@" || exit 1
+    if [ -e "$target" ]; then mv "$target" "$scratch/stale"; fi
+    mv "$stage" "$(dirname "$target")/" || ready "$target" "$@"
+fi
+rm -rf "$scratch"
+"""
+
+_BUNDLE_PROBE = (
+    _INSTALL_CHECK
+    + r"""
+target=$1; shift
+if ready "$target" "$@"; then exit 0; fi
 os_name=$(uname -s)
 arch=$(uname -m)
 libc=gnu
@@ -87,18 +95,19 @@ if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then mode=
 printf '%s %s %s %s\n' "$mode" "$os_name" "$arch" "$libc"
 exit 42
 """
+)
 
-# Fast-path in-VM fetch using curl+tar, wget+tar, or python3 urllib+tarfile;
-# falls back (exit 42) to parallel chunked host upload on minimal or offline images.
+# Use a direct download when the workspace has tar and a downloader. Otherwise
+# reuse the host's cached archive, including on offline or Python-free images.
 _FETCH_ARCHIVE = (
-    r"""
-target=$1; check=$2; url=$3; prefix=$4; strip=$5; shift 5
-if [ -x "$target/$check" ]; then exit 0; fi
-extra_check=""
+    _INSTALL_CHECK
+    + r"""
+target=$1; url=$2; prefix=$3; strip=$4; shift 4
+if ready "$target" "$@"; then exit 0; fi
 parent=$(dirname "$target")
 mkdir -p "$parent"
 scratch="$parent/.vf-fetch-$$"
-stage="$scratch/$(basename "$target")"
+stage="$scratch/out/${target##*/}"
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$stage"
 fetched=0
@@ -110,51 +119,25 @@ if command -v tar >/dev/null 2>&1; then
     fi
 fi
 if [ "$fetched" -ne 1 ]; then
-    py=$(command -v python3 || command -v python || true)
-    if [ -n "$py" ]; then
-        "$py" -I -c '
-import os, sys, tarfile, urllib.request
-url, prefix, stage = sys.argv[1], sys.argv[2], sys.argv[3]
-wanted = set(sys.argv[4:])
-req = urllib.request.Request(url, headers={"User-Agent": "verifiers"})
-with urllib.request.urlopen(req, timeout=60) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tf:
-    found = set()
-    for m in tf:
-        if m.name in wanted and m.name.startswith(prefix):
-            rel = m.name[len(prefix):]
-            dest = os.path.join(stage, rel)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            src = tf.extractfile(m)
-            if src is None:
-                sys.exit(1)
-            with open(dest, "wb") as f:
-                while chunk := src.read(1048576):
-                    f.write(chunk)
-            found.add(m.name)
-    if found != wanted:
-        sys.exit(1)
-' "$url" "$prefix" "$stage" "$@" 2>/dev/null && fetched=1
-    fi
-fi
-if [ "$fetched" -ne 1 ]; then
     if command -v gzip >/dev/null 2>&1; then echo gzip; else echo raw; fi
     exit 42
 fi
-for entry do chmod 755 "$stage/${entry#"$prefix"}"; done
+for entry do chmod 755 "$stage/${entry#"$prefix"}" || exit 1; done
 """
     + _ATOMIC_PUBLISH
 )
 
 _PUBLISH_UPLOAD = (
-    r"""
-scratch=$1; target=$2; check=$3; extra_check=$4; mode=$5; shift 5
-stage="$scratch/result"
+    _INSTALL_CHECK
+    + r"""
+scratch=$1; target=$2; mode=$3; shift 3
+stage="$scratch/out/${target##*/}"
 mkdir -p "$stage"
 case "$mode" in
 tar)
     cat "$scratch"/part-* | tar -xz -C "$stage" ;;
 python)
-    boot_py="$scratch/boot/bin/python$1"
+    boot_py="$scratch/boot/bin/python"
     chmod 755 "$boot_py"
     cat "$scratch"/part-* | "$boot_py" -S -c '
 import sys, tarfile
@@ -218,10 +201,8 @@ async def _stage_install(
     runtime: Runtime,
     target: PurePosixPath,
     label: str,
-    check: str,
-    extra_check: str,
     mode: str,
-    *args: str,
+    *files: str,
 ) -> AsyncIterator[PurePosixPath]:
     """Publish only after all uploads finish. On failure, reap the staging tree."""
     scratch = target.parent / f".vf-install-{uuid.uuid4().hex}"
@@ -235,10 +216,8 @@ async def _stage_install(
                 "vf-install",
                 str(scratch),
                 str(target),
-                check,
-                extra_check,
                 mode,
-                *args,
+                *files,
             ],
             {},
         )
@@ -351,70 +330,45 @@ def _download_tar_gz_bytes(
     return data
 
 
-async def _fetch_archive_files(
-    url: str,
-    *,
-    prefix: str,
-    files: tuple[str, ...],
-    label: str,
+@lru_cache(maxsize=2)
+def _fetch_archive_files(
+    url: str, prefix: str, files: tuple[str, ...], label: str
 ) -> dict[str, bytes]:
-    """Download and extract gzipped archive members on the host, cached in memory and on disk."""
-    cache_key = (url, prefix, files)
-    if cache_key in _ARCHIVE_CACHE:
-        return _ARCHIVE_CACHE[cache_key]
-    digest = hashlib.sha256(f"{url}\0{prefix}\0{'|'.join(files)}".encode()).hexdigest()[
-        :24
-    ]
-    async with _loop_lock(f"archive:{digest}"):
-        if cache_key in _ARCHIVE_CACHE:
-            return _ARCHIVE_CACHE[cache_key]
-        cache_dir = _ARCHIVE_DISK_CACHE / digest
+    """Share the compressed executables across rollouts, keeping two architectures hot."""
+    digest = hashlib.sha256(f"{url}\0{prefix}\0{'|'.join(files)}".encode()).hexdigest()
+    cache_dir = _ARCHIVE_DISK_CACHE / digest[:24]
+    if (cache_dir / ".ready").is_file():
+        with contextlib.suppress(OSError):
+            return {rel: (cache_dir / f"{rel}.gz").read_bytes() for rel in files}
 
-        def load_or_extract() -> dict[str, bytes]:
-            if (cache_dir / ".ready").is_file():
-                loaded = {
-                    rel: (cache_dir / f"{rel}.gz").read_bytes()
-                    for rel in files
-                    if (cache_dir / f"{rel}.gz").is_file()
-                }
-                if len(loaded) == len(files):
-                    return loaded
-            raw = _download_tar_gz_bytes(url, label=label)
-            wanted = set(files)
-            extracted: dict[str, bytes] = {}
-            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
-                for member in archive:
-                    rel = member.name.removeprefix(prefix)
-                    if not member.name.startswith(prefix) or rel not in wanted:
-                        continue
-                    source = archive.extractfile(member)
-                    if source is None:
-                        raise HarnessError(
-                            f"{label}: missing content for {member.name}"
-                        )
-                    extracted[rel] = gzip.compress(source.read(), compresslevel=1)
-            if missing := wanted - set(extracted):
-                raise HarnessError(
-                    f"{label}: archive missing expected files {sorted(missing)}"
-                )
-            with contextlib.suppress(OSError):
-                cache_dir.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(
-                    prefix=".tmp-", dir=str(cache_dir.parent)
-                ) as tmp_str:
-                    tmp = Path(tmp_str)
-                    for rel, data in extracted.items():
-                        out = tmp / f"{rel}.gz"
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        out.write_bytes(data)
-                    (tmp / ".ready").write_bytes(b"")
-                    if not cache_dir.exists():
-                        tmp.rename(cache_dir)
-            return extracted
-
-        extracted = await asyncio.to_thread(load_or_extract)
-        _ARCHIVE_CACHE[cache_key] = extracted
-        return extracted
+    raw = _download_tar_gz_bytes(url, label=label)
+    wanted = {prefix + rel: rel for rel in files}
+    extracted = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r|gz") as archive:
+        for member in archive:
+            if member.name not in wanted or not member.isfile():
+                continue
+            source = archive.extractfile(member)
+            assert source is not None
+            extracted[wanted.pop(member.name)] = gzip.compress(
+                source.read(), compresslevel=1
+            )
+            if not wanted:
+                break
+    if wanted:
+        raise HarnessError(
+            f"{label}: archive missing expected files {sorted(wanted.values())}"
+        )
+    with contextlib.suppress(OSError):
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_dir.parent) as tmp:
+            for rel, data in extracted.items():
+                path = Path(tmp) / f"{rel}.gz"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            (Path(tmp) / ".ready").touch()
+            Path(tmp).rename(cache_dir)
+    return extracted
 
 
 async def install_archive_binaries(
@@ -424,7 +378,6 @@ async def install_archive_binaries(
     url: str,
     prefix: str,
     files: Sequence[str],
-    check: str,
     label: str,
 ) -> None:
     """Install executable files from a remote `.tar.gz` into `directory`."""
@@ -440,11 +393,10 @@ async def install_archive_binaries(
         fetch = await runtime.run(
             [
                 "sh",
-                "-c",
+                "-ec",
                 _FETCH_ARCHIVE,
                 "vf-archive",
                 str(target),
-                check,
                 url,
                 prefix,
                 str(strip),
@@ -461,12 +413,11 @@ async def install_archive_binaries(
                 f"{label} install failed: {(fetch.stderr or fetch.stdout).strip()[-500:]}"
             )
 
-        extracted = await _fetch_archive_files(
-            url, prefix=prefix, files=wanted, label=label
-        )
-        async with _stage_install(
-            runtime, target, label, check, "", mode, *extracted
-        ) as scratch:
+        async with _loop_lock(url):
+            extracted = await asyncio.to_thread(
+                _fetch_archive_files, url, prefix, wanted, label
+            )
+        async with _stage_install(runtime, target, label, mode, *extracted) as scratch:
 
             async def upload(rel: str, data: bytes) -> None:
                 size = _chunk_size(len(data))
@@ -492,7 +443,6 @@ class _BuiltPythonBundle:
     archive_path: Path
     boot_python_path: Path
     boot_stdlib_zip_path: Path
-    python_version: str
 
 
 # Bundle paths contain a digest of the inputs. Share immutable chunks across
@@ -505,8 +455,13 @@ def _split_archive_chunks(path: Path) -> tuple[bytes, ...]:
 
 
 @lru_cache(maxsize=8)
-def _boot_files(built: _BuiltPythonBundle) -> tuple[bytes, bytes]:
-    return built.boot_python_path.read_bytes(), built.boot_stdlib_zip_path.read_bytes()
+def _boot_files(built: _BuiltPythonBundle) -> dict[str, bytes]:
+    """Minimal images extract the bundle with its own Python and zipped stdlib."""
+    stdlib = built.boot_stdlib_zip_path
+    return {
+        "boot/bin/python": built.boot_python_path.read_bytes(),
+        f"boot/lib/{stdlib.name}": stdlib.read_bytes(),
+    }
 
 
 def _run_host_uv(args: Sequence[str], *, env: dict[str, str], label: str) -> None:
@@ -526,36 +481,28 @@ def _run_host_uv(args: Sequence[str], *, env: dict[str, str], label: str) -> Non
 def _rewrite_target_scripts(site: Path, venv_bin: Path, python_version: str) -> None:
     """Move `--target` console scripts into `venv/bin` with a relocatable shebang."""
     target_bin = site / "bin"
-    if not target_bin.is_dir():
-        return
     shebang = (
         "#!/bin/sh\n"
         f'\'\'\'exec\' "$(dirname -- "$0")/python{python_version}" "$0" "$@"\n'
         "' '''\n"
     )
     for script in sorted(target_bin.iterdir()):
-        if not script.is_file():
+        if not script.is_file() or script.name == "uvx":
             continue
         dest = venv_bin / script.name
-        raw = script.read_bytes()
-        if raw.startswith(b"#!"):
-            lines = raw.decode("utf-8", errors="surrogateescape").splitlines(
-                keepends=True
-            )
-            body_start = (
-                3
-                if (
-                    len(lines) >= 3
-                    and lines[0].startswith("#!/bin/sh")
-                    and lines[1].startswith("'''exec'")
-                    and lines[2].startswith("' '''")
-                )
-                else 1
-            )
-            raw = (shebang + "".join(lines[body_start:])).encode(
-                "utf-8", errors="surrogateescape"
-            )
-        dest.write_bytes(raw)
+        # Move native binaries without reading the whole executable into memory.
+        with script.open("rb") as f:
+            if f.read(2) != b"#!":
+                script.replace(dest)
+            else:
+                interpreter = f.readline()
+                body = f.read()
+                # uv can wrap long interpreter paths in a three-line shell script.
+                if interpreter.startswith(b"/bin/sh") and body.startswith(b"'''exec'"):
+                    lines = body.split(b"\n", 2)
+                    if len(lines) == 3 and lines[1].startswith(b"' '''"):
+                        body = lines[2]
+                dest.write_bytes(shebang.encode() + body)
         dest.chmod(0o755)
     shutil.rmtree(target_bin)
 
@@ -665,8 +612,7 @@ def _build_python_worker_bundle_sync(
     python_version: str,
     platform: _WorkerPlatform,
     prepare_requirements: Callable[[Path], Sequence[str]],
-    precompile: Sequence[str] = (),
-    include_uv: bool = False,
+    precompile: Sequence[str],
     label: str,
 ) -> _BuiltPythonBundle:
     archive_path = cache_dir / "bundle.tar.gz"
@@ -674,9 +620,7 @@ def _build_python_worker_bundle_sync(
     zip_name = f"python{python_version.replace('.', '')}.zip"
     boot_stdlib_zip_path = cache_dir / zip_name
     ready_path = cache_dir / ".ready"
-    built = _BuiltPythonBundle(
-        archive_path, boot_python_path, boot_stdlib_zip_path, python_version
-    )
+    built = _BuiltPythonBundle(archive_path, boot_python_path, boot_stdlib_zip_path)
     if (
         ready_path.is_file()
         and archive_path.is_file()
@@ -738,51 +682,30 @@ def _build_python_worker_bundle_sync(
         (venv_bin / "python3").symlink_to("python")
         (venv_bin / f"python{python_version}").symlink_to("python")
 
-        if requirements := list(prepare_requirements(stage_sources)):
-            _run_host_uv(
-                [
-                    "pip",
-                    "install",
-                    "--target",
-                    str(site),
-                    "--python-platform",
-                    platform.uv_pip_platform,
-                    "--python-version",
-                    python_version,
-                    *requirements,
-                ],
-                env=uv_env,
-                label=label,
+        # Both kernels use uv. Resolve its target wheel with the kernel packages,
+        # so even a workspace without Python can run the complete bundle.
+        _run_host_uv(
+            [
+                "pip",
+                "install",
+                "--target",
+                str(site),
+                "--python-platform",
+                platform.uv_pip_platform,
+                "--python-version",
+                python_version,
+                "uv",
+                *prepare_requirements(stage_sources),
+            ],
+            env=uv_env,
+            label=label,
+        )
+        _rewrite_target_scripts(site, venv_bin, python_version)
+        if not (venv_bin / "uv").is_file():
+            raise HarnessError(
+                f"{label}: uv wheel did not provide bin/uv for {platform.key}"
             )
-            _rewrite_target_scripts(site, venv_bin, python_version)
-            _strip_site_packages(site)
-
-        if include_uv:
-            uv_stage = tmp / "uv-stage"
-            uv_stage.mkdir()
-            _run_host_uv(
-                [
-                    "pip",
-                    "install",
-                    "--target",
-                    str(uv_stage),
-                    "--python-platform",
-                    platform.uv_pip_platform,
-                    "--python-version",
-                    python_version,
-                    "uv",
-                ],
-                env=uv_env,
-                label=label,
-            )
-            src_uv = uv_stage / "bin" / "uv"
-            if not src_uv.is_file():
-                raise HarnessError(
-                    f"{label}: uv wheel did not provide bin/uv for {platform.key}"
-                )
-            dst_uv = venv_bin / "uv"
-            shutil.copy2(src_uv, dst_uv)
-            dst_uv.chmod(0o755)
+        _strip_site_packages(site)
 
         for pycache in list(bundle_root.rglob("__pycache__")):
             shutil.rmtree(pycache, ignore_errors=True)
@@ -836,8 +759,7 @@ async def install_python_worker_bundle(
     cache_id: str,
     python_version: str,
     prepare_requirements: Callable[[Path], Sequence[str]],
-    precompile: Sequence[str] = (),
-    include_uv: bool = False,
+    precompile: Sequence[str],
     label: str,
 ) -> str:
     """Build a relocatable standalone Python worker bundle on the host and stage it into `runtime`.
@@ -846,21 +768,20 @@ async def install_python_worker_bundle(
     no Python, no `tar`, and no outbound internet access. Returns `<directory>/venv/bin/python`.
     """
     target = PurePosixPath(directory)
-    check = "venv/bin/python"
-    extra_check = "venv/bin/uv" if include_uv else ""
+    python = str(target / _WORKER_FILES[0])
     precompile_key = ",".join(sorted(precompile))
     cache = runtime.backend.cache
-    key = f"pybundle:{target}:{cache_id}:{python_version}:{precompile_key}:uv={int(include_uv)}"
+    key = f"pybundle:{target}:{cache_id}:{python_version}:{precompile_key}"
     async with cache.setup_lock:
         if key in cache.installed:
-            return str(target / check)
+            return python
         probe = await runtime.run(
-            ["sh", "-c", _BUNDLE_PROBE, "vf-bundle", str(target), check, extra_check],
+            ["sh", "-c", _BUNDLE_PROBE, "vf-bundle", str(target), *_WORKER_FILES],
             {},
         )
         if probe.exit_code == 0:
             cache.installed.add(key)
-            return str(target / check)
+            return python
         line = probe.stdout.strip().splitlines()[-1] if probe.stdout.strip() else ""
         parts = line.split()
         if (
@@ -874,7 +795,7 @@ async def install_python_worker_bundle(
         mode, os_name, raw_arch, libc = parts
         platform = _parse_worker_platform(os_name, raw_arch, libc)
         digest = hashlib.sha256(
-            f"v2\0{cache_id}\0{python_version}\0{platform.key}\0{precompile_key}\0uv={int(include_uv)}".encode()
+            f"v3\0{cache_id}\0{python_version}\0{platform.key}\0{precompile_key}".encode()
         ).hexdigest()[:24]
         async with _loop_lock(f"bundle:{digest}"):
             built = await asyncio.to_thread(
@@ -884,44 +805,23 @@ async def install_python_worker_bundle(
                 platform=platform,
                 prepare_requirements=prepare_requirements,
                 precompile=precompile,
-                include_uv=include_uv,
                 label=label,
             )
 
             chunks = await asyncio.to_thread(_split_archive_chunks, built.archive_path)
             boot = (
-                await asyncio.to_thread(_boot_files, built)
-                if mode == "python"
-                else None
+                await asyncio.to_thread(_boot_files, built) if mode == "python" else {}
             )
 
         async with _stage_install(
-            runtime,
-            target,
-            f"{label} worker bundle",
-            check,
-            extra_check,
-            mode,
-            python_version,
+            runtime, target, f"{label} worker bundle", mode, *_WORKER_FILES
         ) as scratch:
-            uploads = [_upload_parts(runtime, scratch, chunks)]
-            if boot:
-                # Minimal images without tar extract via the standalone interpreter.
-                root = scratch / "boot"
-                uploads.extend(
-                    [
-                        _upload_file(
-                            runtime,
-                            str(root / "bin" / built.boot_python_path.name),
-                            boot[0],
-                        ),
-                        _upload_file(
-                            runtime,
-                            str(root / "lib" / built.boot_stdlib_zip_path.name),
-                            boot[1],
-                        ),
-                    ]
-                )
-            await run_concurrently(*uploads)
+            await run_concurrently(
+                _upload_parts(runtime, scratch, chunks),
+                *(
+                    _upload_file(runtime, str(scratch / path), data)
+                    for path, data in boot.items()
+                ),
+            )
         cache.installed.add(key)
-    return str(target / check)
+    return python

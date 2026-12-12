@@ -117,7 +117,6 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             url=f"https://registry.npmjs.org/@openai/codex/-/codex-{self.config.version}-{tarball_suffix}.tgz",
             prefix=f"package/vendor/{triple}/",
             files=_EXECUTOR_FILES,
-            check="bin/codex",
             label="Codex executor",
         )
         connection.register(

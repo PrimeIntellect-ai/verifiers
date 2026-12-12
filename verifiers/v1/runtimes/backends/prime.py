@@ -729,12 +729,7 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(f"prime sandbox provisioning failed: {e}") from e
 
     @classmethod
-    async def start_gang(
-        cls,
-        backends: list[PrimeBackend],
-        *,
-        on_ready: Callable[[PrimeBackend], None] | None = None,
-    ) -> None:
+    async def start_gang(cls, backends: list[PrimeBackend]) -> None:
         """Create and boot `backends` together on one node via Prime gang scheduling."""
         started = time.perf_counter()
         scope = run_scope()
@@ -786,8 +781,6 @@ class PrimeBackend(RuntimeBackend):
                     backend.config.image,
                 )
                 await backend._prepare_booted()
-                if on_ready is not None:
-                    on_ready(backend)
 
             await run_concurrently(*(wait_and_prepare(backend) for backend in backends))
         except (

@@ -36,10 +36,7 @@ if TYPE_CHECKING:
         EvalClientConfig,
         TrainClientConfig,
     )
-    from verifiers.v1.configs.deployment import (
-        DeploymentConfig,
-        HarnessRuntimeConfig,
-    )
+    from verifiers.v1.configs.deployment import DeploymentConfig
     from verifiers.v1.configs.env import (
         EnvConfig,
         SharedEnvConfig,
@@ -269,7 +266,6 @@ _NAME_TO_MODULE = {
     "Harness": "verifiers.v1.harness",
     "HarnessConfig": "verifiers.v1.configs.harness",
     "HarnessError": "verifiers.v1.errors",
-    "HarnessRuntimeConfig": "verifiers.v1.configs.deployment",
     "HarnessSession": "verifiers.v1.harness",
     "HarnessSpec": "verifiers.v1.runtimes.deployment",
     "ID": "verifiers.v1.configs.harness",
@@ -620,7 +616,6 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "Deployment",
     "DeploymentConfig",
     "ExecutionConnection",
-    "HarnessRuntimeConfig",
     "HarnessSpec",
     "ServicesSpec",
     "ScoringConfig",

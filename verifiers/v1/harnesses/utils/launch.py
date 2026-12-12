@@ -4,9 +4,9 @@ import logging
 import shlex
 import uuid
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from types import ModuleType
-from typing import TYPE_CHECKING, ClassVar, TypeVar
+from typing import ClassVar, TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
@@ -25,9 +25,6 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils.aio import run_concurrently
 from verifiers.v1.utils.logging import clip, get_logger
-
-if TYPE_CHECKING:
-    from verifiers.v1.mcp.auth import MCPEndpoint
 
 logger = get_logger(__name__)
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -152,18 +149,15 @@ class ChatHarness(Harness[ConfigT]):
         ):
             system = f"{preamble}\n\n{system}" if system else preamble
         return await launch_chat_program(
-            CHAT_PROGRAM_SOURCE,
             self.config,
             ctx,
             trace,
-            env.harness,
+            env,
             endpoint,
             secret,
-            env.mcp,
             system,
             prompt,
-            extra_args=[*args, f"--tool-interception-url={env.gate_url}"],
-            activate=not self.EXECUTES_CODE,
+            extra_args=args,
         )
 
 
@@ -196,38 +190,36 @@ async def stage_text(
 
 
 async def launch_chat_program(
-    source: str,
     config: HarnessConfig,
     ctx: ModelContext,
     trace: Trace,
-    runtime: Runtime,
+    env: ExecutionEnv,
     endpoint: str,
     secret: str,
-    mcp_endpoints: Mapping[str, "MCPEndpoint"],
     system_prompt: str | None,
     prompt: str | Messages | None,
     *,
     extra_args: Sequence[str] = (),
-    env: dict[str, str] | None = None,
-    activate: bool = True,
 ) -> ProgramResult:
-    """Prepare and run a standalone chat program with the shared wire arguments."""
+    """Run the shared chat loop in the harness, with every tool call gated."""
+    runtime = env.harness
     args = [
         f"--base-url={endpoint}",
         f"--api-key={secret}",
         f"--model={ctx.model}",
+        f"--tool-interception-url={env.gate_url}",
         *extra_args,
     ]
-    process_env = env if env is not None else {**config.resolved_env}
-    if mcp_endpoints:
-        headers = config.resolve_mcp_headers(mcp_endpoints)
+    process_env = config.resolved_env
+    if env.mcp:
+        headers = config.resolve_mcp_headers(env.mcp)
         servers = {
             name: {
                 "url": ep.url,
                 "headers": headers.get(name, {}),
                 "timeout": config.tool_timeout,
             }
-            for name, ep in mcp_endpoints.items()
+            for name, ep in env.mcp.items()
         }
         args.append("--mcp-config=" + json.dumps({"mcpServers": servers}))
 
@@ -235,7 +227,9 @@ async def launch_chat_program(
         initial = [{"role": "user", "content": prompt}] if prompt else []
     else:
         initial = [message_to_wire(message) for message in prompt or []]
-    program = await runtime.prepare_uv_script(source, process_env, activate=activate)
+    program = await runtime.prepare_uv_script(
+        CHAT_PROGRAM_SOURCE, process_env, activate=False
+    )
     # Track paths before writing so a failed sibling upload cannot leave prompts behind.
     prompt_files = {}
     for flag, filename, text in (

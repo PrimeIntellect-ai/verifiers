@@ -151,16 +151,11 @@ def _read_exact(resp, n):
 
 _PROTOCOL_SOURCES: dict[str, str] = {
     "raw": r"""
-def _deliver_output(stream, output, pending, data):
-    output.write(data)
-    output.flush()
+def deliver_stdout(pending, data):
+    emit(data)
 """,
     "codex": r"""
-def _deliver_output(stream, output, pending, data):
-    if stream != "stdout":
-        output.write(data)
-        output.flush()
-        return
+def deliver_stdout(pending, data):
     pending.extend(data)
     for packet in read_lines(pending, "Codex"):
         message = json.loads(packet)
@@ -223,11 +218,7 @@ def _dispatch_prime_mcp(req_id, req_type, req_data):
 
     threading.Thread(target=run, daemon=True).start()
 
-def _deliver_output(stream, output, pending, data):
-    if stream != "stdout":
-        output.write(data)
-        output.flush()
-        return
+def deliver_stdout(pending, data):
     pending.extend(data)
     for packet in read_lines(pending, "Prime Agent"):
         message = json.loads(packet)
@@ -335,11 +326,7 @@ def _handle_input(data, pending):
         if packet := rlm_input(packet):
             write_bytes(packet)
 
-def _deliver_output(stream, output, pending, data):
-    if stream != "stdout":
-        output.write(data)
-        output.flush()
-        return
+def deliver_stdout(pending, data):
     pending.extend(data)
     for packet in frames(pending):
         message = json.loads(packet[4:])
@@ -372,7 +359,7 @@ def copy_input():
         except Exception:
             pass
 
-def copy_output(stream, output):
+def copy_output(stream):
     try:
         pending = bytearray()
         cursor = 0
@@ -419,7 +406,11 @@ def copy_output(stream, output):
                         raise OSError("execution stream truncated mid-frame")
                     retries = 0
                     cursor = seq
-                    _deliver_output(stream, output, pending, data)
+                    if stream == "stdout":
+                        deliver_stdout(pending, data)
+                    else:
+                        sys.stderr.buffer.write(data)
+                        sys.stderr.buffer.flush()
             except (OSError, http.client.HTTPException):
                 # Checkpoints drop idle `/execution/stream` sockets >2s after the 200
                 # ready frame: reconnect quickly without resetting prior quick-drop
@@ -442,8 +433,8 @@ def copy_output(stream, output):
             pass
 
 rpc("open", worker=args.worker)
-readers = [threading.Thread(target=copy_output, args=(name, output), daemon=True)
-           for name, output in (("stdout", sys.stdout.buffer), ("stderr", sys.stderr.buffer))]
+readers = [threading.Thread(target=copy_output, args=(name,), daemon=True)
+           for name in ("stdout", "stderr")]
 code = 1
 try:
     for reader in readers:

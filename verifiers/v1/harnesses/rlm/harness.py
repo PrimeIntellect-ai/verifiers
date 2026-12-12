@@ -388,7 +388,6 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             python_version=WORKER_PYTHON_VERSION,
             prepare_requirements=prepare_requirements,
             precompile=_RLM_PRECOMPILE_MODULES,
-            include_uv=True,
             label="rlm",
         )
         # Install any workspace-resident (`{runtime: path}`) Python skill packages

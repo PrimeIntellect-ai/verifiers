@@ -121,11 +121,6 @@ async def _ensure_session_runtime(
     harness_cls: type | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Probe the image and all source markers in one call, uploading only missing overlays."""
-    if runtime.type == "subprocess":
-        import sys
-
-        return sys.executable, {}
-
     task_python = None
     if task_cls is not None and not task_cls.__module__.startswith("verifiers."):
         from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
@@ -289,9 +284,6 @@ class HarnessSessionHandle:
         self.log_path = f"{self.dir}/session.log"
         self._python: str = "python3"
         self._started = running is not None
-        self.fuse_mounted: bool = bool(
-            running.get("fuse_mounted", False) if running is not None else False
-        )
         self._connected = asyncio.Event()
         self._configuring = asyncio.Lock()
 
@@ -302,7 +294,6 @@ class HarnessSessionHandle:
             "dir": self.dir,
             "url": self.url,
             "control_socket": self.control_socket,
-            "fuse_mounted": self.fuse_mounted,
         }
 
     async def _run_root(self, argv: list[str], env: dict[str, str]) -> Any:
@@ -328,16 +319,14 @@ class HarnessSessionHandle:
         task: Task,
         session: RolloutSession,
         workers: dict[str, tuple[list[str], dict[str, str]]],
-        direct_lan: bool = True,
     ) -> str:
         """Install runtime deps if needed, launch the daemon, and return its 127.0.0.1 URL."""
         needs_task_pkg = _task_needs_packaging(session)
         harness_is_custom = not type(harness).__module__.startswith("verifiers.")
-        fuse_workspace = self.runtime.type == "prime" and harness.needs_workspace_fs
         self._python, extra_env = await _ensure_session_runtime(
             self.runtime,
             task_cls=type(task) if needs_task_pkg else None,
-            fuse_workspace=fuse_workspace,
+            fuse_workspace=harness.needs_workspace_fs,
             harness_cls=type(harness) if harness_is_custom else None,
         )
 
@@ -348,21 +337,18 @@ class HarnessSessionHandle:
             "box_secret": box_secret,
             "control_socket": self.control_socket,
             "workspace": {
-                "sandbox_id": workspace.info.id,
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),
-                "direct_lan": direct_lan,
+                # Borrowed workspaces can't join a freshly provisioned harness LAN.
+                "direct_lan": getattr(self.runtime.backend, "lan", None) is not None,
             },
             "workspace_auth": workspace_auth,
             "workers": workers,
             "harness_cls": _symbol_ref(type(harness)),
             "harness_config_cls": _symbol_ref(type(harness.config)),
             "harness_config": harness.config.model_dump(mode="json"),
-            "harness_supports_tool_interception": bool(
-                harness.SUPPORTS_TOOL_INTERCEPTION
-            ),
             "codex_version": session.codex_version,
             "task_data": task.data.model_dump(mode="json"),
             "route": {
@@ -377,7 +363,6 @@ class HarnessSessionHandle:
             "state": session.state_adapter.dump_python(
                 session.trace.state, mode="json"
             ),
-            "fuse_workspace": fuse_workspace,
         }
         if needs_task_pkg:
             boot["task_cls"] = _symbol_ref(type(task))
@@ -430,11 +415,8 @@ class HarnessSessionHandle:
                 {},
             )
             raw_ready = res.stdout.strip()
-            if raw_ready.startswith("{"):
-                ready_data = json.loads(raw_ready)
-                port = int(ready_data["port"])
-                self.url = f"http://127.0.0.1:{port}"
-                self.fuse_mounted = bool(ready_data.get("fuse_mounted", False))
+            if raw_ready.isdecimal():
+                self.url = f"http://127.0.0.1:{raw_ready}"
                 self._started = True
                 self._connected.set()
                 return self.url

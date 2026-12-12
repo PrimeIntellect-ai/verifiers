@@ -49,44 +49,36 @@ class _ScopedAuthCache:
 
     def __init__(
         self,
-        workspace_id: str,
         fetcher: AuthFetcher,
-        initial: dict[str, Any] | None = None,
+        initial: dict[str, Any],
     ) -> None:
-        self.workspace_id = workspace_id
+        self.workspace_id = initial["sandbox_id"]
         self._fetcher = fetcher
-        self._auth: dict[str, Any] | None = dict(initial) if initial else None
+        self._auth: dict[str, Any] | None = dict(initial)
         self._lock = asyncio.Lock()
 
-    async def get_or_refresh(self, sandbox_id: str) -> dict[str, Any]:
+    def _check_scope(self, sandbox_id: str) -> None:
         if sandbox_id != self.workspace_id:
             raise SandboxError(
                 f"scoped workspace client refused access to sandbox {sandbox_id!r}"
             )
-        if _is_fresh(self._auth):
-            assert self._auth is not None
-            return dict(self._auth)
+
+    async def get_or_refresh(self, sandbox_id: str) -> dict[str, Any]:
+        self._check_scope(sandbox_id)
         async with self._lock:
-            if _is_fresh(self._auth):
-                assert self._auth is not None
-                return dict(self._auth)
-            fresh = await self._fetcher()
-            self._auth = dict(fresh)
+            if not _is_fresh(self._auth):
+                self._auth = await self._fetcher()
+            assert self._auth is not None
             return dict(self._auth)
 
     async def set(self, sandbox_id: str, auth_info: dict[str, Any]) -> None:
-        if sandbox_id != self.workspace_id:
-            raise SandboxError(
-                f"scoped workspace client refused access to sandbox {sandbox_id!r}"
-            )
+        self._check_scope(sandbox_id)
         async with self._lock:
             self._auth = dict(auth_info)
 
     async def invalidate(self, sandbox_id: str) -> None:
-        if sandbox_id != self.workspace_id:
-            return
-        async with self._lock:
-            self._auth = None
+        if sandbox_id == self.workspace_id:
+            await self.clear()
 
     async def clear(self) -> None:
         async with self._lock:
@@ -108,40 +100,6 @@ class _DisabledAPIClient:
         return
 
 
-def build_scoped_sandbox_client(
-    workspace_id: str,
-    fetcher: AuthFetcher,
-    *,
-    initial_auth: dict[str, Any] | None = None,
-    direct_lan: bool = True,
-    max_connections: int = 128,
-    max_keepalive_connections: int = 32,
-) -> Any:
-    """Use the SDK's pooled direct LAN transport and its gateway fallback."""
-    from prime_sandboxes import AsyncSandboxClient
-
-    client = AsyncSandboxClient(
-        api_key="scoped-unused",
-        max_connections=max_connections,
-        max_keepalive_connections=max_keepalive_connections,
-        direct_lan=direct_lan,
-    )
-    if direct_lan:
-        # This client's only plaintext endpoint is sandboxd. Multiplex command
-        # streams over h2c so parallel workers share a single LAN authorization.
-        client._plaintext_client = client._new_command_http_client()
-    # Close the unused org-API httpx client and replace both API client and auth cache.
-    old_api = client.client
-    client.client = _DisabledAPIClient()  # type: ignore[assignment]
-    client._auth_cache = _ScopedAuthCache(  # type: ignore[assignment]
-        workspace_id, fetcher, initial=initial_auth
-    )
-    with contextlib.suppress(Exception):
-        loop = asyncio.get_running_loop()
-        loop.create_task(old_api.aclose())
-    return client
-
-
 class ScopedPrimeBackend(PrimeBackend):
     """Attach-only Prime runtime backend using a per-sandbox scoped gateway token.
 
@@ -155,46 +113,48 @@ class ScopedPrimeBackend(PrimeBackend):
 
     def __init__(
         self,
-        workspace_id: str,
         *,
-        workdir: str = "/app",
-        user: str | None = None,
+        initial_auth: dict[str, Any],
+        workdir: str,
         fetcher: AuthFetcher,
-        initial_auth: dict[str, Any] | None = None,
-        direct_lan: bool = True,
-        client: Any = None,
-        name: str | None = None,
+        direct_lan: bool,
     ) -> None:
-        # Bypass `PrimeBackend.__init__` so `ensure_prime_auth()` is not called inside
-        # the harness sandbox (which has no `PRIME_API_KEY`).
-        RuntimeBackend.__init__(self, name=name or f"scoped-{workspace_id}")
-        self.workspace_id = workspace_id
-        self.user = user
+        # Skip PrimeBackend.__init__: the harness has no organization credentials.
+        RuntimeBackend.__init__(self, name=f"scoped-{initial_auth['sandbox_id']}")
+        self.user = None
         self.config = PrimeConfig(workdir=workdir)
         self.info = PrimeRuntimeInfo(**self.config.model_dump())
-        self.info.id = workspace_id
+        self.restore_auth(initial_auth)
         self._fetcher = fetcher
-        self._initial_auth = dict(initial_auth) if initial_auth else None
         self._direct_lan = direct_lan
-        self._client = client
+        self._client = None
         self._awake = asyncio.Event()
         self._awake.set()
         self._snapshots = 0
 
     def direct_lan_active(self) -> bool:
-        """Whether the scoped client is currently routing workspace RPCs over the LAN."""
+        """Whether the scoped client currently routes workspace RPCs over the LAN."""
         routes = getattr(self._client, "_direct_lan", None)
-        return self.workspace_id in getattr(routes, "_ok", ())
+        return self.info.id in getattr(routes, "_ok", ())
 
-    def _ensure_client(self) -> Any:
-        if self._client is None:
-            self._client = build_scoped_sandbox_client(
-                self.workspace_id,
-                self._fetcher,
-                initial_auth=self._initial_auth,
-                direct_lan=self._direct_lan,
-            )
-        return self._client
+    def _new_client(self) -> Any:
+        from prime_sandboxes import AsyncSandboxClient
+
+        client = AsyncSandboxClient(
+            api_key="scoped-unused",
+            max_connections=128,
+            max_keepalive_connections=32,
+            direct_lan=self._direct_lan,
+        )
+        if self._direct_lan:
+            # Multiplex sandboxd command streams over one authorized h2c connection.
+            client._plaintext_client = client._new_command_http_client()
+        asyncio.create_task(client.client.aclose())
+        client.client = _DisabledAPIClient()  # type: ignore[assignment]
+        client._auth_cache = _ScopedAuthCache(  # type: ignore[assignment]
+            self._fetcher, self._initial_auth
+        )
+        return client
 
     def pause(self) -> None:
         self._awake.clear()
@@ -202,15 +162,14 @@ class ScopedPrimeBackend(PrimeBackend):
 
     def restore_auth(self, auth: dict[str, Any]) -> None:
         """Rebind to the restored VM before any detached streams reconnect."""
-        self.workspace_id = self.info.id = auth["sandbox_id"]
+        self.info.id = auth["sandbox_id"]
         self._initial_auth = dict(auth)
 
     def resume(self) -> None:
         """Replace frozen transports once, including on a partial reattach retry."""
         if self._awake.is_set():
             return
-        old_client, self._client = self._client, None
-        self._ensure_client()
+        old_client, self._client = self._client, self._new_client()
         self._awake.set()
         if old_client is not None:
             asyncio.create_task(self._close_stale(old_client))
@@ -221,7 +180,7 @@ class ScopedPrimeBackend(PrimeBackend):
             await asyncio.wait_for(client.aclose(), timeout=5.0)
 
     async def start(self) -> None:
-        self._ensure_client()
+        self._client = self._new_client()
 
     async def teardown(self) -> None:
         client, self._client = self._client, None
@@ -243,4 +202,4 @@ async def mint_workspace_auth(backend: PrimeBackend) -> dict[str, Any]:
         raise SandboxError(
             f"failed to mint scoped workspace auth for {backend.info.id}: {e}"
         ) from e
-    return {"sandbox_id": backend.info.id, **auth}
+    return {**auth, "sandbox_id": backend.info.id}

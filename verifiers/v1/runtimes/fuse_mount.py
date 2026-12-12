@@ -10,7 +10,6 @@ at the same path using `fusepy` (`libfuse2` + `/dev/fuse`):
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import base64
 import contextlib
@@ -38,7 +37,7 @@ if TYPE_CHECKING:
     from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.runtime import Runtime
 
-_DEFAULT_CACHE_TTL = 15.0
+_CACHE_TTL = 15.0
 _MAX_STAT_CACHE_ENTRIES = 8192
 _MAX_DIR_CACHE_ENTRIES = 512
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
@@ -763,10 +762,8 @@ def _make_fuse_ops(
     rpc: Any,
     *,
     ready_path: str = "",
-    pid_path: str = "",
     mountpoint: str = "/workspace",
     invalidate_file: str | None = None,
-    cache_ttl: float = _DEFAULT_CACHE_TTL,
 ) -> Any:
     """Build a `fuse.Operations` instance lazily so host imports do not require libfuse."""
     from fuse import FuseOSError, Operations
@@ -776,11 +773,8 @@ def _make_fuse_ops(
     class _WorkspaceFuseOps(Operations):
         def __init__(self) -> None:
             self.rpc = rpc
-            self.ready_path = ready_path
-            self.pid_path = pid_path
             self.mountpoint = mount_root
             self.invalidate_file = invalidate_file
-            self.cache_ttl = cache_ttl
             self._seen_invalidate_ns = 0
             self._cache_epoch = 0
             self._cache_lock = threading.Lock()
@@ -790,12 +784,8 @@ def _make_fuse_ops(
             self._circuit_open_until = 0.0
 
         def init(self, path: str) -> None:
-            if self.pid_path:
-                Path(self.pid_path).write_text(str(os.getpid()))
-            if self.ready_path:
-                ready_tmp = f"{self.ready_path}.tmp"
-                Path(ready_tmp).write_text("OK\n")
-                os.replace(ready_tmp, self.ready_path)
+            if ready_path:
+                Path(ready_path).touch()
 
         def _check_invalidation(self) -> None:
             if not self.invalidate_file:
@@ -813,21 +803,9 @@ def _make_fuse_ops(
                     self._consecutive_failures = 0
                     self._circuit_open_until = 0.0
 
-        def invalidate_cache(self) -> None:
-            self._invalidate(None)
-            with self._cache_lock:
-                self._consecutive_failures = 0
-                self._circuit_open_until = 0.0
-
-        def _invalidate(
-            self, rel_path: str | None = None, *, subtree: bool = False
-        ) -> None:
+        def _invalidate(self, rel_path: str, *, subtree: bool = False) -> None:
             with self._cache_lock:
                 self._cache_epoch += 1
-                if rel_path is None:
-                    self._stat_cache.clear()
-                    self._dir_cache.clear()
-                    return
                 rel = rel_path.lstrip("/")
                 parent = posixpath.dirname(rel) if rel else ""
                 for key in (rel, parent):
@@ -900,7 +878,7 @@ def _make_fuse_ops(
                     _lru_put(
                         self._stat_cache,
                         rel,
-                        _CacheEntry(st, now + self.cache_ttl),
+                        _CacheEntry(st, now + _CACHE_TTL),
                         _MAX_STAT_CACHE_ENTRIES,
                     )
             return st
@@ -926,7 +904,7 @@ def _make_fuse_ops(
                     _lru_put(
                         self._dir_cache,
                         rel,
-                        _CacheEntry(entries, now + self.cache_ttl),
+                        _CacheEntry(entries, now + _CACHE_TTL),
                         _MAX_DIR_CACHE_ENTRIES,
                     )
             return entries
@@ -1076,49 +1054,34 @@ def _make_fuse_ops(
 class WorkspaceFuseMount:
     """Isolated subprocess `fusepy` mount managed by `HarnessSessionServer` inside the Harness VM."""
 
-    def __init__(
-        self,
-        *,
-        remote_root: str = "/app",
-        mountpoint: str | None = None,
-        cache_ttl: float = _DEFAULT_CACHE_TTL,
-        url: str = "",
-        secret: str = "",
-        max_memory_bytes: int = _FUSE_SUBPROCESS_MEMORY_BYTES,
-    ) -> None:
-        self.remote_root = posixpath.normpath(remote_root or "/app")
-        self.mountpoint = posixpath.normpath(mountpoint or self.remote_root)
-        self.cache_ttl = cache_ttl
+    def __init__(self, *, mountpoint: str, url: str, secret: str) -> None:
+        self.mountpoint = posixpath.normpath(mountpoint)
         self.url = url
         self.secret = secret
-        self.max_memory_bytes = max_memory_bytes
         self._proc: asyncio.subprocess.Process | None = None
-        self._tmp_dir: str | None = None
-        self._invalidate_path: str | None = None
+        self._tmp_dir: Path | None = None
         self._mounted = False
-        self._stats_lock = threading.Lock()
         self._calls: int = 0
         self._total_s: float = 0.0
         self._ops_count: dict[str, int] = {}
 
     def record_op(self, op: str, dt: float) -> None:
-        with self._stats_lock:
-            self._calls += 1
-            self._total_s += dt
-            self._ops_count[op] = self._ops_count.get(op, 0) + 1
+        # Only the session server event loop updates these counters.
+        self._calls += 1
+        self._total_s += dt
+        self._ops_count[op] = self._ops_count.get(op, 0) + 1
 
     def snapshot_stats(self) -> dict[str, Any]:
-        with self._stats_lock:
-            return {
-                "calls": self._calls,
-                "total_s": round(self._total_s, 3),
-                "ops": dict(self._ops_count),
-            }
+        return {
+            "calls": self._calls,
+            "total_s": round(self._total_s, 3),
+            "ops": dict(self._ops_count),
+        }
 
     def invalidate_cache(self) -> None:
-        if self._invalidate_path:
+        if self._tmp_dir:
             with contextlib.suppress(OSError):
-                Path(self._invalidate_path).write_text(f"{time.time_ns()}\n")
+                (self._tmp_dir / "invalidate").touch()
 
     async def mount(self) -> None:
         if self._mounted:
@@ -1127,69 +1090,39 @@ class WorkspaceFuseMount:
             raise ValueError("WorkspaceFuseMount requires a loopback /workspace-fs url")
         _prepare_mountpoint(self.mountpoint)
 
-        tmp_dir = self._tmp_dir = tempfile.mkdtemp(prefix="vf-fuse-subproc-")
-        ready_path = f"{tmp_dir}/ready"
-        pid_path = f"{tmp_dir}/pid"
-        invalidate_path = self._invalidate_path = f"{tmp_dir}/invalidate"
-
-        cmd = [
-            sys.executable,
-            "-I",
-            str(Path(__file__).resolve()),
-            "--mountpoint",
-            self.mountpoint,
-            "--url",
-            self.url,
-            "--invalidate",
-            invalidate_path,
-            "--ready",
-            ready_path,
-            "--pid",
-            pid_path,
-            "--cache-ttl",
-            str(self.cache_ttl),
-            "--max-memory-bytes",
-            str(self.max_memory_bytes),
-        ]
-        log_fd = os.open(
-            f"{tmp_dir}/fuse.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-        )
-        try:
+        tmp_dir = self._tmp_dir = Path(tempfile.mkdtemp(prefix="vf-fuse-subproc-"))
+        ready_path = tmp_dir / "ready"
+        with (tmp_dir / "fuse.log").open("wb") as log:
             self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=log_fd,
-                stderr=log_fd,
+                sys.executable,
+                "-I",
+                str(Path(__file__).resolve()),
+                self.mountpoint,
+                self.url,
+                str(tmp_dir),
+                stdout=log,
+                stderr=log,
                 env={**os.environ, "VF_FUSE_SECRET": self.secret},
                 cwd="/",
                 start_new_session=True,
             )
-        finally:
-            os.close(log_fd)
 
         deadline = time.monotonic() + FUSE_START_SECONDS
         while True:
-            if Path(ready_path).exists():
-                if Path(ready_path).read_text().strip() == "OK":
-                    self._mounted = True
-                    return
-                break
+            if ready_path.exists():
+                self._mounted = True
+                return
             if self._proc.returncode is not None or time.monotonic() > deadline:
                 break
             await asyncio.sleep(0.05)
 
         log_tail = ""
         with contextlib.suppress(OSError):
-            log_tail = Path(f"{tmp_dir}/fuse.log").read_text(errors="replace")[-800:]
+            log_tail = (tmp_dir / "fuse.log").read_text(errors="replace")[-800:]
         await self.unmount()
         raise RuntimeError(
             f"subprocess workspace FUSE mount at {self.mountpoint} failed: {log_tail.strip() or 'timeout'}"
         )
-
-    async def pause(self) -> None:
-        self.invalidate_cache()
-
-    async def resume(self) -> None:
-        self.invalidate_cache()
 
     async def unmount(self) -> None:
         was_mounted, self._mounted = self._mounted, False
@@ -1225,42 +1158,24 @@ class WorkspaceFuseMount:
 
 
 def _main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mountpoint", required=True)
-    parser.add_argument("--url", required=True)
-    parser.add_argument("--invalidate", default="")
-    parser.add_argument("--ready", required=True)
-    parser.add_argument("--pid", required=True)
-    parser.add_argument("--cache-ttl", type=float, default=_DEFAULT_CACHE_TTL)
-    parser.add_argument(
-        "--max-memory-bytes", type=int, default=_FUSE_SUBPROCESS_MEMORY_BYTES
-    )
-    args = parser.parse_args()
     from fuse import FUSE
 
-    if args.max_memory_bytes > 0:
-        with contextlib.suppress(Exception):
-            import resource
+    mountpoint, url, tmp_dir = sys.argv[1:]
+    with contextlib.suppress(OSError, ValueError):
+        import resource
 
-            _soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
-            cap = (
-                args.max_memory_bytes
-                if hard == resource.RLIM_INFINITY
-                else min(args.max_memory_bytes, hard)
-            )
-            resource.setrlimit(resource.RLIMIT_DATA, (cap, hard))
+        _, hard = resource.getrlimit(resource.RLIMIT_DATA)
+        cap = _FUSE_SUBPROCESS_MEMORY_BYTES
+        if hard != resource.RLIM_INFINITY:
+            cap = min(cap, hard)
+        resource.setrlimit(resource.RLIMIT_DATA, (cap, hard))
 
-    mountpoint = posixpath.normpath(args.mountpoint)
     _prepare_mountpoint(mountpoint)
-
-    rpc = _HttpFSClient(args.url, os.environ.pop("VF_FUSE_SECRET", ""))
     ops = _make_fuse_ops(
-        rpc,
-        ready_path=args.ready,
-        pid_path=args.pid,
+        _HttpFSClient(url, os.environ.pop("VF_FUSE_SECRET")),
+        ready_path=f"{tmp_dir}/ready",
         mountpoint=mountpoint,
-        invalidate_file=args.invalidate or None,
-        cache_ttl=args.cache_ttl,
+        invalidate_file=f"{tmp_dir}/invalidate",
     )
     FUSE(
         ops,

@@ -933,18 +933,18 @@ def _shared_url_for_rollout(
 async def serve_tools(
     toolsets: list[Toolset],
     harness_runtime: Runtime,
-    shared: dict[str, SharedToolServer] | None = None,
     *,
-    execution_bridge: ExecutionConnection | None = None,
-    model_secret: str = "",
-    state_secret: str = "",
-    state_route: str = "",
-    state_base: str | None = None,
-    execution_base: str | None = None,
-    proxy_mcp: MCPProxy | None = None,
-    services: Mapping[str, Runtime] | None = None,
-    hosts: Mapping[str, str] | None = None,
-    placements: Mapping[str, Runtime] | None = None,
+    shared: Mapping[str, SharedToolServer],
+    execution_bridge: ExecutionConnection,
+    model_secret: str,
+    state_secret: str,
+    state_route: str,
+    state_base: str,
+    execution_base: str,
+    proxy_mcp: MCPProxy | None,
+    services: Mapping[str, Runtime],
+    hosts: Mapping[str, str],
+    placements: Mapping[str, Runtime],
     restored: Mapping[str, MCPEndpoint] | None = None,
     restored_workspace_tools: Mapping[str, MCPEndpoint] | None = None,
 ) -> AsyncIterator[dict[str, MCPEndpoint]]:
@@ -954,14 +954,14 @@ async def serve_tools(
     join under their per-rollout state tag.
     `state_secret` is private to task-scoped servers; shared servers keep an
     eval-level service secret and receive only signed `state_route` coordinates.
-    `state_base` is universally reachable from either placement; `execution_base`, when set,
+    `state_base` is universally reachable from either placement; `execution_base`
     routes `WorkspaceToolset` calls through the harness's loopback relay. `restored` maps
     the servers whose VMs continue a memory snapshot to the endpoints they were first
     served with: they still run, so they only move to this rollout's state channel, and are
     served at their new VM's name."""
     endpoints: dict[str, MCPEndpoint] = {}
     async with contextlib.AsyncExitStack() as stack:
-        for name, server in (shared or {}).items():
+        for name, server in shared.items():
             if server.external:
                 # Not ours: a pre-existing endpoint with no vf state channel. Pass the URL
                 # through bare without attaching state query parameters.
@@ -990,10 +990,6 @@ async def serve_tools(
                 if not execution_base or not model_secret:
                     raise ToolsetError(
                         "workspace tool servers require an authenticated execution endpoint"
-                    )
-                if execution_bridge is None:
-                    raise ToolsetError(
-                        "workspace tool servers require a workspace execution connection"
                     )
                 endpoint = f"{execution_base.rstrip('/')}/execution"
                 server = toolset.serve_workspace(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 import json
-import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -53,17 +52,11 @@ async def write_route(
     path: str,
     upstream: str,
     tokens: dict[str, str],
-    *,
-    then: str = "",
 ) -> None:
-    """Move whatever in `runtime` reads the route config at `path` to `upstream`, as
-    after the host moved: a tool server that reads it on each call. Written whole, then
-    moved, so a reader never sees a partial config; `then` runs after the move in the
-    same call."""
+    """Publish a tool server's updated route atomically after the evaluator moves."""
     staged = f"{path}.next"
     await runtime.write(staged, route_config(upstream, tokens))
-    move = f"mv {shlex.quote(staged)} {shlex.quote(path)}"
-    result = await runtime.run(["sh", "-c", f"{move} && {then}" if then else move], {})
+    result = await runtime.run(["mv", "--", staged, path], {})
     if result.exit_code:
         raise RelayError(
             f"the route at {path} did not move: {result.stderr.strip()[-500:]}"

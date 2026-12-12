@@ -8,7 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import cast
 
-from verifiers.v1.configs.deployment import DeploymentConfig
+from verifiers.v1.configs.deployment import DeploymentConfig, harness_image
 from verifiers.v1.runtimes import (
     DockerBackend,
     PrimeBackend,
@@ -39,10 +39,12 @@ logger = get_logger(__name__)
 class HarnessSpec:
     """Split-execution harness specification passed to `Deployment`."""
 
-    image: Callable[[str], str] | None = None
+    image: Callable[[str], str] = harness_image
     restore: Snapshot | None = None
-    network: RuntimeConfig | None = None
     needs_workspace_fs: bool = False
+
+
+_DEFAULT_HARNESS = HarnessSpec()
 
 
 @dataclass(frozen=True)
@@ -125,12 +127,13 @@ class ServicesSpec:
 class _DeploymentStrategy:
     """Placement, connectivity and lifecycle hooks for one deployment attempt."""
 
-    async def start(self, deployment: Deployment) -> None:
+    async def start(self, deployment: Deployment, /) -> None:
         raise NotImplementedError
 
     async def prepare_execution(
         self,
         deployment: Deployment,
+        /,
         routes: list[str],
         state_route: str | None = None,
         control_routes: list[str] | None = None,
@@ -138,8 +141,9 @@ class _DeploymentStrategy:
         assert deployment.harness_backend is not None
         await deployment.harness_backend.prepare_execution(routes)
 
-    async def stop_execution(self, deployment: Deployment) -> None:
-        return
+    async def stop_execution(self, deployment: Deployment, /) -> None:
+        if deployment.borrowed_runtime is None:
+            await deployment.execution_backend.stop()
 
     @asynccontextmanager
     async def verifier(
@@ -154,7 +158,8 @@ class Deployment:
 
     Provisions and connects the harness, task workspace, and supporting services,
     and cleans up resources it acquires, including fresh verification environments.
-    Runtimes implement resource operations; the rollout controls agent execution.
+    A dedicated harness is the default. Validation and grading can pass
+    `harness=None` when there is no agent to run.
     """
 
     def __init__(
@@ -167,9 +172,11 @@ class Deployment:
         env: dict[str, str] | None = None,
         config: DeploymentConfig | None = None,
         borrowed_runtime: Runtime | None = None,
-        harness: HarnessSpec | None = None,
+        harness: HarnessSpec | None = _DEFAULT_HARNESS,
     ):
-        self.backend = backend
+        self.execution_backend = (
+            backend if borrowed_runtime is None else borrowed_runtime.backend
+        )
         self.spec = spec
         self.tool_vms = dict(tool_vms or {})
         """Tool servers on Prime runtimes of their own, by server name, which join the
@@ -180,25 +187,13 @@ class Deployment:
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
         self.harness = harness
-        self.execution_network = (
-            harness.network
-            if harness is not None and harness.network is not None
-            else backend.config
-        )
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
-        self._strategy = _deployment_strategy(
-            backend,
-            spec,
-            self.tool_vms,
-            has_harness=harness is not None,
-            borrowed=self.borrowed_runtime is not None,
-        )
+        self._strategy = _deployment_strategy(self)
         self.target_backends: dict[str, RuntimeBackend] = {}
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
         self.harness_backend: RuntimeBackend | None = None
-        self.execution_backend: RuntimeBackend | None = None
         self.resources = AsyncExitStack()
         self._close_task: asyncio.Task[None] | None = None
 
@@ -206,11 +201,7 @@ class Deployment:
     def destroys_workspace_on_close(self) -> bool:
         """Whether closing this deployment deletes the workspace VM outright (so
         host-side worker cleanup can be skipped on shutdown)."""
-        return (
-            self.borrowed_runtime is None
-            and self.execution_backend is not None
-            and self.execution_backend.type == "prime"
-        )
+        return self.borrowed_runtime is None and self.execution_backend.type == "prime"
 
     async def own(self, backend: RuntimeBackend) -> None:
         """Register cleanup before startup can partially fail."""
@@ -221,8 +212,6 @@ class Deployment:
     async def start(self) -> None:
         try:
             await self._strategy.start(self)
-            if self.execution_backend is None:
-                raise ValueError("deployment strategy must bind the workspace")
             if self.harness is not None and (
                 self.harness_backend is None
                 or self.harness_backend is self.execution_backend
@@ -234,18 +223,9 @@ class Deployment:
             await self.close()
             raise
 
-    def connection(self, workspace: Runtime) -> ExecutionConnection:
-        """Bind workspace execution to one connection, independent of the runtime backend."""
-        if self.harness_backend is None:
-            raise ValueError(
-                "harness execution requires a dedicated harness runtime apart from the workspace"
-            )
-        return ExecutionConnection(workspace)
-
     @property
     def workspace(self) -> Runtime:
         """Runtime view where task commands execute and task files live."""
-        assert self.execution_backend is not None
         if self.borrowed_runtime is not None:
             return self.borrowed_runtime.with_env(self.env)
         return self.execution_backend.bind(env=self.env)
@@ -325,9 +305,7 @@ class Deployment:
     @property
     def snapshot_backends(self) -> dict[str, RuntimeBackend]:
         """Live rollout roles, also available during cleanup after partial startup."""
-        roles = {}
-        if self.execution_backend is not None:
-            roles[WORKSPACE] = self.execution_backend
+        roles = {WORKSPACE: self.execution_backend}
         if self.harness_backend is not None:
             roles[HARNESS] = self.harness_backend
         for name in self.tool_vms:
@@ -340,7 +318,7 @@ class Deployment:
     ) -> dict[str, Snapshot]:
         """Name the complete live rollout checkpoint before its VMs finish pausing."""
         roles = self.snapshot_backends
-        if WORKSPACE not in roles or HARNESS not in roles:
+        if HARNESS not in roles:
             raise ValueError("a live checkpoint requires both workspace and harness")
         workspace = roles[WORKSPACE]
         if self.borrowed_runtime is None:

@@ -270,7 +270,7 @@ async def run_chat_loop(
     messages: list[dict],
     dispatch: dict,
     servers: dict,
-    tool_client: httpx.AsyncClient | None,
+    tool_client: httpx.AsyncClient,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
     while True:
@@ -292,42 +292,32 @@ async def run_chat_loop(
         tool_result_tokens = 0
         for call in message.tool_calls:
             name = call.function.name
-            tool_message = {
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": "",
-                "name": name,
-            }
-            if args.tool_interception_url:
-                assert tool_client is not None
-                decision = await gate_tool_call(
-                    tool_client, args.tool_interception_url, args.api_key, call
-                )
-                if decision["action"] in ("deny", "result"):
-                    resolved = bound_tool_message(decision["message"])
-                    messages.append(resolved)
-                    tool_result_tokens += estimated_tokens(
-                        str(resolved.get("content", ""))
-                    )
-                    continue
-                if decision["action"] != "allow" or name not in dispatch:
-                    raise RuntimeError("remote tool gate allowed local execution")
-            elif name not in dispatch:
-                raise RuntimeError("tool call has no gate")
-            try:
-                tool_args = json.loads(call.function.arguments or "{}")
-            except json.JSONDecodeError as e:
-                content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
-            else:
-                # Valid JSON can still be a non-object (`[]`, `42`, `null`).
-                if not isinstance(tool_args, dict):
-                    content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
+            decision = await gate_tool_call(
+                tool_client, args.tool_interception_url, args.api_key, call
+            )
+            if decision["action"] in ("deny", "result"):
+                tool_message = decision["message"]
+            elif decision["action"] == "allow" and name in dispatch:
+                try:
+                    tool_args = json.loads(call.function.arguments or "{}")
+                except json.JSONDecodeError as e:
+                    content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
                 else:
-                    content = await call_mcp(servers, dispatch, name, tool_args)
-            tool_message["content"] = content
+                    if not isinstance(tool_args, dict):
+                        content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
+                    else:
+                        content = await call_mcp(servers, dispatch, name, tool_args)
+                tool_message = {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": content,
+                    "name": name,
+                }
+            else:
+                raise RuntimeError("remote tool gate allowed local execution")
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
-            tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+            tool_result_tokens += estimated_tokens(str(tool_message.get("content", "")))
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
@@ -350,7 +340,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--system-prompt-file", default="")
     parser.add_argument("--initial-messages-file", default="")
     parser.add_argument("--mcp-config", default="")
-    parser.add_argument("--tool-interception-url", default="")
+    parser.add_argument("--tool-interception-url", required=True)
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
@@ -371,11 +361,6 @@ async def main() -> None:
         timeout=httpx.Timeout(600.0 if args.bash else None, connect=5.0),
         http_client=DefaultAsyncHttpxClient(verify=certifi.where()),
     )
-    tool_client = (
-        httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0))
-        if args.tool_interception_url
-        else None
-    )
     config = json.loads(args.mcp_config or "{}")
     tools = [BASH_TOOL] if args.bash else []
     reserved = {"bash"} if args.bash else set()
@@ -385,7 +370,10 @@ async def main() -> None:
     if args.browser:
         tools.append(BROWSER_TOOL)
         reserved.add("browser")
-    async with AsyncExitStack() as mcp_stack:
+    async with (
+        httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0)) as tool_client,
+        AsyncExitStack() as mcp_stack,
+    ):
         if config.get("mcpServers"):
             mcp_tools, dispatch, servers = await asyncio.wait_for(
                 connect_mcp(config, mcp_stack, reserved),
@@ -421,8 +409,6 @@ async def main() -> None:
         except CompactionFailed as error:
             traceback.print_exc()
             raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
-    if tool_client is not None:
-        await tool_client.aclose()
 
 
 # Inert on package import; the entry point once this module ends the bundled script.

@@ -119,6 +119,15 @@ async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
     assert env["PYTHONPATH"].startswith("/var/tmp/vf-extra-")
 
 
+async def test_daemon_requires_the_harness_for_tool_policy():
+    from verifiers.v1.interception.harness_session import _build_daemon_session
+
+    with pytest.raises(ModuleNotFoundError, match="unpackaged_harness"):
+        await _build_daemon_session(
+            {"harness_cls": "unpackaged_harness:Harness"}, SimpleNamespace()
+        )
+
+
 async def test_host_interception_has_no_workspace_fs(session) -> None:
     assert not hasattr(session, "workspace_fs")
     async with (
@@ -344,7 +353,6 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
     base = handle.url
     view = tmp_path / "mnt"
     mount = WorkspaceFuseMount(
-        remote_root=str(workspace),
         mountpoint=str(view),
         url=f"{base}/workspace-fs",
         secret="box-secret",
@@ -641,16 +649,22 @@ async def test_harness_session_handle_failure_detects_dead_daemon(
     assert "fatal: boom" in str(err)
 
 
-async def test_route_update_is_checked(tmp_path, local_runtime):
+async def test_route_update_is_checked(tmp_path, local_runtime, monkeypatch):
     rt = local_runtime
-    route_path = str(tmp_path / "route.json")
+    route_path = str(tmp_path / "route with spaces.json")
     assert route_config("https://host/base", {"state": "s1"}) == (
         b'{"upstream": "https://host/base", "tokens": {"state": "s1"}}'
     )
-    await write_route(rt, route_path, "https://host/base", {"state": "s1"})  # type: ignore[arg-type]
+    await write_route(rt, route_path, "https://host/base", {"state": "s1"})
     assert read_route(route_path) == ("https://host/base", {"state": "s1"})
+    monkeypatch.setattr(
+        rt.backend,
+        "run",
+        AsyncMock(return_value=SimpleNamespace(exit_code=1, stderr="failed")),
+    )
     with pytest.raises(RelayError, match="did not move"):
-        await write_route(rt, route_path, "https://x/base", {}, then="false")  # type: ignore[arg-type]
+        await write_route(rt, route_path, "https://x/base", {})
+    assert read_route(route_path) == ("https://host/base", {"state": "s1"})
 
 
 async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
@@ -793,9 +807,10 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         assert (dest_dir / "weird\nname.txt").read_text() == "newline ok\n"
 
 
-async def test_gateway_client_retries_401_until_reconfigured() -> None:
+async def test_gateway_client_retries_401_until_reconfigured(monkeypatch) -> None:
     from aiohttp import web
 
+    from verifiers.v1.interception import harness_session
     from verifiers.v1.interception.server import SERVER_HEADER
 
     current_token = "new-token"
@@ -823,12 +838,8 @@ async def test_gateway_client_retries_401_until_reconfigured() -> None:
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-    gw = GatewayClient(
-        f"http://127.0.0.1:{port}",
-        "stale-token",
-        retry_seconds=5.0,
-        backoff_initial=2.0,
-    )
+    url = f"http://127.0.0.1:{port}"
+    gw = GatewayClient(url, "stale-token")
     try:
         call_task = asyncio.create_task(gw.post_json("/gateway/turn", {"x": 1}))
         while not seen_tokens:
@@ -839,15 +850,10 @@ async def test_gateway_client_retries_401_until_reconfigured() -> None:
         assert body == {"ok": True}
         assert seen_tokens == ["Bearer stale-token", f"Bearer {current_token}"]
 
-        # A permanent 401 surfaces `(401, data)` once `auth_retry_seconds` expires
-        # instead of retrying for `retry_seconds` and raising `ConnectionError`.
-        bad_gw = GatewayClient(
-            f"http://127.0.0.1:{port}",
-            "permanently-invalid",
-            retry_seconds=60.0,
-            auth_retry_seconds=0.05,
-            backoff_initial=0.02,
-        )
+        # A permanent 401 returns the response once the token rotation window expires.
+        monkeypatch.setattr(harness_session, "GATEWAY_AUTH_RETRY_SECONDS", 0.05)
+        monkeypatch.setattr(harness_session, "GATEWAY_BACKOFF_INITIAL", 0.02)
+        bad_gw = GatewayClient(url, "permanently-invalid")
         try:
             bad_status, bad_body = await bad_gw.post_json("/gateway/turn", {"x": 2})
             assert bad_status == 401

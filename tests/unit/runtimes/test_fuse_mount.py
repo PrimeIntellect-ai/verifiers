@@ -83,13 +83,22 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
     monkeypatch.setattr(DockerBackend, "start", start)
     stopped = []
     monkeypatch.setattr(DockerBackend, "cleanup", lambda self: stopped.append(self))
-    d = Deployment(ws, harness=HarnessSpec(needs_workspace_fs=needs_fs))
+    d = (
+        ws.deploy(harness=HarnessSpec(needs_workspace_fs=True))
+        if needs_fs
+        else ws.deploy()
+    )
     try:
         await d.start()
         harness = d.harness_backend
         assert isinstance(harness, DockerBackend) and harness is not ws
         assert set(started) == {ws, harness}
-        assert harness.config.gpu is None and harness.config.image != ws.config.image
+        assert harness.config.gpu is None
+        assert (
+            harness.config.image
+            == "ghcr.io/primeintellect-ai/verifiers-harness-base:v1"
+        )
+        assert (harness.config.cpu, harness.config.memory) == (2, 4)
         assert (ws._workspace_volume is not None) == needs_fs
         assert harness._workspace_volume == ws._workspace_volume
     finally:
@@ -122,7 +131,6 @@ async def test_root_workdir_rejected_for_workspace_fs_harness() -> None:
         ws_backend,
         harness=HarnessSpec(needs_workspace_fs=True),
     )
-    rollout.deployment.execution_backend = ws_backend
     rollout.deployment.harness_backend = harness_backend
     rollout._harness_runtime = harness_backend.bind()
 
@@ -156,7 +164,7 @@ async def mounted_workspace(workspace):
     runtime, root = workspace
     fs = WorkspaceFSClient(runtime, str(root))
     rpc = _LoopRPC(fs, asyncio.get_running_loop())
-    return root, fs, _make_fuse_ops(rpc, mountpoint=str(root), cache_ttl=30.0)
+    return root, fs, _make_fuse_ops(rpc, mountpoint=str(root))
 
 
 class _LoopRPC:
@@ -280,7 +288,7 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
     # Keep fs op_timeout > rpc timeout so _LoopRPC exercises fut.cancel()
     fs_hung = WorkspaceFSClient(hung, "/workspace", op_timeout=5.0)  # type: ignore[arg-type]
     rpc_hung = _LoopRPC(fs_hung, loop, timeout=0.1)
-    ops_hung = _make_fuse_ops(rpc_hung, ready_path="/tmp/r", pid_path="/tmp/p")
+    ops_hung = _make_fuse_ops(rpc_hung)
 
     def probe_hung() -> int:
         with pytest.raises(FuseOSError) as exc_info:
@@ -307,7 +315,7 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
     dead = DeadRuntime()
     fs_dead = WorkspaceFSClient(dead, "/workspace")  # type: ignore[arg-type]
     rpc_dead = _LoopRPC(fs_dead, loop, timeout=1.0)
-    ops_dead = _make_fuse_ops(rpc_dead, ready_path="/tmp/r", pid_path="/tmp/p")
+    ops_dead = _make_fuse_ops(rpc_dead)
 
     def probe_circuit() -> None:
         # 3 consecutive SandboxErrors map cleanly to FuseOSError(EIO) and trip the circuit breaker
@@ -452,7 +460,7 @@ async def test_persistent_fs_worker_over_execution_bridge_and_fallback(
     from verifiers.v1.runtimes.execution import ExecutionConnection
 
     with pytest.raises(ValueError, match="loopback /workspace-fs url"):
-        await WorkspaceFuseMount(mountpoint="/tmp/unused").mount()
+        await WorkspaceFuseMount(mountpoint="/tmp/unused", url="", secret="").mount()
 
     rt, ws_dir = workspace
     (ws_dir / "hello.txt").write_text("from worker")
@@ -532,7 +540,7 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(
         (ws_dir / "present.txt").write_text("abc")
         os.mkfifo(ws_dir / "fifo")
         rpc = _LoopRPC(fs, asyncio.get_running_loop())
-        ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir), cache_ttl=30.0)
+        ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
 
         def check_ops() -> None:
             # 1. Evicting _stat_cache while _dir_cache is warm still finds existing child

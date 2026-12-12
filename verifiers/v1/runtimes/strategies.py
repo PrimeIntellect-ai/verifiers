@@ -4,12 +4,6 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 
-from verifiers.v1.configs.deployment import (
-    DEFAULT_HARNESS_CPU,
-    DEFAULT_HARNESS_MEMORY,
-    DOCKER_HARNESS_IMAGE,
-    HARNESS_IMAGE,
-)
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
@@ -40,36 +34,26 @@ def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
     spec = d.harness
     if spec is None:
         return None
-    assert d.execution_backend is not None
-    workspace = d.execution_backend.config
-    config = workspace
+    workspace = config = d.execution_backend.config
     if isinstance(workspace, (DockerConfig, PrimeConfig)):
-        overrides = d.config.harness
-        policy = d.execution_network
-        assert isinstance(policy, NetworkPolicyConfig)
-        options = overrides.model_dump(exclude={"labels"}, exclude_none=True)
-        if not overrides.image:
-            base = (
-                HARNESS_IMAGE
-                if isinstance(workspace, PrimeConfig)
-                else DOCKER_HARNESS_IMAGE
-            )
-            options["image"] = spec.image(workspace.type) if spec.image else base
-        options.setdefault("cpu", DEFAULT_HARNESS_CPU)
-        options.setdefault("memory", DEFAULT_HARNESS_MEMORY)
-        options.update(
-            workdir=workspace.workdir, allow=policy.allow, block=policy.block
+        # Copy only placement and network fields. Docker ignores Prime-only keys.
+        config = type(workspace)(
+            image=spec.image(workspace.type),
+            cpu=2,
+            memory=4,
+            **workspace.model_dump(
+                include={
+                    "workdir",
+                    "allow",
+                    "block",
+                    "region",
+                    "labels",
+                    "idle_timeout",
+                    "creates_per_min",
+                    "snapshots_per_min",
+                }
+            ),
         )
-        if isinstance(workspace, PrimeConfig):
-            config = PrimeConfig(
-                **options,
-                region=workspace.region,
-                labels=list(dict.fromkeys([*workspace.labels, *overrides.labels])),
-                idle_timeout=workspace.idle_timeout,
-                creates_per_min=workspace.creates_per_min,
-            )
-        else:
-            config = DockerConfig(**options)
     elif "mounts" in type(workspace).model_fields:
         config = workspace.model_copy(update={"mounts": {}})
     if spec.restore is not None:
@@ -89,9 +73,7 @@ class _DirectDeployment(_DeploymentStrategy):
     """Local, borrowed, or standalone deployment without a Prime LAN."""
 
     async def start(self, d):
-        workspace = d.execution_backend = (
-            d.borrowed_runtime.backend if d.borrowed_runtime is not None else d.backend
-        )
+        workspace = d.execution_backend
         docker = d.harness is not None and isinstance(workspace, DockerBackend)
         pending = []
         if d.borrowed_runtime is None:
@@ -119,20 +101,15 @@ class _DirectDeployment(_DeploymentStrategy):
         d.target_backends = {"main": workspace}
 
     async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
-        assert d.harness_backend is not None
-        await d.harness_backend.prepare_execution(routes)
-        if isinstance(d.execution_network, NetworkPolicyConfig):
+        await super().prepare_execution(d, routes)
+        if isinstance(d.execution_backend.config, NetworkPolicyConfig):
             await _prepare_split_workspace(d, control_routes or [])
-
-    async def stop_execution(self, d):
-        if d.borrowed_runtime is None and d.execution_backend is not None:
-            await d.execution_backend.stop()
 
 
 async def _prepare_split_workspace(d, control_routes: list[str]):
     await d.resources.enter_async_context(
         d.execution_backend.workspace_network(
-            d.execution_network,
+            d.execution_backend.config,
             control_routes,
             borrowed=d.borrowed_runtime is not None,
         )
@@ -141,13 +118,11 @@ async def _prepare_split_workspace(d, control_routes: list[str]):
 
 class _ContainerDeployment(_DeploymentStrategy):
     async def start(self, d):
-        if d.borrowed_runtime is not None:
-            raise ValueError("a composed deployment cannot borrow a single target")
         needs_fs = d.harness is not None and d.harness.needs_workspace_fs
         ws_volume = f"vf-ws-{uuid.uuid4().hex[:16]}" if needs_fs else None
         services, self._stop_main = await d.resources.enter_async_context(
             compose_services(
-                d.backend.config,
+                d.execution_backend.config,
                 d.spec,
                 d.env,
                 trust_compose=d.config.trust_compose,
@@ -170,10 +145,6 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
     _apply_internal_at_start: bool = True
 
     async def start(self, d):
-        if d.borrowed_runtime is not None:
-            raise ValueError(
-                "a deployment with service VMs cannot borrow a single target"
-            )
         native = isinstance(d.spec, ServicesSpec)
         services = d.spec.services if native else {}
         if native:
@@ -183,8 +154,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             names = ", ".join(sorted(overlap))
             raise ValueError(f"tool server VM name collides with task service: {names}")
         members = {**services, **d.tool_vms}
-        d.backend.env = d.env
-        d.execution_backend = d.backend
+        d.execution_backend.env = d.env
         d.harness_backend = _prepare_harness_backend(d)
         assert d.harness_backend is None or isinstance(d.harness_backend, PrimeBackend)
         vms = await d.resources.enter_async_context(
@@ -213,8 +183,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             )
 
     async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
-        assert d.harness_backend is not None
-        calls = [d.harness_backend.prepare_execution(routes)]
+        calls = [super().prepare_execution(d, routes)]
         for name, backend in d.target_backends.items():
             if name == "main":
                 calls.append(_prepare_split_workspace(d, control_routes or []))
@@ -226,10 +195,6 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 )
                 calls.append(backend.prepare_execution(own))
         await run_concurrently(*calls)
-
-    async def stop_execution(self, d):
-        if d.execution_backend is not None:
-            await d.execution_backend.stop()
 
 
 class _NativeComposeDeployment(_PrivateNetworkDeployment):
@@ -249,20 +214,17 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
     async def start(self, d):
         from verifiers.v1.runtimes.native_compose import NativeProcesses, prepare_native
 
-        if d.borrowed_runtime is not None:
-            raise ValueError("a composed deployment cannot borrow a single target")
         services = await prepare_native(
-            d.backend.config.model_copy(
-                update={"workdir": d.backend._workdir_override}
+            d.execution_backend.config.model_copy(
+                update={"workdir": d.execution_backend._workdir_override}
             ),
             d.spec,
             d.env,
         )
         main = services["main"]
-        d.backend.config = main.config
-        d.execution_network = main.config
+        d.execution_backend.config = main.config
         for field, value in main.config.model_dump().items():
-            setattr(d.backend.info, field, value)
+            setattr(d.execution_backend.info, field, value)
         d.env = main.env
         networks_by_name: dict[str, list[str]] = {}
         for name, service in services.items():
@@ -300,9 +262,12 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         await super().stop_execution(d)
 
 
-def _deployment_strategy(
-    backend, spec, tool_vms=None, *, has_harness: bool = False, borrowed: bool = False
-):
+def _deployment_strategy(d: Deployment) -> _DeploymentStrategy:
+    backend, spec = d.execution_backend, d.spec
+    if d.borrowed_runtime is not None:
+        if spec is not None or d.tool_vms:
+            raise ValueError("a deployment with services cannot borrow a single target")
+        return _DirectDeployment()
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")
@@ -316,12 +281,6 @@ def _deployment_strategy(
                 "cannot run Compose services; use ServicesSpec on Prime or local Docker"
             )
         return _ContainerDeployment()
-    # Every owned Prime split rollout (even 2-VM workspace + harness with no tool VMs)
-    # joins a Prime private LAN so both VMs share gang placement, LAN rules, and
-    # atomic network snapshots. Borrowed Prime workspaces (e.g. agent.provision()) are
-    # already booted outside a LAN and stay on _DirectDeployment.
-    if isinstance(backend, PrimeBackend) and (
-        tool_vms or (has_harness and not borrowed)
-    ):
+    if isinstance(backend, PrimeBackend) and (d.harness or d.tool_vms):
         return _PrivateNetworkDeployment()
     return _DirectDeployment()

@@ -24,23 +24,18 @@ jobs:
         run: |
           uv run python - <<'PY' >> "$GITHUB_OUTPUT"
           import json
-          from verifiers.v1.configs.deployment import DOCKER_HARNESS_IMAGE_PREFIX
           from verifiers.v1.utils.loaders import builtin_harness_ids, load_harness, harness_config_type
 
-          seen = {"base": "v1"}
+          images = {}
           for hid in builtin_harness_ids():
               h = load_harness(harness_config_type(hid)(id=hid))
-              seen[h.harness_target] = h.harness_tag
-          items = [
-              {
+              target = h.HARNESS_TARGET or "base"
+              images[target] = {
                   "target": target,
-                  "tag": tag,
-                  "image": f"{DOCKER_HARNESS_IMAGE_PREFIX}-{target}:{tag}",
-                  "prime_image": f"verifiers-harness-{target}:{tag}",
+                  "image": h.harness_image("docker"),
+                  "prime_image": h.harness_image("prime").rsplit("/", 1)[-1],
               }
-              for target, tag in sorted(seen.items())
-          ]
-          print("matrix=" + json.dumps({"include": items}))
+          print("matrix=" + json.dumps({"include": list(images.values())}))
           PY
 
   publish:
@@ -86,12 +81,7 @@ jobs:
             exit 0
           fi
           manifest="$(mktemp --suffix=.jsonl)"
-          python3 - <<'PY' > "$manifest"
-          import json, os
-
-          for item in json.loads(os.environ["MATRIX"])["include"]:
-              print(json.dumps({"source": item["image"], "image": item["prime_image"]}))
-          PY
+          jq -c '.include[] | {source: .image, image: .prime_image}' <<< "$MATRIX" > "$manifest"
           uvx --from prime prime images push-bulk \
             --manifest "$manifest" \
             --public \

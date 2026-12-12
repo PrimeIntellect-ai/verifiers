@@ -6,7 +6,7 @@ A `Runtime` provides command and file access inside a sandbox with immutable use
 
 Every runtime runs commands, reads and writes files, and starts background services. The runtimes differ in where they run and which features they support:
 
-- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for fast local debugging with lightweight harnesses such as `bash` or `null`.
+- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
 - **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
 - **`prime`** runs the harness and workspace in separate Prime VMs. It uses your Prime Intellect credentials, supports high-concurrency evaluation and training, and enforces hard `disk` limits.
 - **`custom`** loads a runtime from your own package. See [runtime plugins](#runtime-plugins).
@@ -191,9 +191,11 @@ A `Deployment` coordinates all execution resources for a single rollout attempt:
 
 The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live. Toolsets run in their own runtimes or named task services.
 
-On Docker and Prime, the harness sandbox owns the model loop and interception credentials. Task setup, commands, artifacts, and task scoring use the workspace. Managed workspaces enforce task network rules and exclude framework control endpoints. A trusted local Docker Compose project owns its service networks and requires unrestricted workspace egress. Traces record both `agent.runtime` and `agent.harness_runtime`.
+On Prime and Docker, every agent runs in a dedicated harness sandbox with 2 CPUs and 4 GB of memory. The harness owns the model loop and interception credentials. Task setup, shell commands, artifacts, and scoring use the workspace. Traces record both `agent.runtime` and `agent.harness_runtime`.
 
-Each rollout owns its harness sandbox (`agent.deployment.harness`). Each harness uses its own pre-built image (`ghcr.io/primeintellect-ai/verifiers-harness-<target>:<tag>` on Docker and `prime/primeintellect/verifiers-harness-<target>:<tag>` on Prime, or the shared `-base:v1` image for `bash` and `null`), while the task selects its own workspace image. With a borrowed workspace (`agent.run(task, runtime=...)`), the caller controls the workspace lifetime. Use `agent.provision()` or `verifiers.v1.runtimes.provision_runtime()` for a borrowable Docker workspace so the runtime can enforce the policy when the rollout starts.
+Select the provider and workspace resources under `env.agent.runtime`. Remove `env.agent.deployment.mode` and any `[env.agent.deployment.harness]` overrides from older configs. Only `trust_compose` remains under `env.agent.deployment`. The harness picks its own image from `prime/primeintellect/verifiers-harness-<target>:<tag>` on Prime or `ghcr.io/primeintellect-ai/verifiers-harness-<target>:<tag>` on Docker. Bash and Null share the `-base:v1` image.
+
+Managed workspaces enforce task network rules and exclude framework control endpoints. A trusted local Docker Compose project owns its service networks and requires unrestricted workspace egress. When lending a workspace to `agent.run(task, runtime=...)`, the caller controls its lifetime. Use `agent.provision()` or `verifiers.v1.runtimes.provision_runtime()` for a Docker workspace that can enforce the policy at rollout start.
 
 Only harnesses with `needs_workspace_fs` mount the workspace. Prime uses FUSE. Docker shares a volume at the workspace’s resolved working directory, seeded from the task image. Shell and worker commands run in the workspace. On Prime, owned pairs and any service or tool VMs join one private LAN. See [split harness execution](harnesses.md#split-execution).
 

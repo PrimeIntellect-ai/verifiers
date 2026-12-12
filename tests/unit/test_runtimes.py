@@ -50,7 +50,6 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.backends.subprocess import signal_process
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
-from verifiers.v1.runtimes.strategies import _deployment_strategy
 from verifiers.v1.utils.compile import resolve_runtime_config
 
 RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
@@ -309,7 +308,7 @@ async def test_compose(runtime, tmp_path) -> None:
     if not backend_cls(runtime).SUPPORTS_COMPOSE:
         backend = SimpleNamespace(type=runtime.type, SUPPORTS_COMPOSE=False)
         with refused(runtime, ValueError, "cannot run Compose services"):
-            _deployment_strategy(backend, ComposeSpec(directory="."))
+            vf.Deployment(backend, spec=ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
     if not docker_available():
@@ -323,7 +322,7 @@ async def test_compose(runtime, tmp_path) -> None:
     )
     spec = ComposeSpec(directory=str(tmp_path), file="docker-compose.yaml")
     deployment = make_backend(runtime).deploy(
-        spec=spec, config=vf.DeploymentConfig(trust_compose=True)
+        spec=spec, harness=None, config=vf.DeploymentConfig(trust_compose=True)
     )
     try:
         async with asyncio.timeout(TIMEOUT):
