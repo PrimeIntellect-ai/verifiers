@@ -481,8 +481,21 @@ def test_parallel_commit_reconciles_only_token_identical_prefixes():
     assert [node.token_ids.tolist() for node in roots] == [[1, 2], [1, 99]]
     assert trace.num_branches == 3
 
+    # Both the live index and one rebuilt from a saved trace must find the older fork.
+    for current in (trace, vf.Trace.model_validate(trace.model_dump())):
+        pending = graph.prepare_turn(current, [system])
+        assert pending.prefix_node_ids == [3]
+        answer = _response(vf.AssistantMessage(content="D"))
+        answer.tokens = TurnTokens(
+            prompt_ids=[1, 2], completion_ids=[6], message_spans=[(0, 2)]
+        )
+        node = pending.commit(answer)
+        assert current.nodes[node].parent == 0
+        assert len(current.nodes) == 6
 
-def test_parallel_commit_reconciles_unspanned_assistant_tokens():
+
+@pytest.mark.parametrize("user_span", [(0, 1), None])
+def test_parallel_commit_reconciles_unspanned_assistant_tokens(user_span):
     """A concurrently committed sampled assistant can be unspanned when it reappears in a
     prompt. Its stored physical tokens still delimit that message and must not shift onto the
     following input node."""
@@ -517,7 +530,7 @@ def test_parallel_commit_reconciles_unspanned_assistant_tokens():
             tokens=TurnTokens(
                 prompt_ids=[1, 2, 3, 4],
                 completion_ids=[5],
-                message_spans=[(0, 1), None, (3, 4)],
+                message_spans=[user_span, None, (3, 4)],
             ),
         )
     )
