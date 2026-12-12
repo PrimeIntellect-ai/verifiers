@@ -243,7 +243,7 @@ def _tool_result(item: dict) -> ToolMessage:
         elif isinstance(output, str):
             content = output
         else:
-            content = json.dumps(output) if output is not None else ""
+            content = json.dumps(output, sort_keys=True) if output is not None else ""
     return ToolMessage(
         tool_call_id=item.get("call_id") or item.get("id") or "",
         name=name,
@@ -273,6 +273,11 @@ def _rewrite_output(
         raise TypeError(f"{kind} requires text")
     if kind != "shell_call_output":
         return new
+    return edited_shell_output(raw, new)
+
+
+def edited_shell_output(raw: object, new: str) -> list[dict]:
+    """Validate a Responses shell edit against its original output chunks."""
     edited = json.loads(new)
     if (
         not isinstance(edited, list)
@@ -395,7 +400,7 @@ def fold_assistant(items: list[dict] | None) -> AssistantMessage:
                     id=item.get("call_id") or item.get("id") or "",
                     type="custom",
                     name=kind.removesuffix("_call"),
-                    arguments=json.dumps(action),
+                    arguments=json.dumps(action, sort_keys=True),
                 )
             )
         else:

@@ -38,8 +38,12 @@ from verifiers.v1.clients import Client, ModelContext, ModelRoute
 from verifiers.v1.configs.harness import DialectName
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
+from verifiers.v1.dialects.responses import edited_shell_output
 from verifiers.v1.errors import HarnessError, RolloutError, TaskError
-from verifiers.v1.harnesses.utils.compaction import bound_tool_message
+from verifiers.v1.harnesses.utils.compaction import (
+    bound_tool_message,
+    truncate_tool_output,
+)
 from verifiers.v1.trace import InterceptRecord, ModelCall, Trace
 from verifiers.v1.types import (
     AssistantMessage,
@@ -230,8 +234,33 @@ def _align_nodes(
     return mapping
 
 
+def _bound_tool_edit(
+    before: ToolMessage, after: ToolMessage, dialect: DialectName | None
+) -> ToolMessage:
+    if (
+        dialect == "responses"
+        and before.name == "shell"
+        and isinstance(before.content, str)
+        and before.content.startswith("[")
+        and isinstance(after.content, str)
+    ):
+        # Truncating the JSON envelope can turn a valid edit into invalid JSON.
+        # Bound changed fields and pin the exact representation parsed on replay.
+        original = json.loads(before.content)
+        chunks = edited_shell_output(original, after.content)
+        for old, new in zip(original, chunks, strict=True):
+            for field in ("stdout", "stderr"):
+                if old[field] != new[field]:
+                    new[field] = truncate_tool_output(new[field])
+        return after.model_copy(update={"content": json.dumps(chunks, sort_keys=True)})
+    return ToolMessage.model_validate(bound_tool_message(after.model_dump()))
+
+
 def _diff_request_rewrite(
-    current: Request, result: Request, active: set[int]
+    current: Request,
+    result: Request,
+    active: set[int],
+    dialect: DialectName | None = None,
 ) -> list[int]:
     """Validate a request rewrite in place and return the positions that changed."""
     if len(result.messages) != len(current.messages):
@@ -254,7 +283,7 @@ def _diff_request_rewrite(
             )
         if isinstance(after, ToolMessage):
             assert isinstance(before, ToolMessage)
-            after = ToolMessage.model_validate(bound_tool_message(after.model_dump()))
+            after = _bound_tool_edit(before, after, dialect)
             result.messages[pos] = after
             if after.tool_call_id != before.tool_call_id or after.name != before.name:
                 raise ValueError(
@@ -877,6 +906,7 @@ class RolloutSession:
         current: Request,
         active: set[int],
         node: int | None,
+        dialect: DialectName | None,
     ) -> tuple[Request, list[PendingRewrite]]:
         if not active:
             return current, []
@@ -891,7 +921,7 @@ class RolloutSession:
             if raw is None:
                 continue
             result, info = unpack_hook(raw, Request)
-            changed = _diff_request_rewrite(current, result, active)
+            changed = _diff_request_rewrite(current, result, active, dialect)
             if not changed:
                 continue
             current = result
@@ -968,7 +998,7 @@ class RolloutSession:
                 active = {pos for pos in candidates if previous <= pos < end}
                 current = request.model_copy(update={"messages": messages[:end]})
                 current, step_records = await self._rewrite_boundary(
-                    current, active, node
+                    current, active, node, dialect
                 )
                 records.extend(step_records)
                 messages[:end] = current.messages
@@ -1278,6 +1308,15 @@ class RolloutSession:
             if verdict == probe:
                 self.tool_decisions[key] = None
                 continue
+            if dialect == "responses" and any(
+                item.get("type") in ("shell_call", "computer_call")
+                and (item.get("call_id") or item.get("id")) == call.id
+                for item in assistant.provider_state or []
+            ):
+                # A denied call has no exit status or screenshot. Stop before
+                # dispatch instead of pinning text we cannot replay on this wire.
+                self.pinned_tool_results.pop(key, None)
+                return records[-1].handler, records[-1].info
             if not self.gates_tools or (
                 self._legacy_codex_gate
                 and dialect == "responses"
