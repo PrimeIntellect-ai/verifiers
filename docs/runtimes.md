@@ -191,7 +191,7 @@ A `Deployment` coordinates all execution resources for a single rollout attempt:
 
 The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live. Toolsets run in their own runtimes or named task services.
 
-On Prime and Docker, every agent runs in a dedicated harness sandbox with 2 CPUs and 4 GB of memory. The harness owns the model loop and interception credentials. Task setup, shell commands, artifacts, and scoring use the workspace. Traces record both `agent.runtime` and `agent.harness_runtime`.
+On Prime and Docker, each agent runs in a dedicated harness sandbox configured with 1 vCPU, 4 GB of memory, and 4 GB of disk. Docker treats the disk size as advisory. The harness owns the model loop and interception credentials. Task setup, shell commands, artifacts, and scoring use the workspace. Traces record both `agent.runtime` and `agent.harness_runtime`.
 
 Select the provider and workspace resources under `env.agent.runtime`. Remove `env.agent.deployment.mode` and any `[env.agent.deployment.harness]` overrides from older configs. Only `trust_compose` remains under `env.agent.deployment`. The harness picks its own image from `prime/primeintellect/verifiers-harness-<target>:<tag>` on Prime or `ghcr.io/primeintellect-ai/verifiers-harness-<target>:<tag>` on Docker. Bash and Null share the `-base:v1` image.
 

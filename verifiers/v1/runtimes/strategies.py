@@ -39,8 +39,9 @@ def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
         # Copy only placement and network fields. Docker ignores Prime-only keys.
         config = type(workspace)(
             image=spec.image(workspace.type),
-            cpu=2,
+            cpu=1,
             memory=4,
+            disk=4,
             **workspace.model_dump(
                 include={
                     "workdir",

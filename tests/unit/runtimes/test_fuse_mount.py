@@ -93,12 +93,10 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
         harness = d.harness_backend
         assert isinstance(harness, DockerBackend) and harness is not ws
         assert set(started) == {ws, harness}
-        assert harness.config.gpu is None
-        assert (
-            harness.config.image
-            == "ghcr.io/primeintellect-ai/verifiers-harness-base:v1"
-        )
-        assert (harness.config.cpu, harness.config.memory) == (2, 4)
+        cfg = harness.config
+        assert cfg.gpu is None
+        assert cfg.image == "ghcr.io/primeintellect-ai/verifiers-harness-base:v1"
+        assert (cfg.cpu, cfg.memory, cfg.disk) == (1, 4, 4)
         assert (ws._workspace_volume is not None) == needs_fs
         assert harness._workspace_volume == ws._workspace_volume
     finally:

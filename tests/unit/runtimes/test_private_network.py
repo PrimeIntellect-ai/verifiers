@@ -444,9 +444,10 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
         await deployment.start()
         harness = deployment.harness_runtime
         assert harness.info.id != deployment.workspace.info.id
-        assert harness.config.image == "prime/primeintellect/verifiers-harness-base:v1"
-        assert (harness.config.cpu, harness.config.memory) == (2, 4)
-        assert harness.config.labels == ["test"] and harness.config.allow == []
+        cfg = harness.config
+        assert cfg.image == "prime/primeintellect/verifiers-harness-base:v1"
+        assert (cfg.cpu, cfg.memory, cfg.disk) == (1, 4, 4)
+        assert cfg.labels == ["test"] and cfg.allow == []
         assert harness.env == {} and deployment.workspace.env == {"TASK_ONLY": "yes"}
     finally:
         await deployment.close()
