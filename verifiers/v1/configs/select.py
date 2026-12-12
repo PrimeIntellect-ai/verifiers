@@ -1,6 +1,7 @@
 """Which of a taskset's tasks a run uses: `Taskset.select(SelectConfig)`, under
 `--select.*` on the run, debug and validate CLIs (`SelectCLIConfig`)."""
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -81,20 +82,56 @@ class TaskMatchConfig(BaseConfig):
             )
         return ranges
 
+    def filter_tail(self, previous: bytes, *, keep: bool) -> bytes:
+        """Possible positions in one repeating period, beyond all finite endpoints.
+
+        Ignore identities and finite starts. An empty mask proves an unbounded
+        stream would eventually have no matches, even after several filters.
+        """
+        classes = {
+            (span.step, span.start % span.step)
+            for item, span in zip(self.idx, self.idx_ranges(), strict=True)
+            if isinstance(item, str) and not item.split(":")[1]
+        }
+        period = len(previous)
+        covered = bytearray(period)
+        for step, offset in sorted(classes):
+            combined = math.lcm(period, step)
+            if combined > 65536:
+                # Never allocate a mask proportional to arbitrary user strides.
+                # Overestimate possible matches rather than reject a valid view.
+                if keep:
+                    return previous
+                continue
+            if combined != period:
+                covered *= combined // period
+                period = combined
+            covered[offset::step] = b"\x01" * (period // step)
+        return bytes(
+            previous[i % len(previous)] and bool(hit) == keep
+            for i, hit in enumerate(covered)
+        )
+
     @property
     def idx_tail(self) -> bool:
-        """Whether an `idx` slice names every position from some start on."""
-        return any(r.stop == sys.maxsize and r.step == 1 for r in self.idx_ranges())
+        """Whether open slices provably name every position from some start on."""
+        return not any(self.filter_tail(b"\x01", keep=False))
+
+    def idx_bound(self, *, tight: bool) -> int | None:
+        """Exclusive endpoint for a closed, position-only match."""
+        if not self.idx or self.ids or self.keys or self.names:
+            return None
+        if any(isinstance(item, str) and not item.split(":")[1] for item in self.idx):
+            return None
+        ranges = self.idx_ranges()
+        if tight:
+            return max(r[-1] for r in ranges) + 1
+        return max(r.stop for r in ranges)
 
     @property
     def idx_stop(self) -> int | None:
-        """One past the last position this can match, when it names only closed `idx`
-        ranges; None when a match could lie anywhere in the stream."""
-        ranges = self.idx_ranges()
-        if not ranges or self.ids or self.keys or self.names:
-            return None
-        stop = max(r.stop for r in ranges)
-        return None if stop == sys.maxsize else stop
+        """Largest configured exclusive endpoint for a closed, position-only match."""
+        return self.idx_bound(tight=False)
 
 
 def _parse_idx_item(item: int | str) -> int | str:

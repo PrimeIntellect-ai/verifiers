@@ -54,6 +54,8 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
     transform: Transform | None = None
     """Iteration transform carried by the views (see `_view`)."""
     _bounded: bool | None = None
+    _tail: bytes = b"\x01"
+    """Possible positions modulo a period on an unbounded stream."""
     _ordered: bool = True
     """Whether the view still yields tasks in `load()` order (no shuffle yet)."""
 
@@ -104,11 +106,16 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
             )
         # Positions arrive in increasing order until a shuffle, so reading can stop
         # past the last closed idx range.
-        idx_stop = config.idx_stop
-        stop = idx_stop if self._ordered else None
+        stop = config.idx_bound(tight=True) if self._ordered else None
         view = self._view(lambda tasks: _match(tasks, config, True, "include", stop))
-        if idx_stop is not None:
+        if stop is not None:
             view._bounded = True
+        elif not self.bounded:
+            view._tail = config.filter_tail(self._tail, keep=True)
+            if not any(view._tail):
+                raise ValueError(
+                    f"{type(self).__name__} is infinite - include leaves no matching positions in the tail"
+                )
         return view
 
     def exclude(self, **match: Any) -> Self:
@@ -116,12 +123,15 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
         position from some start on leaves an unbounded view nothing to yield past
         it, so that raises there."""
         config = TaskMatchConfig(**match)
-        if not self.bounded and config.idx_tail:
-            raise ValueError(
-                f"{type(self).__name__} is infinite - excluding an open idx range "
-                "drops every task after its start; exclude a closed range instead"
-            )
-        return self._view(lambda tasks: _match(tasks, config, False, "exclude", None))
+        view = self._view(lambda tasks: _match(tasks, config, False, "exclude", None))
+        if not self.bounded:
+            view._tail = config.filter_tail(self._tail, keep=False)
+            if not any(view._tail):
+                raise ValueError(
+                    f"{type(self).__name__} is infinite - excluding these open idx ranges "
+                    "eventually drops every task. Bound the source first."
+                )
+        return view
 
     def shuffle(self, seed: int = 0) -> Self:
         """A shuffled view under `seed` (materializes on iteration); raises on an
