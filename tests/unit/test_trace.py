@@ -449,3 +449,218 @@ def test_run_sampling_stays_with_run_client(pinned):
     if not pinned:
         expected |= {"temperature": 0.8, "top_k": 20}
     assert resolved.model_dump(exclude_none=True) == expected
+
+
+def test_saved_episode_preserves_none_agent_settings(tmp_path):
+    config = vf.AgentConfig(
+        checkpoint=None,
+        runtime={"type": "prime", "idle_timeout": None},
+        harness={"id": "bash", "compaction": None},
+        client={
+            "type": "train",
+            "timeout": {"connect": None},
+            "renderer": {"name": "inkling-2", "tool_parser": None},
+        },
+    )
+    rlm_config = vf.AgentConfig(
+        checkpoint=None,
+        harness={"id": "rlm", "max_total_tokens": None},
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    trace = vf.Trace(agent=vf.AgentInfo(config=config), task=task)
+    rlm_trace = vf.Trace(agent=vf.AgentInfo(config=rlm_config), task=task)
+    episode = vf.Episode(task=task, traces=[trace, rlm_trace], ok=True)
+
+    assert episode.to_json() == orjson.dumps(
+        episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
+    )
+
+    write_episode(tmp_path, episode)
+    saved_line = (tmp_path / "traces.jsonl").read_bytes()
+
+    for reloaded in (
+        vf.Episode.model_validate_json(episode.to_json()),
+        vf.Episode.model_validate(episode.to_record()),
+        vf.Episode.model_validate_json(saved_line),
+        vf.Episode.model_validate_json(episode.model_dump_json(exclude_none=True)),
+    ):
+        cfg = reloaded.traces[0].agent.config
+        assert cfg.checkpoint is None
+        assert cfg.runtime.idle_timeout is None
+        assert cfg.harness.compaction is None
+        assert cfg.client.timeout.connect is None
+        assert cfg.client.renderer.tool_parser is None
+        assert reloaded.traces[1].agent.config.harness.max_total_tokens is None
+
+    reloaded_trace = vf.Trace.model_validate_json(
+        trace.model_dump_json(exclude_none=True)
+    )
+    assert reloaded_trace.agent.config == config
+
+    # WireEpisode keeps harness-specific None overrides across re-serialization.
+    wire = vf.WireEpisode.model_validate_json(episode.to_json())
+    assert wire.traces[0].agent.config.harness.model_extra["compaction"] is None
+    resaved = vf.Episode.model_validate_json(wire.to_json())
+    assert resaved.traces[0].agent.config.harness.compaction is None
+    assert resaved.traces[0].agent.config.checkpoint is None
+    assert resaved.traces[0].agent.config.runtime.idle_timeout is None
+
+
+def test_saved_episode_still_omits_default_none_and_respects_filters():
+    default_task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    default_trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()), task=default_task
+    )
+    default_episode = vf.Episode(task=default_task, traces=[default_trace], ok=True)
+    default_cfg = default_episode.to_record()["traces"][0]["agent"]["config"]
+    for key in ("harness", "model", "client", "sampling", "max_turns"):
+        assert key not in default_cfg
+    assert "workdir" not in default_cfg["runtime"]
+    assert "region" not in default_cfg["runtime"]
+
+    off_config = vf.AgentConfig(
+        checkpoint=None, runtime={"type": "prime", "idle_timeout": None}
+    )
+    off_trace = vf.Trace(agent=vf.AgentInfo(config=off_config), task=default_task)
+    off_episode = vf.Episode(task=default_task, traces=[off_trace], ok=True)
+
+    exclude_spec = {
+        "traces": {
+            "__all__": {
+                "agent": {"config": {"checkpoint": True, "runtime": {"idle_timeout"}}}
+            }
+        }
+    }
+    excluded_record = off_episode.to_record(exclude=exclude_spec)
+    excluded = excluded_record["traces"][0]["agent"]["config"]
+    assert "checkpoint" not in excluded
+    assert "idle_timeout" not in excluded["runtime"]
+    assert off_episode.to_json(exclude=exclude_spec) == orjson.dumps(
+        excluded_record, option=orjson.OPT_SERIALIZE_NUMPY
+    )
+
+    included = off_trace.model_dump(
+        exclude_none=True, include={"agent": {"config": {"runtime"}}}
+    )["agent"]["config"]
+    assert "checkpoint" not in included
+    assert included["runtime"]["idle_timeout"] is None
+
+    unset_dump = off_trace.model_dump(exclude_none=True, exclude_unset=True)["agent"][
+        "config"
+    ]
+    assert unset_dump["checkpoint"] is None
+    assert unset_dump["runtime"]["idle_timeout"] is None
+    assert "network_notice" not in unset_dump
+
+    defaults_dump = off_trace.model_dump(exclude_none=True, exclude_defaults=True)[
+        "agent"
+    ]["config"]
+    assert defaults_dump["checkpoint"] is None
+    assert defaults_dump["runtime"]["idle_timeout"] is None
+
+
+def test_agent_config_serializer_handles_tuples_aliases_and_negative_indices():
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class AliasedItem(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        opt: int | None = Field(default=5, alias="optKey")
+        other: int | None = 10
+
+    class CustomAgentConfig(vf.AgentConfig):
+        items: tuple[AliasedItem, ...] = ()
+
+    cfg = CustomAgentConfig(
+        items=(AliasedItem(optKey=None, other=1), AliasedItem(optKey=2, other=None))
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+    trace = vf.Trace[vf.TaskData, vf.State, CustomAgentConfig](
+        agent=vf.AgentInfo[CustomAgentConfig](config=cfg), task=task
+    )
+
+    # Python mode keeps tuples as tuples and respects ConfigDict(serialize_by_alias=True).
+    py_items = trace.model_dump(mode="python", exclude_none=True)["agent"]["config"][
+        "items"
+    ]
+    assert isinstance(py_items, tuple)
+    assert py_items == ({"optKey": None, "other": 1}, {"optKey": 2, "other": None})
+
+    # Explicit by_alias=False overrides serialize_by_alias=True.
+    no_alias = trace.model_dump(mode="json", exclude_none=True, by_alias=False)[
+        "agent"
+    ]["config"]["items"]
+    assert no_alias == [{"opt": None, "other": 1}, {"opt": 2, "other": None}]
+
+    # Negative sequence indices in exclude / include match Pydantic's own filtering.
+    neg_excluded = trace.model_dump(
+        exclude_none=True,
+        exclude={"agent": {"config": {"items": {-2: True}}}},
+    )["agent"]["config"]["items"]
+    assert neg_excluded == ({"optKey": 2, "other": None},)
+
+    neg_field_excluded = trace.model_dump(
+        exclude_none=True,
+        exclude={"agent": {"config": {"items": {-2: {"opt"}}}}},
+    )["agent"]["config"]["items"]
+    assert neg_field_excluded == ({"other": 1}, {"optKey": 2, "other": None})
+
+    neg_included = trace.model_dump(
+        exclude_none=True,
+        include={"agent": {"config": {"items": {-1: True}}}},
+    )["agent"]["config"]["items"]
+    assert neg_included == ({"optKey": 2, "other": None},)
+
+
+def test_agent_config_subclass_serialization_respects_serialize_as_any(tmp_path):
+    class CustomAgentConfig(vf.AgentConfig):
+        custom_label: str = "default"
+        custom_limit: int | None = 10
+        custom_optional: str | None = None
+
+    cfg = CustomAgentConfig(
+        checkpoint=None,
+        custom_label="specialized",
+        custom_limit=None,
+    )
+    task = vf.TraceTask(type="Task", data=vf.TaskData(prompt="hello"))
+
+    # Unparameterized Trace: serialize_as_any=False stays scoped to base AgentConfig;
+    # serialize_as_any=True preserves subclass fields (both non-None and non-default None).
+    bare_trace = vf.Trace(agent=vf.AgentInfo(config=cfg), task=task)
+    base_dumped = bare_trace.model_dump(exclude_none=True)["agent"]["config"]
+    assert base_dumped["checkpoint"] is None
+    assert "custom_label" not in base_dumped
+    assert "custom_limit" not in base_dumped
+
+    any_dumped = bare_trace.model_dump(exclude_none=True, serialize_as_any=True)[
+        "agent"
+    ]["config"]
+    assert any_dumped["checkpoint"] is None
+    assert any_dumped["custom_label"] == "specialized"
+    assert any_dumped["custom_limit"] is None
+    assert "custom_optional" not in any_dumped
+
+    # Parameterized Trace/Episode preserves subclass fields across to_record, to_json, and traces.jsonl.
+    typed_trace = vf.Trace[vf.TaskData, vf.State, CustomAgentConfig](
+        agent=vf.AgentInfo[CustomAgentConfig](config=cfg), task=task
+    )
+    typed_episode = vf.Episode[vf.TaskData, vf.State, CustomAgentConfig](
+        task=task, traces=[typed_trace], ok=True
+    )
+    assert typed_episode.to_json() == orjson.dumps(
+        typed_episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
+    )
+    write_episode(tmp_path, typed_episode)
+    saved_line = (tmp_path / "traces.jsonl").read_bytes()
+    for reloaded in (
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate_json(
+            typed_episode.to_json()
+        ),
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate(
+            typed_episode.to_record()
+        ),
+        vf.Episode[vf.TaskData, vf.State, CustomAgentConfig].model_validate_json(
+            saved_line
+        ),
+    ):
+        assert reloaded.traces[0].agent.config == cfg
