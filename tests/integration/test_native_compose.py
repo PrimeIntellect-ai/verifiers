@@ -6,6 +6,7 @@ import os
 
 import pytest
 from conftest import CI_RETRIES
+from service_harnesses import ComposeHarness
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.agent import TimeoutConfig
@@ -47,24 +48,6 @@ def fetch(url: str, timeout: int = 15) -> list[str]:
         "-c",
         f"import urllib.request; print(urllib.request.urlopen({url!r}, timeout={timeout}).read().decode().strip())",
     ]
-
-
-class ComposeHarness(vf.Harness):
-    async def launch(self, ctx, trace, env, endpoint, secret, data):
-        return await env.workspace.run(
-            [
-                "python",
-                "-c",
-                (
-                    "import os, urllib.request\n"
-                    "os.makedirs('/app', exist_ok=True)\n"
-                    "read = lambda url: urllib.request.urlopen(url, timeout=15).read().decode().strip()\n"
-                    "open('/app/answer', 'w').write(read('http://web:8000/answer') + ' ' + read('http://vault:8000/secret'))\n"
-                    "open('/app/literal', 'w').write(os.environ['LITERAL'])\n"
-                ),
-            ],
-            {},
-        )
 
 
 class ComposeTask(HarborTask):
