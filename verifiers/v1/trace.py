@@ -751,6 +751,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     keeps it. Independent of `ok`: a trace that completed cleanly can be dropped."""
     timing: Timing = Field(default_factory=Timing)
 
+    _retry_usage: dict[str, int] | None = PrivateAttr(default=None)
+    """Spent rollout retries, transferred with running checkpoints only."""
+    _earlier_errors: tuple[Error, ...] = PrivateAttr(default=())
+    """Errors of earlier fresh attempts until the owner joins them to this trace."""
     _head_index: dict = PrivateAttr(default_factory=dict)
     """Dialect -> replay key -> physical node ids in commit order."""
     _replay_view: Any = PrivateAttr(default=None)

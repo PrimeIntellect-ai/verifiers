@@ -13,6 +13,8 @@ both off by default.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import random
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -87,6 +89,31 @@ class RetryState:
             re.compile(rule.message) if rule.message is not None else None
             for rule in self.rules
         ]
+
+    def _key(self, index: int) -> str:
+        # Keep counters attached to their matchers across rule reordering and
+        # budget changes. Do not copy message patterns into checkpoint metadata.
+        if index == len(self.rules) - 1:
+            return "default"
+        rule = self.rules[index]
+        statuses = (
+            sorted(set(rule.status_code), key=str)
+            if rule.status_code is not None
+            else None
+        )
+        data = json.dumps((rule.type, statuses, rule.message))
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def snapshot(self) -> dict[str, int]:
+        """Counters for the retry rules that admitted another attempt."""
+        return {self._key(i): n for i, n in enumerate(self.used) if n}
+
+    def restore(self, usage: dict[str, int]) -> None:
+        for i, rule in enumerate(self.rules):
+            count = usage.get(self._key(i), 0)
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid saved retry count")
+            self.used[i] = min(rule.max_retries, count)
 
     def next_error(self, errors: Iterable[Error]) -> Error | None:
         """Consume one retry for the first eligible error in capture order.
