@@ -210,9 +210,8 @@ class EpisodeCalls:
         if from_saved:
             # Number the seats' calls again from the first offered one; `start` skips
             # the keys other calls hold.
-            for seat in {child[0] for child in nested}:
-                first = min(n for s, n in nested if s == seat)
-                self.counts[seat] = min(self.counts[seat], first)
+            for seat, n in nested:
+                self.counts[seat] = min(self.counts[seat], n)
 
     def _nested(self, key: CallKey) -> list[CallKey]:
         """The calls made inside `key`'s scoring, at any depth, saved or started."""
@@ -221,12 +220,18 @@ class EpisodeCalls:
             for k, c in [*self.memo.items(), *self.consumed.items()]
         }
         parents.update((k, c.parent) for k, c in self.calls.items())
+        children: dict[CallKey, list[CallKey]] = {}
+        for child, of in parents.items():
+            if of is not None:
+                children.setdefault(of, []).append(child)
         found: list[CallKey] = []
+        seen: set[CallKey] = set()
         frontier = [key]
         while frontier:
             parent = frontier.pop()
-            for child, of in parents.items():
-                if of == parent and child not in found:
+            for child in children.get(parent, ()):
+                if child not in seen:
+                    seen.add(child)
                     found.append(child)
                     frontier.append(child)
         return found
@@ -400,24 +405,23 @@ def episode_restore_point(
     if calls is None:
         return None, "it has not started"
     by_trace = {trace["id"]: trace for trace in saved}
-    nested = {call.parent for call in calls.calls.values() if call.parent is not None}
+    children: dict[CallKey, list[CallKey]] = {}
+    for k, child in calls.calls.items():
+        if child.parent is not None:
+            children.setdefault(child.parent, []).append(k)
 
     def scoring_box(key: CallKey, trace: Trace) -> tuple[dict[str, Any], bool] | None:
         """The snapshot of the box that a running call of `key`'s scoring took there,
         and whether that box is `key`'s own: it holds the call and what `key`'s scoring
         works on."""
         box = trace.agent.runtime.id if trace.agent.runtime is not None else None
-        for child in calls.calls.values():
+        for child_key in children.get(key, ()):
+            child = calls.calls[child_key]
             saved_child = by_trace.get(child.trace.id) if child.trace else None
             runtime = child.trace.agent.runtime if child.trace else None
             # Only a call that runs in a box it borrowed holds what `key`'s scoring
             # works on; one in a box of its own does not.
-            if (
-                child.parent == key
-                and child.borrowed
-                and saved_child is not None
-                and runtime is not None
-            ):
+            if child.borrowed and saved_child is not None and runtime is not None:
                 workspace = _snapshots(restore_entry(saved_child))[WORKSPACE]
                 return workspace, runtime.id == box
         return None
@@ -440,34 +444,47 @@ def episode_restore_point(
         if call.parent is None and call.borrowed:
             return None, f"{call.seat} call {call.n}: it runs in a box the env lent it"
 
+    reusable: set[CallKey] = set()
+
     def unchanged(key: CallKey) -> bool:
-        """Whether a continued call, and every call of its scoring, did nothing since
-        it took its saved point: no new turn, and no call of its scoring that
-        finished since or runs fresh."""
-        call = calls.calls[key]
-        if call.pending is None or call.finished:
-            return False
-        saved = sum(
-            node.get("sampled", False) for node in call.pending["trace"]["nodes"]
-        )
-        if call.trace is not None and call.trace.num_turns > saved:
-            return False
-        return all(
-            unchanged(k)
-            for k, c in calls.calls.items()
-            if c.parent == key
-            # A call that had finished at the save only replayed.
-            and not (
-                c.finished and calls.consumed.get(k, {}).get("state") == "finished"
+        """A pending point can be reused only if no call below it made progress."""
+        if key in reusable:
+            return True
+        visited: set[CallKey] = set()
+        pending = [key]
+        while pending:
+            current = pending.pop()
+            if current in reusable:
+                continue
+            call = calls.calls[current]
+            if current in visited or call.pending is None or call.finished:
+                return False
+            visited.add(current)
+            saved = sum(
+                node.get("sampled", False) for node in call.pending["trace"]["nodes"]
             )
-        )
+            if call.trace is not None and call.trace.num_turns > saved:
+                return False
+            for child in children.get(current, ()):
+                # A call already finished at the save only replayed.
+                if (
+                    calls.calls[child].finished
+                    and calls.consumed.get(child, {}).get("state") == "finished"
+                ):
+                    continue
+                pending.append(child)
+        reusable.update(visited)
+        return True
 
     entries: list[dict[str, Any]] = []
     snapshots: list[dict[str, Any]] = []
 
+    seen_snapshots: set[str] = set()
+
     def keep(point: dict[str, Any]) -> None:
         for snapshot in _snapshots(restore_entry(point)).values():
-            if all(s["id"] != snapshot["id"] for s in snapshots):
+            if snapshot["id"] not in seen_snapshots:
+                seen_snapshots.add(snapshot["id"])
                 snapshots.append(snapshot)
 
     for order, (key, call) in enumerate(calls.calls.items()):
@@ -514,13 +531,13 @@ def episode_restore_point(
         point = by_trace.get(trace.id)
         if (
             point is None
-            and key in nested
+            and key in children
             and any(c.tool_snapshots() for c in trace.checkpoints)
         ):
             # A run of its scoring snapshots only the box, not its tool server VMs.
             reason = "it is in scoring, and its tool server VMs have no snapshot there"
             return None, f"{call.seat} call {call.n}: {reason}"
-        if point is None and key in nested and (box := scoring_box(key, trace)):
+        if point is None and key in children and (box := scoring_box(key, trace)):
             try:
                 point = scoring_point(trace, box[0], own_box=box[1])
             except Exception:  # noqa: BLE001 - the state's values decide it
@@ -531,7 +548,7 @@ def episode_restore_point(
             # continues from still holds.
             point = call.pending["trace"]
         if point is None:
-            if call.parent is not None or key in nested:
+            if call.parent is not None or key in children:
                 return (
                     None,
                     f"{call.seat} call {call.n}: it runs inside another run's scoring",
