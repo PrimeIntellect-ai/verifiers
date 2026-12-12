@@ -303,12 +303,15 @@ copy_failed=$(
                 "overrides resume() nor supports a Messages prompt for the default "
                 "relaunch-on-the-conversation."
             )
-        branch = trace.branches[-1].messages if trace.branches else []
         # `resolve_prompt` re-emits `data.system_prompt`; only de-duplicate those
         # system messages when it has something to re-emit. Explicit system
         # messages in a Messages prompt must survive a resumed segment.
         conversation = [
-            *(m for m in branch if m.role != "system" or data.system_prompt is None),
+            *(
+                m
+                for m in trace.messages
+                if m.role != "system" or data.system_prompt is None
+            ),
             *messages,
         ]
         kwargs = (
