@@ -2,10 +2,12 @@
 
 import argparse
 import asyncio
+import errno
 import fcntl
 import json
 import logging
 import os
+import re
 import select
 import selectors
 import stat
@@ -338,6 +340,23 @@ def run_bash(command: str) -> str:
         return f"error: {e}"
 
 
+def _edit_attributes(file: Path | int) -> set[str]:
+    """Copy access controls and user data. Leave kernel-managed attributes alone."""
+    if not hasattr(os, "listxattr"):
+        return set()
+    try:
+        keys = os.listxattr(file)
+    except OSError as error:
+        if error.errno in {errno.ENOTSUP, errno.ENOSYS}:
+            return set()
+        raise
+    return {
+        key
+        for key in keys
+        if key.startswith("user.") or key == "system.posix_acl_access"
+    }
+
+
 def _edit_permissions(path: Path, original: os.stat_result, fd: int) -> None:
     created = os.fstat(fd)
     if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
@@ -348,18 +367,17 @@ def _edit_permissions(path: Path, original: os.stat_result, fd: int) -> None:
                 "cannot atomically edit without changing file ownership"
             ) from error
 
-    if hasattr(os, "listxattr"):
-        # The group mode bits of an extended ACL are its mask. Restoring just
-        # those bits can grant the owning group access the original ACL denied.
-        # A new file can also inherit a different ACL from its directory.
-        source = set(os.listxattr(path))
-        inherited = set(os.listxattr(fd))
-        for key in inherited - source:
-            os.removexattr(fd, key)
-        for key in source:
-            value = os.getxattr(path, key)
-            if key not in inherited or os.getxattr(fd, key) != value:
-                os.setxattr(fd, key, value)
+    # The group mode bits of an extended ACL are its mask. Restoring just
+    # those bits can grant the owning group access the original ACL denied.
+    # A new file can also inherit a different ACL from its directory.
+    source = _edit_attributes(path)
+    inherited = _edit_attributes(fd)
+    for key in inherited - source:
+        os.removexattr(fd, key)
+    for key in source:
+        value = os.getxattr(path, key)
+        if key not in inherited or os.getxattr(fd, key) != value:
+            os.setxattr(fd, key, value)
     os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
@@ -412,11 +430,31 @@ def run_edit(path: str, old_str: str, new_str: str) -> str:
         return f"error: {path} not found"
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
         return f"error: could not read {path}: {e}"
-    count = content.count(old_str)
+    # Match the normalized text exposed by bash, but leave bytes outside the
+    # edit alone, even when the file mixes line endings.
+    view = content.replace("\r\n", "\n").replace("\r", "\n")
+    old_str = old_str.replace("\r\n", "\n").replace("\r", "\n")
+    count = view.count(old_str)
     if count != 1:
         return f"error: old_str must appear exactly once in {path} (found {count})"
+    start = view.index(old_str)
+    end = start + len(old_str)
+    if "\r" in content:
+        # Only CRLF changes length during normalization.
+        for pair in re.finditer("\r\n", content):
+            if pair.start() >= end:
+                break
+            if pair.start() < start:
+                start += 1
+            end += 1
+        if "\r" not in new_str and "\n" in new_str:
+            newline = re.search(r"\r\n?|\n", content[start:end]) or re.search(
+                r"\r\n?|\n", content
+            )
+            if newline:
+                new_str = new_str.replace("\n", newline.group())
     try:
-        replacement = content.replace(old_str, new_str, 1).encode("utf-8")
+        replacement = (content[:start] + new_str + content[end:]).encode("utf-8")
         _replace_file(filepath, original, replacement)
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
         return f"error: could not write {path}: {e}"

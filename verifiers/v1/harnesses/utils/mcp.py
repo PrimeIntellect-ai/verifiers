@@ -213,13 +213,17 @@ async def call_mcp(
     """Dispatch a tool at most once, even if the reply is lost."""
     server_name, raw = dispatch[name]
 
-    async def invoke(client: "Client"):
-        try:
-            return await client.call_tool(raw, arguments)
-        except Exception as error:
-            raise RuntimeError(
-                f"MCP tool {name!r} failed after dispatch. It may already have run."
-            ) from error
+    connection = servers[server_name]
 
-    result = await servers[server_name].run(invoke)
-    return mcp_content_to_chat_content(result.content)
+    async def invoke(client: "Client") -> str | list[dict[str, Any]]:
+        try:
+            result = await client.call_tool(raw, arguments)
+        except Exception as error:  # noqa: BLE001 - return the uncertainty to the model
+            await connection.aclose()
+            return (
+                f"error: MCP tool {name!r} failed after dispatch ({type(error).__name__}). "
+                "It may already have run. Check the result before trying again."
+            )
+        return mcp_content_to_chat_content(result.content)
+
+    return await connection.run(invoke)
