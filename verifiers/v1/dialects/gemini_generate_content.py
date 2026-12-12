@@ -721,14 +721,22 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             if mediated.pop(key, None) is not None:
                 capabilities.append(key)
 
-        for sys_key in ("systemInstruction", "system_instruction"):
-            system = mediated.get(sys_key)
-            if isinstance(system, dict) and isinstance(system.get("parts"), list):
-                request_filter.content(system, "parts", f"{sys_key}.parts")
+        def filter_emptied_parts(content, path: str) -> bool:
+            if not isinstance(content, dict) or not isinstance(
+                content.get("parts"), list
+            ):
+                return False
+            changed = request_filter.content(content, "parts", path)
+            return changed and not content["parts"]
 
+        for sys_key in ("systemInstruction", "system_instruction"):
+            if filter_emptied_parts(mediated.get(sys_key), f"{sys_key}.parts"):
+                del mediated[sys_key]
+
+        emptied_turns = []
         for idx, item in enumerate(mediated.get("contents") or []):
-            if isinstance(item, dict) and isinstance(item.get("parts"), list):
-                request_filter.content(item, "parts", f"contents[{idx}].parts")
+            if filter_emptied_parts(item, f"contents[{idx}].parts"):
+                emptied_turns.append(item)
 
         tools = request_filter.tools(mediated.get("tools"))
         if "tools" in mediated:
@@ -771,6 +779,9 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
                 mediated.setdefault("contents", []),
                 blocked_urls=request_filter.blocked_urls,
             )
+            for turn in emptied_turns:
+                if not turn["parts"]:
+                    turn["parts"] = [{"text": "Content omitted by network policy."}]
         return mediated, capabilities
 
     def parse_request(self, body: RawRequest) -> Request:

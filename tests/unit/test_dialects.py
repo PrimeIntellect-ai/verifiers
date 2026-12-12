@@ -970,6 +970,50 @@ def test_gemini_generate_content_rewrites_and_mediation():
     assert rebuilt.finish_reason == "stop"
 
 
+def test_gemini_generate_content_keeps_turns_emptied_by_policy():
+    dialect = GeminiGenerateContentDialect()
+    url = "https://blocked.example/image.png"
+    image = {"fileData": {"fileUri": url, "mimeType": "image/png"}}
+    mediated, paths = dialect.mediate_external_capabilities(
+        {
+            "contents": [
+                {"role": "user", "parts": [image]},
+                {"role": "model", "parts": [{"text": "Next image?"}]},
+                {"role": "user", "parts": [image]},
+            ]
+        },
+        NetworkPolicyConfig(allow=["allowed.example"]),
+    )
+    assert paths == [
+        "contents[0].parts[0].fileData.fileUri",
+        "contents[2].parts[0].fileData.fileUri",
+    ]
+    first, middle, last = mediated["contents"]
+    (notice,) = first["parts"]
+    assert url in notice["text"]
+    assert middle == {"role": "model", "parts": [{"text": "Next image?"}]}
+    assert last["role"] == "user"
+    (placeholder,) = last["parts"]
+    assert placeholder["text"] and url not in placeholder["text"]
+    assert len(dialect.parse_request(mediated).messages) == 3
+
+
+@pytest.mark.parametrize("key", ["systemInstruction", "system_instruction"])
+def test_gemini_generate_content_omits_system_instruction_emptied_by_policy(key):
+    mediated, paths = GeminiGenerateContentDialect().mediate_external_capabilities(
+        {
+            key: {"parts": [{"fileData": {"fileUri": "https://blocked.example/a"}}]},
+            "contents": [{"parts": [{"text": "hello"}]}],
+        },
+        NetworkPolicyConfig(allow=["allowed.example"]),
+    )
+    assert paths == [f"{key}.parts[0].fileData.fileUri"]
+    assert key not in mediated
+    text, notice = mediated["contents"][0]["parts"]
+    assert text == {"text": "hello"}
+    assert "https://blocked.example/a" in notice["text"]
+
+
 def claude_message(stop_reason: str) -> dict:
     return {
         "id": "msg_1",
