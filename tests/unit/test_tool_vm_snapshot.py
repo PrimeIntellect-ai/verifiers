@@ -337,7 +337,8 @@ def make_deployment(box, vms: dict):
 
     deployment = Deployment.__new__(Deployment)
     deployment.execution_backend = box
-    deployment.harness_backend = None
+    deployment.harness_backend = "s-harness"
+    deployment.borrowed_runtime = None
     deployment.tool_vms = dict.fromkeys(vms)
     deployment.target_backends = vms
     return deployment
@@ -354,9 +355,47 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
     snapshots = await make_deployment(Box(), {"t": "s-tool"}).snapshot(named.append)
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
+        "harness": Snapshot(id="s-harness"),
         "tool:t": Snapshot(id="s-tool"),
     }
     assert named == [snapshots]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_borrowed_snapshot_waits_for_both_vms_and_tracks_every_upload(fail):
+    resumed, named = [], []
+
+    class VM:
+        def __init__(self, name):
+            self.name, self.stray_snapshots = name, []
+
+        async def snapshot(self, taken):
+            part = Snapshot(id=self.name)
+            self.stray_snapshots.append(part)
+            taken(part)
+            if self.name == "harness":
+                await asyncio.sleep(0)
+            resumed.append(self.name)
+            if fail and self.name == "workspace":
+                raise SandboxError("pause failed")
+            return part
+
+    d = make_deployment(VM("workspace"), {})
+    d.harness_backend = None
+    with pytest.raises(ValueError, match="both workspace and harness"):
+        await d.snapshot()
+    d.borrowed_runtime = object()
+    d.harness_backend = VM("harness")
+    if fail:
+        with pytest.raises(SandboxError, match="pause failed"):
+            await d.snapshot(named.append)
+    else:
+        parts = await d.snapshot(named.append)
+        assert named == [parts]
+    assert resumed == ["workspace", "harness"]
+    assert len(named) == 1 and set(named[0]) == set(resumed)
+    assert d.execution_backend.stray_snapshots == list(named[0].values())
+    assert not d.harness_backend.stray_snapshots
 
 
 def test_checkpoint_snapshots_round_trip_by_role():

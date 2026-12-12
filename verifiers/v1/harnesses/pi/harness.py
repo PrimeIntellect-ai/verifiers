@@ -5,7 +5,7 @@ import shlex
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import (
     DialectName,
@@ -15,9 +15,8 @@ from verifiers.v1.configs.harness import (
 )
 from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -48,12 +47,13 @@ class PiHarnessConfig(HarnessConfig):
     """Override Pi's chat-completions role detection for custom model endpoints."""
 
 
-class PiHarness(ACPHarness[PiHarnessConfig]):
+class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
     HARNESS_TARGET = "pi"
+    IMAGE_LABEL = "Pi"
+    EXECUTABLES = (PI_BIN, ACP_BIN)
+    VERSION_FILE = f"{PACKAGES_DIR}/.versions"
+    ADAPTER_VERSION = ACP_VERSION
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_TOOL_INTERCEPTION = True
     SUPPORTS_SKILLS = True
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
@@ -64,21 +64,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         if dialect in ("chat_completions", "anthropic_messages"):
             return drop_blank_text(message)
         return message
-
-    async def setup(self, runtime: Runtime) -> None:
-        expected = f"{self.config.version}:{ACP_VERSION}"
-        await require_prebaked(
-            runtime,
-            check=(
-                f"[ -x {shlex.quote(PI_BIN)} ] && "
-                f"[ -x {shlex.quote(ACP_BIN)} ] && "
-                f'[ "$(cat {shlex.quote(f"{PACKAGES_DIR}/.versions")} 2>/dev/null)" = '
-                f"{shlex.quote(expected)} ]"
-            ),
-            label="Pi",
-            version=f"{self.config.version} / {ACP_VERSION}",
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,

@@ -54,7 +54,7 @@ from verifiers.v1.types import (
     UserMessage,
     content_text,
 )
-from verifiers.v1.utils.decorators import invoke
+from verifiers.v1.utils.decorators import discover_decorated, invoke
 from verifiers.v1.utils.logging import (
     LogScope,
     current_scope,
@@ -63,7 +63,8 @@ from verifiers.v1.utils.logging import (
 )
 
 if TYPE_CHECKING:
-    from verifiers.v1.harness import RemoteToolHandler
+    from verifiers.v1.harness import Harness, RemoteToolHandler
+    from verifiers.v1.task import Task
 
 logger = get_logger(__name__)
 
@@ -82,6 +83,10 @@ PendingRewrite = tuple[int | None, InterceptRecord]
 HookT = TypeVar("HookT", Request, Response, bool)
 
 
+def _hook_name(fn: Callable) -> str:
+    return getattr(fn, "__name__", type(fn).__name__)
+
+
 def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     """Select a hook boundary solely from its annotated parameters."""
     hints = get_type_hints(handler)
@@ -96,7 +101,7 @@ def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     if not boundaries and allow_trace and annotations.count(Trace) == 1:
         return Trace
     expected = "Request, Response, or Trace" if allow_trace else "Request or Response"
-    raise TypeError(f"{handler.__name__} must have exactly one {expected} parameter")
+    raise TypeError(f"{_hook_name(handler)} must have exactly one {expected} parameter")
 
 
 async def call_hook(handler: Callable, available: dict[type, object]) -> object:
@@ -160,7 +165,7 @@ def _make_record(
     info: dict[str, Any],
 ) -> PendingRewrite:
     rec = InterceptRecord(
-        handler=handler.__name__,
+        handler=_hook_name(handler),
         node=node,
         tool_call=_tool_call(calls, message),
         info=copy.deepcopy(info),
@@ -423,6 +428,8 @@ class RolloutSession:
     abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     idempotent_requests: dict[str, IdempotentRequest] = field(default_factory=dict)
     """Explicit keys or marked SDK retries mapped to their replay state."""
+    applied_outcome_ids: set[str] = field(default_factory=set, repr=False)
+    """Hook outcomes already applied to the host trace, including retried deliveries."""
     released: bool = False
     """Set when the rollout unregisters the session: the trace is sealed (its conclusion is
     what scored and persisted), so a handler still in flight must not commit turns, record
@@ -518,6 +525,32 @@ class RolloutSession:
         self.flowing.set()
         self.settled.set()
 
+    def bind_hooks(
+        self, task: "Task", harness: "Harness | None"
+    ) -> dict[str, float | None]:
+        """Use identical hook boundaries in the evaluator and the harness VM."""
+        interceptors: dict[type, list[Callable]] = {
+            Request: self.request_interceptors,
+            Response: self.response_interceptors,
+        }
+        stops: dict[type, list[Callable]] = {
+            Request: self.request_stops,
+            Response: self.response_stops,
+            Trace: self.trace_stops,
+        }
+        for fn in discover_decorated(task, "intercept"):
+            interceptors[hook_boundary(fn, allow_trace=False)].append(fn)
+        skip_scoring = {}
+        for fn in task.hooks("stop"):
+            stops[hook_boundary(fn, allow_trace=True)].append(fn)
+            if (skip := getattr(fn, "stop_skip_scoring", False)) is not False:
+                skip_scoring[_hook_name(fn)] = None if skip is True else float(skip)
+        if harness is not None:
+            self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
+            self.tool_gate_can_deny = harness.can_gate_tool
+            self.check_tool_call = harness.check_tool_call
+        return skip_scoring
+
     @contextlib.contextmanager
     def waits(self) -> Iterator[None]:
         """The box waits for the answer to a request that comes before any tool runs."""
@@ -576,6 +609,7 @@ class RolloutSession:
                 for (prefix, call_id), verdict in self.tool_decisions.items()
             ],
             "remote_results": sorted(self.remote_tool_results),
+            "outcomes": sorted(self.applied_outcome_ids),
             "gated": sorted(self.gated_tools),
             "codex_threads": list(self.codex_threads.items()),
             "delegated_denials": sorted(self.delegated_denials),
@@ -633,6 +667,7 @@ class RolloutSession:
                 for prefix, call_id, verdict in data["decisions"]
             }
         )
+        self.applied_outcome_ids.update(data.get("outcomes", ()))
         self.remote_tool_results.update(
             (prefix, call_id) for prefix, call_id in data.get("remote_results", ())
         )
@@ -952,7 +987,7 @@ class RolloutSession:
                 bool,
             )
             if triggered:
-                return stop.__name__, info
+                return _hook_name(stop), info
         return None
 
     async def rewrite_request(
@@ -1241,7 +1276,7 @@ class RolloutSession:
                 response = response.model_copy(
                     update={"message": result.message, "finish_reason": "stop"}
                 )
-                records.append(InterceptRecord(handler=handler.__name__, info=info))
+                records.append(InterceptRecord(handler=_hook_name(handler), info=info))
 
             for stop in self.response_stops:
                 candidate = _hook_copy(response)
@@ -1250,7 +1285,7 @@ class RolloutSession:
                     bool,
                 )
                 if triggered:
-                    return response, records, (stop.__name__, info)
+                    return response, records, (_hook_name(stop), info)
         except RolloutError:
             raise
         except Exception as error:
@@ -1687,10 +1722,10 @@ class RolloutSession:
                 raise
             except Exception as error:
                 raise TaskError(
-                    f"@stop {stop.__name__} failed: {type(error).__name__}: {error}"
+                    f"@stop {_hook_name(stop)} failed: {type(error).__name__}: {error}"
                 ) from error
             if triggered:
-                self.trace.stop(stop.__name__, info=info)
-                logger.debug("Stopped by @stop %s", stop.__name__)
-                return stop.__name__
+                self.trace.stop(_hook_name(stop), info=info)
+                logger.debug("Stopped by @stop %s", _hook_name(stop))
+                return _hook_name(stop)
         return None

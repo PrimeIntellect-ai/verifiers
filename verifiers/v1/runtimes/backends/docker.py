@@ -55,7 +55,7 @@ logger = get_logger(__name__)
 
 _LINUX = sys.platform == "linux"
 _HOST_ALIAS = "host.docker.internal"
-_NETWORK_IMAGE = "localhost/verifiers-network:1"
+_NETWORK_IMAGE = "localhost/verifiers-network:2"
 _PASS_LISTENER = r"""
 import array, socket
 control = socket.socket(socket.AF_UNIX)
@@ -103,6 +103,28 @@ async def cli(
     return ProgramResult(
         code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
     )
+
+
+async def image_workdir(image: str) -> str:
+    """Find the directory a workspace volume must seed from the task image."""
+    inspect = (
+        "docker",
+        "image",
+        "inspect",
+        "--format",
+        "{{.Config.WorkingDir}}",
+        image,
+    )
+    result = await cli(*inspect)
+    if result.exit_code:
+        result = await cli("docker", "pull", image)
+        if not result.exit_code:
+            result = await cli(*inspect)
+    if result.exit_code:
+        raise SandboxError(
+            f"Cannot resolve WORKDIR for {image}: {result.stderr.strip()}"
+        )
+    return result.stdout.strip() or "/app"
 
 
 class ContainerProcess(RuntimeProcess):
@@ -264,17 +286,7 @@ class DockerBackend(RuntimeBackend):
         backend._container = container
         backend.info.borrowed = True  # cleanup never removes a borrowed container
         try:
-            code, data, stderr = await _communicate(
-                "docker", "inspect", "--format", "{{json .Config}}", container
-            )
-            if code:
-                raise SandboxError(
-                    f"Container inspection failed: {stderr.decode(errors='replace')}"
-                )
-            info = json.loads(data)
-            backend._image_env = dict(
-                entry.split("=", 1) for entry in info["Env"] or []
-            )
+            info = await backend._inspect_container()
             backend.config = config.model_copy(
                 update={"image": info["Image"], "workdir": info["WorkingDir"] or "/"}
             )
@@ -302,31 +314,16 @@ class DockerBackend(RuntimeBackend):
     def published_port(self) -> int:
         return SERVICE_PORT
 
-    async def _resolve_image_workdir(self) -> str:
-        """Resolve `config.workdir` before `docker run`, preserving image `WORKDIR`."""
-        if self.config.workdir:
-            return self.config.workdir
-        inspected = await cli(
-            "docker",
-            "image",
-            "inspect",
-            "--format",
-            "{{.Config.WorkingDir}}",
-            self.config.image,
+    async def _inspect_container(self) -> dict:
+        assert self._container is not None
+        result = await cli(
+            "docker", "inspect", "--format", "{{json .Config}}", self._container
         )
-        if inspected.exit_code != 0:
-            pulled = await cli("docker", "pull", self.config.image)
-            if pulled.exit_code == 0:
-                inspected = await cli(
-                    "docker",
-                    "image",
-                    "inspect",
-                    "--format",
-                    "{{.Config.WorkingDir}}",
-                    self.config.image,
-                )
-        workdir = inspected.stdout.strip() if inspected.exit_code == 0 else ""
-        return workdir or "/app"
+        if result.exit_code:
+            raise SandboxError(f"Container inspection failed: {result.stderr.strip()}")
+        info = json.loads(result.stdout)
+        self._image_env = dict(entry.split("=", 1) for entry in info["Env"] or [])
+        return info
 
     async def start(self) -> None:
         started = time.perf_counter()
@@ -350,7 +347,6 @@ class DockerBackend(RuntimeBackend):
             )
         if self._restricted:
             self.filter_workspace = True
-            await _ensure_network_image()
         # Engine names are global; cleanup must never target a caller's existing container.
         self._container = f"vf-{uuid.uuid4().hex}"
         options = ["--network", "bridge", "--publish", f"127.0.0.1::{SERVICE_PORT}"]
@@ -392,7 +388,7 @@ class DockerBackend(RuntimeBackend):
             csv.writer(value).writerow(bind_options)
             options += ["--mount", value.getvalue().removesuffix("\r\n")]
         if self._workspace_volume is not None:
-            vol_target = await self._resolve_image_workdir()
+            vol_target = self.config.workdir or await image_workdir(self.config.image)
             if vol_target == "/" or vol_target in getattr(self.config, "mounts", {}):
                 self._workspace_volume = None
                 self._owns_workspace_volume = False
@@ -443,15 +439,7 @@ class DockerBackend(RuntimeBackend):
                 raise SandboxError(
                     f"Requested {self.config.gpu!r}, but Docker exposed: {', '.join(names) or 'no GPUs'}"
                 )
-        inspected = await cli(
-            "docker", "inspect", "--format", "{{json .Config}}", self._container
-        )
-        if inspected.exit_code != 0:
-            raise SandboxError(
-                f"docker environment inspection failed: {inspected.stderr.strip()}"
-            )
-        container = json.loads(inspected.stdout)
-        self._image_env = dict(entry.split("=", 1) for entry in container["Env"] or [])
+        container = await self._inspect_container()
         workdir = self.config.workdir or container.get("WorkingDir") or "/app"
         self.config = self.config.model_copy(update={"workdir": workdir})
         self.info.workdir = workdir
@@ -510,6 +498,8 @@ class DockerBackend(RuntimeBackend):
         return "127.0.0.1" if _LINUX else _HOST_ALIAS
 
     async def _start_proxy(self, policy: NetworkPolicy) -> None:
+        if _LINUX or self._restricted:
+            await _ensure_network_image()
         self._proxy = EgressProxy(policy)
         if _LINUX:
             await self._proxy.start(listener=await self._container_listener())
@@ -518,23 +508,9 @@ class DockerBackend(RuntimeBackend):
 
     async def _container_listener(self) -> socket.socket:
         """Create the proxy listener inside the container netns, serviced here."""
-        # Reuse the task image offline; only images without Python need the shared helper.
+        # A listener only needs Python and the target network namespace.
+        # Avoid starting a second copy of a large, task-controlled image.
         assert self._container is not None
-        python = await cli(
-            "docker",
-            "exec",
-            self._container,
-            "python3",
-            "-I",
-            "-S",
-            "-c",
-            "import array, socket",
-        )
-        image = (
-            self.config.image
-            if python.exit_code == 0
-            else "docker.io/library/python:3.11-alpine"
-        )
         with (
             tempfile.TemporaryDirectory(prefix="vf-proxy-") as directory,
             socket.socket(socket.AF_UNIX) as control,
@@ -561,7 +537,7 @@ class DockerBackend(RuntimeBackend):
                 f"{directory}:/run/vf:Z",
                 "--entrypoint",
                 "python3",
-                image,
+                _NETWORK_IMAGE,
                 "-I",
                 "-S",
                 "-c",
@@ -890,7 +866,7 @@ class DockerBackend(RuntimeBackend):
 
 
 async def _ensure_network_image() -> None:
-    """Cache the iptables image, so the cut never needs package mirrors."""
+    """Cache the shared proxy and iptables helper before applying the network policy."""
     if (await cli("docker", "image", "inspect", _NETWORK_IMAGE)).exit_code == 0:
         return
     with tempfile.TemporaryDirectory(prefix="vf-network-") as directory:
@@ -902,7 +878,7 @@ async def _ensure_network_image() -> None:
             "--file",
             "-",
             directory,
-            input=b"FROM docker.io/library/alpine:3.22\nRUN apk add --no-cache iptables\n",
+            input=b"FROM docker.io/library/alpine:3.22\nRUN apk add --no-cache iptables python3\n",
         )
     if built.exit_code != 0:
         raise SandboxError(f"docker network image build failed: {built.stderr.strip()}")

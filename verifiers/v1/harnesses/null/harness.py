@@ -1,17 +1,11 @@
 from typing import Literal
 
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
+    ChatHarness,
     CompactionConfig,
     compaction_args,
-    launch_chat_program,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 
 
 class NullHarnessConfig(HarnessConfig):
@@ -22,43 +16,9 @@ class NullHarnessConfig(HarnessConfig):
     instead of ending the run when the context window fills."""
 
 
-class NullHarness(Harness[NullHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_RESUME = True
+class NullHarness(ChatHarness[NullHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
-    SUPPORTS_TOOL_INTERCEPTION = True
     EXECUTES_CODE = False
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
-
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
-        args = [
-            *compaction_args(self.config.compaction),
-            f"--tool-interception-url={env.gate_url}",
-        ]
-        # Null has no local execution tools. Allowed MCP calls must reach their
-        # separate server after the gate; they cannot produce a workspace result.
-        return await launch_chat_program(
-            CHAT_PROGRAM_SOURCE,
-            self.config,
-            ctx,
-            trace,
-            env.harness,
-            endpoint,
-            secret,
-            env.mcp,
-            system_prompt,
-            prompt,
-            extra_args=args,
-        )
+    def _chat_options(self) -> tuple[str | None, list[str]]:
+        return None, compaction_args(self.config.compaction)

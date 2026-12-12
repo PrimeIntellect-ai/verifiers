@@ -23,9 +23,9 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from aiohttp import web
@@ -34,28 +34,38 @@ from pydantic_core import from_json
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.errors import RolloutError, TaskError
+from verifiers.v1.errors import RolloutError, SandboxError
 from verifiers.v1.interception.server import (
-    _HOP_HEADERS,
     IDEMPOTENCY_KEY_HEADER,
     MAX_REQUEST_BODY,
     SERVER_HEADER,
     _bearer_token,
+    _begin_harness_request,
+    _capture_response,
     _error_response,
     _handle_execution_request,
     _handle_tool_request,
     _mark_response,
+    _mcp_headers,
     _mediate_session_capabilities,
-    _parse_session_request,
+    _prepare_request,
     _read_json_object,
+    _rewrite_response,
+    _serve_attempt,
+    _serve_completion,
     _stream_execution_response,
+    _stream_mcp_response,
+    _while_connected,
 )
-from verifiers.v1.semantic import extract_acp_info
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import ModelCall
-from verifiers.v1.types import Message, Response, ToolMessage
+from verifiers.v1.types import Message, Response
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
 
 logger = get_logger(__name__)
 
@@ -65,6 +75,13 @@ GATEWAY_BACKOFF_INITIAL = 0.5
 GATEWAY_BACKOFF_CAP = 10.0
 TOOL_CONNECT_RETRY_SECONDS = 5 * 60
 EDGE_STATUSES = frozenset({404, 502, 503, 504})
+
+
+async def _wait_for_event(event: asyncio.Event, timeout: float) -> bool:
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(timeout):
+            await event.wait()
+    return event.is_set()
 
 
 def _is_mcp_tool_call(method: str, body: bytes) -> bool:
@@ -151,132 +168,110 @@ class GatewayClient:
         timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """POST JSON to the Host Gateway with edge-error retry and NDJSON keepalives."""
-        outer_task = asyncio.current_task()
-        failing_since: float | None = None
-        auth_failing_since: float | None = None
+        caller = asyncio.current_task()
+        assert caller is not None
+        deadline = auth_deadline = None
         delay = self.backoff_initial
         while True:
-            url = f"{self.gateway_url}{path}"
-            headers = {
-                "Authorization": f"Bearer {self.gateway_token}",
-                "Content-Type": "application/json",
-            }
-            if idempotency_key:
-                headers[IDEMPOTENCY_KEY_HEADER] = idempotency_key
             reconfig = self._reconfigured
-            cancels_before = outer_task.cancelling() if outer_task is not None else 0
-
-            async def attempt(
-                target_url: str = url, target_headers: dict[str, str] = headers
-            ) -> tuple[int, dict[str, Any], bool]:
-                async with self._client.stream(
-                    "POST",
-                    target_url,
-                    json=payload,
-                    headers=target_headers,
-                    timeout=timeout,
-                ) as resp:
-                    from_server = resp.headers.get(SERVER_HEADER) == "1"
-                    if not from_server and resp.status_code in EDGE_STATUSES:
-                        return resp.status_code, {}, False
-                    ct = resp.headers.get("content-type", "")
-                    if "application/x-ndjson" in ct:
-                        async for line in resp.aiter_lines():
-                            if not line:
-                                continue
-                            frame = json.loads(line)
-                            if frame.get("type") == "keepalive":
-                                continue
-                            if frame.get("type") == "result":
-                                return int(frame["status"]), dict(frame["body"]), True
-                        raise httpx.RemoteProtocolError(
-                            "gateway NDJSON stream ended without result"
-                        )
-                    raw = await resp.aread()
-                    data = json.loads(raw) if raw else {}
-                    return resp.status_code, data, True
-
-            task = asyncio.create_task(attempt())
+            cancels_before = caller.cancelling()
+            task = asyncio.create_task(
+                self._post(path, payload, idempotency_key, timeout)
+            )
             self._inflight.add(task)
-            status = 0
-            data: dict[str, Any] = {}
-            ok = False
-            reason = ""
             try:
-                status, data, ok = await task
+                status, data = await task
             except asyncio.CancelledError:
-                caller_cancelled = (
-                    outer_task is not None and outer_task.cancelling() > cancels_before
-                )
-                if not caller_cancelled and reconfig.is_set():
-                    # Reconfigured mid-flight (tunnel failover or restore): retry immediately.
-                    failing_since = None
-                    auth_failing_since = None
-                    delay = self.backoff_initial
-                    continue
-                if not task.done():
-                    task.cancel()
-                raise
+                # Only a gateway rotation may interrupt a request for replay.
+                if caller.cancelling() > cancels_before or not reconfig.is_set():
+                    raise
             except (httpx.TransportError, json.JSONDecodeError) as err:
                 reason = f"{type(err).__name__}: {err}"
+            else:
+                if data is not None:
+                    if status != 401 or self.auth_retry_seconds <= 0:
+                        return status, data
+                    # A restored VM may briefly run with the previous gateway token.
+                    now = time.monotonic()
+                    if auth_deadline is None:
+                        auth_deadline = now + self.auth_retry_seconds
+                    if not await _wait_for_event(
+                        reconfig, min(delay, auth_deadline - now)
+                    ):
+                        if time.monotonic() >= auth_deadline:
+                            return status, data
+                        delay = min(delay * 2, self.backoff_cap)
+                        continue
+                reason = f"tunnel edge answered {status}"
             finally:
                 self._inflight.discard(task)
 
-            if ok:
-                if status == 401 and self.auth_retry_seconds > 0:
-                    # When a VM resumes from a memory snapshot slightly before
-                    # `control_configure` rotates `gateway_token`, wait briefly on
-                    # `reconfig` (outside the `CancelledError` catch so caller
-                    # cancellation always propagates) and return `(401, data)` if no
-                    # rotation arrives within `auth_retry_seconds`.
-                    now = time.monotonic()
-                    if auth_failing_since is None:
-                        auth_failing_since = now
-                    remaining_auth = self.auth_retry_seconds - (
-                        now - auth_failing_since
+            if not reconfig.is_set():
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + self.retry_seconds
+                if now >= deadline:
+                    raise ConnectionError(
+                        f"host gateway unreachable for {self.retry_seconds:g}s: {reason}"
                     )
-                    if remaining_auth <= 0 and not reconfig.is_set():
-                        return status, data
-                    if not reconfig.is_set():
-                        wait_auth = asyncio.create_task(reconfig.wait())
-                        try:
-                            await asyncio.wait(
-                                {wait_auth}, timeout=min(delay, remaining_auth)
-                            )
-                        finally:
-                            wait_auth.cancel()
-                    if reconfig.is_set():
-                        auth_failing_since = None
-                        failing_since = None
-                        delay = self.backoff_initial
-                        continue
-                    if time.monotonic() - auth_failing_since >= self.auth_retry_seconds:
-                        return status, data
+                logger.warning(
+                    "Host gateway %s unreachable (%s); retrying in %.1fs",
+                    self.gateway_url,
+                    reason,
+                    delay,
+                )
+                if not await _wait_for_event(reconfig, min(delay, deadline - now)):
                     delay = min(delay * 2, self.backoff_cap)
                     continue
-                return status, data
-            if not reason:
-                reason = f"tunnel edge answered {status}"
+            deadline = auth_deadline = None
+            delay = self.backoff_initial
 
-            now = time.monotonic()
-            if failing_since is None:
-                failing_since = now
-            if now - failing_since >= self.retry_seconds:
-                raise ConnectionError(
-                    f"host gateway unreachable for {self.retry_seconds:g}s: {reason}"
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        idempotency_key: str | None,
+        timeout: float | None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Return None for the body only on a retryable tunnel-edge response."""
+        headers = {"Authorization": f"Bearer {self.gateway_token}"}
+        if idempotency_key:
+            headers[IDEMPOTENCY_KEY_HEADER] = idempotency_key
+        async with self._client.stream(
+            "POST",
+            self.gateway_url + path,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        ) as resp:
+            if (
+                resp.headers.get(SERVER_HEADER) != "1"
+                and resp.status_code in EDGE_STATUSES
+            ):
+                return resp.status_code, None
+            if "application/x-ndjson" in resp.headers.get("content-type", ""):
+                async for line in resp.aiter_lines():
+                    if line and (frame := json.loads(line)).get("type") == "result":
+                        return int(frame["status"]), dict(frame["body"])
+                raise httpx.RemoteProtocolError(
+                    "gateway NDJSON stream ended without result"
                 )
-            logger.warning(
-                "Host gateway %s unreachable (%s); retrying in %.1fs",
-                self.gateway_url,
-                reason,
-                delay,
-            )
-            wait_reconfig = asyncio.create_task(reconfig.wait())
-            try:
-                await asyncio.wait({wait_reconfig}, timeout=delay)
-            finally:
-                wait_reconfig.cancel()
-            delay = min(delay * 2, self.backoff_cap)
+            raw = await resp.aread()
+            return resp.status_code, json.loads(raw) if raw else {}
+
+    async def workspace_auth(self) -> dict[str, Any]:
+        """Refresh only the workspace capability through the current gateway."""
+        async with asyncio.timeout(30):
+            status, auth = await self.post_json("/gateway/workspace-auth", {})
+        if status >= 400:
+            raise SandboxError(f"workspace auth refresh failed (HTTP {status})")
+        if (
+            not isinstance(auth, dict)
+            or not auth.get("token")
+            or not auth.get("gateway_url")
+        ):
+            raise SandboxError("workspace auth refresh returned an invalid payload")
+        return auth
 
     async def get_bytes(
         self, path: str, *, timeout: float = 30.0
@@ -305,20 +300,15 @@ class HarnessSessionServer:
         *,
         box_secret: str,
         gateway: GatewayClient,
-        on_workspace_auth_update: Callable[[dict[str, Any]], Awaitable[None]]
-        | None = None,
-        on_workspace_reset: Callable[[], None] | None = None,
-        on_direct_lan_active: Callable[[], bool] | None = None,
+        workspace: ScopedPrimeBackend | None = None,
         control_socket_path: str | None = None,
-        workspace_fs: Any = None,
-        fuse_mount: Any = None,
+        workspace_fs: WorkspaceFSClient | None = None,
+        fuse_mount: WorkspaceFuseMount | None = None,
     ) -> None:
         self.session = session
         self.box_secret = box_secret
         self.gateway = gateway
-        self._on_workspace_auth_update = on_workspace_auth_update
-        self._on_workspace_reset = on_workspace_reset
-        self._on_direct_lan_active = on_direct_lan_active
+        self.workspace = workspace
         self.control_socket_path = control_socket_path
         self.workspace_fs = workspace_fs
         self.fuse_mount = fuse_mount
@@ -334,20 +324,14 @@ class HarnessSessionServer:
         self._shutdown_event = asyncio.Event()
         self._judge_token: Any = None
         self._tool_upstreams: dict[str, str] = {}
-        self._tools_held = False
         self._tools_flowing = asyncio.Event()
         self._tools_flowing.set()
         self._open_tool_calls = 0
         self._tools_drained = asyncio.Event()
         self._tools_drained.set()
         self._tools_reconfigured = asyncio.Event()
-        self._tool_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(None, connect=10.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
-            trust_env=False,
-        )
-        self._tool_client_uses: dict[httpx.AsyncClient, int] = {self._tool_client: 0}
-        self._tool_clients: list[httpx.AsyncClient] = [self._tool_client]
+        self._tool_client: httpx.AsyncClient | None = None
+        self._tool_client_uses: dict[httpx.AsyncClient, int] = {}
 
     async def start(self) -> str:
         app = web.Application(client_max_size=MAX_REQUEST_BODY)
@@ -409,15 +393,12 @@ class HarnessSessionServer:
             path.unlink()
         ctrl = web.Application(client_max_size=MAX_REQUEST_BODY)
         ctrl.router.add_post("/configure", self.control_configure)
-        ctrl.router.add_post("/configure_tools", self.control_configure_tools)
         ctrl.router.add_post("/hold_tools", self.control_hold_tools)
         ctrl.router.add_post("/release_tools", self.control_release_tools)
-        ctrl.router.add_post("/register_worker", self.control_register_worker)
         ctrl.router.add_post("/prepare_users", self.control_prepare_users)
         ctrl.router.add_post("/quiesce", self.control_quiesce)
         ctrl.router.add_post("/resume", self.control_resume)
         ctrl.router.add_post("/finalize", self.control_finalize)
-        ctrl.router.add_post("/abandon", self.control_abandon)
         ctrl.router.add_post("/shutdown", self.control_shutdown)
         self._control_runner = web.AppRunner(ctrl, access_log=None)
         await self._control_runner.setup()
@@ -426,8 +407,27 @@ class HarnessSessionServer:
         with contextlib.suppress(OSError):
             os.chmod(sock_path, 0o600)
 
-    async def stop(self) -> None:
+    async def _release_workspace(self) -> None:
+        """Reap workers before acknowledging shutdown of a borrowed workspace."""
+        if self.session.released:
+            return
         self.session.release()
+        if self.fuse_mount is not None:
+            with contextlib.suppress(Exception):
+                await self.fuse_mount.unmount()
+        if self.workspace_fs is not None:
+            with contextlib.suppress(Exception):
+                await self.workspace_fs.close_reader()
+        for handler in (
+            self.session.remote_tool_handler,
+            self.session.execution_bridge,
+        ):
+            if handler is not None:
+                with contextlib.suppress(Exception):
+                    await handler.aclose()
+
+    async def stop(self) -> None:
+        await self._release_workspace()
         if self._judge_token is not None:
             from verifiers.v1.judge import _judge_gateway_proxy
 
@@ -444,9 +444,10 @@ class HarnessSessionServer:
             await self._runner.cleanup()
             self._runner = None
         await asyncio.gather(
-            *(c.aclose() for c in self._tool_clients), return_exceptions=True
+            *(c.aclose() for c in self._tool_client_uses), return_exceptions=True
         )
-        self._tool_clients.clear()
+        self._tool_client_uses.clear()
+        self._tool_client = None
         await self.gateway.close()
 
     def _authorized_bearer(self, request: web.Request) -> bool:
@@ -462,8 +463,14 @@ class HarnessSessionServer:
 
     def _model_handler(self, dialect: Dialect):
         async def handler(request: web.Request) -> web.StreamResponse:
-            with self.session.waits():
-                return await self.handle_model(request, dialect)
+            try:
+                return await _serve_attempt(
+                    request, self.session, self.handle_model(request, dialect)
+                )
+            except RolloutError as error:
+                self.session.abort(error)
+                await self._report_stop(error=str(error))
+                return _error_response(dialect, str(error), status=400)
 
         return handler
 
@@ -515,8 +522,7 @@ class HarnessSessionServer:
         session = self.session
         session.adopt(asyncio.current_task())
         try:
-            raw = await request.read()
-            body = from_json(raw)
+            body = from_json(await request.read())
         except (ConnectionError, ValueError):
             return _error_response(dialect, "incomplete or invalid request", status=400)
 
@@ -526,98 +532,35 @@ class HarnessSessionServer:
             return _error_response(dialect, "model is required", status=400)
         body = dialect.apply_overrides(body, model, ctx.sampling, authoritative=True)
         streaming = dialect.streaming(body, request.path)
-        try:
-            acp, upstream_headers = extract_acp_info(request.headers)
-        except ValueError as error:
-            return _error_response(dialect, str(error), status=400)
+        started_turn = await _begin_harness_request(
+            request, session, dialect, body, streaming
+        )
+        if isinstance(started_turn, web.StreamResponse):
+            return started_turn
+        attempt, model_request, acp, upstream_headers = started_turn
+        assert model_request is not None
 
-        idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or None
-        upstream_headers = {
-            k: v
-            for k, v in upstream_headers.items()
-            if k.lower() != IDEMPOTENCY_KEY_HEADER.lower()
-        }
-
-        try:
-            model_request = _parse_session_request(session, dialect, body)
-        except ValueError as error:
-            await session.flowing.wait()
-            return _error_response(dialect, str(error), status=400)
-
-        if session.released:
-            return _error_response(dialect, "rollout concluded", status=409)
-        if session.stopped:
-            await session.flowing.wait()
-            return _error_response(
-                dialect, f"rollout stopped: {session.trace.stop_condition}", status=400
-            )
-
-        # 1. Local pre-turn limits, @vf.stop(Trace), @vf.intercept(Request), @vf.stop(Request)
-        try:
-            refused = await session.refused()
-            if refused is not None:
-                await session.flowing.wait()
-                await self._report_stop(refused, {})
-                return _error_response(
-                    dialect, f"rollout stopped: {refused}", status=400
-                )
-            original_request = model_request
-            harness_history = original_request.messages
-            model_request, request_rewrites, stopped = await session.rewrite_request(
-                model_request, dialect=dialect.name
-            )
-            if stopped is None and model_request != original_request:
-                dialect.rewrite_request(body, original_request, model_request)
-                harness_history = [
-                    after if isinstance(after, ToolMessage) else before
-                    for before, after in zip(
-                        original_request.messages, model_request.messages, strict=True
-                    )
-                ]
-        except RolloutError as error:
-            session.abort(error)
-            return _error_response(dialect, str(error), status=400)
-        except Exception as error:  # noqa: BLE001
-            session.abort(
-                TaskError(
-                    f"model boundary hook failed: {type(error).__name__}: {error}"
-                )
-            )
-            return _error_response(dialect, str(error), status=400)
-
-        if stopped is not None:
-            await session.flowing.wait()
-            stop_name, stop_info = stopped
-            turn = graph.prepare_turn(
-                session.trace, model_request.messages, model_request.tools, dialect.name
-            )
-            session.commit_rewrites(turn, turn.commit_prompt(), request_rewrites)
-            session.trace.stop(stop_name, info=stop_info)
-            await self._report_stop(
-                stop_name,
-                stop_info,
-                prompt=model_request.messages,
-                tools=model_request.tools or [],
-                dialect=dialect.name,
-                request_rewrites=[
-                    r.model_dump(mode="json") for _, r in request_rewrites
-                ],
-            )
-            return _error_response(dialect, f"rollout stopped: {stop_name}", status=400)
-
-        # 2. Local network-policy capability mediation
+        prepared = await _prepare_request(
+            session, dialect, body, model_request, report_stop=self._report_stop
+        )
+        if isinstance(prepared, web.Response):
+            return prepared
+        model_request, request_rewrites, harness_history = prepared
+        pre_mediation_request = model_request
         body, policy_paths = _mediate_session_capabilities(session, dialect, body)
-        if policy_paths or session.network_policy.network_restricted:
+        if (
+            request_rewrites
+            or policy_paths
+            or session.network_policy.network_restricted
+        ):
             model_request = dialect.parse_request(body)
 
-        pre_mediation_request = model_request
         local_turn = graph.prepare_turn(
             session.trace, model_request.messages, model_request.tools, dialect.name
         )
 
-        # 3. Single RPC to cluster Host Gateway (`POST /gateway/turn`)
-        prev_outcomes = list(self._pending_outcomes)
-        self._pending_outcomes.clear()
+        # Piggyback prior outcomes on the next turn to save a gateway round trip.
+        prev_outcomes, self._pending_outcomes = self._pending_outcomes, []
         gw_payload: dict[str, Any] = {
             "dialect": dialect.name,
             "streaming": streaming,
@@ -628,13 +571,14 @@ class HarnessSessionServer:
                 rec.model_dump(mode="json") for _, rec in request_rewrites
             ],
             "prev_outcomes": prev_outcomes,
+            "needs_raw": bool(session.response_interceptors or session.response_stops),
         }
         if acp is not None:
             gw_payload["acp"] = acp.model_dump(mode="json")
 
         try:
             status, gw_resp = await self.gateway.post_json(
-                "/gateway/turn", gw_payload, idempotency_key=idempotency_key
+                "/gateway/turn", gw_payload, idempotency_key=uuid.uuid4().hex
             )
         except Exception as error:  # noqa: BLE001
             local_turn.abandon()
@@ -650,35 +594,19 @@ class HarnessSessionServer:
                 status=status,
             )
 
-        # 4. Reconstruct response, run local @intercept/@stop(Response) + gate_tool_calls
         call_response = Response.model_validate(gw_resp["response"])
-        wire = gw_resp["wire"]
-        wire_body = base64.b64decode(wire["body_b64"])
-        wire_ct = wire["content_type"]
-        if not wire["is_sse"]:
-            with contextlib.suppress(ValueError):
-                call_response.raw = from_json(wire_body)
-        elif gw_resp.get("raw") is not None:
-            call_response.raw = gw_resp["raw"]
-
-        response_rewrites = []
-        resp_stopped = None
+        events = (
+            base64.b64decode(gw_resp["events"])
+            if gw_resp.get("events") is not None
+            else None
+        )
         metrics_before = dict(session.trace.metrics)
-        if session.response_interceptors or session.response_stops:
-            (
-                call_response,
-                response_rewrites,
-                resp_stopped,
-            ) = await session.rewrite_response(call_response)
-            if response_rewrites and call_response.raw is not None:
-                dialect.rewrite_response(
-                    call_response.raw, call_response.message.content or ""
-                )
-                wire_body = json.dumps(call_response.raw).encode()
-                wire_ct = "application/json"
-                if streaming:
-                    wire_body = b"".join(dialect.stream_events(call_response.raw))
-                    wire_ct = "text/event-stream"
+        (
+            call_response,
+            events,
+            response_rewrites,
+            resp_stopped,
+        ) = await _rewrite_response(session, dialect, call_response, events)
 
         with session.committing():
             node = local_turn.commit(call_response)
@@ -735,40 +663,33 @@ class HarnessSessionServer:
                 stop_name, stop_info = resp_stopped
                 session.trace.stop(stop_name, info=stop_info)
                 outcome["stop"] = {"condition": stop_name, "info": stop_info}
-                await self.gateway.post_json(
-                    f"/gateway/turn/{host_node}/outcome", outcome
-                )
-                await session.flowing.wait()
-                return _error_response(
-                    dialect, f"rollout stopped: {stop_name}", status=400
-                )
             if len(outcome) > 2:
                 self._pending_outcomes.append(outcome)
+            if resp_stopped is None:
+                reply = _serve_completion(dialect, call_response, streaming, events)
+                attempt.request.node = node
+                attempt.request.response = _capture_response(reply)
+                attempt.request.completed_at = time.monotonic()
+
+        # Do not hold the commit open across a gateway wait. A snapshot holds the
+        # gateway while waiting for local commits and collects the same outcome.
+        if resp_stopped is not None:
+            status, _ = await self.gateway.post_json(
+                f"/gateway/turn/{host_node}/outcome", outcome
+            )
+            if status < 400 and outcome in self._pending_outcomes:
+                self._pending_outcomes.remove(outcome)
+            await session.flowing.wait()
+            return _error_response(
+                dialect, f"rollout stopped: {resp_stopped[0]}", status=400
+            )
 
         await session.flowing.wait()
-        return web.Response(
-            body=wire_body, status=200, headers={"Content-Type": wire_ct}
-        )
+        attempt.request.sent = True
+        attempt.request.completed_at = time.monotonic()
+        return reply
 
-    async def _report_stop(
-        self,
-        condition: str,
-        info: dict[str, Any],
-        *,
-        prompt: list[Message] | None = None,
-        tools: list[Any] = (),
-        dialect: str | None = None,
-        request_rewrites: list[dict[str, Any]] = (),
-    ) -> None:
-        payload: dict[str, Any] = {
-            "condition": condition,
-            "info": info,
-            "dialect": dialect,
-            "request_rewrites": list(request_rewrites),
-        }
-        if prompt is not None:
-            payload["prompt"] = [m.model_dump(mode="json") for m in prompt]
-            payload["tools"] = [t.model_dump(mode="json") for t in tools]
+    async def _report_stop(self, **payload: Any) -> None:
         with contextlib.suppress(Exception):
             await self.gateway.post_json("/gateway/stop", payload)
 
@@ -852,258 +773,153 @@ class HarnessSessionServer:
             body = await request.read()
         except ConnectionError:
             return web.json_response({"error": "incomplete request"}, status=400)
-        is_call = _is_mcp_tool_call(request.method, body)
-        pending = asyncio.create_task(
-            self._forward_tool_vm(request, name, f"{path}{query}", body, is_call)
+        return await _while_connected(
+            request, self._forward_tool_vm(request, name, f"{path}{query}", body)
         )
+
+    @contextlib.asynccontextmanager
+    async def _tool_request(self, is_call: bool) -> AsyncIterator[httpx.AsyncClient]:
+        """Keep the selected pool alive through the last byte of a stream."""
+        if self._tool_client is None:
+            self._tool_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(None, connect=10.0),
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
+                trust_env=False,
+            )
+            self._tool_client_uses[self._tool_client] = 0
+        client = self._tool_client
+        self._tool_client_uses[client] += 1
+        if is_call:
+            self._open_tool_calls += 1
+            self._tools_drained.clear()
         try:
-            while not pending.done():
-                await asyncio.wait({pending}, timeout=0.25)
-                if request.transport is None or request.transport.is_closing():
-                    raise asyncio.CancelledError
-            return await pending
+            yield client
         finally:
-            pending.cancel()
-            await run_shielded(asyncio.gather(pending, return_exceptions=True))
+            if is_call:
+                self._open_tool_calls -= 1
+                if not self._open_tool_calls:
+                    self._tools_drained.set()
+            self._tool_client_uses[client] -= 1
+            if client is not self._tool_client and not self._tool_client_uses[client]:
+                del self._tool_client_uses[client]
+                await run_shielded(client.aclose())
+
+    async def _rotate_tool_client(self) -> None:
+        client, self._tool_client = self._tool_client, None
+        if client is not None and not self._tool_client_uses[client]:
+            del self._tool_client_uses[client]
+            await client.aclose()
 
     async def _forward_tool_vm(
-        self,
-        request: web.Request,
-        name: str,
-        suffix: str,
-        body: bytes,
-        is_call: bool,
+        self, request: web.Request, name: str, suffix: str, body: bytes
     ) -> web.StreamResponse:
-        headers = httpx.Headers(request.headers.items())
-        blocked = _HOP_HEADERS | set(
-            map(str.strip, headers.get("connection", "").lower().split(","))
-        )
-        for header_name in blocked | {"host", "content-length", "expect"}:
-            headers.pop(header_name, None)
-
-        failing_since: float | None = None
+        headers = _mcp_headers(request)
+        is_call = _is_mcp_tool_call(request.method, body)
         delay = 0.25
+        deadline: float | None = None
         stale_retried = False
-        response: httpx.Response | None = None
-        chosen_client: httpx.AsyncClient | None = None
         while True:
-            while self._tools_held or name not in self._tool_upstreams:
-                if self._tools_held:
-                    await self._tools_flowing.wait()
-                else:
-                    reconfig = self._tools_reconfigured
-                    await reconfig.wait()
-            upstream_base = self._tool_upstreams[name]
+            while not self._tools_flowing.is_set():
+                await self._tools_flowing.wait()
             reconfig = self._tools_reconfigured
-            client = self._tool_client
-            self._tool_client_uses[client] = self._tool_client_uses.get(client, 0) + 1
-            if is_call:
-                self._open_tool_calls += 1
-                self._tools_drained.clear()
-            try:
-                req = client.build_request(
-                    request.method,
-                    f"{upstream_base}{suffix}",
-                    headers=headers,
-                    content=body or None,
-                )
-                response = await client.send(req, stream=True)
-                chosen_client = client
-                break
-            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
-                await self._release_tool_client(client)
-                if is_call:
-                    self._open_tool_calls -= 1
-                    if self._open_tool_calls == 0:
-                        self._tools_drained.set()
-                now = time.monotonic()
-                if failing_since is None:
-                    failing_since = now
-                if now - failing_since >= TOOL_CONNECT_RETRY_SECONDS:
-                    return web.json_response(
-                        {"error": f"tool VM {name!r} unreachable: {error}"},
-                        status=502,
-                    )
-                wait_reconfig = asyncio.create_task(reconfig.wait())
-                try:
-                    await asyncio.wait({wait_reconfig}, timeout=delay)
-                finally:
-                    wait_reconfig.cancel()
-                delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
-            except (
-                httpx.RemoteProtocolError,
-                httpx.ReadError,
-                httpx.WriteError,
-            ) as error:
-                await self._release_tool_client(client)
-                if not is_call and not stale_retried:
-                    stale_retried = True
-                    continue
-                if is_call:
-                    self._open_tool_calls -= 1
-                    if self._open_tool_calls == 0:
-                        self._tools_drained.set()
-                return web.json_response(
-                    {"error": f"tool VM {name!r} error: {error}"},
-                    status=502,
-                )
-            except httpx.TransportError as error:
-                await self._release_tool_client(client)
-                if is_call:
-                    self._open_tool_calls -= 1
-                    if self._open_tool_calls == 0:
-                        self._tools_drained.set()
-                return web.json_response(
-                    {"error": f"tool VM {name!r} error: {error}"},
-                    status=504 if isinstance(error, httpx.TimeoutException) else 502,
-                )
-            except BaseException:
-                await self._release_tool_client(client)
-                if is_call:
-                    self._open_tool_calls -= 1
-                    if self._open_tool_calls == 0:
-                        self._tools_drained.set()
-                raise
-
-        stream = web.StreamResponse(status=response.status_code)
-        resp_blocked = _HOP_HEADERS | set(
-            map(
-                str.strip,
-                response.headers.get("connection", "").lower().split(","),
+            if name not in self._tool_upstreams:
+                await reconfig.wait()
+                continue
+            # Use only this request's headers, never cookies stored for another VM.
+            req = httpx.Request(
+                request.method,
+                self._tool_upstreams[name] + suffix,
+                headers=headers,
+                content=body,
             )
-        )
-        for header_name, value in response.headers.multi_items():
-            if header_name.lower() not in resp_blocked:
-                stream.headers.add(header_name, value)
-        try:
-            await stream.prepare(request)
-            async for chunk in response.aiter_raw():
-                await stream.write(chunk)
-            await stream.write_eof()
-            return stream
-        except httpx.TransportError:
-            if request.transport is not None:
-                request.transport.close()
-            return stream
-        finally:
-            try:
-                await run_shielded(response.aclose())
-            finally:
-                if chosen_client is not None:
-                    await run_shielded(self._release_tool_client(chosen_client))
-                if is_call:
-                    self._open_tool_calls -= 1
-                    if self._open_tool_calls == 0:
-                        self._tools_drained.set()
+            async with self._tool_request(is_call) as client:
+                try:
+                    response = await client.send(req, stream=True)
+                except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                    now = time.monotonic()
+                    if deadline is None:
+                        deadline = now + TOOL_CONNECT_RETRY_SECONDS
+                    if now >= deadline:
+                        return web.json_response(
+                            {"error": f"tool VM {name!r} unreachable: {error}"},
+                            status=502,
+                        )
+                except httpx.TransportError as error:
+                    # Once sent, a tools/call could have side effects. Never replay it.
+                    if (
+                        not is_call
+                        and not stale_retried
+                        and isinstance(
+                            error,
+                            (
+                                httpx.RemoteProtocolError,
+                                httpx.ReadError,
+                                httpx.WriteError,
+                            ),
+                        )
+                    ):
+                        stale_retried = True
+                        continue
+                    return web.json_response(
+                        {"error": f"tool VM {name!r} error: {error}"},
+                        status=504
+                        if isinstance(error, httpx.TimeoutException)
+                        else 502,
+                    )
+                else:
+                    return await _stream_mcp_response(request, response)
+            await _wait_for_event(reconfig, delay)
+            delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
 
     # --- Host-to-Session control socket handlers -------------------------------
 
     async def control_configure(self, request: web.Request) -> web.Response:
         body = await request.json()
-        await self.gateway.configure(
-            gateway_url=body.get("gateway_url"),
-            gateway_token=body.get("gateway_token"),
-            abort_inflight=bool(body.get("abort_inflight", False)),
-        )
-        if (ws_auth := body.get("workspace_auth")) and self._on_workspace_auth_update:
-            await self._on_workspace_auth_update(ws_auth)
+        if (
+            body.get("gateway_url")
+            or body.get("gateway_token")
+            or body.get("abort_inflight")
+        ):
+            await self.gateway.configure(
+                gateway_url=body.get("gateway_url"),
+                gateway_token=body.get("gateway_token"),
+                abort_inflight=bool(body.get("abort_inflight")),
+            )
+        if workers := body.get("workers"):
+            bridge = self.session.execution_bridge
+            if bridge is None:
+                return web.json_response({"error": "execution unavailable"}, status=409)
+            for name, (argv, env) in workers.items():
+                bridge.register(name, argv, env)
+        if upstreams := body.get("upstreams"):
+            self._tool_upstreams.update(
+                {name: url.rstrip("/") for name, url in upstreams.items()}
+            )
+            await self._rotate_tool_client()
+            self._tools_reconfigured.set()
+            self._tools_reconfigured = asyncio.Event()
+        if (ws_auth := body.get("workspace_auth")) and self.workspace is not None:
+            self.workspace.restore_auth(ws_auth)
         if (roots := body.get("allowed_tool_roots")) is not None:
             self.session.allowed_tool_roots = tuple(str(r) for r in roots)
         return web.json_response({"ok": True})
 
-    async def _release_tool_client(self, client: httpx.AsyncClient) -> None:
-        uses = self._tool_client_uses.get(client, 0) - 1
-        if uses > 0:
-            self._tool_client_uses[client] = uses
-            return
-        self._tool_client_uses.pop(client, None)
-        if client is not self._tool_client:
-            if client in self._tool_clients:
-                self._tool_clients.remove(client)
-            with contextlib.suppress(Exception):
-                await client.aclose()
-
-    async def _rotate_tool_client(self) -> None:
-        self._tool_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(None, connect=10.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
-            trust_env=False,
-        )
-        self._tool_client_uses[self._tool_client] = 0
-        self._tool_clients.append(self._tool_client)
-        for client in list(self._tool_clients):
-            if client is not self._tool_client and not self._tool_client_uses.get(
-                client, 0
-            ):
-                self._tool_clients.remove(client)
-                self._tool_client_uses.pop(client, None)
-                with contextlib.suppress(Exception):
-                    await client.aclose()
-
-    async def control_configure_tools(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        upstreams = body.get("upstreams") or {}
-        for name, url in upstreams.items():
-            self._tool_upstreams[str(name)] = str(url).rstrip("/")
-        await self._rotate_tool_client()
-        self._tools_reconfigured.set()
-        self._tools_reconfigured = asyncio.Event()
-        return web.json_response({"ok": True})
-
     async def control_hold_tools(self, request: web.Request) -> web.Response:
         body = await request.json()
-        timeout = float(body.get("timeout", 0.0))
-        self._tools_held = True
         self._tools_flowing.clear()
-        if self._open_tool_calls == 0:
-            return web.json_response({"drained": True})
-        try:
-            await asyncio.wait_for(
-                self._tools_drained.wait(), timeout=max(0.0, timeout)
-            )
-            return web.json_response({"drained": True})
-        except TimeoutError:
-            return web.json_response({"drained": False})
+        drained = await _wait_for_event(
+            self._tools_drained, float(body.get("timeout", 0))
+        )
+        return web.json_response({"drained": drained})
 
     async def control_release_tools(self, request: web.Request) -> web.Response:
         del request
-        self._tools_held = False
         self._tools_flowing.set()
-        return web.json_response({"ok": True})
-
-    async def control_register_worker(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        bridge = self.session.execution_bridge
-        if bridge is None:
-            return web.json_response({"error": "execution unavailable"}, status=409)
-        name = body.get("name")
-        argv = body.get("argv")
-        env = body.get("env") or {}
-        if not isinstance(name, str) or not isinstance(argv, list):
-            return web.json_response(
-                {"error": "invalid worker registration"}, status=400
-            )
-        if name not in bridge.commands:
-            bridge.register(
-                name, [str(a) for a in argv], {str(k): str(v) for k, v in env.items()}
-            )
-        return web.json_response({"ok": True})
-
-    async def control_abandon(self, request: web.Request) -> web.Response:
-        del request
-        if self.fuse_mount is not None:
-            with contextlib.suppress(Exception):
-                await self.fuse_mount.unmount()
-            self.fuse_mount = None
-        if self.workspace_fs is not None:
-            with contextlib.suppress(Exception):
-                await self.workspace_fs.close_reader()
-        if self.session.execution_bridge is not None:
-            await self.session.execution_bridge.aclose(abandon=True)
         return web.json_response({"ok": True})
 
     async def control_shutdown(self, request: web.Request) -> web.Response:
         del request
+        await self._release_workspace()
         self._shutdown_event.set()
         return web.json_response({"ok": True})
 
@@ -1121,14 +937,14 @@ class HarnessSessionServer:
             }
         )
 
-    def _snapshot_state(self) -> tuple[Any, bool]:
+    def _snapshot_state(self) -> dict[str, Any]:
         state_json = self.session.state_adapter.dump_python(
             self.session.trace.state, mode="json"
         )
         dirty = state_json != self._initial_state_json
-        if dirty:
-            self._initial_state_json = state_json
-        return state_json, dirty
+        self._initial_state_json = state_json
+        outcomes, self._pending_outcomes = self._pending_outcomes, []
+        return {"state": state_json, "state_dirty": dirty, "pending_outcomes": outcomes}
 
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request
@@ -1142,36 +958,24 @@ class HarnessSessionServer:
             await session.execution_bridge.detach_streams()
         if self.fuse_mount is not None:
             await self.fuse_mount.pause()
-        outcomes = list(self._pending_outcomes)
-        self._pending_outcomes.clear()
-        state_json, state_dirty = self._snapshot_state()
-        return web.json_response(
-            {
-                "settled": True,
-                "state": state_json,
-                "state_dirty": state_dirty,
-                "pending_outcomes": outcomes,
-            }
-        )
+        if self.workspace is not None:
+            self.workspace.pause()
+        return web.json_response({"settled": True, **self._snapshot_state()})
 
     async def control_resume(self, request: web.Request) -> web.Response:
         del request
         session = self.session
-        if self._on_workspace_reset is not None:
-            self._on_workspace_reset()
+        if self.workspace is not None:
+            self.workspace.resume()
         await self._rotate_tool_client()
         if session.execution_bridge is not None:
-            for reattach_delay in (0.1, 0.3, 0.75, 1.5, 3.0, 0.0):
-                try:
-                    await session.execution_bridge.reattach()
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    if not reattach_delay:
-                        return web.json_response(
-                            {"error": f"Failed to reattach execution streams: {exc}"},
-                            status=503,
-                        )
-                    await asyncio.sleep(reattach_delay)
+            try:
+                await session.execution_bridge.reattach()
+            except Exception as error:  # noqa: BLE001 - reported to the host
+                # Keep replies held. The host retries both restored and in-place resumes.
+                return web.json_response(
+                    {"error": f"worker reattach failed: {error}"}, status=503
+                )
         if self.fuse_mount is not None:
             await self.fuse_mount.resume()
         session.resume()
@@ -1180,31 +984,14 @@ class HarnessSessionServer:
     async def control_finalize(self, request: web.Request) -> web.Response:
         del request
         session = self.session
-        outcomes = list(self._pending_outcomes)
-        self._pending_outcomes.clear()
-        unapplied: list[dict[str, Any]] = []
-        for idx, outcome in enumerate(outcomes):
-            try:
-                status, _ = await self.gateway.post_json(
-                    f"/gateway/turn/{outcome['node']}/outcome", outcome
-                )
-                if status >= 400:
-                    unapplied.append(outcome)
-            except Exception:  # noqa: BLE001
-                unapplied.extend(outcomes[idx:])
-                break
-        if unapplied:
-            self._pending_outcomes = unapplied + self._pending_outcomes
         info = dict(session.trace.info)
         if self.fuse_mount is not None and hasattr(self.fuse_mount, "snapshot_stats"):
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()
-        if self._on_direct_lan_active is not None:
-            info["workspace_direct_lan"] = self._on_direct_lan_active()
-        state_json, state_dirty = self._snapshot_state()
+        if self.workspace is not None:
+            info["workspace_direct_lan"] = self.workspace.direct_lan_active()
         return web.json_response(
             {
-                "state": state_json,
-                "state_dirty": state_dirty,
+                **self._snapshot_state(),
                 "info": info,
                 "stop_condition": session.trace.stop_condition,
                 "stop_info": session.trace.stop_info,
@@ -1234,24 +1021,19 @@ def _import_symbol(ref: str) -> Any:
 
 async def _build_daemon_session(
     boot: dict[str, Any], gateway: GatewayClient
-) -> tuple[RolloutSession, Any, Any]:
+) -> tuple[RolloutSession, ScopedPrimeBackend, WorkspaceFSClient | None]:
     """Reconstruct `RolloutSession` + `ScopedPrimeBackend` inside the harness VM."""
     from verifiers.v1.clients import ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
     from verifiers.v1.configs.client import EvalClientConfig
     from verifiers.v1.configs.runtime import NetworkPolicyConfig
     from verifiers.v1.configs.sampling import SamplingConfig
-    from verifiers.v1.runtimes.backends.scoped_prime import (
-        ScopedPrimeBackend,
-        fetch_workspace_auth_via_gateway,
-    )
+    from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
     from verifiers.v1.runtimes.execution import ExecutionConnection
-    from verifiers.v1.session import RolloutLimits, hook_boundary
+    from verifiers.v1.session import RolloutLimits
     from verifiers.v1.state import state_cls
     from verifiers.v1.task import Task, TaskData
     from verifiers.v1.trace import AgentInfo, Trace, TraceTask
-    from verifiers.v1.types import Request, Response
-    from verifiers.v1.utils.decorators import discover_decorated
 
     ws_info = boot["workspace"]
     workspace_id = str(ws_info["sandbox_id"])
@@ -1259,11 +1041,7 @@ async def _build_daemon_session(
         workspace_id,
         workdir=str(ws_info.get("workdir") or "/app"),
         user=ws_info.get("user"),
-        fetcher=lambda: fetch_workspace_auth_via_gateway(
-            gateway.gateway_url,
-            gateway.gateway_token,
-            http_client=gateway._client,
-        ),
+        fetcher=gateway.workspace_auth,
         initial_auth=boot.get("workspace_auth"),
         direct_lan=bool(ws_info.get("direct_lan", True)),
     )
@@ -1273,8 +1051,8 @@ async def _build_daemon_session(
         ws_runtime = ws_runtime.with_user(ws_info["user"], ws_info.get("home"))
 
     bridge = ExecutionConnection(ws_runtime)
-    for name, spec in (boot.get("workers") or {}).items():
-        bridge.register(name, list(spec["argv"]), dict(spec.get("env") or {}))
+    for name, (argv, env) in boot["workers"].items():
+        bridge.register(name, argv, env)
 
     # Reconstruct Harness directly by class reference (avoids importing unrelated
     # scoring/loader deps like math_verify inside the harness VM). For custom
@@ -1304,15 +1082,8 @@ async def _build_daemon_session(
         task_data = data_cls.model_validate(boot["task_data"])
         task_cfg = cfg_cls.model_validate(boot.get("task_config") or {})
         task = task_cls(task_data, task_cfg)
-        interceptors = [
-            (hook_boundary(fn, allow_trace=False), fn)
-            for fn in discover_decorated(task, "intercept")
-        ]
-        stops = [(hook_boundary(fn, allow_trace=True), fn) for fn in task.hooks("stop")]
     else:
         task = Task(TaskData.model_validate(boot["task_data"]))
-        interceptors = []
-        stops = []
 
     route_info = boot["route"]
     sampling = SamplingConfig.model_validate(route_info.get("sampling") or {})
@@ -1324,10 +1095,8 @@ async def _build_daemon_session(
         )
     )
     limits = RolloutLimits(**(boot.get("limits") or {}))
-    raw_policy = boot.get("network_policy") or {}
-    network_policy = NetworkPolicyConfig(
-        allow=list(raw_policy.get("allow", ["*"])),
-        block=list(raw_policy.get("block", [])),
+    network_policy = NetworkPolicyConfig.model_validate(
+        boot.get("network_policy") or {}
     )
     agent_cfg = AgentConfig(model=str(route_info.get("model") or "model"))
     trace = Trace(
@@ -1358,28 +1127,14 @@ async def _build_daemon_session(
         route=model_route,
         trace=trace,
         network_policy=network_policy,
-        trace_stops=[fn for boundary, fn in stops if boundary is Trace],
         limits=limits,
-        request_interceptors=[
-            fn for boundary, fn in interceptors if boundary is Request
-        ],
-        response_interceptors=[
-            fn for boundary, fn in interceptors if boundary is Response
-        ],
-        request_stops=[fn for boundary, fn in stops if boundary is Request],
-        response_stops=[fn for boundary, fn in stops if boundary is Response],
-        gates_tools=(
-            harness.SUPPORTS_TOOL_INTERCEPTION
-            if harness is not None
-            else bool(boot.get("harness_supports_tool_interception", False))
-        ),
-        tool_gate_can_deny=harness.can_gate_tool if harness is not None else None,
-        check_tool_call=harness.check_tool_call if harness is not None else None,
+        gates_tools=bool(boot.get("harness_supports_tool_interception")),
         codex_version=boot.get("codex_version"),
         remote_tool_handler=remote_tool_handler,
         execution_bridge=bridge,
         workspace_root=mountpoint if want_fuse else None,
     )
+    session.bind_hooks(task, harness)
     return session, ws_backend, workspace_fs
 
 
@@ -1397,59 +1152,38 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         session,
         box_secret=str(boot["box_secret"]),
         gateway=gateway,
-        on_workspace_auth_update=lambda auth: ws_backend.update_auth(auth=auth),
-        on_workspace_reset=ws_backend.reset_client,
-        on_direct_lan_active=ws_backend.direct_lan_active,
+        workspace=ws_backend,
         control_socket_path=str(boot["control_socket"]),
         workspace_fs=workspace_fs,
     )
-    await server.start()
-    fuse_mount = None
-    try:
+    async with contextlib.AsyncExitStack() as stack:
+        stack.push_async_callback(ws_backend.teardown)
+        stack.push_async_callback(server.stop)
+        await server.start()
         if workspace_fs is not None and session.workspace_root:
             from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
-            fuse_mount = WorkspaceFuseMount(
+            server.fuse_mount = WorkspaceFuseMount(
                 remote_root=session.workspace_root,
                 mountpoint=session.workspace_root,
-                url=f"{server.base_url.rstrip('/')}/workspace-fs",
-                secret=str(boot["box_secret"]),
+                url=f"{server.base_url}/workspace-fs",
+                secret=server.box_secret,
             )
-            await fuse_mount.mount()
-            server.fuse_mount = fuse_mount
-    except BaseException:
-        await server.stop()
-        await ws_backend.teardown()
-        raise
-    Path(pid_path).write_text(str(os.getpid()))
-    ready_tmp = f"{ready_path}.tmp"
-    Path(ready_tmp).write_text(
-        json.dumps({"port": server.port, "fuse_mounted": fuse_mount is not None})
-    )
-    os.replace(ready_tmp, ready_path)
+            await server.fuse_mount.mount()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, server._shutdown_event.set)
 
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, server._shutdown_event.set)
-
-    try:
+        Path(pid_path).write_text(str(os.getpid()))
+        ready_tmp = Path(f"{ready_path}.tmp")
+        ready_tmp.write_text(
+            json.dumps(
+                {"port": server.port, "fuse_mounted": server.fuse_mount is not None}
+            )
+        )
+        ready_tmp.replace(ready_path)
         await server._shutdown_event.wait()
-    finally:
-        if fuse_mount is not None:
-            with contextlib.suppress(Exception):
-                await fuse_mount.unmount()
-        if workspace_fs is not None:
-            with contextlib.suppress(Exception):
-                await workspace_fs.close_reader()
-        if session.remote_tool_handler is not None:
-            with contextlib.suppress(Exception):
-                await session.remote_tool_handler.aclose()
-        if session.execution_bridge is not None:
-            with contextlib.suppress(Exception):
-                await session.execution_bridge.aclose()
-        await server.stop()
-        await ws_backend.teardown()
 
 
 def main() -> None:

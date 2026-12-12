@@ -705,7 +705,7 @@ async def _serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, tuple[str, str]] | None = None,
+    restored: Mapping[str, MCPEndpoint] | None = None,
 ):
     cfg = server.config
     service = getattr(cfg, "service", None)
@@ -761,10 +761,10 @@ async def _serve(
                 state_url or "",
                 {STATE_TOKEN: state_secret},
             )
-            restored_url, restored_secret = restored[server.server_name]
-            first = urlsplit(restored_url)
+            endpoint = restored[server.server_name]
+            first = urlsplit(endpoint.url)
             url = first._replace(netloc=f"{host}:{first.port}").geturl()
-            yield _ServedServer(url, runtime, restored_secret)
+            yield _ServedServer(url, runtime, endpoint.secret)
             return
         port = await serve_in_runtime(
             server,
@@ -814,7 +814,7 @@ async def serve(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, tuple[str, str]] | None = None,
+    restored: Mapping[str, MCPEndpoint] | None = None,
 ):
     """Serve one MCP server and yield the URL visible to its consumer."""
     async with _serve(
@@ -945,8 +945,8 @@ async def serve_tools(
     services: Mapping[str, Runtime] | None = None,
     hosts: Mapping[str, str] | None = None,
     placements: Mapping[str, Runtime] | None = None,
-    restored: Mapping[str, tuple[str, str]] | None = None,
-    restored_workspace_tools: Mapping[str, tuple[str, str]] | None = None,
+    restored: Mapping[str, MCPEndpoint] | None = None,
+    restored_workspace_tools: Mapping[str, MCPEndpoint] | None = None,
 ) -> AsyncIterator[dict[str, MCPEndpoint]]:
     """Bring up a rollout's tool servers and yield `{name: endpoint}` the harness reaches: the
     task-scoped `toolsets` own their connections through `Toolset.serve`, and
@@ -956,7 +956,7 @@ async def serve_tools(
     eval-level service secret and receive only signed `state_route` coordinates.
     `state_base` is universally reachable from either placement; `execution_base`, when set,
     routes `WorkspaceToolset` calls through the harness's loopback relay. `restored` maps
-    the servers whose VMs continue a memory snapshot to `(url, mcp_secret)` they were first
+    the servers whose VMs continue a memory snapshot to the endpoints they were first
     served with: they still run, so they only move to this rollout's state channel, and are
     served at their new VM's name."""
     endpoints: dict[str, MCPEndpoint] = {}
@@ -982,9 +982,9 @@ async def serve_tools(
                 )
             if isinstance(toolset, WorkspaceToolset):
                 if restored_workspace_tools and name in restored_workspace_tools:
-                    restored_url, restored_secret = restored_workspace_tools[name]
+                    endpoint = restored_workspace_tools[name]
                     endpoints[name] = MCPEndpoint(
-                        restored_url, restored_secret, harness_local=True
+                        endpoint.url, endpoint.secret, harness_local=True
                     )
                     continue
                 if not execution_base or not model_secret:

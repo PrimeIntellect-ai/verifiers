@@ -2,16 +2,14 @@
 
 import asyncio
 import json
-import shlex
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
-from verifiers.v1.runtimes import Runtime
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
@@ -28,22 +26,11 @@ class DeepSeekHarnessConfig(HarnessConfig):
     """DeepSeek CLI release, pinned to its shipped sdk-minimal composition."""
 
 
-class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
+class DeepSeekHarness(PrebakedACPHarness[DeepSeekHarnessConfig]):
     HARNESS_TARGET = "deepseek"
+    IMAGE_LABEL = "DeepSeek Harness"
+    READY_DIR = DEEPSEEK_DIR
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_TOOL_INTERCEPTION = True
-
-    async def setup(self, runtime: Runtime) -> None:
-        directory = DEEPSEEK_DIR.format(version=self.config.version)
-        await require_prebaked(
-            runtime,
-            check=f"test -f {shlex.quote(f'{directory}/.ready')}",
-            label="DeepSeek Harness",
-            version=self.config.version,
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,

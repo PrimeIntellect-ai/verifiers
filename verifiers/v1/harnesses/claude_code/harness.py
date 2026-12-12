@@ -1,16 +1,14 @@
 """Run Claude Code through the Claude Agent SDK ACP adapter."""
 
 import json
-import shlex
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -31,35 +29,18 @@ class ClaudeCodeHarnessConfig(HarnessConfig):
     """Claude Code release to install, pinned for reproducibility."""
 
 
-class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
+class ClaudeCodeHarness(PrebakedACPHarness[ClaudeCodeHarnessConfig]):
     HARNESS_TARGET = "claude-code"
+    IMAGE_LABEL = "Claude Agent ACP"
+    READY_DIR = CLAUDE_ACP_DIR
+    EXECUTABLES = (CLAUDE_BIN, ACP_BIN)
+    ADAPTER_VERSION = ACP_VERSION
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     # Claude Code 2.1.327 filters each whitespace-only text block on replay.
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text_blocks(message)
-
-    async def setup(self, runtime: Runtime) -> None:
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CLAUDE_ACP_DIR.format(**versions)
-        claude_bin = CLAUDE_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        await require_prebaked(
-            runtime,
-            check=(
-                f"[ -f {shlex.quote(ready)} ] && "
-                f"[ -x {shlex.quote(claude_bin)} ] && "
-                f"[ -x {shlex.quote(acp_bin)} ]"
-            ),
-            label="Claude Agent ACP",
-            version=f"{self.config.version} / {ACP_VERSION}",
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,

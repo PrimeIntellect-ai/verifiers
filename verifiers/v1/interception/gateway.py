@@ -21,24 +21,20 @@ Endpoints mounted under `/gateway/*` (authenticated by the rollout's `model_secr
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 from pydantic import TypeAdapter, ValidationError
-from pydantic_core import from_json
 
 from verifiers.v1 import graph
-from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.errors import RolloutError
+from verifiers.v1.errors import RolloutError, TaskError
 from verifiers.v1.semantic import ACPInfo, routing_session_id
-from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
+from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import InterceptRecord
 from verifiers.v1.types import AssistantMessage, Message, Response, Tool, Usage
 from verifiers.v1.utils.logging import clip, get_logger
@@ -69,30 +65,6 @@ def register_gateway_routes(server: InterceptionServer, app: web.Application) ->
     app.router.add_post("/gateway/judge", lambda req: handle_gateway_judge(server, req))
 
 
-def _serialize_turn_response(
-    *,
-    node: int,
-    response: Response,
-    wire_content_type: str,
-    wire_body: bytes,
-    is_sse: bool,
-    call: Any,
-) -> dict[str, Any]:
-    # Strip heavy numpy token arrays before crossing Prime Tunnel; host Trace owns them.
-    light_response = response.model_copy(update={"tokens": None, "raw": None})
-    return {
-        "node": node,
-        "response": light_response.model_dump(mode="json"),
-        "raw": response.raw if is_sse and response.raw is not None else None,
-        "wire": {
-            "content_type": wire_content_type,
-            "body_b64": base64.b64encode(wire_body).decode("ascii"),
-            "is_sse": is_sse,
-        },
-        "call": call.model_dump(mode="json") if call is not None else None,
-    }
-
-
 def _apply_outcome_to_trace(
     session: RolloutSession,
     node: int,
@@ -102,31 +74,21 @@ def _apply_outcome_to_trace(
     if node < 0 or node >= len(session.trace.nodes):
         raise ValueError(f"unknown trace node {node}")
     outcome_id = payload.get("outcome_id")
-    applied: set[str] | None = None
-    if isinstance(outcome_id, str) and outcome_id:
-        applied = getattr(session, "_applied_outcome_ids", None) or set()
-        if outcome_id in applied:
-            return
+    if isinstance(outcome_id, str) and outcome_id in session.applied_outcome_ids:
+        return
+    # Validate all fields before mutating the trace. A retry may carry the same outcome.
     msg = (
         AssistantMessage.model_validate(payload["rewritten_message"])
         if payload.get("rewritten_message")
         else None
     )
-    resp_rewrites = (
-        _REWRITES_ADAPTER.validate_python(payload["response_rewrites"])
-        if payload.get("response_rewrites")
-        else None
+    resp_rewrites = _REWRITES_ADAPTER.validate_python(
+        payload.get("response_rewrites") or []
     )
-    req_rewrites = (
-        _REWRITES_ADAPTER.validate_python(payload["request_rewrites"])
-        if payload.get("request_rewrites")
-        else None
+    req_rewrites = _REWRITES_ADAPTER.validate_python(
+        payload.get("request_rewrites") or []
     )
-    parsed_metrics = (
-        [(str(name), float(value)) for name, value in payload["metrics"].items()]
-        if payload.get("metrics")
-        else None
-    )
+    metrics = [(str(k), float(v)) for k, v in (payload.get("metrics") or {}).items()]
     stop = payload.get("stop")
     stop_tuple = (
         (str(stop["condition"]), dict(stop.get("info") or {})) if stop else None
@@ -134,18 +96,16 @@ def _apply_outcome_to_trace(
     if msg is not None:
         # Preserve the sampled node's training tokens and routed_experts intact.
         session.trace.nodes[node].message = msg
-    if resp_rewrites:
-        session.trace.response_rewrites.extend(resp_rewrites)
-    if req_rewrites:
-        session.trace.request_rewrites.extend(req_rewrites)
-    if parsed_metrics:
-        for name, value in parsed_metrics:
-            session.trace.record_metric(name, value)
+        # A replay of the rewritten prompt must resolve to this same sampled node.
+        session.trace._head_index.clear()
+    session.trace.response_rewrites.extend(resp_rewrites)
+    session.trace.request_rewrites.extend(req_rewrites)
+    for name, value in metrics:
+        session.trace.record_metric(name, value)
     if stop_tuple is not None:
         session.trace.stop(stop_tuple[0], info=stop_tuple[1])
-    if applied is not None and isinstance(outcome_id, str):
-        applied.add(outcome_id)
-        session._applied_outcome_ids = applied  # type: ignore[attr-defined]
+    if isinstance(outcome_id, str) and outcome_id:
+        session.applied_outcome_ids.add(outcome_id)
     session.trace.notify()
 
 
@@ -153,20 +113,10 @@ async def handle_gateway_turn(
     server: InterceptionServer, request: web.Request
 ) -> web.StreamResponse:
     """`POST /gateway/turn`: run one policy-approved model call on the host."""
-    session = server._authorized_tool_session(request)
-    if session is None:
-        return web.json_response({"error": "unauthorized"}, status=401)
-    if session.released:
-        return web.json_response({"error": "rollout concluded"}, status=409)
-
-    try:
-        raw = await request.read()
-        payload = from_json(raw)
-    except (ConnectionError, ValueError):
-        return web.json_response({"error": "incomplete or invalid request"}, status=400)
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "expected an object"}, status=400)
-
+    parsed = await server._read_authorized_json(request)
+    if isinstance(parsed, web.Response):
+        return parsed
+    session, payload = parsed
     dialect_name = payload.get("dialect")
     dialect = _DIALECTS_BY_NAME.get(str(dialect_name))
     if dialect is None:
@@ -178,10 +128,13 @@ async def handle_gateway_turn(
     if not isinstance(body, dict):
         return web.json_response({"error": "body must be an object"}, status=400)
 
-    with session.waits():
-        return await _handle_gateway_turn_inner(
-            server, request, session, dialect, raw, payload, body
-        )
+    from verifiers.v1.interception.server import _serve_attempt
+
+    return await _serve_attempt(
+        request,
+        session,
+        _handle_gateway_turn_inner(server, request, session, dialect, payload, body),
+    )
 
 
 async def _handle_gateway_turn_inner(
@@ -189,20 +142,15 @@ async def _handle_gateway_turn_inner(
     request: web.Request,
     session: RolloutSession,
     dialect: Dialect,
-    raw: bytes,
     payload: dict[str, Any],
     body: dict[str, Any],
 ) -> web.StreamResponse:
     from verifiers.v1.interception.server import (
-        IDEMPOTENCY_KEY_HEADER,
-        KEEPALIVE_GRACE_SECONDS,
-        KEEPALIVE_INTERVAL_SECONDS,
+        _buffered_stream,
+        _call_upstream,
         _capture_response,
-        _collect_stream,
+        _claim_turn,
         _completion_response,
-        _prune_idempotent_requests,
-        _replay_response,
-        _request_digest,
     )
 
     # Apply any piggybacked post-response outcomes from previous turns before sampling.
@@ -214,37 +162,15 @@ async def _handle_gateway_turn_inner(
                 {"error": f"invalid prev_outcome: {err}"}, status=400
             )
 
+    attempt = await _claim_turn(request, session)
+    if isinstance(attempt, web.StreamResponse):
+        return attempt
+    existing = attempt.request
     if session.stopped:
         await session.flowing.wait()
         return web.json_response(
             {"error": f"rollout stopped: {session.trace.stop_condition}"}, status=400
         )
-
-    idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or payload.get(
-        "idempotency_key"
-    )
-    req_hash = await _request_digest(raw)
-    request._read_bytes = None
-    del raw
-    binding = ("/gateway/turn", req_hash)
-    key = (
-        f"gw:{idempotency_key}"
-        if isinstance(idempotency_key, str) and idempotency_key
-        else f"gw-digest:{req_hash.hex()}"
-    )
-
-    now = time.monotonic()
-    _prune_idempotent_requests(session, now)
-    existing = session.idempotent_requests.get(key)
-    if existing is not None and existing.binding != binding:
-        return web.json_response(
-            {"error": "Idempotency-Key was reused with a different request"}, status=400
-        )
-    if existing is not None and existing.response is not None:
-        await session.flowing.wait()
-        existing.sent = True
-        existing.completed_at = time.monotonic()
-        return _replay_response(existing.response)
 
     ctx = session.ctx
     session.route.dialect = dialect
@@ -256,7 +182,6 @@ async def _handle_gateway_turn_inner(
     body = dialect.apply_overrides(body, model, ctx.sampling, authoritative=True)
     body = await client.order_request(dialect, body, ctx.sampling)
     streaming = bool(payload.get("streaming", dialect.streaming(body)))
-    relay = streaming and not isinstance(ctx.client, TrainClientConfig)
 
     try:
         parsed_req = dialect.parse_request(body)
@@ -278,24 +203,6 @@ async def _handle_gateway_turn_inner(
         session.trace.id, acp.agent_session_id if acp is not None else None
     )
 
-    if existing is None:
-        existing = IdempotentRequest(binding=binding)
-        session.idempotent_requests[key] = existing
-
-    if existing.inflight is not None:
-        replay_resp = await asyncio.shield(existing.inflight)
-        if replay_resp is None:
-            return web.json_response({"error": "upstream attempt failed"}, status=503)
-        await session.flowing.wait()
-        existing.sent = True
-        existing.completed_at = time.monotonic()
-        return _replay_response(replay_resp)
-
-    future: asyncio.Future[ReplayResponse | None] = (
-        asyncio.get_running_loop().create_future()
-    )
-    existing.inflight = future
-
     turn = graph.prepare_turn(session.trace, prompt_messages, tools, dialect.name)
     session.trace.preview(turn, turn.tail)
     if session.on_turn_input is not None:
@@ -307,47 +214,27 @@ async def _handle_gateway_turn_inner(
         call_response: Response | None = None
         events: bytes | None = None
         node: int | None = None
-        error: Exception | None = None
+        error: BaseException | None = None
         started = time.time()
         try:
             try:
-                if relay:
-                    reply = await client.relay(
-                        dialect,
-                        body,
-                        headers=upstream_headers,
-                        session_id=upstream_session_id,
-                    )
-                    call_response, events = await _collect_stream(dialect, reply)
-                else:
-                    call_response = await client.get_response(
-                        dialect,
-                        body,
-                        ctx.sampling,
-                        headers=upstream_headers,
-                        session_id=upstream_session_id,
-                        turn=turn,
-                    )
-                    events = None
+                call_response, events = await _call_upstream(
+                    client,
+                    ctx,
+                    dialect,
+                    streaming,
+                    upstream_headers,
+                    upstream_session_id,
+                    body,
+                    turn,
+                )
                 if session.released:
                     return web.json_response({"error": "rollout concluded"}, status=409)
                 with session.committing():
                     node = turn.commit(call_response)
                     if req_rewrites:
                         session.trace.request_rewrites.extend(req_rewrites)
-                    if streaming:
-                        wire_body = (
-                            events
-                            if events is not None
-                            else b"".join(
-                                dialect.stream_events(call_response.raw or {})
-                            )
-                        )
-                        wire_ct = "text/event-stream"
-                    else:
-                        comp = _completion_response(call_response.raw)
-                        wire_body = bytes(comp.body or b"")
-                        wire_ct = comp.headers["Content-Type"]
+                    existing.node = node
             except Exception as e:  # noqa: BLE001
                 error = e
                 if isinstance(e, RolloutError):
@@ -389,86 +276,33 @@ async def _handle_gateway_turn_inner(
             )
 
         assert node is not None and call_response is not None
-        last_call = session.trace.calls[-1] if session.trace.calls else None
-        result_payload = _serialize_turn_response(
-            node=node,
-            response=call_response,
-            wire_content_type=wire_ct,
-            wire_body=wire_body,
-            is_sse=streaming,
-            call=last_call,
+        # Training tokens stay on the host. The harness frames generated streams.
+        # Relayed SSE needs a second, parsed copy only for response hooks.
+        response = call_response.model_dump(mode="json", exclude={"tokens"})
+        if events is None or payload.get("needs_raw"):
+            response["raw"] = call_response.raw
+        resp = _completion_response(
+            {
+                "node": node,
+                "response": response,
+                "events": base64.b64encode(events).decode("ascii")
+                if events is not None
+                else None,
+                "call": session.trace.calls[-1].model_dump(mode="json"),
+            }
         )
-        resp = web.json_response(result_payload)
         existing.response = _capture_response(resp)
         existing.completed_at = time.monotonic()
         return resp
 
-    async def _finish_turn() -> None:
+    async def answer() -> web.Response:
+        reply = await execute_turn()
         await session.flowing.wait()
         existing.sent = True
         existing.completed_at = time.monotonic()
-        if existing.inflight is future:
-            existing.inflight = None
-        if not future.done():
-            future.set_result(existing.response)
+        return reply
 
-    task = asyncio.create_task(execute_turn())
-    try:
-        done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_GRACE_SECONDS)
-        if done:
-            resp = task.result()
-            await _finish_turn()
-            return resp
-        # Keep the tunnel alive with NDJSON heartbeats for long model turns.
-        stream = web.StreamResponse(
-            status=200,
-            headers={
-                "Content-Type": "application/x-ndjson",
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-        await stream.prepare(request)
-        connected = True
-        try:
-            while not task.done():
-                await stream.write(b'{"type":"keepalive"}\n')
-                await asyncio.wait({task}, timeout=KEEPALIVE_INTERVAL_SECONDS)
-        except ConnectionResetError:
-            connected = False
-        resp = await task
-        await _finish_turn()
-        if connected:
-            envelope = (
-                json.dumps(
-                    {
-                        "type": "result",
-                        "status": resp.status,
-                        "body": json.loads(resp.body or b"{}"),
-                    },
-                    separators=(",", ":"),
-                ).encode()
-                + b"\n"
-            )
-            with contextlib.suppress(ConnectionResetError):
-                await stream.write(envelope)
-                await stream.write_eof()
-        return stream
-    except BaseException:
-        if existing.inflight is future:
-            existing.inflight = None
-        if (
-            existing.response is None
-            and session.idempotent_requests.get(key) is existing
-        ):
-            session.idempotent_requests.pop(key, None)
-        if not future.done():
-            future.set_result(None)
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        raise
+    return await _buffered_stream(request, None, answer())
 
 
 async def handle_gateway_outcome(
@@ -495,11 +329,16 @@ async def handle_gateway_outcome(
 async def handle_gateway_stop(
     server: InterceptionServer, request: web.Request
 ) -> web.Response:
-    """`POST /gateway/stop`: record a pre-turn limit or `@stop` verdict."""
+    """`POST /gateway/stop`: record a limit, stop verdict or hook failure."""
     parsed = await server._read_authorized_json(request)
     if isinstance(parsed, web.Response):
         return parsed
     session, body = parsed
+    if isinstance(error := body.get("error"), str):
+        # Hooks run inside the harness VM. Wake the host rollout with the
+        # original failure before the harness can retry or mask it.
+        session.abort(TaskError(error))
+        return web.json_response({"ok": True})
     condition = body.get("condition")
     if not isinstance(condition, str) or not condition:
         return web.json_response({"error": "condition is required"}, status=400)

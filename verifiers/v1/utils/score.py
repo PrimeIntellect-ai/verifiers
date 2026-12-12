@@ -5,9 +5,6 @@ from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
-from math_verify import parse, verify
-from math_verify.errors import TimeoutException as MathVerifyTimeout
-
 from verifiers.v1.errors import SandboxError
 
 if TYPE_CHECKING:
@@ -97,6 +94,10 @@ def verify_boxed_math_answer(
     gold = (extract_boxed_answer(answer, strict=True) or answer).strip()
     if not prediction or not gold:
         return 0.0
+
+    # Harness VMs use the judge parser without installing the math grader.
+    from math_verify import parse, verify
+    from math_verify.errors import TimeoutException as MathVerifyTimeout
 
     # math-verify expects both sides as boxed math expressions.
     try:

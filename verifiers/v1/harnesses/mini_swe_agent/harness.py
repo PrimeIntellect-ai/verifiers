@@ -44,7 +44,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         return WorkspaceShellTools(
             runtime,
             "mini_swe_agent",
-            native_tools=frozenset({"bash"}),
             timeout=float(ceil(self.config.tool_timeout)),
         )
 

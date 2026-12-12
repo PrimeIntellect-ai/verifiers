@@ -15,8 +15,6 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
-import httpx
-
 from verifiers.v1.configs.runtime import PrimeConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.backends.prime import PrimeBackend, PrimeRuntimeInfo
@@ -110,48 +108,6 @@ class _DisabledAPIClient:
         return
 
 
-def _enable_direct_lan_h2c_pooling() -> None:
-    """Pool direct-LAN (`http://<id>.sandbox.internal:49983`) command streams over h2c.
-
-    In `prime-sandboxes==0.5.24`, `_is_tls_gateway()` only matches `https://`, so
-    plaintext LAN URLs bypass `_command_pool` and allocate a fresh `HTTPTransport`
-    on every `open_process` call (plus drop keep-alive on `execute_command`), paying
-    conduitd's connection-auth round trip on every shell call instead of once per
-    pooled h2c connection.
-    """
-    try:
-        from prime_sandboxes import _direct_lan
-        from prime_sandboxes import sandbox as ps_sandbox
-        from pyqwest import HTTPTransport, HTTPVersion
-    except ImportError:
-        return
-    if getattr(ps_sandbox, "_vf_lan_h2c_patched", False):
-        return
-    orig_is_tls = getattr(ps_sandbox, "_is_tls_gateway", None)
-    if orig_is_tls is None:
-        return
-    lan_suffix = getattr(_direct_lan, "LAN_SUFFIX", ".sandbox.internal")
-    lan_keepalive = getattr(_direct_lan, "KEEPALIVE_EXPIRY_SECONDS", 300.0)
-
-    def _is_pooled_gateway(base_url: str) -> bool:
-        return orig_is_tls(base_url) or f"{lan_suffix}:" in base_url
-
-    ps_sandbox._is_tls_gateway = _is_pooled_gateway  # type: ignore[attr-defined]
-    ps_sandbox._vf_lan_h2c_patched = True  # type: ignore[attr-defined]
-
-    orig_cmd_transport = getattr(ps_sandbox, "_command_transport", None)
-    if orig_cmd_transport is not None:
-
-        def _pooled_command_transport() -> Any:
-            return HTTPTransport(
-                tls_ca_cert=ps_sandbox._ca_bundle(),
-                http_version=HTTPVersion.HTTP2,
-                pool_idle_timeout=lan_keepalive,
-            )
-
-        ps_sandbox._command_transport = _pooled_command_transport  # type: ignore[attr-defined]
-
-
 def build_scoped_sandbox_client(
     workspace_id: str,
     fetcher: AuthFetcher,
@@ -161,34 +117,19 @@ def build_scoped_sandbox_client(
     max_connections: int = 128,
     max_keepalive_connections: int = 32,
 ) -> Any:
-    """Create an `AsyncSandboxClient` restricted strictly to `workspace_id`.
-
-    When `direct_lan=True` and `prime-sandboxes>=0.5.24` is installed, RPCs to a
-    co-located workspace go directly over the rollout's private LAN on port 49983
-    (`http://<workspace_id>.sandbox.internal:49983`) instead of hairpinning through
-    the public gateway, falling back to the gateway automatically if LAN access fails.
-    """
-    import inspect
-
+    """Use the SDK's pooled direct LAN transport and its gateway fallback."""
     from prime_sandboxes import AsyncSandboxClient
 
-    from verifiers.v1.runtimes.backends.prime import _patch_connect_stream_cleanup
-
-    _patch_connect_stream_cleanup()
-
-    extra_kwargs: dict[str, Any] = {}
-    if (
-        direct_lan
-        and "direct_lan" in inspect.signature(AsyncSandboxClient.__init__).parameters
-    ):
-        extra_kwargs["direct_lan"] = True
-        _enable_direct_lan_h2c_pooling()
     client = AsyncSandboxClient(
         api_key="scoped-unused",
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive_connections,
-        **extra_kwargs,
+        direct_lan=direct_lan,
     )
+    if direct_lan:
+        # This client's only plaintext endpoint is sandboxd. Multiplex command
+        # streams over h2c so parallel workers share a single LAN authorization.
+        client._plaintext_client = client._new_command_http_client()
     # Close the unused org-API httpx client and replace both API client and auth cache.
     old_api = client.client
     client.client = _DisabledAPIClient()  # type: ignore[assignment]
@@ -199,30 +140,6 @@ def build_scoped_sandbox_client(
         loop = asyncio.get_running_loop()
         loop.create_task(old_api.aclose())
     return client
-
-
-async def fetch_workspace_auth_via_gateway(
-    gateway_url: str,
-    session_secret: str,
-    *,
-    http_client: httpx.AsyncClient | None = None,
-) -> dict[str, Any]:
-    """Request a fresh scoped workspace auth blob from the host gateway."""
-    url = f"{gateway_url.rstrip('/')}/gateway/workspace-auth"
-    headers = {"Authorization": f"Bearer {session_secret}"}
-    if http_client is not None:
-        resp = await http_client.post(url, headers=headers, timeout=30.0)
-    else:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, headers=headers)
-    if resp.status_code >= 400:
-        raise SandboxError(
-            f"workspace auth refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
-        )
-    data = resp.json()
-    if not isinstance(data, dict) or "token" not in data or "gateway_url" not in data:
-        raise SandboxError("workspace auth refresh returned an invalid payload")
-    return data
 
 
 class ScopedPrimeBackend(PrimeBackend):
@@ -266,10 +183,8 @@ class ScopedPrimeBackend(PrimeBackend):
 
     def direct_lan_active(self) -> bool:
         """Whether the scoped client is currently routing workspace RPCs over the LAN."""
-        client = self._client
-        routes = getattr(client, "_direct_lan", None) if client is not None else None
-        ok = getattr(routes, "_ok", None)
-        return bool(ok and self.workspace_id in ok)
+        routes = getattr(self._client, "_direct_lan", None)
+        return self.workspace_id in getattr(routes, "_ok", ())
 
     def _ensure_client(self) -> Any:
         if self._client is None:
@@ -281,47 +196,29 @@ class ScopedPrimeBackend(PrimeBackend):
             )
         return self._client
 
-    async def update_auth(
-        self,
-        *,
-        auth: dict[str, Any] | None = None,
-        fetcher: AuthFetcher | None = None,
-    ) -> None:
-        """Swap the scoped workspace token and/or refresh callback (e.g. after restore).
+    def pause(self) -> None:
+        self._awake.clear()
+        self._snapshots += 1
 
-        Always drops any existing `AsyncSandboxClient` so post-snapshot/restore RPCs
-        never try to reuse stale TCP/HTTP2 connections frozen across the VM pause,
-        and adopts a new `sandbox_id` when restoring into a newly created workspace VM.
-        """
-        if fetcher is not None:
-            self._fetcher = fetcher
-        if auth is not None:
-            new_id = auth.get("sandbox_id")
-            if isinstance(new_id, str) and new_id:
-                self.workspace_id = new_id
-                self.info.id = new_id
-            self._initial_auth = dict(auth)
-        self.reset_client()
+    def restore_auth(self, auth: dict[str, Any]) -> None:
+        """Rebind to the restored VM before any detached streams reconnect."""
+        self.workspace_id = self.info.id = auth["sandbox_id"]
+        self._initial_auth = dict(auth)
+
+    def resume(self) -> None:
+        """Replace frozen transports once, including on a partial reattach retry."""
+        if self._awake.is_set():
+            return
+        old_client, self._client = self._client, None
+        self._ensure_client()
+        self._awake.set()
+        if old_client is not None:
+            asyncio.create_task(self._close_stale(old_client))
 
     @staticmethod
     async def _close_stale(client: Any) -> None:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(client.aclose(), timeout=5.0)
-
-    def reset_client(self) -> None:
-        """Drop cached HTTP/RPC transports after an in-place VM pause/resume."""
-        old_client, self._client = self._client, None
-        self._ensure_client()
-        if old_client is not None:
-            with contextlib.suppress(RuntimeError):
-                asyncio.get_running_loop().create_task(self._close_stale(old_client))
-
-    def pause(self) -> None:
-        self._awake.clear()
-
-    def resume(self) -> None:
-        self._snapshots += 1
-        self._awake.set()
 
     async def start(self) -> None:
         self._ensure_client()

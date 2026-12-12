@@ -15,8 +15,6 @@ import contextlib
 import uuid
 from collections.abc import (
     AsyncIterator,
-    Awaitable,
-    Callable,
     Collection,
     Iterable,
     Mapping,
@@ -32,7 +30,7 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
 from verifiers.v1.runtimes.base import register
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -110,8 +108,7 @@ async def private_network(
     boot_offline: Iterable[str] = (),
     harness: PrimeBackend | None = None,
     harness_peers: Collection[str] = (),
-    own_workspace: Callable[[], Awaitable[object]] | None = None,
-) -> AsyncIterator[dict[str, RuntimeBackend]]:
+) -> AsyncIterator[dict[str, PrimeBackend]]:
     """Own one rollout's workspace, services and optional harness on a private LAN."""
     if not isinstance(workspace, PrimeBackend):
         raise TypeError(
@@ -127,8 +124,8 @@ async def private_network(
         **{name: [tag] for name, tag in tags.items()},
     }
     restricted = set(workspace_only)
+    rules: list[LanRule] = []
     if networks is not None:
-        rules = []
         for index, names in enumerate(networks.values()):
             unique = list(dict.fromkeys(names))
             if not unique:
@@ -137,35 +134,20 @@ async def private_network(
             rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
             for name in unique:
                 memberships[name].append(tag)
-        rules.extend(
-            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
-            for name in members
-            if name in restricted
-        )
-    elif interconnect and restricted:
-        service_tag = "vf-services"
-        memberships["main"].append(service_tag)
-        for name in members:
-            if name not in restricted:
-                memberships[name].append(service_tag)
-        rules = [
-            LanRule(from_=f"tag:{service_tag}", to=f"tag:{service_tag}"),
-            *(
-                LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tags[name]}")
-                for name in members
-                if name in restricted
-            ),
-        ]
     elif interconnect:
-        # Task services and the workspace, not the harness, reach each other.
-        rules = [LanRule(from_=f"tag:{TASK_TAG}", to=f"tag:{TASK_TAG}")]
-        for member_tags in memberships.values():
-            member_tags.append(TASK_TAG)
+        # Only task services share a network with each other and the workspace.
+        tag = "vf-services" if restricted else TASK_TAG
+        rules.append(LanRule(from_=f"tag:{tag}", to=f"tag:{tag}"))
+        for name, member_tags in memberships.items():
+            if name not in restricted:
+                member_tags.append(tag)
     else:
-        rules = [
-            LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tag}")
-            for tag in tags.values()
-        ]
+        restricted = set(tags)
+    rules.extend(
+        LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tag}")
+        for name, tag in tags.items()
+        if name in restricted
+    )
     if harness is not None:
         # MCP servers are the harness's direct service consumers; workspace tools
         # reach the workspace's sandboxd over the LAN on port 49983.
@@ -177,21 +159,18 @@ async def private_network(
         rules.extend(
             LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{tag}") for tag in destinations
         )
-        if "main" in harness_peers:
-            rules.append(LanRule(from_=f"tag:{HARNESS_TAG}", to=f"tag:{WORKSPACE_TAG}"))
-        else:
-            rules.append(
-                LanRule(
-                    from_=f"tag:{HARNESS_TAG}",
-                    to=f"tag:{WORKSPACE_TAG}",
-                    ports=[SANDBOXD_LAN_PORT],
-                )
+        rules.append(
+            LanRule(
+                from_=f"tag:{HARNESS_TAG}",
+                to=f"tag:{WORKSPACE_TAG}",
+                ports=None if "main" in harness_peers else [SANDBOXD_LAN_PORT],
             )
+        )
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(leased_client())
         name = f"vf-{uuid.uuid4().hex[:16]}"
 
-        owned_targets: list[tuple[RuntimeBackend, list[str]]] = []
+        prime_vms: list[PrimeBackend] = []
 
         async def delete_network(network_id: str) -> None:
             try:
@@ -203,7 +182,7 @@ async def private_network(
 
         async def teardown_network_and_vms(network_id: str) -> None:
             await asyncio.gather(
-                *(vm.stop() for vm, _ in owned_targets),
+                *(vm.stop() for vm in prime_vms),
                 delete_network(network_id),
                 return_exceptions=True,
             )
@@ -217,33 +196,24 @@ async def private_network(
 
         network_id = await run_shielded(create_network())
         offline = set(boot_offline)
-        backends: dict[str, RuntimeBackend] = {}
+        backends: dict[str, PrimeBackend] = {}
         for member_name, cfg in members.items():
             member_backend = make_backend(cfg, f"{workspace.name}-{tags[member_name]}")
             assert isinstance(member_backend, PrimeBackend)
             member_backend.boot_offline = member_name in offline
             backends[member_name] = member_backend
-        owned_targets.extend(
-            [
-                (workspace, memberships["main"]),
-                *((vm, memberships[name]) for name, vm in backends.items()),
-            ]
-        )
-        if harness is not None:
-            owned_targets.append((harness, [HARNESS_TAG]))
         workspace._lan_has_peers = bool(backends)
+        workspace.lan = network_id, memberships["main"]
+        for name, backend in backends.items():
+            backend.lan = network_id, memberships[name]
+        prime_vms.extend([workspace, *backends.values()])
+        if harness is not None:
+            harness.lan = network_id, [HARNESS_TAG]
+            prime_vms.append(harness)
 
-        # Own every VM before startup so a cancelled or failed create still unwinds.
-        for vm, _ in owned_targets:
-            if vm is not workspace:
-                register(vm)
-        if own_workspace is not None:
-            await own_workspace()
-        prime_vms: list[PrimeBackend] = []
-        for backend, member_tags in owned_targets:
-            assert isinstance(backend, PrimeBackend)
-            backend.lan = (network_id, member_tags)
-            prime_vms.append(backend)
+        # This context owns all LAN members, including partial startups.
+        for vm in prime_vms:
+            register(vm)
         if _can_gang(prime_vms):
             await PrimeBackend.start_gang(prime_vms)
         else:
@@ -252,18 +222,9 @@ async def private_network(
                     "Skipping Prime gang scheduling for %d VMs (outside gang limits)",
                     len(prime_vms),
                 )
-            try:
-                async with asyncio.TaskGroup() as group:
-                    for backend in prime_vms:
-                        group.create_task(backend.start())
-            except ExceptionGroup as failed:
-                raise failed.exceptions[0]
-        for backend in backends.values():
-            await stack.enter_async_context(keepalive(backend))
-        if harness is not None:
-            await stack.enter_async_context(keepalive(workspace))
-            await stack.enter_async_context(keepalive(harness))
-        logger.debug(
-            "Joined private LAN %s with %d VMs", network_id, len(owned_targets)
-        )
+            await run_concurrently(*(vm.start() for vm in prime_vms))
+        for vm in prime_vms:
+            if vm is not workspace or harness is not None:
+                await stack.enter_async_context(keepalive(vm))
+        logger.debug("Joined private LAN %s with %d VMs", network_id, len(prime_vms))
         yield backends

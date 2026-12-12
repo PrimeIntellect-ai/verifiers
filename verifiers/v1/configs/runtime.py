@@ -1,6 +1,5 @@
 """Runtime provider configs and the execution-time network policy they share."""
 
-from collections.abc import Callable
 from fnmatch import fnmatchcase
 from glob import has_magic
 from itertools import product
@@ -10,13 +9,6 @@ from typing import Annotated, Any, Literal, Self, TypeVar
 from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from pydantic_config import BaseConfig
 
-from verifiers.v1.configs.deployment import (
-    DEFAULT_HARNESS_CPU,
-    DEFAULT_HARNESS_MEMORY,
-    DOCKER_HARNESS_IMAGE,
-    HARNESS_IMAGE,
-    HarnessRuntimeConfig,
-)
 from verifiers.v1.utils.network import (
     network_rule_matches,
     parse_network_rule,
@@ -160,56 +152,11 @@ class NetworkPolicyConfig(BaseConfig):
         return type(self).model_validate({**values, "allow": allow, "block": block})
 
 
-class _RuntimeConfigBase(BaseConfig):
-    """Shared base for concrete runtime config models."""
-
-    def harness_runtime_config(
-        self,
-        overrides: HarnessRuntimeConfig,
-        *,
-        network: NetworkPolicyConfig | None = None,
-        default_image: Callable[[str], str] | None = None,
-    ) -> Any:
-        """Derive the sibling harness runtime config from this workspace config."""
-        updates: dict[str, Any] = {}
-        if "mounts" in type(self).model_fields:
-            updates["mounts"] = {}
-        return self.model_copy(update=updates) if updates else self
-
-    def _harness_base_updates(
-        self,
-        overrides: HarnessRuntimeConfig,
-        *,
-        runtime_type: str,
-        fallback_image: str,
-        network: NetworkPolicyConfig | None = None,
-        default_image: Callable[[str], str] | None = None,
-    ) -> dict[str, Any]:
-        image = overrides.image or (
-            default_image(runtime_type) if default_image is not None else fallback_image
-        )
-        updates: dict[str, Any] = {
-            "image": image,
-            "workdir": getattr(self, "workdir", None),
-            "cpu": overrides.cpu if overrides.cpu is not None else DEFAULT_HARNESS_CPU,
-            "memory": (
-                overrides.memory
-                if overrides.memory is not None
-                else DEFAULT_HARNESS_MEMORY
-            ),
-            "allow": network.allow if network is not None else ["*"],
-            "block": network.block if network is not None else [],
-        }
-        if overrides.disk is not None:
-            updates["disk"] = overrides.disk
-        return updates
-
-
-class SubprocessConfig(_RuntimeConfigBase):
+class SubprocessConfig(BaseConfig):
     type: Literal["subprocess"] = "subprocess"
 
 
-class DockerConfig(NetworkPolicyConfig, _RuntimeConfigBase):
+class DockerConfig(NetworkPolicyConfig):
     type: Literal["docker"] = "docker"
     image: str = "python:3.11-slim"
     workdir: str | None = None
@@ -234,23 +181,6 @@ class DockerConfig(NetworkPolicyConfig, _RuntimeConfigBase):
 
     _validate_mounts = field_validator("mounts")(validate_mounts)
 
-    def harness_runtime_config(
-        self,
-        overrides: HarnessRuntimeConfig,
-        *,
-        network: NetworkPolicyConfig | None = None,
-        default_image: Callable[[str], str] | None = None,
-    ) -> "DockerConfig":
-        return DockerConfig(
-            **self._harness_base_updates(
-                overrides,
-                runtime_type="docker",
-                fallback_image=DOCKER_HARNESS_IMAGE,
-                network=network,
-                default_image=default_image,
-            )
-        )
-
 
 class PrimeVolume(BaseConfig):
     """A named volume, created if missing in the SDK client's personal or team scope."""
@@ -259,7 +189,7 @@ class PrimeVolume(BaseConfig):
     read_only: bool = True
 
 
-class PrimeConfig(NetworkPolicyConfig, _RuntimeConfigBase):
+class PrimeConfig(NetworkPolicyConfig):
     type: Literal["prime"] = "prime"
     image: str = "python:3.11-slim"
     """Docker image to run. Any pullable ref works: on the first use of an image, the
@@ -322,30 +252,8 @@ class PrimeConfig(NetworkPolicyConfig, _RuntimeConfigBase):
         )
         return self
 
-    def harness_runtime_config(
-        self,
-        overrides: HarnessRuntimeConfig,
-        *,
-        network: NetworkPolicyConfig | None = None,
-        default_image: Callable[[str], str] | None = None,
-    ) -> "PrimeConfig":
-        return PrimeConfig(
-            **self._harness_base_updates(
-                overrides,
-                runtime_type="prime",
-                fallback_image=HARNESS_IMAGE,
-                network=network,
-                default_image=default_image,
-            ),
-            mounts={},
-            region=self.region,
-            labels=list(dict.fromkeys([*self.labels, *overrides.labels])),
-            idle_timeout=self.idle_timeout,
-            creates_per_min=self.creates_per_min,
-        )
 
-
-class CustomRuntimeConfig(_RuntimeConfigBase):
+class CustomRuntimeConfig(BaseConfig):
     type: Literal["custom"] = "custom"
     import_path: str
     """Dotted path to a `RuntimeBackend` subclass, e.g. `my_package.runtime.MyBackend`."""

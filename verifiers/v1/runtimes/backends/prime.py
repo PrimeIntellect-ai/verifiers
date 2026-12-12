@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 import weakref
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ from verifiers.v1.runtimes.base import (
 )
 from verifiers.v1.runtimes.limiters import creation_limiter
 from verifiers.v1.runtimes.runtime import Runtime
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.artifacts import validate_runtime_mounts
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger
@@ -96,37 +97,6 @@ class _SharedClient:
 _shared_clients: dict[asyncio.AbstractEventLoop, _SharedClient] = {}
 
 
-def _patch_connect_stream_cleanup() -> None:
-    """Ensure `ConnectClient.execute_server_stream` closes its HTTP stream on early exit.
-
-    `prime_sandboxes` breaks out of `async for event in stream:` in `execute_command`
-    once the `EndEvent` frame arrives without awaiting `stream.aclose()`, leaving the
-    underlying `pyqwest` HTTP/2 stream generator suspended at `yield message` until
-    transport or event-loop shutdown (where `GeneratorExit` triggers `RuntimeError:
-    generator didn't stop after athrow()`). Wrapping the returned iterator with
-    `contextlib.aclosing` closes the stream cleanly on every return/break/exception.
-    """
-    with contextlib.suppress(ImportError):
-        from connectrpc.client import ConnectClient
-
-        if getattr(ConnectClient, "_vf_stream_aclosing", False):
-            return
-        orig = ConnectClient.execute_server_stream
-
-        def _closing_server_stream(self: Any, *args: Any, **kwargs: Any):
-            raw = orig(self, *args, **kwargs)
-
-            async def _wrapped():
-                async with contextlib.aclosing(raw) as it:
-                    async for item in it:
-                        yield item
-
-            return _wrapped()
-
-        ConnectClient.execute_server_stream = _closing_server_stream  # type: ignore[method-assign]
-        ConnectClient._vf_stream_aclosing = True  # type: ignore[attr-defined]
-
-
 async def _guard_uncancelled(coro: Any, label: str) -> Any:
     """Convert an uncancelled inner `CancelledError` into `SandboxError(unavailable)`.
 
@@ -150,7 +120,6 @@ async def _guard_uncancelled(coro: Any, label: str) -> Any:
 def _lease_client() -> Any:
     from prime_sandboxes import AsyncSandboxClient
 
-    _patch_connect_stream_cleanup()
     loop = asyncio.get_running_loop()
     shared = _shared_clients.get(loop)
     if shared is None:
@@ -245,15 +214,6 @@ _ATTACH_LOCK: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
 )
 
 
-def _process_sequence(proc: Any, default: int = 0) -> int:
-    cursor = getattr(proc, "_cursor", None)
-    seq = getattr(cursor, "sequence", None)
-    if isinstance(seq, int):
-        return seq
-    legacy = getattr(proc, "_output_sequence", None)
-    return legacy if isinstance(legacy, int) else default
-
-
 async def _attach_process_at(
     client: Any,
     sandbox_id: str,
@@ -288,11 +248,7 @@ async def _attach_process_at(
         def patched_init(self, *args, **kwargs):
             orig_init(self, *args, **kwargs)
             if self.session_uuid == target_session:
-                cursor = getattr(self, "_cursor", None)
-                if cursor is not None and hasattr(cursor, "sequence"):
-                    cursor.sequence = target_seq
-                else:
-                    self._output_sequence = target_seq
+                self._cursor.sequence = target_seq
 
         sb_mod.build_command_session_connect_request = patched_build
         proc_mod.AsyncSandboxProcess.__init__ = patched_init
@@ -304,180 +260,100 @@ async def _attach_process_at(
 
 
 class PrimeProcess(RuntimeProcess):
-    """Pause-aware, reattachable wrapper around a Prime `AsyncSandboxProcess`.
-
-    Drains `stdout` and `stderr` into internal queues so that `detach()` captures the
-    exact `(session_uuid, after_sequence, pending_stdout, pending_stderr)` cursor
-    atomically with releasing the host stream — losing or duplicating zero bytes across
-    in-place pause/resume or cross-process `restore_memory=True`.
-    """
+    """Read the SDK streams directly, saving unread bytes only across a detachment."""
 
     def __init__(self, process: Any, backend: PrimeBackend) -> None:
         self._process = process
         self._backend = backend
         self.session_uuid: str | None = getattr(process, "session_uuid", None)
         self._after_sequence = 0
-        self._stdout_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
-        self._stderr_q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
         self._exit_code: int | None = None
-        self._exit_future: asyncio.Future[int] = (
-            asyncio.get_running_loop().create_future()
-        )
-        self._exit_future.add_done_callback(
-            lambda f: f.exception() if not f.cancelled() else None
-        )
-        self._detached = False
-        self._closed = False
-        self._pump_tasks: list[asyncio.Task[None]] = []
-        if process is not None:
-            self._start_pumps()
+        self._pending: dict[str, deque[bytes]] = {"stdout": deque(), "stderr": deque()}
+        self._attached = asyncio.Event()
+        self._attached.set()
+
+    @property
+    def _detached(self) -> bool:
+        return not self._attached.is_set()
 
     @property
     def stdout(self) -> AsyncIterator[bytes]:
-        # Fresh async iterator per consumer so cancelling a pump across detach()
-        # does not permanently close the queue iterator for reattach().
-        return self._iter_queue(self._stdout_q)
+        return self._stream("stdout")
 
     @property
     def stderr(self) -> AsyncIterator[bytes]:
-        return self._iter_queue(self._stderr_q)
+        return self._stream("stderr")
 
-    def _finish(
-        self, *, code: int | None = None, error: BaseException | None = None
-    ) -> None:
-        if not self._exit_future.done():
-            if error is not None:
-                self._exit_future.set_exception(error)
-            else:
-                self._exit_future.set_result(code if code is not None else -9)
-        self._stdout_q.put_nowait(None)
-        self._stderr_q.put_nowait(None)
-
-    async def _stop_pumps(self) -> None:
-        for task in self._pump_tasks:
-            task.cancel()
-        await asyncio.gather(*self._pump_tasks, return_exceptions=True)
-        self._pump_tasks.clear()
-
-    def _start_pumps(self) -> None:
-        proc = self._process
-        assert proc is not None
-
-        async def pump_stream(
-            stream: AsyncIterator[bytes],
-            target: asyncio.Queue[bytes | BaseException | None],
-        ) -> None:
-            try:
-                async for chunk in stream:
-                    if self._detached or self._closed:
-                        return
-                    seq = _process_sequence(proc, self._after_sequence)
-                    self._after_sequence = max(self._after_sequence, seq)
-                    target.put_nowait(chunk)
-            except asyncio.CancelledError:
-                return
-            except Exception as error:  # noqa: BLE001 - forward provider stream failures
-                if self._detached or self._closed:
-                    return
-                if self._backend._stopped_by_snapshot(error):
-                    return
-                target.put_nowait(SandboxError(f"prime process I/O failed: {error}"))
-
-        async def pump_exit(
-            stream_tasks: tuple[asyncio.Task[None], asyncio.Task[None]],
-        ) -> None:
-            try:
-                code = await proc.wait()
-            except asyncio.CancelledError:
-                return
-            except Exception as error:  # noqa: BLE001 - forward provider exit failures
-                if self._detached or self._closed:
-                    return
-                if self._backend._stopped_by_snapshot(error):
-                    return
-                await asyncio.gather(*stream_tasks, return_exceptions=True)
-                if self._detached or self._closed:
-                    return
-                self._finish(error=SandboxError(f"prime process I/O failed: {error}"))
-                return
-            if self._detached or self._closed:
-                return
-            # Wait for both stream pumps to drain every chunk queued before EOF
-            # so `_finish()` does not enqueue the EOF sentinel ahead of trailing output.
-            await asyncio.gather(*stream_tasks, return_exceptions=True)
-            if self._detached or self._closed:
-                return
-            self._exit_code = code
-            self._finish(code=code)
-
-        stdout_task = asyncio.create_task(pump_stream(proc.stdout, self._stdout_q))
-        stderr_task = asyncio.create_task(pump_stream(proc.stderr, self._stderr_q))
-        self._pump_tasks = [
-            stdout_task,
-            stderr_task,
-            asyncio.create_task(pump_exit((stdout_task, stderr_task))),
-        ]
-
-    @staticmethod
-    async def _iter_queue(
-        queue: asyncio.Queue[bytes | BaseException | None],
-    ) -> AsyncIterator[bytes]:
+    async def _stream(self, name: str) -> AsyncIterator[bytes]:
+        pending = self._pending[name]
         while True:
-            item = await queue.get()
-            if item is None:
+            await self._attached.wait()
+            if pending:
+                yield pending.popleft()
+                continue
+            proc = self._process
+            if proc is None:
                 return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
+            try:
+                async for chunk in getattr(proc, name):
+                    self._after_sequence = proc._cursor.sequence
+                    yield chunk
+            except Exception as error:
+                if proc is self._process:
+                    raise SandboxError(f"prime process I/O failed: {error}") from error
+            # Detaching ends the old SDK stream, not the worker's output.
+            if proc is self._process:
+                return
+
+    async def _disconnect(self) -> Any:
+        proc, self._process = self._process, None
+        if proc is None:
+            return None
+        try:
+            await asyncio.wait_for(proc.detach(), timeout=1.0)
+        except Exception:  # noqa: BLE001 - release the lease even if detach failed
+            release = getattr(proc, "_release_transport", None)
+            if release is not None:
+                proc._release_transport = None
+                with contextlib.suppress(Exception):
+                    release()
+        return proc
 
     async def detach(self) -> bool:
         if self.session_uuid is None:
             return False
-        self._detached = True
-        await self._stop_pumps()
-        proc, self._process = self._process, None
+        self._attached.clear()
+        proc = await self._disconnect()
         if proc is not None:
-            # Cancel the SDK pump first, then bound `proc.detach()` so an active h2c
-            # server-stream close over direct LAN never blocks snapshot quiescing.
-            proc._detaching = True
-            pump = getattr(proc, "_pump_task", None)
-            if pump is not None and not pump.done():
-                pump.cancel()
-            try:
-                await asyncio.wait_for(proc.detach(), timeout=1.0)
-            except BaseException:  # noqa: BLE001
-                release = getattr(proc, "_release_transport", None)
-                if callable(release):
-                    proc._release_transport = None
-                    with contextlib.suppress(Exception):
-                        release()
-            for src, dst in (
-                (proc.stdout._queue, self._stdout_q),
-                (proc.stderr._queue, self._stderr_q),
-            ):
-                while not src.empty():
-                    item = src.get_nowait()
-                    if isinstance(item, bytes):
-                        dst.put_nowait(item)
-            seq = _process_sequence(proc, self._after_sequence)
-            self._after_sequence = max(self._after_sequence, seq)
+            # The SDK cursor counts *received* data from both pipes. Preserve
+            # everything it queued before freezing, including trailing output
+            # from a worker that exited just before the checkpoint.
+            for name, pending in self._pending.items():
+                queue = getattr(proc, name)._queue
+                while not queue.empty():
+                    item = queue.get_nowait()
+                    if not isinstance(item, bytes):
+                        queue.put_nowait(item)  # Leave EOF for a waiting reader.
+                        break
+                    pending.append(item)
+            self._after_sequence = proc._cursor.sequence
+            self._exit_code = getattr(proc, "returncode", None)
         return True
 
     async def reattach(self) -> None:
-        if not self._detached or self._closed or self._exit_code is not None:
+        if not self._detached:
             return
-        if self.session_uuid is None:
-            raise SandboxError("cannot reattach PrimeProcess without session")
-        await self._backend._awake.wait()
-        proc = await _attach_process_at(
-            self._backend._client,
-            self._backend.info.id,
-            self.session_uuid,
-            after_sequence=self._after_sequence,
-        )
-        self._process = proc
-        self._detached = False
-        self._start_pumps()
+        if self._exit_code is None:
+            if self.session_uuid is None:
+                raise SandboxError("cannot reattach PrimeProcess without session")
+            await self._backend._awake.wait()
+            self._process = await _attach_process_at(
+                self._backend._client,
+                self._backend.info.id,
+                self.session_uuid,
+                after_sequence=self._after_sequence,
+            )
+        self._attached.set()
 
     async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
         if not data:
@@ -518,7 +394,16 @@ class PrimeProcess(RuntimeProcess):
                 raise
 
     async def wait(self) -> int:
-        return await asyncio.shield(self._exit_future)
+        while True:
+            await self._attached.wait()
+            proc = self._process
+            if proc is None:
+                return self._exit_code if self._exit_code is not None else -9
+            try:
+                return await proc.wait()
+            except Exception as error:
+                if proc is self._process:
+                    raise SandboxError(f"prime process I/O failed: {error}") from error
 
     async def poll(self) -> int | None:
         if self._exit_code is not None:
@@ -534,50 +419,39 @@ class PrimeProcess(RuntimeProcess):
         if self._process is not None:
             with _process_errors():
                 await self._process.kill()
-        else:
-            if (
-                self._backend._client is not None
-                and self._backend.info.id is not None
-                and self.session_uuid is not None
-            ):
-                from prime_sandboxes.rpc_command_session import (
-                    COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
-                    build_command_session_send_signal_request,
-                )
-                from prime_sandboxes.sandbox import _PROCESS_SIGNAL_TIMEOUT_MS
+            return
+        if self._exit_code is not None:
+            self._attached.set()
+            return
+        if (
+            self._backend._client is not None
+            and self._backend.info.id is not None
+            and self.session_uuid is not None
+        ):
+            from prime_sandboxes.rpc_command_session import (
+                COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                build_command_session_send_signal_request,
+            )
+            from prime_sandboxes.sandbox import _PROCESS_SIGNAL_TIMEOUT_MS
 
-                with contextlib.suppress(Exception):
-                    await self._backend._client._execute_process_control_rpc(
-                        self._backend.info.id,
-                        build_command_session_send_signal_request(
-                            session_uuid=self.session_uuid,
-                            signal="kill",
-                            signal_uuid=str(uuid.uuid4()),
-                        ),
-                        COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
-                        _PROCESS_SIGNAL_TIMEOUT_MS,
-                        "signal",
-                    )
-            self._closed = True
-            self._finish(code=-9)
+            with contextlib.suppress(Exception):
+                await self._backend._client._execute_process_control_rpc(
+                    self._backend.info.id,
+                    build_command_session_send_signal_request(
+                        session_uuid=self.session_uuid,
+                        signal="kill",
+                        signal_uuid=str(uuid.uuid4()),
+                    ),
+                    COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
+                    _PROCESS_SIGNAL_TIMEOUT_MS,
+                    "signal",
+                )
+        self._exit_code = -9
+        self._attached.set()
 
     async def abandon(self) -> None:
-        self._closed = True
-        await self._stop_pumps()
-        proc, self._process = self._process, None
-        if proc is not None:
-            proc._detaching = True
-            pump = getattr(proc, "_pump_task", None)
-            if pump is not None and not pump.done():
-                pump.cancel()
-            try:
-                await asyncio.wait_for(proc.detach(), timeout=1.0)
-            except BaseException:  # noqa: BLE001
-                release = getattr(proc, "_release_transport", None)
-                if callable(release):
-                    proc._release_transport = None
-                    with contextlib.suppress(Exception):
-                        release()
+        await self._disconnect()
+        self._attached.set()
 
 
 async def _collect_tail(stream: AsyncIterator[bytes], tail: bytearray) -> None:
@@ -656,6 +530,7 @@ class PrimeBackend(RuntimeBackend):
         # When True, include `network_allowlist=[]` in the sandbox creation request so
         # internal services have no internet egress from boot (including memory restores).
         self.boot_offline: bool = False
+        self._lan_has_peers = False
         self._gang_scheduled: bool = False
         self._egress_enforced: bool = False
         self._applied_egress: dict[str, list[str]] | None = None
@@ -914,12 +789,7 @@ class PrimeBackend(RuntimeBackend):
                 if on_ready is not None:
                     on_ready(backend)
 
-            try:
-                async with asyncio.TaskGroup() as group:
-                    for backend in backends:
-                        group.create_task(wait_and_prepare(backend))
-            except ExceptionGroup as failed:
-                raise failed.exceptions[0] from failed
+            await run_concurrently(*(wait_and_prepare(backend) for backend in backends))
         except (
             Exception
         ) as e:  # provisioning failure is one rollout's problem, not the eval's
@@ -1489,6 +1359,7 @@ class PrimeBackend(RuntimeBackend):
         env: dict[str, str],
         *,
         program: Program | None = None,
+        working_dir: str | None = None,
     ) -> ProgramResult:
         assert self.info.id is not None
         await self._awake.wait()
@@ -1500,7 +1371,7 @@ class PrimeBackend(RuntimeBackend):
                     self.info.id,
                     "exec "
                     + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-                    working_dir=self.config.workdir,
+                    working_dir=working_dir or self.config.workdir,
                     env=runtime.process_env(env),
                     user=runtime.user,
                 ),

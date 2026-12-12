@@ -9,7 +9,8 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncGenerator, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -138,7 +139,7 @@ class _StreamBuffer:
     """Sequence-numbered ring buffer for one worker output stream."""
 
     seq: int = 0
-    chunks: list[tuple[int, bytes]] = field(default_factory=list)
+    chunks: dict[int, bytes] = field(default_factory=dict)
     total_bytes: int = 0
     dropped_seq: int = 0
     acked_seq: int = 0
@@ -149,20 +150,17 @@ class _StreamBuffer:
 
     def append(self, chunk: bytes) -> None:
         self.seq += 1
-        self.chunks.append((self.seq, chunk))
+        self.chunks[self.seq] = chunk
         self.total_bytes += len(chunk)
 
     def trim_through(self, cursor: int, *, retain_bytes: int = 0) -> None:
-        while self.chunks and self.chunks[0][0] <= cursor:
-            if (
-                retain_bytes > 0
-                and self.chunks[0][0] > self.acked_seq
-                and self.total_bytes - len(self.chunks[0][1]) < retain_bytes
-            ):
+        while self.dropped_seq < min(cursor, self.seq):
+            seq = self.dropped_seq + 1
+            remaining = self.total_bytes - len(self.chunks[seq])
+            if seq > self.acked_seq and remaining < retain_bytes:
                 break
-            seq, dropped = self.chunks.pop(0)
-            self.dropped_seq = max(self.dropped_seq, seq)
-            self.total_bytes -= len(dropped)
+            del self.chunks[seq]
+            self.dropped_seq, self.total_bytes = seq, remaining
 
 
 @dataclass
@@ -178,9 +176,7 @@ class _Worker:
 @dataclass
 class _Receipt:
     fingerprint: bytes
-    task: asyncio.Future[dict] | None = None
-    completed_at: float | None = None
-    result: dict | None = None
+    task: asyncio.Task[dict]
     sent: bool = False
 
 
@@ -196,6 +192,7 @@ class ExecutionConnection:
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
         self.receipts: dict[str, _Receipt] = {}
+        self._delivered: deque[tuple[float, str]] = deque()
         self._open_lock = asyncio.Lock()
         self.closed = False
         self._workers = WorkerGroup()
@@ -203,14 +200,11 @@ class ExecutionConnection:
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
     def _evict_receipts(self) -> None:
-        """Drop delivered receipts past the checkpoint window to keep memory bounded."""
+        """Expire only delivered replies, in delivery order, without scanning live calls."""
         cutoff = time.monotonic() - _RECEIPT_CHECKPOINT_WINDOW
-        for req_id in [
-            req_id
-            for req_id, rec in self.receipts.items()
-            if rec.sent and rec.completed_at is not None and rec.completed_at < cutoff
-        ]:
-            self.receipts.pop(req_id, None)
+        while self._delivered and self._delivered[0][0] < cutoff:
+            _, request_id = self._delivered.popleft()
+            del self.receipts[request_id]
 
     def register(self, name: str, argv: list[str], env: dict[str, str]) -> None:
         if self.closed or name in self.commands or not argv:
@@ -224,14 +218,25 @@ class ExecutionConnection:
 
     def mark_sent(self, request_id: str) -> None:
         receipt = self.receipts.get(request_id)
-        if receipt is not None:
+        if receipt is not None and not receipt.sent:
             receipt.sent = True
-        if len(self.receipts) > 256:
+            self._delivered.append((time.monotonic(), request_id))
             self._evict_receipts()
 
-    def _track_mutation(self, task: asyncio.Task[Any]) -> None:
+    def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
+        """Track both local and HTTP mutations until it is safe to detach the streams."""
+        task = asyncio.create_task(operation)
         self._active_mutations.add(task)
         task.add_done_callback(self._active_mutations.discard)
+        return task
+
+    def _worker(self, process_id: str) -> _Worker:
+        if self.closed:
+            raise HarnessError("split execution bridge is closed")
+        worker = self.workers.get(process_id)
+        if worker is None:
+            raise HarnessError("split execution requested an unknown process")
+        return worker
 
     async def _stop_worker_pumps(self, worker: _Worker) -> None:
         pumps: list[asyncio.Task[None]] = []
@@ -252,6 +257,7 @@ class ExecutionConnection:
 
         async def pump() -> None:
             pending_chunk: bytes | None = None
+            cancelled = False
             try:
                 async for chunk in getattr(worker.process, stream):
                     if not chunk:
@@ -279,97 +285,63 @@ class ExecutionConnection:
                         buf.append(chunk)
                         pending_chunk = None
                         buf.cond.notify_all()
-                async with buf.cond:
-                    buf.eof = True
-                    buf.cond.notify_all()
             except asyncio.CancelledError:
-                if pending_chunk is not None and not self.closed:
-                    # Preserve an in-flight chunk popped before cancellation (e.g.
-                    # `_stop_worker_pumps()` during `checkpoint()`) so zero bytes are
-                    # lost between `PrimeProcess._after_sequence` and `stream_buf`.
-                    buf.append(pending_chunk)
-                    pending_chunk = None
+                cancelled = True
                 raise
-            except Exception:  # noqa: BLE001 - end stream cleanly on provider read error
-                if pending_chunk is not None and not self.closed:
-                    buf.append(pending_chunk)
-                    pending_chunk = None
+            except Exception:
+                logger.debug("Worker %s closed %s", worker.name, stream, exc_info=True)
+            finally:
                 async with buf.cond:
-                    buf.eof = True
+                    # The provider cursor advanced before backpressure could block.
+                    # A checkpoint must retain that last chunk and wake its reader.
+                    if pending_chunk is not None and not self.closed:
+                        buf.append(pending_chunk)
+                    buf.eof = not cancelled
                     buf.cond.notify_all()
 
         buf.pump = asyncio.create_task(pump())
 
     async def iter_stream(
-        self, process_id: str, stream: str, *, after_seq: int = 0
-    ) -> AsyncIterator[tuple[int, bytes]]:
-        """Yield `(seq, chunk)` pairs for `process_id`'s `stream` strictly after `after_seq`.
-
-        Safe to disconnect and reconnect across pause/resume or checkpoint restore:
-        chunks remain buffered while a pump runs, and `checkpoint()` stops pumps cleanly
-        and persists `(seq, chunks)`.
-        """
-        if self.closed:
-            raise HarnessError("split execution bridge is closed")
-        worker = self.workers.get(process_id)
-        if worker is None:
-            raise HarnessError("split execution requested an unknown process")
+        self, process_id: str, stream: str, *, after_seq: int = 0, replay: bool = True
+    ) -> AsyncGenerator[tuple[int, bytes], None]:
+        """Stream from a sequence cursor. Only remote readers need a replay window."""
+        worker = self._worker(process_id)
         if stream not in worker.streams:
             raise HarnessError("invalid split output stream")
         buf = worker.streams[stream]
-        # A consumer reconnecting at `after_seq` has durably received every chunk
-        # through `after_seq`, so those chunks are safe to reclaim immediately.
-        if after_seq > buf.acked_seq:
-            buf.acked_seq = after_seq
-            if buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2 or buf.waiting_bytes > 0:
-                buf.trim_through(buf.acked_seq)
+        if after_seq > buf.seq:
+            raise HarnessError("split execution cursor exceeds the output sequence")
+        buf.acked_seq = max(after_seq, buf.acked_seq)
         if not buf.eof:
             self._ensure_stream_pump(worker, stream)
         cursor = after_seq
-        retain = min(_RETAIN_UNACKED_BYTES, _MAX_STREAM_BUF_BYTES // 4)
+        retain = min(_RETAIN_UNACKED_BYTES, _MAX_STREAM_BUF_BYTES // 4) if replay else 0
         while True:
-            batch: list[tuple[int, bytes]] = []
-            done = False
             async with buf.cond:
-                while True:
-                    if buf.dropped_seq > cursor:
-                        raise HarnessError(
-                            f"split execution {stream} buffer overflowed past sequence {cursor}"
-                        )
-                    batch = [item for item in buf.chunks if item[0] > cursor]
-                    if batch:
-                        cursor = batch[-1][0]
-                        break
-                    if (
-                        buf.waiting_bytes > 0
-                        and buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES
-                    ):
-                        buf.trim_through(cursor)
-                        buf.cond.notify_all()
-                    if buf.eof or self.closed:
-                        done = True
-                        break
-                    await buf.cond.wait()
-            for item in batch:
-                yield item
-            async with buf.cond:
-                # Trim delivered chunks once the buffer is under pressure while keeping
-                # a trailing unacknowledged window for reconnects across mid-flight
-                # snapshots; only force-evict down to `cursor` when the pump is blocked
-                # on a waiting chunk that would otherwise deadlock.
+                if cursor < buf.dropped_seq:
+                    raise HarnessError(
+                        f"split execution {stream} buffer overflowed past sequence {cursor}"
+                    )
+                # Retain a trailing window for HTTP reconnects unless it would
+                # block the producer. FUSE consumes each chunk in this same VM.
                 if (
-                    buf.waiting_bytes > 0
-                    and buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES
+                    not replay
+                    or buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2
+                    or buf.waiting_bytes
                 ):
                     buf.trim_through(cursor, retain_bytes=retain)
                     if buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES:
                         buf.trim_through(cursor)
-                    buf.cond.notify_all()
-                elif buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2:
-                    buf.trim_through(cursor, retain_bytes=retain)
-                    buf.cond.notify_all()
-            if done:
-                return
+                    if buf.waiting_bytes:
+                        buf.cond.notify_all()
+                if cursor == buf.seq:
+                    if buf.eof or self.closed:
+                        return
+                    await buf.cond.wait()
+                    continue
+                cursor += 1
+                chunk = buf.chunks[cursor]
+            yield cursor, chunk
 
     async def detach_streams(self) -> None:
         """Detach every live worker stream before a VM memory snapshot."""
@@ -384,8 +356,6 @@ class ExecutionConnection:
 
     async def reattach(self) -> None:
         """Reattach every detached worker stream after a VM pause/resume or restore."""
-        if not self.workers:
-            return
         workers = [
             worker
             for worker in self.workers.values()
@@ -409,95 +379,86 @@ class ExecutionConnection:
         if first_error is not None:
             raise first_error
 
-    async def handle(self, body: dict, *, retain_receipt: bool = True) -> dict:
+    def open_worker(self, process_id: str, name: str) -> asyncio.Task[dict]:
+        if self.closed or not isinstance(name, str) or name not in self.commands:
+            raise HarnessError("split execution requested an unregistered worker")
+
+        async def start() -> dict:
+            async with self._open_lock:
+                existing = self.workers.get(process_id)
+                if existing is None:
+                    process = await self._exec(*self.commands[name])
+                    self.workers[process_id] = _Worker(name, process)
+                elif existing.name != name:
+                    raise HarnessError("split process_id was reused")
+            return {"process_id": process_id}
+
+        # Finish acquiring the process handle so close() can reap it on cancellation.
+        return self._mutate(run_shielded(start()))
+
+    def write_worker(
+        self, process_id: str, data: bytes, request_id: str
+    ) -> asyncio.Task[dict]:
+        worker = self._worker(process_id)
+
+        async def write() -> dict:
+            async with worker.stdin_lock:
+                await worker.process.write(
+                    data, input_uuid=str(uuid.uuid5(_EXEC_INPUT_NAMESPACE, request_id))
+                )
+            return {}
+
+        return self._mutate(write())
+
+    async def handle(self, body: dict) -> dict:
+        """Replay open/write HTTP requests. Local FUSE calls need no replay receipts."""
         if self.closed:
             raise HarnessError("split execution bridge is closed")
         request_id = body.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             raise HarnessError("split execution requires a request_id")
-        operation = body.get("operation")
-        if operation == "wait":
-            return await self._handle(body, request_id)
-        if operation == "kill" or not retain_receipt:
-            # In-process submissions have no HTTP reply to acknowledge or replay,
-            # but still need to drain before a snapshot.
-            task = asyncio.create_task(self._handle(body, request_id))
-            self._track_mutation(task)
-            return await asyncio.shield(task)
-        encoded = json.dumps(body, sort_keys=True).encode()
-        fingerprint = hashlib.sha256(encoded).digest()
-        receipt = self.receipts.get(request_id)
-        if receipt is None:
-            if len(self.receipts) >= _MAX_RECEIPTS:
-                self._evict_receipts()
-            if len(self.receipts) >= _MAX_RECEIPTS:
-                raise HarnessError(
-                    "split execution exceeded its request receipt budget"
-                )
-            record = _Receipt(fingerprint=fingerprint)
-
-            async def execute() -> dict:
-                try:
-                    result = await self._handle(body, request_id)
-                    record.result = result
-                    record.completed_at = time.monotonic()
-                    return result
-                except BaseException:
-                    if self.receipts.get(request_id) is record:
-                        self.receipts.pop(request_id, None)
-                    raise
-
-            task = asyncio.create_task(execute())
-            record.task = task
-            if operation in {"open", "write"}:
-                self._track_mutation(task)
-            self.receipts[request_id] = record
-            receipt = record
-        elif receipt.fingerprint != fingerprint:
-            raise HarnessError("split execution request_id was reused")
-        assert receipt.task is not None
-        return await asyncio.shield(receipt.task)
-
-    async def _handle(self, body: dict, request_id: str) -> dict:
-        operation = body.get("operation")
         process_id = body.get("process_id")
         if not isinstance(process_id, str) or not process_id:
             raise HarnessError("split execution requires a process_id")
+        operation = body.get("operation")
+        if operation in {"wait", "kill"}:
+            process = self._worker(process_id).process
+            if operation == "kill":
+
+                async def kill() -> dict:
+                    await process.kill()
+                    return {"exit_code": await process.wait()}
+
+                return await asyncio.shield(self._mutate(kill()))
+            return {"exit_code": await process.wait()}
+
+        fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).digest()
+        if receipt := self.receipts.get(request_id):
+            if receipt.fingerprint != fingerprint:
+                raise HarnessError("split execution request_id was reused")
+            return await asyncio.shield(receipt.task)
+
+        self._evict_receipts()
+        if len(self.receipts) >= _MAX_RECEIPTS:
+            raise HarnessError("split execution exceeded its request receipt budget")
         if operation == "open":
-            name = body.get("worker")
-            if not isinstance(name, str) or name not in self.commands:
-                raise HarnessError("split execution requested an unregistered worker")
-            argv, env = self.commands[name]
-            async with self._open_lock:
-                existing = self.workers.get(process_id)
-                if existing is not None and existing.name == name:
-                    return {"process_id": process_id}
-                if process_id in self.workers:
-                    raise HarnessError("split process_id was reused")
-
-                async def start() -> None:
-                    process = await self._exec(argv, env)
-                    self.workers[process_id] = _Worker(name, process)
-
-                await run_shielded(start())
-            return {"process_id": process_id}
-        worker = self.workers.get(process_id)
-        if worker is None:
-            raise HarnessError("split execution requested an unknown process")
-        if operation == "write":
+            task = self.open_worker(process_id, body.get("worker", ""))
+        elif operation == "write":
             try:
                 data = base64.b64decode(body["data"], validate=True)
             except (KeyError, ValueError, TypeError) as error:
                 raise HarnessError("invalid split stdin payload") from error
-            input_uuid = str(uuid.uuid5(_EXEC_INPUT_NAMESPACE, request_id))
-            async with worker.stdin_lock:
-                await worker.process.write(data, input_uuid=input_uuid)
-            return {}
-        if operation in {"wait", "kill"}:
-            if operation == "kill":
-                await worker.process.kill()
-            return {"exit_code": await worker.process.wait()}
-        raise HarnessError(f"unknown split execution operation {operation!r}")
+            task = self.write_worker(process_id, data, request_id)
+        else:
+            raise HarnessError(f"unknown split execution operation {operation!r}")
+
+        def forget_failure(done: asyncio.Task[dict]) -> None:
+            if done.cancelled() or done.exception() is not None:
+                self.receipts.pop(request_id, None)
+
+        task.add_done_callback(forget_failure)
+        self.receipts[request_id] = _Receipt(fingerprint, task)
+        return await asyncio.shield(task)
 
     async def start_background(
         self,
@@ -521,10 +482,7 @@ class ExecutionConnection:
         if self.closed:
             return
         self.closed = True
-        tasks: list[asyncio.Future[Any]] = [
-            rec.task for rec in self.receipts.values() if rec.task is not None
-        ]
-        tasks.extend(self._active_mutations.difference(tasks))
+        tasks: list[asyncio.Future[Any]] = list(self._active_mutations)
         for worker in self.workers.values():
             for buf in worker.streams.values():
                 if buf.pump is not None:
@@ -535,29 +493,29 @@ class ExecutionConnection:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        processes = [worker.process for worker in self.workers.values()]
-        if abandon:
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.gather(
-                *(proc.abandon() for proc in processes), return_exceptions=True
-            )
-            self._workers._listeners.clear()
-        else:
-            try:
-                async with asyncio.timeout(10):
-                    await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            async with asyncio.timeout(None if abandon else 10):
+                await asyncio.gather(*tasks, return_exceptions=True)
+                processes = [worker.process for worker in self.workers.values()]
+                if abandon:
+                    await asyncio.gather(
+                        *(proc.abandon() for proc in processes), return_exceptions=True
+                    )
+                    self._workers._listeners.clear()
+                else:
                     await asyncio.gather(
                         *(proc.kill() for proc in processes), return_exceptions=True
                     )
                     await asyncio.gather(
                         *(proc.wait() for proc in processes), return_exceptions=True
                     )
-            except TimeoutError:
-                logger.warning(
-                    "Timed out waiting for split workers to exit",
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for split workers to exit",
+                exc_info=logger.isEnabledFor(logging.DEBUG),
+            )
         self.receipts.clear()
+        self._delivered.clear()
         self.workers.clear()
         if not abandon:
             await self._workers.close()

@@ -1,5 +1,5 @@
 version = 1
-revision = 4
+revision = 5
 requires-python = ">=3.11, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -21,23 +21,18 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-prime-pydantic-config = false
-harbor = "2026-10-08T00:00:00Z"
-ty = "2026-07-28T00:00:00Z"
 brotli = "2026-10-23T00:00:00Z"
-ruff = "2026-07-28T00:00:00Z"
-prime-tunnel = false
 certifi = false
+harbor = "2026-10-08T00:00:00Z"
+prime-pydantic-config = false
 prime-sandboxes = false
+prime-tunnel = false
 renderers = false
-brotlicffi = "2026-10-23T00:00:00Z"
+ruff = "2026-07-28T00:00:00Z"
+ty = "2026-07-28T00:00:00Z"
 
 [manifest]
-constraints = [
-    { name = "brotli", specifier = ">=1.2.1" },
-    { name = "brotlicffi", specifier = ">=1.2.1.0" },
-]
-overrides = [{ name = "pillow", specifier = ">=13.0.0" }]
+overrides = [{ name = "pillow", specifier = ">=13" }]
 
 [[package]]
 name = "aiofile"
@@ -3278,7 +3273,7 @@ toml = [
 
 [[package]]
 name = "prime-sandboxes"
-version = "0.5.24"
+version = "0.5.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -3290,9 +3285,9 @@ dependencies = [
     { name = "pyqwest" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/40/ea/3daea25224cb9259a6ffc65f516175d794e20a60482af07c6737e978e116/prime_sandboxes-0.5.24.tar.gz", hash = "sha256:88fbee87a172e808ea382ed26c6096a8170927456d8c3e1d20278317504fddbe", size = 218801, upload-time = "2026-12-10T00:08:10.326Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/31/660103140c13e8c677dfcbb3af1f298f18906f4b4cde1d73ca56d053fec7/prime_sandboxes-0.5.25.tar.gz", hash = "sha256:cc2433ecb1ed6c0f9a575b58a86f982eb0dab316aeb6914195e1326ed3f6e530", size = 221449, upload-time = "2026-12-10T23:27:45.775Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/3e/f2b7fcd4dce57975dbff0f2a31af599637b1b011ee908ab3c31edb4990cc/prime_sandboxes-0.5.24-py3-none-any.whl", hash = "sha256:6b92857070820b552be311c55ff9fe42138d9eb21ff179ca04c927c1f33b8af5", size = 135449, upload-time = "2026-12-10T00:08:08.708Z" },
+    { url = "https://files.pythonhosted.org/packages/25/67/157265a2a6925d68bccb14c535e19752767bce49410b2d50741752a46375/prime_sandboxes-0.5.25-py3-none-any.whl", hash = "sha256:f587485e23b64b212ef358e87d28fbb1a4c5dd4fe0e68e6bed419237b769a243", size = 136559, upload-time = "2026-12-10T23:27:44.188Z" },
 ]
 
 [[package]]
@@ -3448,7 +3443,7 @@ name = "protobuf-py"
 version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
+    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/72/ed/02fd902d9c51b7ff53dfc9a745eb11490722edfd30073af889e171f07b8e/protobuf_py-0.1.1.tar.gz", hash = "sha256:6bd08ac4d8f1661965bbe2685429d79043704cdd1ee720a7a89617331742240b", size = 133525, upload-time = "2026-06-24T19:02:15.271Z" }
 wheels = [
@@ -5073,6 +5068,7 @@ wheels = [
 [[package]]
 name = "verifiers"
 source = { editable = "." }
+default-groups = ["dev", "examples"]
 dependencies = [
     { name = "aiohttp" },
     { name = "anthropic" },

@@ -2,18 +2,16 @@
 
 import asyncio
 import json
-import shlex
 from pathlib import Path
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message, ToolCall
@@ -36,13 +34,12 @@ class OpenCodeHarnessConfig(HarnessConfig):
     """OpenCode permission actions to deny, such as shell, read, or edit."""
 
 
-class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
+class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
     HARNESS_TARGET = "opencode"
+    IMAGE_LABEL = "OpenCode"
+    EXECUTABLES = (f"{OPENCODE_DIR}/{{version}}/node_modules/.bin/opencode",)
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     def can_gate_tool(self, call: ToolCall) -> bool:
         # OpenCode builds its Code Mode wrapper after registry transforms.
@@ -61,16 +58,6 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
         if dialect == "anthropic_messages":
             return drop_blank_text(message)
         return message
-
-    async def setup(self, runtime: Runtime) -> None:
-        binary = f"{OPENCODE_DIR}/{self.config.version}/node_modules/.bin/opencode"
-        await require_prebaked(
-            runtime,
-            check=f"[ -x {shlex.quote(binary)} ]",
-            label="OpenCode",
-            version=self.config.version,
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,

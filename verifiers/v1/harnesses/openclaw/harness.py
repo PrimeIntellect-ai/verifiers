@@ -2,15 +2,14 @@
 
 import asyncio
 import json
-import shlex
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -105,24 +104,16 @@ class OpenClawHarnessConfig(HarnessConfig):
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 
 
-class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
+class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
     HARNESS_TARGET = "openclaw"
+    IMAGE_LABEL = "OpenClaw"
+    READY_DIR = OPENCLAW_DIR
+    EXECUTABLES = (OPENCLAW_BIN,)
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     async def setup(self, runtime: Runtime) -> None:
         self._cataloged: dict[str, bool] = {}
-        directory = OPENCLAW_DIR.format(version=self.config.version)
-        binary = OPENCLAW_BIN.format(version=self.config.version)
-        await require_prebaked(
-            runtime,
-            check=f"[ -f {shlex.quote(f'{directory}/.ready')} ] && [ -x {shlex.quote(binary)} ]",
-            label="OpenClaw",
-            version=self.config.version,
-        )
         await super().setup(runtime)
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:

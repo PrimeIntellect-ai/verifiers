@@ -3,21 +3,18 @@
 import asyncio
 import hashlib
 import json
-import shlex
 from pathlib import Path
 from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import (
-    install_archive_binaries,
-    require_prebaked,
-)
+from verifiers.v1.harnesses.utils.install import install_archive_binaries
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.deployment import ExecutionConnection
@@ -67,12 +64,13 @@ class CodexHarnessConfig(HarnessConfig):
     carries it."""
 
 
-class CodexHarness(ACPHarness[CodexHarnessConfig]):
+class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
     HARNESS_TARGET = "codex"
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
+    IMAGE_LABEL = "Codex"
+    READY_DIR = CODEX_DIR
+    EXECUTABLES = (CODEX_BIN, ACP_BIN)
+    ADAPTER_VERSION = ACP_VERSION
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     def can_gate_tool(self, call: ToolCall) -> bool:
         # 0.166.0 deliberately omits PreToolUse for write_stdin. Only these
@@ -96,24 +94,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         )
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
-
-    async def setup(self, runtime: Runtime) -> None:
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CODEX_DIR.format(**versions)
-        codex_bin = CODEX_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        await require_prebaked(
-            runtime,
-            check=(
-                f"[ -f {shlex.quote(ready)} ] && "
-                f"[ -x {shlex.quote(codex_bin)} ] && "
-                f"[ -x {shlex.quote(acp_bin)} ]"
-            ),
-            label="Codex",
-            version=f"{self.config.version} / {ACP_VERSION}",
-        )
-        await super().setup(runtime)
 
     async def setup_execution(
         self, runtime: Runtime, connection: ExecutionConnection

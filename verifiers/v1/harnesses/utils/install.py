@@ -15,8 +15,9 @@ import tarfile
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from weakref import WeakValueDictionary
 
@@ -24,13 +25,12 @@ import httpx
 
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
 
 _CACHE_ROOT = Path.home() / ".cache" / "verifiers"
 _ARCHIVE_DISK_CACHE = _CACHE_ROOT / "archives"
 _BUNDLE_DISK_CACHE = _CACHE_ROOT / "worker-bundles"
 _ARCHIVE_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, bytes]] = {}
-_BUNDLE_UPLOAD_CACHE: dict[str, _BundleUploadPayload] = {}
 _UPLOAD_SEMAPHORES: WeakValueDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = WeakValueDictionary()
@@ -87,29 +87,6 @@ if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then mode=
 printf '%s %s %s %s\n' "$mode" "$os_name" "$arch" "$libc"
 exit 42
 """
-
-_BUNDLE_EXTRACT_TAR = (
-    r"""
-stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; shift 5
-mkdir -p "$stage" "$(dirname "$target")"
-cat "$@" | tar -xz -C "$stage"
-"""
-    + _ATOMIC_PUBLISH
-)
-
-_BUNDLE_EXTRACT_PYTHON = (
-    r"""
-stage=$1; target=$2; check=$3; extra_check=$4; scratch=$5; boot_py=$6; shift 6
-chmod 755 "$boot_py"
-mkdir -p "$stage" "$(dirname "$target")"
-cat "$@" | "$boot_py" -S -c '
-import sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
-    tf.extractall(sys.argv[1])
-' "$stage"
-"""
-    + _ATOMIC_PUBLISH
-)
 
 # Fast-path in-VM fetch using curl+tar, wget+tar, or python3 urllib+tarfile;
 # falls back (exit 42) to parallel chunked host upload on minimal or offline images.
@@ -168,27 +145,34 @@ for entry do chmod 755 "$stage/${entry#"$prefix"}"; done
     + _ATOMIC_PUBLISH
 )
 
-_PUBLISH_ARCHIVE = (
+_PUBLISH_UPLOAD = (
     r"""
-stage=$1; target=$2; check=$3; scratch=$4; suffix=$5; shift 5
-extra_check=""
-mkdir -p "$(dirname "$target")"
-for rel do
-    dest="$stage/$rel"
-    mkdir -p "$(dirname "$dest")"
-    parts_dir="$scratch/.parts/$rel"
-    if [ -d "$parts_dir" ]; then
-        if [ -n "$suffix" ]; then
-            cat "$parts_dir"/part-* | gzip -d > "$dest"
+scratch=$1; target=$2; check=$3; extra_check=$4; mode=$5; shift 5
+stage="$scratch/result"
+mkdir -p "$stage"
+case "$mode" in
+tar)
+    cat "$scratch"/part-* | tar -xz -C "$stage" ;;
+python)
+    boot_py="$scratch/boot/bin/python$1"
+    chmod 755 "$boot_py"
+    cat "$scratch"/part-* | "$boot_py" -S -c '
+import sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
+    tf.extractall(sys.argv[1])
+' "$stage" ;;
+gzip|raw)
+    for rel do
+        dest="$stage/$rel"
+        mkdir -p "$(dirname "$dest")"
+        if [ "$mode" = gzip ]; then
+            cat "$scratch/parts/$rel"/part-* | gzip -d > "$dest"
         else
-            cat "$parts_dir"/part-* > "$dest"
+            cat "$scratch/parts/$rel"/part-* > "$dest"
         fi
-        rm -rf "$parts_dir"
-    elif [ -n "$suffix" ]; then
-        gzip -d "$dest$suffix"
-    fi
-    chmod 755 "$dest"
-done
+        chmod 755 "$dest"
+    done ;;
+esac
 """
     + _ATOMIC_PUBLISH
 )
@@ -211,6 +195,61 @@ async def _upload_file(runtime: Runtime, dest: str, data: bytes) -> None:
             if attempt == 2:
                 raise
             await asyncio.sleep(0.25 * (attempt + 1))
+
+
+def _chunk_size(size: int) -> int:
+    count = min(_BUNDLE_UPLOAD_CHUNKS, max(1, size // _BUNDLE_MIN_CHUNK_BYTES))
+    return max(1, (size + count - 1) // count)
+
+
+async def _upload_parts(
+    runtime: Runtime, directory: PurePosixPath, parts: Iterable[bytes]
+) -> None:
+    await run_concurrently(
+        *(
+            _upload_file(runtime, str(directory / f"part-{i:03d}"), part)
+            for i, part in enumerate(parts)
+        )
+    )
+
+
+@contextlib.asynccontextmanager
+async def _stage_install(
+    runtime: Runtime,
+    target: PurePosixPath,
+    label: str,
+    check: str,
+    extra_check: str,
+    mode: str,
+    *args: str,
+) -> AsyncIterator[PurePosixPath]:
+    """Publish only after all uploads finish. On failure, reap the staging tree."""
+    scratch = target.parent / f".vf-install-{uuid.uuid4().hex}"
+    try:
+        yield scratch
+        result = await runtime.run(
+            [
+                "sh",
+                "-ec",
+                _PUBLISH_UPLOAD,
+                "vf-install",
+                str(scratch),
+                str(target),
+                check,
+                extra_check,
+                mode,
+                *args,
+            ],
+            {},
+        )
+        if result.exit_code:
+            raise HarnessError(
+                f"{label} install failed: {(result.stderr or result.stdout).strip()[-500:]}"
+            )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
+        raise
 
 
 @dataclass(frozen=True)
@@ -346,7 +385,7 @@ async def _fetch_archive_files(
             with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
                 for member in archive:
                     rel = member.name.removeprefix(prefix)
-                    if rel == member.name or rel not in wanted:
+                    if not member.name.startswith(prefix) or rel not in wanted:
                         continue
                     source = archive.extractfile(member)
                     if source is None:
@@ -392,7 +431,7 @@ async def install_archive_binaries(
     target = PurePosixPath(directory)
     prefix = prefix.rstrip("/") + "/" if prefix else ""
     wanted = tuple(files)
-    strip = len([p for p in prefix.split("/") if p])
+    strip = len(PurePosixPath(prefix).parts)
     cache = runtime.backend.cache
     key = f"archive:{target}:{hashlib.sha256(url.encode()).hexdigest()[:16]}"
     async with cache.setup_lock:
@@ -425,69 +464,26 @@ async def install_archive_binaries(
         extracted = await _fetch_archive_files(
             url, prefix=prefix, files=wanted, label=label
         )
-        scratch = target.parent / f".vf-archive-{uuid.uuid4().hex}"
-        staged = scratch / target.name
-        suffix = ".gz" if mode == "gzip" else ""
-        raw_lock = _loop_lock(f"raw:{key}")
-        cleaned = False
-        try:
+        async with _stage_install(
+            runtime, target, label, check, "", mode, *extracted
+        ) as scratch:
 
-            async def upload_payload(rel: str, payload: bytes) -> None:
-                if len(payload) <= _BUNDLE_MIN_CHUNK_BYTES:
-                    await _upload_file(runtime, str(staged / (rel + suffix)), payload)
-                    return
-                n = min(
-                    _BUNDLE_UPLOAD_CHUNKS,
-                    max(1, len(payload) // _BUNDLE_MIN_CHUNK_BYTES),
+            async def upload(rel: str, data: bytes) -> None:
+                size = _chunk_size(len(data))
+                parts = (data[i : i + size] for i in range(0, max(1, len(data)), size))
+                await _upload_parts(runtime, scratch / "parts" / rel, parts)
+
+            if mode == "gzip":
+                await run_concurrently(
+                    *(upload(rel, data) for rel, data in extracted.items())
                 )
-                chunk_size = (len(payload) + n - 1) // n
-                parts_dir = scratch / ".parts" / rel
-                await asyncio.gather(
-                    *(
-                        _upload_file(
-                            runtime,
-                            str(parts_dir / f"part-{idx:03d}"),
-                            payload[offset : offset + chunk_size],
+            else:
+                # Bound peak host memory to one decompressed binary per install key.
+                async with _loop_lock(f"raw:{key}"):
+                    for rel, data in extracted.items():
+                        await upload(
+                            rel, await asyncio.to_thread(gzip.decompress, data)
                         )
-                        for idx, offset in enumerate(range(0, len(payload), chunk_size))
-                    )
-                )
-
-            async def upload_member(rel: str, data: bytes) -> None:
-                if suffix:
-                    await upload_payload(rel, data)
-                else:
-                    async with raw_lock:
-                        raw = await asyncio.to_thread(gzip.decompress, data)
-                        await upload_payload(rel, raw)
-
-            await asyncio.gather(
-                *(upload_member(rel, data) for rel, data in extracted.items())
-            )
-            result = await runtime.run(
-                [
-                    "sh",
-                    "-ec",
-                    _PUBLISH_ARCHIVE,
-                    "vf-archive",
-                    str(staged),
-                    str(target),
-                    check,
-                    str(scratch),
-                    suffix,
-                    *extracted,
-                ],
-                {},
-            )
-            if result.exit_code:
-                raise HarnessError(
-                    f"{label} install failed: {(result.stderr or result.stdout).strip()[-500:]}"
-                )
-            cleaned = True
-        finally:
-            if not cleaned:
-                with contextlib.suppress(Exception):
-                    await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
         cache.installed.add(key)
 
 
@@ -499,51 +495,18 @@ class _BuiltPythonBundle:
     python_version: str
 
 
-@dataclass(frozen=True)
-class _BundleUploadPayload:
-    chunks: tuple[bytes, ...]
-    boot_python: bytes | None = None
-    boot_stdlib_zip: bytes | None = None
-
-
+# Bundle paths contain a digest of the inputs. Share immutable chunks across
+# rollouts while bounding the number of worker variants resident on the host.
+@lru_cache(maxsize=8)
 def _split_archive_chunks(path: Path) -> tuple[bytes, ...]:
-    size = path.stat().st_size
-    if size <= _BUNDLE_MIN_CHUNK_BYTES:
-        return (path.read_bytes(),)
-    n = min(_BUNDLE_UPLOAD_CHUNKS, max(1, size // _BUNDLE_MIN_CHUNK_BYTES))
-    chunk_size = (size + n - 1) // n
-    chunks: list[bytes] = []
-    with path.open("rb") as fh:
-        while data := fh.read(chunk_size):
-            chunks.append(data)
-    return tuple(chunks)
+    size = _chunk_size(path.stat().st_size)
+    with path.open("rb") as file:
+        return tuple(iter(lambda: file.read(size), b""))
 
 
-async def _load_bundle_upload_payload(
-    digest: str, built: _BuiltPythonBundle, *, need_boot: bool
-) -> _BundleUploadPayload:
-    cached = _BUNDLE_UPLOAD_CACHE.get(digest)
-    if cached is not None and (not need_boot or cached.boot_python is not None):
-        return cached
-    async with _loop_lock(f"bundle-payload:{digest}"):
-        cached = _BUNDLE_UPLOAD_CACHE.get(digest)
-        if cached is not None and (not need_boot or cached.boot_python is not None):
-            return cached
-        chunks = (
-            cached.chunks
-            if cached is not None
-            else await asyncio.to_thread(_split_archive_chunks, built.archive_path)
-        )
-        boot_py = cached.boot_python if cached is not None else None
-        boot_zip = cached.boot_stdlib_zip if cached is not None else None
-        if need_boot and boot_py is None:
-            boot_py, boot_zip = await asyncio.gather(
-                asyncio.to_thread(built.boot_python_path.read_bytes),
-                asyncio.to_thread(built.boot_stdlib_zip_path.read_bytes),
-            )
-        payload = _BundleUploadPayload(chunks, boot_py, boot_zip)
-        _BUNDLE_UPLOAD_CACHE[digest] = payload
-        return payload
+@lru_cache(maxsize=8)
+def _boot_files(built: _BuiltPythonBundle) -> tuple[bytes, bytes]:
+    return built.boot_python_path.read_bytes(), built.boot_stdlib_zip_path.read_bytes()
 
 
 def _run_host_uv(args: Sequence[str], *, env: dict[str, str], label: str) -> None:
@@ -925,61 +888,40 @@ async def install_python_worker_bundle(
                 label=label,
             )
 
-        scratch = target.parent / f".vf-bundle-{uuid.uuid4().hex}"
-        staged = scratch / target.name
-        need_boot = mode != "tar"
-        payload = await _load_bundle_upload_payload(digest, built, need_boot=need_boot)
-        remote_parts = [
-            str(scratch / f"part-{idx:03d}") for idx in range(len(payload.chunks))
-        ]
-        cleaned = False
-        try:
-            uploads = [
-                _upload_file(runtime, dest, chunk)
-                for dest, chunk in zip(remote_parts, payload.chunks, strict=True)
-            ]
-            if need_boot:
-                # Minimal image without `tar`+`gzip`: upload standalone CPython + stdlib zip.
-                assert (
-                    payload.boot_python is not None
-                    and payload.boot_stdlib_zip is not None
-                )
-                boot_dir = scratch / "_boot"
-                boot_py = str(boot_dir / "bin" / f"python{built.python_version}")
-                boot_zip = str(boot_dir / "lib" / built.boot_stdlib_zip_path.name)
-                uploads.append(_upload_file(runtime, boot_py, payload.boot_python))
-                uploads.append(_upload_file(runtime, boot_zip, payload.boot_stdlib_zip))
-                extract_script = _BUNDLE_EXTRACT_PYTHON
-                extract_extra = [boot_py]
-            else:
-                extract_script = _BUNDLE_EXTRACT_TAR
-                extract_extra = []
-            await asyncio.gather(*uploads)
-            result = await runtime.run(
-                [
-                    "sh",
-                    "-ec",
-                    extract_script,
-                    "vf-bundle",
-                    str(staged),
-                    str(target),
-                    check,
-                    extra_check,
-                    str(scratch),
-                    *extract_extra,
-                    *remote_parts,
-                ],
-                {},
+            chunks = await asyncio.to_thread(_split_archive_chunks, built.archive_path)
+            boot = (
+                await asyncio.to_thread(_boot_files, built)
+                if mode == "python"
+                else None
             )
-            if result.exit_code:
-                raise HarnessError(
-                    f"{label} worker bundle install failed: "
-                    f"{(result.stderr or result.stdout).strip()[-500:]}"
+
+        async with _stage_install(
+            runtime,
+            target,
+            f"{label} worker bundle",
+            check,
+            extra_check,
+            mode,
+            python_version,
+        ) as scratch:
+            uploads = [_upload_parts(runtime, scratch, chunks)]
+            if boot:
+                # Minimal images without tar extract via the standalone interpreter.
+                root = scratch / "boot"
+                uploads.extend(
+                    [
+                        _upload_file(
+                            runtime,
+                            str(root / "bin" / built.boot_python_path.name),
+                            boot[0],
+                        ),
+                        _upload_file(
+                            runtime,
+                            str(root / "lib" / built.boot_stdlib_zip_path.name),
+                            boot[1],
+                        ),
+                    ]
                 )
-            cleaned = True
-        finally:
-            if not cleaned:
-                with contextlib.suppress(Exception):
-                    await run_shielded(runtime.run(["rm", "-rf", str(scratch)], {}))
+            await run_concurrently(*uploads)
         cache.installed.add(key)
     return str(target / check)

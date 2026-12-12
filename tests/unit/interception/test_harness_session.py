@@ -4,92 +4,176 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
-from aiohttp import web
+from aiohttp import test_utils, web
 
 import verifiers.v1 as vf
 from verifiers.v1.clients import EvalClientConfig
-from verifiers.v1.errors import RelayError
+from verifiers.v1.errors import HarnessError, RelayError
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.interception.harness_session import (
     GatewayClient,
     HarnessSessionServer,
 )
 from verifiers.v1.interception.launcher import (
-    _DIRECT_LAN_CHECK,
     _SESSION_IMPORT_CHECK,
     HarnessSessionHandle,
 )
 from verifiers.v1.mcp.auth import read_route, route_config, write_route
+from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
 from verifiers.v1.state import State
+from verifiers.v1.types import Request
 
 
 class _CustomState(State):
     count: int = 0
 
 
-def test_launcher_probe_uses_find_spec_without_importing_heavy_packages() -> None:
-    """`_SESSION_IMPORT_CHECK` and `_DIRECT_LAN_CHECK` must verify availability via
-    `importlib.util.find_spec` without importing heavy modules like `anthropic`,
-    `openai`, `numpy`, or `renderers`."""
-    check = (
-        "import sys\nsys.modules['fuse'] = None\n"
-        f"{_SESSION_IMPORT_CHECK}\n{_DIRECT_LAN_CHECK}\n"
-        "for heavy in ('anthropic', 'numpy', 'openai', 'renderers'):\n"
-        "    assert heavy not in sys.modules, f'{heavy} was imported'\n"
+@pytest.fixture
+async def local_runtime():
+    async with provision_runtime(SubprocessConfig()) as runtime:
+        yield runtime
+
+
+@pytest.fixture
+def session():
+    ctx = ModelContext(
+        model="scripted", client=EvalClientConfig(base_url="http://127.0.0.1:9/v1")
     )
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+        state=_CustomState(count=1),
+    )
+    return RolloutSession(ModelRoute(ctx), trace, workspace_root="/workspace")
+
+
+@pytest.fixture
+async def session_server(tmp_path, local_runtime, session):
+    socket = str(tmp_path / "control.sock")
+    server = HarnessSessionServer(
+        session,
+        box_secret="box-secret",
+        gateway=GatewayClient("http://127.0.0.1:9", "gw-token"),
+        control_socket_path=socket,
+    )
+    try:
+        handle = HarnessSessionHandle(
+            local_runtime,
+            "t",
+            running={
+                "dir": str(tmp_path),
+                "url": await server.start(),
+                "control_socket": socket,
+            },
+        )
+        handle._python = sys.executable
+        yield server, handle
+    finally:
+        await server.stop()
+
+
+def test_launcher_probe_uses_find_spec_without_importing_heavy_packages() -> None:
+    """Probing a prepared image must not initialize the model libraries."""
+    check = f"""
+import sys
+{_SESSION_IMPORT_CHECK}
+for module in ("anthropic", "numpy", "openai", "prime_sandboxes", "renderers"):
+    assert module not in sys.modules, module
+"""
     subprocess.run([sys.executable, "-c", check], check=True)
 
 
-async def test_host_interception_rejects_removed_workspace_fs_route_and_header() -> (
-    None
-):
-    """Host `InterceptionServer` no longer serves `/workspace-fs`, and `RolloutSession`
-    holds no host-side `workspace_fs` attribute."""
-    async with InterceptionServer() as server:
-        trace = vf.Trace(
-            agent=vf.AgentInfo(config=vf.AgentConfig()),
-            task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
-        )
-        session = RolloutSession(
-            ModelRoute(
-                ModelContext(
-                    model="scripted",
-                    client=EvalClientConfig(base_url="http://127.0.0.1:9/v1"),
-                )
-            ),
-            trace,
-        )
-        assert not hasattr(session, "workspace_fs")
-        model_secret, _ = server.register(session)
-        try:
-            async with (
-                aiohttp.ClientSession() as http,
-                http.post(
-                    f"{server.base_url}/workspace-fs",
-                    json={"op": "stat", "path": ""},
-                    headers={"Authorization": f"Bearer {model_secret}"},
-                ) as resp,
-            ):
-                assert resp.status == 404
-        finally:
-            server.unregister(model_secret, _)
+async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
+    from verifiers.v1.interception import launcher
+    from verifiers.v1.mcp import launch
+
+    # A neighboring pyproject.toml need not include this module in its wheel.
+    hook = type("Task", (), {"__module__": "loose_task"})
+    monkeypatch.setitem(sys.modules, "loose_task", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(
+        launch, "_package_dir", lambda cls: "task" if cls is hook else "vf"
+    )
+    monkeypatch.setattr(
+        launch, "install_in_runtime", AsyncMock(return_value="/venv/bin/python")
+    )
+    stage = AsyncMock()
+    monkeypatch.setattr(launcher, "_stage_overlay", stage)
+    runtime = SimpleNamespace(
+        type="prime",
+        run=AsyncMock(return_value=SimpleNamespace(stdout="/venv/bin/python\n")),
+    )
+    python, env = await launcher._ensure_session_runtime(runtime, task_cls=hook)
+    assert python == "/venv/bin/python"
+    stage.assert_awaited_once()
+    assert env["PYTHONPATH"].startswith("/var/tmp/vf-extra-")
 
 
-async def test_harness_session_server_owns_workspace_fs_and_tracks_hook_state_dirty(
-    tmp_path,
+async def test_host_interception_has_no_workspace_fs(session) -> None:
+    assert not hasattr(session, "workspace_fs")
+    async with (
+        InterceptionServer() as server,
+        server.acquire(session) as (base, model_secret, _),
+        aiohttp.ClientSession() as http,
+        http.post(
+            f"{base}/workspace-fs",
+            json={"op": "stat", "path": ""},
+            headers={"Authorization": f"Bearer {model_secret}"},
+        ) as resp,
+    ):
+        assert resp.status == 404
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_remote_request_hook_reaches_host_before_sampling(session_server, fail):
+    from verifiers.v1.errors import TaskError
+
+    server, handle = session_server
+    vm = server.session
+    trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
+    host = RolloutSession(vm.route, trace)
+
+    def stop(request: Request):
+        if fail:
+            raise ValueError("bad task hook")
+        return True, {"reason": "done"}
+
+    vm.request_stops.append(stop)
+    async with (
+        InterceptionServer() as gateway,
+        gateway.acquire(host) as (url, token, _),
+        aiohttp.ClientSession() as http,
+    ):
+        await server.gateway.configure(gateway_url=url, gateway_token=token)
+        async with http.post(
+            handle.url + "/v1/chat/completions",
+            headers={"Authorization": "Bearer box-secret"},
+            json={"model": "scripted", "messages": [{"role": "user", "content": "hi"}]},
+        ) as reply:
+            assert reply.status == 400, await reply.text()
+        assert not trace.calls and not vm.trace.calls
+        if fail:
+            assert isinstance(host.aborted, TaskError)
+            assert "bad task hook" in str(host.aborted)
+        else:
+            assert trace.stop_condition == "stop"
+            assert trace.stop_info == {"reason": "done"}
+            assert trace.messages == vm.trace.messages
+
+
+async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
+    session_server,
 ) -> None:
-    """`HarnessSessionServer` serves `/workspace-fs` from `self.workspace_fs`, does not
-    expose `/state`, and tracks hook mutations to `trace.state` across quiesce/finalize."""
-
     class FakeFS:
         def __init__(self) -> None:
             self.closed = 0
@@ -100,128 +184,98 @@ async def test_harness_session_server_owns_workspace_fs_and_tracks_hook_state_di
         async def close_reader(self) -> None:
             self.closed += 1
 
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
-        state=_CustomState(count=1),
-    )
-    session = RolloutSession(
-        ModelRoute(
-            ModelContext(
-                model="scripted",
-                client=EvalClientConfig(base_url="http://127.0.0.1:9/v1"),
-            )
-        ),
-        trace,
-        workspace_root="/workspace",
-    )
-    gw = GatewayClient("http://127.0.0.1:9", "gw-token")
-    fs = FakeFS()
-    sock_path = str(tmp_path / "control.sock")
-    server = HarnessSessionServer(
-        session,
-        box_secret="box-secret",
-        gateway=gw,
-        control_socket_path=sock_path,
-        workspace_fs=fs,
-    )
-    base_url = await server.start()
+    server, handle = session_server
+    fs = server.workspace_fs = FakeFS()
+    headers = {"Authorization": "Bearer box-secret"}
+    async with aiohttp.ClientSession(headers=headers) as http:
+        async with http.post(
+            f"{handle.url}/workspace-fs",
+            json={"op": "stat", "path": "foo.txt"},
+        ) as resp:
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["ok"] is True and data["path"] == "foo.txt"
+        async with http.get(f"{handle.url}/state") as resp:
+            assert resp.status == 404
+
+    original = await handle.quiesce()
+    assert original["state_dirty"] is False and original["state"]["count"] == 1
+    assert fs.closed == 1
+    await handle.resume()
+    state = server.session.trace.state
+    assert isinstance(state, _CustomState)
+    state.count = 42
+    changed = await handle.quiesce()
+    assert changed["state_dirty"] is True and changed["state"]["count"] == 42
+    await handle.resume()
+    final = await handle.finalize()
+    assert final["state_dirty"] is False and final["state"]["count"] == 42
+
+
+async def test_execution_retries_keep_one_receipt_per_delivered_input(monkeypatch):
+    from verifiers.v1.runtimes import execution
+
+    process = AsyncMock()
+    bridge = execution.ExecutionConnection(SimpleNamespace())
+    bridge.register("worker", ["worker"], {})
+    monkeypatch.setattr(bridge, "_exec", AsyncMock(return_value=process))
     try:
-        headers = {"Authorization": "Bearer box-secret"}
-        async with aiohttp.ClientSession() as http:
-            async with http.post(
-                f"{base_url}/workspace-fs",
-                json={"op": "stat", "path": "foo.txt"},
-                headers=headers,
-            ) as resp:
-                assert resp.status == 200
-                data = await resp.json()
-                assert data["ok"] is True and data["path"] == "foo.txt"
-
-            async with http.get(f"{base_url}/state", headers=headers) as resp:
-                assert resp.status == 404
-
-        connector = aiohttp.UnixConnector(path=sock_path)
-        async with aiohttp.ClientSession(connector=connector) as ctrl:
-            # Unmodified state -> state_dirty is False
-            async with ctrl.post("http://localhost/quiesce", json={}) as resp:
-                q1 = await resp.json()
-                assert q1["state_dirty"] is False
-                assert q1["state"]["count"] == 1
-            assert fs.closed == 1
-            await ctrl.post("http://localhost/resume", json={})
-
-            # Hook mutates session.trace.state -> state_dirty becomes True once, then resets
-            assert isinstance(session.trace.state, _CustomState)
-            session.trace.state.count = 42
-            async with ctrl.post("http://localhost/quiesce", json={}) as resp:
-                q2 = await resp.json()
-                assert q2["state_dirty"] is True
-                assert q2["state"]["count"] == 42
-            await ctrl.post("http://localhost/resume", json={})
-
-            # Finalize with no further mutation -> state_dirty is False
-            async with ctrl.post("http://localhost/finalize", json={}) as resp:
-                fin = await resp.json()
-                assert fin["state_dirty"] is False
-                assert fin["state"]["count"] == 42
+        await bridge.handle(
+            {
+                "operation": "open",
+                "worker": "worker",
+                "request_id": "a",
+                "process_id": "w",
+            }
+        )
+        write = {
+            "operation": "write",
+            "request_id": "b",
+            "process_id": "w",
+            "data": "eA==",
+        }
+        await asyncio.gather(bridge.handle(write), bridge.handle(write))
+        with pytest.raises(HarnessError, match="reused"):
+            await bridge.handle({**write, "data": "eQ=="})
+        process.write.assert_awaited_once()
+        bridge.mark_sent("b")
+        bridge.mark_sent("b")
+        monkeypatch.setattr(execution, "_RECEIPT_CHECKPOINT_WINDOW", -1)
+        bridge._evict_receipts()
+        assert list(bridge.receipts) == ["a"]  # Still waiting for delivery.
     finally:
-        await server.stop()
+        await bridge.aclose()
 
 
-def _make_session_server(
-    tmp_path,
-) -> tuple[HarnessSessionServer, str, HarnessSessionHandle]:
-    class LocalRuntime:
-        type = "subprocess"
+async def test_stream_reconnect_after_backpressure(monkeypatch):
+    from verifiers.v1.runtimes import execution
 
-        async def run(self, argv, env):
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                env={**os.environ, **env},
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
-            return SimpleNamespace(
-                exit_code=proc.returncode or 0,
-                stdout=stdout.decode(),
-                stderr=stderr.decode(),
-            )
+    async def output():
+        for chunk in (b"abc", b"def", b"x"):
+            yield chunk
 
-        async def write(self, path: str, data: bytes) -> None:
-            await asyncio.to_thread(Path(path).write_bytes, data)
-
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
-    )
-    session = RolloutSession(
-        ModelRoute(
-            ModelContext(
-                model="scripted",
-                client=EvalClientConfig(base_url="http://127.0.0.1:9/v1"),
-            )
-        ),
-        trace,
-    )
-    sock_path = str(tmp_path / "control.sock")
-    server = HarnessSessionServer(
-        session,
-        box_secret="box-secret",
-        gateway=GatewayClient("http://127.0.0.1:9", "gw-token"),
-        control_socket_path=sock_path,
-    )
-    handle = HarnessSessionHandle(
-        LocalRuntime(),  # type: ignore[arg-type]
-        "t",
-        running={"dir": str(tmp_path), "url": "", "control_socket": sock_path},
-    )
-    handle._python = sys.executable
-    return server, sock_path, handle
+    monkeypatch.setattr(execution, "_MAX_STREAM_BUF_BYTES", 6)
+    bridge = execution.ExecutionConnection(SimpleNamespace())
+    bridge.register("worker", ["worker"], {})
+    process = AsyncMock(stdout=output())
+    monkeypatch.setattr(bridge, "_exec", AsyncMock(return_value=process))
+    try:
+        await bridge.open_worker("w", "worker")
+        first = bridge.iter_stream("w", "stdout")
+        assert await anext(first) == (1, b"abc")
+        await first.aclose()
+        async with asyncio.timeout(2):
+            resumed = bridge.iter_stream("w", "stdout", after_seq=1)
+            assert [part async for part in resumed] == [(2, b"def"), (3, b"x")]
+        with pytest.raises(HarnessError, match="overflowed"):
+            await anext(bridge.iter_stream("w", "stdout"))
+        with pytest.raises(HarnessError, match="exceeds"):
+            await anext(bridge.iter_stream("w", "stdout", after_seq=4))
+    finally:
+        await bridge.aclose()
 
 
-async def test_workspace_fs_drains_before_detach_and_holds_until_resume(tmp_path):
+async def test_workspace_fs_drains_before_detach_and_holds_until_resume(session_server):
     entered = asyncio.Event()
     finish = asyncio.Event()
     calls = []
@@ -236,9 +290,9 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(tmp_path
         async def close_reader(self):
             calls.append("detach")
 
-    server, _, handle = _make_session_server(tmp_path)
+    server, handle = session_server
     server.workspace_fs = BlockingFS()
-    url = await server.start()
+    url = handle.url
     try:
         async with aiohttp.ClientSession(
             headers={"Authorization": "Bearer box-secret"}
@@ -269,54 +323,25 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(tmp_path
     finally:
         finish.set()
         server.session.resume()
-        await server.stop()
-
-
-async def test_failed_reattach_leaves_session_held(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
-
-    server, _, handle = _make_session_server(tmp_path)
-    await server.start()
-    try:
-        await handle.quiesce()
-        reattach = AsyncMock(side_effect=OSError("worker unavailable"))
-        server.session.execution_bridge = SimpleNamespace(reattach=reattach)
-        with monkeypatch.context() as patch:
-            patch.setattr(asyncio, "sleep", AsyncMock())
-            with pytest.raises(RelayError, match="worker unavailable"):
-                await handle.resume()
-        assert not server.session.flowing.is_set()
-        reattach.side_effect = None
-        await handle.resume()
-        assert server.session.flowing.is_set()
-    finally:
-        await server.stop()
 
 
 @pytest.mark.skipif(
     not os.environ.get("VF_TEST_FUSE"), reason="requires a Linux FUSE mount"
 )
 @pytest.mark.parametrize("worker", [True, False], ids=["worker", "sh"])
-async def test_kernel_workspace_mount(tmp_path, worker):
+async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_server):
     """Exercise fusepy's real create/open callbacks and their file flags."""
-    from verifiers.v1.runtimes.backends.subprocess import (
-        SubprocessBackend,
-        SubprocessConfig,
-    )
     from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
 
-    backend = SubprocessBackend(SubprocessConfig())
-    await backend.start()
-    workspace = backend.workdir
-    assert workspace is not None
-    runtime = backend.bind()
+    runtime = local_runtime
+    workspace = runtime.backend.workdir
     bridge = ExecutionConnection(runtime)
-    server, _, _ = _make_session_server(tmp_path)
+    server, handle = session_server
     fs = WorkspaceFSClient(runtime, str(workspace), bridge=bridge if worker else None)
     server.session.execution_bridge = bridge
     server.workspace_fs = fs
-    base = await server.start()
+    base = handle.url
     view = tmp_path / "mnt"
     mount = WorkspaceFuseMount(
         remote_root=str(workspace),
@@ -384,25 +409,36 @@ async def test_kernel_workspace_mount(tmp_path, worker):
         finally:
             protected.chmod(0o755)
 
-    try:
-        await mount.mount()
-        await asyncio.to_thread(exercise)
-        assert bool(fs.worker_calls) == worker
-        assert not bridge.receipts
-    finally:
-        await mount.unmount()
-        await server.stop()
-        await fs.close_reader()
-        await bridge.aclose()
-        await backend.stop()
+    await mount.mount()
+    await asyncio.to_thread(exercise)
+    assert bool(fs.worker_calls) == worker
+    assert not bridge.receipts
+
+
+async def test_resume_holds_replies_until_reattached_and_shutdown_reaps_workers(
+    session_server,
+):
+    server, handle = session_server
+    bridge = server.session.execution_bridge = AsyncMock()
+    bridge.reattach.side_effect = [RuntimeError("disconnected"), None]
+    await handle.quiesce()
+    with pytest.raises(RelayError, match="disconnected"):
+        await handle.resume()
+    assert not server.session.flowing.is_set()
+    await handle.resume()
+    assert server.session.flowing.is_set()
+    await handle._call("/shutdown", {})
+    bridge.aclose.assert_awaited_once()
+    await server.stop()
+    bridge.aclose.assert_awaited_once()
 
 
 async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
-    tmp_path,
+    session_server,
 ) -> None:
     """`/tool-vm/{name}/*` streams SSE notifications, drains in-flight `tools/call`
     RPCs on `hold_tools` without waiting on open SSE `GET` or `subscriptions/listen`
-    streams, holds new requests until `release_tools`, and reroutes on `configure_tools`."""
+    streams, holds new requests until `release_tools`, and reroutes on `configure`."""
     sse_release = asyncio.Event()
     listen_release = asyncio.Event()
     call_entered = asyncio.Event()
@@ -459,102 +495,92 @@ async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
 
     app_b.router.add_route("*", "/{tail:.*}", handle_b)
 
-    runner_a = web.AppRunner(app_a)
-    runner_b = web.AppRunner(app_b)
-    await runner_a.setup()
-    await runner_b.setup()
-    site_a = web.TCPSite(runner_a, "127.0.0.1", 0)
-    site_b = web.TCPSite(runner_b, "127.0.0.1", 0)
-    await site_a.start()
-    await site_b.start()
-    url_a = f"http://127.0.0.1:{site_a._server.sockets[0].getsockname()[1]}"
-    url_b = f"http://127.0.0.1:{site_b._server.sockets[0].getsockname()[1]}"
+    _, handle = session_server
+    base_url = handle.url
+    async with (
+        test_utils.TestServer(app_a) as site_a,
+        test_utils.TestServer(app_b) as site_b,
+    ):
+        url_a = str(site_a.make_url("/")).rstrip("/")
+        url_b = str(site_b.make_url("/")).rstrip("/")
+        try:
+            await handle.configure(upstreams={"ticker": url_a})
+            async with aiohttp.ClientSession() as http:
+                # Open long-lived SSE GET and subscriptions/listen streams
+                sse_resp = await http.get(
+                    f"{base_url}/tool-vm/ticker/mcp?chan=1",
+                    headers={"Authorization": "Bearer mcp-tok"},
+                )
+                first_chunk = await sse_resp.content.readline()
+                assert first_chunk == b"data: first\n"
 
-    server, _sock_path, handle = _make_session_server(tmp_path)
-    base_url = await server.start()
-    handle.url = base_url
-
-    try:
-        await handle.configure_tools({"ticker": url_a})
-        async with aiohttp.ClientSession() as http:
-            # Open long-lived SSE GET and subscriptions/listen streams
-            sse_resp = await http.get(
-                f"{base_url}/tool-vm/ticker/mcp?chan=1",
-                headers={"Authorization": "Bearer mcp-tok"},
-            )
-            first_chunk = await sse_resp.content.readline()
-            assert first_chunk == b"data: first\n"
-
-            listen_resp = await http.post(
-                f"{base_url}/tool-vm/ticker/mcp",
-                json={"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"},
-                headers={"Authorization": "Bearer mcp-tok"},
-            )
-            assert await listen_resp.content.readline() == b": listening\n"
-
-            # Start an in-flight tools/call batch request
-            first_call = asyncio.create_task(
-                http.post(
+                listen_resp = await http.post(
                     f"{base_url}/tool-vm/ticker/mcp",
-                    json=[{"jsonrpc": "2.0", "id": 1, "method": "tools/call"}],
+                    json={"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"},
                     headers={"Authorization": "Bearer mcp-tok"},
                 )
-            )
-            await call_entered.wait()
+                assert await listen_resp.content.readline() == b": listening\n"
 
-            # hold_tools times out while tools/call is still open
-            assert await handle.hold_tools(0.05) is False
-
-            # Queue a second call while held; it must wait until release_tools
-            second_call = asyncio.create_task(
-                http.post(
-                    f"{base_url}/tool-vm/ticker/mcp?next=1",
-                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
-                    headers={"Authorization": "Bearer mcp-tok"},
+                # Start an in-flight tools/call batch request
+                first_call = asyncio.create_task(
+                    http.post(
+                        f"{base_url}/tool-vm/ticker/mcp",
+                        json=[{"jsonrpc": "2.0", "id": 1, "method": "tools/call"}],
+                        headers={"Authorization": "Bearer mcp-tok"},
+                    )
                 )
-            )
-            await asyncio.sleep(0.05)
-            assert not second_call.done()
+                await call_entered.wait()
 
-            # Finish the first call: hold_tools drains immediately even though SSE GET
-            # and subscriptions/listen are still open!
-            holding = asyncio.create_task(handle.hold_tools(5.0))
-            await asyncio.sleep(0.02)
-            call_release.set()
-            resp1 = await first_call
-            assert (await resp1.json())["upstream"] == "a"
-            resp1.release()
-            assert await holding is True
-            assert len(seen_a) == 3
+                # hold_tools times out while tools/call is still open
+                assert await handle.hold_tools(0.05) is False
 
-            # Reroute ticker to upstream B while held, then release_tools
-            await handle.configure_tools({"ticker": url_b})
-            assert not second_call.done()
-            await handle.release_tools()
+                # Queue a second call while held; it must wait until release_tools
+                second_call = asyncio.create_task(
+                    http.post(
+                        f"{base_url}/tool-vm/ticker/mcp?next=1",
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                        headers={"Authorization": "Bearer mcp-tok"},
+                    )
+                )
+                await asyncio.sleep(0.05)
+                assert not second_call.done()
 
-            resp2 = await second_call
-            body2 = await resp2.json()
-            resp2.release()
-            assert body2 == {"upstream": "b", "path": "/mcp?next=1", "id": 2}
+                # Finish the first call: hold_tools drains immediately even though SSE GET
+                # and subscriptions/listen are still open!
+                holding = asyncio.create_task(handle.hold_tools(5.0))
+                await asyncio.sleep(0.02)
+                call_release.set()
+                resp1 = await first_call
+                assert (await resp1.json())["upstream"] == "a"
+                resp1.release()
+                assert await holding is True
+                assert len(seen_a) == 3
 
+                # Reroute ticker to upstream B while held, then release_tools
+                await handle.configure(upstreams={"ticker": url_b})
+                assert not second_call.done()
+                await handle.release_tools()
+
+                resp2 = await second_call
+                body2 = await resp2.json()
+                resp2.release()
+                assert body2 == {"upstream": "b", "path": "/mcp?next=1", "id": 2}
+
+                sse_release.set()
+                rest = await sse_resp.read()
+                assert b"data: second" in rest
+                sse_resp.release()
+
+                listen_release.set()
+                await listen_resp.read()
+                listen_resp.release()
+        finally:
             sse_release.set()
-            rest = await sse_resp.read()
-            assert b"data: second" in rest
-            sse_resp.release()
-
             listen_release.set()
-            await listen_resp.read()
-            listen_resp.release()
-    finally:
-        sse_release.set()
-        listen_release.set()
-        call_release.set()
-        await server.stop()
-        await runner_a.cleanup()
-        await runner_b.cleanup()
+            call_release.set()
 
 
-async def test_tool_vm_proxy_retries_connect_until_reconfigured(tmp_path) -> None:
+async def test_tool_vm_proxy_retries_connect_until_reconfigured(session_server) -> None:
     """When a tool VM is temporarily unreachable on connect (e.g. still coming up on
     restore), `/tool-vm/{name}/*` retries connect errors and succeeds once reconfigured."""
     app = web.Application()
@@ -564,19 +590,12 @@ async def test_tool_vm_proxy_retries_connect_until_reconfigured(tmp_path) -> Non
         return web.json_response({"ok": True})
 
     app.router.add_post("/mcp", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    live_url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
-
-    server, _sock_path, handle = _make_session_server(tmp_path)
-    base_url = await server.start()
-    handle.url = base_url
-
-    try:
+    _, handle = session_server
+    base_url = handle.url
+    async with test_utils.TestServer(app) as site:
+        live_url = str(site.make_url("/")).rstrip("/")
         # Point at closed port 9 initially; request waits and retries
-        await handle.configure_tools({"vm": "http://127.0.0.1:9"})
+        await handle.configure(upstreams={"vm": "http://127.0.0.1:9"})
         async with aiohttp.ClientSession() as http:
             req_task = asyncio.create_task(
                 http.post(
@@ -585,76 +604,45 @@ async def test_tool_vm_proxy_retries_connect_until_reconfigured(tmp_path) -> Non
                 )
             )
             await asyncio.sleep(0.05)
-            await handle.configure_tools({"vm": live_url})
+            await handle.configure(upstreams={"vm": live_url})
             resp = await req_task
             assert resp.status == 200
             assert await resp.json() == {"ok": True}
             resp.release()
-    finally:
-        await server.stop()
-        await runner.cleanup()
 
 
-async def test_harness_session_handle_failure_detects_dead_daemon(tmp_path) -> None:
-    """`HarnessSessionHandle.failure()` returns `None` while the daemon PID is alive or
-    before start, and `RelayError` with the log tail when the daemon exited."""
-
-    class LocalRuntime:
-        type = "subprocess"
-
-        async def run(self, argv, env):
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                env={**os.environ, **env},
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
-            return SimpleNamespace(
-                exit_code=proc.returncode or 0,
-                stdout=stdout.decode(),
-                stderr=stderr.decode(),
-            )
-
-        async def write(self, path: str, data: bytes) -> None:
-            await asyncio.to_thread(Path(path).write_bytes, data)
-
-    rt = LocalRuntime()
+async def test_harness_session_handle_failure_detects_dead_daemon(
+    tmp_path, local_runtime
+) -> None:
+    rt = local_runtime
     unstarted = HarnessSessionHandle(rt, "t")  # type: ignore[arg-type]
     assert await unstarted.failure() is None
 
-    alive_dir = tmp_path / "alive"
-    alive_dir.mkdir()
-    (alive_dir / "pid").write_text(f"{os.getpid()}\n")
-    alive = HarnessSessionHandle(
-        rt,  # type: ignore[arg-type]
-        "t",
-        running={
-            "dir": str(alive_dir),
-            "url": "http://127.0.0.1:9",
-            "control_socket": str(alive_dir / "control.sock"),
-        },
-    )
-    assert await alive.failure() is None
+    def running(name, pid):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "pid").write_text(f"{pid}\n")
+        return HarnessSessionHandle(
+            rt,
+            "t",
+            running={
+                "dir": str(directory),
+                "url": "http://127.0.0.1:9",
+                "control_socket": str(directory / "control.sock"),
+            },
+        )
 
-    dead_dir = tmp_path / "dead"
-    dead_dir.mkdir()
-    (dead_dir / "pid").write_text("99999999\n")
-    (dead_dir / "session.log").write_text("fatal: boom\n")
-    dead = HarnessSessionHandle(
-        rt,  # type: ignore[arg-type]
-        "t",
-        running={
-            "dir": str(dead_dir),
-            "url": "http://127.0.0.1:9",
-            "control_socket": str(dead_dir / "control.sock"),
-        },
-    )
+    assert await running("alive", os.getpid()).failure() is None
+    dead = running("dead", 99999999)
+    Path(dead.log_path).write_text("fatal: boom\n")
     err = await dead.failure()
     assert isinstance(err, RelayError)
     assert "the harness session server exited" in str(err)
     assert "fatal: boom" in str(err)
 
+
+async def test_route_update_is_checked(tmp_path, local_runtime):
+    rt = local_runtime
     route_path = str(tmp_path / "route.json")
     assert route_config("https://host/base", {"state": "s1"}) == (
         b'{"upstream": "https://host/base", "tokens": {"state": "s1"}}'
@@ -665,8 +653,45 @@ async def test_harness_session_handle_failure_detects_dead_daemon(tmp_path) -> N
         await write_route(rt, route_path, "https://x/base", {}, then="false")  # type: ignore[arg-type]
 
 
+async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
+    local_runtime, tmp_path
+):
+    from verifiers.v1.harnesses.utils.remote_shell import (
+        _JOB_MAX_BYTES,
+        WorkspaceShellTools,
+    )
+    from verifiers.v1.types import ToolCall
+
+    tools = WorkspaceShellTools(
+        local_runtime.with_env({"TMPDIR": str(tmp_path)}), "hermes_agent"
+    )
+    task_id, job = await tools._background("printf 'initial'", timeout=0)
+    try:
+        await tools._wait_jobs([job], timeout=5)
+        assert job.status == 0
+        log = Path(job.log)
+        log.write_bytes(b"x" * _JOB_MAX_BYTES + b"done")
+        poll = ToolCall(
+            id="1",
+            name="process",
+            arguments=json.dumps({"action": "poll", "session_id": task_id}),
+        )
+        output = json.loads((await tools(poll)).content)["output"]
+        assert output == "x" * (_JOB_MAX_BYTES - 4) + "done"
+        assert json.loads((await tools(poll)).content)["output"] == ""
+        await local_runtime.run(["sh", "-c", 'printf "☃" >> "$1"', "sh", job.log], {})
+        assert json.loads((await tools(poll)).content)["output"] == "☃"
+        task = ToolCall(
+            id="2", name="TaskOutput", arguments=json.dumps({"task_id": task_id})
+        )
+        claude = WorkspaceShellTools(local_runtime, "claude_code", _jobs=tools._jobs)
+        assert (await claude(task)).content.endswith("done☃")
+    finally:
+        await tools.aclose()
+
+
 async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
-    tmp_path: Path,
+    session_server,
 ) -> None:
     from verifiers.v1.harnesses.utils.remote_shell import validate_workspace_tool_paths
 
@@ -726,35 +751,27 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         is not None
     )
 
-    server, _sock_path, handle = _make_session_server(tmp_path)
+    server, handle = session_server
     server.session.workspace_root = "/app"
-    await server.start()
-    try:
-        await handle.configure(allowed_tool_roots=(skill_root,))
-        assert server.session.allowed_tool_roots == (skill_root,)
-        # Rotating tool clients without active streams closes idle clients immediately.
-        await handle.configure_tools({"vm": "http://127.0.0.1:9"})
-        await handle.configure_tools({"vm": "http://127.0.0.1:10"})
-        assert len(server._tool_clients) == 1
-    finally:
-        await server.stop()
+    await handle.configure(allowed_tool_roots=(skill_root,))
+    assert server.session.allowed_tool_roots == (skill_root,)
+    # Rotating tool clients without active streams closes idle clients immediately.
+    await handle.configure(upstreams={"vm": "http://127.0.0.1:9"})
+    async with server._tool_request(False) as client:
+        assert not client.is_closed
+    await handle.configure(upstreams={"vm": "http://127.0.0.1:10"})
+    assert client.is_closed
+    assert not server._tool_client_uses
 
 
 async def test_runtime_skill_install_confines_paths_and_newlines(
     tmp_path: Path,
+    local_runtime,
 ) -> None:
     from verifiers.v1.configs.harness import HarnessConfig
     from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
-    from verifiers.v1.runtimes.backends.subprocess import (
-        SubprocessBackend,
-        SubprocessConfig,
-    )
 
-    ws_backend = SubprocessBackend(SubprocessConfig())
-    h_backend = SubprocessBackend(SubprocessConfig())
-    await ws_backend.start()
-    await h_backend.start()
-    try:
+    async with provision_runtime(SubprocessConfig()) as workspace:
         src_skill = tmp_path / "ws-skill"
         src_skill.mkdir()
         (src_skill / "SKILL.md").write_text("# Valid skill\n")
@@ -768,21 +785,17 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         assert isinstance(cfg, HarnessConfig)
         harness = NullHarness(cfg)
         await harness._install_skills_between(
-            h_backend.bind(), ws_backend.bind(), str(dest_dir), mirror=False
+            local_runtime, workspace, str(dest_dir), mirror=False
         )
         installed = dest_dir / "SKILL.md"
         assert installed.read_text() == "# Valid skill\n"
         assert os.access(dest_dir / "sub" / "run.sh", os.X_OK)
         assert (dest_dir / "weird\nname.txt").read_text() == "newline ok\n"
-    finally:
-        await ws_backend.stop()
-        await h_backend.stop()
 
 
 async def test_gateway_client_retries_401_until_reconfigured() -> None:
     from aiohttp import web
 
-    from verifiers.v1.interception.harness_session import GatewayClient
     from verifiers.v1.interception.server import SERVER_HEADER
 
     current_token = "new-token"
@@ -857,30 +870,25 @@ async def test_gateway_client_retries_401_until_reconfigured() -> None:
 
 async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
     tmp_path: Path,
+    session_server,
 ) -> None:
     from verifiers.v1.harnesses.stirrup.harness import (
         StirrupHarness,
         StirrupHarnessConfig,
     )
-    from verifiers.v1.runtimes.backends.subprocess import (
-        SubprocessBackend,
-        SubprocessConfig,
-    )
     from verifiers.v1.runtimes.execution import ExecutionConnection
 
-    # The check worker needs only sh, not Python or an installed Stirrup runtime.
+    server, handle = session_server
+    url = handle.url
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "sh").symlink_to("/bin/sh")
-    ws_backend = SubprocessBackend(SubprocessConfig())
-    await ws_backend.start()
-    server, _sock, _handle = _make_session_server(tmp_path)
-    bridge = ExecutionConnection(ws_backend.bind(env={"PATH": str(bin_dir)}))
-    harness = StirrupHarness(StirrupHarnessConfig())
-    await harness.setup_execution(ws_backend.bind(), bridge)
-    server.session.execution_bridge = bridge
-    url = await server.start()
-    try:
+    async with provision_runtime(
+        SubprocessConfig(), env={"PATH": str(bin_dir)}
+    ) as workspace:
+        bridge = server.session.execution_bridge = ExecutionConnection(workspace)
+        harness = StirrupHarness(StirrupHarnessConfig())
+        await harness.setup_execution(workspace, bridge)
         target = tmp_path / "verdict.json"
         target.write_text('{"verdicts": []}\n')
         tab_target = tmp_path / "\tleading\t\ttabs\t"
@@ -929,10 +937,10 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
         provider._temp_dir = tmp_path / "harness"
         provider._temp_dir.mkdir()
         (provider._temp_dir / "local-only").touch()
-        assert ws_backend.workdir is not None
-        output = ws_backend.workdir / "output.txt"
+        assert workspace.backend.workdir is not None
+        output = workspace.backend.workdir / "output.txt"
         output.write_text("workspace result")
-        (ws_backend.workdir / "link").symlink_to(output.name)
+        (workspace.backend.workdir / "link").symlink_to(output.name)
 
         assert await provider.file_exists("output.txt") is True
         assert await provider.file_exists(str(output)) is True
@@ -979,7 +987,4 @@ async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
         output.unlink()
         assert await provider.file_exists("output.txt") is False
         await provider._close_check_worker()
-    finally:
         await bridge.aclose()
-        await server.stop()
-        await ws_backend.stop()

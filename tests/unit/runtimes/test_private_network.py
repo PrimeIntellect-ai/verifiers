@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -193,9 +193,8 @@ def test_split_harness_joins_lan_with_sandboxd_port_49983_rule(monkeypatch):
     }
 
 
-async def test_scoped_prime_backend_enables_direct_lan_and_h2c_pooling():
-    from prime_sandboxes import sandbox as ps_sandbox
-
+async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_workspace():
+    from verifiers.v1.errors import SandboxError
     from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
 
     auth = {
@@ -216,10 +215,17 @@ async def test_scoped_prime_backend_enables_direct_lan_and_h2c_pooling():
         assert not backend.direct_lan_active()
         client._direct_lan._ok.add("sbx-ws")
         assert backend.direct_lan_active()
-        assert ps_sandbox._is_tls_gateway(
-            "http://sbx-ws.sandbox.internal:49983/ns/sbx-ws"
-        )
-        assert not ps_sandbox._is_tls_gateway("http://127.0.0.1:8080/ns/sbx-ws")
+        with pytest.raises(SandboxError, match="refused"):
+            await client._auth_cache.get_or_refresh("another-workspace")
+        backend.pause()
+        restored = {**auth, "sandbox_id": "new-ws", "job_id": "new-ws"}
+        backend.restore_auth(restored)
+        backend.resume()
+        fresh = backend._ensure_client()
+        assert fresh is not client and not backend.direct_lan_active()
+        assert await fresh._auth_cache.get_or_refresh("new-ws") == restored
+        backend.resume()
+        assert backend._ensure_client() is fresh
     finally:
         await backend.teardown()
 
@@ -245,9 +251,6 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
             workspace_network=workspace_network,
         )
 
-    async def enter(cm):
-        return await cm.__aenter__()
-
     strategy = _PrivateNetworkDeployment()
     main = backend("main")
     deployment = SimpleNamespace(
@@ -255,7 +258,7 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
         execution_backend=main,
         execution_network=PrimeConfig(),
         borrowed_runtime=None,
-        enter=enter,
+        resources=AsyncExitStack(),
         target_backends={"main": main, "forth": backend("forth")},
     )
     # The harness reaches the model and a remote tool server; the tool VM needs neither.
@@ -288,8 +291,9 @@ def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
         raise RuntimeError("network deletion failed")
 
     strategy = _PrivateNetworkDeployment()
-    strategy._services = SimpleNamespace(aclose=aclose)
     deployment = Deployment.__new__(Deployment)
+    deployment.resources = AsyncExitStack()
+    deployment.resources.push_async_callback(aclose)
     deployment._strategy = strategy
     deployment.borrowed_runtime = None
     deployment.harness_backend = None

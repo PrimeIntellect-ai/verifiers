@@ -9,16 +9,12 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import model_validator
 
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
-    launch_chat_program,
+    ChatHarness,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import ToolCall, ToolMessage
 
 
@@ -103,18 +99,11 @@ class BrowserUseHarnessConfig(HarnessConfig):
         return self
 
 
-class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
+class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
     HARNESS_TARGET = "browser-use"
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_RESUME = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     def _source(self) -> str:
         return PROGRAM_SOURCE.replace("{version}", self.config.version)
-
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
 
     async def remote_tools(self, runtime: Runtime, data: TaskData):
         # Keep harness-only credentials out of the untrusted workspace browser process.
@@ -160,42 +149,5 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
             args.append(f"--cdp-url={cdp_url}")
         return args
 
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
-        system_prompt = "\n\n".join(
-            p for p in (BROWSER_SYSTEM_PROMPT, system_prompt) if p
-        )
-        # Default resume replays the transcript. If there was no task system
-        # prompt, that transcript already contains this harness prompt.
-        replaying_browser_prompt = (
-            data.system_prompt is None
-            and prompt is not None
-            and not isinstance(prompt, str)
-            and any(
-                message.role == "system" and message.content == BROWSER_SYSTEM_PROMPT
-                for message in prompt
-            )
-        )
-        args = ["--browser", f"--tool-interception-url={env.gate_url}"]
-        return await launch_chat_program(
-            CHAT_PROGRAM_SOURCE,
-            self.config,
-            ctx,
-            trace,
-            env.harness,
-            endpoint,
-            secret,
-            env.mcp,
-            None if replaying_browser_prompt else system_prompt,
-            prompt,
-            extra_args=args,
-            activate=False,
-        )
+    def _chat_options(self) -> tuple[str | None, list[str]]:
+        return BROWSER_SYSTEM_PROMPT, ["--browser"]

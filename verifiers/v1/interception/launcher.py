@@ -1,13 +1,4 @@
-"""Host-side launcher and controller for `HarnessSessionServer` running in the harness VM.
-
-- Installs/locates `verifiers` (and the task package only when the task defines
-  `@vf.intercept` or `@vf.stop` hooks) in the harness VM.
-- Boots `python -m verifiers.v1.interception.harness_session` on `127.0.0.1` with a
-  private Unix control socket (`/tmp/vf-session/<trace_id>/control.sock`).
-- Calls `/configure`, `/configure_tools`, `/hold_tools`, `/release_tools`,
-  `/register_worker`, `/prepare_users`, `/quiesce`, `/resume`, `/finalize`, `/abandon`,
-  and `/shutdown` over the control socket via `harness_runtime.run`.
-"""
+"""Launch the Prime harness session daemon and control it over a private Unix socket."""
 
 from __future__ import annotations
 
@@ -25,7 +16,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from verifiers.v1.errors import RelayError
+from verifiers.v1.errors import RelayError, ToolsetError
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
@@ -40,30 +31,30 @@ SESSION_ROOT = "/tmp/vf-session"
 SESSION_START_SECONDS = 90.0
 RELEASE_ATTEMPTS = 5
 """Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
-_FUSE_DEP = "fusepy==3.0.1"
 _SESSION_DEPS = (
     "aiohttp>=3.14.1",
+    "httpx>=0.27.0",
+    "openai>=2.54.0,<3",
     "pydantic>=2.12.3",
     "prime-pydantic-config[toml]>=0.4.3",
-    "prime-sandboxes>=0.5.24",
+    "prime-sandboxes>=0.5.25",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
     "numpy>=2.1.0",
     "anthropic>=1.0.0",
     "renderers>=0.2.1.dev17",
 )
-_SESSION_IMPORT_CHECK = (
-    "import importlib.util as u; "
-    "assert all(u.find_spec(m) is not None for m in ("
-    "'aiohttp','anthropic','httpx','loguru','numpy','openai',"
-    "'prime_sandboxes','pydantic','pydantic_config','renderers','tomli_w'))"
-)
-_FUSE_CHECK = "import importlib.util as u; assert u.find_spec('fuse')"
-_DIRECT_LAN_CHECK = (
-    "import importlib.util as u; s = u.find_spec('prime_sandboxes'); "
-    "assert s and s.submodule_search_locations and "
-    "'direct_lan' in open(s.submodule_search_locations[0] + '/sandbox.py', encoding='utf-8', errors='ignore').read()"
-)
+_SESSION_IMPORT_CHECK = """
+from importlib.metadata import version
+from importlib.util import find_spec
+from packaging.version import Version
+
+assert Version(version("prime-sandboxes")) >= Version("0.5.25")
+assert all(find_spec(name) for name in (
+    "aiohttp", "anthropic", "httpx", "loguru", "numpy", "openai",
+    "prime_sandboxes", "pydantic", "pydantic_config", "renderers", "tomli_w",
+))
+"""
 
 
 def _pack_tar_gz(files: dict[str, bytes]) -> tuple[str, bytes]:
@@ -104,7 +95,7 @@ def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None
     files: dict[str, bytes] = {}
     for cls in classes:
         mod_name = cls.__module__
-        if mod_name == "builtins" or mod_name.startswith("verifiers"):
+        if mod_name in {"builtins", "verifiers"} or mod_name.startswith("verifiers."):
             continue
         mod_file = getattr(sys.modules.get(mod_name), "__file__", None)
         if not mod_file or not (p := Path(mod_file).resolve()).is_file():
@@ -126,163 +117,95 @@ async def _ensure_session_runtime(
     runtime: Runtime,
     *,
     task_cls: type | None,
-    fuse_workspace: bool,
+    fuse_workspace: bool = False,
     harness_cls: type | None = None,
-    direct_lan: bool = True,
 ) -> tuple[str, dict[str, str]]:
-    """Prepare Python + `verifiers` (and optional task/harness modules) inside the harness VM.
-
-    Fast path: uploads only the ~550 KB `verifiers` source overlay (plus any loose
-    non-packaged task/harness module files) and reuses the harness image's pre-baked
-    system Python dependencies. When a packaged third-party task with hooks needs its
-    own dependencies installed, falls back to `install_in_runtime`.
-    """
+    """Probe the image and all source markers in one call, uploading only missing overlays."""
     if runtime.type == "subprocess":
         import sys
 
         return sys.executable, {}
 
-    extra_classes = tuple(c for c in (task_cls, harness_cls) if c is not None)
-    extra_overlay = _extra_module_archive(extra_classes)
-
-    # Check if task_cls lives in its own installable package (with a pyproject.toml
-    # different from the verifiers repo root). If so, install its deps via uv; if it
-    # is a loose module (like integration fixtures), ship it via PYTHONPATH overlay!
-    if task_cls is not None:
+    task_python = None
+    if task_cls is not None and not task_cls.__module__.startswith("verifiers."):
         from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
         from verifiers.v1.mcp.server import ServerBase
 
+        # Loose modules have no package metadata. Ship them with the source overlay.
         try:
-            task_pkg = _package_dir(task_cls)
-            vf_pkg = _package_dir(ServerBase)
-        except Exception:  # noqa: BLE001 - loose module, ship via overlay
-            task_pkg = vf_pkg = ""
-        if task_pkg and task_pkg != vf_pkg:
-            python = await install_in_runtime(
+            packaged = _package_dir(task_cls) != _package_dir(ServerBase)
+        except ToolsetError:
+            packaged = False
+        if packaged:
+            task_python = await install_in_runtime(
                 task_cls, runtime, label="harness session server"
             )
-            qpy = shlex.quote(python)
-            checks = [
-                f"{qpy} -c {shlex.quote(check)} 2>/dev/null || "
-                f"uv pip install --python {qpy} --no-cache {shlex.quote(dep)}"
-                for needed, check, dep in (
-                    (fuse_workspace, _FUSE_CHECK, _FUSE_DEP),
-                    (direct_lan, _DIRECT_LAN_CHECK, "prime-sandboxes>=0.5.24"),
-                )
-                if needed
-            ]
-            if checks:
-                await runtime.run(["sh", "-c", "; ".join(checks)], {})
-            env: dict[str, str] = {}
-            if extra_overlay is not None:
-                edigest, earchive = extra_overlay
-                edir = f"/var/tmp/vf-extra-{edigest}"
-                await _stage_overlay(runtime, edir, earchive)
-                env["PYTHONPATH"] = edir
-            return python, env
+            # A loose task module can live beside a pyproject but be omitted
+            # from its wheel. Keep it on PYTHONPATH without shadowing packages.
+            if "." in task_cls.__module__:
+                task_cls = None
 
-    digest, archive = _verifiers_source_archive()
-    overlay_dir = f"/var/tmp/vf-src-{digest}"
-    marker = f"{overlay_dir}/.ready"
-    venv_dir = "/var/tmp/vf-session-venv"
-    venv_py = f"{venv_dir}/bin/python"
+    overlays = {}
+    if task_python is None:
+        digest, archive = _verifiers_source_archive()
+        overlays[f"/var/tmp/vf-src-{digest}"] = archive
+    classes = tuple(cls for cls in (task_cls, harness_cls) if cls is not None)
+    if extra := _extra_module_archive(classes):
+        digest, archive = extra
+        overlays[f"/var/tmp/vf-extra-{digest}"] = archive
 
-    # 1. Check if overlay + dependencies are already available (1 RTT when warm).
-    # Also verify prime-sandboxes>=0.5.24 (`direct_lan` support) on pre-baked images.
-    q_check = shlex.quote(
-        _SESSION_IMPORT_CHECK + (f"; {_FUSE_CHECK}" if fuse_workspace else "")
-    )
-    q_lan = shlex.quote(_DIRECT_LAN_CHECK)
-    q_venv_py = shlex.quote(venv_py)
+    venv = "/var/tmp/vf-session-venv"
+    candidates = [task_python] if task_python else ["python3", f"{venv}/bin/python"]
+    check = _SESSION_IMPORT_CHECK
+    deps = _SESSION_DEPS
+    if fuse_workspace:
+        check += "assert find_spec('fuse')"
+        deps += ("fusepy==3.0.1",)
+    markers = "".join(f"test -f {path}/.ready && echo {path}; " for path in overlays)
     probe = await runtime.run(
         [
             "sh",
             "-c",
             (
-                f"[ -f {shlex.quote(marker)} ] && echo OVERLAY_OK; "
-                f"for py in python3 {q_venv_py}; do "
-                f'  if command -v "$py" >/dev/null 2>&1 && "$py" -c {q_check} 2>/dev/null; then '
-                '    echo "PY=$py"; '
-                f'    "$py" -c {q_lan} 2>/dev/null && echo DIRECT_LAN_OK; '
-                "    break; "
-                "  fi; "
-                "done"
+                f"{markers}for py in {shlex.join(candidates)}; do "
+                f'if "$py" -I -c {shlex.quote(check)} 2>/dev/null; '
+                'then echo "$py"; break; fi; done'
             ),
         ],
         {},
     )
-    lines = set(probe.stdout.splitlines())
-    has_overlay = "OVERLAY_OK" in lines
-    has_direct_lan = "DIRECT_LAN_OK" in lines
-    python_bin = next(
-        (line.removeprefix("PY=") for line in lines if line.startswith("PY=")), None
-    )
-
-    if not has_overlay:
-        await _stage_overlay(runtime, overlay_dir, archive, check_existing=False)
-
-    pythonpath = [overlay_dir]
-    if extra_overlay is not None:
-        edigest, earchive = extra_overlay
-        edir = f"/var/tmp/vf-extra-{edigest}"
-        await _stage_overlay(runtime, edir, earchive)
-        pythonpath.append(edir)
-
-    if python_bin is None:
-        # Fallback when running on an older harness base image without session deps baked in.
-        deps = _SESSION_DEPS + ((_FUSE_DEP,) if fuse_workspace else ())
-        deps_args = shlex.join(deps)
-        install = await runtime.run(
+    ready = set(probe.stdout.splitlines())
+    python = next((py for py in candidates if py in ready), None)
+    if python is None:
+        # Custom images may lack the session dependencies. Keep any installs isolated.
+        python = task_python or f"{venv}/bin/python"
+        create = (
+            ""
+            if task_python
+            else f"uv venv --system-site-packages --allow-existing {venv} && "
+        )
+        result = await runtime.run(
             [
                 "sh",
                 "-c",
-                (
-                    f"set -e; uv venv --system-site-packages --allow-existing {shlex.quote(venv_dir)}; "
-                    f"uv pip install --python {shlex.quote(venv_py)} --no-cache {deps_args}"
-                ),
+                create
+                + f"uv pip install --python {shlex.quote(python)} --no-cache {shlex.join(deps)}",
             ],
             {},
         )
-        if install.exit_code != 0:
+        if result.exit_code:
             raise RelayError(
-                f"failed to install harness session deps: {clip((install.stderr or install.stdout)[-1000:])}"
-            )
-        python_bin = venv_py
-    elif not has_direct_lan and direct_lan:
-        # Upgrade only prime-sandboxes (~0.2s) when an older prebaked harness image has <0.5.24.
-        upgrade = await runtime.run(
-            [
-                "sh",
-                "-c",
-                (
-                    "uv pip install --system --no-cache 'prime-sandboxes>=0.5.24' 2>/dev/null "
-                    f"|| uv pip install --python {shlex.quote(python_bin)} --no-cache 'prime-sandboxes>=0.5.24'"
-                ),
-            ],
-            {},
-        )
-        if upgrade.exit_code != 0:
-            logger.debug(
-                "Could not upgrade prime-sandboxes for direct LAN (falling back to gateway): %s",
-                clip((upgrade.stderr or upgrade.stdout)[-400:]),
+                f"failed to install harness session deps: {clip((result.stderr or result.stdout)[-1000:])}"
             )
 
-    return python_bin, {"PYTHONPATH": ":".join(pythonpath)}
+    for path, archive in overlays.items():
+        if path not in ready:
+            await _stage_overlay(runtime, path, archive)
+    return python, {"PYTHONPATH": ":".join(overlays)} if overlays else {}
 
 
-async def _stage_overlay(
-    runtime: Runtime,
-    target_dir: str,
-    archive: bytes,
-    *,
-    check_existing: bool = True,
-) -> None:
+async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> None:
     marker = f"{target_dir}/.ready"
-    if (
-        check_existing
-        and (await runtime.run(["test", "-f", marker], {})).exit_code == 0
-    ):
-        return
     archive_path = f"/tmp/vf-ovl-{uuid.uuid4().hex[:12]}.tar.gz"
     await runtime.write(archive_path, archive)
     extract = await runtime.run(
@@ -389,18 +312,8 @@ class HarnessSessionHandle:
         from verifiers.v1.runtimes.backends.prime import PrimeBackend
 
         backend = getattr(self.runtime, "backend", None)
-        if isinstance(backend, PrimeBackend) and backend._client is not None:
-            assert backend.info.id is not None
-            await backend._awake.wait()
-            proc = await backend._client.open_process(
-                backend.info.id,
-                "exec "
-                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-                working_dir="/",
-                env=self.runtime.process_env(env),
-                user=self.runtime.user,
-            )
-            return await backend._collect(proc)
+        if isinstance(backend, PrimeBackend):
+            return await backend.run(self.runtime, argv, env, working_dir="/")
         return await self.runtime.run(argv, env)
 
     async def start(
@@ -426,7 +339,6 @@ class HarnessSessionHandle:
             task_cls=type(task) if needs_task_pkg else None,
             fuse_workspace=fuse_workspace,
             harness_cls=type(harness) if harness_is_custom else None,
-            direct_lan=direct_lan,
         )
 
         boot: dict[str, Any] = {
@@ -444,10 +356,7 @@ class HarnessSessionHandle:
                 "direct_lan": direct_lan,
             },
             "workspace_auth": workspace_auth,
-            "workers": {
-                name: {"argv": list(argv), "env": dict(env)}
-                for name, (argv, env) in workers.items()
-            },
+            "workers": workers,
             "harness_cls": _symbol_ref(type(harness)),
             "harness_config_cls": _symbol_ref(type(harness.config)),
             "harness_config": harness.config.model_dump(mode="json"),
@@ -572,28 +481,24 @@ class HarnessSessionHandle:
         gateway_token: str | None = None,
         workspace_auth: dict[str, Any] | None = None,
         allowed_tool_roots: tuple[str, ...] | None = None,
+        workers: dict[str, tuple[list[str], dict[str, str]]] | None = None,
+        upstreams: dict[str, str] | None = None,
         abort_inflight: bool = False,
     ) -> None:
         async with self._configuring:
-            payload: dict[str, Any] = {"abort_inflight": abort_inflight}
-            if gateway_url is not None:
-                payload["gateway_url"] = gateway_url.rstrip("/")
-            if gateway_token is not None:
-                payload["gateway_token"] = gateway_token
-            if workspace_auth is not None:
-                payload["workspace_auth"] = workspace_auth
-            if allowed_tool_roots is not None:
-                payload["allowed_tool_roots"] = list(allowed_tool_roots)
-            await self._call("/configure", payload)
+            await self._call(
+                "/configure",
+                {
+                    "gateway_url": gateway_url,
+                    "gateway_token": gateway_token,
+                    "workspace_auth": workspace_auth,
+                    "allowed_tool_roots": allowed_tool_roots,
+                    "workers": workers,
+                    "upstreams": upstreams,
+                    "abort_inflight": abort_inflight,
+                },
+            )
             self._connected.set()
-
-    async def register_worker(
-        self, name: str, argv: list[str], env: dict[str, str]
-    ) -> None:
-        await self._call("/register_worker", {"name": name, "argv": argv, "env": env})
-
-    async def configure_tools(self, upstreams: dict[str, str]) -> None:
-        await self._call("/configure_tools", {"upstreams": upstreams})
 
     async def hold_tools(self, timeout: float) -> bool:
         resp = await self._call("/hold_tools", {"timeout": timeout})
@@ -627,10 +532,6 @@ class HarnessSessionHandle:
 
     async def finalize(self) -> dict[str, Any]:
         return await self._call("/finalize", {})
-
-    async def abandon(self) -> None:
-        with contextlib.suppress(Exception):
-            await self._call("/abandon", {})
 
     async def wait_connected(self) -> None:
         await self._connected.wait()

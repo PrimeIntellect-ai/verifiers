@@ -13,13 +13,33 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import RuntimeProcess, collect_process
 from verifiers.v1.types import ToolCall, ToolMessage
 
 _JOB_MAX_BYTES = 100_000
+# Used by both the timeout watchdog and an explicit stop. Include descendants
+# when setsid is unavailable in the workspace.
+_STOP_JOB = """
+for signal in TERM KILL; do
+    kill -"$signal" -"$pid" "$pid" 2>/dev/null || true
+    pkill -"$signal" -P "$pid" 2>/dev/null || true
+    if [ "$signal" = TERM ]; then sleep 0.2; fi
+done
+"""
+# Frame just the requested tail with the byte offset to resume at. Bound the
+# read at the sampled size even when a running process keeps appending.
+_JOB_TAIL = r"""
+size=$(wc -c < "$1") || exit 1
+start=$((size - $2))
+if [ "$start" -lt "$3" ]; then start=$3; fi
+printf '%s\n' "$size"
+if [ "$start" -lt "$size" ]; then
+    tail -c "+$((start + 1))" "$1" | head -c "$((size - start))"
+fi
+"""
 
 
 async def _write_chunks(
@@ -164,22 +184,19 @@ _SHELL_TOOLS: dict[str, frozenset[str]] = {
 
 _TIMEOUT_MS_HARNESSES = frozenset({"claude_code", "opencode"})
 
-_SHELL_OPERATIONS: dict[str, tuple[type[_Arguments], str]] = {
-    "bash": (_Shell, "bash"),
-    "edit": (_Edit, "edit"),
-    "shell": (_Shell, "bash"),
-    "terminal": (_Shell, "bash"),
-    "code_exec": (_Shell, "bash"),
-    "exec": (_Shell, "bash"),
-    "run_command": (_Shell, "bash"),
-    "working_directory": (_Directory, "directory"),
-    "taskoutput": (_Task, "task_output"),
-    "taskstop": (_Task, "task_stop"),
-    "killshell": (_Task, "task_stop"),
-    "tasklist": (_Arguments, "task_list"),
-    "process": (_ProcessManage, "process_manage"),
-    "process_manage": (_ProcessManage, "process_manage"),
-    "waitfor": (_Wait, "wait"),
+_SHELL_ARGS: dict[str, type[_Arguments]] = {
+    **dict.fromkeys(
+        ("bash", "shell", "terminal", "code_exec", "exec", "run_command"), _Shell
+    ),
+    "edit": _Edit,
+    "working_directory": _Directory,
+    "taskoutput": _Task,
+    "taskstop": _Task,
+    "killshell": _Task,
+    "tasklist": _Arguments,
+    "process": _ProcessManage,
+    "process_manage": _ProcessManage,
+    "waitfor": _Wait,
 }
 
 
@@ -316,81 +333,61 @@ class WorkspaceShellTools:
     runtime: Runtime
     harness: str
     disabled_tools: tuple[str, ...] = ()
-    native_tools: frozenset[str] = field(default_factory=frozenset)
+    native_tools: frozenset[str] = frozenset()
     timeout: float | None = None
     _cwd: str = ""
     _jobs: dict[str, _Job] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.native_tools:
-            self.native_tools = _SHELL_TOOLS[self.harness]
+            self.native_tools = shell_tool_names(self.harness)
 
     async def aclose(self, *, abandon: bool = False) -> None:
-        if abandon:
-            return
-        for job in self._jobs.values():
-            if job.status is None:
-                with contextlib.suppress(Exception):
-                    await self._kill_job(job)
+        if not abandon:
+            await asyncio.gather(
+                *(self._kill_job(job) for job in self._jobs.values()),
+                return_exceptions=True,
+            )
 
     async def _poll_job(self, job: _Job) -> int | None:
         if job.status is not None:
             return job.status
         with contextlib.suppress(Exception):
-            if raw := (await self.runtime.read(job.exit_file)).decode().strip():
-                job.status = int(raw)
+            job.status = int(await self.runtime.read(job.exit_file, max_bytes=32))
         return job.status
 
-    async def _wait_jobs(self, jobs: list[_Job], timeout: float | None) -> None:
-        if not jobs:
-            return
-        deadline = (
-            asyncio.get_running_loop().time() + timeout if timeout is not None else None
-        )
-        while True:
-            statuses = [await self._poll_job(job) for job in jobs]
-            if any(status is not None for status in statuses):
+    async def _wait_jobs(self, jobs: list[_Job], timeout: float | None = 0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout is not None else float("inf")
+        while jobs:
+            statuses = await asyncio.gather(*(self._poll_job(job) for job in jobs))
+            remaining = deadline - loop.time()
+            if remaining <= 0 or any(status is not None for status in statuses):
                 return
-            if deadline is not None:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    return
-                await asyncio.sleep(min(0.2, remaining))
-            else:
-                await asyncio.sleep(0.2)
+            await asyncio.sleep(min(0.2, remaining))
 
-    async def _read_job_output(self, job: _Job) -> tuple[bytes, int]:
-        with contextlib.suppress(Exception):
-            size_res = await self.runtime.run(
-                ["sh", "-c", 'wc -c < "$1" 2>/dev/null || echo 0', "sh", job.log],
-                {},
-            )
-            total_bytes = int(size_res.stdout.strip() or 0)
-            data = await self.runtime.read(job.log)
-            tail = data[-_JOB_MAX_BYTES:]
-            if total_bytes < len(tail):
-                total_bytes = len(data)
-            return tail, total_bytes
-        return b"", job.cursor
+    async def _read_job_output(self, job: _Job, *, poll: bool = False) -> str:
+        start = job.cursor if poll else 0
+        result = await self.runtime.run(
+            ["sh", "-c", _JOB_TAIL, "sh", job.log, str(_JOB_MAX_BYTES), str(start)], {}
+        )
+        size, separator, output = result.stdout.partition("\n")
+        if result.exit_code or not separator:
+            return ""
+        if poll:
+            job.cursor = int(size)
+        return output
 
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
             return
-        pid_q, exit_q = shlex.quote(job.pid_file), shlex.quote(job.exit_file)
+        script = (
+            'if [ ! -s "$2" ] && [ -s "$1" ]; then pid=$(cat "$1"); '
+            + _STOP_JOB
+            + 'fi; [ -f "$2" ] || echo -9 > "$2"'
+        )
         await self.runtime.run(
-            [
-                "sh",
-                "-c",
-                (
-                    f"if [ -s {pid_q} ]; then pid=$(cat {pid_q}); "
-                    'kill -TERM -"$pid" "$pid" 2>/dev/null || true; '
-                    'pkill -TERM -P "$pid" 2>/dev/null || true; '
-                    'sleep 0.2; kill -KILL -"$pid" "$pid" 2>/dev/null || true; '
-                    'pkill -KILL -P "$pid" 2>/dev/null || true; fi; '
-                    f'[ -f {exit_q} ] || printf "%s\\n" -9 > {exit_q}'
-                ),
-            ],
-            {},
+            ["sh", "-c", script, "sh", job.pid_file, job.exit_file], {}
         )
         await self._poll_job(job)
 
@@ -406,12 +403,7 @@ class WorkspaceShellTools:
         # and exit-code tracking so background jobs hold no host stream, survive VM
         # checkpoints, and `_kill_job` / timeout watchdogs reap the entire process group.
         watchdog = (
-            f'(sleep {timeout:g}; kill -TERM -"$pid" "$pid" 2>/dev/null || true; '
-            f'pkill -TERM -P "$pid" 2>/dev/null || true; '
-            f'sleep 0.2; kill -KILL -"$pid" "$pid" 2>/dev/null || true; '
-            f'pkill -KILL -P "$pid" 2>/dev/null || true) & watcher=$!; '
-            if timeout > 0
-            else ""
+            f"(sleep {timeout:g}; {_STOP_JOB}) & watcher=$!; " if timeout > 0 else ""
         )
         cleanup_watcher = 'kill "$watcher" 2>/dev/null || true; ' if timeout > 0 else ""
         q_script = shlex.quote(script_file)
@@ -428,11 +420,6 @@ class WorkspaceShellTools:
         job = _Job(log=log, pid_file=pid_file, exit_file=exit_file, command=command)
         self._jobs[task_id] = job
         return task_id, job
-
-    def _is_disabled(self, call_name: str) -> bool:
-        return any(
-            fnmatch.fnmatchcase(call_name, pattern) for pattern in self.disabled_tools
-        )
 
     async def _exec_bash(self, args: _Shell) -> str:
         if args.timeoutMs is not None:
@@ -572,9 +559,9 @@ class WorkspaceShellTools:
         is_openclaw = self.harness == "openclaw"
         id_key = "sessionId" if is_openclaw else "session_id"
         if args.action == "list":
+            await self._wait_jobs(list(self._jobs.values()))
             sessions = []
             for key, job in self._jobs.items():
-                await self._poll_job(job)
                 sessions.append(
                     {id_key: key, "command": job.command, "running": job.status is None}
                     if is_openclaw
@@ -609,14 +596,9 @@ class WorkspaceShellTools:
             await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
         else:
             await self._poll_job(job)
-        raw_tail, total_bytes = await self._read_job_output(job)
-        if args.action == "poll":
-            tail_start = max(0, total_bytes - len(raw_tail))
-            rel_cursor = max(0, job.cursor - tail_start)
-            output = raw_tail[rel_cursor:].decode("utf-8", errors="replace")
-            job.cursor = max(job.cursor, total_bytes)
-        else:
-            lines = raw_tail.decode("utf-8", errors="replace").splitlines()
+        output = await self._read_job_output(job, poll=args.action == "poll")
+        if args.action != "poll":
+            lines = output.splitlines()
             start = (
                 args.offset
                 if args.offset is not None
@@ -651,74 +633,57 @@ class WorkspaceShellTools:
         self._cwd = res.stdout.strip()
         return self._cwd
 
-    async def __call__(self, call: ToolCall) -> ToolMessage:
-        if self._is_disabled(call.name):
-            return ToolMessage(
-                tool_call_id=call.id,
-                name=call.name,
-                content=f"error: tool {call.name!r} is disabled",
-            )
+    async def _execute(self, call: ToolCall) -> str:
+        if any(
+            fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
+        ):
+            return f"error: tool {call.name!r} is disabled"
         if self.harness == "mini_swe_agent":
             if call.name != "bash":
                 raise ValueError("remote environment requires a bash command")
-            return ToolMessage(
-                tool_call_id=call.id,
-                name=call.name,
-                content=await self._exec_mini_swe_bash(
-                    json.loads(call.arguments or "{}")
-                ),
-            )
-        entry = _SHELL_OPERATIONS.get(call.name.lower())
-        if entry is None or call.name not in self.native_tools:
-            return ToolMessage(
-                tool_call_id=call.id,
-                name=call.name,
-                content=f"error: no remote implementation for tool {call.name!r}",
-            )
-        schema, operation = entry
-        try:
-            args = schema.model_validate_json(call.arguments or "{}")
-            if operation == "bash":
-                assert isinstance(args, _Shell)
-                content = await self._exec_bash(args)
-            elif operation == "edit":
-                assert isinstance(args, _Edit)
-                content = await self._exec_edit(args)
-            elif operation == "directory":
-                assert isinstance(args, _Directory)
-                content = await self._exec_directory(args)
-            elif operation in {"task_output", "task_stop"}:
-                assert isinstance(args, _Task)
-                job = self._jobs.get(args.task_id)
-                if job is None:
-                    content = f"error: task {args.task_id!r} not found"
-                else:
-                    if operation == "task_stop":
-                        await self._kill_job(job)
-                    elif args.block:
-                        await self._wait_jobs([job], args.timeout / 1000)
-                    else:
-                        await self._poll_job(job)
-                    output = await self._read_job_output(job)
-                    content = f"task_id: {args.task_id}\nstatus: {job.state}\nexit_code: {job.status}\n{output}"
-            elif operation in {"task_list", "wait"}:
-                task_id = args.task_id if isinstance(args, _Wait) else None
-                if isinstance(args, _Wait):
-                    targets = (
-                        [self._jobs[task_id]]
-                        if task_id and task_id in self._jobs
-                        else list(self._jobs.values())
-                    )
-                    await self._wait_jobs(targets, args.timeout)
-                status_map: dict[str, dict[str, Any]] = {}
-                for key, job in self._jobs.items():
-                    if task_id is None or key == task_id:
-                        await self._poll_job(job)
-                        status_map[key] = {"status": job.state, "exit_code": job.status}
-                content = json.dumps(status_map)
+            return await self._exec_mini_swe_bash(json.loads(call.arguments or "{}"))
+        name = call.name.lower()
+        schema = _SHELL_ARGS.get(name)
+        if schema is None or call.name not in self.native_tools:
+            return f"error: no remote implementation for tool {call.name!r}"
+        args = schema.model_validate_json(call.arguments or "{}")
+        if isinstance(args, _Shell):
+            return await self._exec_bash(args)
+        if isinstance(args, _Edit):
+            return await self._exec_edit(args)
+        if isinstance(args, _Directory):
+            return await self._exec_directory(args)
+        if isinstance(args, _ProcessManage):
+            return await self._exec_process_manage(args)
+        if isinstance(args, _Task):
+            job = self._jobs.get(args.task_id)
+            if job is None:
+                return f"error: task {args.task_id!r} not found"
+            if name != "taskoutput":
+                await self._kill_job(job)
+            elif args.block:
+                await self._wait_jobs([job], args.timeout / 1000)
             else:
-                assert isinstance(args, _ProcessManage)
-                content = await self._exec_process_manage(args)
-        except (ValidationError, ValueError) as error:
+                await self._poll_job(job)
+            output = await self._read_job_output(job)
+            return f"task_id: {args.task_id}\nstatus: {job.state}\nexit_code: {job.status}\n{output}"
+
+        jobs = self._jobs
+        if isinstance(args, _Wait) and args.task_id is not None:
+            jobs = {key: job for key, job in jobs.items() if key == args.task_id}
+        await self._wait_jobs(
+            list(jobs.values()), args.timeout if isinstance(args, _Wait) else 0
+        )
+        return json.dumps(
+            {
+                key: {"status": job.state, "exit_code": job.status}
+                for key, job in jobs.items()
+            }
+        )
+
+    async def __call__(self, call: ToolCall) -> ToolMessage:
+        try:
+            content = await self._execute(call)
+        except ValueError as error:
             content = f"error: invalid arguments for {call.name}: {error}"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)

@@ -18,11 +18,11 @@ Web search is disabled by default; setting `search = true` enables it and requir
 
 ## Split execution
 
-The harness runs the model loop in its own sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Antigravity run their native file, search, patch, and media tools against a mounted workspace (FUSE on Prime, a shared volume on Docker). They send shell and background-job calls to `WorkspaceShellTools` in the workspace sandbox.
+The harness runs the model loop in its own sandbox. Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, and Antigravity use a mounted workspace for native file, search, patch, and media tools. Prime uses FUSE and Docker uses a shared volume. `WorkspaceShellTools` runs shell commands and background jobs in the workspace sandbox.
 
 Bash, Stirrup, Mini-SWE-Agent, and Browser Use execute commands in the workspace over `/tool` without a filesystem mount. Bash also routes `edit` through `/tool`. Stirrup checks output files in the workspace over `/execution` and stages skills in both sandboxes. Codex uses its native exec-server in the workspace, RLM its execution worker, and Prime Agent its remote kernel over `/execution`. `null` runs a tool-less model loop.
 
-On Prime, `HarnessSessionServer` runs inside the harness VM and reaches the co-located workspace VM's `sandboxd` directly over the rollout's private LAN on port `49983` (`AsyncSandboxClient(direct_lan=True)` with pooled HTTP/2 `h2c` streams), keeping shell tools, worker streams, and FUSE operations off both the evaluator tunnel and the public sandbox gateway.
+On Prime, `HarnessSessionServer` runs in the harness VM. It connects to the workspace’s `sandboxd` on port `49983` over the private LAN. The Prime SDK pools HTTP/2 streams and can fall back to the sandbox gateway if the direct route is unavailable after a restore. Shell, worker, and FUSE traffic stays off the evaluator tunnel.
 
 For mounted workspaces, the Prime filesystem worker holds open files across renames and replacements. Without Python 3 in the workspace, the shell fallback reopens files and returns `ESTALE` if it detects a replacement. The mount uses direct I/O, so run programs that require shared `mmap` in the workspace through the shell tool.
 

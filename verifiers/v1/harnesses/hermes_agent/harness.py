@@ -1,19 +1,17 @@
 """Run Hermes Agent against interception through its native ACP server."""
 
 import json
-import shlex
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import strip_text
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -37,13 +35,13 @@ class HermesAgentHarnessConfig(HarnessConfig):
     chat completions on others."""
 
 
-class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
+class HermesAgentHarness(PrebakedACPHarness[HermesAgentHarnessConfig]):
     HARNESS_TARGET = "hermes-agent"
+    IMAGE_LABEL = "Hermes Agent"
+    READY_DIR = HERMES_DIR
+    EXECUTABLES = (f"{HERMES_DIR}/.venv/bin/python",)
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     # Hermes strips stored assistant text and pads missing reasoning with " " on
     # routes requiring reasoning replay. Recheck on version bumps:
@@ -51,19 +49,6 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
     # https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L1007
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return strip_text(message)
-
-    async def setup(self, runtime: Runtime) -> None:
-        directory = HERMES_DIR.format(version=self.config.version)
-        await require_prebaked(
-            runtime,
-            check=(
-                f"test -f {shlex.quote(f'{directory}/.ready')} && "
-                f"test -x {shlex.quote(f'{directory}/.venv/bin/python')}"
-            ),
-            label="Hermes Agent",
-            version=self.config.version,
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,

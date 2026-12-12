@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import cast
 
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.runtimes import (
@@ -40,7 +40,7 @@ class HarnessSpec:
     """Split-execution harness specification passed to `Deployment`."""
 
     image: Callable[[str], str] | None = None
-    restore: Any = None
+    restore: Snapshot | None = None
     network: RuntimeConfig | None = None
     needs_workspace_fs: bool = False
 
@@ -135,15 +135,10 @@ class _DeploymentStrategy:
         state_route: str | None = None,
         control_routes: list[str] | None = None,
     ) -> None:
-        raise NotImplementedError
+        assert deployment.harness_backend is not None
+        await deployment.harness_backend.prepare_execution(routes)
 
     async def stop_execution(self, deployment: Deployment) -> None:
-        return
-
-    async def close(self, deployment: Deployment) -> None:
-        return
-
-    async def prepare_verifier(self, deployment: Deployment) -> None:
         return
 
     @asynccontextmanager
@@ -196,7 +191,7 @@ class Deployment:
             backend,
             spec,
             self.tool_vms,
-            has_harness=self.has_harness,
+            has_harness=harness is not None,
             borrowed=self.borrowed_runtime is not None,
         )
         self.target_backends: dict[str, RuntimeBackend] = {}
@@ -204,15 +199,8 @@ class Deployment:
         """LAN hostnames of native services or tool servers on their own VMs."""
         self.harness_backend: RuntimeBackend | None = None
         self.execution_backend: RuntimeBackend | None = None
-        self._stack = AsyncExitStack()
-        self._owned: set[int] = set()
-        self._owned_backends: list[RuntimeBackend] = []
+        self.resources = AsyncExitStack()
         self._close_task: asyncio.Task[None] | None = None
-
-    @property
-    def has_harness(self) -> bool:
-        """Whether this deployment provisions a dedicated harness runtime for an agent."""
-        return self.harness is not None
 
     @property
     def destroys_workspace_on_close(self) -> bool:
@@ -224,49 +212,26 @@ class Deployment:
             and self.execution_backend.type == "prime"
         )
 
-    async def own(
-        self, backend: RuntimeBackend, *, start: bool = True
-    ) -> RuntimeBackend:
-        """Acquire a target; register cleanup before startup can partially fail."""
-        if id(backend) in self._owned:
-            raise ValueError("runtime already owned by this deployment")
-        self._owned.add(id(backend))
-        self._owned_backends.append(backend)
+    async def own(self, backend: RuntimeBackend) -> None:
+        """Register cleanup before startup can partially fail."""
         register(backend)
-        if start:
-            await backend.start()
-        return backend
-
-    async def enter(self, resource):
-        """Own a provider resource such as a network or composed service group."""
-        return await self._stack.enter_async_context(resource)
+        self.resources.push_async_callback(backend.stop)
+        await backend.start()
 
     async def start(self) -> None:
         try:
-            # Only an owned Docker workspace needs filtering support at creation.
-            # Prime applies policies dynamically; local Compose owns its networks.
-            if (
-                self.has_harness
-                and self.borrowed_runtime is None
-                and self.spec is None
-                and isinstance(self.backend, DockerBackend)
-            ):
-                self.backend.filter_workspace = True
             await self._strategy.start(self)
-            if self.execution_backend is None or (
-                self.has_harness and self.harness_backend is None
+            if self.execution_backend is None:
+                raise ValueError("deployment strategy must bind the workspace")
+            if self.harness is not None and (
+                self.harness_backend is None
+                or self.harness_backend is self.execution_backend
             ):
                 raise ValueError(
-                    "deployment strategy must bind execution and harness roles"
+                    "the harness requires its own runtime apart from the workspace"
                 )
         except BaseException:
-            try:
-                await self.close()
-            except Exception:
-                logger.warning(
-                    "Failed to tear down the deployment after a startup error",
-                    exc_info=True,
-                )
+            await self.close()
             raise
 
     def connection(self, workspace: Runtime) -> ExecutionConnection:
@@ -286,7 +251,7 @@ class Deployment:
         return self.execution_backend.bind(env=self.env)
 
     @property
-    def _harness_runtime(self) -> Runtime:
+    def harness_runtime(self) -> Runtime:
         """The trusted harness view, separate from the task workspace."""
         assert self.harness_backend is not None
         return self.harness_backend.bind(env={})
@@ -305,7 +270,7 @@ class Deployment:
     ) -> AsyncIterator[Runtime]:
         # Parent ownership is registered before acquisition, including cancellation.
         stack = AsyncExitStack()
-        self._stack.push_async_callback(stack.aclose)
+        self.resources.push_async_callback(stack.aclose)
         async with stack:
             backend = await stack.enter_async_context(
                 self._strategy.verifier(self, config, env)
@@ -313,31 +278,28 @@ class Deployment:
             yield backend.bind()
 
     async def prepare_verifier(self) -> None:
-        """Release solver resources after collection, outside verifier budgets.
+        """Release solver resources in reverse acquisition order, before grading."""
+        await run_shielded(self._release_resources())
 
-        Finish cleanup even if the caller is cancelled, then propagate cancellation.
-        """
-
-        async def _release() -> None:
-            tasks = [self._strategy.prepare_verifier(self)]
-            if self.harness_backend is not None and not self.harness_backend.stopped:
-                tasks.append(self.harness_backend.stop())
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in results:
-                if isinstance(res, Exception):
-                    logger.warning(
-                        "Failed to tear down solver runtimes before grading",
-                        exc_info=res,
-                    )
-
-        await run_shielded(_release())
+    async def _release_resources(self) -> None:
+        try:
+            await self.resources.aclose()
+        except Exception:
+            logger.warning("Failed to tear down deployment resources", exc_info=True)
 
     async def stop_execution(self) -> None:
         """Stop the harness and solver workspace while keeping service targets alive."""
-        tasks = [self._strategy.stop_execution(self)]
-        if self.harness_backend is not None and not self.harness_backend.stopped:
-            tasks.append(self.harness_backend.stop())
-        await asyncio.gather(*tasks)
+        harness = self.harness_backend
+        if harness is None or harness.stopped:
+            await self._strategy.stop_execution(self)
+        elif isinstance(harness, DockerBackend):
+            # Release the shared volume before the workspace owner removes it.
+            try:
+                await harness.stop()
+            finally:
+                await self._strategy.stop_execution(self)
+        else:
+            await asyncio.gather(harness.stop(), self._strategy.stop_execution(self))
 
     async def prepare_execution(
         self,
@@ -346,9 +308,8 @@ class Deployment:
         state_route: str | None = None,
         control_routes: list[str] | None = None,
     ) -> None:
-        """Apply each target's execution policy: the harness's keeps `routes`, the
-        workspace keeps `control_routes`, and a tool server's own VM keeps only
-        `state_route`, its state channel."""
+        """Allow the harness to reach `routes`, block `control_routes` in the
+        workspace and give tool VMs only their state channel."""
         await self._strategy.prepare_execution(
             self,
             routes,
@@ -361,108 +322,75 @@ class Deployment:
         assert self.harness_backend is not None
         await self.harness_backend.prepare_execution(routes)
 
+    @property
+    def snapshot_backends(self) -> dict[str, RuntimeBackend]:
+        """Live rollout roles, also available during cleanup after partial startup."""
+        roles = {}
+        if self.execution_backend is not None:
+            roles[WORKSPACE] = self.execution_backend
+        if self.harness_backend is not None:
+            roles[HARNESS] = self.harness_backend
+        for name in self.tool_vms:
+            if name in self.target_backends:
+                roles[tool_snapshot_key(name)] = self.target_backends[name]
+        return roles
+
     async def snapshot(
         self, on_taken: Callable[[dict[str, Snapshot]], None] | None = None
     ) -> dict[str, Snapshot]:
-        """Snapshot the workspace, harness, and any tool server VMs by role
-        (`Checkpoint.snapshots`).
+        """Name the complete live rollout checkpoint before its VMs finish pausing."""
+        roles = self.snapshot_backends
+        if WORKSPACE not in roles or HARNESS not in roles:
+            raise ValueError("a live checkpoint requires both workspace and harness")
+        workspace = roles[WORKSPACE]
+        if self.borrowed_runtime is None:
+            # The workspace leads one atomic network pause of all the owned VMs.
+            def named(parts: list[Snapshot]) -> dict[str, Snapshot]:
+                return dict(zip(roles, parts, strict=True))
 
-        `on_taken` receives the complete role->Snapshot map once the provider has
-        named every VM's snapshot, before the stop ends. Every part stays with the
-        workspace's strays until it becomes durable.
-        """
-        assert self.execution_backend is not None
-        backend = self.execution_backend
-        harness_backend = self.harness_backend
-
-        use_network = (
-            getattr(self, "borrowed_runtime", None) is None
-            and isinstance(backend, PrimeBackend)
-            and getattr(backend, "lan", None) is not None
-        ) or bool(self.tool_vms)
-
-        if not use_network:
-            if harness_backend is None:
-                snap = await backend.snapshot(
-                    (lambda s: on_taken({WORKSPACE: s}))
-                    if on_taken is not None
-                    else None
-                )
-                return {WORKSPACE: snap}
-
-            taken_parts: dict[str, Snapshot] = {}
-            notified = False
-
-            def sync_strays(ws: Snapshot, harness: Snapshot) -> dict[str, Snapshot]:
-                harness_backend.stray_snapshots[:] = [
-                    s for s in harness_backend.stray_snapshots if s.id != harness.id
-                ]
-                if all(s.id != harness.id for s in backend.stray_snapshots):
-                    backend.stray_snapshots.append(harness)
-                return {WORKSPACE: ws, HARNESS: harness}
-
-            def record(role: str, snap: Snapshot) -> None:
-                nonlocal notified
-                taken_parts[role] = snap
-                if not notified and on_taken is not None and len(taken_parts) == 2:
-                    notified = True
-                    on_taken(sync_strays(taken_parts[WORKSPACE], taken_parts[HARNESS]))
-
-            ws_done, harness_done = await asyncio.gather(
-                backend.snapshot(lambda s: record(WORKSPACE, s)),
-                harness_backend.snapshot(lambda s: record(HARNESS, s)),
+            members = cast(list[PrimeBackend], list(roles.values()))
+            parts = await members[0].snapshot_network(
+                members[1:],
+                (lambda parts: on_taken(named(parts))) if on_taken else None,
             )
-            result = sync_strays(ws_done, harness_done)
-            if not notified and on_taken is not None:
-                on_taken(result)
-            return result
+            return named(parts)
 
-        peers: dict[str, RuntimeBackend] = {}
-        if harness_backend is not None:
-            peers[HARNESS] = harness_backend
-        for name in self.tool_vms:
-            peers[tool_snapshot_key(name)] = self.target_backends[name]
-        roles = [WORKSPACE, *peers]
-        snapshots = await cast(PrimeBackend, backend).snapshot_network(
-            cast(list[PrimeBackend], list(peers.values())),
-            (lambda named: on_taken(dict(zip(roles, named))))
-            if on_taken is not None
-            else None,
+        # A borrowed workspace cannot join a new LAN. Let each VM finish its pause
+        # and resume even if the other fails. The workspace tracks both uploads.
+        snapshots: dict[str, Snapshot] = {}
+
+        async def capture(role: str, backend: RuntimeBackend) -> None:
+            def record(part: Snapshot) -> None:
+                if role in snapshots:
+                    return
+                snapshots[role] = part
+                if backend is not workspace:
+                    if part in backend.stray_snapshots:
+                        backend.stray_snapshots.remove(part)
+                    workspace.stray_snapshots.append(part)
+                if len(snapshots) == len(roles) and on_taken is not None:
+                    on_taken(snapshots)
+
+            record(await backend.snapshot(record))
+
+        results = await asyncio.gather(
+            *(capture(key, vm) for key, vm in roles.items()), return_exceptions=True
         )
-        return dict(zip(roles, snapshots))
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return snapshots
 
     def stray_snapshots(self) -> list[Snapshot]:
-        """Collect all stray snapshots across workspace, harness, and tool VMs."""
-        strays: list[Snapshot] = []
-        seen: set[str] = set()
-        candidates = (
-            self.execution_backend,
-            self.harness_backend,
-            *(self.target_backends.get(name) for name in self.tool_vms),
+        return list(
+            {
+                snap.id: snap
+                for vm in self.snapshot_backends.values()
+                for snap in vm.stray_snapshots
+            }.values()
         )
-        for backend in candidates:
-            if backend is None:
-                continue
-            for snap in backend.stray_snapshots:
-                if snap.id not in seen:
-                    seen.add(snap.id)
-                    strays.append(snap)
-        return strays
 
     async def close(self) -> None:
-        async def release():
-            try:
-                await self._strategy.close(self)
-            finally:
-                await asyncio.gather(
-                    self._stack.aclose(),
-                    *(b.stop() for b in self._owned_backends),
-                    return_exceptions=True,
-                )
-                for b in self._owned_backends:
-                    if getattr(b, "_owns_workspace_volume", False):
-                        await asyncio.to_thread(b.cleanup)
-
         if self._close_task is None:
-            self._close_task = asyncio.create_task(release())
+            self._close_task = asyncio.create_task(self._release_resources())
         await run_shielded(self._close_task)

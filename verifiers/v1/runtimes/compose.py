@@ -18,7 +18,7 @@ from typing import Any
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
-from verifiers.v1.runtimes.backends.docker import cli
+from verifiers.v1.runtimes.backends.docker import cli, image_workdir
 from verifiers.v1.runtimes.base import SERVICE_PORT
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -349,19 +349,25 @@ async def compose_services(
             if "workdir" in main:
                 main["working_dir"] = main.pop("workdir")
             overlay: dict[str, Any] = {"services": {spec.workspace: main}}
-            shared_vol_mounted = False
             if workspace_volume:
-                ws_workdir = (
-                    config.workdir
-                    or services[spec.workspace].get("working_dir")
-                    or "/app"
-                )
-                if ws_workdir != "/":
-                    main.setdefault("volumes", []).append(
-                        f"{workspace_volume}:{ws_workdir}"
+                service = services[spec.workspace]
+                workdir = config.workdir or service.get("working_dir")
+                if not workdir:
+                    image = main.get("image") or service.get("image")
+                    if "build" in service and not spec.image_override:
+                        await compose("build", spec.workspace)
+                        image = image or f"{project.config['name']}-{spec.workspace}"
+                    workdir = await image_workdir(image)
+                if workdir == "/" or any(
+                    m["target"] == workdir for m in service.get("volumes", [])
+                ):
+                    raise SandboxError(
+                        "Compose workspace volume requires a non-root workdir without another mount"
                     )
-                    overlay["volumes"] = {workspace_volume: {}}
-                    shared_vol_mounted = True
+                main.update(
+                    working_dir=workdir, volumes=[f"{workspace_volume}:{workdir}"]
+                )
+                overlay["volumes"] = {workspace_volume: {"name": workspace_volume}}
             # Port publication belongs to the service that owns main's network.
             publish = overlay["services"].setdefault(owner, {})
             if config.cpu is not None:
@@ -406,18 +412,7 @@ async def compose_services(
                 raise SandboxError(
                     f"Compose requires workspace service {spec.workspace!r}"
                 )
-            if shared_vol_mounted and workspace_volume:
-                actual_vol = await cli(
-                    "docker",
-                    "inspect",
-                    "--format",
-                    "{{range .Mounts}}{{if eq .Destination "
-                    + json.dumps(backends[spec.workspace].config.workdir)
-                    + "}}{{.Name}}{{end}}{{end}}",
-                    backends[spec.workspace]._container or "",
-                )
-                vol_name = actual_vol.stdout.strip() or workspace_volume
-                backends[spec.workspace]._workspace_volume = vol_name
+            backends[spec.workspace]._workspace_volume = workspace_volume
         yield (
             backends,
             partial(compose, "stop", spec.workspace, timeout=60),

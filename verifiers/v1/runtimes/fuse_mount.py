@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.runtime import Runtime
 
 _DEFAULT_CACHE_TTL = 15.0
@@ -272,7 +273,7 @@ class WorkspaceFSClient:
         runtime: Runtime,
         root: str,
         *,
-        bridge: Any = None,
+        bridge: ExecutionConnection | None = None,
         op_timeout: float = _FUSE_OP_TIMEOUT,
     ) -> None:
         self.runtime = runtime
@@ -338,6 +339,8 @@ class WorkspaceFSClient:
         return res.stdout
 
     async def _read_range(self, file: _ShellFile, offset: int, size: int) -> bytes:
+        from verifiers.v1.runtimes.base import _drain
+
         if size <= 0:
             return b""
         script = file.pin(write=False) + (
@@ -346,25 +349,18 @@ class WorkspaceFSClient:
             f"tail -c +{offset + 1} -- /proc/self/fd/3 | head -c {size}"
         )
         proc = await self.runtime.exec(["sh", "-c", script], {})
-        chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
         try:
-
-            async def _drain(stream: Any, target: list[bytes]) -> None:
-                async for part in stream:
-                    target.append(part)
-
-            _, _, rc = await asyncio.gather(
-                _drain(proc.stdout, chunks),
-                _drain(proc.stderr, stderr_chunks),
-                proc.wait(),
+            data, stderr, rc = await asyncio.gather(
+                _drain(proc.stdout), _drain(proc.stderr), proc.wait()
             )
             if rc == errno.ESTALE:
                 raise OSError(errno.ESTALE, file.path)
-            if rc != 0:
-                err = b"".join(stderr_chunks).decode(errors="replace")
-                raise OSError(errno.EIO, err or f"read_range failed ({rc})")
-            return b"".join(chunks)
+            if rc:
+                raise OSError(
+                    errno.EIO,
+                    stderr.decode(errors="replace") or f"read_range failed ({rc})",
+                )
+            return data
         finally:
             with contextlib.suppress(Exception):
                 await proc.abandon()
@@ -396,70 +392,56 @@ class WorkspaceFSClient:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
-    def _start_reader(self) -> bool:
+    async def _ensure_worker(self) -> bool:
+        if self._worker_state == "disabled" or self.bridge is None:
+            return False
+        if self._worker_state == "unprobed":
+            async with self._worker_init_lock:
+                if self._worker_state == "unprobed":
+                    await self._open_worker(self.bridge)
+            if self._worker_state == "disabled":
+                return False
         if self._reader_task is None or self._reader_task.done():
             self._reader_task = asyncio.create_task(self._pump_worker_stdout())
         return True
 
-    async def _ensure_worker(self) -> bool:
-        if self._worker_state == "disabled" or self.bridge is None:
-            return False
-        if self._worker_state == "ready":
-            return self._start_reader()
-        async with self._worker_init_lock:
-            if self._worker_state == "ready":
-                return self._start_reader()
-            if self._worker_state == "disabled":
-                return False
-            probe = await self.runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    (
-                        "for p in python3 /usr/bin/python3 /usr/local/bin/python3; do "
-                        'if command -v "$p" >/dev/null 2>&1; then command -v "$p"; exit 0; fi; '
-                        "done; exit 1"
-                    ),
-                ],
+    async def _open_worker(self, bridge: ExecutionConnection) -> None:
+        probe = await self.runtime.run(
+            [
+                "sh",
+                "-c",
+                "command -v python3 || command -v /usr/bin/python3 || command -v /usr/local/bin/python3",
+            ],
+            {},
+        )
+        if probe.exit_code or not probe.stdout.strip():
+            self._worker_state = "disabled"
+            return
+        py = probe.stdout.strip().splitlines()[0]
+        if _FS_WORKER_NAME not in bridge.commands:
+            bridge.register(
+                _FS_WORKER_NAME,
+                [py, "-I", "-u", "-c", _FS_WORKER_SCRIPT, self.root],
                 {},
             )
-            py = (
-                probe.stdout.strip().splitlines()[0]
-                if probe.exit_code == 0 and probe.stdout.strip()
-                else ""
-            )
-            if not py:
-                self._worker_state = "disabled"
-                return False
-            if _FS_WORKER_NAME not in self.bridge.commands:
-                self.bridge.register(
-                    _FS_WORKER_NAME,
-                    [py, "-I", "-u", "-c", _FS_WORKER_SCRIPT, self.root],
-                    {},
-                )
-            try:
-                await self.bridge.handle(
-                    {
-                        "request_id": f"fs-open-{uuid.uuid4().hex}",
-                        "operation": "open",
-                        "process_id": _FS_WORKER_PID,
-                        "worker": _FS_WORKER_NAME,
-                    },
-                    retain_receipt=False,
-                )
-            except Exception:  # noqa: BLE001
-                self._worker_state = "disabled"
-                return False
+        try:
+            await asyncio.shield(bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME))
+        except Exception:  # noqa: BLE001 - minimal images use the POSIX fallback
+            self._worker_state = "disabled"
+        else:
             self._worker_state = "ready"
-            return self._start_reader()
 
     async def _pump_worker_stdout(self) -> None:
         buf = bytearray()
         try:
-            while self.bridge is not None and not getattr(self.bridge, "closed", False):
+            assert self.bridge is not None
+            while not self.bridge.closed:
                 try:
                     async for seq, chunk in self.bridge.iter_stream(
-                        _FS_WORKER_PID, "stdout", after_seq=self._stream_seq
+                        _FS_WORKER_PID,
+                        "stdout",
+                        after_seq=self._stream_seq,
+                        replay=False,
                     ):
                         self._stream_seq = seq
                         buf.extend(chunk)
@@ -500,15 +482,7 @@ class WorkspaceFSClient:
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
         try:
-            await self.bridge.handle(
-                {
-                    "request_id": f"fs-req-{req_id}",
-                    "operation": "write",
-                    "process_id": _FS_WORKER_PID,
-                    "data": _b64e(line),
-                },
-                retain_receipt=False,
-            )
+            await asyncio.shield(self.bridge.write_worker(_FS_WORKER_PID, line, req_id))
             resp = await fut
         finally:
             self._pending.pop(req_id, None)
@@ -894,49 +868,31 @@ def _make_fuse_ops(
                 self._circuit_open_until = 0.0
             return res
 
-        def _lookup_cached_stat(
-            self, rel: str, parent: str, now: float
-        ) -> dict[str, int] | None:
-            with self._cache_lock:
-                cached = self._stat_cache.get(rel)
-                dir_cached = self._dir_cache.get(parent) if rel else None
-            if cached is not None and cached.expires_at > now:
-                return cached.value
-            if dir_cached is not None and dir_cached.expires_at > now:
-                leaf = posixpath.basename(rel)
-                for item in dir_cached.value:
-                    if item["name"] == leaf:
-                        st = _to_fuse_stat(item["st"])
-                        with self._cache_lock:
-                            _lru_put(
-                                self._stat_cache,
-                                rel,
-                                _CacheEntry(st, dir_cached.expires_at),
-                                _MAX_STAT_CACHE_ENTRIES,
-                            )
-                        return st
-            # A background workspace job can create files between tool calls.
-            # A cached directory listing is never authoritative for absence.
-            return None
-
         def _cached_stat(self, path: str) -> dict[str, int]:
             self._check_invalidation()
             rel = path.lstrip("/")
+            parent, _, name = rel.rpartition("/")
             now = time.monotonic()
-            parent = posixpath.dirname(rel) if rel else ""
-            if (hit := self._lookup_cached_stat(rel, parent, now)) is not None:
-                return hit
-            if rel and "/" not in rel:
+            with self._cache_lock:
+                listing = self._dir_cache.get(parent)
+                cached = self._stat_cache.get(rel)
+                epoch = self._cache_epoch
+            if listing and listing.expires_at > now:
+                if name in listing.value:
+                    return listing.value[name]
+            elif not parent:
+                # Fetch the root listing once for subsequent sibling lookups.
                 try:
-                    self._cached_readdir("")
+                    entries = self._cached_readdir("")
                 except FuseOSError as exc:
                     if exc.errno in (errno.ETIMEDOUT, errno.EIO):
                         raise
                 else:
-                    if (hit := self._lookup_cached_stat(rel, "", now)) is not None:
-                        return hit
-            with self._cache_lock:
-                epoch = self._cache_epoch
+                    if name in entries:
+                        return entries[name]
+            if cached and cached.expires_at > now:
+                return cached.value
+            # Background jobs create files between tool calls. Never cache an absence.
             st = _to_fuse_stat(self._rpc("stat", rel)["st"])
             self._check_invalidation()
             with self._cache_lock:
@@ -949,34 +905,30 @@ def _make_fuse_ops(
                     )
             return st
 
-        def _cached_readdir(self, path: str) -> list[dict[str, Any]]:
+        def _cached_readdir(self, path: str) -> dict[str, dict[str, int]]:
             self._check_invalidation()
             rel = path.lstrip("/")
             now = time.monotonic()
             with self._cache_lock:
                 cached = self._dir_cache.get(rel)
                 epoch = self._cache_epoch
-            if cached is not None and cached.expires_at > now:
+            if cached and cached.expires_at > now:
                 return cached.value
-            entries = self._rpc("readdir", rel)["entries"]
-            exp = now + self.cache_ttl
+            # Index once, in directory order. Avoid duplicating every child in
+            # the individual stat cache or scanning the listing on a negative hit.
+            entries = {
+                item["name"]: _to_fuse_stat(item["st"])
+                for item in self._rpc("readdir", rel)["entries"]
+            }
             self._check_invalidation()
             with self._cache_lock:
                 if self._cache_epoch == epoch:
                     _lru_put(
                         self._dir_cache,
                         rel,
-                        _CacheEntry(entries, exp),
+                        _CacheEntry(entries, now + self.cache_ttl),
                         _MAX_DIR_CACHE_ENTRIES,
                     )
-                    for item in entries:
-                        child = f"{rel}/{item['name']}" if rel else item["name"]
-                        _lru_put(
-                            self._stat_cache,
-                            child,
-                            _CacheEntry(_to_fuse_stat(item["st"]), exp),
-                            _MAX_STAT_CACHE_ENTRIES,
-                        )
             return entries
 
         def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
@@ -992,7 +944,7 @@ def _make_fuse_ops(
             return 0
 
         def readdir(self, path: str, fh: int) -> list[str]:
-            return [".", "..", *(item["name"] for item in self._cached_readdir(path))]
+            return [".", "..", *self._cached_readdir(path)]
 
         def open(self, path: str, fi: Any) -> int:
             fi.fh = self._rpc("open", path, flags=fi.flags, mode=0o666)["fh"]

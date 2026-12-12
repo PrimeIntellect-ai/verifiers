@@ -6,12 +6,12 @@ import shlex
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
+from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -20,6 +20,7 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message, ToolCall
 
 ANTIGRAVITY_DIR = "/var/tmp/vf-antigravity"
+ANTIGRAVITY_BIN = f"{ANTIGRAVITY_DIR}/{{version}}/bin/agy"
 ANTIGRAVITY_RELEASE = "1.5.23-4790387785728000"
 # Gateway model IDs matching Antigravity's built-in Gemini family receive a 1M-token
 # context window and 65536 max output tokens; unrecognized IDs fall back to a small
@@ -52,13 +53,13 @@ class AntigravityHarnessConfig(HarnessConfig):
     search or rollouts that should not make auxiliary search model calls)."""
 
 
-class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
+class AntigravityHarness(PrebakedACPHarness[AntigravityHarnessConfig]):
     HARNESS_TARGET = "antigravity"
+    IMAGE_LABEL = "Antigravity CLI"
+    READY_DIR = f"{ANTIGRAVITY_DIR}/{{version}}"
+    EXECUTABLES = (ANTIGRAVITY_BIN,)
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         message = drop_blank_text(message)
@@ -88,13 +89,6 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
             raise InterceptionError(result.reply.strip())
 
     async def setup(self, runtime: Runtime) -> None:
-        ready = f"{ANTIGRAVITY_DIR}/{self.config.version}/.ready"
-        await require_prebaked(
-            runtime,
-            check=f"[ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(self._bin())} ]",
-            label="Antigravity CLI",
-            version=self.config.version,
-        )
         await runtime.prepare_uv_script(
             GATE_HOOK,
             {**self.config.resolved_env, "UV_FROZEN": "false"},
@@ -226,7 +220,7 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
         )
 
     def _bin(self) -> str:
-        return f"{ANTIGRAVITY_DIR}/{self.config.version}/bin/agy"
+        return ANTIGRAVITY_BIN.format(version=self.config.version)
 
     @staticmethod
     def state_dir(trace: Trace) -> str:

@@ -5,6 +5,7 @@ agent, the agent's SDK retries the same request (`x-stainless-retry-count`). The
 must get the committed reply back, however late it comes: a second inference would commit
 a second turn under the same parent, and the lost reply would end its own branch."""
 
+import asyncio
 from typing import Self
 
 import aiohttp
@@ -15,7 +16,12 @@ import verifiers.v1 as vf
 import verifiers.v1.interception.server as server_module
 from verifiers.v1.clients import EvalClientConfig
 from verifiers.v1.interception import InterceptionServer
+from verifiers.v1.interception.harness_session import (
+    GatewayClient,
+    HarnessSessionServer,
+)
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
+from verifiers.v1.types import Response
 
 
 class ScriptedModel:
@@ -84,20 +90,104 @@ def expired(monkeypatch):
     monkeypatch.setattr(server_module, "IDEMPOTENCY_CACHE_TTL_SECONDS", 0)
 
 
+def _session(url: str) -> RolloutSession:
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    ctx = ModelContext(model="scripted", client=EvalClientConfig(base_url=url))
+    return RolloutSession(ModelRoute(ctx), trace)
+
+
+@pytest.fixture
+async def gateway(tmp_path):
+    async with (
+        ScriptedModel() as model,
+        InterceptionServer() as host,
+        aiohttp.ClientSession() as http,
+    ):
+        evaluator, harness = _session(model.url), _session("http://127.0.0.1:9/v1")
+        secret, state = host.register(evaluator)
+        sock = str(tmp_path / "control.sock")
+        server = HarnessSessionServer(
+            harness,
+            box_secret="box",
+            gateway=GatewayClient(host.base_url, secret),
+            control_socket_path=sock,
+        )
+        url = await server.start()
+
+        async def send(messages, **headers):
+            return await http.post(
+                f"{url}/v1/chat/completions",
+                json={"model": "scripted", "messages": messages},
+                headers={"Authorization": "Bearer box", **headers},
+            )
+
+        try:
+            async with aiohttp.ClientSession(
+                connector=aiohttp.UnixConnector(path=sock)
+            ) as ctrl:
+                yield evaluator, harness, send, ctrl
+        finally:
+            evaluator.resume()
+            harness.resume()
+            await server.stop()
+            host.unregister(secret, state)
+
+
+async def test_split_session_distinguishes_repeated_prompts_from_retries(gateway):
+    evaluator, harness, send, _ = gateway
+    prompt = _messages(0)
+    first = await send(prompt)
+    second = await send(prompt)
+    assert await first.json() != await second.json()
+    retry = await send(prompt, **{"x-stainless-retry-count": "1"})
+    assert await retry.json() == await second.json()
+    keyed = {"Idempotency-Key": "next"}
+    a, b = await asyncio.gather(
+        send(_messages(1), **keyed), send(_messages(1), **keyed)
+    )
+    assert await a.json() == await b.json()
+    assert (await send(prompt, **keyed)).status == 400
+    assert len(evaluator.trace.calls) == len(harness.trace.calls) == 3
+
+
+async def test_split_stop_can_quiesce_while_the_gateway_is_held(gateway):
+    evaluator, harness, send, ctrl = gateway
+    waiting = asyncio.Event()
+
+    def rewrite(response: Response):
+        response.message.content = "rewritten"
+        return response
+
+    def stop(response: Response):
+        evaluator.hold()
+        waiting.set()
+        return True
+
+    harness.response_interceptors.append(rewrite)
+    assert (await send(_messages(0))).status == 200
+    harness.response_stops.append(stop)
+    messages = _messages(1)
+    messages[1]["content"] = "rewritten"
+    async with asyncio.timeout(5):
+        pending = asyncio.create_task(send(messages))
+        await waiting.wait()
+        paused = await ctrl.post("http://localhost/quiesce")
+        assert (await paused.json())["settled"] and not pending.done()
+        assert len(evaluator.trace.nodes) == len(harness.trace.nodes) == 4
+        assert evaluator.trace.num_branches == 1
+        evaluator.resume()
+        await ctrl.post("http://localhost/resume")
+        assert (await pending).status == 400
+        assert evaluator.trace.stop_condition == "stop"
+
+
 async def _rollout(retry_turn_2: bool, *, continue_after: bool):
     async with ScriptedModel() as model, InterceptionServer() as server:
-        trace = vf.Trace(
-            agent=vf.AgentInfo(config=vf.AgentConfig()),
-            task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
-        )
-        session = RolloutSession(
-            ModelRoute(
-                ModelContext(
-                    model="scripted", client=EvalClientConfig(base_url=model.url)
-                )
-            ),
-            trace,
-        )
+        session = _session(model.url)
+        trace = session.trace
         model_secret, state_secret = server.register(session)
         url = f"{server.base_url}/v1/chat/completions"
 

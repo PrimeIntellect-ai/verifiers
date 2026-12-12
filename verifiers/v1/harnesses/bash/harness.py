@@ -1,18 +1,14 @@
 from typing import Literal
 
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
+    ChatHarness,
     CompactionConfig,
     compaction_args,
-    launch_chat_program,
 )
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 
 # Frames the model as a coding agent and names its tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when enabled.
@@ -35,12 +31,8 @@ class BashHarnessConfig(HarnessConfig):
     for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
 
 
-class BashHarness(Harness[BashHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_RESUME = True
+class BashHarness(ChatHarness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     async def remote_tools(
         self, runtime: Runtime, data: TaskData
@@ -52,54 +44,8 @@ class BashHarness(Harness[BashHarnessConfig]):
             tools.native_tools |= {"edit"}
         return tools
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
-
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
-        fragments = [BASH_SYSTEM_PROMPT]
+    def _chat_options(self) -> tuple[str | None, list[str]]:
+        args = ["--bash", *compaction_args(self.config.compaction)]
         if self.config.edit:
-            fragments.append(EDIT_SYSTEM_PROMPT)
-        harness_prompt = " ".join(fragments)
-        system_prompt = "\n\n".join(p for p in (harness_prompt, system_prompt) if p)
-        # Default resume replays the transcript. If there was no task system
-        # prompt, that transcript already contains this harness prompt.
-        if (
-            data.system_prompt is None
-            and prompt is not None
-            and not isinstance(prompt, str)
-            and any(
-                message.role == "system" and message.content == harness_prompt
-                for message in prompt
-            )
-        ):
-            system_prompt = None
-        args = [
-            "--bash",
-            f"--tool-interception-url={env.gate_url}",
-            *compaction_args(self.config.compaction),
-        ]
-        if self.config.edit:
-            args.append("--edit")
-        return await launch_chat_program(
-            CHAT_PROGRAM_SOURCE,
-            self.config,
-            ctx,
-            trace,
-            env.harness,
-            endpoint,
-            secret,
-            env.mcp,
-            system_prompt,
-            prompt,
-            extra_args=args,
-            activate=False,
-        )
+            return f"{BASH_SYSTEM_PROMPT} {EDIT_SYSTEM_PROMPT}", [*args, "--edit"]
+        return BASH_SYSTEM_PROMPT, args

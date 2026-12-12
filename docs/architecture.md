@@ -15,7 +15,7 @@ A model in its harness solving a task produces a **rollout**. Each rollout has a
 
 The `subprocess` and `docker` runtimes are for quick local testing without billing, and support fewer features. `subprocess` refuses tasks that need an image, a network policy, or Compose services. Docker runs Compose services only for trusted tasks, with unrestricted networking. On Linux, an unrestricted Docker container shares the host network. On other platforms, Docker containers reach host services through `host.docker.internal`. A Docker container with a network policy runs on the bridge network, and its traffic goes through a verifiers proxy that enforces the policy.
 
-Every rollout runs the harness in its own dedicated sandbox, separated from the task workspace sandbox. Rather than calling the model provider directly, the harness sends model traffic and tool calls through verifiers' **interception server** over a local connection or [Prime Tunnel](https://docs.primeintellect.ai/sandboxes/tunnel), and the evaluator host executes approved tools or proxies registered workers in the workspace sandbox.
+Docker and Prime run the harness and the task workspace in separate sandboxes. The harness sends model requests through the **interception server**. Docker uses the evaluator’s authenticated relay for workspace tools. On Prime, the harness VM handles workspace tools locally and sends model turns to the evaluator through [Prime Tunnel](https://docs.primeintellect.ai/sandboxes/tunnel).
 
 The interception server receives these requests and forwards them to the upstream provider using the API surface that the harness expects, such as OpenAI Responses for Codex or Anthropic Messages for Claude Code.
 
@@ -27,7 +27,7 @@ Routing traffic through the interception server enables several things beyond fo
 
 ## Harness session server
 
-A Prime tunnel can drop for a while (its client reconnects) or for good (the tunnel service drops its registration). On Prime, the harness VM runs `HarnessSessionServer` on `127.0.0.1`, which handles tool gating, workspace execution (directly against the co-located workspace VM's `sandboxd` over the rollout's private LAN on port `49983`), and FUSE mounts locally inside the harness VM while sending model turns (`POST /gateway/turn`) across the tunnel to the host `InterceptionServer`:
+On Prime, `HarnessSessionServer` listens on the harness VM’s loopback interface. It gates tools, manages any FUSE mount, and connects to the workspace using credentials scoped to that VM. Model turns cross the tunnel via `POST /gateway/turn`. The evaluator handles a dropped tunnel as follows.
 
 - While the tunnel cannot be reached, `HarnessSessionServer` retries the model call for up to 5 minutes, so the harness does not see a tunnel that reconnects.
 - When a tunnel is lost for good, its interception server opens a new tunnel and reconfigures each session server with the new URL. A model call that was in flight retries with the same idempotency key; the host joins it to the call it already serves, so the trace gets no second turn.

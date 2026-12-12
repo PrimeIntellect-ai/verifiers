@@ -1,17 +1,15 @@
 """Run Kimi Code's native ACP server against interception."""
 
-import shlex
 from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import require_prebaked
+from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -33,13 +31,13 @@ class KimiCodeHarnessConfig(HarnessConfig):
     ] = "chat_completions"
 
 
-class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
+class KimiCodeHarness(PrebakedACPHarness[KimiCodeHarnessConfig]):
     HARNESS_TARGET = "kimi-code"
+    IMAGE_LABEL = "Kimi Code"
+    EXECUTABLES = (KIMI_BIN,)
+    VERSION_FILE = f"{KIMI_DIR}/.version"
     NEEDS_WORKSPACE_FS = True
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
 
     # Kimi Code drops whitespace-only assistant text when it stores a step, so every
     # transport replays it without. Recheck on version bumps:
@@ -47,19 +45,6 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
     # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.6.3/packages/agent-core-v2/src/human/llm/message.ts#L162-L169
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
-
-    async def setup(self, runtime: Runtime) -> None:
-        await require_prebaked(
-            runtime,
-            check=(
-                f"[ -x {shlex.quote(KIMI_BIN)} ] && "
-                f'[ "$(cat {shlex.quote(f"{KIMI_DIR}/.version")} 2>/dev/null)" = '
-                f"{shlex.quote(self.config.version)} ]"
-            ),
-            label="Kimi Code",
-            version=self.config.version,
-        )
-        await super().setup(runtime)
 
     async def prepare_acp(
         self,
