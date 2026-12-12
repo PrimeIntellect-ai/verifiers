@@ -118,6 +118,12 @@ def test_unmatched_entries_warn(caplog) -> None:
     assert "typo" in caplog.text and "42" in caplog.text
 
 
+def test_selection_tracks_overlapping_positions_and_slices(caplog) -> None:
+    selected = finite().include(idx=[2, "1:4", 2, "2:5:2", "1:4", 42, "20:23"])
+    assert idxs(selected) == [1, 2, 3, 4]
+    assert "{'idx': [42, '20:23']}" in caplog.text
+
+
 def test_shuffle_is_seeded_and_reproducible() -> None:
     assert idxs(finite().shuffle()) == shuffled(range(10)) != list(range(10))
     assert idxs(finite().shuffle(seed=7)) == shuffled(range(10), 7)

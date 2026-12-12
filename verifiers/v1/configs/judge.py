@@ -1,6 +1,7 @@
 """The judge plugin's config: an endpoint plus prompt/scoring knobs, and the
 `judges` entries plugged into a task config."""
 
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -54,8 +55,8 @@ def check_judges(entries: Sequence[JudgeConfig]) -> None:
                 "each `judges` entry needs an `id` (a judge plugin: `reference`, "
                 "`rubric`, `decision`, or an installed package)"
             )
-    keys = [judge_key(entry) for entry in entries]
-    if duplicates := {key for key in keys if keys.count(key) > 1}:
+    keys = Counter(map(judge_key, entries))
+    if duplicates := [key for key, count in keys.items() if count > 1]:
         raise ValueError(
             f"`judges` entries share a reward key {sorted(duplicates)}; set a "
             "distinct `name` on each to keep both verdicts"

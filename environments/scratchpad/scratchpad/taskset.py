@@ -39,8 +39,7 @@ class ScratchpadTask(vf.Task[ScratchpadTaskData, ScratchpadState]):
 
     @vf.reward(weight=1.0)
     async def isolated(self, trace: vf.Trace) -> float:
-        answer = trace.last_reply
-        return float(self.data.word in (answer or ""))
+        return float(self.data.word in trace.last_reply)
 
 
 class ScratchpadConfig(vf.TasksetConfig):
