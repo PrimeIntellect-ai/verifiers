@@ -52,7 +52,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
@@ -132,6 +132,24 @@ class _BatchClient:
     owner: Judge[Any, Any] | None
     settings: tuple | None = None
     client: AsyncOpenAI | None = None
+    active: int = 0
+
+    @asynccontextmanager
+    async def borrow(self) -> AsyncIterator[AsyncOpenAI]:
+        assert self.client is not None
+        self.active += 1
+        try:
+            yield self.client
+        finally:
+            self.active -= 1
+            await self.close_if_idle()
+
+    async def close_if_idle(self) -> None:
+        # A custom grade_batch may have a completion still waiting for a
+        # response when the score exits. Let the last such call close it.
+        if self.owner is None and not self.active and self.client is not None:
+            client, self.client = self.client, None
+            await run_shielded(client.close())
 
 
 _batch: ContextVar[_BatchClient | None] = ContextVar("judge_batch", default=None)
@@ -194,9 +212,7 @@ class Judge(Generic[ParsedT, ConfigT]):
             # A custom hook can spawn a task that inherits this context and
             # outlives the score. It must acquire a new client after exit.
             batch.owner = batch.settings = None
-            if batch.client is not None:
-                client, batch.client = batch.client, None
-                await run_shielded(client.close())
+            await batch.close_if_idle()
 
     def _completion_client(self) -> AbstractAsyncContextManager[AsyncOpenAI]:
         batch = _batch.get()
@@ -216,7 +232,7 @@ class Judge(Generic[ParsedT, ConfigT]):
             batch.settings = settings
         if batch.settings != settings:
             return build_async_openai(self.config)
-        return nullcontext(batch.client)
+        return batch.borrow()
 
     async def complete(
         self,
