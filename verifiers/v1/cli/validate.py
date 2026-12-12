@@ -104,6 +104,7 @@ def _is_final(row: ResultRow, mode: str) -> bool:
     noop = row.get("noop") if mode == "all" else row
     return (
         row.get("mode") == mode
+        and isinstance(reason, str)
         and reason in FINAL_VALUES
         and row.get("valid") is FINAL_VALUES[reason]
         and (
@@ -134,8 +135,8 @@ def load_results(
                 if (
                     isinstance(key, str)
                     and key in remaining
-                    and _is_final(row, mode)
                     and len(good[key]) < remaining[key]
+                    and _is_final(row, mode)
                 ):
                     good[key].append(row)
 
