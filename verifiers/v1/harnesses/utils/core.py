@@ -8,8 +8,10 @@ import logging
 import os
 import select
 import selectors
+import stat
 import struct
 import subprocess
+import tempfile
 import termios
 import threading
 import time
@@ -336,6 +338,32 @@ def run_bash(command: str) -> str:
         return f"error: {e}"
 
 
+def _replace_file(path: Path, original: os.stat_result, content: bytes) -> None:
+    """Keep the old file in place until its complete replacement has closed."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+            temporary = staged.name
+            if staged.write(content) != len(content):
+                raise OSError("incomplete edit")
+            staged.flush()
+            os.fchown(staged.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(staged.fileno(), stat.S_IMODE(original.st_mode))
+            os.fsync(staged.fileno())
+        current = path.stat()
+        if (
+            not os.path.samestat(current, original)
+            or current.st_ctime_ns != original.st_ctime_ns
+        ):
+            raise OSError("file changed during edit")
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            with suppress(OSError):
+                os.unlink(temporary)
+        raise
+
+
 def run_edit(path: str, old_str: str, new_str: str) -> str:
     if not isinstance(path, str) or not path:
         return "error: 'path' is required"
@@ -345,22 +373,27 @@ def run_edit(path: str, old_str: str, new_str: str) -> str:
         # '' matches everywhere (''.count('') == 1 on an empty file), so it would insert
         # rather than replace — reject it to keep the "exactly once" contract honest.
         return "error: 'old_str' must be a non-empty string"
-    filepath = Path(path)
-    if not filepath.is_absolute():
-        filepath = Path.cwd() / filepath
-    if not filepath.exists():
-        return f"error: {path} not found"
-    # Reading/writing can fail on a directory, permissions, or non-text content; return the
-    # error as a tool result instead of letting it abort the chat loop.
     try:
-        content = filepath.read_text()
+        # Replace a symlink's target, leaving the link itself intact. Replacing
+        # just one name of a multiply linked file would silently split its aliases.
+        filepath = Path(path).resolve(strict=True)
+        if not filepath.is_file():
+            return f"error: {path} is not a regular file"
+        with filepath.open("r+", encoding="utf-8", newline="") as source:
+            original = os.fstat(source.fileno())
+            if original.st_nlink != 1:
+                return f"error: cannot atomically edit hard-linked file {path}"
+            content = source.read()
+    except FileNotFoundError:
+        return f"error: {path} not found"
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
         return f"error: could not read {path}: {e}"
     count = content.count(old_str)
     if count != 1:
         return f"error: old_str must appear exactly once in {path} (found {count})"
     try:
-        filepath.write_text(content.replace(old_str, new_str, 1))
+        replacement = content.replace(old_str, new_str, 1).encode("utf-8")
+        _replace_file(filepath, original, replacement)
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
         return f"error: could not write {path}: {e}"
     return f"Edited {path}"
