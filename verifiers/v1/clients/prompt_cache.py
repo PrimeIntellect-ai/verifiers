@@ -33,11 +33,9 @@ def _has_marker(value: Any) -> bool:
 
 
 def _content_has_marker(content: Any) -> bool:
-    if isinstance(content, Mapping):
-        return _has_marker(content)
-    if not isinstance(content, list):
-        return False
-    return any(isinstance(block, Mapping) and _has_marker(block) for block in content)
+    if isinstance(content, list):
+        return any(map(_has_marker, content))
+    return _has_marker(content)
 
 
 def _has_caller_marker(body: Mapping[str, Any]) -> bool:
@@ -79,7 +77,7 @@ def _has_caller_marker(body: Mapping[str, Any]) -> bool:
 def resolve_cache_retention(
     cache_retention: CacheRetention | None,
 ) -> CacheRetention:
-    """Explicit setting wins, then ``PI_CACHE_RETENTION=long``, then short."""
+    """Use the explicit setting, then PI_CACHE_RETENTION, defaulting to short."""
     if cache_retention is not None:
         return cache_retention
     env = os.environ.get("PI_CACHE_RETENTION", "").strip().casefold()
@@ -173,16 +171,14 @@ def _mark_last_block(
     return None
 
 
-def _leading_instruction_indices(messages: list[Any]) -> list[int]:
-    indices: list[int] = []
+def _leading_instruction_indices(messages: list[Any]) -> range:
     for index, message in enumerate(messages):
-        if not isinstance(message, dict):
-            break
-        role = message.get("role")
-        if not isinstance(role, str) or role not in {"system", "developer"}:
-            break
-        indices.append(index)
-    return indices
+        if not isinstance(message, dict) or message.get("role") not in (
+            "system",
+            "developer",
+        ):
+            return range(index)
+    return range(len(messages))
 
 
 def _has_chat_history(messages: list[Any]) -> bool:
@@ -195,15 +191,11 @@ def _has_chat_history(messages: list[Any]) -> bool:
             continue
         if role == "user":
             user_turns += 1
+            if user_turns > 1:
+                return True
         elif role in {"assistant", "tool"}:
             return True
-    return user_turns > 1
-
-
-def _has_messages_history(messages: list[Any]) -> bool:
-    if len([message for message in messages if isinstance(message, dict)]) <= 1:
-        return False
-    return isinstance(messages[-1], dict) and messages[-1].get("role") == "user"
+    return False
 
 
 def _mark_chat(body: dict[str, Any], marker: dict[str, str]) -> bool:
@@ -212,69 +204,52 @@ def _mark_chat(body: dict[str, Any], marker: dict[str, str]) -> bool:
     if not isinstance(messages, list) or not messages:
         return applied
 
-    updated_messages = list(messages)
-    messages_changed = False
+    updated_messages = None
     for index in reversed(_leading_instruction_indices(messages)):
         marked = _mark_last_block(messages[index], marker)
         if marked is not None:
+            updated_messages = messages.copy()
             updated_messages[index] = marked
-            messages_changed = True
-            applied = True
             break
 
-    last_message = messages[-1] if messages else None
-    last_role = last_message.get("role") if isinstance(last_message, dict) else None
+    last_message = messages[-1]
     if (
-        _has_chat_history(messages)
-        and isinstance(last_message, dict)
-        and isinstance(last_role, str)
-        and last_role in {"user", "tool"}
+        isinstance(last_message, dict)
+        and last_message.get("role") in ("user", "tool")
+        and _has_chat_history(messages)
     ):
         marked = _mark_last_block(last_message, marker)
         if marked is not None:
+            if updated_messages is None:
+                updated_messages = messages.copy()
             updated_messages[-1] = marked
-            messages_changed = True
-            applied = True
 
-    if messages_changed:
+    if updated_messages is not None:
         body["messages"] = updated_messages
+        return True
     return applied
 
 
 def _mark_anthropic_messages(body: dict[str, Any], marker: dict[str, str]) -> bool:
     applied = _mark_last_tool(body, anthropic=True, marker=marker)
 
-    system = body.get("system")
-    if isinstance(system, str):
-        if system:
-            body["system"] = [
-                {
-                    "type": "text",
-                    "text": system,
-                    "cache_control": dict(marker),
-                }
-            ]
-            applied = True
-    elif isinstance(system, list):
-        for index in range(len(system) - 1, -1, -1):
-            block = system[index]
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
-                and block["text"]
-            ):
-                updated = list(system)
-                updated[index] = {**block, "cache_control": dict(marker)}
-                body["system"] = updated
-                applied = True
-                break
+    system = _mark_last_block({"content": body.get("system")}, marker)
+    if system is not None:
+        body["system"] = system["content"]
+        applied = True
 
     messages = body.get("messages")
-    if isinstance(messages, list) and messages and _has_messages_history(messages):
+    if (
+        isinstance(messages, list)
+        and len(messages) > 1
+        and isinstance(messages[-1], dict)
+        and messages[-1].get("role") == "user"
+        and any(isinstance(messages[i], dict) for i in range(len(messages) - 1))
+    ):
         marked = _mark_last_block(messages[-1], marker, _ANTHROPIC_BLOCK_TYPES)
         if marked is not None:
-            body["messages"] = [*messages[:-1], marked]
+            body["messages"] = messages.copy()
+            body["messages"][-1] = marked
             applied = True
     return applied
 
@@ -303,12 +278,6 @@ def maybe_add_prompt_cache_control(
 
     marker = _cache_marker(retention)
     updated = dict(body)
-    if isinstance(body.get("tools"), list):
-        updated["tools"] = list(body["tools"])
-    if isinstance(body.get("messages"), list):
-        updated["messages"] = list(body["messages"])
-    if isinstance(body.get("system"), list):
-        updated["system"] = list(body["system"])
 
     applied = (
         _mark_anthropic_messages(updated, marker)

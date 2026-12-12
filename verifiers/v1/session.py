@@ -141,9 +141,8 @@ def _tool_calls(messages: Iterable[Message]) -> dict[str, ToolCall]:
 def _tool_call(calls: dict[str, ToolCall], message: Message) -> ToolCall | None:
     if not isinstance(message, ToolMessage):
         return None
-    return calls.get(
-        message.tool_call_id,
-        ToolCall(id=message.tool_call_id, name=message.name or "", arguments=""),
+    return calls.get(message.tool_call_id) or ToolCall(
+        id=message.tool_call_id, name=message.name or "", arguments=""
     )
 
 
@@ -325,9 +324,10 @@ class RolloutLimits:
             and trace.num_total_tokens >= self.max_total_tokens
         ):
             return "max_total_tokens"
-        last = next((c for c in reversed(trace.calls) if c.error is None), None)
-        if last is not None and self.turn_capped(last):
-            return "max_turn_tokens"
+        if self.max_turn_tokens is not None:
+            last = next((c for c in reversed(trace.calls) if c.error is None), None)
+            if last is not None and self.turn_capped(last):
+                return "max_turn_tokens"
         return None
 
     def turn_capped(self, call: ModelCall) -> bool:
@@ -878,9 +878,13 @@ class RolloutSession:
         active: set[int],
         node: int | None,
     ) -> tuple[Request, list[PendingRewrite]]:
-        calls = _tool_calls((*(n.message for n in self.trace.nodes), *current.messages))
+        if not active:
+            return current, []
+        calls = _tool_calls(
+            chain((n.message for n in self.trace.nodes), current.messages)
+        )
         records: list[PendingRewrite] = []
-        for handler in self.request_interceptors if active else ():
+        for handler in self.request_interceptors:
             raw = await call_hook(
                 handler, {Request: current.model_copy(deep=True), Trace: self.trace}
             )
@@ -982,6 +986,8 @@ class RolloutSession:
                 f"request interception failed: {type(error).__name__}: {error}"
             ) from error
         current = request.model_copy(update={"messages": messages})
+        if not candidates:
+            return current, records, None
         tool_keys = self.tool_result_keys(current, dialect, known_path)
         pinned_positions: dict[int, ToolResultKey] = {}
         for position in candidates:
