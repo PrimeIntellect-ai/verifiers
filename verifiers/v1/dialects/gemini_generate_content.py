@@ -25,6 +25,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     capability_notice,
+    edit_user_blocks,
     inline_image,
     input_messages,
     native_tools,
@@ -244,6 +245,11 @@ def parts_to_wire(content: str | list[ContentPart]) -> list[dict[str, Any]]:
     return parts
 
 
+def _function_response(part: dict) -> dict | None:
+    result = _get(part, "functionResponse", "function_response")
+    return result if isinstance(result, dict) else None
+
+
 def _parse_function_response(fn_resp: dict[str, Any]) -> str | list[ContentPart]:
     """Decode a Gemini `functionResponse` payload (+ optional multimodal `parts`)."""
     response = fn_resp.get("response")
@@ -365,8 +371,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
         for part in parts:
             if not isinstance(part, dict):
                 continue
-            fn_resp = _get(part, "functionResponse", "function_response")
-            if isinstance(fn_resp, dict):
+            if (fn_resp := _function_response(part)) is not None:
                 name = fn_resp.get("name")
                 call_id = fn_resp.get("id")
                 if isinstance(name, str) and pending_ids.get(name):
@@ -430,11 +435,8 @@ class GeminiGenerateContentRequestFilter(RequestFilter):
             uri = _get(file_data, "fileUri", "file_uri")
             if self.blocked_url(uri):
                 return f"{path}.fileData.fileUri"
-        if (
-            (fn_resp := _get(value, "functionResponse", "function_response"))
-            and isinstance(fn_resp, dict)
-            and isinstance(fn_resp.get("parts"), list)
-        ):
+        fn_resp = _function_response(value)
+        if fn_resp and isinstance(fn_resp.get("parts"), list):
             return self.blocked(fn_resp["parts"], f"{path}.functionResponse.parts")
         return None
 
@@ -852,8 +854,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             for part in native.get("parts") or []:
                 if not isinstance(part, dict):
                     continue
-                fn_resp = _get(part, "functionResponse", "function_response")
-                if isinstance(fn_resp, dict):
+                if (fn_resp := _function_response(part)) is not None:
                     targets.append((native, fn_resp))
                 else:
                     has_user_content = True
@@ -863,23 +864,18 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         for (native, fn_resp), old, new in zip(
             targets, original, rewritten, strict=True
         ):
-            if old == new:
+            if old is new or old == new:
                 continue
             if fn_resp is not None:
                 _rewrite_function_response(fn_resp, new.content)
                 continue
-            replacement = parts_to_wire(new.content)
-            updated = []
-            inserted = False
-            for current in native.get("parts") or []:
-                if isinstance(current, dict) and isinstance(
-                    _get(current, "functionResponse", "function_response"), dict
-                ):
-                    updated.append(current)
-                elif not inserted:
-                    updated.extend(replacement)
-                    inserted = True
-            native["parts"] = updated
+            native["parts"] = edit_user_blocks(
+                native.get("parts") or [],
+                parts_to_wire(new.content),
+                lambda part: (
+                    isinstance(part, dict) and _function_response(part) is not None
+                ),
+            )
 
     def rewrite_response(self, raw: dict, text: str) -> None:
         raw["candidates"] = [

@@ -635,7 +635,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
                 continue
             targets.append(item)
         for item, old, new in zip(targets, original, rewritten, strict=True):
-            if old == new:
+            if old is new or old == new:
                 continue
             content = (
                 new.content

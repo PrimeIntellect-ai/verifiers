@@ -821,7 +821,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
                 targets.append(item)
 
         for target, old, new in zip(targets, original, rewritten, strict=True):
-            if old == new:
+            if old is new or old == new:
                 continue
             replacement = content_to_wire(new.content)
             key = "result" if target.get("type") == "function_result" else "content"

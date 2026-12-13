@@ -23,6 +23,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    edit_user_blocks,
     inline_image,
     input_messages,
     native_tools,
@@ -589,12 +590,12 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                 targets.append((native, None))
 
         for (native, block), old, new in zip(targets, original, rewritten, strict=True):
-            if old == new:
-                continue
-            if block is not None:
-                block["content"] = content_to_wire(new.content)
+            if old is new or old == new:
                 continue
             replacement = content_to_wire(new.content)
+            if block is not None:
+                block["content"] = replacement
+                continue
             if isinstance(native.get("content"), str):
                 native["content"] = replacement
                 continue
@@ -603,16 +604,11 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                 if isinstance(replacement, str)
                 else replacement
             )
-            blocks = native.get("content") or []
-            updated = []
-            inserted = False
-            for current in blocks:
-                if current.get("type") == "tool_result":
-                    updated.append(current)
-                elif not inserted:
-                    updated.extend(replacement)
-                    inserted = True
-            native["content"] = updated
+            native["content"] = edit_user_blocks(
+                native.get("content") or [],
+                replacement,
+                lambda block: block.get("type") == "tool_result",
+            )
 
     def rewrite_response(self, raw: dict, text: str) -> None:
         raw["content"] = [{"type": "text", "text": text}]

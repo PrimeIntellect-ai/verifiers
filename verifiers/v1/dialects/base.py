@@ -195,6 +195,22 @@ def input_messages(request: Request) -> list[UserMessage | ToolMessage]:
     return [m for m in request.messages if isinstance(m, (UserMessage, ToolMessage))]
 
 
+def edit_user_blocks(
+    blocks: list[dict],
+    replacement: list[dict],
+    is_result: Callable[[dict], bool],
+) -> list[dict]:
+    """Replace combined user content at its first position, leaving tool results in order."""
+    updated = []
+    for block in blocks:
+        if is_result(block):
+            updated.append(block)
+        elif replacement:
+            updated.extend(replacement)
+            replacement = []
+    return updated
+
+
 def inline_image(url: str) -> tuple[str, str] | None:
     """Split a base64 data URL into media type and payload without copying other URLs."""
     if not url.startswith("data:"):

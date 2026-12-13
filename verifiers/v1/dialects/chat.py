@@ -560,7 +560,7 @@ class ChatDialect(Dialect[ChatCompletion]):
         for native, original, rewritten in zip(
             body.get("messages", []), before.messages, after.messages, strict=True
         ):
-            if rewritten != original:
+            if rewritten is not original and rewritten != original:
                 native["content"] = _content_to_wire(rewritten.content)
                 if isinstance(rewritten, ToolMessage):
                     if rewritten.name is None:
