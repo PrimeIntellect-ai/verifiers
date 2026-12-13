@@ -491,6 +491,12 @@ async def _read_chat_completion(raw_stream):
             overrides.setdefault("role", "assistant")
             for field_name, value in overrides.items():
                 setattr(choice.message, field_name, value)
+            # A server may stream a tool call without an `arguments` delta (vLLM's hermes
+            # parser does for `{"name": ...}`): keep the field the chat schema requires in
+            # the history the loop sends back.
+            for call in choice.message.tool_calls or []:
+                if call.function.arguments is None:
+                    call.function.arguments = ""
         return completion
 
 
