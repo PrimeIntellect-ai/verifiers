@@ -252,6 +252,7 @@ class ACPHarnessSession(HarnessSession):
         self._detached: list[str] | None = None
         """The runner's argv once it runs as a job of the box (`memory`): each request
         is then a job too, since no connection from the host survives a stopped box."""
+        self._free_replies: list[str] = []
         self._prompt: dict[str, Any] | None = None
         """The reply file and the trace's call count of the prompt request under way."""
 
@@ -321,7 +322,14 @@ class ACPHarnessSession(HarnessSession):
         """One request to the detached runner, as a job of the box."""
         assert self._detached is not None
         name = uuid.uuid4().hex
-        request, reply = f"{self._dir}/{name}.request", f"{self._dir}/{name}.reply"
+        request = f"{self._dir}/{name}.request"
+        # A steer can overlap the prompt or another steer. Reuse a destination
+        # only after its job has finished and the response has been consumed.
+        reply = (
+            self._free_replies.pop()
+            if self._free_replies
+            else f"{self._dir}/{name}.reply"
+        )
         await self.runtime.write(
             request,
             json.dumps({"id": name, "operation": operation, **payload}).encode(),
@@ -332,14 +340,23 @@ class ACPHarnessSession(HarnessSession):
             self._prompt = {"reply": reply, "calls_before": len(self.trace.calls)}
         try:
             result = await self.runtime.run(
-                [*self._detached, "--call", f"{self._dir}/socket", request, reply],
+                [
+                    *self._detached,
+                    "--call",
+                    f"{self._dir}/socket",
+                    request,
+                    reply,
+                    "--consume",
+                ],
                 self.config.env,
                 program=program,
             )
         finally:
             if operation == "prompt":
                 self._prompt = None
-        return await self._reply(result, reply)
+        response = await self._reply(result, reply)
+        self._free_replies.append(reply)
+        return response
 
     async def _reply(self, result: ProgramResult, reply: str) -> JsonObject:
         if result.exit_code:
@@ -497,17 +514,20 @@ class ACPHarnessSession(HarnessSession):
         _require_model_turn(self.trace, calls_before, result)
         return result
 
+    async def _shutdown(self, timeout: float) -> dict[str, Any]:
+        """Collect final metadata while the runner is still available."""
+        with contextlib.suppress(BaseException):
+            response = await asyncio.wait_for(self._request("shutdown"), timeout)
+            result = response.get("result")
+            if response.get("ok") and isinstance(result, dict):
+                metadata = result.get("response_metadata")
+                if isinstance(metadata, dict):
+                    return metadata
+        return {}
+
     async def _stop_detached(self, *, graceful: bool) -> dict[str, Any]:
-        response_metadata: dict[str, Any] = {}
         try:
-            if graceful:
-                with contextlib.suppress(BaseException):
-                    response = await asyncio.wait_for(self._call("shutdown", {}), 30)
-                    result = response.get("result")
-                    if response.get("ok") and isinstance(result, dict):
-                        metadata = result.get("response_metadata")
-                        if isinstance(metadata, dict):
-                            response_metadata = metadata
+            response_metadata = await self._shutdown(30) if graceful else {}
             # Best effort: the box may be gone already.
             pid = shlex.quote(f"{self._dir}/socket.pid")
             with contextlib.suppress(BaseException):
@@ -529,18 +549,8 @@ class ACPHarnessSession(HarnessSession):
         stderr_task, self._stderr_task = self._stderr_task, None
         if process is None:
             return {}
-        response_metadata: dict[str, Any] = {}
         try:
-            if graceful:
-                with contextlib.suppress(BaseException):
-                    response = await asyncio.wait_for(
-                        self._request("shutdown"), timeout=10
-                    )
-                    result = response.get("result")
-                    if response.get("ok") and isinstance(result, dict):
-                        metadata = result.get("response_metadata")
-                        if isinstance(metadata, dict):
-                            response_metadata = metadata
+            response_metadata = await self._shutdown(10) if graceful else {}
             for timeout, stop in (
                 (10 if graceful else 0.1, None),
                 (5, process.terminate),

@@ -485,7 +485,8 @@ async def serve_socket(path: str) -> None:
                 return
             response = await server.handle(request)
             data = json.dumps(response, ensure_ascii=False).encode()
-            writer.write(len(data).to_bytes(8, "big") + data)
+            writer.write(len(data).to_bytes(8, "big"))
+            writer.write(data)
             await writer.drain()
             if request.get("operation") == "shutdown":
                 stopped.set()
@@ -505,30 +506,46 @@ async def serve_socket(path: str) -> None:
         await server.close()
 
 
-def call(path: str, request_path: str, reply_path: str) -> None:
+def call(
+    path: str, request_path: str, reply_path: str, *, consume: bool = False
+) -> None:
     """Send the request in `request_path` to the server on the socket at `path` and
-    write its response to `reply_path`."""
+    write its response to `reply_path`. With `consume`, reuse the disposable
+    request as the staging file for the atomic reply."""
     import socket
 
-    with open(request_path, "rb") as file:
-        data = file.read()
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(path)
-        connection.sendall(len(data).to_bytes(8, "big") + data)
-        stream = connection.makefile("rb")
+    with (
+        socket.socket(socket.AF_UNIX) as connection,
+        connection.makefile("rb") as stream,
+    ):
+        with open(request_path, "rb") as file:
+            size = os.fstat(file.fileno()).st_size
+            connection.connect(path)
+            connection.sendall(size.to_bytes(8, "big"))
+            if size and connection.sendfile(file, count=size) != size:
+                raise EOFError("ACP session request file ended early")
         header = stream.read(8)
         if len(header) != 8:
             raise EOFError(
                 "ACP runner closed the connection before its response header"
             )
-        size = int.from_bytes(header, "big")
-        response = stream.read(size)
-    if len(response) != size:
-        raise EOFError("ACP runner closed the connection before its response")
-    staged = f"{reply_path}.tmp"
-    with open(staged, "wb") as file:
-        file.write(response)
-    os.replace(staged, reply_path)
+        remaining = int.from_bytes(header, "big")
+        staged = request_path if consume else f"{reply_path}.tmp"
+        try:
+            with open(staged, "wb") as file:
+                while remaining:
+                    chunk = stream.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        raise EOFError(
+                            "ACP runner closed the connection before its response"
+                        )
+                    file.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(staged, reply_path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(staged)
+            raise
 
 
 async def main(socket_path: str | None) -> None:
@@ -548,6 +565,6 @@ async def main(socket_path: str | None) -> None:
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     if arguments[:1] == ["--call"]:
-        call(*arguments[1:4])
+        call(*arguments[1:4], consume=arguments[4:] == ["--consume"])
     else:
         asyncio.run(main(arguments[1] if arguments[:1] == ["--socket"] else None))
