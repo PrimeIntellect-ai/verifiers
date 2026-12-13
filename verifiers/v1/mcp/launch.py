@@ -185,10 +185,15 @@ def _package_dir(module: _Module, packages: Mapping[str, list[str]]) -> str:
         # inside an unrelated source checkout with a pyproject.toml above it.
         for name in packages.get(module_name.partition(".")[0], []):
             files = distribution(name).files or []
-            if any(Path(file.locate()).resolve() == path for file in files):
-                for file in files:
-                    if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
-                        return str(Path(file.locate()).parent.resolve())
+            # A normal wheel records this exact path. Only resolve the rest of
+            # RECORD when a symlink or a noncanonical path could be involved.
+            if not any(
+                file.name == path.name and file.locate() == path for file in files
+            ) and not any(Path(file.locate()).resolve() == path for file in files):
+                continue
+            for file in files:
+                if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
+                    return str(Path(file.locate()).parent.resolve())
         for parent in path.parents:
             if parent.name in {"site-packages", "dist-packages"}:
                 break
@@ -212,9 +217,11 @@ def _dist_name(filename: str, data: bytes) -> str | None:
     """Read the distribution Name from a built wheel or sdist archive."""
     if filename.endswith(".whl"):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            for member in archive.namelist():
-                if member.endswith(".dist-info/METADATA"):
-                    return email.message_from_bytes(archive.read(member)).get("Name")
+            for member in archive.infolist():
+                if member.filename.endswith(".dist-info/METADATA"):
+                    return email.message_from_bytes(archive.read(member.filename)).get(
+                        "Name"
+                    )
     elif filename.endswith(".tar.gz"):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for member in archive.getmembers():
@@ -265,13 +272,16 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 for entry in dist.entry_points
                 if entry.group in {"console_scripts", "gui_scripts"}
             }
+            script_dir = (
+                Path(sysconfig.get_path("scripts")).resolve() if scripts else None
+            )
+            directories = set()
             for file in files:
                 # Installers regenerate entry-point scripts for the target Python.
                 if ".." in file.parts or file.is_absolute():
                     if (
                         file.name in scripts
-                        and Path(file.locate()).parent.resolve()
-                        == Path(sysconfig.get_path("scripts")).resolve()
+                        and Path(file.locate()).parent.resolve() == script_dir
                     ):
                         continue
                     raise ToolsetError(
@@ -292,7 +302,10 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 ):
                     continue
                 target = package / file
-                target.parent.mkdir(parents=True, exist_ok=True)
+                parent = target.parent
+                if parent not in directories:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    directories.add(parent)
                 shutil.copy2(file.locate(), target)
             command = [
                 "uv",
@@ -311,24 +324,27 @@ def _build_package(src: Path) -> tuple[str, bytes]:
             # Prefer a platform-independent pure-Python wheel so target VMs skip PEP 517
             # build-backend downloads; fall back to an sdist for platform-specific builds
             # or if the speculative wheel build fails or times out.
-            wheel_dir = out / "wheel"
-            wheel_dir.mkdir()
-            wheel_result: subprocess.CompletedProcess[str] | None = None
-            try:
-                wheel_result = _run_package_build(
+            def build(kind: str, directory: Path) -> subprocess.CompletedProcess[str]:
+                return _run_package_build(
                     [
                         "uv",
                         "build",
-                        "--wheel",
+                        kind,
                         "--no-create-gitignore",
                         "--color",
                         "never",
                         "--out-dir",
-                        str(wheel_dir),
+                        str(directory),
                         ".",
                     ],
                     src,
                 )
+
+            wheel_dir = out / "wheel"
+            wheel_dir.mkdir()
+            wheel_result: subprocess.CompletedProcess[str] | None = None
+            try:
+                wheel_result = build("--wheel", wheel_dir)
             except ToolsetError as e:
                 if isinstance(e.__cause__, FileNotFoundError):
                     raise
@@ -342,23 +358,12 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 if len(wheels) == 1 and wheels[0].name.endswith(_PURE_WHEEL_SUFFIXES):
                     return wheels[0].name, wheels[0].read_bytes()
             shutil.rmtree(wheel_dir)
-            result = _run_package_build(
-                [
-                    "uv",
-                    "build",
-                    "--sdist",
-                    "--no-create-gitignore",
-                    "--color",
-                    "never",
-                    "--out-dir",
-                    str(out),
-                    ".",
-                ],
-                src,
-            )
+            result = build("--sdist", out)
         if result.returncode != 0:
             detail = "\n".join(
-                part.strip() for part in (result.stdout, result.stderr) if part.strip()
+                text[-2000:]
+                for part in (result.stdout, result.stderr)
+                if (text := part.strip())
             )
             raise ToolsetError(f"package build failed for {src}: {detail[-2000:]}")
         artifacts = [path for path in out.iterdir() if path.is_file()]
