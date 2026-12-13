@@ -24,8 +24,6 @@ the boundary isn't already clear from it.
 import contextlib
 from collections.abc import AsyncIterator
 
-from openai import OpenAIError
-
 
 class RolloutError(Exception):
     """Base for a failure recorded onto the trace rather than crashing the rollout."""
@@ -117,9 +115,11 @@ def stop_condition(error: BaseException) -> str:
     return "error"
 
 
-def _provider_status(e: OpenAIError | str) -> int:
+def _provider_status(e: Exception | str) -> int:
     """The HTTP status to surface for an SDK error: the provider's own for an HTTP status error, a
     retryable 5xx for a transport/timeout fault, else 502."""
+    if isinstance(e, str):
+        return 502
     from openai import APIConnectionError, APIStatusError, APITimeoutError
 
     if isinstance(e, APIStatusError):
@@ -131,9 +131,7 @@ def _provider_status(e: OpenAIError | str) -> int:
     return 502
 
 
-def model_error(
-    e: OpenAIError | str, *, status_code: int | None = None
-) -> ProviderError:
+def model_error(e: Exception | str, *, status_code: int | None = None) -> ProviderError:
     """Map a provider failure to a `ProviderError`. `status_code` is the HTTP status surfaced to
     the harness (whose SDK then retries 5xx/429/timeout and not 4xx); derived from an SDK error
     when not given. Accepts an SDK error (the renderer) or the provider's raw error body (the

@@ -18,8 +18,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from prime_sandboxes.models import validate_egress_lists
-
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.base import (
@@ -794,6 +792,8 @@ class PrimeBackend(RuntimeBackend):
                 if config.allow == ["*"]:
                     policy = {"deny": list(config.block)}
                 else:
+                    from prime_sandboxes.models import validate_egress_lists
+
                     entries = list(dict.fromkeys([*hosts, *config.allow]))
                     validate_egress_lists(entries, None)
                     policy = {"allow": entries} if entries else {"deny": ["*"]}
