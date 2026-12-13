@@ -1694,7 +1694,8 @@ class Rollout:
                 del self._durable[checkpoint_id]
 
     async def _cleanup_harness(self, runtime: Runtime) -> None:
-        if self._harness_cleaned:
+        # Provisioning can fail before a harness has a workspace to clean.
+        if not self._deployment_started or self._harness_cleaned:
             return
         try:
             await self.harness.cleanup(self.trace, runtime)
