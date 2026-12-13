@@ -1,7 +1,8 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from itertools import chain
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from anyio import CancelScope
 
@@ -169,19 +170,28 @@ def mcp_content_to_chat_content(
     blocks: Sequence[Any],
 ) -> str | list[dict[str, Any]]:
     """Convert MCP content blocks to OpenAI chat tool-result content."""
-    parts = []
-    for block in blocks:
+    # Most tool results need only one newline-separated string.
+    remaining = iter(blocks)
+    texts: list[str] = []
+    for block in remaining:
         if block.type == "text":
-            parts.append({"type": "text", "text": block.text})
+            texts.append(block.text)
         elif block.type == "image":
-            url = f"data:{block.mime_type};base64,{block.data}"
+            break
+        else:
+            texts.append(str(block))
+    else:
+        return "\n".join(texts) if texts else str(blocks)
+
+    parts: list[dict[str, Any]] = [{"type": "text", "text": t} for t in texts]
+    for item in chain((block,), remaining):
+        if item.type == "text":
+            parts.append({"type": "text", "text": item.text})
+        elif item.type == "image":
+            url = f"data:{item.mime_type};base64,{item.data}"
             parts.append({"type": "image_url", "image_url": {"url": url}})
         else:
-            parts.append({"type": "text", "text": str(block)})
-    if not parts:
-        return str(blocks)
-    if all(part["type"] == "text" for part in parts):
-        return "\n".join(cast(str, part["text"]) for part in parts)
+            parts.append({"type": "text", "text": str(item)})
     return parts
 
 
