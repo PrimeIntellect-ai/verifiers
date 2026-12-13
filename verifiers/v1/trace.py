@@ -141,8 +141,8 @@ def record_items(
 ) -> Iterator[tuple[_Item, dict]]:
     """Pair each surviving item with its own exclusion mask.
 
-    Let Pydantic resolve indexed overrides, including negative and overlapping
-    indices, on positions only. The common uniform case needs no index list.
+    Stream uniform and unambiguous positional masks directly. Let Pydantic
+    resolve wildcards and overlapping or out-of-range indices on positions only.
     """
     spec = exclude.get(field, {})
     if spec is True:
@@ -153,7 +153,19 @@ def record_items(
             for item in items:
                 yield item, mask
         return
-    for index, mask in _INDEX_MASKS.dump_python(list(range(len(items))), exclude=spec):
+    size = len(items)
+    # Each item can be addressed from either end. Avoid choosing a precedence
+    # when the same item appears under both keys.
+    if all(
+        type(i) is int and -size <= i < size and (i >= 0 or size + i not in spec)
+        for i in spec
+    ):
+        for index, item in enumerate(items):
+            mask = spec.get(index) or spec.get(index - size)
+            if mask is not True:
+                yield item, mask or {}
+        return
+    for index, mask in _INDEX_MASKS.dump_python(list(range(size)), exclude=spec):
         yield items[index], mask or {}
 
 
