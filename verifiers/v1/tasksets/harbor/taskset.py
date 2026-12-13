@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections import defaultdict
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -51,6 +52,7 @@ from verifiers.v1.utils.artifacts import (
 from verifiers.v1.utils.decorators import reward
 from verifiers.v1.utils.env import resolve_env
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.paths import PathIndex
 
 logger = get_logger(__name__)
 
@@ -358,29 +360,31 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                     f"collect hook failed (exit {result.exit_code}): "
                     f"{hook.command}\n{detail}"
                 )
+        by_service: dict[str, list[Artifact]] = defaultdict(list)
+        for artifact in self.data.artifacts:
+            by_service[artifact.service].append(artifact)
+        roots = PathIndex()
+        used = 0
+        previous = trace.state.artifacts
         for service, source_runtime in runtimes.items():
-            used = sum(len(data or b"") for data in trace.state.artifacts.values())
+            # Only earlier services can conflict. The last batch needs no index.
+            for source, data in previous.items():
+                roots.add(PurePosixPath(source))
+                used += len(data or b"")
             collected = await collect(
                 source_runtime,
-                [
-                    artifact
-                    for artifact in self.data.artifacts
-                    if artifact.service == service
-                ],
+                by_service[service],
                 max_bytes=self.data.artifact_max_bytes - used,
                 sweep=service == "main",
             )
-            # Every service restores into the grader's one filesystem.
-            roots = [PurePosixPath(root) for root in trace.state.artifacts]
-            for source in map(PurePosixPath, collected):
-                if any(
-                    source.is_relative_to(root) or root.is_relative_to(source)
-                    for root in roots
-                ):
-                    raise RuntimeError(
-                        f"artifact {str(source)!r} overlaps another service's"
-                    )
+            if trace.state.artifacts:
+                for source in map(PurePosixPath, collected):
+                    if roots.overlaps(source):
+                        raise RuntimeError(
+                            f"artifact {str(source)!r} overlaps another service's"
+                        )
             trace.state.artifacts.update(collected)
+            previous = collected
 
     async def stage_verifier(self, trace: Trace, runtime: Runtime) -> None:
         if self.scoring.mode == "isolated" and any(

@@ -13,6 +13,7 @@ from verifiers.v1.utils.network import (
     network_rule_matches,
     parse_network_rule,
 )
+from verifiers.v1.utils.paths import PathIndex
 
 
 class BindMount(BaseConfig):
@@ -24,11 +25,13 @@ class BindMount(BaseConfig):
 
 
 Mount = TypeVar("Mount", bound=BaseConfig)
+_RESERVED_MOUNTS = PathIndex(PurePosixPath("/tmp"), PurePosixPath("/var/tmp"))
 
 
 def validate_mounts(mounts: dict[str, Mount]) -> dict[str, Mount]:
     """Normalize disjoint guest mount targets without covering runtime staging."""
-    paths: dict[PurePosixPath, Mount] = {}
+    index = PathIndex()
+    paths: dict[str, Mount] = {}
     for target, mount in mounts.items():
         path = PurePosixPath("/" + target.lstrip("/"))
         if (
@@ -40,19 +43,15 @@ def validate_mounts(mounts: dict[str, Mount]) -> dict[str, Mount]:
             raise ValueError(
                 f"mount target {target!r} must be an absolute path below '/' with no '..' or NUL"
             )
-        if any(
-            path.is_relative_to(other) or other.is_relative_to(path) for other in paths
-        ):
+        if index.overlaps(path):
             raise ValueError(f"mount target {target!r} overlaps another mount")
-        if any(
-            path.is_relative_to(reserved) or reserved.is_relative_to(path)
-            for reserved in (PurePosixPath("/tmp"), PurePosixPath("/var/tmp"))
-        ):
+        if _RESERVED_MOUNTS.overlaps(path):
             raise ValueError(
                 "/tmp and /var/tmp are reserved for runtime and artifact staging"
             )
-        paths[path] = mount
-    return {str(path): mount for path, mount in paths.items()}
+        index.add(path)
+        paths[str(path)] = mount
+    return paths
 
 
 def intersect_network_hosts(left: str, right: str) -> str:

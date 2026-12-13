@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.paths import PathIndex
 
 if TYPE_CHECKING:
     from verifiers.v1.runtimes import Runtime, RuntimeConfig
@@ -70,9 +71,20 @@ def validate_artifact_mounts(config: RuntimeConfig, sources: Iterable[str]) -> N
     if not mounts:
         return
     workdir = getattr(config, "workdir", None) or "/app"
-    for source in [ARTIFACTS_DIR, *sources]:
+    roots = [ARTIFACTS_DIR, *sources]
+    index = None
+    if (
+        len(roots) > 1
+        and len(mounts) > 1
+        and all(isinstance(target, str) and target.startswith("/") for target in mounts)
+    ):
+        index = PathIndex(*(PurePosixPath("/" + t.lstrip("/")) for t in mounts))
+    for source in roots:
         path = posixpath.join(workdir, source)
         path = posixpath.normpath("/" + path.lstrip("/"))
+        if index is not None and not index.overlaps(PurePosixPath(path)):
+            continue
+        # Preserve the first conflicting mount in declaration order.
         for target in mounts:
             common = posixpath.commonpath((path, target))
             if common in (target, path):
@@ -241,7 +253,8 @@ def save_artifacts(
     """
     declared = {str(PurePosixPath(workdir) / a.source): a for a in artifacts}
     manifest: list[dict] = []
-    claims: list[tuple[PurePosixPath, bool]] = []
+    claims = PathIndex()
+    renames = PathIndex()
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
         saved = Path(temporary) / "artifacts"
@@ -275,13 +288,8 @@ def save_artifacts(
                     ]
                     # Explicit renames claim a whole subtree. Source-mirrored
                     # entries may share directories, but never overwrite files.
-                    if any(
-                        (artifact.destination or renamed)
-                        and (
-                            target.is_relative_to(prior) or prior.is_relative_to(target)
-                        )
-                        for prior, renamed in claims
-                    ) or any(
+                    conflicts = claims if artifact.destination else renames
+                    if conflicts.overlaps(target) or any(
                         path.is_symlink()
                         or (path.exists() and not (member.isdir() and path.is_dir()))
                         or any(
@@ -308,7 +316,9 @@ def save_artifacts(
                             else:
                                 path.parent.mkdir(parents=True, exist_ok=True)
                                 (Path(unpacked) / member.name).replace(path)
-                    claims.append((target, artifact.destination is not None))
+                    claims.add(target)
+                    if artifact.destination is not None:
+                        renames.add(target)
                     entry["status"] = "ok"
             except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
                 entry.update(status="failed", error=str(exc))
