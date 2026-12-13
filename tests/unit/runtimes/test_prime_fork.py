@@ -35,6 +35,9 @@ class FakeClient:
     async def delete(self, sandbox_id):
         self.deleted.append(sandbox_id)
 
+    async def get(self, sandbox_id):
+        return SimpleNamespace(status="RUNNING", started_at="boot")
+
 
 def test_a_memory_restore_retry_deletes_the_box_that_died(monkeypatch):
     client = FakeClient()
@@ -93,6 +96,7 @@ def test_attach_waits_until_sandbox_is_awake(monkeypatch):
         backend = PrimeBackend(PrimeConfig())
         backend._client = AttachClient()
         backend.info.id = "sb1"
+        backend._boot_started_at = "boot"
         backend._awake.clear()
 
         task = asyncio.create_task(
