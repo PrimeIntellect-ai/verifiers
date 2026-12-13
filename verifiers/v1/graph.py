@@ -490,15 +490,28 @@ def message_prefix_len(
     trace: Trace, prompt: list[Message], dialect: DialectName | None = None
 ) -> int:
     """Length of the longest message-only graph prefix matching `prompt`."""
+    if not prompt:
+        return 0
     hash_message = replay_hasher(trace, dialect)
     nodes = trace.nodes
+    # A single conversation needs no child index. Check recent forks first.
+    size = len(nodes)
+    if not size or (
+        nodes[0].parent is None
+        and all(nodes[i].parent == i - 1 for i in range(size - 1, 0, -1))
+    ):
+        for i, message in enumerate(prompt):
+            key = hash_message(message)
+            if i == size or hash_message(nodes[i].message) != key:
+                return i
+        return len(prompt)
+
     children: dict[int | None, list[int]] = {}
     for node_id, node in enumerate(nodes):
         children.setdefault(node.parent, []).append(node_id)
 
     parents: list[int | None] = [None]
-    matched = 0
-    for message in prompt:
+    for i, message in enumerate(prompt):
         key = hash_message(message)
         parents = [
             node_id
@@ -507,9 +520,8 @@ def message_prefix_len(
             if hash_message(nodes[node_id].message) == key
         ]
         if not parents:
-            break
-        matched += 1
-    return matched
+            return i
+    return len(prompt)
 
 
 def _matching_node(
