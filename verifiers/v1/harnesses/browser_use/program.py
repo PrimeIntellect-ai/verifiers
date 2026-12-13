@@ -34,6 +34,13 @@ from urllib.parse import urlsplit
 
 from openai import AsyncOpenAI
 
+if TYPE_CHECKING or __package__:
+    from verifiers.v1.harnesses.utils.chat_inputs import (
+        chat_parser,
+        initial_messages,
+        parse_tool_arguments,
+    )
+
 if TYPE_CHECKING:
     # The harness bundles this module into the generated script before execution.
     from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
@@ -187,34 +194,17 @@ async def chat(
     return completion.choices[0].message
 
 
-def read_staged(path: str) -> bytes:
-    """Read and delete a file the harness staged for this launch; empty without one."""
-    if not path:
-        return b""
-    file = Path(path)
-    data = file.read_bytes()
-    file.unlink()
-    return data
-
-
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
+    parser = chat_parser()
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--browser", default="chromium")
     parser.add_argument("--cdp-url", default="")
-    parser.add_argument("--system-prompt-file", default="")
-    parser.add_argument("--initial-messages-file", default="")
-    parser.add_argument("--mcp-config", default="")
     return parser.parse_args()
 
 
 async def main() -> None:
     args = parse_args()
-    system_prompt = read_staged(args.system_prompt_file).decode()
-    initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
+    messages = initial_messages(args)
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     endpoint = (
@@ -236,10 +226,6 @@ async def main() -> None:
     async with AsyncExitStack() as mcp_stack:
         mcp_tools, dispatch, servers = await connect_mcp(config, mcp_stack, reserved)
         tools += mcp_tools
-        messages = (
-            [{"role": "system", "content": system_prompt}] if system_prompt else []
-        )
-        messages.extend(initial)
         while True:
             message = await chat(client, args.model, messages, tools)
             messages.append(message.model_dump(exclude_none=True))
@@ -247,29 +233,10 @@ async def main() -> None:
                 break
             for call in message.tool_calls:
                 name = call.function.name
-                try:
-                    tool_args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError as e:
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON",
-                        }
-                    )
-                    continue
-                # Valid JSON can still be a non-object (`[]`, `42`, `null`); the `.get(...)` calls
-                # below assume a dict, so reject anything else as a tool error rather than crashing.
-                if not isinstance(tool_args, dict):
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object",
-                        }
-                    )
-                    continue
-                if name in dispatch:
+                tool_args, error = parse_tool_arguments(call.function.arguments)
+                if error is not None:
+                    content = error
+                elif name in dispatch:
                     content = await call_mcp(servers, dispatch, name, tool_args)
                 elif name == "browser":
                     content = await asyncio.to_thread(

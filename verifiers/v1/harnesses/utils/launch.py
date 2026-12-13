@@ -11,7 +11,7 @@ from pydantic_config import BaseConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects.chat import message_to_wire
-from verifiers.v1.harnesses.utils import compaction, core, mcp
+from verifiers.v1.harnesses.utils import chat_inputs, compaction, core, mcp
 from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
@@ -40,7 +40,9 @@ CHAT_PROGRAM = (
     '# dependencies = ["openai", "mcp==2.3.0", "httpx", "httpx2", "tenacity", "certifi"]\n'
     "# ///\n"
 )
-CHAT_PROGRAM_SOURCE = bundle_program(CHAT_PROGRAM, network, mcp, compaction, core)
+CHAT_PROGRAM_SOURCE = bundle_program(
+    CHAT_PROGRAM, network, chat_inputs, mcp, compaction, core
+)
 
 
 class CompactionConfig(BaseConfig):

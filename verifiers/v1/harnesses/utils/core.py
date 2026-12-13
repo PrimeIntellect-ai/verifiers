@@ -37,6 +37,13 @@ from tenacity import (
     wait_random_exponential,
 )
 
+if TYPE_CHECKING or __package__:
+    from verifiers.v1.harnesses.utils.chat_inputs import (
+        chat_parser,
+        initial_messages,
+        parse_tool_arguments,
+    )
+
 if TYPE_CHECKING:
     # The harness bundles this module into the generated script before execution.
     from verifiers.v1.harnesses.utils.compaction import (  # noqa: TC004
@@ -495,14 +502,10 @@ async def _read_chat_completion(raw_stream):
 
 
 async def gate_tool_call(
-    client: httpx.AsyncClient, url: str, api_key: str, call
+    client: httpx.AsyncClient, url: str, api_key: str, call, arguments: object
 ) -> dict:
     """Ask the rollout's gate before running `call`. A denial carries the result to record
     in place of executing; a stopped rollout ends the program."""
-    try:
-        arguments = json.loads(call.function.arguments or "{}")
-    except json.JSONDecodeError:
-        arguments = call.function.arguments
     response = await client.post(
         url,
         headers={"Authorization": f"Bearer {api_key}"},
@@ -536,92 +539,76 @@ async def run_chat_loop(
             # against), context exhaustion is a budget limit, not a crash: end the run
             # with the transcript so far. When the compactor could act, it already
             # tried, so an overflow reaching here is a real failure.
-            compacting = compactor.enabled and compactor.threshold is not None
-            if compacting or not is_context_overflow(error):
+            if compactor.active or not is_context_overflow(error):
                 raise
             return
         message = completion.choices[0].message
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
             return
-        tool_result_tokens = 0
+        first_result = len(messages)
         for call in message.tool_calls:
             name = call.function.name
-            tool_message = {
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": "",
-                "name": name,
-            }
+            tool_args, error = parse_tool_arguments(call.function.arguments)
             if args.tool_interception_url:
                 assert tool_client is not None
                 decision = await gate_tool_call(
-                    tool_client, args.tool_interception_url, args.api_key, call
+                    tool_client,
+                    args.tool_interception_url,
+                    args.api_key,
+                    call,
+                    tool_args,
                 )
                 if decision["action"] == "deny":
-                    denied = bound_tool_message(decision["message"])
-                    messages.append(denied)
-                    tool_result_tokens += estimated_tokens(
-                        str(denied.get("content", ""))
-                    )
+                    messages.append(bound_tool_message(decision["message"]))
                     continue
-            try:
-                tool_args = json.loads(call.function.arguments or "{}")
-            except json.JSONDecodeError as e:
-                content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
+            if error is not None:
+                content = error
+            elif name in dispatch:
+                content = await call_mcp(servers, dispatch, name, tool_args)
+            elif name == "bash" and args.bash:
+                content = await asyncio.to_thread(
+                    run_bash, tool_args.get("command", "")
+                )
+            elif name == "edit" and args.edit:
+                content = await asyncio.to_thread(
+                    run_edit,
+                    tool_args.get("path"),
+                    tool_args.get("old_str"),
+                    tool_args.get("new_str"),
+                )
+            elif name == "search" and args.search:
+                content = await asyncio.to_thread(
+                    run_search,
+                    tool_args.get("query", ""),
+                    args.serper_key,
+                    tool_args.get("num_results", 5),
+                    args.search_block,
+                )
             else:
-                # Valid JSON can still be a non-object (`[]`, `42`, `null`).
-                if not isinstance(tool_args, dict):
-                    content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
-                elif name in dispatch:
-                    content = await call_mcp(servers, dispatch, name, tool_args)
-                elif name == "bash" and args.bash:
-                    content = await asyncio.to_thread(
-                        run_bash, tool_args.get("command", "")
-                    )
-                elif name == "edit" and args.edit:
-                    content = await asyncio.to_thread(
-                        run_edit,
-                        tool_args.get("path"),
-                        tool_args.get("old_str"),
-                        tool_args.get("new_str"),
-                    )
-                elif name == "search" and args.search:
-                    content = await asyncio.to_thread(
-                        run_search,
-                        tool_args.get("query", ""),
-                        args.serper_key,
-                        tool_args.get("num_results", 5),
-                        args.search_block,
-                    )
-                else:
-                    content = f"error: unknown tool {name!r}"
-            tool_message["content"] = content
-            tool_message = bound_tool_message(tool_message)
+                content = f"error: unknown tool {name!r}"
+            tool_message = bound_tool_message(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": content,
+                    "name": name,
+                }
+            )
             messages.append(tool_message)
-            tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+        if not compactor.active:
+            continue
+        # A multimodal result may contain megabytes of image data.
+        tool_result_tokens = sum(
+            estimated_tokens(str(result.get("content", "")))
+            for result in messages[first_result:]
+        )
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
 
-def read_staged(path: str) -> bytes:
-    """Read and delete a file the harness staged for this launch; empty without one."""
-    if not path:
-        return b""
-    file = Path(path)
-    data = file.read_bytes()
-    file.unlink()
-    return data
-
-
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--system-prompt-file", default="")
-    parser.add_argument("--initial-messages-file", default="")
-    parser.add_argument("--mcp-config", default="")
+    parser = chat_parser()
     parser.add_argument("--tool-interception-url", default="")
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
@@ -636,8 +623,7 @@ def parse_args() -> argparse.Namespace:
 
 async def main() -> None:
     args = parse_args()
-    system_prompt = read_staged(args.system_prompt_file).decode()
-    initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
+    messages = initial_messages(args)
     # Minimal task images may lack a system CA bundle.
     client = AsyncOpenAI(
         base_url=args.base_url,
@@ -668,10 +654,6 @@ async def main() -> None:
         else:
             mcp_tools, dispatch, servers = [], {}, {}
         tools += mcp_tools
-        messages = (
-            [{"role": "system", "content": system_prompt}] if system_prompt else []
-        )
-        messages.extend(initial)
         compactor = Compactor(
             client,
             args.model,

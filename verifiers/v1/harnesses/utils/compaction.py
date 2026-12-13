@@ -77,11 +77,10 @@ class CompactionFormatViolation(CompactionFailed):
 
 
 def is_context_overflow(error: APIStatusError) -> bool:
-    details = f"{error} {error.body or ''}"
-    # An overflow is deterministic: a 400, or a 413 for a byte-size cap.
-    return error.status_code in (400, 413) and any(
-        marker in details.casefold() for marker in CONTEXT_OVERFLOW_MARKERS
-    )
+    if error.status_code not in (400, 413):
+        return False
+    details = f"{error} {error.body or ''}".casefold()
+    return any(marker in details for marker in CONTEXT_OVERFLOW_MARKERS)
 
 
 def default_threshold(context_window: int) -> int:
@@ -131,16 +130,23 @@ def bound_tool_message(message: dict) -> dict:
 
 def truncate_tool_output(text: str) -> str:
     """Keep the head and tail of an oversized tool result and say what was cut."""
-    data = text.encode("utf-8")
-    if len(data) <= TOOL_OUTPUT_MAX_BYTES:
-        return text
     keep = TOOL_OUTPUT_MAX_BYTES // 2
-    head = data[:keep].decode("utf-8", errors="ignore")
-    tail = data[-keep:].decode("utf-8", errors="ignore")
+    if text.isascii():
+        size = len(text)
+        if size <= TOOL_OUTPUT_MAX_BYTES:
+            return text
+        head, tail = text[:keep], text[-keep:]
+    else:
+        data = text.encode("utf-8")
+        size = len(data)
+        if size <= TOOL_OUTPUT_MAX_BYTES:
+            return text
+        head = data[:keep].decode("utf-8", errors="ignore")
+        tail = data[-keep:].decode("utf-8", errors="ignore")
     return (
         f"Warning: truncated output (original token count: {estimated_tokens(text)})\n"
         f"Total output lines: {text.count(chr(10)) + 1}\n\n"
-        f"{head}\n[... {len(data) - 2 * keep} bytes truncated ...]\n{tail}"
+        f"{head}\n[... {size - 2 * keep} bytes truncated ...]\n{tail}"
     )
 
 
@@ -171,11 +177,13 @@ class Compactor:
         """Message count of the newest state that passed a threshold check - by
         definition a state with a full reserve of room, so a checkpoint over it fits."""
 
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.threshold is not None
+
     def reached(self, completion, extra_tokens: int = 0) -> bool:
         return (
-            self.enabled
-            and self.threshold is not None
-            and context_tokens(completion) + extra_tokens >= self.threshold
+            self.active and context_tokens(completion) + extra_tokens >= self.threshold
         )
 
     def note_good(self, messages: list[dict]) -> None:
@@ -185,11 +193,7 @@ class Compactor:
         try:
             completion = await chat(self.client, self.model, messages, self.tools)
         except APIStatusError as error:
-            if (
-                not self.enabled
-                or self.threshold is None
-                or not is_context_overflow(error)
-            ):
+            if not self.active or not is_context_overflow(error):
                 raise
             if not compactable(messages):
                 if self.compacted:
