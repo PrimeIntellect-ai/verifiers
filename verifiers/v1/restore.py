@@ -28,9 +28,10 @@ import hashlib
 import importlib
 import time
 import weakref
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
@@ -88,6 +89,47 @@ class _Call:
     that takes no newer point of it keeps this one."""
 
 
+class _ReplayIndex:
+    """Index saved keys by parent and seat until the next retry."""
+
+    def __init__(self, memo: dict[CallKey, dict[str, Any]]):
+        self.children: dict[CallKey, list[CallKey]] = defaultdict(list)
+        self.offers: dict[tuple[str, CallKey | None], list[CallKey]] = defaultdict(list)
+        self.seats: dict[str, list[CallKey]] = defaultdict(list)
+        for key, record in memo.items():
+            self.seats[key[0]].append(key)
+            parent = record["parent"]
+            if parent is not None:
+                # The replay format matches a two-element JSON list only.
+                if not isinstance(parent, list) or len(parent) != 2:
+                    continue
+                parent = (parent[0], parent[1])
+                try:
+                    self.children[parent].append(key)
+                except TypeError:
+                    # An unhashable value cannot match a call key.
+                    continue
+            self.offers[key[0], parent].append(key)
+        for group in chain(self.offers.values(), self.seats.values()):
+            group.sort(reverse=True)
+
+
+def _descendants(
+    key: CallKey,
+    children: dict[CallKey, list[CallKey]],
+    remaining: Collection[CallKey] | None = None,
+) -> list[CallKey]:
+    found: list[CallKey] = []
+    frontier = [key]
+    while frontier:
+        # Each child has one parent. Popping the list also bounds cycles.
+        for child in children.pop(frontier.pop(), ()):
+            if remaining is None or child in remaining:
+                found.append(child)
+                frontier.append(child)
+    return found
+
+
 @dataclass
 class EpisodeCalls:
     """The agent calls of one episode attempt, in the order they started, and the saved
@@ -106,6 +148,10 @@ class EpisodeCalls:
     tasks: weakref.WeakSet[asyncio.Task] = field(default_factory=weakref.WeakSet)
     """The tasks the attempt's calls run in, to stop the attempt's calls that still run
     (`cancel_running`)."""
+
+    _index: _ReplayIndex | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @classmethod
     def continuing(cls, point: dict[str, Any] | None) -> EpisodeCalls:
@@ -164,7 +210,7 @@ class EpisodeCalls:
             current = None
         if current is not None:
             self.tasks.add(current)
-        saved = None if interaction else self.memo.pop(key, None)
+        saved = self._take(key) if not interaction and key in self.memo else None
         if not replay:
             # The caller continues this call from a trace of its own.
             saved = None
@@ -200,6 +246,8 @@ class EpisodeCalls:
         if not from_saved and (own := self.calls.get(key)) is not None:
             own.pending = None
         nested = self._nested(key)
+        # A retry can offer previously consumed keys again.
+        self._index = None
         for child in nested:
             # A saved call no attempt reached yet is still in `memo`.
             saved = self.consumed.pop(child, None) or self.memo.get(child)
@@ -217,24 +265,26 @@ class EpisodeCalls:
         """The calls made inside `key`'s scoring, at any depth, saved or started."""
         parents = {
             k: tuple(c["parent"]) if c["parent"] else None
-            for k, c in [*self.memo.items(), *self.consumed.items()]
+            for k, c in (self.memo | self.consumed).items()
         }
         parents.update((k, c.parent) for k, c in self.calls.items())
-        children: dict[CallKey, list[CallKey]] = {}
-        for child, of in parents.items():
-            if of is not None:
-                children.setdefault(of, []).append(child)
-        found: list[CallKey] = []
-        seen: set[CallKey] = set()
-        frontier = [key]
-        while frontier:
-            parent = frontier.pop()
-            for child in children.get(parent, ()):
-                if child not in seen:
-                    seen.add(child)
-                    found.append(child)
-                    frontier.append(child)
-        return found
+        children: dict[CallKey, list[CallKey]] = defaultdict(list)
+        for child, parent in parents.items():
+            if parent is not None:
+                children[parent].append(child)
+        return _descendants(key, children)
+
+    @property
+    def _saved(self) -> _ReplayIndex:
+        if self._index is None:
+            self._index = _ReplayIndex(self.memo)
+        return self._index
+
+    def _take(self, key: CallKey) -> dict[str, Any]:
+        record = self.memo.pop(key)
+        if not self.memo:
+            self._index = None
+        return record
 
     def _next_key(self, seat: str, parent: CallKey | None, *, replay: bool) -> CallKey:
         """The key of a new call of `seat` made inside `parent`'s scoring (or at the top
@@ -242,14 +292,13 @@ class EpisodeCalls:
         saved calls of a scoring go to the calls made there, whatever ran in between.
         Otherwise the next key that no call holds and no other scoring's saved call
         needs."""
-        owner = None if parent is None else [*parent]
-        saved = sorted(
-            n
-            for (s, n), c in self.memo.items()
-            if s == seat and c["parent"] == owner and (s, n) not in self.calls
+        offers = (
+            self._saved.offers.get((seat, parent)) if replay and self.memo else None
         )
-        if replay and saved:
-            n = saved[0]
+        while offers and (offers[-1] not in self.memo or offers[-1] in self.calls):
+            offers.pop()
+        if offers:
+            n = offers[-1][1]
         else:
             n = self.counts[seat]
             while (seat, n) in self.calls or (seat, n) in self.memo:
@@ -281,29 +330,31 @@ class EpisodeCalls:
         """The finished call `saved`, and the calls its scoring made, at any depth, in
         the order they finished, as traces for the episode. They keep their keys, so a
         later save of this episode holds them again."""
-        subtree: list[dict[str, Any]] = []
-        parents = [[*key]]
-        while parents:
-            parent = parents.pop()
-            for child in [c for c in self.memo.values() if c["parent"] == parent]:
-                del self.memo[(child["seat"], child["n"])]
-                self.consumed[(child["seat"], child["n"])] = child
-                subtree.append(child)
-                parents.append([child["seat"], child["n"]])
+        nested = self._replay_children(key) if self.memo else []
+        trace = _finished_trace(saved, state_cls(type(task)))
+        self.finished(key, trace)
+        return trace, nested
+
+    def _replay_children(self, key: CallKey) -> list[Trace]:
+        index = self._saved
+        subtree = _descendants(key, index.children, self.memo)
+        for child_key in subtree:
+            self.consumed[child_key] = self._take(child_key)
+        subtree.sort(key=lambda k: self.consumed[k]["order"])
         nested: list[Trace] = []
-        for child in sorted(subtree, key=lambda c: c["order"]):
-            child_key = (child["seat"], child["n"])
-            # An earlier saved call of the seat that has not started keeps its key.
-            if not any(
-                seat == child["seat"] and n < child["n"] for seat, n in self.memo
-            ):
-                self.counts[child["seat"]] = max(
-                    self.counts[child["seat"]], child["n"] + 1
-                )
+        for child_key in subtree:
+            child = self.consumed[child_key]
+            seat, n = child_key
+            # A saved call of this seat which has not started keeps its key.
+            earlier = index.seats[seat]
+            while earlier and earlier[-1] not in self.memo:
+                earlier.pop()
+            if not earlier or earlier[-1][1] > n:
+                self.counts[seat] = max(self.counts[seat], n + 1)
             trace = _finished_trace(child, _state_class(child))
             self.calls[child_key] = _Call(
-                child["seat"],
-                child["n"],
+                seat,
+                n,
                 child["fingerprint"],
                 tuple(child["parent"]),
                 trace,
@@ -311,9 +362,7 @@ class EpisodeCalls:
             )
             self.finished(child_key, trace)
             nested.append(trace)
-        trace = _finished_trace(saved, state_cls(type(task)))
-        self.finished(key, trace)
-        return trace, nested
+        return nested
 
 
 def _state_class(saved: dict[str, Any]) -> type:
