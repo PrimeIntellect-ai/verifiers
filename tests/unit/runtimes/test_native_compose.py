@@ -123,3 +123,30 @@ def test_native_compose_raises_after_dns_retries_exhausted(monkeypatch):
     with pytest.raises(SandboxError, match="could not resolve peers on 'main'"):
         asyncio.run(processes.start(deployment))
     assert len([cmd for cmd in main_rt.commands if cmd[:2] == ["getent", "hosts"]]) == 5
+
+
+@pytest.mark.parametrize(
+    "health,expected",
+    [
+        ({}, None),
+        ({"Test": ["NONE"]}, None),
+        ({"Test": ["CMD", "true"]}, 20),
+        ({"Test": ["CMD", "true"], "Timeout": 5}, 20),
+        ({"Test": ["CMD", "true"], "Timeout": 30}, 30),
+    ],
+)
+def test_native_service_health_timeout(health, expected) -> None:
+    original = health.copy()
+    args = {
+        "argv": ["sleep", "1"],
+        "env": {},
+        "user": "app",
+        "shell": ["sh", "-c"],
+        "health": health,
+        "depends_on": {},
+        "aliases": ["app"],
+    }
+    service = NativeService.from_process(**args, min_health_timeout_ns=20)
+    assert service.health.get("Timeout") == expected
+    assert service.definition["networks"]["default"]["aliases"] == ["app"]
+    assert NativeService.from_process(**args).health == original == health
