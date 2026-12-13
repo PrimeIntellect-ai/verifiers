@@ -108,3 +108,8 @@ WORKDIR $ROOT
     child = text + "ARG ROOT\nENV APP=$ROOT/app\nWORKDIR $APP"
     assert dockerfile.workdir(child) == "/srv/app"
     assert dockerfile.env(child) == [(8, "APP", "/srv/app")]
+
+    # Child stages inherit the parent's value until a bare ARG reimports the global.
+    stages = "ARG D=/global\nFROM x AS base\nARG D=/stage\nFROM base\n"
+    assert dockerfile.workdir(stages + "WORKDIR $D") == "/stage"
+    assert dockerfile.workdir(stages + "ARG D\nWORKDIR $D") == "/global"

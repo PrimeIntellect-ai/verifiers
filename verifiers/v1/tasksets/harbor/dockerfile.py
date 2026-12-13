@@ -293,7 +293,7 @@ def _settings(
             name, given, default = directive.argument.partition("=")
             if given and name not in exported:
                 known[name] = _word(default, known)
-            elif name not in known and name in defaults:
+            elif name not in exported and name in defaults:
                 known[name] = defaults[name]
         elif directive.keyword == "ENV":
             assigned = _assignments(directive.argument, known)
