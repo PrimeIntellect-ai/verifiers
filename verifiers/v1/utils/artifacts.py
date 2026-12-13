@@ -105,8 +105,7 @@ async def validate_runtime_mounts(runtime: Runtime, sources: Iterable[str]) -> N
     )
     # Read procfs through exec: file downloads may require seeking to EOF.
     mountinfo = await _run(runtime, "cat /proc/self/mountinfo", "read mount table")
-    records = [line.split() for line in mountinfo.splitlines()]
-    mounted = {record[4] for record in records}
+    mounted = {line.split(None, 5)[4] for line in mountinfo.splitlines()}
     # Renaming a parent relocates a bind mount without introducing any symlinks.
     for target in mounts:
         escaped = re.sub(r"[ \t\n\\]", lambda m: f"\\{ord(m[0]):03o}", target)
@@ -124,79 +123,57 @@ async def collect(
     max_bytes: int = MAX_ARTIFACT_BYTES,
     sweep: bool = True,
 ) -> dict[str, bytes | None]:
-    """Tar the convention dir (when `sweep`) and every declared path out of `runtime`.
+    """Archive each declared path separately, keyed by its absolute source.
 
-    Keyed by source path; the values are tar archives. Insertion order is the order
-    they were declared, and a path cannot be collected twice.
-
-    A declared source that is missing raises: it was declared because grading needs it,
-    and grading a partial state scores the rollout wrong rather than failing it. The
-    implicit convention sweep is exempt — most tasks never write there.
-
-    Each source is archived separately so its exclude patterns stay local.
+    The optional sweep of `ARTIFACTS_DIR` comes first when enabled
+    and not explicitly declared. Missing optional sources map to None so restore clears them.
+    A missing required source or a duplicate declaration raises.
     """
     started = time.perf_counter()
     # Resolve relative sources against the runtime workdir. Joining also normalises
     # `/work/` to `/work`, so one tree cannot key two entries (the source is both the
     # dict key and `restore`'s rm -rf target).
     workdir = PurePosixPath(getattr(runtime.config, "workdir", "") or "/")
-    declared = [
-        a.model_copy(update={"source": str(workdir / a.source)})
-        for a in artifacts or []
-    ]
+    declared = artifacts or []
+    paths = [workdir / a.source for a in declared]
     convention = PurePosixPath(ARTIFACTS_DIR)
-    declared_paths = [PurePosixPath(artifact.source) for artifact in declared]
-    if not sweep or convention in declared_paths:
-        entries = declared
-    else:
-        sweep_excludes = [
-            str(path).lstrip("/")
-            for path in declared_paths
-            if path.is_relative_to(convention)
-        ]
-        entries = [
-            Artifact(
-                source=ARTIFACTS_DIR,
-                exclude=sweep_excludes,
-                required=False,
-            )
-        ]
-        for artifact, path in zip(declared, declared_paths, strict=True):
-            if convention.is_relative_to(path):
-                artifact = artifact.model_copy(
-                    update={
-                        "exclude": [
-                            *artifact.exclude,
-                            str(convention).lstrip("/"),
-                        ]
-                    }
-                )
-            entries.append(artifact)
+    sweep = sweep and convention not in paths
+    entries: dict[str, Artifact] = {}
+    if sweep:
+        entries[ARTIFACTS_DIR] = Artifact(
+            source=ARTIFACTS_DIR,
+            exclude=[str(p).lstrip("/") for p in paths if p.is_relative_to(convention)],
+            required=False,
+        )
+    for artifact, path in zip(declared, paths, strict=True):
+        source = str(path)
+        if source in entries:
+            raise RuntimeError(f"artifact {source!r} declared more than once")
+        update: dict[str, object] = {"source": source}
+        if sweep and convention.is_relative_to(path):
+            update["exclude"] = [*artifact.exclude, ARTIFACTS_DIR.lstrip("/")]
+        entries[source] = artifact.model_copy(update=update)
 
-    seen: set[str] = set()
-    for artifact in entries:
-        if artifact.source in seen:
-            raise RuntimeError(f"artifact {artifact.source!r} declared more than once")
-        seen.add(artifact.source)
-
-    # Batch roots to save remote round trips. Leave room below the shell argument
-    # limit for the command itself and further quoting by runtime transports.
-    batches: list[list[str]] = [[]]
+    # Budget for shell quoting once, keeping the original paths for mount checks.
+    batches: list[dict[str, str]] = [{}]
     batch_bytes = 0
-    for artifact in entries:
-        source_bytes = len(shlex.quote(artifact.source).encode()) + 1
+    for source in entries:
+        quoted = shlex.quote(source)
+        source_bytes = len(quoted.encode()) + 1
         if batches[-1] and batch_bytes + source_bytes > 8 * 1024:
-            batches.append([])
+            batches.append({})
             batch_bytes = 0
-        batches[-1].append(artifact.source)
+        batches[-1][source] = quoted
         batch_bytes += source_bytes
 
     existence: list[str] = []
-    for sources in batches:
-        await validate_runtime_mounts(runtime, sources)
+    for batch in batches:
+        await validate_runtime_mounts(runtime, batch)
+        if not batch:
+            continue
         output = await _run(
             runtime,
-            f"for source in {shlex.join(sources)}; do "
+            f"for source in {' '.join(batch.values())}; do "
             'if test -e "$source" || test -L "$source"; then echo 1; else echo 0; fi; '
             "done",
             "check artifact roots",
@@ -204,8 +181,7 @@ async def collect(
         existence.extend(output.splitlines())
     collected: dict[str, bytes | None] = {}
     budget = max_bytes
-    for artifact, exists in zip(entries, existence, strict=True):
-        source = artifact.source
+    for (source, artifact), exists in zip(entries.items(), existence, strict=True):
         if exists != "1":
             if not artifact.required:
                 collected[source] = None

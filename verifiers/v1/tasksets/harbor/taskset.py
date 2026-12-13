@@ -927,13 +927,10 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
 def parse_verifier_extras(
     task_dir: Path, parsed, harbor_config: HarborConfig
 ) -> tuple[list[HarborArtifact], list[CollectHook], VerifierConfig | None]:
-    """Harbor's `artifacts`, `[[verifier.collect]]` blocks, and verifier environment,
-    narrowed to what verifiers' verifier-runtime integration can honor.
+    """Read artifact declarations, collect hooks and the verifier environment.
 
-    The convention dir is deliberately not prepended here (Harbor's
-    `with_convention_entry` would): collection injects it itself, as an optional sweep.
-    Prepending it would make it an explicitly declared entry, and declared entries are
-    required — which would fail every task that never writes there.
+    Harbor artifacts are optional. Collection handles the implicit artifact
+    directory separately so nested declarations keep their own exclusions.
     """
     from harbor.models.task.artifacts import (
         effective_artifact_service,
