@@ -28,6 +28,7 @@ import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -51,6 +52,9 @@ from verifiers.v1.utils.artifacts import (
 from verifiers.v1.utils.decorators import reward
 from verifiers.v1.utils.env import resolve_env
 from verifiers.v1.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from harbor.models.task.verifier_mode import VerifierEnvironmentDefinition
 
 logger = get_logger(__name__)
 
@@ -823,7 +827,6 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
     # Harbor is optional, so imports stay deferred until a Harbor task loads.
     from harbor.environments.definition import should_upload_environment_dir
     from harbor.models.task.task import Task as HarborModelTask
-    from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
 
     harbor_task = HarborModelTask(task_dir)
     parsed = harbor_task.config
@@ -832,18 +835,16 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
             f"{task_dir.name}: multi-step Harbor tasks are not supported; "
             "select single-step tasks with --taskset.tasks"
         )
-    artifacts, hooks, verifier = parse_verifier_extras(task_dir, parsed, harbor_config)
+    artifacts, hooks = _parse_artifacts(task_dir, parsed)
+    verifier, definition = _parse_verifier_environment(
+        task_dir, parsed, harbor_task.paths, harbor_config
+    )
     environment = parsed.environment
     image = resolve_image(
         task_dir,
         environment.docker_image,
         harbor_config.require_image,
         harbor_config.ignore_dockerfile,
-    )
-    definition = (
-        resolve_verifier_environment_definition(parsed, harbor_task.paths)
-        if verifier is not None
-        else None
     )
     verifier_image = (
         resolve_image(
@@ -924,10 +925,10 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
     )
 
 
-def parse_verifier_extras(
-    task_dir: Path, parsed, harbor_config: HarborConfig
-) -> tuple[list[HarborArtifact], list[CollectHook], VerifierConfig | None]:
-    """Read artifact declarations, collect hooks and the verifier environment.
+def _parse_artifacts(
+    task_dir: Path, parsed
+) -> tuple[list[HarborArtifact], list[CollectHook]]:
+    """Read artifact declarations and collect hooks.
 
     Harbor artifacts are optional. Collection handles the implicit artifact
     directory separately so nested declarations keep their own exclusions.
@@ -979,13 +980,13 @@ def parse_verifier_extras(
                 f"{sorted(missing)} that environment/docker-compose.yaml does not declare"
             )
 
-    return artifacts, hooks, parse_verifier_environment(task_dir, parsed, harbor_config)
+    return artifacts, hooks
 
 
-def parse_verifier_environment(
-    task_dir: Path, parsed, harbor_config: HarborConfig
-) -> VerifierConfig | None:
-    """The box Harbor wants this task's verifier in, or None to grade in the agent's.
+def _parse_verifier_environment(
+    task_dir: Path, parsed, paths, harbor_config: HarborConfig
+) -> tuple[VerifierConfig | None, "VerifierEnvironmentDefinition | None"]:
+    """Resolve the verifier and reuse its checked definition for image selection.
 
     Harbor resolves `[verifier.environment]` if declared, else a deep copy of
     `[environment]` — so a mode-only `separate` lands on the task's own image and needs
@@ -994,7 +995,6 @@ def parse_verifier_environment(
     by Harbor: verifier image, tests build definition, then the agent environment.
     """
     from harbor.models.task.config import TaskOS
-    from harbor.models.task.paths import TaskPaths
     from harbor.models.task.verifier_mode import (
         VerifierEnvironmentMode,
         resolve_task_verifier_mode,
@@ -1002,16 +1002,16 @@ def parse_verifier_environment(
     )
 
     if resolve_task_verifier_mode(parsed) != VerifierEnvironmentMode.SEPARATE:
-        return None
+        return None, None
     if harbor_config.ignore_separate_verifier:
         logger.warning(
             "%s: asks for a separate verifier; grading in the agent's box anyway "
             "(--taskset.ignore-separate-verifier)",
             task_dir.name,
         )
-        return None
+        return None, None
 
-    definition = resolve_verifier_environment_definition(parsed, TaskPaths(task_dir))
+    definition = resolve_verifier_environment_definition(parsed, paths)
     if definition is None:  # unreachable while the mode is SEPARATE
         raise ValueError(f"{task_dir.name}: separate verifier resolved no environment")
     environment = definition.config
@@ -1025,7 +1025,7 @@ def parse_verifier_environment(
         )
 
     network = parsed.verifier.explicit_phase_policy() or environment.resolve_baseline()
-    return VerifierConfig(
+    verifier = VerifierConfig(
         # A declared environment states its own resources; what it leaves out is the
         # run's default, not the agent task's. A fresh copy is the task's environment,
         # so it keeps whatever the agent box resolved to.
@@ -1046,6 +1046,7 @@ def parse_verifier_environment(
         fresh_copy=not declared,
         network=harbor_network(network),
     )
+    return verifier, definition
 
 
 # Downloaded task directories are immutable. Cache the current task's environment
@@ -1062,12 +1063,14 @@ def make_tar(directory: Path) -> bytes:
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
         root = dataset_dir(self.config)
-        task_dirs = [
-            toml_path.parent
-            for toml_path in sorted(root.rglob("task.toml"))
-            if (self.config.tasks is None or toml_path.parent.name in self.config.tasks)
-        ]
-        if not task_dirs:
+        paths = root.rglob("task.toml")
+        if self.config.tasks is not None:
+            selected = set(self.config.tasks)
+            paths = (path for path in paths if path.parent.name in selected)
+        manifests = sorted(paths)
+        if not manifests:
             raise ValueError(f"no harbor tasks found in {root}")
-        for idx, task_dir in enumerate(task_dirs):
-            yield HarborTask(parse_task(task_dir, idx, self.config), self.config.task)
+        for idx, manifest in enumerate(manifests):
+            yield HarborTask(
+                parse_task(manifest.parent, idx, self.config), self.config.task
+            )
