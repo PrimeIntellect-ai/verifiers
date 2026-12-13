@@ -111,12 +111,31 @@ async def _release_client(client: Any) -> None:
 
 
 async def _wait_durable(client: Any, checkpoint_id: str) -> Any:
-    try:
-        return await client.wait_for_checkpoint(
-            checkpoint_id, timeout_seconds=_CHECKPOINT_DURABLE_SECONDS
-        )
-    except Exception as e:
-        raise SandboxError(f"prime checkpoint {checkpoint_id}: {e}") from e
+    """Wait for an upload to finish before teardown or a cross-node restore."""
+    remaining = float(_CHECKPOINT_DURABLE_SECONDS)
+    deadline = time.monotonic() + remaining
+    for delay in (0.5, 1.0, None):
+        try:
+            return await client.wait_for_checkpoint(
+                checkpoint_id, timeout_seconds=remaining
+            )
+        except Exception as error:
+            from prime_sandboxes import APIError
+
+            # The SDK retries 502–504, but a 500 on a status read can end the
+            # wait while a snapshot is still uploading. Keep retries of the
+            # same failed batch together so the SDK can combine them again.
+            if (
+                delay is not None
+                and isinstance(error, APIError)
+                and str(error).startswith("HTTP 500:")
+                and time.monotonic() + delay < deadline
+            ):
+                await asyncio.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    continue
+            raise SandboxError(f"prime checkpoint {checkpoint_id}: {error}") from error
 
 
 @asynccontextmanager
