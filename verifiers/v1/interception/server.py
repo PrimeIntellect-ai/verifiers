@@ -46,6 +46,7 @@ from verifiers.v1.configs.interception import InterceptionServerConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.dialects.base import (
     PROVIDER_CAPABILITY_POLICY_CODE,
+    has_sse_data,
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
@@ -263,7 +264,7 @@ async def _collect_stream(
     saw_terminal = False
     try:
         async for chunk in reply.chunks:
-            if not any(line.startswith(b"data:") for line in chunk.splitlines()):
+            if not has_sse_data(chunk):
                 continue
             events += chunk
             saw_terminal |= dialect.is_terminal_event(chunk)
