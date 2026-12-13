@@ -490,6 +490,25 @@ def message_prefix_len(
     return matched
 
 
+def _matches_tokens(
+    node: MessageNode,
+    physical: np.ndarray,
+    logical: np.ndarray | None,
+    *,
+    prefix: bool = False,
+) -> bool:
+    """Compare the two token streams once when both sides have identical spans."""
+    if logical is None and node.renderer_token_ids is not None:
+        logical = physical
+    if prefix:
+        physical = physical[: len(node.token_ids)]
+        if logical is not None:
+            logical = logical[: len(node.logical_ids)]
+    return same_tokens(node.token_ids, physical) and (
+        logical is None or same_tokens(node.logical_ids, logical)
+    )
+
+
 def _matching_node(
     trace: Trace,
     parent: int | None,
@@ -504,10 +523,7 @@ def _matching_node(
     key = _node_key(trace, parent, message, tools, dialect=dialect)
     for node_id in reversed(_head_index(trace, dialect).get(key, ())):
         node = trace.nodes[node_id]
-        if (token_ids is None or same_tokens(node.token_ids, token_ids)) and (
-            renderer_token_ids is None
-            or same_tokens(node.logical_ids, renderer_token_ids)
-        ):
+        if token_ids is None or _matches_tokens(node, token_ids, renderer_token_ids):
             return node_id
     return None
 
@@ -516,22 +532,16 @@ def _matching_prefix_node(
     trace: Trace,
     parent: int | None,
     message: Message,
-    prompt_ids: np.ndarray,
-    start: int,
-    stop: int,
-    renderer_prompt_ids: np.ndarray,
-    renderer_start: int,
-    renderer_stop: int,
+    token_ids: np.ndarray,
+    renderer_token_ids: np.ndarray | None,
     tools: list[Tool] | None = None,
     *,
     dialect: DialectName | None,
 ) -> int | None:
-    """Find the longest content-equivalent child matching inside `[start, stop]`.
+    """Recover an unattributed message using the longest matching child.
 
-    Renderers may leave a prompt-supplied assistant unattributed (`message_spans[i] is None`).
-    Its existing sampled node still owns physical tokens, so use those tokens to recover the
-    otherwise-missing message boundary. The next attributed message's start bounds the match:
-    a sampled variant must never consume tokens that the renderer assigned to that message.
+    A renderer can leave an assistant message unattributed. The supplied tokens
+    run to the next attributed message, so a child must fit within both spans.
     """
     key = _node_key(trace, parent, message, tools, dialect=dialect)
     best = None
@@ -539,15 +549,8 @@ def _matching_prefix_node(
     for node_id in reversed(_head_index(trace, dialect).get(key, ())):
         node = trace.nodes[node_id]
         length = len(node.token_ids)
-        renderer_end = renderer_start + len(node.logical_ids)
-        if (
-            length > best_length
-            and start + length <= stop
-            and renderer_end <= renderer_stop
-            and same_tokens(prompt_ids[start : start + length], node.token_ids)
-            and same_tokens(
-                renderer_prompt_ids[renderer_start:renderer_end], node.logical_ids
-            )
+        if length > best_length and _matches_tokens(
+            node, token_ids, renderer_token_ids, prefix=True
         ):
             best, best_length = node_id, length
     return best
@@ -647,13 +650,18 @@ class PendingTurn:
         """Record an input that terminated before model inference; returns the last
         prompt node's id, or None when the prompt was empty."""
         parent = self.prefix_node_ids[-1] if self.prefix_node_ids else None
+        # Another request may have filled part of the tail. After the first
+        # new node no existing child can have it as a parent.
+        appending = not self.trace.nodes
         for message in self.tail:
-            existing = _matching_node(
-                self.trace, parent, message, tools=self.tools, dialect=self.dialect
-            )
-            if existing is not None:
-                parent = existing
-                continue
+            if not appending:
+                existing = _matching_node(
+                    self.trace, parent, message, tools=self.tools, dialect=self.dialect
+                )
+                if existing is not None:
+                    parent = existing
+                    continue
+                appending = True
             self.trace.nodes.append(
                 MessageNode(
                     parent=parent,
@@ -726,10 +734,7 @@ def _replace_placeholder_routing_row(
     """Replace the prefix's placeholder routing row with the one this turn's prefill forwarded."""
     if not 1 <= off <= arr.shape[0]:
         return
-    # Only assistant (`sampled`) nodes are affected: the model forward isn't run on  the final
-    # generated token for such turns, meaning its routing decisions are fundamentally unavailable.
-    # But, because routing needs one row per token, that row instead receives an inaccurate
-    # placeholder, attempt to fix up below.
+    # Only sampled nodes can have a placeholder for an unforwarded final token.
     node_with_placeholder = None
     for nid in reversed(prefix_node_ids):
         if len(trace.nodes[nid].token_ids):
@@ -962,14 +967,15 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     # turns use message identity. Because commit is synchronous, once this loop stops the rest of
     # the tail can be appended without another request interleaving.
     boundary = 0
-    while len(prefix) < len(prompt):
+    while trace.nodes and len(prefix) < len(prompt):
         i = len(prefix)
         span = _span_at(spans, i)
         end = span[1] if span else path_len
         renderer_span = _span_at(renderer_spans, i)
         renderer_end = renderer_span[1] if renderer_span else renderer_path_len
         parent = prefix[-1] if prefix else None
-        if tokens is not None and span is None:
+        unspanned = tokens is not None and span is None
+        if unspanned:
             # Projection preserves message positions. Consecutive unattributed
             # messages share the same next boundary in both token streams.
             boundary = max(boundary, i + 1)
@@ -977,38 +983,44 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
                 boundary += 1
             next_span = _span_at(spans, boundary)
             next_renderer_span = _span_at(renderer_spans, boundary)
+            end = next_span[0] if next_span else len(prompt_ids)
+            renderer_end = (
+                next_renderer_span[0]
+                if next_renderer_span
+                else len(renderer_prompt_ids)
+            )
+            if end < path_len or renderer_end < renderer_path_len:
+                break
+        logical = (
+            renderer_prompt_ids[renderer_path_len:renderer_end]
+            if expanded or renderer_path_len != path_len or renderer_end != end
+            else None
+        )
+        if unspanned:
             existing = _matching_prefix_node(
                 trace,
                 parent,
                 prompt[i],
-                prompt_ids,
-                path_len,
-                next_span[0] if next_span else len(prompt_ids),
-                renderer_prompt_ids,
-                renderer_path_len,
-                next_renderer_span[0]
-                if next_renderer_span
-                else len(renderer_prompt_ids),
+                prompt_ids[path_len:end],
+                logical,
                 tools=turn.tools,
                 dialect=turn.dialect,
             )
-            if existing is not None:
-                end += len(trace.nodes[existing].token_ids)
-                renderer_end += len(trace.nodes[existing].logical_ids)
         else:
             existing = _matching_node(
                 trace,
                 parent,
                 prompt[i],
                 prompt_ids[path_len:end] if tokens is not None else None,
-                renderer_prompt_ids[renderer_path_len:renderer_end]
-                if tokens is not None
-                else None,
+                logical,
                 tools=turn.tools,
                 dialect=turn.dialect,
             )
         if existing is None:
             break
+        if unspanned:
+            end = path_len + len(trace.nodes[existing].token_ids)
+            renderer_end = renderer_path_len + len(trace.nodes[existing].logical_ids)
         prefix.append(existing)
         path_len = end
         renderer_path_len = renderer_end
@@ -1027,7 +1039,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_span = _span_at(renderer_spans, i)
         renderer_end = renderer_span[1] if renderer_span else renderer_start
         trace.nodes.append(
-            MessageNode.model_construct(
+            MessageNode(
                 parent=parent,
                 tools=turn.tools if parent is None else [],
                 message=prompt[i],
@@ -1054,7 +1066,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     sampled = np.zeros(len(gen_prompt) + len(comp_ids), dtype=np.bool_)
     sampled[len(gen_prompt) :] = True
     trace.nodes.append(
-        MessageNode.model_construct(
+        MessageNode(
             parent=parent,
             tools=turn.tools if parent is None else [],
             message=response.message,
