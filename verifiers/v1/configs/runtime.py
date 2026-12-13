@@ -36,20 +36,19 @@ def validate_mounts(mounts: dict[str, Mount]) -> dict[str, Mount]:
         path = PurePosixPath("/" + target.lstrip("/"))
         if (
             not target.startswith("/")
-            or path == PurePosixPath("/")
+            or path.parts == ("/",)
             or ".." in path.parts
             or "\x00" in target
         ):
             raise ValueError(
                 f"mount target {target!r} must be an absolute path below '/' with no '..' or NUL"
             )
-        if index.overlaps(path):
+        if not index.add(path):
             raise ValueError(f"mount target {target!r} overlaps another mount")
         if _RESERVED_MOUNTS.overlaps(path):
             raise ValueError(
                 "/tmp and /var/tmp are reserved for runtime and artifact staging"
             )
-        index.add(path)
         paths[str(path)] = mount
     return paths
 

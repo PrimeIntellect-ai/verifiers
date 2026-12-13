@@ -14,25 +14,36 @@ CACHE_DIR = home_dir() / ".cache" / "verifiers"
 
 
 class PathIndex:
-    """Index POSIX paths by component for lexical ancestor and descendant checks."""
+    """Index outermost POSIX paths. A key maps to its children or None for a claim."""
 
     def __init__(self, *paths: PurePosixPath) -> None:
-        self._trees: dict[str, dict] = {}
+        self._trees: dict[str, dict | None] = {}
         for path in paths:
             self.add(path)
 
-    def add(self, path: PurePosixPath) -> None:
-        node = self._trees.setdefault(path.anchor, {})
+    def add(self, path: PurePosixPath) -> bool:
+        """Record the path and return whether it was disjoint from earlier claims."""
+        # The anchor separates relative and absolute paths. For ".", which has
+        # no parts, the anchor itself is the final key.
+        node = self._trees
+        key = path.anchor
         for part in path.parts:
-            node = node.setdefault(part, {})
-        node[None] = None  # Marks an exact path, including one with children.
+            node = node.setdefault(key, {})
+            if node is None:
+                return False  # A claimed ancestor already covers this path.
+            key = part
+        disjoint = key not in node
+        node[key] = None  # Drop descendants covered by the new claim.
+        return disjoint
 
     def overlaps(self, path: PurePosixPath) -> bool:
-        node = self._trees.get(path.anchor)
+        node = self._trees
+        key = path.anchor
         for part in path.parts:
-            if not node:
+            if key not in node:
                 return False
-            if None in node:
+            node = node[key]
+            if node is None:
                 return True
-            node = node.get(part)
-        return bool(node)  # An exact path or a subtree below it.
+            key = part
+        return key in node  # An exact claim or a subtree below it.
