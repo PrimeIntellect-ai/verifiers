@@ -11,8 +11,8 @@ import signal
 import sys
 import traceback
 from contextlib import AsyncExitStack, suppress
-from dataclasses import asdict, dataclass
-from typing import Any
+from io import StringIO
+from typing import Any, TypedDict
 
 import httpx
 from acp import (
@@ -38,8 +38,7 @@ from acp.schema import (
 MAX_PACKET_BYTES = 128 * 1024 * 1024
 
 
-@dataclass(frozen=True)
-class ACPTurn:
+class ACPTurn(TypedDict):
     reply: str
     stop_reason: str | None
     response_metadata: dict[str, Any]
@@ -88,41 +87,36 @@ class VerifiersACPClient(Client):
     def __init__(self) -> None:
         self.gate: ToolGate | None = None
         self.prompt_task: asyncio.Task | None = None
-        self.visible_reply = ""
+        self.reset()
+
+    def reset(self) -> None:
+        self._reply = StringIO()
         self.message_id: str | None = None
         self.stop_reason: str | None = None
         self.response_metadata: dict[str, Any] = {}
         self.update_metadata: list[dict[str, Any]] = []
 
-    def reset(self) -> None:
-        self.visible_reply = ""
-        self.message_id = None
-        self.stop_reason = None
-        self.response_metadata = {}
-        self.update_metadata = []
-
     def turn_result(self) -> ACPTurn:
         return ACPTurn(
-            reply=self.visible_reply,
+            reply=self._reply.getvalue(),
             stop_reason=self.stop_reason,
             response_metadata=self.response_metadata,
-            update_metadata=self.update_metadata,
+            update_metadata=self.update_metadata.copy(),
         )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        metadata = dict(kwargs)
         if isinstance(field_meta := getattr(update, "field_meta", None), dict):
-            metadata.update(field_meta)
-        if metadata:
-            self.update_metadata.append(metadata)
+            kwargs.update(field_meta)
+        if kwargs:
+            self.update_metadata.append(kwargs)
         if isinstance(update, AgentMessageChunk) and isinstance(
             update.content, TextContentBlock
         ):
             message_id = getattr(update, "message_id", None)
             if message_id is not None and message_id != self.message_id:
-                self.visible_reply = ""
+                self._reply = StringIO()
                 self.message_id = message_id
-            self.visible_reply += update.content.text
+            self._reply.write(update.content.text)
 
     async def request_permission(
         self,
@@ -408,7 +402,7 @@ class Server:
         try:
             if operation == "prompt":
                 async with self.prompt_lock:
-                    result = asdict(await session.run(request["config"]))
+                    result = await session.run(request["config"])
             elif operation == "steer":
                 result = await session.steer(
                     request["message"], request.get("message_id")
@@ -419,7 +413,7 @@ class Server:
                 result = {"response_metadata": await session.close()}
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
-            response = {"ok": True, "result": result}
+            response: dict[str, Any] = {"ok": True, "result": result}
         except Exception as error:  # noqa: BLE001 - serialize protocol failures
             traceback.print_exc()
             response = {
@@ -431,11 +425,11 @@ class Server:
                 response["error"] = error.data.get("details") or str(error)
                 response["error_data"] = error.data
             if operation == "prompt":
-                response["result"] = asdict(session.client.turn_result())
+                response["result"] = session.client.turn_result()
         response["id"] = request.get("id")
         return response
 
-    def spawn(self, request: dict, reply) -> asyncio.Task:
+    def spawn(self, request: dict, reply) -> None:
         """Handle `request` in a task of its own and hand its response to `reply`."""
 
         async def run() -> None:
@@ -444,7 +438,6 @@ class Server:
         task = asyncio.create_task(run())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
-        return task
 
     async def close(self) -> None:
         for task in self.tasks:
@@ -471,6 +464,7 @@ async def serve_stream() -> None:
                 reply(await server.handle(request))
                 break
             server.spawn(request, reply)
+            del request
     finally:
         await server.close()
 

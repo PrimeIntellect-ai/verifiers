@@ -193,14 +193,17 @@ class _PacketReader:
         self._source = source.__aiter__()
         self._buffer = bytearray()
 
-    async def _readexactly(self, size: int) -> bytes:
+    async def _readexactly(self, size: int) -> bytearray:
         while len(self._buffer) < size:
             try:
                 self._buffer.extend(await anext(self._source))
             except StopAsyncIteration as e:
                 raise EOFError("ACP process closed its stdout") from e
-        data = bytes(self._buffer[:size])
-        del self._buffer[:size]
+        if len(self._buffer) == size:
+            data, self._buffer = self._buffer, bytearray()
+        else:
+            data = self._buffer[:size]
+            del self._buffer[:size]
         return data
 
     async def read(self) -> JsonObject:
@@ -239,7 +242,6 @@ class ACPHarnessSession(HarnessSession):
         )
         self.config = config
         self._process: RuntimeProcess | None = None
-        self._reader: _PacketReader | None = None
         self._stderr_tail = bytearray()
         self._stderr_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
@@ -287,8 +289,8 @@ class ACPHarnessSession(HarnessSession):
             return
         process = await self.runtime.exec(program, self.config.env)
         self._process = process
-        self._reader = _PacketReader(process.stdout)
-        self._response_task = asyncio.create_task(self._read_responses(self._reader))
+        reader = _PacketReader(process.stdout)
+        self._response_task = asyncio.create_task(self._read_responses(reader))
         self._stderr_task = asyncio.create_task(self._drain_stderr(process.stderr))
 
     async def _read_responses(self, reader: _PacketReader) -> None:
@@ -298,6 +300,8 @@ class ACPHarnessSession(HarnessSession):
                 future = self._responses.get(response.get("id"))
                 if future is not None and not future.done():
                     future.set_result(response)
+                # Release the last packet before waiting for the next prompt.
+                del response, future
         except BaseException as error:  # noqa: BLE001 - settle callers on disconnect or shutdown
             for future in self._responses.values():
                 if not future.done():
@@ -552,7 +556,6 @@ class ACPHarnessSession(HarnessSession):
                     continue
         finally:
             self._process = None
-            self._reader = None
             self._response_task = None
             if response_task is not None:
                 response_task.cancel()
