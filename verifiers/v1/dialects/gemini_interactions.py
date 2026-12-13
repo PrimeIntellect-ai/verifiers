@@ -465,20 +465,13 @@ def response_from_wire(interaction: GeminiInteraction) -> Response:
         )
     )
     usage = None
-    if interaction.usage is not None:
-        u = interaction.usage
-        total_in = (u.total_input_tokens or 0) + (u.total_tool_use_tokens or 0)
-        cached = u.total_cached_tokens
-        thoughts = u.total_thought_tokens
-        # Interactions reports total_output_tokens excluding thought tokens and
-        # total_input_tokens including cached tokens; vf keeps prompt/cached disjoint
-        # and reasoning as a subset of completion tokens.
-        completion = (u.total_output_tokens or 0) + (thoughts or 0)
-        usage = Usage(
-            prompt_tokens=max(0, total_in - (cached or 0)),
-            completion_tokens=completion,
-            cached_input_tokens=cached,
-            reasoning_tokens=thoughts,
+    if (u := interaction.usage) is not None:
+        usage = Usage.from_gemini(
+            prompt=u.total_input_tokens,
+            tools=u.total_tool_use_tokens,
+            cached=u.total_cached_tokens,
+            output=u.total_output_tokens,
+            thoughts=u.total_thought_tokens,
             cost=u.cost,
         )
     return Response(

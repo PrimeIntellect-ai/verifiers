@@ -214,26 +214,51 @@ class Usage(BaseModel):
         )
 
     @classmethod
+    def from_gemini(
+        cls,
+        *,
+        prompt: int | None,
+        tools: int | None,
+        cached: int | None,
+        output: int | None,
+        thoughts: int | None,
+        cost: float | None,
+    ) -> "Usage":
+        """Gemini counts cache hits in input and reports thoughts outside output."""
+        return cls(
+            prompt_tokens=max(0, (prompt or 0) + (tools or 0) - (cached or 0)),
+            completion_tokens=(output or 0) + (thoughts or 0),
+            cached_input_tokens=cached,
+            reasoning_tokens=thoughts,
+            cost=cost,
+        )
+
+    @classmethod
     def aggregate(cls, usages: Iterable["Usage"]) -> "Usage | None":
-        """Sum per-response usage while preserving whether cache usage was reported."""
+        """Sum token counts and costs, leaving unreported optional fields as None."""
         values = list(usages)
         if not values:
             return None
-        # For the optional fields (cached / reasoning / cost), sum the responses that report them
-        # and yield None only when *no* response does — so one response omitting a field (e.g. a
-        # judge whose provider doesn't report reasoning or cost) doesn't null out the whole total.
-        cached = [
-            u.cached_input_tokens for u in values if u.cached_input_tokens is not None
-        ]
-        reasoning = [
-            u.reasoning_tokens for u in values if u.reasoning_tokens is not None
-        ]
-        costs = [u.cost for u in values if u.cost is not None]
+        prompt = completion = 0
+        cached: int | None = None
+        reasoning: int | None = None
+        costs: list[float] = []
+        for usage in values:
+            prompt += usage.prompt_tokens
+            completion += usage.completion_tokens
+            # A reported zero is distinct from a field no provider reported.
+            if (count := usage.cached_input_tokens) is not None:
+                cached = (cached or 0) + count
+            if (count := usage.reasoning_tokens) is not None:
+                reasoning = (reasoning or 0) + count
+            if (cost := usage.cost) is not None:
+                costs.append(cost)
+
         return cls(
-            prompt_tokens=sum(usage.prompt_tokens for usage in values),
-            completion_tokens=sum(usage.completion_tokens for usage in values),
-            cached_input_tokens=sum(cached) if cached else None,
-            reasoning_tokens=sum(reasoning) if reasoning else None,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            cached_input_tokens=cached,
+            reasoning_tokens=reasoning,
             cost=sum(costs) if costs else None,
         )
 

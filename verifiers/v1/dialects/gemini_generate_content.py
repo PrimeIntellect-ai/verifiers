@@ -475,19 +475,13 @@ def response_from_wire(resp: GenerateContentResponse) -> Response:
                 finish = "tool_calls"
 
     usage = None
-    if resp.usageMetadata is not None:
-        u = resp.usageMetadata
-        total_in = (u.promptTokenCount or 0) + (u.toolUsePromptTokenCount or 0)
-        cached = u.cachedContentTokenCount
-        thoughts = u.thoughtsTokenCount
-        # generateContent reports promptTokenCount inclusive of cachedContentTokenCount
-        # and candidatesTokenCount exclusive of thoughtsTokenCount.
-        completion = (u.candidatesTokenCount or 0) + (thoughts or 0)
-        usage = Usage(
-            prompt_tokens=max(0, total_in - (cached or 0)),
-            completion_tokens=completion,
-            cached_input_tokens=cached,
-            reasoning_tokens=thoughts,
+    if (u := resp.usageMetadata) is not None:
+        usage = Usage.from_gemini(
+            prompt=u.promptTokenCount,
+            tools=u.toolUsePromptTokenCount,
+            cached=u.cachedContentTokenCount,
+            output=u.candidatesTokenCount,
+            thoughts=u.thoughtsTokenCount,
             cost=u.cost,
         )
     return Response(

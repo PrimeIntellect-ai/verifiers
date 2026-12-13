@@ -1379,8 +1379,8 @@ class _EpisodeAgent(Agent):
                     ]
                     if agent._on_discard is not None:
                         agent._on_discard(child)
-                    if child.usage is not None:
-                        trace.extra_usage.append(child.usage)
+                    if (usage := child.usage) is not None:
+                        trace.extra_usage.append(usage)
                     trace.extra_usage.extend(child.extra_usage)
                 raise
             else:

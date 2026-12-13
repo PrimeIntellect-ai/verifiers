@@ -3,7 +3,7 @@
 Request parsing maps Anthropic content blocks onto the typed messages; response parsing reads
 the content blocks of a `Message`. Relay-only: the eval client forwards the program's native JSON to a
 `/v1/messages` endpoint (auth is `x-api-key`, not Bearer) and this dialect parses a copy for the
-trace. `count_tokens` is relayed as native JSON (an `aux_route`), never recorded.
+trace. `count_tokens` is relayed as native JSON (one of `aux_routes`), never recorded.
 """
 
 import json
@@ -338,7 +338,7 @@ def response_from_wire(message: AnthropicMessage) -> Response:
     state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
     finish = STOP_REASONS.get(message.stop_reason or "")
     provider_usage = message.usage
-    output_details = provider_usage.model_dump().get("output_tokens_details")
+    output_details = provider_usage.output_tokens_details
     # Anthropic reports three disjoint input buckets. Cache writes are uncached work;
     # cache reads are the reusable subset exposed separately by vf.Usage.
     usage = Usage(
@@ -348,9 +348,7 @@ def response_from_wire(message: AnthropicMessage) -> Response:
         cached_input_tokens=provider_usage.cache_read_input_tokens,
         # This is a re-tokenized raw-thinking estimate inside output_tokens, not the
         # token count of the visible thinking summary.
-        reasoning_tokens=output_details.get("thinking_tokens")
-        if output_details
-        else None,
+        reasoning_tokens=output_details.thinking_tokens if output_details else None,
         cost=getattr(provider_usage, "cost", None),
     )
     return Response(
