@@ -150,8 +150,7 @@ def stages(text: str) -> List[Stage]:
 
 
 def final_stages(text: str) -> List[Stage]:
-    """The stages the image is built from, base first: the last stage, the earlier stage it builds `FROM` by name, and
-    so on; the first one's `image` is the image the build starts from. Empty when the Dockerfile has no `FROM`."""
+    """Follow named FROM references from the final stage and return the chain base first."""
     built = stages(text)
     chain: List[Stage] = []
     index: Optional[int] = len(built) - 1 if built else None
@@ -268,10 +267,11 @@ def env(
 
 
 def workdir(text: str, base: Optional[str] = None) -> Optional[str]:
-    """The directory the image is left in: each `WORKDIR` of the final stages resolved as Docker resolves it (quotes
-    removed, `$VAR` expanded from the stages' `ENV`, a relative one joined to the one before), from `base`, the base
-    image's own (None: not known). None when it is not known: no `WORKDIR` and no `base`, a relative one with no known
-    directory before it, or a variable no `ENV` sets, until a later absolute one."""
+    """Resolve WORKDIR against the base directory and preceding ENV assignments.
+
+    An unknown variable or missing base leaves the directory unknown until the
+    next absolute path.
+    """
     known: Dict[str, str] = {}
     cwd = base
     for directive in _final(text):

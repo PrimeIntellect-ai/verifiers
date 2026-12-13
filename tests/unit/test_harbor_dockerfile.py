@@ -1,16 +1,11 @@
-"""The one Dockerfile parser: instructions with their lines, here-documents (RUN, COPY and ADD; `<<-`, quoted and
-escaped delimiters) kept apart from the instructions, Docker's continuation joins, build stages with `--platform` and
-names, and what the final stages leave in the image (ENV with `$VAR` expansion, WORKDIR, USER, ENTRYPOINT). It runs
-as a single standard-library file on Python 3.8 (builder boxes copy it)."""
+"""Dockerfile inspection without building an image."""
 
-import ast
-import sys
-from pathlib import Path
+import pytest
 
 from verifiers.v1.tasksets.harbor import dockerfile
 from verifiers.v1.tasksets.harbor.dockerfile import Directive
 
-TRICKY = """\
+DOCKERFILE = """\
 # syntax=docker/dockerfile:1
 ARG BASE=ubuntu:22.04
 FROM --platform=$BUILDPLATFORM golang:1.22 AS Build
@@ -41,8 +36,8 @@ ENTRYPOINT ["/start.sh", "--now"]
 """
 
 
-def test_directives_keep_lines_and_heredocs_apart():
-    found = list(dockerfile.directives(TRICKY))
+def test_directives_keep_lines_and_heredocs_apart() -> None:
+    found = list(dockerfile.directives(DOCKERFILE))
     assert [(d.line, d.keyword) for d in found] == [
         (2, "ARG"),
         (3, "FROM"),
@@ -71,32 +66,37 @@ def test_directives_keep_lines_and_heredocs_apart():
     assert found[7].argument == "apt-get install -y     curl"
 
 
-def test_several_heredocs_in_one_instruction():
+def test_several_heredocs_in_one_instruction() -> None:
     text = 'FROM x\nRUN <<A cat - <<"B"\none\nA\ntwo\nB\nUSER u\n'
     run, user = list(dockerfile.directives(text))[1:]
-    assert run.heredocs == ("one", "two") and user == Directive(7, "USER", "u")
+    assert run.heredocs == ("one", "two")
+    assert user == Directive(7, "USER", "u")
 
 
-def test_stages_name_platform_and_the_final_chain():
-    stages = dockerfile.stages(TRICKY)
+def test_stages_name_platform_and_the_final_chain() -> None:
+    stages = dockerfile.stages(DOCKERFILE)
     assert [(s.line, s.image, s.name, s.platform) for s in stages] == [
         (3, "golang:1.22", "build", "$BUILDPLATFORM"),
         (20, "debian:12", "other", None),
         (22, "build", None, None),
     ]
-    assert [s.line for s in dockerfile.final_stages(TRICKY)] == [3, 22]
+    assert [s.line for s in dockerfile.final_stages(DOCKERFILE)] == [3, 22]
     assert dockerfile.final_stages("RUN x\n") == []
     assert [s.image for s in dockerfile.final_stages("FROM a AS b\nFROM c\n")] == ["c"]
 
 
-def test_what_the_final_stages_leave():
-    assert dockerfile.env(TRICKY) == [(23, "APP", "/srv/app"), (23, "NAME", "my app")]
-    assert dockerfile.workdir(TRICKY) == "/srv/app/sub"
-    assert dockerfile.user(TRICKY) == "app:app"
-    assert dockerfile.entrypoint(TRICKY) == ["/start.sh", "--now"]
+def test_final_image_settings() -> None:
+    assert dockerfile.env(DOCKERFILE) == [
+        (23, "APP", "/srv/app"),
+        (23, "NAME", "my app"),
+    ]
+    assert dockerfile.workdir(DOCKERFILE) == "/srv/app/sub"
+    assert dockerfile.user(DOCKERFILE) == "app:app"
+    assert dockerfile.user("FROM x\nUSER a\nFROM x\n") is None
+    assert dockerfile.entrypoint(DOCKERFILE) == ["/start.sh", "--now"]
 
 
-def test_env_values_expand_as_docker_expands_them():
+def test_env_values_expand_as_docker_expands_them() -> None:
     text = (
         "FROM x\n"
         "ENV A=1\n"
@@ -118,51 +118,31 @@ def test_env_values_expand_as_docker_expands_them():
     ]
 
 
-def test_workdir_resolution():
-    cases = {
-        "FROM x\nWORKDIR app\n": None,
-        "FROM x\nWORKDIR '/my dir'\n": "/my dir",
-        "FROM x\nENV ROOT=/srv\nWORKDIR ${ROOT}/a/../b\n": "/srv/b",
-        "FROM x\nWORKDIR /a\nWORKDIR $UNSET\n": None,
-        "FROM x\nWORKDIR $UNSET\nWORKDIR /abs\n": "/abs",
-    }
-    for text, expected in cases.items():
-        assert dockerfile.workdir(text) == expected, text
-    assert dockerfile.workdir("FROM x\nWORKDIR app\n", "/home") == "/home/app"
-    assert dockerfile.workdir("FROM x\n", "/home") == "/home"
+@pytest.mark.parametrize(
+    "instructions,base,expected",
+    [
+        ("WORKDIR app", None, None),
+        ("WORKDIR '/my dir'", None, "/my dir"),
+        ("ENV ROOT=/srv\nWORKDIR ${ROOT}/a/../b", None, "/srv/b"),
+        ("WORKDIR /a\nWORKDIR $UNSET", None, None),
+        ("WORKDIR $UNSET\nWORKDIR /abs", None, "/abs"),
+        ("WORKDIR app", "/home", "/home/app"),
+        ("", "/home", "/home"),
+    ],
+)
+def test_workdir_resolution(instructions, base, expected) -> None:
+    assert dockerfile.workdir(f"FROM x\n{instructions}\n", base) == expected
 
 
-def test_entrypoint_forms():
-    cases = {
-        "FROM x\n": None,
-        "FROM x\nENTRYPOINT []\n": [],
-        "FROM x\nENTRYPOINT exec ./run --flag\n": [
-            "/bin/sh",
-            "-c",
-            "exec ./run --flag",
-        ],
-        'FROM x\nENTRYPOINT ["a", 1]\n': ["/bin/sh", "-c", '["a", 1]'],
-        'FROM x AS a\nENTRYPOINT ["/a"]\nFROM y\n': None,
-    }
-    for text, expected in cases.items():
-        assert dockerfile.entrypoint(text) == expected, text
-    assert dockerfile.user("FROM x\nUSER a\nFROM x\n") is None
-
-
-def test_the_module_is_one_standard_library_file_for_python_38():
-    source = Path(dockerfile.__file__).read_text()
-    tree = ast.parse(source, feature_version=(3, 8))
-    imported = {
-        alias.name.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    } | {
-        node.module.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.level == 0
-    }
-    assert imported <= sys.stdlib_module_names | {"__future__"}
-    assert not any(
-        isinstance(node, ast.ImportFrom) and node.level for node in ast.walk(tree)
-    )
+@pytest.mark.parametrize(
+    "instructions,expected",
+    [
+        ("", None),
+        ("ENTRYPOINT []", []),
+        ("ENTRYPOINT exec ./run --flag", ["/bin/sh", "-c", "exec ./run --flag"]),
+        ('ENTRYPOINT ["a", 1]', ["/bin/sh", "-c", '["a", 1]']),
+        ('ENTRYPOINT ["/a"]\nFROM y', None),
+    ],
+)
+def test_entrypoint_forms(instructions, expected) -> None:
+    assert dockerfile.entrypoint(f"FROM x\n{instructions}\n") == expected

@@ -1,5 +1,4 @@
-"""Host reads of a task folder: a link anywhere under it, a hard link, `..` and a FIFO are refused; a missing file
-is None; a directory's files are read in path order."""
+"""Task file reads stay inside the task directory."""
 
 import os
 
@@ -43,7 +42,7 @@ def test_nothing_leads_out_of_the_task(task):
         "linked-dir/secret",
         "hard.toml",
         "../secret",
-        "/etc/passwd",
+        str(secret),
         "pipe",
         "environment",
     ):
