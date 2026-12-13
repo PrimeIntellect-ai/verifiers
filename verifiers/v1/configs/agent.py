@@ -188,7 +188,11 @@ def resolve_agent(
     defaults = (
         sampling if sampling is not None and spec.client is None else SamplingConfig()
     )
-    overrides = (spec.sampling or SamplingConfig()).model_dump(exclude_unset=True)
+    overrides = (
+        spec.sampling.model_dump(exclude_unset=True)
+        if spec.sampling is not None
+        else {}
+    )
     merged = {**defaults.model_dump(), **merge_defaults(defaults, overrides)}
     if spec.max_turn_tokens is not None:
         max_tokens = merged.get("max_tokens")

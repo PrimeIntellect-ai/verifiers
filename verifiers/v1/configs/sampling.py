@@ -22,6 +22,8 @@ class SamplingConfig(BaseModel):
         """Use one key per parameter before merging overrides, retaining null clears."""
         if not isinstance(data, dict):
             return data
+        if "extra_body" not in data and "max_completion_tokens" not in data:
+            return dict(data)
         normalized = {}
         for layer in (data.get("extra_body") or {}, data):
             layer = dict(layer)

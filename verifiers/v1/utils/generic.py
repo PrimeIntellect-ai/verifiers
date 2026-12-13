@@ -41,6 +41,14 @@ def deep_merge(base: dict, override: dict) -> dict:
     return merged
 
 
+def _identity(config: BaseModel) -> dict:
+    return {
+        key: getattr(config, key)
+        for key in ("id", "type")
+        if key in type(config).model_fields
+    }
+
+
 def merge_defaults(defaults: BaseModel, raw: dict | None) -> dict:
     """Fill in a raw config block with the values that `defaults` sets, e.g. a
     group's shared knobs under each member's own block.
@@ -55,13 +63,9 @@ def merge_defaults(defaults: BaseModel, raw: dict | None) -> dict:
     `{type = "grpo", kl = 0.5}`, and `{type = "max_rl"}` stays `{type = "max_rl"}`.
     """
     raw = dict(raw or {})
-    if isinstance(defaults, SamplingConfig):
+    if raw and isinstance(defaults, SamplingConfig):
         raw = SamplingConfig.model_validate(raw).model_dump(exclude_unset=True)
-    identity = {
-        k: getattr(defaults, k)
-        for k in ("id", "type")
-        if k in type(defaults).model_fields
-    }
+    identity = _identity(defaults)
     if any(key in raw and raw[key] != value for key, value in identity.items()):
         return raw
     for name, value in defaults:
@@ -78,20 +82,26 @@ def _dump_set(config: BaseModel) -> dict:
     only matches the field's default, which may itself be built with arguments. A
     dumped sub-config always includes its `id`/`type`, because `deep_merge` detects a
     switch only when both sides name it."""
+    if type(config) is SamplingConfig:
+        # Its declared fields are scalars. Include extras whole, even nested models.
+        return config.model_dump(
+            include=config.model_fields_set.union(config.model_extra or {})
+        )
+
     dump = {}
     for name, field in type(config).model_fields.items():
         value = getattr(config, name)
         if isinstance(value, BaseModel):
             nested = _dump_set(value)
             if name not in config.model_fields_set:
+                if not nested:
+                    continue
                 default = field.get_default(
                     call_default_factory=True, validated_data=config.__dict__
                 )
                 if isinstance(default, BaseModel) and nested == _dump_set(default):
                     continue
-            if nested or name in config.model_fields_set:
-                keys = [k for k in ("id", "type") if k in type(value).model_fields]
-                dump[name] = {**{k: getattr(value, k) for k in keys}, **nested}
+            dump[name] = {**_identity(value), **nested}
         elif name in config.model_fields_set:
             dump[name] = config.model_dump(include={name})[name]
     # Extra fields of an `extra="allow"` model exist only because they were set.
