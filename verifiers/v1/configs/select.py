@@ -4,6 +4,7 @@
 import math
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
@@ -48,8 +49,10 @@ class TaskMatchConfig(BaseConfig):
             value = [value]
         items: list[int | str] = []
         for item in value:
-            parts = item.split(",") if isinstance(item, str) else [item]
-            items.extend(_parse_idx_item(part) for part in parts)
+            if isinstance(item, str) and "," in item:
+                items.extend(_parse_idx_item(part) for part in item.split(","))
+            else:
+                items.append(_parse_idx_item(item))
         return items
 
     @model_validator(mode="after")
@@ -57,11 +60,11 @@ class TaskMatchConfig(BaseConfig):
         for field, path in self.files:
             if path is None:
                 continue
-            lines = [line.strip() for line in path.read_text().splitlines()]
-            entries = [line for line in lines if line]
+            entries = filter(None, map(str.strip, path.read_text().splitlines()))
             if field == "idx":
-                entries = [_parse_idx_item(entry) for entry in entries]
-            getattr(self, field).extend(entries)
+                self.idx.extend(_parse_idx_item(entry) for entry in entries)
+            else:
+                getattr(self, field).extend(entries)
         self.files = TaskMatchFilesConfig()
         return self
 
@@ -71,16 +74,16 @@ class TaskMatchConfig(BaseConfig):
 
     def idx_ranges(self) -> list[range]:
         """`idx` as ranges; an open-ended slice stops at `sys.maxsize`."""
-        ranges: list[range] = []
+        return [
+            range(item, item + 1) if isinstance(item, int) else _slice_range(item)
+            for item in self.idx
+        ]
+
+    def idx_slices(self) -> Iterator[tuple[str, range]]:
+        """Yield just the slices, leaving individual positions as integers."""
         for item in self.idx:
-            if isinstance(item, int):
-                ranges.append(range(item, item + 1))
-                continue
-            start, stop, step = (item.split(":") + [""])[:3]
-            ranges.append(
-                range(int(start or 0), int(stop or sys.maxsize), int(step or 1))
-            )
-        return ranges
+            if isinstance(item, str):
+                yield item, _slice_range(item)
 
     def filter_tail(self, previous: bytes, *, keep: bool) -> bytes:
         """Possible positions in one repeating period, beyond all finite endpoints.
@@ -90,8 +93,8 @@ class TaskMatchConfig(BaseConfig):
         """
         classes = {
             (span.step, span.start % span.step)
-            for item, span in zip(self.idx, self.idx_ranges(), strict=True)
-            if isinstance(item, str) and not item.split(":")[1]
+            for item, span in self.idx_slices()
+            if not item.split(":")[1]
         }
         period = len(previous)
         covered = bytearray(period)
@@ -121,17 +124,27 @@ class TaskMatchConfig(BaseConfig):
         """Exclusive endpoint for a closed, position-only match."""
         if not self.idx or self.ids or self.keys or self.names:
             return None
-        if any(isinstance(item, str) and not item.split(":")[1] for item in self.idx):
-            return None
-        ranges = self.idx_ranges()
-        if tight:
-            return max(r[-1] for r in ranges) + 1
-        return max(r.stop for r in ranges)
+        stop = 0
+        for item in self.idx:
+            if isinstance(item, int):
+                end = item + 1
+            else:
+                if not item.split(":")[1]:
+                    return None
+                span = _slice_range(item)
+                end = span[-1] + 1 if tight else span.stop
+            stop = max(stop, end)
+        return stop
 
     @property
     def idx_stop(self) -> int | None:
         """Largest configured exclusive endpoint for a closed, position-only match."""
         return self.idx_bound(tight=False)
+
+
+def _slice_range(item: str) -> range:
+    start, stop, step = (item.split(":") + [""])[:3]
+    return range(int(start or 0), int(stop or sys.maxsize), int(step or 1))
 
 
 def _parse_idx_item(item: int | str) -> int | str:

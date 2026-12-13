@@ -25,6 +25,7 @@ import copy
 import itertools
 import random
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -220,11 +221,11 @@ def _match(
     # A file of individual positions can be as large as the taskset. Only slices
     # need a range check for each task.
     positions = {item for item in match.idx if isinstance(item, int)}
-    slices = {
-        item: span
-        for item, span in zip(match.idx, match.idx_ranges(), strict=True)
-        if isinstance(item, str)
-    }
+    slices = sorted(dict(match.idx_slices()).items(), key=lambda pair: pair[1].start)
+    # Prefix maxima account for nested slices. A task can skip both slices that
+    # have ended and ones that have not started, even after a shuffle.
+    starts = [span.start for _, span in slices]
+    stops = list(itertools.accumulate((span.stop for _, span in slices), max))
     wanted = {"ids": set(match.ids), "keys": set(match.keys), "names": set(match.names)}
     missing_values = {field: values.copy() for field, values in wanted.items()}
     hit_indices: set[int | str] = set()
@@ -235,7 +236,10 @@ def _match(
         matched = idx in positions
         if matched:
             hit_indices.add(idx)
-        for item, span in slices.items():
+        candidates = slices
+        if len(slices) > 1 and not starts[-1] <= idx < stops[0]:
+            candidates = slices[bisect_right(stops, idx) : bisect_right(starts, idx)]
+        for item, span in candidates:
             if idx in span:
                 hit_indices.add(item)
                 matched = True
