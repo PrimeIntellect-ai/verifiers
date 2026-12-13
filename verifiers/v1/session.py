@@ -692,12 +692,10 @@ class RolloutSession:
         return self.codex_version in {"0.170.0", "0.171.0", "0.172.0"}
 
     def _observe_legacy_cells(
-        self, request: Request, known_path: Sequence[int]
+        self, request: Request, tool_keys: Mapping[int, ToolResultKey]
     ) -> None:
         """Track yielded legacy exec cells until exec or a later wait finishes them."""
-        for pos, (node, call_id) in self.tool_result_keys(
-            request, "responses", known_path
-        ).items():
+        for pos, (node, call_id) in tool_keys.items():
             if not isinstance(node, int):
                 continue
             message = request.messages[pos]
@@ -853,10 +851,15 @@ class RolloutSession:
         describe the sandbox, so that fails the rollout instead of being papered over."""
         if not self.pinned_tool_results:
             return request
+        return self._apply_pins(
+            request, self.tool_result_keys(request, dialect, known_path)
+        )
+
+    def _apply_pins(
+        self, request: Request, tool_keys: Mapping[int, ToolResultKey]
+    ) -> Request:
         messages = request.messages
-        for position, key in self.tool_result_keys(
-            request, dialect, known_path
-        ).items():
+        for position, key in tool_keys.items():
             pinned = self.pinned_tool_results.get(key)
             if pinned is None:
                 continue
@@ -929,13 +932,20 @@ class RolloutSession:
         """Run typed request interceptors and stops over one canonical request. Only the
         uncommitted tail's user and tool messages may change; a rewritten tool result is
         pinned for the rest of the rollout."""
-        native_request = request
-        request = self.pin_tool_results(request, dialect, known_path)
-        if node is None and dialect == "responses" and self.open_legacy_execs:
-            self._observe_legacy_cells(native_request, known_path)
-        if not self.request_interceptors and (not run_stops or not self.request_stops):
+        hooks = self.request_interceptors or (run_stops and self.request_stops)
+        observe = node is None and dialect == "responses" and self.open_legacy_execs
+        if not (hooks or observe or self.pinned_tool_results):
             return request, [], None
+        # Key lookup already substitutes earlier pins in conversation order.
+        # The legacy tracker still needs the harness's original result text.
         tool_keys = self.tool_result_keys(request, dialect, known_path)
+        native_request = request
+        if self.pinned_tool_results:
+            request = self._apply_pins(request, tool_keys)
+        if observe:
+            self._observe_legacy_cells(native_request, tool_keys)
+        if not hooks:
+            return request, [], None
         candidates: set[int] = set()
         tail_start = graph.message_prefix_len(self.trace, request.messages, dialect)
         if self.request_interceptors:
@@ -990,7 +1000,7 @@ class RolloutSession:
                 f"request interception failed: {type(error).__name__}: {error}"
             ) from error
         current = request.model_copy(update={"messages": messages})
-        if not candidates:
+        if not candidates or not tool_keys:
             return current, records, None
         tool_keys = self.tool_result_keys(current, dialect, known_path)
         pinned_positions: dict[int, ToolResultKey] = {}
