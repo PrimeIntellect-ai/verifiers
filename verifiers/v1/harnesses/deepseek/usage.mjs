@@ -1,9 +1,7 @@
 // DSH accepts missing cache counts but rejects nulls from some Messages gateways.
 const fetch = globalThis.fetch;
 const base = new URL(process.env.DEEPSEEK_BASE_URL);
-base.pathname = base.pathname.replace(/\/$/, "");
-if (!base.pathname.endsWith("/v1")) base.pathname += "/v1";
-base.pathname += "/messages";
+base.pathname = base.pathname.replace(/(?:\/v1)?\/?$/, "/v1/messages");
 
 function normalize(line) {
   if (!line.startsWith("data:") || !line.includes("null")) return line;
@@ -27,9 +25,30 @@ function normalize(line) {
   return changed ? `data: ${JSON.stringify(data)}` : line;
 }
 
+async function errorDetail(response) {
+  if (!response.body) return "";
+  const reader = response.clone().body.getReader();
+  const decoder = new TextDecoder();
+  let detail = "";
+  try {
+    while (detail.length < 1000) {
+      const { value, done } = await reader.read();
+      if (done) return detail + decoder.decode();
+      // A 4 KiB chunk already covers 1,000 UTF-16 units, even across a BOM.
+      detail += decoder.decode(value.subarray(0, 4096), { stream: true });
+    }
+    return detail.slice(0, 1000);
+  } finally {
+    // Cancelling a tee can wait for the caller to consume the original response.
+    reader.cancel().catch(() => {});
+  }
+}
+
 globalThis.fetch = async (input, init) => {
-  const url = new URL(input instanceof Request ? input.url : input);
-  if (url.href === base.href && typeof init?.body === "string") {
+  const href = input instanceof Request ? input.url : new URL(input).href;
+  if (href !== base.href) return fetch(input, init);
+
+  if (typeof init?.body === "string") {
     const body = JSON.parse(init.body);
     // DSH enables thinking without a budget; Messages gateways require either
     // a budget or adaptive thinking. Eval sampling overrides apply downstream.
@@ -39,15 +58,13 @@ globalThis.fetch = async (input, init) => {
     }
   }
   const response = await fetch(input, init);
-  if (url.href === base.href && !response.ok) {
-    const detail = (await response.clone().text()).slice(0, 1000);
+  if (!response.ok) {
+    const detail = await errorDetail(response);
     console.error(`DeepSeek Messages HTTP ${response.status}: ${detail}`);
   }
-  if (
-    url.href !== base.href ||
-    !response.body ||
-    !response.headers.get("content-type")?.includes("text/event-stream")
-  ) return response;
+  if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
+    return response;
+  }
 
   let pending = "";
   const body = response.body
