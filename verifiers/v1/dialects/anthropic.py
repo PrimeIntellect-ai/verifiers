@@ -451,6 +451,17 @@ class ModdedAnthropicMessage(AnthropicMessage):
     usage: ModdedUsage  # type: ignore[assignment]
 
 
+def _event(kind: str, **fields: object) -> bytes:
+    return Dialect._sse_event({"type": kind, **fields}, kind)
+
+
+_BLOCK_START = _event(
+    "content_block_start", index=0, content_block={"type": "text", "text": ""}
+)
+_BLOCK_STOP = _event("content_block_stop", index=0)
+_MESSAGE_STOP = _event("message_stop")
+
+
 class AnthropicDialect(Dialect[AnthropicMessage]):
     name = "anthropic_messages"
     sampling_fields = frozenset(
@@ -556,7 +567,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
             kind = _error_type(status_code)
             error = {**error, "error": {**error.get("error", {}), "type": kind}}
         # The Anthropic SDKs raise only on a named `error` event.
-        return b"event: error\ndata: " + json.dumps(error).encode() + b"\n\n"
+        return self._sse_event(error, "error")
 
     def parse_request(self, body: RawRequest) -> Request:
         native_tools = body.get("tools") or []
@@ -638,41 +649,25 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         raw["stop_sequence"] = None
 
     def stream_events(self, raw: dict) -> list[bytes]:
-        def event(kind: str, payload: dict) -> bytes:
-            return f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
-
         text = raw["content"][0]["text"]
         head = {**raw, "content": [], "stop_reason": None, "stop_sequence": None}
         if isinstance(usage := head.get("usage"), dict):
             head["usage"] = {**usage, "output_tokens": 0}
         return [
-            event("message_start", {"type": "message_start", "message": head}),
-            event(
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                },
-            ),
-            event(
+            _event("message_start", message=head),
+            _BLOCK_START,
+            _event(
                 "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": text},
-                },
+                index=0,
+                delta={"type": "text_delta", "text": text},
             ),
-            event("content_block_stop", {"type": "content_block_stop", "index": 0}),
-            event(
+            _BLOCK_STOP,
+            _event(
                 "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                    "usage": raw.get("usage") or {},
-                },
+                delta={"stop_reason": "end_turn", "stop_sequence": None},
+                usage=raw.get("usage") or {},
             ),
-            event("message_stop", {"type": "message_stop"}),
+            _MESSAGE_STOP,
         ]
 
     def stream_parser(self) -> StreamParser:

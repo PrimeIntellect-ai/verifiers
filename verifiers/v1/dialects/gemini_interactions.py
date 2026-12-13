@@ -627,6 +627,14 @@ class GeminiInteractionsStreamParser(StreamParser):
         return response
 
 
+def _event(kind: str, **fields: object) -> bytes:
+    return Dialect._sse_event({"event_type": kind, **fields}, kind)
+
+
+_STEP_START = _event("step.start", index=0, step={"type": "model_output"})
+_STEP_STOP = _event("step.stop", index=0)
+
+
 class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
     name = "gemini_interactions"
     sampling_fields = frozenset(
@@ -672,7 +680,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         if status_code is not None:
             detail["code"] = _error_code(status_code)
         payload = {"event_type": "error", "error": detail}
-        return b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n"
+        return self._sse_event(payload, "error")
 
     def mediate_external_capabilities(
         self, body: RawRequest, policy: NetworkPolicyConfig
@@ -881,9 +889,6 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         raw.pop("continuation_token", None)
 
     def stream_events(self, raw: dict) -> list[bytes]:
-        def event(kind: str, payload: dict) -> bytes:
-            return f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
-
         text = ""
         for step in raw.get("steps") or []:
             if isinstance(step, dict) and step.get("type") == "model_output":
@@ -899,31 +904,11 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             **({"usage": raw["usage"]} if raw.get("usage") is not None else {}),
         }
         return [
-            event(
-                "interaction.created",
-                {"event_type": "interaction.created", "interaction": created},
-            ),
-            event(
-                "step.start",
-                {
-                    "event_type": "step.start",
-                    "index": 0,
-                    "step": {"type": "model_output"},
-                },
-            ),
-            event(
-                "step.delta",
-                {
-                    "event_type": "step.delta",
-                    "index": 0,
-                    "delta": {"type": "text", "text": text},
-                },
-            ),
-            event("step.stop", {"event_type": "step.stop", "index": 0}),
-            event(
-                "interaction.completed",
-                {"event_type": "interaction.completed", "interaction": completed},
-            ),
+            _event("interaction.created", interaction=created),
+            _STEP_START,
+            _event("step.delta", index=0, delta={"type": "text", "text": text}),
+            _STEP_STOP,
+            _event("interaction.completed", interaction=completed),
             b"event: done\ndata: [DONE]\n\n",
         ]
 

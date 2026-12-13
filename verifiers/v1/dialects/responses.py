@@ -62,6 +62,12 @@ _KEEPALIVE_RESPONSE = {
     "tool_choice": "auto",
     "tools": [],
 }
+_KEEPALIVES = {
+    kind: Dialect._sse_event(
+        {"type": kind, "sequence_number": 0, "response": _KEEPALIVE_RESPONSE}, kind
+    )
+    for kind in ("response.created", "response.in_progress")
+}
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
 # Byte markers for the terminal event types above, in both compact and spaced JSON, so the
@@ -684,9 +690,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         # placeholder `response.created`, then repeat `response.in_progress`. The turn's own
         # `response.created` follows and supersedes it; clients take the turn's id and final
         # state from its own events, and its sequence numbers restart at 0.
-        kind = "response.created" if first else "response.in_progress"
-        payload = {"type": kind, "sequence_number": 0, "response": _KEEPALIVE_RESPONSE}
-        return f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
+        return _KEEPALIVES["response.created" if first else "response.in_progress"]
 
     def stream_error(self, error: dict, *, status_code: int | None = None) -> bytes:
         # `response.failed` is what Responses clients (codex) act on; the `error` key is what
@@ -703,7 +707,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             "response": failed,
             **error,
         }
-        return f"event: response.failed\ndata: {json.dumps(payload)}\n\n".encode()
+        return self._sse_event(payload, "response.failed")
 
     def stream_events(self, raw: dict) -> list[bytes]:
         item = raw["output"][0]
@@ -716,36 +720,35 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             "output": [],
             "completed_at": None,
         }
-        events = [
-            ("response.created", {"response": head}),
-            (
-                "response.output_item.added",
-                {"output_index": 0, "item": {**item, "content": []}},
-            ),
-            (
-                "response.content_part.added",
-                {**common, "part": {**part, "text": ""}},
-            ),
-            # `logprobs` is required on both text events; carry the part's own.
-            (
-                "response.output_text.delta",
-                {**common, "delta": part["text"], "logprobs": logprobs},
-            ),
-            (
-                "response.output_text.done",
-                {**common, "text": part["text"], "logprobs": logprobs},
-            ),
-            ("response.content_part.done", {**common, "part": part}),
-            ("response.output_item.done", {"output_index": 0, "item": item}),
-            ("response.completed", {"response": raw}),
-        ]
-        return [
-            *(
-                f"data: {json.dumps({'type': kind, 'sequence_number': i, **data})}\n\n".encode()
-                for i, (kind, data) in enumerate(events)
-            ),
-            b"data: [DONE]\n\n",
-        ]
+        events: list[bytes] = []
+
+        def emit(kind: str, fields: dict) -> None:
+            events.append(
+                self._sse_event(
+                    {"type": kind, "sequence_number": len(events), **fields}
+                )
+            )
+
+        emit("response.created", {"response": head})
+        emit(
+            "response.output_item.added",
+            {"output_index": 0, "item": {**item, "content": []}},
+        )
+        emit("response.content_part.added", {**common, "part": {**part, "text": ""}})
+        # Both text events require the part's logprobs.
+        emit(
+            "response.output_text.delta",
+            {**common, "delta": part["text"], "logprobs": logprobs},
+        )
+        emit(
+            "response.output_text.done",
+            {**common, "text": part["text"], "logprobs": logprobs},
+        )
+        emit("response.content_part.done", {**common, "part": part})
+        emit("response.output_item.done", {"output_index": 0, "item": item})
+        emit("response.completed", {"response": raw})
+        events.append(b"data: [DONE]\n\n")
+        return events
 
     def stream_parser(self) -> StreamParser:
         return ResponsesStreamParser()

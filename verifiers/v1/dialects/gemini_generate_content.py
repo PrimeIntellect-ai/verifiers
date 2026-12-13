@@ -709,7 +709,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         if status_code is not None:
             detail["code"] = status_code
             detail["status"] = _rpc_status(status_code)
-        return b"data: " + json.dumps({"error": detail}).encode() + b"\n\n"
+        return self._sse_event({"error": detail})
 
     def mediate_external_capabilities(
         self, body: RawRequest, policy: NetworkPolicyConfig
@@ -917,7 +917,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         raw.pop("promptFeedback", None)
 
     def stream_events(self, raw: dict) -> list[bytes]:
-        return [b"data: " + json.dumps(raw).encode() + b"\n\n"]
+        return [self._sse_event(raw)]
 
     def stream_parser(self) -> StreamParser:
         return GeminiGenerateContentStreamParser()

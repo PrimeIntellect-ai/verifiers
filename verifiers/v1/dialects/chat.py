@@ -5,7 +5,6 @@ and responses (`parse_response`). Providers expose the model's reasoning under d
 read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
-import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -594,7 +593,7 @@ class ChatDialect(Dialect[ChatCompletion]):
                 }
             ],
         }
-        return [f"data: {json.dumps(chunk)}\n\n".encode(), b"data: [DONE]\n\n"]
+        return [self._sse_event(chunk), b"data: [DONE]\n\n"]
 
     def stream_parser(self) -> StreamParser:
         return ChatStreamParser()

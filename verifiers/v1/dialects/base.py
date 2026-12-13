@@ -351,6 +351,13 @@ class Dialect(ABC, Generic[RespT]):
             }
         }
 
+    @staticmethod
+    def _sse_event(payload: dict, event: str | None = None) -> bytes:
+        """Encode a JSON data frame, with a named event when the client expects one."""
+        if event is None:
+            return f"data: {json.dumps(payload)}\n\n".encode()
+        return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+
     def stream_keepalive(self, first: bool) -> bytes:
         """A keepalive for a committed SSE stream whose turn is still being produced (`first`
         on the stream's first one). A comment line by default: these clients count any bytes
@@ -365,7 +372,7 @@ class Dialect(ABC, Generic[RespT]):
         if status_code is not None:
             classified = {"type": _error_type(status_code), "code": status_code}
             error = {**error, "error": {**error.get("error", {}), **classified}}
-        return b"data: " + json.dumps(error).encode() + b"\n\n"
+        return self._sse_event(error)
 
     @abstractmethod
     def mediate_external_capabilities(
