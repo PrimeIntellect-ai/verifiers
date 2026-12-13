@@ -2,8 +2,8 @@
 
 import asyncio
 import math
+import posixpath
 from collections.abc import Mapping
-from pathlib import PurePosixPath
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, RuntimeConfig
 from verifiers.v1.errors import SandboxError
@@ -75,16 +75,17 @@ async def run_submission(
         raise ValueError(
             "submission execution requires a command, user, and positive limits"
         )
+    # Validate and upload the same entries even if the caller changes its mapping
+    # while the runtime is starting.
+    files = dict(files)
     if sum(len(data) for data in files.values()) > MAX_ARTIFACT_BYTES:
         raise ValueError("submission inputs exceed the artifact byte limit")
     for name in files:
-        path = PurePosixPath(name)
         if (
-            not name
-            or path.is_absolute()
-            or ".." in path.parts
+            name.startswith("/")
             or "\x00" in name
-            or path == PurePosixPath(".")
+            or ".." in name.split("/")
+            or posixpath.normpath(name) == "."
         ):
             raise ValueError(f"submission file must be a relative path: {name!r}")
     config = type(config).model_validate(
@@ -131,7 +132,7 @@ async def run_submission(
         if prepared.exit_code:
             raise SandboxError("could not prepare the submission directory")
         for name, data in files.items():
-            path = str(PurePosixPath("/submission") / name)
+            path = posixpath.normpath("/submission/" + name)
             await child.write(path, data)
             permissions = await child.run(["chmod", "0644", "--", path], {})
             if permissions.exit_code:
@@ -157,15 +158,17 @@ async def run_submission(
             )
             used = 0
 
-            async def drain(stream) -> bytes:
+            async def drain(stream) -> str:
                 nonlocal used
-                chunks = []
+                output: bytes | bytearray = b""
                 async for chunk in stream:
                     used += len(chunk)
                     if used > max_output_bytes:
                         raise SandboxError("submission exceeded its output byte limit")
-                    chunks.append(chunk)
-                return b"".join(chunks)
+                    if output and isinstance(output, bytes):
+                        output = bytearray(output)
+                    output += chunk
+                return output.decode(errors="replace")
 
             try:
                 async with asyncio.TaskGroup() as group:
@@ -176,11 +179,7 @@ async def run_submission(
                 # Keep framework errors catchable just as in other native task
                 # groups; the group remains the context for concurrent failures.
                 raise failed.exceptions[0] from failed
-            return ProgramResult(
-                status.result(),
-                stdout.result().decode(errors="replace"),
-                stderr.result().decode(errors="replace"),
-            )
+            return ProgramResult(status.result(), stdout.result(), stderr.result())
     except BaseException as error:
         primary_error = error
         raise
