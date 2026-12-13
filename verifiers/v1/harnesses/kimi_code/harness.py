@@ -8,8 +8,8 @@ import tomli_w
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.node import NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -19,23 +19,7 @@ from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-KIMI_DIR = "/var/tmp/vf-kimi-code"
-KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
 KIMI_HOME = ".vf-kimi-code"
-ACP_COMMAND = [f"{NODE_BIN_DIR}/node", KIMI_BIN, "acp"]
-
-# From npm rather than Kimi's installer: code.kimi.com sits behind a WAF that drops
-# traffic from some sandbox providers' datacenter ranges (prime's among them).
-INSTALL = r"""
-set -e
-packages=/var/tmp/vf-kimi-code
-export PATH="/var/tmp/vf-node/bin:$PATH"
-if [ "$(cat "$packages/.version" 2>/dev/null)" != "$AGENT_KIMI_VERSION" ]; then
-    npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
-        "@moonshot-ai/kimi-code@$AGENT_KIMI_VERSION" >/dev/null
-    printf %s "$AGENT_KIMI_VERSION" > "$packages/.version"
-fi
-"""
 
 
 class KimiCodeHarnessConfig(HarnessConfig):
@@ -62,14 +46,16 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(f"/var/tmp/vf-kimi-code-{self.config.version}")
+
     async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
         logger.debug("Ensuring Kimi Code %s is installed", self.config.version)
-        await ensure_installed(
+        # Use npm because some sandbox networks cannot reach Kimi's installer.
+        await self._packages.install(
             runtime,
-            directory=KIMI_DIR,
-            install=INSTALL,
-            env={"AGENT_KIMI_VERSION": self.config.version},
+            {"kimi": f"@moonshot-ai/kimi-code@{self.config.version}"},
             label="Kimi Code",
         )
         await super().setup(runtime)
@@ -132,7 +118,7 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
                 "KIMI_DISABLE_TELEMETRY": "1",
                 "KIMI_CODE_NO_AUTO_UPDATE": "1",
             },
-            command=ACP_COMMAND,
+            command=self._packages.command("kimi", "acp"),
             prompt=prompt,
             system_prompt=system_prompt,
         )

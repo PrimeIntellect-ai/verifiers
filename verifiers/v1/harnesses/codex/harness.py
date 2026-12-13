@@ -11,8 +11,8 @@ import tomli_w
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.node import NODE_BIN_DIR, NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -20,27 +20,7 @@ from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
-PACKAGES_DIR = f"{CODEX_DIR}/acp"
 ACP_VERSION = "2.7.0"
-CODEX_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex"
-ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex-acp"
-INSTALL = r"""
-set -e
-export PATH="/var/tmp/vf-node/bin:$PATH"
-rm -f {ready}
-# Resolve the adapter's bundled CLI to the harness pin, including across minor releases.
-mkdir -p {packages}
-cd {packages}
-printf '{"overrides":{"@agentclientprotocol/codex-acp":{"@openai/codex":"%s"}}}\n' \
-    "$AGENT_CODEX_VERSION" > package.json
-npm install --ignore-scripts --no-audit --no-fund \
-    --omit=dev \
-    "@agentclientprotocol/codex-acp@$AGENT_CODEX_ACP_VERSION" \
-    "@openai/codex@$AGENT_CODEX_VERSION" >/dev/null
-touch {ready}
-"""
-
 
 GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 GATE_HANDLER = {
@@ -85,31 +65,30 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(
+            f"/var/tmp/vf-codex-{self.config.version}-{ACP_VERSION}", "acp"
+        )
+
     async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
         logger.debug(
             "Ensuring Codex %s and codex-acp %s are installed",
             self.config.version,
             ACP_VERSION,
         )
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CODEX_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
-        codex_bin = CODEX_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        script = INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
+        await self._packages.install(
             runtime,
-            directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {codex_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CODEX_VERSION": self.config.version,
-                "AGENT_CODEX_ACP_VERSION": ACP_VERSION,
+            {
+                "codex-acp": f"@agentclientprotocol/codex-acp@{ACP_VERSION}",
+                "codex": f"@openai/codex@{self.config.version}",
             },
             label="codex",
+            env=self.config.resolved_env,
+            # Pin the adapter's bundled CLI across minor versions as well.
+            overrides={
+                "@agentclientprotocol/codex-acp": {"@openai/codex": self.config.version}
+            },
         )
         await super().setup(runtime)
 
@@ -127,10 +106,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         env = await self.build_env(ctx, trace, runtime, endpoint, secret, mcp_urls)
         return ACPConfig(
             env=env,
-            command=[
-                f"{NODE_BIN_DIR}/node",
-                ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
-            ],
+            command=self._packages.command("codex-acp"),
             prompt=prompt,
             # Codex reads MCP servers from the config written by build_env().
             mcp_urls={},
