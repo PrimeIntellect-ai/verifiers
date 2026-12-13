@@ -43,6 +43,7 @@ from verifiers.v1.types import (
     ToolMessage,
     Usage,
     UserMessage,
+    mcp_tool_fields,
 )
 
 # Interactions HTTP status <-> snake_case error code.
@@ -786,17 +787,14 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         tools = []
         for tool in native_tools:
             if tool.get("type") == "mcp_server":
-                tool = {
-                    k: v
-                    for k, v in tool.items()
-                    if k.lower() not in ("authorization", "headers")
-                }
+                tool = mcp_tool_fields(tool)
+            kind = tool.get("type") or "function"
             tools.append(
                 Tool.model_validate(
                     tool
                     | {
-                        "type": tool.get("type") or "function",
-                        "name": tool.get("name") or tool.get("type") or "function",
+                        "type": kind,
+                        "name": tool.get("name") or kind,
                         "description": tool.get("description") or "",
                         "parameters": tool.get("parameters") or {},
                     }

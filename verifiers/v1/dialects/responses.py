@@ -10,6 +10,7 @@ parsing reads the `output` items. Relay-only: the eval client forwards the progr
 import json
 import re
 from collections import deque
+from itertools import chain
 
 from openai.types.responses.response_usage import (
     InputTokensDetails,
@@ -47,6 +48,7 @@ from verifiers.v1.types import (
     ToolMessage,
     Usage,
     UserMessage,
+    mcp_tool_fields,
 )
 
 # The placeholder response a committed stream's keepalives carry until its turn is ready:
@@ -529,12 +531,14 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             [{"role": "user", "content": raw}] if isinstance(raw, str) else raw or []
         )
         run: list[dict] = []  # the current run of assistant-side items
+        tool_groups = []
         for item in items:
             role = item.get("role")
-            assistant = (
-                role == "assistant"
-                or role is None
-                and not (item.get("type") or "").endswith(("_output", "_response"))
+            kind = item.get("type")
+            if kind in ("additional_tools", "tool_search_output"):
+                tool_groups.append(item.get("tools") or ())
+            assistant = role == "assistant" or (
+                role is None and not (kind or "").endswith(("_output", "_response"))
             )
             if run and not assistant:
                 prompt.append(fold_assistant(run))
@@ -560,38 +564,27 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
                 prompt.append(UserMessage(content=parse_content(item.get("content"))))
         if run:
             prompt.append(fold_assistant(run))
-        tools = []
-        declarations = []
-        for item in items:
-            if item.get("type") in ("additional_tools", "tool_search_output"):
-                declarations.extend(item.get("tools") or [])
-        # Current declarations take precedence over definitions replayed in history.
-        declarations.extend(body.get("tools") or [])
-        for group in declarations:
+
+        # Preserve the first declaration's position but use the latest definition.
+        tool_groups.append(body.get("tools") or ())
+        tools = {}
+        for group in chain.from_iterable(tool_groups):
             namespace = group["name"] if group.get("type") == "namespace" else None
-            for tool in group["tools"] if namespace else [group]:
-                if tool.get("type") == "mcp":
-                    # Connection credentials belong in the native request, not the trace.
-                    tool = {
-                        key: value
-                        for key, value in tool.items()
-                        if key.lower() not in ("authorization", "headers")
+            for tool in group["tools"] if namespace else (group,):
+                kind = tool.get("type")
+                if kind == "mcp":
+                    tool = mcp_tool_fields(tool)
+                parsed = Tool.model_validate(
+                    tool
+                    | {
+                        "name": tool.get("name") or tool.get("server_label") or kind,
+                        "namespace": namespace,
+                        "description": tool.get("description") or "",
+                        "parameters": tool.get("parameters") or {},
                     }
-                tools.append(
-                    Tool.model_validate(
-                        tool
-                        | {
-                            "name": tool.get("name")
-                            or tool.get("server_label")
-                            or tool.get("type"),
-                            "namespace": namespace,
-                            "description": tool.get("description") or "",
-                            "parameters": tool.get("parameters") or {},
-                        }
-                    )
                 )
-        tools = list({(t.namespace, t.name, t.type): t for t in tools}.values())
-        return Request(messages=prompt, tools=tools or None)
+                tools[parsed.namespace, parsed.name, parsed.type] = parsed
+        return Request(messages=prompt, tools=list(tools.values()) if tools else None)
 
     def parse_response(self, response: OpenAIResponse) -> Response:
         return response_from_wire(response)

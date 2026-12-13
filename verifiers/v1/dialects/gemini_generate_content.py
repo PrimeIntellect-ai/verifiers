@@ -44,6 +44,7 @@ from verifiers.v1.types import (
     ToolMessage,
     Usage,
     UserMessage,
+    mcp_tool_fields,
 )
 
 # Gemini generateContent finishReason -> vf finish_reason.
@@ -808,13 +809,9 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             for key, value in entry.items():
                 if key in _CLIENT_TOOL_FIELDS:
                     continue
-                extra = dict(value) if isinstance(value, dict) else {}
+                extra = value if isinstance(value, dict) else {}
                 if key in ("mcpServers", "mcp_servers"):
-                    extra = {
-                        k: v
-                        for k, v in extra.items()
-                        if k.lower() not in ("authorization", "headers")
-                    }
+                    extra = mcp_tool_fields(extra)
                 tools.append(
                     Tool.model_validate(
                         extra | {"type": key, "name": extra.get("name") or key}

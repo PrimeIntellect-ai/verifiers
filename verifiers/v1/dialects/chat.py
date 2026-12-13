@@ -41,6 +41,7 @@ from verifiers.v1.types import (
     Usage,
     UserMessage,
     content_to_parts,
+    mcp_tool_fields,
 )
 
 
@@ -179,11 +180,7 @@ def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
         kind = declaration.get("type", "function")
         tool = declaration.get(kind, declaration)
         if kind == "mcp":
-            tool = {
-                key: value
-                for key, value in tool.items()
-                if key.lower() not in ("authorization", "headers")
-            }
+            tool = mcp_tool_fields(tool)
         tools.append(
             Tool.model_validate(
                 tool

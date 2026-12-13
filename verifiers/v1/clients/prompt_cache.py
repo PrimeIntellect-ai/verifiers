@@ -24,18 +24,30 @@ from verifiers.v1.dialects.base import Dialect
 
 CacheRetention = Literal["none", "short", "long"]
 
-_CACHE_MARKERS = frozenset({"cache_control", "prompt_cache_breakpoint"})
 _ANTHROPIC_BLOCK_TYPES = frozenset({"text", "image", "tool_result", "document"})
 
 
-def _has_marker(value: Any) -> bool:
-    return isinstance(value, Mapping) and not _CACHE_MARKERS.isdisjoint(value)
+def _has_marker(value: Mapping[str, Any]) -> bool:
+    return "cache_control" in value or "prompt_cache_breakpoint" in value
 
 
-def _content_has_marker(content: Any) -> bool:
-    if isinstance(content, list):
-        return any(map(_has_marker, content))
-    return _has_marker(content)
+def _content_has_marker(content: Any, *, tool_results: bool = False) -> bool:
+    if isinstance(content, str) or content is None:
+        return False
+    if not isinstance(content, list):
+        return isinstance(content, Mapping) and _has_marker(content)
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        if _has_marker(block):
+            return True
+        if (
+            tool_results
+            and block.get("type") == "tool_result"
+            and _content_has_marker(block.get("content"))
+        ):
+            return True
+    return False
 
 
 def _has_caller_marker(body: Mapping[str, Any]) -> bool:
@@ -44,34 +56,19 @@ def _has_caller_marker(body: Mapping[str, Any]) -> bool:
     Tool-use inputs, tool arguments, metadata, and JSON schemas can contain a
     ``cache_control`` key without being prompt-cache markers.
     """
-    if _has_marker(body):
-        return True
-    if _content_has_marker(body.get("system")):
+    if _has_marker(body) or _content_has_marker(body.get("system")):
         return True
     messages = body.get("messages")
     if isinstance(messages, list):
         for message in messages:
             if not isinstance(message, Mapping):
                 continue
-            if _has_marker(message):
+            if _has_marker(message) or _content_has_marker(
+                message.get("content"), tool_results=True
+            ):
                 return True
-            content = message.get("content")
-            if _content_has_marker(content):
-                return True
-            if isinstance(content, list):
-                for block in content:
-                    if (
-                        isinstance(block, Mapping)
-                        and block.get("type") == "tool_result"
-                        and _content_has_marker(block.get("content"))
-                    ):
-                        return True
     tools = body.get("tools")
-    if isinstance(tools, list):
-        for tool in tools:
-            if _has_marker(tool):
-                return True
-    return False
+    return isinstance(tools, list) and _content_has_marker(tools)
 
 
 def resolve_cache_retention(

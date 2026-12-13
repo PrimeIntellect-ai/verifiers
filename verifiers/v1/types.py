@@ -161,6 +161,15 @@ Message = Annotated[
 Messages = list[Message]
 
 
+def mcp_tool_fields(declaration: dict) -> dict:
+    """Exclude connection headers from a trace's MCP tool declaration."""
+    return {
+        k: v
+        for k, v in declaration.items()
+        if k.lower() not in ("authorization", "headers")
+    }
+
+
 class Tool(BaseModel):
     # Native declarations carry format, discovery, and provider-specific settings.
     model_config = ConfigDict(extra="allow")
