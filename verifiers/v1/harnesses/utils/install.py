@@ -45,11 +45,13 @@ async def ensure_installed(
         f'|| [ "$(ident "$pid")" != "$owner" ]; then '
         f'[ "$(readlink {lock} 2>/dev/null)" != "$owner" ] || rm -f {lock}; fi; '
         f"sleep 0.1; done; "
-        f"trap {shlex.quote(unlock)} EXIT; {run}"
+        f'trap {shlex.quote(unlock)} EXIT; "$@"'
     )
+    # Both lock paths run the same command. Include the installer script only once.
     guarded = (
+        f"set -- {run}; "
         f'mkdir -p "$(dirname {lock})" && '
-        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} {run}; else {spinlock}; fi'
+        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} "$@"; else {spinlock}; fi'
     )
     if runtime.user is None:
         result = await runtime.run(["sh", "-c", guarded], env)
