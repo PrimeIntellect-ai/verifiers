@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Coroutine, Iterable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from verifiers.v1.utils.aio import run_shielded
 
@@ -26,7 +26,7 @@ async def gather_owned(
         raise ValueError("max_pending must be positive")
     tasks: dict[asyncio.Task[T], int] = {}
     finished: asyncio.Queue[asyncio.Task[T]] = asyncio.Queue()
-    results: dict[int, T] = {}
+    results: list[T | None] = []
 
     async def reap() -> None:
         task = await finished.get()
@@ -40,6 +40,8 @@ async def gather_owned(
             task = asyncio.create_task(coro)
             tasks[task] = index
             if max_pending is not None:
+                if collect:
+                    results.append(None)
                 task.add_done_callback(finished.put_nowait)
                 if len(tasks) == max_pending:
                     await reap()
@@ -48,7 +50,8 @@ async def gather_owned(
             return values if collect else []
         while tasks:
             await reap()
-        return [results[i] for i in range(len(results))]
+        # Every pending task has filled its slot, including those returning None.
+        return cast(list[T], results)
     except BaseException:
         for task in tasks:
             # Gather may have already delivered cancellation. Don't interrupt
