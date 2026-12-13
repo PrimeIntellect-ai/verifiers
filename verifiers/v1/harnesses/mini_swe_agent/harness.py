@@ -5,7 +5,7 @@ from typing import Literal
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import Harness
-from verifiers.v1.harnesses.utils.launch import stage_text
+from verifiers.v1.harnesses.utils.launch import PromptFile, run_staged
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
@@ -64,9 +64,7 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "--model-class",
             "litellm",
             "--task-file",
-            await stage_text(
-                runtime, trace, "task.txt", prompt, env=self.config.resolved_env
-            ),
+            PromptFile("task.txt", prompt),
             "--exit-immediately",
             "--yolo",
             "-c",
@@ -93,4 +91,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "MSWEA_SILENT_STARTUP": "true",
         }
         program = await runtime.prepare_uv_script(source, self.config.resolved_env)
-        return await runtime.run([*program, *args], env, program=current_program.get())
+        return await run_staged(
+            runtime, trace, [*program, *args], env, program=current_program.get()
+        )

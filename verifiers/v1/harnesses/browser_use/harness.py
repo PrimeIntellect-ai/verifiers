@@ -120,4 +120,5 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
             prompt,
             extra_args=args,
             env=env,
+            consumes_files=True,
         )

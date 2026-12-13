@@ -131,4 +131,5 @@ class BashHarness(Harness[BashHarnessConfig]):
             extra_args=args,
             env=env,
             activate=False,
+            consumes_files=True,
         )

@@ -61,4 +61,5 @@ class NullHarness(Harness[NullHarnessConfig]):
             system_prompt,
             prompt,
             extra_args=args,
+            consumes_files=True,
         )

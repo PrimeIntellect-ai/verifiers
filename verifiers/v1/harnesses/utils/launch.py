@@ -3,6 +3,7 @@ import json
 import logging
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from types import ModuleType
 
 from pydantic import PositiveInt
@@ -12,9 +13,8 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harnesses.utils import chat_inputs, compaction, core, mcp
-from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes.base import Program, current_program
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils import network
@@ -77,6 +77,7 @@ async def stage_text(
     text: str,
     *,
     env: dict[str, str] | None = None,
+    pending: list[str] | None = None,
 ) -> str:
     """Write `text` to a new file in `runtime` and return its path.
 
@@ -88,8 +89,70 @@ async def stage_text(
     path = runtime.temp_path(
         f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
     )
+    if pending is not None:
+        pending.append(path)  # A failed or cancelled write can leave a partial file.
     await runtime.write(path, text.encode())
     return path
+
+
+@dataclass(frozen=True)
+class PromptFile:
+    """An argument that should contain a file path in place of its text."""
+
+    name: str
+    content: str | list[dict] = field(repr=False)
+    prefix: str = ""
+
+
+async def run_staged(
+    runtime: Runtime,
+    trace: Trace,
+    args: Sequence[str | PromptFile],
+    env: dict[str, str],
+    *,
+    program: Program | None = None,
+    consumes_files: bool = True,
+) -> ProgramResult:
+    """Stage prompt arguments and clean up any files the program may have left."""
+    argv: list[str] = []
+    pending: list[str] = []
+    try:
+        for arg in args:
+            if isinstance(arg, PromptFile):
+                # Serialize message history only while staging. Do not keep the
+                # encoded copy in argv throughout the model turn.
+                path = await stage_text(
+                    runtime,
+                    trace,
+                    arg.name,
+                    arg.content
+                    if isinstance(arg.content, str)
+                    else json.dumps(arg.content),
+                    env=env,
+                    pending=pending,
+                )
+                argv.append(arg.prefix + path)
+            else:
+                argv.append(arg)
+        result = await runtime.run(argv, env, program=program)
+        if consumes_files and result.exit_code == 0:
+            # Built-in programs unlink every input before doing any model work.
+            pending.clear()
+        return result
+    finally:
+        if pending:
+            try:
+                cleanup = await runtime.run(["rm", "-f", "--", *pending], {})
+                if cleanup.exit_code != 0:
+                    raise RuntimeError(cleanup.stderr.strip()[-500:])
+            except Exception as error:
+                # Preserve the original result or exception if the runtime is gone.
+                logger.warning(
+                    "Failed to clean up prompt files - %s: %s",
+                    type(error).__name__,
+                    clip(str(error)),
+                    exc_info=logger.isEnabledFor(logging.DEBUG),
+                )
 
 
 async def launch_chat_program(
@@ -107,70 +170,53 @@ async def launch_chat_program(
     extra_args: Sequence[str] = (),
     env: dict[str, str] | None = None,
     activate: bool = True,
+    consumes_files: bool = False,
 ) -> ProgramResult:
     """Prepare and run a standalone chat program with the shared wire arguments."""
-    args = [
+    args: list[str | PromptFile] = [
         f"--base-url={endpoint}",
         f"--api-key={secret}",
         f"--model={ctx.model}",
         *extra_args,
     ]
     process_env = env if env is not None else {**config.resolved_env}
-    prompt_files = []
-    try:
-        if system_prompt:
-            path = await stage_text(
-                runtime, trace, "system-prompt.txt", system_prompt, env=process_env
-            )
-            prompt_files.append(path)
-            args.append(f"--system-prompt-file={path}")
-        if mcp_urls:
-            mcp_headers = config.resolve_mcp_headers(mcp_urls)
-            args.append(
-                "--mcp-config="
-                + json.dumps(
-                    {
-                        "mcpServers": {
-                            name: {
-                                "url": url,
-                                "headers": mcp_headers.get(name, {}),
-                                "timeout": config.tool_timeout,
-                            }
-                            for name, url in mcp_urls.items()
+    if system_prompt:
+        args.append(
+            PromptFile("system-prompt.txt", system_prompt, "--system-prompt-file=")
+        )
+    if mcp_urls:
+        mcp_headers = config.resolve_mcp_headers(mcp_urls)
+        args.append(
+            "--mcp-config="
+            + json.dumps(
+                {
+                    "mcpServers": {
+                        name: {
+                            "url": url,
+                            "headers": mcp_headers.get(name, {}),
+                            "timeout": config.tool_timeout,
                         }
+                        for name, url in mcp_urls.items()
                     }
-                )
+                }
             )
-        if isinstance(prompt, str):
-            initial = [{"role": "user", "content": prompt}] if prompt else []
-        else:
-            initial = [message_to_wire(message) for message in prompt or []]
-        if initial:
-            path = await stage_text(
-                runtime,
-                trace,
-                "initial-messages.json",
-                json.dumps(initial),
-                env=process_env,
-            )
-            prompt_files.append(path)
-            args.append(f"--initial-messages-file={path}")
-        program = await runtime.prepare_uv_script(
-            source, config.resolved_env, activate=activate
         )
-        return await runtime.run(
-            [*program, *args], process_env, program=current_program.get()
+    if isinstance(prompt, str):
+        initial = [{"role": "user", "content": prompt}] if prompt else []
+    else:
+        initial = [message_to_wire(message) for message in prompt or []]
+    if initial:
+        args.append(
+            PromptFile("initial-messages.json", initial, "--initial-messages-file=")
         )
-    finally:
-        for path in prompt_files:
-            try:
-                await remove_dir(runtime, path, "prompt file")
-            except Exception as error:
-                # Teardown is the backstop if the runtime is gone or the agent
-                # changed permissions. Preserve the result or original failure.
-                logger.warning(
-                    "Failed to clean up prompt file - %s: %s",
-                    type(error).__name__,
-                    clip(str(error)),
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
+    program = await runtime.prepare_uv_script(
+        source, config.resolved_env, activate=activate
+    )
+    return await run_staged(
+        runtime,
+        trace,
+        [*program, *args],
+        process_env,
+        program=current_program.get(),
+        consumes_files=consumes_files,
+    )

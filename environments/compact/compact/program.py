@@ -17,6 +17,7 @@ import json
 import os
 import sys
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 from openai import AsyncOpenAI
 
@@ -113,7 +114,12 @@ async def call_mcp(dispatch: dict, name: str, arguments: dict) -> str:
 
 
 async def main() -> None:
-    task = sys.argv[1]
+    if len(sys.argv) == 3 and sys.argv[1] == "--task-file":
+        path = Path(sys.argv[2])
+        task = path.read_bytes().decode()
+        path.unlink()
+    else:
+        task = sys.argv[1]
     config = json.loads(os.environ.get("MCP_CONFIG", "{}"))
     notes: str | None = None  # the durable memory carried across turns
     async with AsyncExitStack() as stack:
