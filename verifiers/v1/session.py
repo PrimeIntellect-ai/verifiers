@@ -645,6 +645,8 @@ class RolloutSession:
         """Use the sampled node and call ID for a model-issued tool. A harness-supplied
         call outside the sampled graph uses its conversation prefix instead."""
         prefix = hashlib.blake2b(digest_size=16)
+        hash_message = graph.replay_hasher(self.trace, dialect)
+        hashed = 0
         calls: dict[str, ToolResultKey] = {}
         keys: dict[int, ToolResultKey] = {}
         for position, message in enumerate(request.messages):
@@ -661,26 +663,26 @@ class RolloutSession:
                         )
                     key = (next(iter(issuers)), call_id)
                 keys[position] = key
-                message = self.pinned_tool_results.get(key, message)
-            prefix.update(
-                graph.replay_message_hash(self.trace, message, dialect).encode()
-            )
             if isinstance(message, AssistantMessage) and message.tool_calls:
-                prefix_hash = prefix.hexdigest()
                 issuer_node: int | None = (
                     known_path.get(position)
                     if isinstance(known_path, Mapping)
                     else (known_path[position] if position < len(known_path) else None)
                 )
+                if issuer_node is not None and self.trace.nodes[issuer_node].sampled:
+                    issuer = issuer_node
+                else:
+                    # Only a harness-issued call needs a prefix. Include earlier pinned
+                    # results as they were seen by the issuing turn.
+                    for i in range(hashed, position + 1):
+                        prior = request.messages[i]
+                        if i in keys:
+                            prior = self.pinned_tool_results.get(keys[i], prior)
+                        prefix.update(hash_message(prior).encode())
+                    hashed = position + 1
+                    issuer = prefix.hexdigest()
                 for call in message.tool_calls:
-                    alias = (prefix_hash, call.id)
-                    if (
-                        issuer_node is not None
-                        and self.trace.nodes[issuer_node].sampled
-                    ):
-                        calls[call.id] = (issuer_node, call.id)
-                    else:
-                        calls[call.id] = alias
+                    calls[call.id] = (issuer, call.id)
         return keys
 
     @property
@@ -851,8 +853,7 @@ class RolloutSession:
         describe the sandbox, so that fails the rollout instead of being papered over."""
         if not self.pinned_tool_results:
             return request
-        messages = list(request.messages)
-        changed = False
+        messages = request.messages
         for position, key in self.tool_result_keys(
             request, dialect, known_path
         ).items():
@@ -868,9 +869,12 @@ class RolloutSession:
                     f"tool call {key[1]!r} executed although the policy "
                     "blocked it: the harness never consulted the tool gate"
                 )
+            if messages is request.messages:
+                messages = list(messages)
             messages[position] = pinned
-            changed = True
-        return request.model_copy(update={"messages": messages}) if changed else request
+        if messages is request.messages:
+            return request
+        return request.model_copy(update={"messages": messages})
 
     async def _rewrite_boundary(
         self,
@@ -1249,12 +1253,11 @@ class RolloutSession:
         histories = [branch]
         if harness_history is not None and harness_history != branch[:-1]:
             histories.append([*harness_history, assistant])
+        hash_message = graph.replay_hasher(self.trace, dialect)
         for history in histories:
             prefix = hashlib.blake2b(digest_size=16)
             for message in history:
-                prefix.update(
-                    graph.replay_message_hash(self.trace, message, dialect).encode()
-                )
+                prefix.update(hash_message(message).encode())
             prefix_hash = prefix.hexdigest()
             for call in assistant.tool_calls:
                 self.tool_issuers.setdefault((prefix_hash, call.id), set()).add(node)

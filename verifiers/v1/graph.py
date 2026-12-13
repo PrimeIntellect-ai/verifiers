@@ -63,6 +63,8 @@ from verifiers.v1.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from verifiers.v1.trace import Trace
 
 
@@ -362,38 +364,42 @@ def _message_hash(message: Message) -> str:
         if message.reasoning_content is not None:
             add("reasoning_content")
             add(message.reasoning_content)
-        for item in message.provider_state or []:
+        tool_calls = message.tool_calls or ()
+        items = message.provider_state or ()
+        call_ids = {call.id for call in tool_calls} if items and tool_calls else ()
+        for item in items:
             kind = item.get("type") or (
                 "message" if item.get("role") == "assistant" else ""
             )
-            hashed_state = {
-                key: item[key]
-                for key in _PROVIDER_STATE_FIELDS
-                if item.get(key) is not None
-            }
-            if kind == "message" and isinstance(item.get("content"), list):
-                # Keep content parts the typed message does not expose, such as refusals.
-                unparsed_content = [
-                    part
-                    for part in item.get("content") or []
-                    if part.get("type") not in ("input_text", "output_text")
-                ]
-                if unparsed_content:
-                    hashed_state["content"] = unparsed_content
-            represented = kind in ("message", "reasoning") or (
+            state = item
+            if kind in ("message", "reasoning") or (
                 kind in ("function_call", "custom_tool_call")
-                and any(
-                    call.id == item.get("call_id") for call in message.tool_calls or []
-                )
-            )
-            if represented and not hashed_state:
-                continue
+                and isinstance(call_id := item.get("call_id"), str)
+                and call_id in call_ids
+            ):
+                state = {
+                    key: item[key]
+                    for key in _PROVIDER_STATE_FIELDS
+                    if item.get(key) is not None
+                }
+                if kind == "message" and isinstance(
+                    content := item.get("content"), list
+                ):
+                    # Keep content parts the typed message does not expose, such as refusals.
+                    unparsed_content = [
+                        part
+                        for part in content
+                        if part.get("type") not in ("input_text", "output_text")
+                    ]
+                    if unparsed_content:
+                        state["content"] = unparsed_content
+                if not state:
+                    continue
             # Unknown provider items still distinguish built-in calls and actions.
-            state = hashed_state if represented else item
             add("provider_state")
             add(kind)
             add(json.dumps(state, sort_keys=True))
-        for tc in message.tool_calls or []:
+        for tc in tool_calls:
             add("tool_call")
             add(tc.type)
             add(tc.id)
@@ -410,10 +416,25 @@ def _message_hash(message: Message) -> str:
     return digest.hexdigest()
 
 
+_EMPTY_TOOLS_HASH = hashlib.blake2b(b"[]", digest_size=16).hexdigest()
+
+
 def _tools_hash(tools: list[Tool] | None) -> str:
-    payload = [tool.model_dump(mode="json", exclude_none=True) for tool in tools or []]
+    if not tools:
+        return _EMPTY_TOOLS_HASH
+    payload = [tool.model_dump(mode="json", exclude_none=True) for tool in tools]
     data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def replay_hasher(
+    trace: Trace, dialect: DialectName | None
+) -> Callable[[Message], str]:
+    """Bind the harness's replay view once for a walk through a conversation."""
+    view = trace._replay_view
+    if view is None:
+        return message_hash
+    return lambda message: message_hash(view(message, dialect))
 
 
 def replay_message_hash(
@@ -422,8 +443,7 @@ def replay_message_hash(
     """`message_hash` of the message as the trace's harness replays it over `dialect`,
     so a turn the harness re-sends with cosmetic rewrites still matches the node it
     came from."""
-    view = trace._replay_view
-    return message_hash(view(message, dialect) if view is not None else message)
+    return replay_hasher(trace, dialect)(message)
 
 
 def _node_key(
@@ -470,19 +490,21 @@ def message_prefix_len(
     trace: Trace, prompt: list[Message], dialect: DialectName | None = None
 ) -> int:
     """Length of the longest message-only graph prefix matching `prompt`."""
+    hash_message = replay_hasher(trace, dialect)
+    nodes = trace.nodes
     children: dict[int | None, list[int]] = {}
-    for node_id, node in enumerate(trace.nodes):
+    for node_id, node in enumerate(nodes):
         children.setdefault(node.parent, []).append(node_id)
 
     parents: list[int | None] = [None]
     matched = 0
     for message in prompt:
-        key = replay_message_hash(trace, message, dialect)
+        key = hash_message(message)
         parents = [
             node_id
             for parent in parents
-            for node_id in children.get(parent, [])
-            if replay_message_hash(trace, trace.nodes[node_id].message, dialect) == key
+            for node_id in children.get(parent, ())
+            if hash_message(nodes[node_id].message) == key
         ]
         if not parents:
             break
@@ -676,7 +698,8 @@ def prepare_turn(
     """Resolve a physical message-and-tools prefix without mutating the trace. `dialect`
     is the request's wire format, whose replay view matches the prompt to stored nodes."""
     idx = _head_index(trace, dialect)
-    tools = list(tools or [])
+    hash_message = replay_hasher(trace, dialect)
+    tools = list(tools) if tools else []
     tools_hash = _tools_hash(tools)
     parent: int | None = None
     path_len = 0
@@ -699,7 +722,7 @@ def prepare_turn(
             if len(children) == 1 and trace.nodes[children[0]].message == msg:
                 existing = children[0]
         if existing is None:
-            message_key = replay_message_hash(trace, msg, dialect)
+            message_key = hash_message(msg)
             variants = idx.get(
                 (parent, tools_hash if parent is None else None, message_key)
             )
