@@ -130,37 +130,19 @@ def _outside_message(response: Response) -> Response:
     )
 
 
-def _tool_calls(messages: Iterable[Message]) -> dict[str, ToolCall]:
-    calls: dict[str, ToolCall] = {}
-    for msg in messages:
-        if isinstance(msg, AssistantMessage) and msg.tool_calls:
-            calls.update((call.id, call) for call in msg.tool_calls)
-    return calls
-
-
-def _tool_call(calls: dict[str, ToolCall], message: Message) -> ToolCall | None:
-    if not isinstance(message, ToolMessage):
+def _boundary_call(trace: Trace, messages: Messages) -> ToolCall | None:
+    """A boundary has at most one editable tool result, always at the end.
+    The last matching call in the request takes precedence over the trace."""
+    result = messages[-1]
+    if not isinstance(result, ToolMessage):
         return None
-    return calls.get(message.tool_call_id) or ToolCall(
-        id=message.tool_call_id, name=message.name or "", arguments=""
-    )
-
-
-def _make_record(
-    handler: Callable,
-    node: int | None,
-    pos: int,
-    calls: dict[str, ToolCall],
-    message: Message,
-    info: dict[str, Any],
-) -> PendingRewrite:
-    rec = InterceptRecord(
-        handler=handler.__name__,
-        node=node,
-        tool_call=_tool_call(calls, message),
-        info=copy.deepcopy(info),
-    )
-    return (pos if node is None else None, rec)
+    history = chain(reversed(messages), (n.message for n in reversed(trace.nodes)))
+    for message in history:
+        if isinstance(message, AssistantMessage) and message.tool_calls:
+            for call in reversed(message.tool_calls):
+                if call.id == result.tool_call_id:
+                    return call
+    return None
 
 
 def _consume_prepared_user(users: Counter[str], message: UserMessage) -> bool:
@@ -893,9 +875,7 @@ class RolloutSession:
     ) -> tuple[Request, list[PendingRewrite]]:
         if not active:
             return current, []
-        calls = _tool_calls(
-            chain((n.message for n in self.trace.nodes), current.messages)
-        )
+        proposed = _boundary_call(self.trace, current.messages)
         records: list[PendingRewrite] = []
         for handler in self.request_interceptors:
             raw = await call_hook(
@@ -908,10 +888,20 @@ class RolloutSession:
             if not changed:
                 continue
             current = result
-            records.extend(
-                _make_record(handler, node, pos, calls, current.messages[pos], info)
-                for pos in changed
-            )
+            for pos in changed:
+                message = current.messages[pos]
+                call = None
+                if isinstance(message, ToolMessage):
+                    call = proposed or ToolCall(
+                        id=message.tool_call_id, name=message.name or "", arguments=""
+                    )
+                record = InterceptRecord(
+                    handler=handler.__name__,
+                    node=node,
+                    tool_call=call,
+                    info=copy.deepcopy(info),
+                )
+                records.append((pos if node is None else None, record))
         return current, records
 
     async def _check_request_stops(self, current: Request) -> StopVerdict | None:
@@ -947,40 +937,38 @@ class RolloutSession:
         tool_keys = self.tool_result_keys(request, dialect, known_path)
         candidates: set[int] = set()
         tail_start = graph.message_prefix_len(self.trace, request.messages, dialect)
-        if self.request_interceptors:
-            prepared_users = self.prepared_users.copy()
-            for position in range(tail_start, len(request.messages)):
-                message = request.messages[position]
-                if isinstance(message, UserMessage):
-                    if not _consume_prepared_user(prepared_users, message):
-                        candidates.add(position)
-                elif (
-                    isinstance(message, ToolMessage)
-                    and tool_keys.get(position) not in self.pinned_tool_results
-                ):
+        prepared = self.prepared_users.copy() if self.request_interceptors else None
+        # A hook observes each unpinned tool result at the tail, including parallel calls.
+        boundaries = []
+        for position in range(tail_start, len(request.messages)):
+            message = request.messages[position]
+            if isinstance(message, ToolMessage):
+                if tool_keys.get(position) in self.pinned_tool_results:
+                    continue
+                boundaries.append(position + 1)
+                if self.request_interceptors:
                     candidates.add(position)
-
-        # A tool hook observes each result at the tail, including parallel calls.
-        boundaries = [
-            position + 1
-            for position in range(tail_start, len(request.messages))
-            if isinstance(request.messages[position], ToolMessage)
-            and tool_keys.get(position) not in self.pinned_tool_results
-        ]
+            elif (
+                isinstance(message, UserMessage)
+                and prepared is not None
+                and not _consume_prepared_user(prepared, message)
+            ):
+                candidates.add(position)
         if not boundaries or boundaries[-1] != len(request.messages):
             boundaries.append(len(request.messages))
         messages = list(request.messages)
         records: list[PendingRewrite] = []
-        previous = 0
+        previous = tail_start
         try:
             for end in boundaries:
-                active = {pos for pos in candidates if previous <= pos < end}
+                active = candidates.intersection(range(previous, end))
                 current = request.model_copy(update={"messages": messages[:end]})
                 current, step_records = await self._rewrite_boundary(
                     current, active, node
                 )
-                records.extend(step_records)
-                messages[:end] = current.messages
+                if step_records:
+                    records.extend(step_records)
+                    messages[:end] = current.messages
                 if run_stops and (stopped := await self._check_request_stops(current)):
                     return (
                         request.model_copy(update={"messages": messages}),
