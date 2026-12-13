@@ -18,6 +18,8 @@ conversational happens here. Tools are handled out-of-band (run by the harness).
 import asyncio
 import contextlib
 import hashlib
+import io
+import itertools
 import json
 import secrets
 import time
@@ -227,7 +229,14 @@ def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
     ):
         return
     nodes = session.trace.nodes
-    parents = {node.parent for node in nodes}
+    # A committed reply can only have children appended after it. Restrict
+    # the walk to the suffix following the oldest cached reply.
+    oldest = min(
+        (r.node for r in requests.values() if r.node is not None),
+        default=len(nodes),
+    )
+    recent = itertools.islice(reversed(nodes), max(0, len(nodes) - oldest - 1))
+    parents = {node.parent for node in recent}
     expired = []
     completed = []
     for key, request in requests.items():
@@ -259,21 +268,21 @@ async def _collect_stream(
     """Read a relayed provider stream whole: the assembled response and the events to serve
     for it. Comment-only events (the provider's own keepalives) are dropped; the served
     stream sends its own."""
-    events = bytearray()
+    events = io.BytesIO()
     parser = dialect.stream_parser()
     saw_terminal = False
     try:
         async for chunk in reply.chunks:
             if not has_sse_data(chunk):
                 continue
-            events += chunk
+            events.write(chunk)
             saw_terminal |= dialect.is_terminal_event(chunk)
             if parser.on_done is not None and is_sse_done_event(chunk):
                 parser.on_done()
             parser.feed(chunk)
         if not saw_terminal:
             raise ProviderError("upstream stream ended before its terminal event")
-        return parser.finish(), bytes(events)
+        return parser.finish(), events.getvalue()
     except RolloutError:
         raise
     except Exception as e:  # a malformed provider stream
