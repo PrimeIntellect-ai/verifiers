@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
@@ -48,13 +49,13 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 _UPLOAD_BATCH = 64
 
 
-def _read_skill(skill: Path, dest: str) -> tuple[list[tuple[str, bytes]], list[str]]:
+def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[str]]:
     """Stage the whole folder before the first write, off the event loop."""
     skill = skill.resolve()
     if not skill.is_dir():
         raise ValueError(f"skill {str(skill)!r} is not a folder")
     target_dir = skill_destination(skill, dest)
-    uploads = []
+    uploads: deque[tuple[str, bytes]] = deque()
     executables = []
     for file in skill.rglob("*"):
         if not file.is_file():
@@ -199,8 +200,10 @@ copy_failed=$(
             # Bound outstanding writes (one process per file on Docker). Finish
             # this source before the next one overwrites matching files.
             failure = None
-            for start in range(0, len(uploads), _UPLOAD_BATCH):
-                batch = uploads[start : start + _UPLOAD_BATCH]
+            # Release completed files before staging the next folder.
+            while uploads:
+                count = min(len(uploads), _UPLOAD_BATCH)
+                batch = (uploads.popleft() for _ in range(count))
                 results = await asyncio.gather(
                     *(runtime.write(target, data) for target, data in batch),
                     return_exceptions=True,
