@@ -3,8 +3,11 @@
 import asyncio
 import inspect
 import math
-from collections.abc import Callable, Iterable
-from typing import Any, TypeVar, get_origin, get_type_hints, overload
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, TypeVar, get_origin, get_type_hints, overload
+
+if TYPE_CHECKING:
+    from verifiers.v1.trace import Trace
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -42,8 +45,33 @@ def invoke(fn: Callable[..., Any], available: dict[str | type, Any]) -> Any:
 async def invoke_all(
     fns: list[Callable[..., Any]], available: dict[str, Any]
 ) -> list[Any]:
-    """Invoke scoring handlers concurrently, including empty and singleton lists."""
-    return await asyncio.gather(*(invoke(fn, available) for fn in fns))
+    """Invoke scoring handlers concurrently, preserving input order."""
+    if not fns:
+        return []
+    calls = []
+    try:
+        for fn in fns:
+            calls.append(invoke(fn, available))
+    except BaseException:
+        # A later handler can fail argument binding before gather owns the calls.
+        for call in calls:
+            if (
+                inspect.iscoroutine(call)
+                and inspect.getcoroutinestate(call) == inspect.CORO_CREATED
+            ):
+                call.close()
+        raise
+    return await asyncio.gather(*calls)
+
+
+def record_metrics(trace: "Trace", names: list[str], results: list[Any]) -> None:
+    """A mapping replaces its placeholder with the keys the handler returned."""
+    for name, result in zip(names, results):
+        if isinstance(result, Mapping):
+            unseed(trace.metrics, name)
+            trace.record_metrics(result)
+        else:
+            trace.record_metric(name, result)
 
 
 def seed(scores: dict[str, Any], names: Iterable[str]) -> None:
@@ -122,10 +150,9 @@ def metric(func: F, priority: int = 0) -> F: ...
 @overload
 def metric(func: None = None, priority: int = 0) -> Callable[[F], F]: ...
 def metric(func: F | None = None, priority: int = 0) -> F | Callable[[F], F]:
-    """Mark a `Task`/`Harness` metric `(self, trace) -> float` (recorded, not
-    summed) — per-trace judgement; it declares what it needs by name (`task`,
-    `trace`, `runtime`). Cross-agent judgement is an `Env`'s `finalize()`,
-    imperatively."""
+    """Mark a task or harness metric that returns a number or a mapping of names
+    to numbers. Metrics request inputs by name (`task`, `trace`, `runtime`).
+    An environment's `finalize()` handles cross-agent judgement."""
     decorator = mark("metric", metric_priority=priority)
     return decorator if func is None else decorator(func)
 

@@ -22,7 +22,7 @@ import inspect
 import json
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
@@ -78,14 +78,36 @@ PendingRewrite = tuple[int | None, InterceptRecord]
 HookT = TypeVar("HookT", Request, Response, bool)
 
 
+class _TypedHook:
+    """The argument types resolved for one rollout's interceptor or stop."""
+
+    def __init__(self, handler):
+        hints = get_type_hints(handler)
+        self.parameters = {
+            name: get_origin(hints[name]) or hints[name]
+            for name in inspect.signature(handler).parameters
+            if name in hints
+        }
+        self.handler = handler
+
+    @property
+    def __name__(self) -> str:
+        return self.handler.__name__
+
+    def __call__(self, available: dict[type, object]) -> object:
+        return self.handler(
+            **{
+                name: available[kind]
+                for name, kind in self.parameters.items()
+                if kind in available
+            }
+        )
+
+
 def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     """Select a hook boundary solely from its annotated parameters."""
-    hints = get_type_hints(handler)
-    annotations = [
-        get_origin(hints[name]) or hints[name]
-        for name in inspect.signature(handler).parameters
-        if name in hints
-    ]
+    hook = handler if isinstance(handler, _TypedHook) else _TypedHook(handler)
+    annotations = list(hook.parameters.values())
     boundaries = [kind for kind in annotations if kind in (Request, Response)]
     if len(boundaries) == 1 and annotations.count(Trace) <= 1:
         return boundaries[0]
@@ -95,8 +117,24 @@ def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     raise TypeError(f"{handler.__name__} must have exactly one {expected} parameter")
 
 
+def bind_hooks(
+    handlers: Iterable[Callable], *, allow_trace: bool
+) -> dict[type, list[Callable]]:
+    """Resolve the inputs while grouping hooks, once per rollout."""
+    groups: dict[type, list[Callable]] = defaultdict(list)
+    for handler in handlers:
+        hook = _TypedHook(handler)
+        groups[hook_boundary(hook, allow_trace=allow_trace)].append(hook)
+    return groups
+
+
 async def call_hook(handler: Callable, available: dict[type, object]) -> object:
-    result = invoke(handler, available)
+    # A directly constructed session can still supply plain callables.
+    result = (
+        handler(available)
+        if isinstance(handler, _TypedHook)
+        else invoke(handler, available)
+    )
     return await result if inspect.isawaitable(result) else result
 
 

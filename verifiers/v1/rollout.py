@@ -48,7 +48,7 @@ from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
     RolloutSession,
-    hook_boundary,
+    bind_hooks,
 )
 from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
@@ -283,15 +283,15 @@ class Rollout:
         # Earlier attempts still own their snapshots and may clean them up on cancellation.
         self._inherited_checkpoints = len(self.trace.checkpoints)
         self.trace._replay_view = harness.replay_view
-        interceptors = [
-            (hook_boundary(fn, allow_trace=False), fn)
-            for fn in discover_decorated(task, "intercept")
-        ]
-        stops = [(hook_boundary(fn, allow_trace=True), fn) for fn in task.hooks("stop")]
+        interceptors = bind_hooks(
+            discover_decorated(task, "intercept"), allow_trace=False
+        )
+        stop_handlers = task.hooks("stop")
+        stops = bind_hooks(stop_handlers, allow_trace=True)
         # Each `skip_scoring` stop, mapped to its fixed reward (None for `True`).
         self._skip_scoring_stops = {
             fn.__name__: None if skip is True else float(skip)
-            for _, fn in stops
+            for fn in stop_handlers
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
         execution_policy = runtime_config
@@ -303,16 +303,12 @@ class Rollout:
                 if isinstance(execution_policy, NetworkPolicyConfig)
                 else NetworkPolicyConfig()
             ),
-            trace_stops=[fn for boundary, fn in stops if boundary is Trace],
+            trace_stops=stops[Trace],
             limits=limits,
-            request_interceptors=[
-                fn for boundary, fn in interceptors if boundary is Request
-            ],
-            response_interceptors=[
-                fn for boundary, fn in interceptors if boundary is Response
-            ],
-            request_stops=[fn for boundary, fn in stops if boundary is Request],
-            response_stops=[fn for boundary, fn in stops if boundary is Response],
+            request_interceptors=interceptors[Request],
+            response_interceptors=interceptors[Response],
+            request_stops=stops[Request],
+            response_stops=stops[Response],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
             codex_version=harness.config.version
             if isinstance(harness, CodexHarness)

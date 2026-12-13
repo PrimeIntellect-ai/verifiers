@@ -24,8 +24,8 @@ from verifiers.v1.types import Message, Messages
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
+    record_metrics,
     seed,
-    unseed,
 )
 from verifiers.v1.utils.logging import get_logger
 
@@ -261,21 +261,17 @@ copy_failed=$(
         """Run this harness's `@metric` methods over the finished trace, recording
         each into `trace.metrics`. Metrics declare what they need (`task`, `trace`,
         `runtime`) and can read what the harness left behind in the runtime."""
-        available = {
-            "task": trace.task.data,
-            "trace": trace,
-            "runtime": runtime,
-        }
         fns = discover_decorated(self, "metric")
-        seed(trace.metrics, (fn.__name__ for fn in fns))
+        if not fns:
+            return
+        available = {"task": trace.task.data, "trace": trace, "runtime": runtime}
+        names = [fn.__name__ for fn in fns]
+        seed(trace.metrics, names)
         async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
-            results = await invoke_all(fns, available)
-        for fn, result in zip(fns, results):
-            if isinstance(result, Mapping):
-                unseed(trace.metrics, fn.__name__)
-                trace.record_metrics(result)
-            else:
-                trace.record_metric(fn.__name__, result)
+            results: list[float | Mapping[str, float]] = await invoke_all(
+                fns, available
+            )
+        record_metrics(trace, names, results)
 
     async def resume(
         self,

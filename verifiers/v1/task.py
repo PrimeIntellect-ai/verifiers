@@ -30,6 +30,7 @@ from verifiers.v1.utils.artifacts import MAX_ARTIFACT_BYTES, Artifact
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
+    record_metrics,
     seed,
     unseed,
 )
@@ -268,18 +269,6 @@ class Task(Generic[DataT, StateT, ConfigT]):
         if self.scoring_deferred or trace.is_format_violation:
             return
 
-        def requires_unavailable_resource(fn) -> bool:
-            parameters = inspect.signature(fn).parameters
-            return any(
-                value is None
-                and (param := parameters.get(name)) is not None
-                and param.default is inspect.Parameter.empty
-                for name, value in (
-                    ("runtime", runtime),
-                    ("deployment", deployment),
-                )
-            )
-
         judges = self.plugged_judges()
         available = {"task": self.data, "trace": trace}
         if runtime is not None:
@@ -291,67 +280,62 @@ class Task(Generic[DataT, StateT, ConfigT]):
             metrics = self.hooks("metric")
             rewards = self.hooks("reward")
             if runtime is None or deployment is None:
-                skipped = [
-                    fn.__name__
-                    for fn in (*metrics, *rewards)
-                    if requires_unavailable_resource(fn)
-                ] + [
-                    judge.reward_name
-                    for judge in judges
-                    if requires_unavailable_resource(judge.score)
+                missing = [
+                    name for name in ("runtime", "deployment") if name not in available
                 ]
+                skipped: list[str] = []
+
+                def runnable(fn, judge: Judge | None = None) -> bool:
+                    parameters = inspect.signature(fn).parameters
+                    for name in missing:
+                        param = parameters.get(name)
+                        if (
+                            param is not None
+                            and param.default is inspect.Parameter.empty
+                        ):
+                            skipped.append(
+                                fn.__name__ if judge is None else judge.reward_name
+                            )
+                            return False
+                    return True
+
+                metrics = [fn for fn in metrics if runnable(fn)]
+                rewards = [fn for fn in rewards if runnable(fn)]
+                judges = [judge for judge in judges if runnable(judge.score, judge)]
                 if skipped:
                     logger.debug(
                         "Skipped signals that need an unavailable runtime or deployment "
                         "signals=%s",
                         skipped,
                     )
-                metrics = [
-                    fn for fn in metrics if not requires_unavailable_resource(fn)
-                ]
-                rewards = [
-                    fn for fn in rewards if not requires_unavailable_resource(fn)
-                ]
-                judges = [
-                    judge
-                    for judge in judges
-                    if not requires_unavailable_resource(judge.score)
-                ]
+            if not (metrics or rewards or judges):
+                return
 
-            seed(trace.metrics, (fn.__name__ for fn in metrics))
+            metric_names = [fn.__name__ for fn in metrics]
+            seed(trace.metrics, metric_names)
             seed(trace.rewards, (fn.__name__ for fn in rewards))
             seed(trace.rewards, (judge.reward_name for judge in judges))
 
-            metric_results = await invoke_all(metrics, available)
-            for fn, result in zip(metrics, metric_results):
+            record_metrics(trace, metric_names, await invoke_all(metrics, available))
+
+            def record(name: str, result: Any, weight: float) -> None:
                 if isinstance(result, Mapping):
-                    unseed(trace.metrics, fn.__name__)
-                    trace.record_metrics(result)
-                else:
-                    trace.record_metric(fn.__name__, result)
-            reward_results = await invoke_all(rewards, available)
-            for fn, result in zip(rewards, reward_results):
-                weight = getattr(fn, "_vf_weight", 1.0)
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, fn.__name__)
+                    unseed(trace.rewards, name)
                     items = result.items()
                 else:
-                    items = [(fn.__name__, result)]
+                    items = [(name, result)]
                 for key, value in items:
                     if value is not None:
                         trace.record_reward(key, value, weight)
+
+            reward_results = await invoke_all(rewards, available)
+            for fn, result in zip(rewards, reward_results):
+                record(fn.__name__, result, getattr(fn, "_vf_weight", 1.0))
             judge_results = await invoke_all(
                 [judge.score for judge in judges], available
             )
             for judge, result in zip(judges, judge_results):
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, judge.reward_name)
-                    items = result.items()
-                else:
-                    items = [(judge.reward_name, result)]
-                for key, value in items:
-                    if value is not None:
-                        trace.record_reward(key, value, judge.config.weight)
+                record(judge.reward_name, result, judge.config.weight)
 
     @classmethod
     def data_type(cls) -> type[TaskData]:
@@ -377,7 +361,10 @@ class Task(Generic[DataT, StateT, ConfigT]):
             "metric": self.config.metrics,
             "reward": self.config.rewards,
         }[attr]
-        merged = {fn.__name__: fn for fn in discover_decorated(self, attr)}
+        decorated = discover_decorated(self, attr)
+        merged = {fn.__name__: fn for fn in decorated}
+        if not plugged and len(merged) == len(decorated):
+            return decorated  # Already sorted, with no aliases or overrides.
         merged |= {
             name: load_plugged_fn(name, spec, attr, decorated=merged.get(name))
             for name, spec in plugged.items()
