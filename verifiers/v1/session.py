@@ -108,10 +108,10 @@ def unpack_hook(result: object, expected: type[HookT]) -> tuple[HookT, dict[str,
         case tuple():
             raise TypeError(f"expected ({expected.__name__}, dict[str, Any])")
         case value:
-            info = {}
+            info = None
     if not isinstance(value, expected):
         raise TypeError(f"expected {expected.__name__}, got {type(value).__name__}")
-    return value, copy.deepcopy(dict(info))
+    return value, {} if info is None else copy.deepcopy(dict(info))
 
 
 def _hook_copy(response: Response) -> Response:
@@ -894,7 +894,7 @@ class RolloutSession:
             if not changed:
                 continue
             current = result
-            for pos in changed:
+            for index, pos in enumerate(changed):
                 message = current.messages[pos]
                 call = None
                 if isinstance(message, ToolMessage):
@@ -905,7 +905,8 @@ class RolloutSession:
                     handler=handler.__name__,
                     node=node,
                     tool_call=call,
-                    info=copy.deepcopy(info),
+                    # unpack_hook already isolated the first record from the handler.
+                    info=copy.deepcopy(info) if index else info,
                 )
                 records.append((pos if node is None else None, record))
         return current, records
