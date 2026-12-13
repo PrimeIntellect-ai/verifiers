@@ -89,34 +89,47 @@ class RequestFilter:
     def blocked_part(self, value: dict, path: str) -> str | None:
         raise NotImplementedError
 
-    def mediate(self, value, path: str):
-        """Remove forbidden parts while retaining supported wrapper blocks."""
+    def mediate(self, value, path: str, *, copy: bool = True):
+        """Filter parts. Callers keeping unchanged fields can skip the list copy."""
         if not isinstance(value, list):
             if blocked := self.blocked(value, path):
                 self.capabilities.append(blocked)
                 return ""
             return value
-        mediated = []
+        before = len(self.capabilities)
+        mediated = [] if copy else None
+        wrappers = self.wrappers
         for index, block in enumerate(value):
             item_path = f"{path}[{index}]"
-            wrapper = isinstance(block, dict) and block.get("type") in self.wrappers
+            wrapper = (
+                wrappers and isinstance(block, dict) and block.get("type") in wrappers
+            )
             scan = {**block, "content": []} if wrapper else block
-            if blocked := self.blocked(scan, item_path):
+            blocked = self.blocked(scan, item_path)
+            if blocked:
                 self.capabilities.append(blocked)
-                continue
-            if wrapper:
+            elif wrapper:
                 self.content(block, "content", f"{item_path}.content")
-            mediated.append(block)
-        return mediated
+            if mediated is None and len(self.capabilities) != before:
+                mediated = value[:index]
+            if mediated is not None and not blocked:
+                mediated.append(block)
+        return value if mediated is None else mediated
 
     def content(self, parent: dict, key: str, path: str) -> bool:
         """Rewrite a content field only when filtering removes something."""
         before = len(self.capabilities)
-        content = self.mediate(parent.get(key), path)
+        content = self.mediate(parent.get(key), path, copy=False)
         changed = len(self.capabilities) != before
         if changed:
             parent[key] = content or ""
         return changed
+
+    def remove_fields(self, body: RawRequest, *fields: str) -> None:
+        """Drop provider features and report every non-null setting in order."""
+        for field in fields:
+            if body.pop(field, None) is not None:
+                self.capabilities.append(field)
 
     def filter_tools(self, body: RawRequest) -> list[dict]:
         """Filter the top-level tools without adding an absent field."""

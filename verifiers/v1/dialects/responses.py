@@ -207,7 +207,7 @@ class ResponsesRequestFilter(RequestFilter):
             and not value.get("encrypted_content")
         ):
             return f"{path}.id"
-        if kind == "item_reference" or kind is None and set(value) == {"id"}:
+        if kind == "item_reference" or (len(value) == 1 and "id" in value):
             return f"{path}.id"
 
         if kind == "tool_search_call" and value.get("execution") != "client":
@@ -226,7 +226,7 @@ class ResponsesRequestFilter(RequestFilter):
             probe.tools(value.get("tools"), f"{path}.tools")
             return next(iter(probe.capabilities), None)
 
-        if kind in ("computer_call_output", *TEXT_TOOL_OUTPUT_TYPES):
+        if kind == "computer_call_output" or kind in TEXT_TOOL_OUTPUT_TYPES:
             return self.blocked(value.get("output"), f"{path}.output")
         if kind in (None, "message") and "role" in value and "content" in value:
             return self.blocked(value["content"], f"{path}.content")
@@ -381,9 +381,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         request_filter = ResponsesRequestFilter(policy)
         capabilities = request_filter.capabilities
 
-        for field in ("previous_response_id", "conversation", "prompt", "plugins"):
-            if mediated.pop(field, None) is not None:
-                capabilities.append(field)
+        request_filter.remove_fields(
+            mediated, "previous_response_id", "conversation", "prompt", "plugins"
+        )
 
         raw_input = mediated.get("input")
         if isinstance(raw_input, list):

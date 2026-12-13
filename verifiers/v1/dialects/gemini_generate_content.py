@@ -718,9 +718,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         request_filter = GeminiGenerateContentRequestFilter(policy)
         capabilities = request_filter.capabilities
 
-        for key in ("cachedContent", "cached_content"):
-            if mediated.pop(key, None) is not None:
-                capabilities.append(key)
+        request_filter.remove_fields(mediated, "cachedContent", "cached_content")
 
         for sys_key in ("systemInstruction", "system_instruction"):
             system = mediated.get(sys_key)
