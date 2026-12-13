@@ -1,5 +1,4 @@
-// Some Messages-compatible gateways emit null for unknown cache counts. DSH's
-// parser accepts omitted counts, but rejects null. Keep the last known counts.
+// DSH accepts missing cache counts but rejects nulls from some Messages gateways.
 const fetch = globalThis.fetch;
 const base = new URL(process.env.DEEPSEEK_BASE_URL);
 base.pathname = base.pathname.replace(/\/$/, "");
@@ -7,7 +6,7 @@ if (!base.pathname.endsWith("/v1")) base.pathname += "/v1";
 base.pathname += "/messages";
 
 function normalize(line) {
-  if (!line.startsWith("data:")) return line;
+  if (!line.startsWith("data:") || !line.includes("null")) return line;
   let data;
   try {
     data = JSON.parse(line.slice(5));
@@ -55,10 +54,16 @@ globalThis.fetch = async (input, init) => {
     .pipeThrough(new TextDecoderStream())
     .pipeThrough(new TransformStream({
       transform(chunk, controller) {
-        pending += chunk;
-        const lines = pending.split("\n");
-        pending = lines.pop();
-        for (const line of lines) controller.enqueue(`${normalize(line)}\n`);
+        // Only the new chunk can contain a newline. A long event can span many reads.
+        let start = 0;
+        let end;
+        while ((end = chunk.indexOf("\n", start)) !== -1) {
+          const line = pending + chunk.slice(start, end);
+          controller.enqueue(`${normalize(line)}\n`);
+          pending = "";
+          start = end + 1;
+        }
+        pending += chunk.slice(start);
       },
       flush(controller) {
         if (pending) controller.enqueue(normalize(pending));

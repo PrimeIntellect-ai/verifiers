@@ -14,12 +14,15 @@ export default {
     yield* ctx.session.hook(
       "prompt",
       Effect.fn(function* () {
-        // OpenCode 2.1.4's public plugin API omits discovered MCP tools. Read
-        // its native service in the prompt's location context, including empty servers.
+        // Read the prompt's local MCP service, including servers with no tools.
         const mcp = yield* Context.Service()("@opencode/MCP");
-        const servers = yield* mcp.servers();
-        for (const name of ctx.options.servers) {
-          const server = servers.find((server) => server.name === name);
+        const configured = new Set(ctx.options.servers);
+        const servers = new Map();
+        for (const server of yield* mcp.servers()) {
+          if (!servers.has(server.name)) servers.set(server.name, server);
+        }
+        for (const name of configured) {
+          const server = servers.get(name);
           if (server?.status.status !== "connected") {
             return yield* Effect.die(
               new Error(`MCP server ${name} is not connected: ${JSON.stringify(server?.status)}`),
@@ -27,14 +30,18 @@ export default {
           }
         }
         const expected = (yield* mcp.tools())
-          .filter((tool) => ctx.options.servers.includes(tool.server))
+          .filter((tool) => configured.has(tool.server))
           .map((tool) => `${tool.server}_${tool.name}`.replace(/[^a-zA-Z0-9_-]/g, "_"));
         // ACP session/new awaits connection, but OpenCode refreshes its tool
         // registry asynchronously. Do not let the prompt snapshot an old catalog.
         yield* Effect.gen(function* () {
           while (true) {
-            const registered = new Set((yield* ctx.tool.list()).map((tool) => tool.id));
-            if (expected.every((name) => registered.has(name))) return;
+            const missing = new Set(expected);
+            for (const tool of yield* ctx.tool.list()) {
+              missing.delete(tool.id);
+              if (!missing.size) break;
+            }
+            if (!missing.size) return;
             yield* Effect.sleep("10 millis");
           }
         }).pipe(Effect.timeout(ctx.options.timeout), Effect.orDie);
