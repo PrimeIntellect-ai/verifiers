@@ -199,14 +199,16 @@ def run_search(
 
 class _BashOutput:
     def __init__(self) -> None:
-        self.head = b""
-        self.tail = b""
+        self.data = bytearray()
         self.size = 0
 
     def add(self, chunk: bytes) -> None:
-        self.head += chunk[: max(0, TOOL_OUTPUT_MAX_BYTES - len(self.head))]
-        self.tail = (self.tail + chunk)[-TOOL_OUTPUT_MAX_BYTES:]
         self.size += len(chunk)
+        self.data.extend(chunk)
+        half = TOOL_OUTPUT_MAX_BYTES // 2
+        if len(self.data) > TOOL_OUTPUT_MAX_BYTES + half:
+            # Only the first and last half-budget can survive truncation.
+            del self.data[half:-half]
 
 
 BASH_TIMEOUT = 3600
@@ -316,7 +318,7 @@ def run_bash(command: str) -> str:
         if size <= budget:
             # A held pipe may be cut mid-character.
             text = "".join(
-                output.head.decode(errors="replace")
+                output.data.decode(errors="replace")
                 .replace("\r\n", "\n")
                 .replace("\r", "\n")
                 for output in (stdout, stderr)
@@ -325,8 +327,10 @@ def run_bash(command: str) -> str:
             marker = f"\n[... bash output truncated; {size} bytes total ...]\n"
             keep = (budget - len(marker.encode())) // 2
             # Preserve stdout-then-stderr ordering, including when just one is large.
-            head = (stdout.head + stderr.head)[:keep].decode(errors="ignore")
-            tail = (stdout.tail + stderr.tail)[-keep:].decode(errors="ignore")
+            data = stdout.data
+            data.extend(stderr.data)
+            head = data[:keep].decode(errors="ignore")
+            tail = data[-keep:].decode(errors="ignore")
             text = (head + marker + tail).replace("\r\n", "\n").replace("\r", "\n")
         if held_open:
             text += ("\n" if text and not text.endswith("\n") else "") + BACKGROUND_NOTE
