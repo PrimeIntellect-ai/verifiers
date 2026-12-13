@@ -20,11 +20,14 @@ from pydantic import BaseModel, ConfigDict
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
-    CAPABILITY_NOTICE,
     Dialect,
     RawRequest,
     RequestFilter,
     StreamParser,
+    capability_notice,
+    inline_image,
+    input_messages,
+    native_tools,
     parse_sse_event,
 )
 from verifiers.v1.errors import ProviderError, model_error
@@ -232,18 +235,12 @@ def parts_to_wire(content: str | list[ContentPart]) -> list[dict[str, Any]]:
         if isinstance(part, TextContentPart):
             parts.append({"text": part.text})
             continue
-        metadata, separator, data = part.image_url.url.partition(",")
-        if separator and metadata.startswith("data:") and metadata.endswith(";base64"):
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": metadata[5:-7],
-                        "data": data,
-                    }
-                }
-            )
+        url = part.image_url.url
+        if image := inline_image(url):
+            mime, data = image
+            parts.append({"inlineData": {"mimeType": mime, "data": data}})
         else:
-            parts.append({"fileData": {"fileUri": part.image_url.url}})
+            parts.append({"fileData": {"fileUri": url}})
     return parts
 
 
@@ -396,13 +393,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
 def _append_generate_content_notice(
     contents: list, *, blocked_urls: list[str]
 ) -> list[dict[str, Any]]:
-    notice = CAPABILITY_NOTICE
-    if blocked_urls:
-        notice += "\nBlocked URLs: " + ", ".join(
-            json.dumps(url) for url in dict.fromkeys(blocked_urls)
-        )
-        notice += "\nCircumventing this block is forbidden."
-    part = {"text": notice}
+    part = {"text": capability_notice(blocked_urls)}
     for item in contents:
         if not isinstance(item, dict) or item.get("role", "user") != "user":
             continue
@@ -775,13 +766,8 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         return mediated, capabilities
 
     def parse_request(self, body: RawRequest) -> Request:
-        native_tools = body.get("tools") or []
-        if not isinstance(native_tools, list) or any(
-            not isinstance(tool, dict) for tool in native_tools
-        ):
-            raise ValueError("tools must be an array of objects")
         tools: list[Tool] = []
-        for entry in native_tools:
+        for entry in native_tools(body):
             decls = _get(entry, "functionDeclarations", "function_declarations")
             if isinstance(decls, list):
                 for decl in decls:
@@ -856,41 +842,30 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         return response_from_wire(response)
 
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
-        original = [
-            m for m in before.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
-        rewritten = [
-            m for m in after.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
+        original = input_messages(before)
+        rewritten = input_messages(after)
         targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         for native in body.get("contents") or []:
             if not isinstance(native, dict) or native.get("role") == "model":
                 continue
-            parts = native.get("parts") or []
-            fn_parts = [
-                p
-                for p in parts
-                if isinstance(p, dict)
-                and isinstance(_get(p, "functionResponse", "function_response"), dict)
-            ]
-            targets.extend((native, part) for part in fn_parts)
-            if any(
-                isinstance(p, dict)
-                and not isinstance(
-                    _get(p, "functionResponse", "function_response"), dict
-                )
-                for p in parts
-            ):
+            has_user_content = False
+            for part in native.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                fn_resp = _get(part, "functionResponse", "function_response")
+                if isinstance(fn_resp, dict):
+                    targets.append((native, fn_resp))
+                else:
+                    has_user_content = True
+            if has_user_content:
                 targets.append((native, None))
 
-        for (native, fn_part), old, new in zip(
+        for (native, fn_resp), old, new in zip(
             targets, original, rewritten, strict=True
         ):
             if old == new:
                 continue
-            if fn_part is not None:
-                fn_resp = _get(fn_part, "functionResponse", "function_response")
-                assert isinstance(fn_resp, dict)
+            if fn_resp is not None:
                 _rewrite_function_response(fn_resp, new.content)
                 continue
             replacement = parts_to_wire(new.content)

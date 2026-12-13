@@ -27,7 +27,7 @@ from verifiers.v1.configs.runtime import (
     intersect_network_hosts,
 )
 from verifiers.v1.configs.sampling import SamplingConfig
-from verifiers.v1.types import Request, Response
+from verifiers.v1.types import Request, Response, ToolMessage, UserMessage
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.network import parse_network_rule
 
@@ -183,23 +183,52 @@ def provider_domains(
     return list(dict.fromkeys(intersection))
 
 
-def append_user_notice(
-    messages: list,
-    *,
-    blocked_urls: list[str],
-    text_type: str = "text",
-    message_type: str | None = None,
-) -> None:
-    """Explain an actual policy-driven omission in the earliest user input."""
+def native_tools(body: RawRequest) -> list[dict]:
+    tools = body.get("tools") or []
+    if not isinstance(tools, list) or any(not isinstance(tool, dict) for tool in tools):
+        raise ValueError("tools must be an array of objects")
+    return tools
+
+
+def input_messages(request: Request) -> list[UserMessage | ToolMessage]:
+    """User and tool inputs in the order of their native rewrite targets."""
+    return [m for m in request.messages if isinstance(m, (UserMessage, ToolMessage))]
+
+
+def inline_image(url: str) -> tuple[str, str] | None:
+    """Split a base64 data URL into media type and payload without copying other URLs."""
+    if not url.startswith("data:"):
+        return None
+    end = url.find(",")
+    if end < 0 or not url.endswith(";base64", 0, end):
+        return None
+    return url[5 : end - len(";base64")], url[end + 1 :]
+
+
+def capability_notice(blocked_urls: list[str]) -> str:
     notice = CAPABILITY_NOTICE
     if blocked_urls:
         notice += "\nBlocked URLs: " + ", ".join(
             json.dumps(url) for url in dict.fromkeys(blocked_urls)
         )
         notice += "\nCircumventing this block is forbidden."
+    return notice
+
+
+def append_user_notice(
+    messages: list,
+    *,
+    blocked_urls: list[str],
+    text_type: str = "text",
+    message_type: str | None = None,
+    user_field: tuple[str, str] = ("role", "user"),
+) -> None:
+    """Explain an actual policy-driven omission in the earliest user input."""
+    notice = capability_notice(blocked_urls)
     part = {"type": text_type, "text": notice}
+    key, value = user_field
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "user":
+        if not isinstance(message, dict) or message.get(key) != value:
             continue
         content = message.get("content")
         if isinstance(content, list):
@@ -209,7 +238,7 @@ def append_user_notice(
         else:
             message["content"] = [part]
         return
-    message = {"role": "user", "content": [part]}
+    message = {key: value, "content": [part]}
     if message_type is not None:
         message["type"] = message_type
     messages.append(message)

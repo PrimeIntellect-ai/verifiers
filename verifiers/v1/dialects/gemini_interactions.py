@@ -19,11 +19,14 @@ from pydantic import BaseModel, ConfigDict
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
-    CAPABILITY_NOTICE,
     Dialect,
     RawRequest,
     RequestFilter,
     StreamParser,
+    append_user_notice,
+    inline_image,
+    input_messages,
+    native_tools,
     parse_sse_event,
 )
 from verifiers.v1.errors import ProviderError, model_error
@@ -211,42 +214,13 @@ def content_to_wire(content: str | list[ContentPart]) -> str | list[dict]:
         if isinstance(part, TextContentPart):
             blocks.append({"type": "text", "text": part.text})
             continue
-        metadata, separator, data = part.image_url.url.partition(",")
-        if separator and metadata.startswith("data:") and metadata.endswith(";base64"):
-            blocks.append(
-                {
-                    "type": "image",
-                    "mime_type": metadata[5:-7],
-                    "data": data,
-                }
-            )
+        url = part.image_url.url
+        if image := inline_image(url):
+            mime, data = image
+            blocks.append({"type": "image", "mime_type": mime, "data": data})
         else:
-            blocks.append({"type": "image", "uri": part.image_url.url})
+            blocks.append({"type": "image", "uri": url})
     return blocks
-
-
-def _append_interactions_notice(steps: list, *, blocked_urls: list[str]) -> list[dict]:
-    """Explain a policy-driven omission in the earliest `user_input` step."""
-    notice = CAPABILITY_NOTICE
-    if blocked_urls:
-        notice += "\nBlocked URLs: " + ", ".join(
-            json.dumps(url) for url in dict.fromkeys(blocked_urls)
-        )
-        notice += "\nCircumventing this block is forbidden."
-    part = {"type": "text", "text": notice}
-    for step in steps:
-        if not isinstance(step, dict) or step.get("type") != "user_input":
-            continue
-        content = step.get("content")
-        if isinstance(content, list):
-            step["content"] = [*content, part]
-        elif isinstance(content, str):
-            step["content"] = f"{content}\n\n{notice}" if content else notice
-        else:
-            step["content"] = [part]
-        return steps
-    steps.append({"type": "user_input", "content": [part]})
-    return steps
 
 
 class GeminiInteractionsRequestFilter(RequestFilter):
@@ -772,19 +746,17 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             steps = [{"type": "user_input", "content": steps}]
         elif not isinstance(steps, list):
             steps = []
-        mediated["input"] = _append_interactions_notice(
-            steps, blocked_urls=request_filter.blocked_urls
+        append_user_notice(
+            steps,
+            blocked_urls=request_filter.blocked_urls,
+            user_field=("type", "user_input"),
         )
+        mediated["input"] = steps
         return mediated, capabilities
 
     def parse_request(self, body: RawRequest) -> Request:
-        native_tools = body.get("tools") or []
-        if not isinstance(native_tools, list) or any(
-            not isinstance(tool, dict) for tool in native_tools
-        ):
-            raise ValueError("tools must be an array of objects")
         tools = []
-        for tool in native_tools:
+        for tool in native_tools(body):
             if tool.get("type") == "mcp_server":
                 tool = {
                     k: v
@@ -824,23 +796,16 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         return response_from_wire(response)
 
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
-        original = [
-            m for m in before.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
-        rewritten = [
-            m for m in after.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
+        original = input_messages(before)
+        rewritten = input_messages(after)
         if original == rewritten:
             return
         raw_input = body.get("input")
-        if isinstance(raw_input, str):
-            replacement = content_to_wire(rewritten[0].content)
-            body["input"] = replacement
-            return
-        if _is_content_block(raw_input):
-            body["input"] = content_to_wire(rewritten[0].content)
-            return
-        if isinstance(raw_input, list) and not _is_step_list(raw_input):
+        if (
+            isinstance(raw_input, str)
+            or _is_content_block(raw_input)
+            or (isinstance(raw_input, list) and not _is_step_list(raw_input))
+        ):
             body["input"] = content_to_wire(rewritten[0].content)
             return
 
@@ -859,18 +824,12 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             if old == new:
                 continue
             replacement = content_to_wire(new.content)
-            if target.get("type") == "function_result":
-                if isinstance(replacement, str):
-                    target["result"] = [{"type": "text", "text": replacement}]
-                else:
-                    target["result"] = replacement
-            else:
-                if isinstance(target.get("content"), list) and isinstance(
-                    replacement, str
-                ):
-                    target["content"] = [{"type": "text", "text": replacement}]
-                else:
-                    target["content"] = replacement
+            key = "result" if target.get("type") == "function_result" else "content"
+            if isinstance(replacement, str) and (
+                key == "result" or isinstance(target.get("content"), list)
+            ):
+                replacement = [{"type": "text", "text": replacement}]
+            target[key] = replacement
 
     def rewrite_response(self, raw: dict, text: str) -> None:
         raw["steps"] = [

@@ -23,6 +23,9 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    inline_image,
+    input_messages,
+    native_tools,
     parse_sse_event,
     provider_domains,
 )
@@ -222,25 +225,13 @@ def content_to_wire(content) -> str | list[dict]:
         if isinstance(part, TextContentPart):
             blocks.append({"type": "text", "text": part.text})
             continue
-        metadata, separator, data = part.image_url.url.partition(",")
-        if separator and metadata.startswith("data:") and metadata.endswith(";base64"):
-            blocks.append(
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": metadata[5:-7],
-                        "data": data,
-                    },
-                }
-            )
+        url = part.image_url.url
+        if image := inline_image(url):
+            mime, data = image
+            source = {"type": "base64", "media_type": mime, "data": data}
         else:
-            blocks.append(
-                {
-                    "type": "image",
-                    "source": {"type": "url", "url": part.image_url.url},
-                }
-            )
+            source = {"type": "url", "url": url}
+        blocks.append({"type": "image", "source": source})
     return blocks
 
 
@@ -559,11 +550,6 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         return b"event: error\ndata: " + json.dumps(error).encode() + b"\n\n"
 
     def parse_request(self, body: RawRequest) -> Request:
-        native_tools = body.get("tools") or []
-        if not isinstance(native_tools, list) or any(
-            not isinstance(tool, dict) for tool in native_tools
-        ):
-            raise ValueError("tools must be an array of objects")
         tools = [
             Tool.model_validate(
                 {k: v for k, v in t.items() if k != "input_schema"}
@@ -575,7 +561,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                     "parameters": t.get("input_schema") or {},
                 }
             )
-            for t in native_tools
+            for t in native_tools(body)
         ] or None
         return Request(messages=parse_messages(body), tools=tools)
 
@@ -583,12 +569,8 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         return response_from_wire(response)
 
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
-        original = [
-            m for m in before.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
-        rewritten = [
-            m for m in after.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
+        original = input_messages(before)
+        rewritten = input_messages(after)
         targets: list[tuple[dict, dict | None]] = []
         for native in body.get("messages", []):
             if native.get("role") == "assistant":
@@ -597,13 +579,13 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
             if isinstance(content, str):
                 targets.append((native, None))
                 continue
-            blocks = content or []
-            targets.extend(
-                (native, block)
-                for block in blocks
-                if block.get("type") == "tool_result"
-            )
-            if any(block.get("type") != "tool_result" for block in blocks):
+            has_user_content = False
+            for block in content or []:
+                if block.get("type") == "tool_result":
+                    targets.append((native, block))
+                else:
+                    has_user_content = True
+            if has_user_content:
                 targets.append((native, None))
 
         for (native, block), old, new in zip(targets, original, rewritten, strict=True):

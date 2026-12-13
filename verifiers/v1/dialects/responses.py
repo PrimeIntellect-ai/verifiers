@@ -27,6 +27,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    input_messages,
     parse_sse_event,
     provider_domains,
 )
@@ -597,12 +598,8 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         return response_from_wire(response)
 
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
-        original = [
-            m for m in before.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
-        rewritten = [
-            m for m in after.messages if isinstance(m, (UserMessage, ToolMessage))
-        ]
+        original = input_messages(before)
+        rewritten = input_messages(after)
         items = body.get("input")
         if isinstance(items, str):
             if original != rewritten:
