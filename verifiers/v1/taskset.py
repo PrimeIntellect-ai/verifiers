@@ -113,7 +113,7 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
             view._bounded = True
         elif not self.bounded:
             view._tail = config.filter_tail(self._tail, keep=True)
-            if not any(view._tail):
+            if 1 not in view._tail:
                 raise ValueError(
                     f"{type(self).__name__} is infinite - include leaves no matching positions in the tail"
                 )
@@ -127,7 +127,7 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
         view = self._view(lambda tasks: _match(tasks, config, False, "exclude", None))
         if not self.bounded:
             view._tail = config.filter_tail(self._tail, keep=False)
-            if not any(view._tail):
+            if 1 not in view._tail:
                 raise ValueError(
                     f"{type(self).__name__} is infinite - excluding these open idx ranges "
                     "eventually drops every task. Bound the source first."

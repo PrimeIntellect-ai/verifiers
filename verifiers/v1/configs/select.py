@@ -96,29 +96,34 @@ class TaskMatchConfig(BaseConfig):
             for item, span in self.idx_slices()
             if not item.split(":")[1]
         }
-        period = len(previous)
-        covered = bytearray(period)
+        # Include copies eligible positions. Exclude clears the matching ones.
+        permitted = previous.translate(b"\x00" + b"\x01" * 255)
+        if not classes:
+            return bytes(len(previous)) if keep else permitted
+        selected = bytearray(len(previous)) if keep else bytearray(permitted)
         for step, offset in sorted(classes):
-            combined = math.lcm(period, step)
+            combined = math.lcm(len(selected), step)
             if combined > 65536:
                 # Never allocate a mask proportional to arbitrary user strides.
                 # Overestimate possible matches rather than reject a valid view.
                 if keep:
                     return previous
                 continue
-            if combined != period:
-                covered *= combined // period
-                period = combined
-            covered[offset::step] = b"\x01" * (period // step)
-        return bytes(
-            previous[i % len(previous)] and bool(hit) == keep
-            for i, hit in enumerate(covered)
-        )
+            if combined != len(selected):
+                copies = combined // len(selected)
+                selected *= copies
+                if keep:
+                    permitted *= copies
+            selected[offset::step] = (
+                permitted[offset::step] if keep else bytes(combined // step)
+            )
+        del permitted  # Release the expanded input before copying the output.
+        return bytes(selected)
 
     @property
     def idx_tail(self) -> bool:
         """Whether open slices provably name every position from some start on."""
-        return not any(self.filter_tail(b"\x01", keep=False))
+        return 1 not in self.filter_tail(b"\x01", keep=False)
 
     def idx_bound(self, *, tight: bool) -> int | None:
         """Exclusive endpoint for a closed, position-only match."""
