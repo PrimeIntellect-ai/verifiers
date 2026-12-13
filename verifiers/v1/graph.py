@@ -97,7 +97,11 @@ element."""
 
 def round_stream(values: list | np.ndarray, decimals: int) -> np.ndarray:
     """A float stream rounded to `decimals`, in float64."""
-    return np.round(np.asarray(values, dtype=np.float64), decimals)
+    if isinstance(values, np.ndarray) and values.dtype == np.float64:
+        return np.asarray(values).round(decimals)
+    # The widening copy can also hold the result. Preserve scalar returns.
+    result = np.array(values, dtype=np.float64, copy=True)
+    return result.round(decimals, out=result if result.ndim else None)
 
 
 def _record_array(values: list | np.ndarray, decimals: int | None) -> np.ndarray:

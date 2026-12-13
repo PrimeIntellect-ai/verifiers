@@ -497,7 +497,12 @@ def _concat(parts: list[list | np.ndarray], dtype: type[np.generic]) -> np.ndarr
     """Node streams (lists or arrays) joined into one array of `dtype`."""
     if not parts:
         return np.zeros(0, dtype=dtype)
-    return np.concatenate([np.asarray(part, dtype=dtype) for part in parts])
+    # Convert lists before joining to preserve NumPy's range checks for Python
+    # integers. For arrays, cast directly into the result as asarray would.
+    for part in parts:
+        if type(part) is not np.ndarray:
+            return np.concatenate([np.asarray(item, dtype=dtype) for item in parts])
+    return np.concatenate(parts, dtype=dtype, casting="unsafe")
 
 
 def _sampled_positions(
