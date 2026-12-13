@@ -163,6 +163,19 @@ def _make_record(
     return (pos if node is None else None, rec)
 
 
+def _consume_prepared_user(users: Counter[str], message: UserMessage) -> bool:
+    """Consume one occurrence without keeping spent hashes in every later request."""
+    if not users:
+        return False
+    key = graph.message_hash(message)
+    if not users[key]:
+        return False
+    users[key] -= 1
+    if not users[key]:
+        del users[key]
+    return True
+
+
 def _role_key(message: Message) -> tuple[type, str]:
     return (
         type(message),
@@ -939,12 +952,8 @@ class RolloutSession:
             for position in range(tail_start, len(request.messages)):
                 message = request.messages[position]
                 if isinstance(message, UserMessage):
-                    if prepared_users:
-                        key = graph.message_hash(message)
-                        if prepared_users[key]:
-                            prepared_users[key] -= 1
-                            continue
-                    candidates.add(position)
+                    if not _consume_prepared_user(prepared_users, message):
+                        candidates.add(position)
                 elif (
                     isinstance(message, ToolMessage)
                     and tool_keys.get(position) not in self.pinned_tool_results
@@ -1032,53 +1041,72 @@ class RolloutSession:
         replay_key: str | None = None,
     ) -> None:
         """Consume prepared user turns and attach committed node ids in execution order."""
-        pending_in_turn = list(
-            self.inflight_rewrites.pop(replay_key, ())
+        pending = (
+            self.inflight_rewrites.pop(replay_key, [])
             if replay_key is not None
-            else request_rewrites
+            else list(request_rewrites)
         )
-        for message in turn.tail:
-            if isinstance(message, UserMessage) and self.prepared_users:
-                key = graph.message_hash(message)
-                if self.prepared_users[key]:
-                    self.prepared_users[key] -= 1
+        if self.prepared_users:
+            for message in turn.tail:
+                if isinstance(message, UserMessage):
+                    _consume_prepared_user(self.prepared_users, message)
+
+        # Only pending prompt edits and prepared user slots need a walk
+        # through the history. Response edits already have their node.
+        if pending or self._prepared_user_count or self.pinned_rewrites:
+            self._commit_prompt_rewrites(turn, last_prompt_node, pre_request, pending)
+        for rec in response_rewrites:
+            rec.node = assistant_node
+            self.trace.response_rewrites.append(rec)
+
+    def _commit_prompt_rewrites(
+        self,
+        turn: graph.PendingTurn,
+        last_prompt_node: int | None,
+        pre_request: Request | None,
+        pending: Sequence[PendingRewrite],
+    ) -> None:
         prompt_nodes = (
             []
             if last_prompt_node is None
             else graph.path_node_ids(self.trace, last_prompt_node)
         )
-        tail_nodes = prompt_nodes[turn.tail_start :]
-        base = pre_request if pre_request is not None else Request(messages=turn.prompt)
-        node_by_pos = _align_nodes(base.messages, turn.prompt, prompt_nodes)
+        # Without mediation the committed path already has the prompt's order.
+        if pre_request is None or pre_request.messages is turn.prompt:
+            node_by_pos = dict(enumerate(prompt_nodes))
+        else:
+            node_by_pos = _align_nodes(pre_request.messages, turn.prompt, prompt_nodes)
         in_turn: list[InterceptRecord] = []
-        in_turn_ids: set[int] = set()
         in_turn_nodes: set[int] = set()
-        for pos, rec in pending_in_turn:
-            if pos is None:
-                continue
-            nid = node_by_pos.get(pos)
-            rec.node = nid
-            if nid is not None:
-                in_turn_nodes.add(nid)
-            in_turn.append(rec)
-            in_turn_ids.add(id(rec))
-        aligned_nodes = set(node_by_pos.values())
-        users = [
-            nid
-            for nid in tail_nodes
-            if nid in aligned_nodes
-            and isinstance(self.trace.nodes[nid].message, UserMessage)
-            and nid not in in_turn_nodes
-        ]
-        if self._prepared_user_count and users:
-            if self.prepared_rewrites:
+        for pos, rec in pending:
+            if pos is not None:
+                rec.node = node_by_pos.get(pos)
+                if rec.node is not None:
+                    in_turn_nodes.add(rec.node)
+                in_turn.append(rec)
+        if self._prepared_user_count:
+            aligned_nodes = set(node_by_pos.values())
+            aligned_nodes.difference_update(in_turn_nodes)
+            users = [
+                nid
+                for nid in prompt_nodes[turn.tail_start :]
+                if nid in aligned_nodes
+                and isinstance(self.trace.nodes[nid].message, UserMessage)
+            ]
+            if users:
                 targets = users[-self._prepared_user_count :]
                 for slot, rec in self.prepared_rewrites:
                     rec.node = targets[min(slot, len(targets) - 1)]
                     self.trace.request_rewrites.append(rec)
                 self.prepared_rewrites.clear()
-            self._prepared_user_count = 0
+                self._prepared_user_count = 0
         if self.pinned_rewrites:
+            base = (
+                pre_request
+                if pre_request is not None
+                else Request(messages=turn.prompt)
+            )
+            in_turn_ids = {id(rec) for rec in in_turn}
             tool_nodes = {
                 tkey: node_by_pos[pos]
                 for pos, tkey in self.tool_result_keys(
@@ -1118,9 +1146,6 @@ class RolloutSession:
                     )
                 }
         self.trace.request_rewrites.extend(in_turn)
-        for rec in response_rewrites:
-            rec.node = assistant_node
-            self.trace.response_rewrites.append(rec)
 
     def flush_rewrites(self) -> None:
         """Flush any request rewrites whose prompt never committed (`node=None`)."""
