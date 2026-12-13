@@ -120,30 +120,29 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "share": "disabled",
             "snapshots": False,
         }
-        # OpenCode drops thinking blocks with an empty signature on replay over
-        # Anthropic messages unless the model opts out of requiring one, and its
-        # config schema strips that option. Non-Claude models behind interception
-        # (e.g. DeepSeek) return unsigned thinking. Recheck on version bumps:
-        # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L922-L927
-        thinking_dir = f"{root}/unsigned-thinking"
-        await runtime.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING)
-        plugins = [
-            {
-                "package": thinking_dir,
-                "options": {"provider": "intercept", "model": "model"},
-            }
-        ]
+        plugins = []
+
+        async def add_plugin(name: str, source: bytes, **options: object) -> None:
+            directory = f"{root}/{name}"
+            await runtime.write(f"{directory}/index.js", source)
+            plugins.append({"package": directory, "options": options})
+
+        if self.config.dialect == "anthropic_messages":
+            # Only this protocol checks requireSignature. OpenCode strips the
+            # setting from config, so preserve unsigned thinking via the plugin.
+            # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L738
+            await add_plugin(
+                "unsigned-thinking",
+                UNSIGNED_THINKING,
+                provider="intercept",
+                model="model",
+            )
         if mcp_urls:
-            plugin_dir = f"{root}/mcp-ready"
-            await runtime.write(f"{plugin_dir}/index.js", MCP_READY)
-            plugins.append(
-                {
-                    "package": plugin_dir,
-                    "options": {
-                        "servers": list(mcp_urls),
-                        "timeout": int(self.config.tool_timeout * 1000),
-                    },
-                }
+            await add_plugin(
+                "mcp-ready",
+                MCP_READY,
+                servers=list(mcp_urls),
+                timeout=int(self.config.tool_timeout * 1000),
             )
         settings["plugins"] = plugins
         return ACPConfig(
