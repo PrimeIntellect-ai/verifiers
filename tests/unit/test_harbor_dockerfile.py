@@ -50,3 +50,46 @@ def test_entrypoint_forms() -> None:
     assert dockerfile.entrypoint("FROM x") is None
     assert dockerfile.entrypoint("FROM x\nENTRYPOINT []") == []
     assert dockerfile.entrypoint("FROM x\nENTRYPOINT run") == ["/bin/sh", "-c", "run"]
+
+
+def test_heredoc_words_are_consumed_before_interpreting_stages() -> None:
+    text = r"""FROM alpine AS base
+ENV SLASH=\\
+WORKDIR /app
+RUN echo $((1<<BITS))
+ONBUILD COPY <<file.txt /tmp/file
+FROM decoy
+file.txt
+RUN echo # <<"two words"
+USER nobody
+two words
+FROM base
+"""
+    assert [stage.image for stage in dockerfile.stages(text)] == ["alpine", "base"]
+    assert dockerfile.user(text) is None
+    assert dockerfile.workdir(text) == "/app"
+    assert dockerfile.env(text) == [(2, "SLASH", "\\")]
+
+
+def test_final_image_applies_triggers_once_and_inherits_shell() -> None:
+    text = """FROM alpine AS base
+ARG ROOT=/srv
+SHELL ["/bin/bash", "-c"]
+ONBUILD ENV APP=$ROOT/app
+ONBUILD WORKDIR $APP
+ONBUILD USER app
+"""
+    assert dockerfile.workdir(text) is None
+    child = text + "FROM base AS build\nWORKDIR sub\nFROM build\nENTRYPOINT run"
+    assert dockerfile.env(child) == [(4, "APP", "/srv/app")]
+    assert dockerfile.user(child) == "app"
+    assert dockerfile.workdir(child) == "/srv/app/sub"
+    assert dockerfile.entrypoint(child) == ["/bin/bash", "-c", "run"]
+
+
+def test_workdir_expansion_distinguishes_literals_and_unknowns() -> None:
+    assert dockerfile.workdir("FROM x\nWORKDIR /data/\\$cache") == "/data/$cache"
+    assert dockerfile.workdir("FROM x\nENV D=$UNKNOWN\nWORKDIR /data/$D") is None
+    assert dockerfile.workdir("FROM x\nENV D=/srv\nWORKDIR ${D:-/tmp}") == "/srv"
+    assert dockerfile.workdir("FROM x\nENV D=\nWORKDIR ${D:-/tmp}") == "/tmp"
+    assert dockerfile.workdir("# escape=\x60\nFROM x\nWORKDIR /a\x60\npp") == "/app"

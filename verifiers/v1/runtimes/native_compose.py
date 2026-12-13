@@ -110,6 +110,8 @@ _CAPABILITIES = (
 )
 
 
+_HEALTH_TIMEOUT_NS = 30_000_000_000
+
 # Bound task files travel with each rollout; larger inputs belong in an image.
 _BIND_MAX_BYTES = 256 * 1024**2
 # Mount sources stage here; no Compose target can contain it, as `/` is never one.
@@ -159,11 +161,12 @@ class NativeService:
         Remote checks include the trip to the backend. Callers may set a floor
         in Docker nanoseconds, leaving disabled checks and longer timeouts intact.
         """
-        if min_health_timeout_ns > 0 and (health.get("Test") or ["NONE"])[0] != "NONE":
-            health = {
-                **health,
-                "Timeout": max(health.get("Timeout") or 0, min_health_timeout_ns),
-            }
+        timeout = health.get("Timeout") or _HEALTH_TIMEOUT_NS
+        if (
+            min_health_timeout_ns > timeout
+            and (health.get("Test") or ["NONE"])[0] != "NONE"
+        ):
+            health = {**health, "Timeout": min_health_timeout_ns}
         definition = {
             "networks": {"default": {"aliases": aliases}},
             "depends_on": depends_on,
@@ -982,7 +985,7 @@ class NativeProcesses:
             start_interval = (
                 service.health.get("StartInterval") or 5_000_000_000
             ) / 1e9
-            timeout = (service.health.get("Timeout") or 30_000_000_000) / 1e9
+            timeout = (service.health.get("Timeout") or _HEALTH_TIMEOUT_NS) / 1e9
             grace = service.health.get("StartPeriod", 0) / 1e9
             retries = service.health.get("Retries") or 3
             since = time.monotonic()

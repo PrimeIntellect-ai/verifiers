@@ -130,7 +130,8 @@ def test_native_compose_raises_after_dns_retries_exhausted(monkeypatch):
     [
         ({}, None),
         ({"Test": ["NONE"]}, None),
-        ({"Test": ["CMD", "true"]}, 20),
+        ({"Test": ["CMD", "true"]}, None),
+        ({"Test": ["CMD", "true"], "Timeout": 0}, 0),
         ({"Test": ["CMD", "true"], "Timeout": 5}, 20),
         ({"Test": ["CMD", "true"], "Timeout": 30}, 30),
     ],
@@ -150,3 +151,8 @@ def test_native_service_health_timeout(health, expected) -> None:
     assert service.health.get("Timeout") == expected
     assert service.definition["networks"]["default"]["aliases"] == ["app"]
     assert NativeService.from_process(**args).health == original == health
+    if health.get("Test") == ["CMD", "true"]:
+        raised = NativeService.from_process(
+            **args, min_health_timeout_ns=60_000_000_000
+        )
+        assert raised.health["Timeout"] == 60_000_000_000

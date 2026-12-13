@@ -9,12 +9,11 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from typing import Dict, Iterator, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
-HEREDOC = re.compile(
-    r"<<(-?)\s*(?:\\([A-Za-z_][A-Za-z0-9_-]*)|(['\"]?)([A-Za-z_][A-Za-z0-9_-]*)\3)"
-)
-VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+HEREDOC = re.compile(r"\d*<<(-?)(?!<)(.+)")
+VARIABLE = re.compile(r"\$(?:\{(\w+)(?:(:?[-+])([^{}]*))?\}|(\w+))")
+ESCAPE = re.compile(r"#\s*escape\s*=\s*([\\\x60])\s*", re.IGNORECASE)
 
 
 class Directive(NamedTuple):
@@ -41,80 +40,58 @@ class Stage(NamedTuple):
     """Its instructions after the `FROM`, up to the next."""
 
 
-def _heredocs(argument: str) -> List[Tuple[str, bool]]:
-    """The here-documents an instruction's argument opens, outside quotes and comments, as `(delimiter, strip_tabs)`."""
-    found: List[Tuple[str, bool]] = []
-    quote: Optional[str] = None
-    i = 0
-    n = len(argument)
-    while i < n:
-        ch = argument[i]
-        if quote == "'":
-            if ch == "'":
-                quote = None
-            i += 1
-        elif quote == '"':
-            if ch == "\\" and i + 1 < n:
-                i += 2
-            elif ch == '"':
-                quote = None
-                i += 1
-            else:
-                i += 1
-        elif ch == "\\" and i + 1 < n:
-            i += 2
-        elif ch in ("'", '"'):
-            quote = ch
-            i += 1
-        elif ch == "#" and (i == 0 or argument[i - 1].isspace()):
-            break
-        elif argument.startswith("<<", i):
-            if i + 2 < n and argument[i + 2] == "<":
-                while i < n and argument[i] == "<":
-                    i += 1
-                continue
-            match = HEREDOC.match(argument, i)
-            if match:
-                found.append((match.group(2) or match.group(4), bool(match.group(1))))
-                i = match.end()
-            else:
-                i += 2
-        else:
-            i += 1
-    return found
+def _instruction(line: str) -> Tuple[str, str]:
+    words = line.split(None, 1)
+    return words[0].upper(), words[1] if len(words) > 1 else ""
+
+
+def _heredocs(keyword: str, argument: str) -> Iterator[Tuple[str, bool]]:
+    """Only a whole redirect word opens a body, including on deferred instructions."""
+    if keyword == "ONBUILD" and argument:
+        keyword, argument = _instruction(argument)
+    if keyword not in ("RUN", "COPY", "ADD"):
+        return
+    for word in _words(argument):
+        if match := HEREDOC.fullmatch(word):
+            yield _word(match[2], None).text, bool(match[1])
 
 
 def directives(text: str) -> Iterator[Directive]:
     """The Dockerfile's instructions, in order."""
     lines = text.splitlines()
+    escape = "\\"
+    header = True
     index = 0
     while index < len(lines):
         line = lines[index].strip()
         index += 1
         start = index
+        if header and (parser := ESCAPE.fullmatch(line)):
+            escape = parser[1]
+        elif not re.match(r"#\s*(?:syntax|check)\s*=", line, re.IGNORECASE):
+            header = False
         if not line or line.startswith("#"):
             continue
-        while line.endswith("\\") and index < len(lines):
+        while (len(line) - len(line.rstrip(escape))) % 2 and index < len(lines):
             nxt = lines[index]
             index += 1
             if not nxt.strip() or nxt.lstrip().startswith("#"):
                 continue
-            # Docker removes the backslash and the newline and nothing else: `WORKDIR /wor\` + `kspace` is `/workspace`.
+            # Docker removes the escape and the newline and nothing else: `WORKDIR /wor\` + `kspace` is `/workspace`.
             line = line[:-1] + nxt.rstrip()
-        keyword, *rest = line.split(None, 1)
-        keyword = keyword.upper()
-        argument = rest[0] if rest else ""
+        if not line.strip():
+            continue
+        keyword, argument = _instruction(line)
         bodies: List[str] = []
-        if keyword in ("RUN", "COPY", "ADD"):
-            for delimiter, strip_tabs in _heredocs(argument):
-                body: List[str] = []
-                while index < len(lines):
-                    content = lines[index].lstrip("\t") if strip_tabs else lines[index]
-                    index += 1
-                    if content == delimiter:
-                        break
-                    body.append(content)
-                bodies.append("\n".join(body))
+        for delimiter, strip_tabs in _heredocs(keyword, argument):
+            body: List[str] = []
+            while index < len(lines):
+                content = lines[index].lstrip("\t") if strip_tabs else lines[index]
+                index += 1
+                if content == delimiter:
+                    break
+                body.append(content)
+            bodies.append("\n".join(body))
         yield Directive(start, keyword, argument.strip(), tuple(bodies))
 
 
@@ -169,8 +146,16 @@ def final_stages(text: str) -> List[Stage]:
 
 
 def _final(text: str) -> Iterator[Directive]:
+    triggers: List[Directive] = []
     for stage in final_stages(text):
-        yield from stage.directives
+        yield from triggers
+        triggers.clear()
+        for directive in stage.directives:
+            if directive.keyword != "ONBUILD":
+                yield directive
+            elif directive.argument:
+                keyword, argument = _instruction(directive.argument)
+                triggers.append(directive._replace(keyword=keyword, argument=argument))
 
 
 def _words(text: str) -> List[str]:
@@ -200,10 +185,14 @@ def _words(text: str) -> List[str]:
     return words
 
 
-def _word(text: str, env: Mapping[str, str]) -> str:
-    """`text` as Docker's shell lexer reads an instruction's word: quotes removed, a backslash escaping the next
-    character (inside double quotes only `"`, `$` and `\\`), and `$NAME` or `${NAME}` outside single quotes expanded
-    from `env`. A variable `env` does not set is left as written: the base image may set it."""
+class _Value(NamedTuple):
+    text: str
+    resolved: bool = True
+
+
+def _word(text: str, env: Optional[Mapping[str, _Value]]) -> _Value:
+    """Remove shell quoting, tracking unknown substitutions separately from literal dollars."""
+    resolved = True
     out: List[str] = []
     quote: Optional[str] = None
     i = 0
@@ -225,16 +214,37 @@ def _word(text: str, env: Mapping[str, str]) -> str:
         elif ch == '"':
             quote = None if quote == '"' else '"'
             i += 1
-        elif ch == "$" and (match := VARIABLE.match(text, i)):
-            out.append(env.get(match.group(1) or match.group(2), match.group(0)))
+        elif (
+            ch == "$"
+            and env is not None
+            and text.startswith("${", i)
+            and not VARIABLE.match(text, i)
+        ):
+            resolved = False
+            out.append(ch)
+            i += 1
+        elif ch == "$" and env is not None and (match := VARIABLE.match(text, i)):
+            value = env.get(match[1] or match[4])
+            operator = match[2]
+            if operator and (value is None or value.resolved):
+                present = value is not None and (
+                    not operator.startswith(":") or bool(value.text)
+                )
+                if operator.endswith("+"):
+                    value = _word(match[3], env) if present else _Value("")
+                elif not present:
+                    value = _word(match[3], env)
+            if value is None or not value.resolved:
+                resolved = False
+            out.append(value.text if value is not None else match[0])
             i = match.end()
         else:
             out.append(ch)
             i += 1
-    return "".join(out)
+    return _Value("".join(out), resolved)
 
 
-def _assignments(argument: str, env: Mapping[str, str]) -> List[Tuple[str, str]]:
+def _assignments(argument: str, env: Mapping[str, _Value]) -> List[Tuple[str, _Value]]:
     """What one `ENV` sets, each value expanded from the environment before it (as Docker expands them): `ENV A=1
     B="x y"` sets two, the legacy `ENV A 1 2` sets one."""
     words = _words(argument)
@@ -251,42 +261,51 @@ def _assignments(argument: str, env: Mapping[str, str]) -> List[Tuple[str, str]]
     return found
 
 
+def _settings(
+    text: str, base: Optional[Mapping[str, str]] = None
+) -> Iterator[Tuple[Directive, str, _Value]]:
+    """ARG defaults participate in expansion but are never exported as image settings."""
+    known = {name: _Value(value) for name, value in (base or {}).items()}
+    exported = set(known)
+    for directive in _final(text):
+        if directive.keyword == "ARG":
+            name, given, default = directive.argument.partition("=")
+            if given and name not in exported:
+                known[name] = _word(default, known)
+        elif directive.keyword == "ENV":
+            assigned = _assignments(directive.argument, known)
+            known.update(assigned)
+            for name, value in assigned:
+                exported.add(name)
+                yield directive, name, value
+        elif directive.keyword == "WORKDIR":
+            yield directive, "", _word(directive.argument, known)
+
+
 def env(
     text: str, base: Optional[Mapping[str, str]] = None
 ) -> List[Tuple[int, str, str]]:
-    """`(line, name, value)` for each variable an `ENV` of the final stages sets, in order, its value expanded from the
-    variables set before it, starting from `base` (the base image's, as far as the caller knows it)."""
-    known = dict(base or {})
-    found: List[Tuple[int, str, str]] = []
-    for directive in _final(text):
-        if directive.keyword == "ENV":
-            assigned = _assignments(directive.argument, known)
-            known.update(assigned)
-            found += [(directive.line, name, value) for name, value in assigned]
-    return found
+    """Final-stage ENV assignments in order, using declared defaults for build arguments."""
+    return [
+        (d.line, name, value.text)
+        for d, name, value in _settings(text, base)
+        if d.keyword == "ENV"
+    ]
 
 
 def workdir(text: str, base: Optional[str] = None) -> Optional[str]:
-    """Resolve WORKDIR against the base directory and preceding ENV assignments.
-
-    An unknown variable or missing base leaves the directory unknown until the
-    next absolute path.
-    """
-    known: Dict[str, str] = {}
+    """An unknown variable or base leaves the directory unknown until the next absolute path."""
     cwd = base
-    for directive in _final(text):
-        if directive.keyword == "ENV":
-            known.update(_assignments(directive.argument, known))
-        elif directive.keyword == "WORKDIR":
-            path = _word(directive.argument, known)
-            if not path:
-                continue
-            if "$" in path:
-                cwd = None
-            elif path.startswith("/"):
-                cwd = posixpath.normpath(path)
-            elif cwd is not None:
-                cwd = posixpath.normpath(posixpath.join(cwd, path))
+    for directive, _, value in _settings(text):
+        if directive.keyword != "WORKDIR":
+            continue
+        path = value.text
+        if not value.resolved:
+            cwd = None
+        elif path.startswith("/"):
+            cwd = posixpath.normpath(path)
+        elif path and cwd is not None:
+            cwd = posixpath.normpath(posixpath.join(cwd, path))
     return cwd
 
 
@@ -301,13 +320,16 @@ def user(text: str) -> Optional[str]:
 
 def entrypoint(text: str) -> Optional[List[str]]:
     """The `ENTRYPOINT` the final stages end with, as Docker stores it: the exec form's list (`[]` clears it), the
-    shell form as `["/bin/sh", "-c", text]`; None when they declare none (the base image's)."""
+    shell form using the active SHELL; None when they declare none (the base image's)."""
     found: Optional[List[str]] = None
+    shell = ["/bin/sh", "-c"]
     for directive in _final(text):
-        if directive.keyword == "ENTRYPOINT" and directive.argument:
+        if directive.keyword == "SHELL":
+            shell = _exec_form(directive.argument) or shell
+        elif directive.keyword == "ENTRYPOINT" and directive.argument:
             found = _exec_form(directive.argument)
             if found is None:
-                found = ["/bin/sh", "-c", directive.argument]
+                found = [*shell, directive.argument]
     return found
 
 
