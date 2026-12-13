@@ -60,7 +60,7 @@ RUN echo $((1<<BITS))
 ONBUILD COPY <<file.txt /tmp/file
 FROM decoy
 file.txt
-RUN echo # <<"two words"
+RUN echo # << "two words"
 USER nobody
 two words
 FROM base
@@ -93,3 +93,18 @@ def test_workdir_expansion_distinguishes_literals_and_unknowns() -> None:
     assert dockerfile.workdir("FROM x\nENV D=/srv\nWORKDIR ${D:-/tmp}") == "/srv"
     assert dockerfile.workdir("FROM x\nENV D=\nWORKDIR ${D:-/tmp}") == "/tmp"
     assert dockerfile.workdir("# escape=\x60\nFROM x\nWORKDIR /a\x60\npp") == "/app"
+
+
+def test_global_arg_selects_a_stage_but_needs_redeclaration_for_env() -> None:
+    text = """ARG SOURCE=base
+ARG ROOT=/srv
+FROM alpine AS base
+USER app
+FROM $SOURCE
+WORKDIR $ROOT
+"""
+    assert dockerfile.user(text) == "app"
+    assert dockerfile.workdir(text) is None
+    child = text + "ARG ROOT\nENV APP=$ROOT/app\nWORKDIR $APP"
+    assert dockerfile.workdir(child) == "/srv/app"
+    assert dockerfile.env(child) == [(8, "APP", "/srv/app")]

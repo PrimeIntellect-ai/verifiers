@@ -11,7 +11,7 @@ import posixpath
 import re
 from typing import Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
-HEREDOC = re.compile(r"\d*<<(-?)(?!<)(.+)")
+HEREDOC = re.compile(r"\d*<<(-?)(?!<)(.*)")
 VARIABLE = re.compile(r"\$(?:\{(\w+)(?:(:?[-+])([^{}]*))?\}|(\w+))")
 ESCAPE = re.compile(r"#\s*escape\s*=\s*([\\\x60])\s*", re.IGNORECASE)
 
@@ -51,9 +51,12 @@ def _heredocs(keyword: str, argument: str) -> Iterator[Tuple[str, bool]]:
         keyword, argument = _instruction(argument)
     if keyword not in ("RUN", "COPY", "ADD"):
         return
-    for word in _words(argument):
+    words = iter(_words(argument))
+    for word in words:
         if match := HEREDOC.fullmatch(word):
-            yield _word(match[2], None).text, bool(match[1])
+            delimiter = match[2] or next(words, "")
+            if delimiter:
+                yield _word(delimiter, None).text, bool(match[1])
 
 
 def directives(text: str) -> Iterator[Directive]:
@@ -126,28 +129,45 @@ def stages(text: str) -> List[Stage]:
     return found
 
 
+def _global_args(text: str) -> Mapping[str, _Value]:
+    """Build defaults visible to FROM. A stage must redeclare an ARG to use it."""
+    values = {}
+    for directive in directives(text):
+        if directive.keyword == "FROM":
+            break
+        if directive.keyword == "ARG":
+            name, given, default = directive.argument.partition("=")
+            if given:
+                values[name] = _word(default, values)
+    return values
+
+
 def final_stages(text: str) -> List[Stage]:
     """Follow named FROM references from the final stage and return the chain base first."""
-    built = stages(text)
+    return _chain(stages(text), _global_args(text))
+
+
+def _chain(built: List[Stage], defaults: Mapping[str, _Value]) -> List[Stage]:
     chain: List[Stage] = []
     index: Optional[int] = len(built) - 1 if built else None
     while index is not None:
         stage = built[index]
         chain.append(stage)
+        image = _word(stage.image, defaults).text.lower()
         index = next(
-            (
-                i
-                for i in range(index - 1, -1, -1)
-                if built[i].name == stage.image.lower()
-            ),
+            (i for i in range(index - 1, -1, -1) if built[i].name == image),
             None,
         )
     return chain[::-1]
 
 
-def _final(text: str) -> Iterator[Directive]:
+def _final(
+    text: str, defaults: Optional[Mapping[str, _Value]] = None
+) -> Iterator[Directive]:
     triggers: List[Directive] = []
-    for stage in final_stages(text):
+    for stage in _chain(
+        stages(text), _global_args(text) if defaults is None else defaults
+    ):
         yield from triggers
         triggers.clear()
         for directive in stage.directives:
@@ -267,11 +287,14 @@ def _settings(
     """ARG defaults participate in expansion but are never exported as image settings."""
     known = {name: _Value(value) for name, value in (base or {}).items()}
     exported = set(known)
-    for directive in _final(text):
+    defaults = _global_args(text)
+    for directive in _final(text, defaults):
         if directive.keyword == "ARG":
             name, given, default = directive.argument.partition("=")
             if given and name not in exported:
                 known[name] = _word(default, known)
+            elif name not in known and name in defaults:
+                known[name] = defaults[name]
         elif directive.keyword == "ENV":
             assigned = _assignments(directive.argument, known)
             known.update(assigned)
