@@ -158,23 +158,20 @@ def _consume_prepared_user(users: Counter[str], message: UserMessage) -> bool:
     return True
 
 
-def _role_key(message: Message) -> tuple[type, str]:
-    return (
-        type(message),
-        message.tool_call_id if isinstance(message, ToolMessage) else "",
-    )
+def _role_key(message: Message) -> type | tuple[type, str]:
+    if isinstance(message, ToolMessage):
+        return type(message), message.tool_call_id
+    return type(message)
 
 
-def _align_role_slice(
-    before: Messages, after: Messages, nodes: list[int]
-) -> Iterator[tuple[int, int]]:
-    b_keys = [_role_key(m) for m in before]
-    a_keys = [_role_key(m) for m in after]
-    for tag, i1, i2, j1, j2 in SequenceMatcher(
-        None, b_keys, a_keys, autojunk=False
-    ).get_opcodes():
-        if tag == "equal":
-            yield from zip(range(i1, i2), nodes[j1:j2])
+def _alignment(before: list, after: list) -> Iterator[tuple[str, int, int, int, int]]:
+    size = min(len(before), len(after))
+    # A complete prefix is the earliest longest match, even with repeated keys.
+    # Callers only consume equal and replacement spans.
+    if before[:size] == after[:size]:
+        yield "equal", 0, size, 0, size
+    else:
+        yield from SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
 
 
 def _strip_notice(message: Message) -> Message:
@@ -205,23 +202,32 @@ def _align_nodes(
         and not any(isinstance(m, UserMessage) for m in before)
         else after
     )
-    if [_role_key(m) for m in before] == [_role_key(m) for m in trimmed]:
-        return {i: prompt_nodes[i] for i in range(len(trimmed))}
+    if len(before) == len(trimmed):
+        for left, right in zip(before, trimmed):
+            if left is right:
+                continue
+            if type(left) is not type(right) or (
+                isinstance(left, ToolMessage)
+                and isinstance(right, ToolMessage)
+                and left.tool_call_id != right.tool_call_id
+            ):
+                break
+        else:
+            return {i: prompt_nodes[i] for i in range(len(trimmed))}
     b_hashes = [graph.message_hash(m) for m in before]
     a_hashes = [graph.message_hash(_strip_notice(m)) for m in trimmed]
     mapping: dict[int, int] = {}
-    for tag, i1, i2, j1, j2 in SequenceMatcher(
-        None, b_hashes, a_hashes, autojunk=False
-    ).get_opcodes():
+    for tag, i1, i2, j1, j2 in _alignment(b_hashes, a_hashes):
         if tag == "equal":
             mapping.update(zip(range(i1, i2), prompt_nodes[j1:j2]))
         elif tag == "replace":
-            mapping.update(
-                (i1 + rel_i, nid)
-                for rel_i, nid in _align_role_slice(
-                    before[i1:i2], trimmed[j1:j2], prompt_nodes[j1:j2]
-                )
-            )
+            roles = [_role_key(m) for m in before[i1:i2]]
+            replacements = [_role_key(m) for m in trimmed[j1:j2]]
+            for kind, a, b, c, d in _alignment(roles, replacements):
+                if kind == "equal":
+                    mapping.update(
+                        zip(range(i1 + a, i1 + b), prompt_nodes[j1 + c : j1 + d])
+                    )
     return mapping
 
 
