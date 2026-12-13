@@ -1,6 +1,7 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
+import re
 import secrets
 import shlex
 from typing import Any, Literal
@@ -160,6 +161,18 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         directory = self._install_dir()
         binary = f"{directory}/bin/rlm"
         checkout = f"{directory}/checkout"
+        target = shlex.quote(checkout)
+        repo = f"https://{RLM_REPO}"
+        clone = f"git clone --no-checkout {repo} {target}"
+        # A pinned commit needs only one tree. Keep the usual clone for symbolic
+        # refs and as a fallback for servers that refuse a fetch by object ID.
+        if re.fullmatch(r"[0-9a-fA-F]{40}", self.config.version):
+            clone = (
+                f"(git init -q {target} && git -C {target} fetch --no-tags --depth=1 "
+                f"{repo} {self.config.version} || "
+                f"{{ rm -rf {target} && {clone}; }})"
+            )
+
         ready = f"{directory}/.ready"
         # install.sh installs the Python skill packages under $RLM_HOME/skills.
         home = self._skills_home()
@@ -169,7 +182,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             f"rm -f {shlex.quote(ready)} && "
             "(command -v git >/dev/null 2>&1 || "
             "{ apt-get update -qq && apt-get install -y -qq git; } || dnf install -y -q git || apk add --no-cache git && "
-            f"rm -rf {shlex.quote(checkout)} && git clone https://{RLM_REPO} {shlex.quote(checkout)} && "
+            f"rm -rf {target} && {clone} && "
             f"git -C {shlex.quote(checkout)} checkout {shlex.quote(self.config.version)} && "
             # The editable install needs the files, not the history; agents searching
             # their workspace for a repository must not find the harness's own.
