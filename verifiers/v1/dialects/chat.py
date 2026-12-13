@@ -196,8 +196,17 @@ def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
     return tools or None
 
 
-# `message_to_wire` (chat-only): the proxy preserves its parsed native JSON independently and
-# does not use this serializer.
+def tool_calls_to_wire(calls: list[ToolCall]) -> list[dict]:
+    """Encode tool calls for both chat prompts and generated completions."""
+    result = []
+    for call in calls:
+        kind = call.type
+        body = {"name": call.name}
+        if call.namespace:
+            body["namespace"] = call.namespace
+        body["input" if kind == "custom" else "arguments"] = call.arguments
+        result.append({"id": call.id, "type": kind, kind: body})
+    return result
 
 
 def _content_to_wire(content):
@@ -220,20 +229,7 @@ def message_to_wire(message: Message) -> dict:
         elif message.reasoning_content is not None:
             wire["reasoning_content"] = message.reasoning_content
         if message.tool_calls:
-            wire["tool_calls"] = [
-                {
-                    "id": call.id,
-                    "type": call.type,
-                    call.type: {
-                        "name": call.name,
-                        **({"namespace": call.namespace} if call.namespace else {}),
-                        "input"
-                        if call.type == "custom"
-                        else "arguments": call.arguments,
-                    },
-                }
-                for call in message.tool_calls
-            ]
+            wire["tool_calls"] = tool_calls_to_wire(message.tool_calls)
         return wire
     if message.role == "tool":
         wire = {

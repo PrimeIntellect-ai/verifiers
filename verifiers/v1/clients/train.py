@@ -25,7 +25,7 @@ from verifiers.v1.clients.client import SESSION_ID_HEADER, Client
 from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import FINISH_REASONS, ChatDialect, Dialect
-from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.dialects.chat import message_to_wire, tool_calls_to_wire
 from verifiers.v1.errors import ProviderError, model_error
 from verifiers.v1.graph import PendingTurn
 from verifiers.v1.types import (
@@ -69,18 +69,7 @@ def serialize_completion(response: Response, model: str) -> dict:
     if response.message.reasoning_content is not None:
         message["reasoning_content"] = response.message.reasoning_content
     if response.message.tool_calls:
-        message["tool_calls"] = [
-            {
-                "id": c.id,
-                "type": c.type,
-                c.type: {
-                    "name": c.name,
-                    **({"namespace": c.namespace} if c.namespace else {}),
-                    "input" if c.type == "custom" else "arguments": c.arguments,
-                },
-            }
-            for c in response.message.tool_calls
-        ]
+        message["tool_calls"] = tool_calls_to_wire(response.message.tool_calls)
     usage: dict | None = None
     if response.usage:
         # Usage is validated earlier in the pipeline; building its wire dict directly saves time.
@@ -204,11 +193,15 @@ def response_from_generate(
     )
 
 
-def _is_valid_incremental_tail(messages: list[dict[str, Any]]) -> bool:
-    """Let the renderer extend append-only tool results and user messages."""
-    return bool(messages) and all(
-        message.get("role") in ("tool", "user") for message in messages
-    )
+def _bridge_tail(turn: PendingTurn | None) -> list[dict]:
+    """Only user and tool messages after a reused prefix can extend the previous turn."""
+    if turn is None or not turn.prefix_node_ids:
+        return []
+    tail = turn.tail
+    if any(m.role not in ("tool", "user") for m in tail):
+        return []
+    # A renderer may decline a bridge. Keep its inputs independent of the full render.
+    return [message_to_wire(m) for m in tail]
 
 
 def _previous_tool_call_ids(
@@ -406,9 +399,9 @@ class TrainClient(Client):
         messages = body.get("messages")
         if not isinstance(dialect, ChatDialect) or not isinstance(messages, list):
             return body
-        chat_template_kwargs = sampling.model_dump(exclude_none=True).get(
-            "chat_template_kwargs"
-        )
+        chat_template_kwargs = sampling.model_dump(
+            include={"chat_template_kwargs"}, exclude_none=True
+        ).get("chat_template_kwargs")
         async with self._renderer_pool(
             body["model"], chat_template_kwargs
         ).acquire() as slot:
@@ -449,7 +442,7 @@ class TrainClient(Client):
 
         wire_tools = [tool_to_wire(t) for t in tools] if tools else None
         wire_messages = [message_to_wire(m) for m in prompt]
-        wire_tail = [message_to_wire(m) for m in turn.tail] if turn is not None else []
+        wire_tail = _bridge_tail(turn)
         prompt_ids: list[int] | None = None
         prompt_attribution: RenderedTokens | None = None
         model = body["model"]
@@ -479,18 +472,20 @@ class TrainClient(Client):
                     f"{type(renderer).__name__} does not support process_multimodal=False"
                 )
             render_kwargs = {} if process_multimodal else {"process_multimodal": False}
-            bridge_kwargs = dict(render_kwargs)
-            if getattr(renderer, "supports_previous_tool_call_ids", False):
-                # Templates that order tool results by the assistant's calls need the call
-                # IDs, which the sampled tokens do not carry.
-                bridge_kwargs["previous_tool_call_ids"] = _previous_tool_call_ids(
-                    wire_messages, len(wire_tail)
-                )
-            # Only build the O(context) previous token stream for a bridgeable tail.
-            can_bridge = turn is not None and _is_valid_incremental_tail(wire_tail)
-            previous_ids = turn.previous_renderer_token_ids() if can_bridge else None
+            # Only build the O(context) previous token stream for an eligible tail.
+            previous_ids = (
+                turn.previous_renderer_token_ids()
+                if turn is not None and wire_tail
+                else None
+            )
             if previous_ids is not None:
                 previous_prompt_ids, previous_completion_ids = previous_ids
+                bridge_kwargs = dict(render_kwargs)
+                if getattr(renderer, "supports_previous_tool_call_ids", False):
+                    # Sampled tokens don't carry the IDs used to order tool results.
+                    bridge_kwargs["previous_tool_call_ids"] = _previous_tool_call_ids(
+                        wire_messages, len(wire_tail)
+                    )
 
                 def bridge():
                     return renderer.bridge_to_next_turn(
