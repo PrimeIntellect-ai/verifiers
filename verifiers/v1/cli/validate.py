@@ -106,8 +106,6 @@ def _validation_keys(
     tasks: Sequence[Task], config: ValidateConfig, mode: str
 ) -> list[str]:
     """Digest the scoring policy separately from each task's wire data."""
-    from pydantic_core import to_json
-
     if not tasks:
         return []
     shared = {
@@ -119,7 +117,7 @@ def _validation_keys(
         "solved": SOLVED,
     }
     keys = []
-    previous = None
+    previous = marker = None
     for task in tasks:
         policy = {
             "task": f"{type(task).__module__}.{type(task).__qualname__}",
@@ -128,13 +126,14 @@ def _validation_keys(
         }
         # Adjacent tasks often share one policy. Compare JSON because Python
         # treats True, 1 and 1.0 as equal but their saved digests differ.
-        if policy == previous and to_json(policy, inf_nan_mode="constants") == to_json(
-            previous, inf_nan_mode="constants"
-        ):
-            keys.append(keys[-1])
-        else:
-            keys.append(task_key({**shared, **policy}))
-            previous = policy
+        if policy == previous:
+            if marker is None:
+                marker = json.dumps(previous)
+            if json.dumps(policy) == marker:
+                keys.append(keys[-1])
+                continue
+        keys.append(task_key({**shared, **policy}))
+        previous, marker = policy, None
     return keys
 
 
