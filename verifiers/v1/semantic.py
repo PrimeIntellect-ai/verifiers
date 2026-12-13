@@ -104,18 +104,20 @@ def extract_acp_info(
     without the private correlation header remain unchanged.
     """
 
-    forwarded = {
-        name: value
-        for name, value in headers.items()
-        if name.lower() not in ACP_EXTENSION_HEADERS
-    }
-    normalized = {name.lower(): value for name, value in headers.items()}
-    request_id = normalized.get(ACP_MODEL_REQUEST_ID_HEADER.lower())
+    forwarded: dict[str, str] = {}
+    private: dict[str, str] = {}
+    for name, value in headers.items():
+        key = name.lower()
+        if key in ACP_EXTENSION_HEADERS:
+            private[key] = value
+        else:
+            forwarded[name] = value
+    request_id = private.get(ACP_MODEL_REQUEST_ID_HEADER.lower())
     if request_id is None:
         return None, forwarded
     if re.fullmatch(ACP_REQUEST_ID_PATTERN, request_id) is None:
         raise ValueError(f"{ACP_MODEL_REQUEST_ID_HEADER} is not a valid ACP request ID")
-    agent_session_id = normalized.get(ACP_AGENT_SESSION_ID_HEADER.lower())
+    agent_session_id = private.get(ACP_AGENT_SESSION_ID_HEADER.lower())
     if (
         agent_session_id is not None
         and re.fullmatch(ACP_REQUEST_ID_PATTERN, agent_session_id) is None

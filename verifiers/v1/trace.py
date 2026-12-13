@@ -924,47 +924,47 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
     def add_semantic_edges(self, edge_set: SemanticEdgeSet) -> None:
         """Add newly advertised ACP edges; cumulative replays are idempotent."""
+        nodes = self.nodes
         node_by_request: dict[str, int] = {}
         for call in self.calls:
-            if call.acp is None or call.node is None:
+            node, acp = call.node, call.acp
+            if acp is None or node is None:
                 continue
-            if not 0 <= call.node < len(self.nodes):
-                raise ValueError(f"model call has invalid message node {call.node}")
-            if not self.nodes[call.node].sampled:
-                raise ValueError(f"model call node {call.node} is not sampled")
-            # SDK retries are sequential. If more than one attempt commits, the last
-            # sampled response is the logical request result consumed by the harness.
-            node_by_request[call.acp.request_id] = call.node
+            if not 0 <= node < len(nodes):
+                raise ValueError(f"model call has invalid message node {node}")
+            if not nodes[node].sampled:
+                raise ValueError(f"model call node {node} is not sampled")
+            # SDK retries are sequential. The last committed response wins.
+            node_by_request[acp.request_id] = node
 
-        resolved_identities: set[tuple[int, int, str]] = set()
-        additions: list[tuple[int, ParentLink]] = []
+        pending: dict[tuple[int, int, str], None] = {}
         for edge in edge_set.edges:
-            endpoints: list[int] = []
-            for request_id in (
-                edge.source_request_id,
-                edge.target_request_id,
-            ):
-                node = node_by_request.get(request_id)
-                if node is None:
-                    raise ValueError(
-                        f"semantic edge request {request_id!r} has no committed message node"
-                    )
-                endpoints.append(node)
-            source, target = endpoints
+            try:
+                source = node_by_request[edge.source_request_id]
+                target = node_by_request[edge.target_request_id]
+            except KeyError as exc:
+                raise ValueError(
+                    f"semantic edge request {exc.args[0]!r} has no committed message node"
+                ) from None
             if source == target:
                 raise ValueError("semantic edge resolves to the same message node")
             identity = (source, target, edge.type)
-            if identity in resolved_identities:
+            if identity in pending:
                 raise ValueError(f"duplicate resolved semantic edge: {identity!r}")
-            resolved_identities.add(identity)
-            link = ParentLink(node=source, type=edge.type)
-            if link in self.nodes[target].semantic_parents:
-                continue
+            pending[identity] = None
 
-            additions.append((target, link))
+        # A cumulative update may replay many links to the same node. Scan each
+        # affected parent list once and preserve the wire order of new links.
+        for target in {target for _, target, _ in pending}:
+            for link in nodes[target].semantic_parents:
+                pending.pop((link.node, target, link.type), None)
 
+        additions = [
+            (target, ParentLink(node=source, type=kind))
+            for source, target, kind in pending
+        ]
         for target, link in additions:
-            self.nodes[target].semantic_parents.append(link)
+            nodes[target].semantic_parents.append(link)
 
     @property
     def messages(self) -> Messages:
