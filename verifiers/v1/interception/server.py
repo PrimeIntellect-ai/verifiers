@@ -145,6 +145,16 @@ def _error_response(dialect: Dialect, message: str, *, status: int) -> web.Respo
     )
 
 
+def _call_error(
+    dialect: Dialect, label: str, error: Exception, *, forward_status: bool
+) -> web.Response:
+    """Keep the full message for the harness and a clipped copy for the log."""
+    message = str(error)
+    logger.warning("%s - %s: %s", label, type(error).__name__, clip(message))
+    status = getattr(error, "status_code", 502) if forward_status else 502
+    return _error_response(dialect, message, status=status)
+
+
 def _completion_response(completion: dict | None) -> web.Response:
     """Serialize a model's JSON-native response without an intermediate string."""
     try:
@@ -726,20 +736,6 @@ class InterceptionServer(Interception):
         if stack is not None:
             await stack.aclose()
 
-    def _fail(
-        self,
-        session: RolloutSession,
-        dialect: Dialect,
-        error: RolloutError,
-    ) -> web.Response:
-        """Stash a model-turn-adjacent failure so the rollout re-raises it as the real
-        cause, and report it to the harness as an HTTP error."""
-        session.error = error
-        logger.warning("Failed turn - %s: %s", type(error).__name__, clip(str(error)))
-        return _error_response(
-            dialect, str(error), status=getattr(error, "status_code", 502)
-        )
-
     async def _abort(self, session: RolloutSession, error: RolloutError) -> NoReturn:
         """End the rollout's segment with a request hook's failure. The harness gets no
         reply: the rollout cancels its turn, and releasing the session cancels this
@@ -1079,11 +1075,8 @@ class InterceptionServer(Interception):
                     return serve(call_response, events)
                 except Exception as e:  # noqa: BLE001 - surface as an API error
                     error = e
-                    logger.warning(
-                        "Judge call failed - %s: %s", type(e).__name__, clip(str(e))
-                    )
-                    return _error_response(
-                        dialect, str(e), status=getattr(e, "status_code", 502)
+                    return _call_error(
+                        dialect, "Judge call failed", e, forward_status=True
                     )
                 except BaseException as e:
                     error = e
@@ -1176,7 +1169,8 @@ class InterceptionServer(Interception):
             return _error_response(dialect, str(error), status=400)
         except RolloutError as error:
             await session.flowing.wait()
-            return self._fail(session, dialect, error)
+            session.error = error
+            return _call_error(dialect, "Failed turn", error, forward_status=True)
         # The tail is what the harness added since the last turn (tool results, user
         # turns): live watchers see it now rather than with the model's reply.
         session.trace.preview(turn, turn.tail)
@@ -1263,23 +1257,14 @@ class InterceptionServer(Interception):
                                 dialect, f"rollout stopped: {stop_name}", status=400
                             )
                         served = serve(call_response, events)
-                except RolloutError as e:
-                    # Stash the real cause; the rollout re-raises it after the harness returns.
-                    # Relay the provider's status so the harness SDK retries 5xx/429 and not 4xx.
-                    error = e
-                    session.error = e
-                    logger.warning(
-                        "Model call failed - %s: %s", type(e).__name__, clip(str(e))
-                    )
-                    return _error_response(
-                        dialect, str(e), status=getattr(e, "status_code", 502)
-                    )
                 except Exception as e:  # noqa: BLE001 - surface as an API error
                     error = e
-                    logger.warning(
-                        "Model call failed - %s: %s", type(e).__name__, clip(str(e))
+                    if is_rollout_error := isinstance(e, RolloutError):
+                        # The rollout re-raises this after the harness returns.
+                        session.error = e
+                    return _call_error(
+                        dialect, "Model call failed", e, forward_status=is_rollout_error
                     )
-                    return _error_response(dialect, str(e), status=502)
                 except BaseException as e:
                     # A cancelled exchange (harness disconnect, shutdown) is still
                     # recorded, coupled to its cancellation.
@@ -1324,8 +1309,7 @@ class InterceptionServer(Interception):
     async def handle_aux(
         self, request: web.Request, dialect: Dialect, route: str
     ) -> web.Response:
-        """A non-model-turn side request (an `aux_route`, e.g. Anthropic's `count_tokens`):
-        relayed as native JSON, never recorded on the trace."""
+        """Relay a dialect's auxiliary request without recording a model turn."""
         session = self.sessions.get(dialect.secret(request.headers))
         if session is None:
             return _error_response(dialect, "unauthorized", status=401)
@@ -1344,16 +1328,13 @@ class InterceptionServer(Interception):
                 body,
                 headers=request.headers,
             )
-        except RolloutError as e:
-            # An aux call isn't a model turn, so don't clobber a pending turn error.
-            session.error = session.error or e
-            logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
-            return _error_response(
-                dialect, str(e), status=getattr(e, "status_code", 502)
-            )
         except Exception as e:  # noqa: BLE001 - surface auxiliary relay failures
-            logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
-            return _error_response(dialect, str(e), status=502)
+            if is_rollout_error := isinstance(e, RolloutError):
+                # An auxiliary request must preserve a pending turn error.
+                session.error = session.error or e
+            return _call_error(
+                dialect, "Aux call failed", e, forward_status=is_rollout_error
+            )
         return web.json_response(result)
 
     async def handle_models(self, request: web.Request) -> web.Response:
@@ -1383,10 +1364,7 @@ class InterceptionServer(Interception):
                     join_url(config.base_url, "/v1/models"), headers=headers
                 )
         except httpx.HTTPError as e:
-            logger.warning(
-                "Models call failed - %s: %s", type(e).__name__, clip(str(e))
-            )
-            return _error_response(dialect, str(e), status=502)
+            return _call_error(dialect, "Models call failed", e, forward_status=False)
         return web.Response(
             body=upstream.content,
             status=upstream.status_code,

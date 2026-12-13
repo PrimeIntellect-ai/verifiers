@@ -79,6 +79,27 @@ class EvalClient(Client):
         self.headers = resolve_headers(config)
         self.client = build_async_httpx(config)
 
+    async def _model_request(
+        self,
+        dialect: Dialect,
+        body: dict,
+        headers: Mapping[str, str] | None,
+        session_id: str | None,
+        *,
+        stream: bool = False,
+    ) -> httpx.Response:
+        body = maybe_add_prompt_cache_control(
+            dialect, body, self.base_url, self.cache_retention
+        )
+        model = body.get("model") or ""
+        path = dialect.resolve_upstream_path(str(model), streaming=stream)
+        return await self._request(
+            join_url(self.base_url, path),
+            dialect.prepare_upstream_body(body),
+            self._headers(dialect, headers, session_id),
+            stream=stream,
+        )
+
     async def get_response(
         self,
         dialect: Dialect,
@@ -88,16 +109,7 @@ class EvalClient(Client):
         turn: PendingTurn | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Response:
-        body = maybe_add_prompt_cache_control(
-            dialect, body, self.base_url, self.cache_retention
-        )
-        model = body.get("model") or ""
-        path = dialect.resolve_upstream_path(str(model), streaming=False)
-        resp = await self._request(
-            join_url(self.base_url, path),
-            dialect.prepare_upstream_body(body),
-            self._headers(dialect, headers, session_id),
-        )
+        resp = await self._model_request(dialect, body, headers, session_id)
         # A corrupted response (e.g. an HTML error page or a truncated body on a
         # flaky tunnel) surfaces as a JSON parse failure or a schema validation
         # failure — map these to a retryable 502 so the harness SDK retries the
@@ -125,10 +137,12 @@ class EvalClient(Client):
         endpoint headers, session routing, and real provider auth."""
         headers = httpx.Headers(incoming)
         connection = headers.pop("connection", "")
-        for name in _BLOCKED_REQUEST_HEADERS | set(
-            map(str.strip, connection.lower().split(","))
-        ):
-            headers.pop(name, None)
+        hop_by_hop = set(map(str.strip, connection.lower().split(",")))
+        # HTTPX scans the list for each lookup. Visit just the names present
+        # and preserve the order and duplicate values of forwarded headers.
+        for name in list(headers):
+            if name in _BLOCKED_REQUEST_HEADERS or name in hop_by_hop:
+                del headers[name]
         headers.update(self.headers)
         if session_id:
             headers[SESSION_ID_HEADER] = session_id
@@ -154,9 +168,7 @@ class EvalClient(Client):
             response = await self.client.send(request, stream=stream)
         except httpx.TimeoutException as e:
             raise model_error(str(e), status_code=504) from e
-        except httpx.HTTPError as e:
-            raise model_error(str(e), status_code=503) from e
-        except ConnectionResetError as e:
+        except (httpx.HTTPError, ConnectionResetError) as e:
             raise model_error(str(e), status_code=503) from e
         if not stream:
             try:
@@ -185,16 +197,8 @@ class EvalClient(Client):
         headers: Mapping[str, str] | None = None,
     ) -> RelayReply:
         # Error responses are mapped before any event is handed back.
-        body = maybe_add_prompt_cache_control(
-            dialect, body, self.base_url, self.cache_retention
-        )
-        model = body.get("model") or ""
-        path = dialect.resolve_upstream_path(str(model), streaming=True)
-        resp = await self._request(
-            join_url(self.base_url, path),
-            dialect.prepare_upstream_body(body),
-            self._headers(dialect, headers, session_id),
-            stream=True,
+        resp = await self._model_request(
+            dialect, body, headers, session_id, stream=True
         )
 
         async def chunks():
@@ -224,7 +228,6 @@ class EvalClient(Client):
         body: dict,
         headers: Mapping[str, str] | None = None,
     ) -> dict:
-        # A side request (e.g. count_tokens): relay its native JSON and return the provider JSON.
         resp = await self._request(
             join_url(self.base_url, route),
             dialect.prepare_upstream_body(body),

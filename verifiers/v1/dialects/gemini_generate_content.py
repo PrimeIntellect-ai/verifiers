@@ -5,7 +5,7 @@ onto typed messages; response parsing reads `candidates[0].content.parts` and `u
 Relay-only: the eval client forwards native JSON to
 `/v1beta/models/{model}:generateContent` or `:streamGenerateContent?alt=sse` (auth is
 `x-goog-api-key`) and this dialect parses a copy for the trace. `:countTokens` is relayed
-as native JSON (an `aux_route`), never recorded.
+as native JSON through `aux_routes` and never recorded.
 """
 
 import json

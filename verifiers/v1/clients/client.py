@@ -73,8 +73,8 @@ class Client(ABC):
         body: dict,
         headers: Mapping[str, str] | None = None,
     ) -> dict:
-        """Relay a non-model-turn side request (an `aux_route`, e.g. Anthropic's `count_tokens`)
-        as native JSON and return the provider JSON. Only the relay (eval) client supports it."""
+        """Relay native JSON for one of the dialect's `aux_routes`, such as Anthropic's
+        `count_tokens`. Only the evaluation client supports auxiliary requests."""
         raise NotImplementedError(f"{type(self).__name__} does not relay aux routes")
 
     async def close(self) -> None:
