@@ -846,7 +846,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
         original = input_messages(before)
         rewritten = input_messages(after)
-        targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        targets: list[dict | tuple[dict, str]] = []
         for native in body.get("contents") or []:
             if not isinstance(native, dict) or native.get("role") == "model":
                 continue
@@ -855,22 +855,20 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
                 if not isinstance(part, dict):
                     continue
                 if (fn_resp := _function_response(part)) is not None:
-                    targets.append((native, fn_resp))
+                    targets.append(fn_resp)
                 else:
                     has_user_content = True
             if has_user_content:
-                targets.append((native, None))
+                targets.append((native, "parts"))
 
-        for (native, fn_resp), old, new in zip(
-            targets, original, rewritten, strict=True
-        ):
+        for target, old, new in zip(targets, original, rewritten, strict=True):
             if old is new or old == new:
                 continue
-            if fn_resp is not None:
-                _rewrite_function_response(fn_resp, new.content)
+            if isinstance(target, dict):
+                _rewrite_function_response(target, new.content)
                 continue
-            native["parts"] = edit_user_blocks(
-                native.get("parts") or [],
+            edit_user_blocks(
+                target,
                 parts_to_wire(new.content),
                 lambda part: (
                     isinstance(part, dict) and _function_response(part) is not None

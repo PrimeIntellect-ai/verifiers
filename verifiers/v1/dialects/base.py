@@ -190,25 +190,29 @@ def native_tools(body: RawRequest) -> list[dict]:
     return tools
 
 
+_INPUT_TYPES = (UserMessage, ToolMessage)
+
+
 def input_messages(request: Request) -> list[UserMessage | ToolMessage]:
     """User and tool inputs in the order of their native rewrite targets."""
-    return [m for m in request.messages if isinstance(m, (UserMessage, ToolMessage))]
+    return [m for m in request.messages if isinstance(m, _INPUT_TYPES)]
 
 
 def edit_user_blocks(
-    blocks: list[dict],
+    target: tuple[dict, str],
     replacement: list[dict],
     is_result: Callable[[dict], bool],
-) -> list[dict]:
+) -> None:
     """Replace combined user content at its first position, leaving tool results in order."""
+    message, key = target
     updated = []
-    for block in blocks:
+    for block in message.get(key) or []:
         if is_result(block):
             updated.append(block)
         elif replacement:
             updated.extend(replacement)
             replacement = []
-    return updated
+    message[key] = updated
 
 
 def inline_image(url: str) -> tuple[str, str] | None:

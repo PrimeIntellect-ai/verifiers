@@ -572,40 +572,37 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
     def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
         original = input_messages(before)
         rewritten = input_messages(after)
-        targets: list[tuple[dict, dict | None]] = []
+        targets: list[dict | tuple[dict, str]] = []
         for native in body.get("messages", []):
             if native.get("role") == "assistant":
                 continue
             content = native.get("content")
             if isinstance(content, str):
-                targets.append((native, None))
+                targets.append(native)
                 continue
             has_user_content = False
             for block in content or []:
                 if block.get("type") == "tool_result":
-                    targets.append((native, block))
+                    targets.append(block)
                 else:
                     has_user_content = True
             if has_user_content:
-                targets.append((native, None))
+                targets.append((native, "content"))
 
-        for (native, block), old, new in zip(targets, original, rewritten, strict=True):
+        for target, old, new in zip(targets, original, rewritten, strict=True):
             if old is new or old == new:
                 continue
             replacement = content_to_wire(new.content)
-            if block is not None:
-                block["content"] = replacement
-                continue
-            if isinstance(native.get("content"), str):
-                native["content"] = replacement
+            if isinstance(target, dict):
+                target["content"] = replacement
                 continue
             replacement = (
                 [{"type": "text", "text": replacement}]
                 if isinstance(replacement, str)
                 else replacement
             )
-            native["content"] = edit_user_blocks(
-                native.get("content") or [],
+            edit_user_blocks(
+                target,
                 replacement,
                 lambda block: block.get("type") == "tool_result",
             )
