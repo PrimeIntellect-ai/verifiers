@@ -2,9 +2,10 @@ import inspect
 import json
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
 from types import ModuleType
+from typing import TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
@@ -18,6 +19,7 @@ from verifiers.v1.runtimes.base import Program, current_program
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils import network
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
@@ -70,6 +72,17 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
     return args
 
 
+_T = TypeVar("_T")
+
+
+def _prompt_io(runtime: Runtime, operation: Awaitable[_T]) -> Awaitable[_T]:
+    # A worker thread can create the file after its awaiter is cancelled. Finish
+    # that write before removing the file and let removal survive a second cancel.
+    if runtime.config.type == "subprocess":
+        return run_shielded(operation)
+    return operation
+
+
 async def stage_text(
     runtime: Runtime,
     trace: Trace,
@@ -84,14 +97,14 @@ async def stage_text(
     Prompt text reaches programs by file, never on argv: an agent's `pkill -f <word>`
     kills every process whose command line contains the word, and Linux caps one
     argument at 128 KiB. Each call gets its own path, so concurrent launches on one
-    trace do not collide. The program that reads the file deletes it."""
+    trace do not collide. The caller or the program must remove the file."""
     stem, dot, suffix = name.partition(".")
     path = runtime.temp_path(
         f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
     )
     if pending is not None:
         pending.append(path)  # A failed or cancelled write can leave a partial file.
-    await runtime.write(path, text.encode())
+    await _prompt_io(runtime, runtime.write(path, text.encode()))
     return path
 
 
@@ -142,7 +155,9 @@ async def run_staged(
     finally:
         if pending:
             try:
-                cleanup = await runtime.run(["rm", "-f", "--", *pending], {})
+                cleanup = await _prompt_io(
+                    runtime, runtime.run(["rm", "-f", "--", *pending], {})
+                )
                 if cleanup.exit_code != 0:
                     raise RuntimeError(cleanup.stderr.strip()[-500:])
             except Exception as error:
