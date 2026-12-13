@@ -32,6 +32,7 @@ from verifiers.v1.utils.paths import CACHE_DIR
 from verifiers.v1.utils.retries import retrying
 
 logger = get_logger(__name__)
+_BYTE_SIZE = TypeAdapter(ByteSize)
 
 # Reject unsupported Compose fields before building images or provisioning VMs.
 _SERVICE_FIELDS = {
@@ -169,23 +170,29 @@ def validate_native(project) -> dict[str, str]:
     binds: list[tuple[str, str, Path, bool]] = []
     task = (project.directory / "task").resolve()
     services = config["services"]
-    network_owners = {}
+    network_owners: dict[str, str] = {}
     for name, service in services.items():
-        owner, seen = name, {name}
-        while (mode := services[owner].get("network_mode", "")).startswith("service:"):
-            owner = mode.removeprefix("service:")
+        # Resolve each suffix of a service-to-service network chain only once.
+        owner, seen = name, set()
+        while owner not in network_owners:
             if owner not in services or owner in seen:
                 raise SandboxError(
                     f"Native Compose service {name!r} has an invalid or cyclic network_mode"
                 )
             seen.add(owner)
-        network_owners[name] = owner
+            mode = services[owner].get("network_mode", "")
+            if not mode.startswith("service:"):
+                break
+            owner = mode.removeprefix("service:")
+        owner = network_owners.get(owner, owner)
+        for member in seen:
+            network_owners[member] = owner
         if owner != name:
             # Separate VMs join the owner's LANs; declared ports are forwarded below.
             service["networks"] = {
                 network: {} for network in services[owner].get("networks", {})
             }
-    for name, service in config["services"].items():
+    for name, service in services.items():
         unsupported = set(service) - _SERVICE_FIELDS
         if unsupported:
             raise SandboxError(
@@ -209,7 +216,7 @@ def validate_native(project) -> dict[str, str]:
                 )
             # Docker's K/KB/KiB suffixes all use powers of 1024.
             size = re.sub(r"([kmgtp])(?:i?b)?$", r"\1iB", size, flags=re.IGNORECASE)
-            storage["size"] = TypeAdapter(ByteSize).validate_python(size)
+            storage["size"] = _BYTE_SIZE.validate_python(size)
             if not storage["size"]:
                 raise SandboxError(
                     f"Native Compose service {name!r} requires positive storage_opt.size"
@@ -219,15 +226,13 @@ def validate_native(project) -> dict[str, str]:
             raise SandboxError(
                 f"Native Compose service {name!r} has unsupported build options"
             )
-        if build and not Path(build["context"]).resolve().is_relative_to(
-            (project.directory / "task").resolve()
-        ):
+        if build and not Path(build["context"]).resolve().is_relative_to(task):
             raise SandboxError(
                 f"Native Compose build context for {name!r} must be inside the task"
             )
         if build and not (
             Path(build["context"]) / build.get("dockerfile", "Dockerfile")
-        ).resolve().is_relative_to((project.directory / "task").resolve()):
+        ).resolve().is_relative_to(task):
             raise SandboxError(
                 f"Native Compose Dockerfile for {name!r} must be inside the task"
             )
@@ -245,7 +250,7 @@ def validate_native(project) -> dict[str, str]:
             )
         for dependency, options in service.get("depends_on", {}).items():
             if (
-                dependency not in config["services"]
+                dependency not in services
                 or options.get("restart")
                 or not options.get("required", True)
                 or options["condition"]
@@ -300,7 +305,7 @@ def validate_native(project) -> dict[str, str]:
         if (
             not attached
             and mode is None
-            or set(attached) - set(networks)
+            or any(network not in networks for network in attached)
             or any(set(options or {}) - {"aliases"} for options in attached.values())
         ):
             raise SandboxError(
@@ -353,7 +358,7 @@ def validate_native(project) -> dict[str, str]:
                     f"Native Compose binds overlapping task files writable at "
                     f"{name}:{target} and {other}:{other_target}"
                 )
-    return network_owners
+    return {name: network_owners[name] for name in services}
 
 
 async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, str]):
@@ -362,29 +367,19 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
         raise SandboxError("Native Compose requires a CPU image workspace named 'main'")
     async with compose_project(config, spec, env) as project:
         network_owners = validate_native(project)
-        prepared = {
-            **project.config,
-            "networks": {},
-            "services": {
-                name: {
-                    **{
-                        key: value
-                        for key, value in service.items()
-                        if key not in {"networks", "storage_opt"}
-                    },
-                    "platform": "linux/amd64",
-                    "network_mode": "none",
-                }
-                for name, service in project.config["services"].items()
-            },
-        }
-        for name, service in project.config["services"].items():
-            if "container_name" in service:
-                # Container names are global on the build host; rollouts must not collide.
-                prepared["services"][name]["container_name"] = (
-                    f"{project.config['name']}-{name}"
-                )
-        main = prepared["services"]["main"]
+        definitions = project.config["services"]
+        containers = {}
+        for name, service in definitions.items():
+            item = service.copy()
+            item.pop("networks", None)
+            item.pop("storage_opt", None)
+            item.update(platform="linux/amd64", network_mode="none")
+            if "container_name" in item:
+                # Container names are global on the build host.
+                item["container_name"] = f"{project.config['name']}-{name}"
+            containers[name] = item
+        prepared = {**project.config, "networks": {}, "services": containers}
+        main = containers["main"]
         if spec.image_override:
             # The task image replaces an authored build; Compose pulls it only when missing.
             main["image"] = config.image
@@ -398,14 +393,11 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
         # Stopped inspection containers need neither networks nor disk quotas.
         # Preserve the VM topology and storage settings in project.config.
         await project.run("create")
-        containers = await project.run(
-            "ps", "--all", "--format", "{{.ID}} {{.Service}}"
-        )
+        listing = await project.run("ps", "--all", "--format", "{{.ID}} {{.Service}}")
         ids = {
-            name: container
-            for container, name in map(str.split, containers.splitlines())
+            name: container for container, name in map(str.split, listing.splitlines())
         }
-        if set(ids) != set(project.config["services"]):
+        if ids.keys() != definitions.keys():
             raise SandboxError(
                 "Compose did not create exactly one container per service"
             )
@@ -425,15 +417,17 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
         )
         if result.exit_code:
             raise SandboxError(f"Compose image inspection failed: {result.stderr}")
-        images = json.loads(result.stdout)
-        image_envs = {
-            image["Id"]: dict(
+        image_envs, image_sizes, image_filesystems = {}, {}, {}
+        for image in json.loads(result.stdout):
+            key = image["Id"]
+            image_envs[key] = dict(
                 entry.split("=", 1) for entry in image["Config"].get("Env") or []
             )
-            for image in images
-        }
-        image_sizes = {image["Id"]: image["Size"] for image in images}
-        image_filesystems = {image["Id"]: image["RootFS"] for image in images}
+            image_sizes[key] = image["Size"]
+            image_filesystems[key] = image["RootFS"]
+        defaults = config.model_dump(
+            exclude={"image", "workdir", "cpu", "memory", "disk"}
+        )
         services, bound = {}, 0
         for name in ids:
             item = inspected[name]
@@ -453,7 +447,7 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
                 raise SandboxError(
                     f"Native Compose service {name!r} has an unsupported health check"
                 )
-            definition = project.config["services"][name]
+            definition = definitions[name]
             # Bridge-mode services join no project network and keep their internet.
             definition.setdefault("networks", {})
             internal = bool(definition["networks"]) and all(
@@ -465,12 +459,11 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
                     f"Native Compose service {name!r} requires root for cap_add"
                 )
             limits = definition.get("deploy", {}).get("resources", {}).get("limits", {})
-            options = config.model_dump(
-                exclude={"image", "workdir", "cpu", "memory", "disk"}
-            )
-            options.update(
-                image=item["Image"], workdir=metadata.get("WorkingDir") or "/"
-            )
+            options = {
+                **defaults,
+                "image": item["Image"],
+                "workdir": metadata.get("WorkingDir") or "/",
+            }
             authored = {
                 "cpu": definition.get("cpus", limits.get("cpus")),
                 "memory": definition.get("mem_limit", limits.get("memory")),
@@ -501,12 +494,16 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
                 user,
                 metadata.get("StopSignal") or "SIGTERM",
                 internal,
-                await asyncio.to_thread(_mounts, definition, _BIND_MAX_BYTES - bound),
+                await asyncio.to_thread(_mounts, definition, _BIND_MAX_BYTES - bound)
+                if definition.get("volumes")
+                else [],
                 image_env=image_envs[item["Image"]],
             )
             bound += sum(len(mount.archive or b"") for mount in services[name].mounts)
-        for owner in dict.fromkeys(network_owners.values()):
-            members = [name for name in services if network_owners[name] == owner]
+        groups: dict[str, list[str]] = {owner: [] for owner in network_owners.values()}
+        for name in services:
+            groups[network_owners[name]].append(name)
+        for members in groups.values():
             if len(members) == 1:
                 continue
             ports = {}
@@ -561,19 +558,25 @@ async def prepare_native(config: PrimeConfig, spec: ComposeSpec, env: dict[str, 
 
 def _mounts(definition: dict, budget: int) -> list[NativeMount]:
     """A service's task binds and volumes, in Docker's mount order."""
-    volumes = definition.get("volumes", [])
-    targets = [PurePosixPath(volume["target"]) for volume in volumes]
+    volumes = [
+        (PurePosixPath(volume["target"]), volume)
+        for volume in definition.get("volumes", [])
+    ]
+    # Each nested mount hides the underlying files in its nearest enclosing bind.
+    hidden: dict[PurePosixPath, set[PurePosixPath]] = {
+        target: set() for target, volume in volumes if volume["type"] == "bind"
+    }
+    if hidden and len(volumes) > 1:
+        for target, _ in volumes:
+            for parent in target.parents:
+                if parent in hidden:
+                    hidden[parent].add(target.relative_to(parent))
+                    break
     mounts = []
-    for target, volume in zip(targets, volumes):
+    for target, volume in volumes:
         if volume["type"] == "bind":
             source = Path(volume["source"]).resolve()
-            # Nested mounts hide these files on Docker; they never reach the VM.
-            hidden = [
-                other.relative_to(target)
-                for other in targets
-                if other != target and other.is_relative_to(target)
-            ]
-            archive = _archive(source, hidden, budget)
+            archive = _archive(source, hidden[target], budget)
             budget -= len(archive)
             mounts.append(
                 NativeMount(
@@ -591,12 +594,13 @@ def _mounts(definition: dict, budget: int) -> list[NativeMount]:
     )
 
 
-def _archive(source: Path, hidden: list[PurePosixPath], budget: int) -> bytes:
+def _archive(source: Path, hidden: set[PurePosixPath], budget: int) -> bytes:
     """Pack a bind's source, including its own mode and owner as Docker shows them."""
     buffer = io.BytesIO()
 
     def include(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-        if any(PurePosixPath(info.name).is_relative_to(path) for path in hidden):
+        # tarfile.add stops descending when its filter skips a directory.
+        if hidden and PurePosixPath(info.name) in hidden:
             return None
         # Checked before each file is read, so oversized binds never fill memory.
         if buffer.tell() + info.size > budget:
