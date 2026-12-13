@@ -8,9 +8,11 @@ states explicitly is pre-narrowed — never to a type a config file could contra
 """
 
 import contextlib
+import sys
 from typing import TypeVar
 
 from pydantic import BaseModel, create_model
+from pydantic_config import cli
 
 import verifiers.v1 as vf
 
@@ -53,24 +55,27 @@ def extract_id(argv: list[str], field: str) -> str:
     while the config merge takes the last. Absent here, the id can still come from
     a `@ file.toml` — validation resolves it from the parsed data."""
     flag = f"--{field}.id"
-    found: list[str] = []
+    prefix = flag + "="
+    found = None
     for i, arg in enumerate(argv):
         if arg == flag and i + 1 < len(argv):
-            found.append(argv[i + 1])
-        elif arg.startswith(flag + "="):
-            found.append(arg.split("=", 1)[1])
-    distinct = list(dict.fromkeys(found))
-    if len(distinct) > 1:
-        hint = (
-            " — the positional <taskset-id> shorthand sets it too"
-            if field.endswith("taskset")
-            else ""
-        )
-        raise SystemExit(
-            f"{flag} is set twice, with different ids: {distinct[0]!r} and "
-            f"{distinct[1]!r}{hint}; drop one"
-        )
-    return found[0] if found else ""
+            value = argv[i + 1]
+        elif arg.startswith(prefix):
+            value = arg[len(prefix) :]
+        else:
+            continue
+        if found is not None and value != found:
+            hint = (
+                " — the positional <taskset-id> shorthand sets it too"
+                if field.endswith("taskset")
+                else ""
+            )
+            raise SystemExit(
+                f"{flag} is set twice, with different ids: {found!r} and "
+                f"{value!r}{hint}; drop one"
+            )
+        found = value
+    return found or ""
 
 
 def narrow_taskset_config(base: type[ConfigT], taskset_id: str | None) -> type[ConfigT]:
@@ -105,3 +110,36 @@ def narrow_config(base: type[ConfigT], argv: list[str]) -> type[ConfigT]:
         __base__=base,
         env=(env_type, default),
     )
+
+
+def parse_cli(
+    base: type[ConfigT], argv: list[str], usage: str, *, with_env: bool = False
+) -> ConfigT:
+    """Parse one command, narrowing plugin fields even when rendering help."""
+    field = "env.taskset" if with_env else "taskset"
+    argv = with_positional_taskset(argv, flag=f"--{field}.id")
+    show_help = not argv or any(arg in ("-h", "--help") for arg in argv)
+    if show_help:
+        print(usage)
+        sys.argv = [sys.argv[0], "--help"]
+
+    # vf-run accepts an environment without an explicit taskset. narrow_config
+    # reads the nested taskset id along with the environment id.
+    taskset_id = None if with_env else extract_id(argv, "taskset")
+    if not (
+        show_help
+        or taskset_id
+        or references_config_file(argv)
+        or (with_env and any(arg.startswith("--env.") for arg in argv))
+    ):
+        raise SystemExit(usage)
+
+    with plugin_errors():
+        config_type = (
+            narrow_config(base, argv)
+            if with_env
+            else narrow_taskset_config(base, taskset_id)
+        )
+        if not show_help:
+            sys.argv = [sys.argv[0], *argv]
+        return cli(config_type)

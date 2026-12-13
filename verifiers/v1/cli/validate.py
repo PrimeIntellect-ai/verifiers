@@ -13,18 +13,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic_config import cli
 from pydantic_core import from_json
 
 import verifiers.v1 as vf
 from verifiers.v1.cli.output import output_path, write_config
-from verifiers.v1.cli.resolve import (
-    extract_id,
-    narrow_taskset_config,
-    plugin_errors,
-    references_config_file,
-    with_positional_taskset,
-)
+from verifiers.v1.cli.resolve import parse_cli
 from verifiers.v1.configs.cli.validate import ValidateConfig
 from verifiers.v1.errors import TaskError, boundary
 from verifiers.v1.grading import (
@@ -65,13 +58,6 @@ USAGE = (
     "       uv run vf-validate @ <run-dir>/configs/resolved/validate.json --resume   (re-run missing/errored/timed-out tasks)\n"
     "       runs persisted gold and noop (untouched scoring) checks per task (no agent)"
 )
-
-
-def _narrow(argv: list[str]) -> type[ValidateConfig]:
-    """`ValidateConfig` with `taskset` narrowed to the config type of the id on the CLI — so
-    the single `cli()` parse stays typed and `-h` renders the taskset's fields. Absent an id
-    (a `@ file.toml` may carry it) the base type is left for the validator to resolve."""
-    return narrow_taskset_config(ValidateConfig, extract_id(argv, "taskset"))
 
 
 def validation_mode(config: ValidateConfig) -> str:
@@ -508,28 +494,7 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
 def main(argv: list[str] | None = None) -> None:
     # The run identity: every process this run spawns inherits it.
     os.environ.setdefault("VF_RUN_ID", uuid4().hex)
-    argv = with_positional_taskset(
-        list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
-    )
-
-    if not argv or any(arg in ("-h", "--help") for arg in argv):
-        print(USAGE)
-        sys.argv = [sys.argv[0], "--help"]
-        with plugin_errors():
-            cli(_narrow(argv))  # full option help, narrowed to the given taskset
-        return
-    if not extract_id(argv, "taskset") and not references_config_file(argv):
-        raise SystemExit(
-            USAGE
-        )  # need a taskset (positional / --taskset.id) or a @ file.toml
-
-    with plugin_errors():
-        config_type = _narrow(argv)
-        sys.argv = [
-            sys.argv[0],
-            *argv,
-        ]  # let prime-pydantic-config render help/errors
-        config = cli(config_type)
+    config = parse_cli(ValidateConfig, sys.argv[1:] if argv is None else argv, USAGE)
     out = output_path(config)
     # A named run directory is re-entered only by `--resume` or wiped by `--clean`: any
     # other write into it would overwrite the previous run's results.

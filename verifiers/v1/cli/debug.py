@@ -6,23 +6,14 @@ import os
 import shlex
 import sys
 import time
-import uuid
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic_config import cli
-
 import verifiers.v1 as vf
 from verifiers.v1.cli.output import save_config
-from verifiers.v1.cli.resolve import (
-    extract_id,
-    narrow_taskset_config,
-    plugin_errors,
-    references_config_file,
-    with_positional_taskset,
-)
+from verifiers.v1.cli.resolve import parse_cli
 from verifiers.v1.configs.cli.debug import DebugConfig
 from verifiers.v1.runtimes import ProgramResult, Runtime, make_backend
 from verifiers.v1.state import state_cls
@@ -41,11 +32,6 @@ USAGE = (
     "[--runtime.type subprocess] [options] [@ file.toml]\n"
     "       runs setup, then one command or uploaded host script, and saves traces"
 )
-
-
-def _narrow(argv: list[str]) -> type[DebugConfig]:
-    """`DebugConfig` with `taskset` narrowed to the config type of the id on the CLI."""
-    return narrow_taskset_config(DebugConfig, extract_id(argv, "taskset"))
 
 
 def output_path(config: DebugConfig) -> Path:
@@ -308,24 +294,8 @@ async def run_debug(config: DebugConfig) -> list[Trace]:
 
 def main(argv: list[str] | None = None) -> None:
     # The run identity: every process this run spawns inherits it.
-    os.environ.setdefault("VF_RUN_ID", uuid.uuid4().hex)
-    argv = with_positional_taskset(
-        list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
-    )
-
-    if not argv or any(arg in ("-h", "--help") for arg in argv):
-        print(USAGE)
-        sys.argv = [sys.argv[0], "--help"]
-        with plugin_errors():
-            cli(_narrow(argv))
-        return
-    if not extract_id(argv, "taskset") and not references_config_file(argv):
-        raise SystemExit(USAGE)
-
-    with plugin_errors():
-        config_type = _narrow(argv)
-        sys.argv = [sys.argv[0], *argv]
-        config = cli(config_type)
+    os.environ.setdefault("VF_RUN_ID", uuid4().hex)
+    config = parse_cli(DebugConfig, sys.argv[1:] if argv is None else argv, USAGE)
     setup_logging("DEBUG" if config.verbose else "INFO")
     # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`;
     # a second is swallowed so it can't orphan containers/sandboxes mid-cleanup.

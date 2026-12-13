@@ -10,16 +10,8 @@ import sys
 from pathlib import Path
 from typing import Literal, overload
 
-from pydantic_config import cli
-
 from verifiers.v1.cli.output import output_path, save_config, write_config
-from verifiers.v1.cli.resolve import (
-    extract_id,
-    narrow_config,
-    plugin_errors,
-    references_config_file,
-    with_positional_taskset,
-)
+from verifiers.v1.cli.resolve import parse_cli
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.cli.run import RunnerConfig
 from verifiers.v1.episode import Episode
@@ -117,24 +109,9 @@ async def run_episodes(
 
 
 def main(argv: list[str] | None = None) -> None:
-    argv = with_positional_taskset(list(sys.argv[1:]) if argv is None else list(argv))
-    if not argv or any(arg in ("-h", "--help") for arg in argv):
-        print(USAGE)
-        sys.argv = [sys.argv[0], "--help"]
-        with plugin_errors():
-            cli(narrow_config(RunnerConfig, argv))
-        return
-    if (
-        not extract_id(argv, "env.taskset")
-        and not references_config_file(argv)
-        and not any(a.startswith("--env.") for a in argv)
-    ):
-        raise SystemExit(USAGE)
-
-    with plugin_errors():
-        config_type = narrow_config(RunnerConfig, argv)
-        sys.argv = [sys.argv[0], *argv]
-        config = cli(config_type)
+    config = parse_cli(
+        RunnerConfig, sys.argv[1:] if argv is None else argv, USAGE, with_env=True
+    )
     setup_logging("DEBUG" if config.verbose else "INFO")
     out = output_path(config)
     try:
