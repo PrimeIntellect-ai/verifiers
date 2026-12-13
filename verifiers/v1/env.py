@@ -223,6 +223,7 @@ class Env(ABC, Generic[ConfigT]):
             )
             return _EpisodeAgent(
                 resolved,
+                resolved=True,
                 interception=self._interception,
                 name=name,
                 shared_tools=self._shared_tools,
@@ -268,6 +269,7 @@ class Env(ABC, Generic[ConfigT]):
         )
         calls = EpisodeCalls.continuing(restore) if calls is None else calls
         agents = self._episode_agents(ctx, episode.traces, on_trace, on_discard, calls)
+        phase = "episode"
         try:
             async with asyncio.timeout(self.config.timeout.episode):
                 async with boundary(EnvError, f"{type(self).__name__}.setup()"):
@@ -279,30 +281,22 @@ class Env(ABC, Generic[ConfigT]):
                             f"{type(self).__name__}.run() ran no agent — every "
                             "episode must carry at least one run"
                         )
-        except Exception as e:  # noqa: BLE001 - episode boundary records every hook failure
-            # Only the deadline's expiry: inner TimeoutErrors became EnvError already.
-            if isinstance(e, TimeoutError):
-                e = TimeoutError(
-                    f"{type(self).__name__}.run() exceeded its "
-                    f"{self.config.timeout.episode:g}s deadline (--env.timeout.episode)"
-                )
-                episode.is_timeout = True
-            episode.errors.append(_as_error(e))
-            # The completed subset is the crash-safe episode; ok stays False.
-            return episode
-        try:
+            phase = "finalize"
             async with asyncio.timeout(self.config.timeout.finalize):
                 async with boundary(EnvError, f"{type(self).__name__}.finalize()"):
                     await self.finalize(task, episode)
         except Exception as e:  # noqa: BLE001 - episode boundary records every hook failure
-            # As above: a TimeoutError here is the deadline's own expiry.
+            # Only the deadline's expiry. Inner TimeoutErrors became EnvError already.
             if isinstance(e, TimeoutError):
+                hook = "run" if phase == "episode" else "finalize"
+                seconds = getattr(self.config.timeout, phase)
                 e = TimeoutError(
-                    f"{type(self).__name__}.finalize() exceeded its "
-                    f"{self.config.timeout.finalize:g}s deadline (--env.timeout.finalize)"
+                    f"{type(self).__name__}.{hook}() exceeded its "
+                    f"{seconds:g}s deadline (--env.timeout.{phase})"
                 )
                 episode.is_timeout = True
             episode.errors.append(_as_error(e))
+            # The completed subset is the crash-safe episode. ok stays False.
             return episode
         # Both hooks and every trace concluded — stamp the attempt's verdict
         # (retry history merges into `errors` later without touching it).

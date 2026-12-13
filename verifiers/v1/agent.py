@@ -212,13 +212,19 @@ def _as_messages(message: str | Messages) -> Messages:
     return [parse_message(m) if isinstance(m, dict) else m for m in message]
 
 
-@dataclass
+@dataclass(eq=False, slots=True)
 class _PendingMessage:
     text: str
     message_id: str | None
-    receipt: dict | None = None
-    error: BaseException | None = None
+    result: dict | BaseException | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wait(self) -> dict:
+        await self.done.wait()
+        if isinstance(self.result, BaseException):
+            raise self.result
+        assert self.result is not None
+        return dict(self.result)
 
 
 class AgentRun:
@@ -303,7 +309,8 @@ class Interaction:
         )
         self._steering_receipts: dict[str, tuple[str, dict]] = {}
         self._steering_tasks: dict[object, tuple[str, asyncio.Task[dict]]] = {}
-        self._pending_messages: list[_PendingMessage] = []
+        # Preserve arrival order and withdraw a cancelled send by identity.
+        self._pending_messages: dict[_PendingMessage, None] = {}
         self._pending_by_id: dict[str, _PendingMessage] = {}
         self._message_drain: asyncio.Task[None] | None = None
         self._closing = False
@@ -388,11 +395,7 @@ class Interaction:
                     raise ValueError(
                         "steering message ID reused with different content"
                     )
-                await pending.done.wait()
-                if pending.error is not None:
-                    raise pending.error
-                assert pending.receipt is not None
-                return dict(pending.receipt)
+                return await pending.wait()
             if message_id in self._steering_tasks:
                 receipt = await self._deliver_steer(message, message_id)
             elif self._over or not self._run.ok:
@@ -443,21 +446,27 @@ class Interaction:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._steering_tasks.clear()
         # A task cancelled before it starts never enters its finally block.
-        self._finish_pending(asyncio.CancelledError())
+        self._finish_batch(self._pending_messages, asyncio.CancelledError())
 
-    def _finish_pending(self, error: BaseException) -> None:
-        for item in self._pending_messages:
-            item.error = error
-            item.done.set()
+    def _finish_batch(
+        self, batch: dict[_PendingMessage, None], result: dict | BaseException
+    ) -> None:
+        for item in batch:
+            item.result = result
             if item.message_id is not None:
+                if isinstance(result, dict) and result.get("outcome") == "injected":
+                    self._steering_receipts[item.message_id] = (item.text, dict(result))
                 self._pending_by_id.pop(item.message_id, None)
-        self._pending_messages.clear()
+            item.done.set()
+        # Acknowledgement can precede the end of the turn. Release the senders
+        # now and leave nothing for a later result or error to overwrite.
+        batch.clear()
 
     async def _resume_messages(self, message: str, message_id: str | None) -> dict:
         if self._closing:
             raise RuntimeError("this interaction is closed")
         pending = _PendingMessage(message, message_id)
-        self._pending_messages.append(pending)
+        self._pending_messages[pending] = None
         if message_id is not None:
             self._pending_by_id[message_id] = pending
         if self._message_drain is None or self._message_drain.done():
@@ -466,26 +475,18 @@ class Interaction:
                 lambda done: None if done.cancelled() else done.exception()
             )
         try:
-            await pending.done.wait()
-            if pending.error is not None:
-                raise pending.error
-            assert pending.receipt is not None
-            return dict(pending.receipt)
+            return await pending.wait()
         finally:
-            # Cancellation withdraws only input the worker has not drained.
-            if message_id is not None and any(
-                item is pending for item in self._pending_messages
-            ):
-                self._pending_by_id.pop(message_id, None)
-            self._pending_messages = [
-                item for item in self._pending_messages if item is not pending
-            ]
+            if pending in self._pending_messages:
+                del self._pending_messages[pending]
+                if message_id is not None:
+                    self._pending_by_id.pop(message_id, None)
 
     async def _drain_messages(self) -> None:
         try:
             while self._pending_messages:
                 async with self._lock, self._gate or nullcontext():
-                    batch, self._pending_messages = self._pending_messages, []
+                    batch, self._pending_messages = self._pending_messages, {}
                     if not batch:
                         continue
                     try:
@@ -505,54 +506,22 @@ class Interaction:
                                 "reason": "noRunningTurn",
                             }
                         else:
-
-                            def accepted(batch: list[_PendingMessage] = batch) -> None:
-                                for item in batch:
-                                    item.receipt = {"outcome": "injected"}
-                                    if item.message_id is not None:
-                                        self._steering_receipts[item.message_id] = (
-                                            item.text,
-                                            dict(item.receipt),
-                                        )
-                                        self._pending_by_id.pop(item.message_id, None)
-                                    item.done.set()
-
+                            receipt = {"outcome": "injected"}
                             segment = await self._turn(
                                 [UserMessage(content=item.text) for item in batch],
-                                on_input=accepted,
+                                on_input=partial(self._finish_batch, batch, receipt),
                             )
-                            receipt = (
-                                {
+                            if segment.terminated:
+                                receipt = {
                                     "outcome": "promptRequired",
                                     "reason": "interactionStopped",
                                 }
-                                if segment.terminated
-                                else {"outcome": "injected"}
-                            )
-                        for item in batch:
-                            if item.done.is_set():
-                                continue
-                            item.receipt = receipt
-                            if (
-                                receipt.get("outcome") == "injected"
-                                and item.message_id is not None
-                            ):
-                                self._steering_receipts[item.message_id] = (
-                                    item.text,
-                                    dict(receipt),
-                                )
+                        self._finish_batch(batch, receipt)
                     except BaseException as error:
-                        for item in batch:
-                            if not item.done.is_set():
-                                item.error = error
+                        self._finish_batch(batch, error)
                         raise
-                    finally:
-                        for item in batch:
-                            if item.message_id is not None:
-                                self._pending_by_id.pop(item.message_id, None)
-                            item.done.set()
         except BaseException as error:
-            self._finish_pending(error)
+            self._finish_batch(self._pending_messages, error)
             raise
 
     async def turn(self, message: str | Messages | None = None) -> Segment:
@@ -639,6 +608,15 @@ class Agent:
         *,
         interception: Interception | None = None,
     ) -> None:
+        self._init_agent(config, interception, resolved=False)
+
+    def _init_agent(
+        self,
+        config: AgentConfig,
+        interception: Interception | None,
+        *,
+        resolved: bool,
+    ) -> None:
         from verifiers.v1.utils.loaders import harness_config_type, load_harness
 
         if config.model is None:
@@ -652,7 +630,8 @@ class Agent:
             config = config.model_copy(
                 update={"harness": harness_config_type("bash")(id="bash")}
             )
-        config = resolve_agent(config)
+        if not resolved:
+            config = resolve_agent(config)
         self.config = config
         self.harness = load_harness(config.harness)
         self.ctx = ModelContext(
@@ -1309,8 +1288,9 @@ class _EpisodeAgent(Agent):
         on_discard: Callable[[Trace], None] | None,
         warned_resources: set,
         calls: EpisodeCalls | None = None,
+        resolved: bool = False,
     ) -> None:
-        super().__init__(config, interception=interception)
+        self._init_agent(config, interception, resolved=resolved)
         # Resource warnings dedupe env-wide, not per episode.
         self._warned_resources = warned_resources
         self._name = name
