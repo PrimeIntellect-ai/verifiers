@@ -46,8 +46,7 @@ def signal_process(
 ) -> None:
     if process.returncode is not None:
         return
-    # exec() creates a new session, so pgid == pid and signalling the
-    # group reaps the complete process tree.
+    # Both launch paths create a new session, so signal the whole process group.
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(os.getpgid(process.pid), signal_)
 
@@ -110,31 +109,30 @@ class SubprocessBackend(RuntimeBackend):
         self.workdir = Path(tempfile.mkdtemp(prefix=f"{self.name}-", dir=root))
         self.info.id = str(self.workdir)
 
-    async def run(
-        self, runtime: Runtime, argv: list[str], env: dict[str, str]
-    ) -> ProgramResult:
+    async def _spawn(
+        self, runtime: Runtime, argv: list[str], env: dict[str, str], *, stdin: int
+    ) -> asyncio.subprocess.Process:
         full_env = {k: v for k, v in os.environ.items() if "API_KEY" not in k.upper()}
         full_env.update(runtime.process_env(env))
-        proc = await asyncio.create_subprocess_exec(
+        return await asyncio.create_subprocess_exec(
             *argv,
             env=full_env,
             cwd=self.workdir,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # own process group, so we can reap the whole tree
+            start_new_session=True,
         )
+
+    async def run(
+        self, runtime: Runtime, argv: list[str], env: dict[str, str]
+    ) -> ProgramResult:
+        proc = await self._spawn(runtime, argv, env, stdin=asyncio.subprocess.DEVNULL)
         try:
             stdout, stderr = await proc.communicate()
         finally:
-            # If the await didn't finish, the caller cancelled it (e.g. the rollout's
-            # `timeout.scoring` / `timeout.agent` fired): communicate() leaves the process
-            # running, so SIGKILL its whole group (start_new_session => pgid == pid) — otherwise
-            # a hung child (a wedged uv/sympy verify) outlives the rollout and leaks CPU. A
-            # no-op once it has exited on its own.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            # Cancelling communicate() leaves a running child and its group behind.
+            signal_process(proc, signal.SIGKILL)
         return ProgramResult(
             exit_code=proc.returncode or 0,
             stdout=stdout.decode(errors="replace"),
@@ -144,17 +142,7 @@ class SubprocessBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
-        full_env = {k: v for k, v in os.environ.items() if "API_KEY" not in k.upper()}
-        full_env.update(runtime.process_env(env))
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            env=full_env,
-            cwd=self.workdir,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        proc = await self._spawn(runtime, argv, env, stdin=asyncio.subprocess.PIPE)
         self._children = [p for p in self._children if p.returncode is None]
         self._children.append(proc)
         return SubprocessProcess(proc)
@@ -193,21 +181,12 @@ class SubprocessBackend(RuntimeBackend):
 
     async def teardown(self) -> None:
         """Stop and reap background servers before their event loop closes."""
-        background = list(self._children)
-        for proc in background:
-            signal_process(proc, signal.SIGTERM)
+        background = self._children
         if background:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        *(proc.wait() for proc in background), return_exceptions=True
-                    ),
-                    timeout=_BACKGROUND_STOP_TIMEOUT,
-                )
-            except TimeoutError:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 for proc in background:
-                    signal_process(proc, signal.SIGKILL)
-                with contextlib.suppress(TimeoutError):
+                    signal_process(proc, sig)
+                try:
                     await asyncio.wait_for(
                         asyncio.gather(
                             *(proc.wait() for proc in background),
@@ -215,6 +194,9 @@ class SubprocessBackend(RuntimeBackend):
                         ),
                         timeout=_BACKGROUND_STOP_TIMEOUT,
                     )
+                    break
+                except TimeoutError:
+                    continue
         self._children = []
         if self.workdir is not None:
             await asyncio.to_thread(shutil.rmtree, self.workdir, True)
