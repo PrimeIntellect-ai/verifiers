@@ -78,7 +78,8 @@ def _cached_worker(fn: Callable[[_K], _V]) -> Callable[[_K], Awaitable[_V]]:
         if key in results:
             return results[key]
         slot = (asyncio.get_running_loop(), key)
-        if task := pending.get(slot):
+        task = pending.get(slot)
+        if task is not None and not task.done():
             return await asyncio.shield(task)
         # A cancelled owner still drains its worker before a retry can start.
         task = asyncio.create_task(load(key))
@@ -86,7 +87,9 @@ def _cached_worker(fn: Callable[[_K], _V]) -> Callable[[_K], Awaitable[_V]]:
         try:
             return await run_shielded(task)
         finally:
-            del pending[slot]
+            # A retry can replace a failed task before its owner resumes.
+            if pending.get(slot) is task:
+                del pending[slot]
 
     return get
 
