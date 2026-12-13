@@ -11,11 +11,11 @@ import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 from urllib.parse import urlsplit
 
 from prime_sandboxes.models import validate_egress_lists
@@ -200,6 +200,38 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
         and sum(backend.config.disk for backend in backends) <= _GANG_MAX_DISK_GB
         and sum(gpu_count for _, gpu_count in gpus) <= _GANG_MAX_GPUS
     )
+
+
+_T = TypeVar("_T")
+
+
+async def _transfer(
+    label: str, operation: Callable[[], Awaitable[_T]], permanent: type[Exception]
+) -> _T:
+    """Retry transient gateway errors, preserving the path on terminal errors."""
+    from prime_sandboxes import SandboxNotRunningError, UnauthorizedError
+
+    async def attempt() -> _T:
+        try:
+            return await operation()
+        except Exception as e:
+            # The gateway can also report permanent failures as generic API errors.
+            message = str(e)
+            if "HTTP 400" in message or "HTTP 404" in message:
+                raise SandboxError(f"{label}: {message}") from e
+            raise
+
+    retry = retrying(
+        give_up=(SandboxError, permanent, SandboxNotRunningError, UnauthorizedError),
+        retries=2,
+        label=f"prime {label}",
+    )
+    try:
+        return await retry(attempt)
+    except SandboxError:
+        raise
+    except Exception as e:
+        raise SandboxError(f"{label}: {e}") from e
 
 
 class PrimeBackend(RuntimeBackend):
@@ -1014,6 +1046,12 @@ class PrimeBackend(RuntimeBackend):
         except Exception as e:
             raise SandboxError(f"prime background launch failed: {e}") from e
 
+    def _file_path(self, path: str) -> str:
+        """Gateway file operations do not use the runtime's working directory."""
+        if path.startswith("/"):
+            return path
+        return f"{self.config.workdir.rstrip('/')}/{path}"
+
     async def read(
         self, runtime: Runtime, path: str, max_bytes: int | None = None
     ) -> bytes:
@@ -1043,99 +1081,37 @@ class PrimeBackend(RuntimeBackend):
                             data.write(chunk)
                         stderr = b""
                         async for chunk in process.stderr:
-                            stderr = (stderr + chunk)[-500:]
+                            stderr = (stderr + chunk[-500:])[-500:]
                         if await process.wait():
                             raise SandboxError(stderr.decode(errors="replace").strip())
                         return data.getvalue()
             except Exception as exc:
                 raise SandboxError(f"read {path!r}: {exc}") from exc
-        # The temporary file is removed on every exit, and its byte read stays off the event loop.
-        target = (
-            path
-            if path.startswith("/")
-            else f"{self.config.workdir.rstrip('/')}/{path}"
-        )
-        from prime_sandboxes import (
-            SandboxFileNotFoundError,
-            SandboxNotRunningError,
-            UnauthorizedError,
-        )
+        from prime_sandboxes import SandboxFileNotFoundError
 
-        permanent = (
-            SandboxError,
-            SandboxFileNotFoundError,
-            SandboxNotRunningError,
-            UnauthorizedError,
-        )
-        try:
-            async for attempt in retrying(
-                on=Exception,
-                give_up=permanent,
-                retries=2,
-                label=f"prime read {path!r}",
-            ):
-                with attempt:
-                    try:
-                        with tempfile.TemporaryDirectory() as directory:
-                            download = Path(directory) / "download"
-                            await self._client.download_file(
-                                self.info.id, target, str(download)
-                            )
-                            return await asyncio.to_thread(download.read_bytes)
-                    except Exception as e:
-                        if "HTTP 404" in str(e) or "HTTP 400" in str(e):
-                            raise SandboxError(f"read {path!r}: {e}") from e
-                        raise
-        except SandboxError:
-            raise
-        except Exception as e:
-            raise SandboxError(f"read {path!r}: {e}") from e
+        target = self._file_path(path)
+
+        async def download() -> bytes:
+            # Use a fresh destination per attempt and keep disk reads off the loop.
+            with tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "download"
+                await self._client.download_file(self.info.id, target, str(file))
+                return await asyncio.to_thread(file.read_bytes)
+
+        return await _transfer(f"read {path!r}", download, SandboxFileNotFoundError)
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
         await self._awake.wait()
-        # The gateway creates missing parents and uploads binary data without command-line
-        # limits. Resolve relative paths here because uploads do not use this runtime's workdir.
-        target = (
-            path
-            if path.startswith("/")
-            else f"{self.config.workdir.rstrip('/')}/{path}"
-        )
+        target = self._file_path(path)
         if runtime.user is None:
-            from prime_sandboxes import (
-                SandboxDiskFullError,
-                SandboxNotRunningError,
-                UnauthorizedError,
-            )
+            from prime_sandboxes import SandboxDiskFullError
 
-            permanent = (
-                SandboxError,
-                SandboxDiskFullError,
-                SandboxNotRunningError,
-                UnauthorizedError,
-            )
-            try:
-                async for attempt in retrying(
-                    on=Exception,
-                    give_up=permanent,
-                    retries=2,
-                    label=f"prime write {path!r}",
-                ):
-                    with attempt:
-                        try:
-                            await self._client.upload_bytes(
-                                self.info.id,
-                                target,
-                                data,
-                                filename=PurePosixPath(target).name,
-                            )
-                        except Exception as e:
-                            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
-                                raise SandboxError(f"write {path!r}: {e}") from e
-                            raise
-            except SandboxError:
-                raise
-            except Exception as e:
-                raise SandboxError(f"write {path!r}: {e}") from e
+            async def upload() -> None:
+                await self._client.upload_bytes(
+                    self.info.id, target, data, filename=PurePosixPath(target).name
+                )
+
+            await _transfer(f"write {path!r}", upload, SandboxDiskFullError)
             return
         # Uploads act as the default user: stage the bytes, then copy them in as the user.
         root = runtime.with_user(None)
