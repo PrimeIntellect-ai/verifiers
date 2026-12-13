@@ -376,6 +376,7 @@ class InterceptionServer(Interception):
         super().__init__(requires_tunnel=requires_tunnel)
         self.sessions: dict[str, RolloutSession] = {}
         self.clients: dict[str, Client] = {}
+        self._client_stack = contextlib.AsyncExitStack()
         self._models: httpx.AsyncClient | None = None
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
@@ -478,7 +479,14 @@ class InterceptionServer(Interception):
             self._replacing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._replacing
-        await super().stop()
+        # Lazy clients can be created after the listener starts. Stop accepting
+        # requests and drain the handlers before closing their upstream pools.
+        try:
+            async with self._client_stack:
+                await super().stop()
+        finally:
+            self.clients.clear()
+            self._models = None
 
     def _client(self, config: BaseClientConfig) -> Client:
         """The server-owned client for `config` — one per distinct endpoint config, shared
@@ -489,7 +497,7 @@ class InterceptionServer(Interception):
         client = self.clients.get(key)
         if client is None:
             client = self.clients[key] = resolve_client(config)
-            self.stack.push_async_callback(client.close)
+            self._client_stack.push_async_callback(client.close)
         return client
 
     def register(self, session: RolloutSession) -> tuple[str, str]:
@@ -1375,10 +1383,10 @@ class InterceptionServer(Interception):
         headers = httpx.Headers(resolve_headers(config))
         headers.update(dialect.auth_headers(resolve_api_key(config)))
         try:
-            if self._models is None or self._models.is_closed:
+            if self._models is None:
                 # Bound threshold discovery so a hung provider can't stall the rollout.
                 self._models = shared_httpx(
-                    self.stack, timeout=httpx.Timeout(30.0, connect=5.0)
+                    self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
                 )
             upstream = await self._models.get(
                 join_url(config.base_url, "/v1/models"), headers=headers
