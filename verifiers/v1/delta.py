@@ -26,7 +26,7 @@ from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
 
-HEADER_FIELDS = ("version", "id", "verifiers", "task")
+HEADER_FIELDS = {"version", "id", "verifiers", "task"}
 """Sent once, when a trace first appears."""
 
 LIST_FIELDS = (
@@ -38,13 +38,9 @@ LIST_FIELDS = (
 """Append-only: each delta carries the items past the sent count. Lists the library replaces
 (`errors` on a retry, `extra_usage` on a rescore) are scalars instead, re-sent whole."""
 
-SCALAR_FIELDS = tuple(
-    sorted(
-        {name for name, info in Trace.model_fields.items() if not info.exclude}.union(
-            Trace.model_computed_fields
-        ).difference(HEADER_FIELDS, LIST_FIELDS)
-    )
-)
+SCALAR_FIELDS = {
+    name for name, info in Trace.model_fields.items() if not info.exclude
+}.union(Trace.model_computed_fields).difference(HEADER_FIELDS, LIST_FIELDS)
 """Every other serialized field, derived values included: re-sent whole whenever its value changes."""
 
 
@@ -56,27 +52,18 @@ def dump(model: BaseModel, **kwargs: Any) -> dict:
 class TraceCursor:
     """What of one trace has been sent."""
 
-    def __init__(self, attempt: int, generation: int = 0) -> None:
+    def __init__(
+        self, attempt: int, generation: int = 0, previous: TraceCursor | None = None
+    ) -> None:
         self.attempt = attempt
-        """The attempt this cursor diffs: a retry keeps the trace id but not the attempt."""
         self.generation = generation
-        """The rewind generation this cursor diffs: a rewind shrinks the graph in place."""
-        self.sent = dict.fromkeys(LIST_FIELDS, 0)
-        self.links: list[int] = []
-        """Per sent node, how many of its semantic links have been sent."""
-        self.scalars: dict[str, Any] = {}
-        self.pending: list[dict] = []
-
-    def copy(self) -> TraceCursor:
-        """A copy safe to advance; the stored values themselves are never mutated."""
-        cursor = TraceCursor(self.attempt, self.generation)
-        cursor.sent, cursor.links, cursor.scalars = (
-            dict(self.sent),
-            list(self.links),
-            dict(self.scalars),
-        )
-        cursor.pending = self.pending
-        return cursor
+        self.sent = previous.sent.copy() if previous else dict.fromkeys(LIST_FIELDS, 0)
+        # Share the previous snapshots until a change needs a new one. A failed send
+        # must leave the previous cursor untouched.
+        self.links: list[int] = previous.links if previous else []
+        """Number of semantic links already sent per node."""
+        self.scalars: dict[str, Any] = previous.scalars if previous else {}
+        self.pending: list[dict] = previous.pending if previous else []
 
 
 class DeltaStreamer:
@@ -210,7 +197,6 @@ class DeltaStreamer:
             if gone not in self.cursors:  # never sent, or its discard already went
                 del self._dirty[gone]
         for trace in traces:
-            delta: dict[str, Any] = {"trace": trace.id}
             sent = self.cursors.get(trace.id)
             if sent is not None and (
                 sent.attempt != trace.attempt or sent.generation != trace.generation
@@ -220,27 +206,26 @@ class DeltaStreamer:
                 )
             if sent is not None and not everything and trace.id not in self._dirty:
                 continue  # nothing announced since its last delta
-            cursor = (
-                sent.copy()
-                if sent is not None
-                else TraceCursor(trace.attempt, trace.generation)
-            )
+            delta: dict[str, Any] = {"trace": trace.id}
+            cursor = TraceCursor(trace.attempt, trace.generation, sent)
             if sent is None:
-                delta["open"] = dump(trace, include=set(HEADER_FIELDS))
+                delta["open"] = dump(trace, include=HEADER_FIELDS)
             links = {}  # str keys: binary wire formats forbid int map keys
-            for index in range(cursor.sent["nodes"]):
+            for index, offset in enumerate(cursor.links):
                 node_links = trace.nodes[index].semantic_parents
-                if len(node_links) > cursor.links[index]:
-                    links[str(index)] = [
-                        dump(link) for link in node_links[cursor.links[index] :]
-                    ]
+                if len(node_links) > offset:
+                    if not links:
+                        cursor.links = cursor.links.copy()
+                    links[str(index)] = [dump(link) for link in node_links[offset:]]
                     cursor.links[index] = len(node_links)
             if links:
                 delta["links"] = links
             for field in LIST_FIELDS:
-                items = getattr(trace, field)[cursor.sent[field] :]
-                if not items:
+                values = getattr(trace, field)
+                offset = cursor.sent[field]
+                if len(values) <= offset:
                     continue
+                items = values[offset:]
                 if field == "nodes":
                     # Per-token streams ride as raw-bytes arrays; training arrays stay behind.
                     delta[field] = [
@@ -251,12 +236,15 @@ class DeltaStreamer:
                         )
                         for node in items
                     ]
+                    if sent and not links:
+                        cursor.links = cursor.links.copy()
                     cursor.links.extend(len(node.semantic_parents) for node in items)
                 else:
                     delta[field] = [dump(item) for item in items]
-                cursor.sent[field] += len(items)
+                # Count only the snapshot. A serializer can append to the live list.
+                cursor.sent[field] = offset + len(items)
             changed = {}
-            for field, value in dump(trace, include=set(SCALAR_FIELDS)).items():
+            for field, value in dump(trace, include=SCALAR_FIELDS).items():
                 try:
                     same = cursor.scalars.get(field, ...) == value
                 except Exception:  # noqa: BLE001 - arrays and tensors in `info` compare elementwise
@@ -264,7 +252,7 @@ class DeltaStreamer:
                 if not same:
                     changed[field] = value
             if changed:
-                cursor.scalars.update(changed)
+                cursor.scalars = cursor.scalars | changed
                 delta["set"] = changed
             pending = [dump(message) for message in trace.pending]
             if pending != cursor.pending:
