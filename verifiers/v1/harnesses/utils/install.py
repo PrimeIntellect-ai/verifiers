@@ -4,6 +4,35 @@ import shlex
 
 from verifiers.v1.runtimes import Runtime
 
+# Run under the install lock with set -e. Give curl a file it can rewind on
+# retry. Only unpack or execute complete downloads, and stage beside the cache
+# so large releases stay off the runtime's small /tmp.
+DOWNLOAD = r"""
+download_release() {
+    command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; } || apk add --no-cache curl ca-certificates >/dev/null
+    download_dir="$(mktemp -d "$1/install.XXXXXX")"
+    trap 'rm -rf "$download_dir"' EXIT
+    download="$download_dir/$2"
+    shift 2
+    curl -fsSL --retry 5 -o "$download" "$@"
+}
+"""
+
+
+RELEASE = (
+    DOWNLOAD
+    + r"""
+verify_release() (
+    cd "$download_dir"
+    printf '%s  %s\n' "$2" "${download##*/}" | if command -v "sha${1}sum" >/dev/null; then
+        "sha${1}sum" -c -
+    else
+        shasum -a "$1" -c -
+    fi
+)
+"""
+)
+
 
 async def ensure_installed(
     runtime: Runtime,
