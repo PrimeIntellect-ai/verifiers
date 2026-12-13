@@ -81,6 +81,11 @@ _TERMINAL_MARKERS = (
 _SAMPLING_CONFIG_KEYS = frozenset(
     {"temperature", "top_p", "max_output_tokens", "thinking_level"}
 )
+_GENERATION_FIELDS = {
+    "temperature": "temperature",
+    "top_p": "top_p",
+    "max_tokens": "max_output_tokens",
+}
 _CONTENT_TYPES = frozenset({"text", "image", "audio", "video", "document"})
 _MODEL_STEP_TYPES = frozenset(
     {
@@ -805,11 +810,8 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         return Request(messages=parse_messages(body), tools=tools or None)
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
-        settings: dict[str, Any] = {
-            k: v
-            for k, v in body.items()
-            if k in self.sampling_fields and k != "generation_config"
-        }
+        settings = self._sampling_settings(body)
+        settings.pop("generation_config", None)
         if isinstance(config := body.get("generation_config"), dict):
             for key, value in config.items():
                 if key == "max_output_tokens":
@@ -939,14 +941,13 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         authoritative: bool = True,
     ) -> RawRequest:
         s = sampling.model_dump(exclude_none=True)
-        max_tokens = s.pop("max_tokens", None)
         reasoning_effort = s.pop("reasoning_effort", None)
-        temperature = s.pop("temperature", None)
-        top_p = s.pop("top_p", None)
         sampling_gen_config = s.pop("generation_config", None)
-        service_tier = s.pop("service_tier", None)
-        response_format = s.pop("response_format", None)
-        response_mime_type = s.pop("response_mime_type", None)
+        direct = {
+            key: value
+            for key in ("service_tier", "response_format", "response_mime_type")
+            if (value := s.pop(key, None)) is not None
+        }
 
         gen_config = dict(body.get("generation_config") or {})
         if authoritative:
@@ -954,29 +955,12 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
                 gen_config.pop(key, None)
         if isinstance(sampling_gen_config, dict):
             gen_config.update(sampling_gen_config)
-        # Forward remaining sampling extras (seed, stop_sequences, thinking_summaries, etc.)
-        # into `generation_config`.
-        gen_config.update(s)
-        if temperature is not None:
-            gen_config["temperature"] = temperature
-        if top_p is not None:
-            gen_config["top_p"] = top_p
-        if max_tokens is not None:
-            gen_config["max_output_tokens"] = max_tokens
+        self._update_generation_config(gen_config, s, _GENERATION_FIELDS)
         if reasoning_effort is not None and reasoning_effort.lower() != "none":
             gen_config["thinking_level"] = reasoning_effort
 
         overrides: dict[str, Any] = {"model": model}
         if gen_config:
             overrides["generation_config"] = gen_config
-        if service_tier is not None:
-            overrides["service_tier"] = service_tier
-        if response_format is not None:
-            overrides["response_format"] = response_format
-        if response_mime_type is not None:
-            overrides["response_mime_type"] = response_mime_type
-
-        steered = {k: v for k, v in body.items() if k not in overrides}
-        if not gen_config:
-            steered.pop("generation_config", None)
-        return {**steered, **overrides}
+        overrides.update(direct)
+        return self._with_overrides(body, overrides, ("generation_config",))

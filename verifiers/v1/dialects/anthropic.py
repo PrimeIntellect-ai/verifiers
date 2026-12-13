@@ -679,17 +679,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         return AnthropicStreamParser(self.validate_response)
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
-        settings = {k: v for k, v in body.items() if k in self.sampling_fields}
-        # Lift `output_config.effort` (where `apply_overrides` puts the eval's
-        # reasoning effort) onto the typed knob; keep any other output-config keys.
-        if isinstance(config := settings.get("output_config"), dict):
-            config = dict(config)
-            if config.get("effort"):
-                settings["reasoning_effort"] = config.pop("effort")
-            if config:
-                settings["output_config"] = config
-            else:
-                settings.pop("output_config")
+        settings = self._sampling_settings(body, effort_key="output_config")
         return SamplingConfig.model_validate(settings)
 
     def apply_overrides(
@@ -703,19 +693,15 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         # Preserve native fields except `model` + `sampling`. When `authoritative`,
         # `temperature`/`top_p` are dropped unless set in `sampling`; `max_tokens` is
         # required by the API, so the caller's is kept unless `sampling` sets one.
-        s = sampling.model_dump(exclude_none=True)
-        reasoning_effort = s.pop("reasoning_effort", None)
-        sampling_output_config = s.pop("output_config", None)
-        overrides: dict = {**s, "model": model}
-        if sampling_output_config is not None or reasoning_effort is not None:
-            overrides["output_config"] = {
-                **dict(body.get("output_config") or {}),
-                **dict(sampling_output_config or {}),
-            }
-            if reasoning_effort is not None:
-                overrides["output_config"]["effort"] = reasoning_effort
+        overrides = sampling.model_dump(exclude_none=True)
+        overrides["model"] = model
+        effort = overrides.pop("reasoning_effort", None)
+        output = overrides.pop("output_config", None)
+        if output is not None or effort is not None:
+            config = dict(body.get("output_config") or {})
+            config.update(output or {})
+            if effort is not None:
+                config["effort"] = effort
+            overrides["output_config"] = config
         drop = ("temperature", "top_p") if authoritative else ()
-        steered = {
-            k: v for k, v in body.items() if k not in drop and k not in overrides
-        }
-        return {**steered, **overrides}
+        return self._with_overrides(body, overrides, drop)

@@ -13,7 +13,7 @@ exception is `apply_overrides` (impose the eval's model + sampling in this forma
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from glob import has_magic
 from ipaddress import ip_address
 from typing import Any, ClassVar, Generic, TypeVar
@@ -382,13 +382,26 @@ class Dialect(ABC, Generic[RespT]):
     def parse_request(self, body: RawRequest) -> Request:
         """The native request -> the typed model request."""
 
+    def _sampling_settings(
+        self, body: RawRequest, *, effort_key: str | None = None
+    ) -> RawRequest:
+        settings = {k: v for k, v in body.items() if k in self.sampling_fields}
+        # Anthropic and Responses nest effort alongside other provider settings.
+        if effort_key and isinstance(config := settings.get(effort_key), dict):
+            config = config.copy()
+            if config.get("effort"):
+                settings["reasoning_effort"] = config.pop("effort")
+            if config:
+                settings[effort_key] = config
+            else:
+                settings.pop(effort_key)
+        return settings
+
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         """The native request's call settings -> the canonical `SamplingConfig` (for the
         trace's per-call records): the `sampling_fields` whitelist, with this format's
         aliases mapped onto the typed knobs; dialect-specific keys ride as extras."""
-        return SamplingConfig.model_validate(
-            {k: v for k, v in body.items() if k in self.sampling_fields}
-        )
+        return SamplingConfig.model_validate(self._sampling_settings(body))
 
     @abstractmethod
     def parse_response(self, response: RespT) -> Response:
@@ -415,6 +428,32 @@ class Dialect(ABC, Generic[RespT]):
     @abstractmethod
     def stream_parser(self) -> StreamParser:
         """Create the per-request incremental parser for a native SSE response."""
+
+    @staticmethod
+    def _with_overrides(
+        body: RawRequest, overrides: RawRequest, drop: Iterable[str] = ()
+    ) -> RawRequest:
+        """Keep native fields in wire order, then append the eval's overrides."""
+        result = body.copy()
+        for key in drop:
+            result.pop(key, None)
+        for key in overrides:
+            result.pop(key, None)
+        result.update(overrides)
+        return result
+
+    @staticmethod
+    def _update_generation_config(
+        config: RawRequest, sampling: RawRequest, names: dict[str, str]
+    ) -> None:
+        """Merge Gemini sampling extras before applying the canonical fields in wire order."""
+        fields = {
+            wire: value
+            for name, wire in names.items()
+            if (value := sampling.pop(name, None)) is not None
+        }
+        config.update(sampling)
+        config.update(fields)
 
     @abstractmethod
     def apply_overrides(

@@ -505,17 +505,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         return any(marker in chunk for marker in _TERMINAL_MARKERS)
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
-        settings = {k: v for k, v in body.items() if k in self.sampling_fields}
-        # Lift `reasoning.effort` onto the typed knob; keep any other reasoning keys
-        # (e.g. `summary`) as the wire sent them.
-        if isinstance(reasoning := settings.get("reasoning"), dict):
-            reasoning = dict(reasoning)
-            if reasoning.get("effort"):
-                settings["reasoning_effort"] = reasoning.pop("effort")
-            if reasoning:
-                settings["reasoning"] = reasoning
-            else:
-                settings.pop("reasoning")
+        settings = self._sampling_settings(body, effort_key="reasoning")
         if "max_output_tokens" in settings:
             settings["max_tokens"] = settings.pop("max_output_tokens")
         return SamplingConfig.model_validate(settings)
@@ -760,10 +750,10 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
     ) -> RawRequest:
         # Preserve native fields except `model` + `sampling`, mapped to the Responses shape
         # (`max_tokens` -> `max_output_tokens`).
-        s = sampling.model_dump(exclude_none=True)
-        max_tokens = s.pop("max_tokens", None)
-        reasoning_effort = s.pop("reasoning_effort", None)
-        sampling_reasoning = s.pop("reasoning", None)
+        overrides = sampling.model_dump(exclude_none=True)
+        max_tokens = overrides.pop("max_tokens", None)
+        reasoning_effort = overrides.pop("reasoning_effort", None)
+        sampling_reasoning = overrides.pop("reasoning", None)
         name = model.rsplit("/", 1)[-1]
         reasoning_model = (
             authoritative
@@ -771,7 +761,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             and "-chat" not in name
             and ("/" not in model or model.startswith("openai/"))
         )
-        overrides: dict = {**s, "model": model}
+        overrides["model"] = model
         if reasoning_model:
             # Preserve opaque reasoning state so it can be replayed on the next turn.
             include = list(overrides.get("include") or body.get("include") or [])
@@ -780,11 +770,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             overrides["include"] = include
         if max_tokens is not None:
             overrides["max_output_tokens"] = max_tokens
-        reasoning = {
-            **({"summary": "auto"} if reasoning_model else {}),
-            **dict(body.get("reasoning") or {}),
-            **dict(sampling_reasoning or {}),
-        }
+        reasoning = {"summary": "auto"} if reasoning_model else {}
+        reasoning.update(body.get("reasoning") or {})
+        reasoning.update(sampling_reasoning or {})
         if reasoning_effort is not None:
             reasoning["effort"] = reasoning_effort
         if reasoning:
@@ -793,12 +781,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             _SAMPLING_KEYS
             if authoritative
             else (
-                {"max_tokens", "max_output_tokens"}
+                ("max_tokens", "max_output_tokens")
                 if "max_output_tokens" in overrides
-                else set()
+                else ()
             )
         )
-        steered = {
-            k: v for k, v in body.items() if k not in drop and k not in overrides
-        }
-        return {**steered, **overrides}
+        return self._with_overrides(body, overrides, drop)

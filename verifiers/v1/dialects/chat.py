@@ -546,7 +546,7 @@ class ChatDialect(Dialect[ChatCompletion]):
         return Request(messages=messages, tools=parse_tools(body.get("tools")))
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
-        settings = {k: v for k, v in body.items() if k in self.sampling_fields}
+        settings = self._sampling_settings(body)
         # Canonicalize the max-tokens alias; when both ride the wire (an eval override
         # on top of a harness's `max_completion_tokens`), the override wins.
         if (mct := settings.pop("max_completion_tokens", None)) is not None:
@@ -611,11 +611,10 @@ class ChatDialect(Dialect[ChatCompletion]):
         # the sampling knobs it set. The selected model is authoritative even if a permissive
         # sampling config carries an extra field named `model`.
         overrides = sampling.model_dump(exclude_none=True)
-        max_token_keys = {"max_tokens", "max_completion_tokens"}
-        max_tokens_overridden = not max_token_keys.isdisjoint(overrides)
-        steered = {
-            k: v
-            for k, v in body.items()
-            if not max_tokens_overridden or k not in max_token_keys
-        }
-        return {**steered, **overrides, "model": model}
+        steered = body.copy()
+        if "max_tokens" in overrides or "max_completion_tokens" in overrides:
+            steered.pop("max_tokens", None)
+            steered.pop("max_completion_tokens", None)
+        steered.update(overrides)
+        steered["model"] = model
+        return steered

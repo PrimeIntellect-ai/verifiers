@@ -112,6 +112,15 @@ _SAMPLING_CONFIG_KEYS = frozenset(
         "max_output_tokens",
     }
 )
+_GENERATION_FIELDS = {
+    "temperature": "temperature",
+    "top_p": "topP",
+    "top_k": "topK",
+    "stop_sequences": "stopSequences",
+    "max_tokens": "maxOutputTokens",
+}
+_SAMPLING_NAMES = {wire: key for key, wire in _GENERATION_FIELDS.items()}
+_SAMPLING_NAMES["max_output_tokens"] = "max_tokens"
 # Only `functionDeclarations` executes client-side; every other Tool field (googleSearch,
 # urlContext, codeExecution, googleMaps, fileSearch, mcpServers, computerUse, ...) runs
 # outside runtime egress controls.
@@ -827,15 +836,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         gen_cfg = _get(body, "generationConfig", "generation_config")
         if isinstance(gen_cfg, dict):
             for key, value in gen_cfg.items():
-                if key in ("maxOutputTokens", "max_output_tokens"):
-                    settings["max_tokens"] = value
-                elif key in ("topP", "top_p"):
-                    settings["top_p"] = value
-                elif key in ("topK", "top_k"):
-                    settings["top_k"] = value
-                elif key in ("stopSequences", "stop_sequences"):
-                    settings["stop_sequences"] = value
-                elif key in ("thinkingConfig", "thinking_config") and isinstance(
+                if key in ("thinkingConfig", "thinking_config") and isinstance(
                     value, dict
                 ):
                     tc = dict(value)
@@ -847,7 +848,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
                     if tc:
                         settings["thinkingConfig"] = tc
                 else:
-                    settings[key] = value
+                    settings[_SAMPLING_NAMES.get(key, key)] = value
         if (tool_cfg := _get(body, "toolConfig", "tool_config")) is not None:
             settings["toolConfig"] = tool_cfg
         return SamplingConfig.model_validate(settings)
@@ -931,12 +932,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         authoritative: bool = True,
     ) -> RawRequest:
         s = sampling.model_dump(exclude_none=True)
-        max_tokens = s.pop("max_tokens", None)
         reasoning_effort = s.pop("reasoning_effort", None)
-        temperature = s.pop("temperature", None)
-        top_p = s.pop("top_p", None)
-        top_k = s.pop("top_k", None)
-        stop_sequences = s.pop("stop_sequences", None)
         sampling_gen_config = s.pop("generationConfig", None) or s.pop(
             "generation_config", None
         )
@@ -980,17 +976,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             )
             if isinstance(sampling_nested_thinking, dict):
                 merge_thinking(sampling_nested_thinking)
-        gen_config.update(s)
-        if temperature is not None:
-            gen_config["temperature"] = temperature
-        if top_p is not None:
-            gen_config["topP"] = top_p
-        if top_k is not None:
-            gen_config["topK"] = top_k
-        if stop_sequences is not None:
-            gen_config["stopSequences"] = stop_sequences
-        if max_tokens is not None:
-            gen_config["maxOutputTokens"] = max_tokens
+        self._update_generation_config(gen_config, s, _GENERATION_FIELDS)
 
         if isinstance(sampling_thinking, dict):
             merge_thinking(sampling_thinking)
@@ -1009,10 +995,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         if tool_config is not None:
             overrides["toolConfig"] = tool_config
 
-        drop = {"generationConfig", "generation_config"}
+        drop = ("generationConfig", "generation_config")
         if tool_config is not None:
-            drop |= {"toolConfig", "tool_config"}
-        steered = {
-            k: v for k, v in body.items() if k not in drop and k not in overrides
-        }
-        return {**steered, **overrides}
+            drop += ("toolConfig", "tool_config")
+        return self._with_overrides(body, overrides, drop)
