@@ -26,6 +26,7 @@ from verifiers.v1.dialects.base import (
     append_user_notice,
     parse_sse_event,
 )
+from verifiers.v1.dialects.reasoning import continuation_field
 from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
@@ -311,25 +312,13 @@ class ChatStreamParser(StreamParser):
                     self.message_parts.setdefault(key, []).append(delta[key])
             for detail in delta.get("reasoning_details") or []:
                 previous = self.reasoning_details[-1] if self.reasoning_details else {}
-                detail_type = detail.get("type")
-                content_field = {
-                    "reasoning.summary": "summary",
-                    "reasoning.text": "text",
-                }.get(detail_type)
-                if (
-                    content_field
-                    and detail_type == previous.get("type")
-                    and all(
-                        previous.get(field_name) is None
-                        or detail.get(field_name) is None
-                        or previous[field_name] == detail[field_name]
-                        for field_name in ("id", "index", "format")
-                    )
-                ):
-                    self.reasoning_detail_parts.setdefault(
-                        len(self.reasoning_details) - 1,
-                        (content_field, [previous.get(content_field) or ""]),
-                    )[1].append(detail.get(content_field) or "")
+                if content_field := continuation_field(previous, detail):
+                    index = len(self.reasoning_details) - 1
+                    fragments = self.reasoning_detail_parts.get(index)
+                    if fragments is None:
+                        fragments = content_field, [previous.get(content_field) or ""]
+                        self.reasoning_detail_parts[index] = fragments
+                    fragments[1].append(detail.get(content_field) or "")
                     for field_name in ("id", "index", "signature", "format"):
                         value = previous.get(field_name) or detail.get(field_name)
                         if value is not None:

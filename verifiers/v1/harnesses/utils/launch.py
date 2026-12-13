@@ -12,6 +12,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
+from verifiers.v1.dialects import reasoning
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harnesses.utils import chat_inputs, compaction, core, mcp
 from verifiers.v1.runtimes import ProgramResult, Runtime
@@ -43,7 +44,7 @@ CHAT_PROGRAM = (
     "# ///\n"
 )
 CHAT_PROGRAM_SOURCE = bundle_program(
-    CHAT_PROGRAM, network, chat_inputs, mcp, compaction, core
+    CHAT_PROGRAM, network, chat_inputs, mcp, compaction, reasoning, core
 )
 
 

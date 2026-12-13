@@ -38,6 +38,7 @@ from tenacity import (
 )
 
 if TYPE_CHECKING or __package__:
+    from verifiers.v1.dialects.reasoning import continuation_field
     from verifiers.v1.harnesses.utils.chat_inputs import (
         chat_parser,
         initial_messages,
@@ -373,12 +374,12 @@ def run_edit(path: str, old_str: str, new_str: str) -> str:
     return f"Edited {path}"
 
 
-_STREAMED_MESSAGE_FIELDS = (
+_STREAMED_MESSAGE_FIELDS = {
     "role",
     "reasoning",
     "reasoning_content",
     "reasoning_details",
-)
+}
 
 
 def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
@@ -396,21 +397,7 @@ def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
     reasoning_details = accumulated.setdefault("reasoning_details", [])
     for detail in delta_details:
         previous = reasoning_details[-1] if reasoning_details else {}
-        detail_type = detail.get("type")
-        content_field = {
-            "reasoning.summary": "summary",
-            "reasoning.text": "text",
-        }.get(detail_type)
-        if (
-            content_field
-            and detail_type == previous.get("type")
-            and all(
-                previous.get(field_name) is None
-                or detail.get(field_name) is None
-                or previous[field_name] == detail[field_name]
-                for field_name in ("id", "index", "format")
-            )
-        ):
+        if content_field := continuation_field(previous, detail):
             previous[content_field] = (previous.get(content_field) or "") + (
                 detail.get(content_field) or ""
             )
@@ -477,12 +464,16 @@ async def _read_chat_completion(raw_stream):
             if event.type == "chunk":
                 completion = event.snapshot
                 for choice in event.chunk.choices:
-                    delta = choice.delta.model_dump(exclude_none=True)
-                    if any(
-                        delta.get(field_name) for field_name in _STREAMED_MESSAGE_FIELDS
+                    delta = choice.delta
+                    # The SDK already accumulates content and tool calls.
+                    if delta.model_extra or not _STREAMED_MESSAGE_FIELDS.isdisjoint(
+                        delta.model_fields_set
                     ):
                         _accumulate_streamed_message(
-                            message_overrides.setdefault(choice.index, {}), delta
+                            message_overrides.setdefault(choice.index, {}),
+                            delta.model_dump(
+                                include=_STREAMED_MESSAGE_FIELDS, exclude_none=True
+                            ),
                         )
         if (
             completion is None
