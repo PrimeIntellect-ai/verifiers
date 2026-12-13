@@ -54,7 +54,7 @@ import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.cookiejar import DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
@@ -149,7 +149,7 @@ class _BatchClient:
     settings: tuple | None = None
     client: AsyncOpenAI | None = None
     active: int = 0
-    stack: AsyncExitStack = field(default_factory=AsyncExitStack)
+    stack: AsyncExitStack | None = None
 
     @asynccontextmanager
     async def borrow(
@@ -158,6 +158,9 @@ class _BatchClient:
         self.active += 1
         try:
             if first is not None:
+                # Record ownership before awaiting the client. Cleanup must not
+                # depend on receiving the result of __aenter__.
+                self.stack = AsyncExitStack()
                 self.client = await self.stack.enter_async_context(first)
             assert self.client is not None
             yield self.client
@@ -168,9 +171,10 @@ class _BatchClient:
     async def close_if_idle(self) -> None:
         # A custom grade_batch may have a completion still waiting for a
         # response when the score exits. Let the last such call close it.
-        if self.owner is None and not self.active and self.client is not None:
+        if self.owner is None and not self.active and self.stack is not None:
+            stack, self.stack = self.stack, None
             self.client = None
-            await run_shielded(self.stack.aclose())
+            await run_shielded(stack.aclose())
 
 
 _batch: ContextVar[_BatchClient | None] = ContextVar("judge_batch", default=None)
