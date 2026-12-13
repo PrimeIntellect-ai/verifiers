@@ -635,24 +635,25 @@ class Branch(BaseModel):
         ]
         if not supports:
             return None
-        counts_parts: list[np.ndarray] = []
-        replayed_parts: list[np.ndarray] = []
+        size = sum(len(node.mask) for node in self.nodes)
+        counts = np.zeros(size, dtype=np.int32)
+        replayed = np.zeros(size, dtype=np.bool_)
+        offset = 0
         for node in self.nodes:
-            counts = np.zeros(len(node.mask), dtype=np.int32)
-            replayed = np.zeros(len(node.mask), dtype=np.bool_)
-            if node.sampler_support is not None:
+            if (support := node.sampler_support) is not None:
                 sampled = np.nonzero(node.mask)[0]
-                counts[sampled] = node.sampler_support.counts
-                replayed[sampled] = node.sampler_support.replayed
-            counts_parts.append(counts)
-            replayed_parts.append(replayed)
+                if offset:
+                    sampled += offset
+                counts[sampled] = support.counts
+                replayed[sampled] = support.replayed
+            offset += len(node.mask)
         logprobs = None
         if all(support.logprobs is not None for support in supports):
             logprobs = np.concatenate([support.logprobs for support in supports])
         return SamplerSupport(
             ids=np.concatenate([support.ids for support in supports]),
-            counts=np.concatenate(counts_parts),
-            replayed=np.concatenate(replayed_parts),
+            counts=counts,
+            replayed=replayed,
             logprobs=logprobs,
         )
 
