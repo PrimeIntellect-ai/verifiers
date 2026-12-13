@@ -29,8 +29,8 @@ in which case `JudgeResponse.parsed` is the validated pydantic object.
             )
             return float(result.parsed)
 
-A judge is cheap to construct (the HTTP client is opened per call, inside `complete`, and
-closed when the call returns), so build it where you use it.
+Building a judge opens no connection. Direct calls own their HTTP client. Batches of
+one rubric score can share a client until the last active call finishes.
 
 Passing `trace=` records the call onto it — a request/response record appended to
 `trace.info["judge_calls"]` and
@@ -107,6 +107,20 @@ def judge_question(task: TaskData, question_field: str) -> str:
     return str(question)
 
 
+def judge_answer(task: TaskData, field: str, judge: str) -> Any:
+    """Keep scalar answers intact and render alternatives one per line."""
+    answer = getattr(task, field, None)
+    if answer is None:
+        optional = " or leave it empty" if judge == "rubric" else ""
+        raise ValueError(
+            f"{judge} judge found no {field!r} field on the task; "
+            f"point `answer_field` at the task's reference-answer field{optional}"
+        )
+    if isinstance(answer, (list, tuple)):
+        return "\n".join(map(str, answer))
+    return answer
+
+
 def judge_response(trace: Trace, view: JudgeView) -> str:
     return trace.transcript if view == "full_trace" else trace.last_reply
 
@@ -168,10 +182,12 @@ class Judge(Generic[ParsedT, ConfigT]):
 
     @property
     def reward_name(self) -> str:
+        if key := judge_key(self.config):
+            return key
         fallback = re.sub(
             r"(?<!^)(?=[A-Z])", "_", type(self).__name__.removesuffix("Judge")
         ).lower()
-        return judge_key(self.config) or fallback or "judge"
+        return fallback or "judge"
 
     def build_messages(self, **fields: Any) -> str | Messages:
         template = self.prompt

@@ -6,7 +6,7 @@ import math
 import re
 import tomllib
 from contextlib import nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -14,7 +14,13 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_valid
 
 from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
-from verifiers.v1.judge import Judge, JudgeView, judge_question, judge_response
+from verifiers.v1.judge import (
+    Judge,
+    JudgeView,
+    judge_answer,
+    judge_question,
+    judge_response,
+)
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.utils.aio import run_shielded
@@ -148,12 +154,9 @@ def load_criteria(
         raise ValueError(
             f"`weights` overrides name no criterion in '{path}': {sorted(unknown)}"
         )
-    criteria = [
-        criterion.model_copy(
-            update={"weight": overrides.get(criterion.name, criterion.weight)}
-        )
-        for criterion in criteria
-    ]
+    # These fresh models came from the file, so no other caller holds them.
+    for criterion in criteria:
+        criterion.weight = overrides.get(criterion.name, criterion.weight)
     total = sum(criterion.weight for criterion in criteria)
     if total == float("inf"):
         raise ValueError(f"rubric '{path}' has a non-finite total criterion weight")
@@ -220,7 +223,7 @@ def score_verdicts(
                 f"judge answered criterion {verdict.name!r} more than once"
             )
         answers[verdict.name] = verdict.verdict
-    if sorted(answers) != sorted(by_criterion):
+    if answers.keys() != by_criterion.keys():
         raise ValueError(
             f"judge verdicts name {sorted(answers)}, expected {expected} "
             f"{sorted(by_criterion)}"
@@ -282,19 +285,10 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
     def criteria(self) -> list[Criterion]:
         return load_criteria(self.config.path, self.config.weights)
 
-    async def grade_batch(
-        self, task: TaskData, trace: Trace, batch: list[Criterion]
-    ) -> list[CriterionVerdict]:
+    def _inputs(self, task: TaskData, trace: Trace) -> tuple[str, str, str]:
         reference = ""
         if self.config.answer_field:
-            answer = getattr(task, self.config.answer_field, None)
-            if answer is None:
-                raise ValueError(
-                    f"rubric judge found no {self.config.answer_field!r} field on the task; "
-                    "point `answer_field` at the task's reference-answer field or leave it empty"
-                )
-            if isinstance(answer, (list, tuple)):
-                answer = "\n".join(str(item) for item in answer)
+            answer = judge_answer(task, self.config.answer_field, "rubric")
             # A clearly-announced section (leading blank separates it from the Task block; the
             # template's newline before Response closes it). Absent when `answer_field` is unset.
             # Fence longer than any backtick run in the answer, so a patch/markdown containing ```
@@ -307,9 +301,24 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
                 f"{fence}\n{answer}\n{fence}\n"
             )
 
+        return (
+            judge_question(task, self.config.question_field),
+            judge_response(trace, self.config.view),
+            reference,
+        )
+
+    async def grade_batch(
+        self, task: TaskData, trace: Trace, batch: list[Criterion]
+    ) -> list[CriterionVerdict]:
+        return await self._grade(trace, self._inputs(task, trace), batch)
+
+    async def _grade(
+        self, trace: Trace, inputs: tuple[str, str, str], batch: list[Criterion]
+    ) -> list[CriterionVerdict]:
+        question, response, reference = inputs
         fields = {
-            "question": judge_question(task, self.config.question_field),
-            "response": judge_response(trace, self.config.view),
+            "question": question,
+            "response": response,
             "criteria": "\n".join(c.render() for c in batch),
             "reference": reference,
         }
@@ -341,15 +350,24 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
             if k is None
             else [criteria[i : i + k] for i in range(0, len(criteria), k)]
         )
+        # Render the shared transcript and reference once per score. Overrides
+        # still get the original objects, including any custom view of the trace.
+        grade_batch = self.grade_batch
+        if (
+            len(batches) > 1
+            and getattr(grade_batch, "__func__", None) is _BUILTIN_GRADE_BATCH
+        ):
+            grade = partial(self._grade, trace, self._inputs(task, trace))
+        else:
+            grade = partial(grade_batch, task, trace)
+
         # Fan out one call per batch; if any fails, cancel the siblings so a judge failure
         # doesn't keep billing the remaining batches.
         async with self._share_client() if len(batches) > 1 else nullcontext():
             tasks = []
             try:
                 for batch in batches:
-                    tasks.append(
-                        asyncio.ensure_future(self.grade_batch(task, trace, batch))
-                    )
+                    tasks.append(asyncio.ensure_future(grade(batch)))
                 results = await asyncio.gather(*tasks)
             except BaseException:
                 for t in tasks:
@@ -365,6 +383,8 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
             score_verdicts(verdicts, criteria, "the rubric's"), criteria
         )
 
+
+_BUILTIN_GRADE_BATCH = RubricJudge.grade_batch
 
 __all__ = [
     "Criterion",
