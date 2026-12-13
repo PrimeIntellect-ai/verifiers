@@ -731,9 +731,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             if isinstance(item, dict) and isinstance(item.get("parts"), list):
                 request_filter.content(item, "parts", f"contents[{idx}].parts")
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         allowed_names = {
             decl.get("name")

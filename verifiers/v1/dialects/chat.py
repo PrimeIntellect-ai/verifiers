@@ -96,6 +96,10 @@ class ChatRequestFilter(RequestFilter):
                 return None
             if not isinstance(data, str):
                 return f"{path}.file.file_data"
+            # A media type immediately after data: has no URL authority.
+            # Keep these payloads out of urlsplit's process-wide cache.
+            if self.is_data_url(data) and data[5:6].isalpha():
+                return None
             try:
                 parsed = urlsplit(data)
             except ValueError:
@@ -456,9 +460,7 @@ class ChatDialect(Dialect[ChatCompletion]):
                 ] or ["text"]
 
         raw_tools = mediated.get("tools")
-        tools = request_filter.tools(raw_tools)
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         choice = mediated.get("tool_choice")
         valid_choice = choice is None or (

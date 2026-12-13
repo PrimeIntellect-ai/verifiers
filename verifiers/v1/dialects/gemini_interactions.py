@@ -726,9 +726,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             capabilities.append(blocked)
             mediated["input"] = []
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         gen_config = mediated.get("generation_config")
         if isinstance(gen_config, dict) and "tool_choice" in gen_config:

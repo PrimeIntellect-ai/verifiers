@@ -451,11 +451,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             capabilities.append(blocked)
             mediated["input"] = []
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
-            if not tools:
-                mediated.pop("tool_choice", None)
+        tools = request_filter.filter_tools(mediated)
+        if "tools" in mediated and not tools:
+            mediated.pop("tool_choice", None)
 
         choice = mediated.get("tool_choice")
         valid_choice = choice is None or (
