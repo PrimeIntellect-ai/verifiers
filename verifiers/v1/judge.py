@@ -30,7 +30,7 @@ in which case `JudgeResponse.parsed` is the validated pydantic object.
             return float(result.parsed)
 
 Building a judge opens no connection. Direct calls own their HTTP client. Batches of
-one rubric score can share a client until the last active call finishes.
+one rubric or decision score can share a client until the last active call finishes.
 
 Passing `trace=` records the call onto it — a request/response record appended to
 `trace.info["judge_calls"]` and
@@ -52,9 +52,10 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from http.cookiejar import DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 from openai.types.chat.completion_create_params import (
@@ -63,7 +64,7 @@ from openai.types.chat.completion_create_params import (
 from pydantic import BaseModel
 from typing_extensions import TypeVar
 
-from verifiers.v1.clients.base import build_async_openai
+from verifiers.v1.clients import base as clients
 from verifiers.v1.configs.client import resolve_api_key, resolve_headers
 from verifiers.v1.configs.judge import (
     JudgeConfig,
@@ -148,12 +149,17 @@ class _BatchClient:
     settings: tuple | None = None
     client: AsyncOpenAI | None = None
     active: int = 0
+    stack: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     @asynccontextmanager
-    async def borrow(self) -> AsyncIterator[AsyncOpenAI]:
-        assert self.client is not None
+    async def borrow(
+        self, first: AsyncOpenAI | None = None
+    ) -> AsyncIterator[AsyncOpenAI]:
         self.active += 1
         try:
+            if first is not None:
+                self.client = await self.stack.enter_async_context(first)
+            assert self.client is not None
             yield self.client
         finally:
             self.active -= 1
@@ -163,11 +169,21 @@ class _BatchClient:
         # A custom grade_batch may have a completion still waiting for a
         # response when the score exits. Let the last such call close it.
         if self.owner is None and not self.active and self.client is not None:
-            client, self.client = self.client, None
-            await run_shielded(client.close())
+            self.client = None
+            await run_shielded(self.stack.aclose())
 
 
 _batch: ContextVar[_BatchClient | None] = ContextVar("judge_batch", default=None)
+
+
+def build_async_openai(config: JudgeConfig) -> AsyncOpenAI:
+    batch = _batch.get()
+    if batch is None or batch.owner is None or batch.owner.config is not config:
+        return clients.build_async_openai(config)
+    # Reuse transport connections without accepting cookies for a later call.
+    http = clients.build_async_httpx(config)
+    http.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=()))
+    return clients.openai_from_httpx(config, http)
 
 
 class Judge(Generic[ParsedT, ConfigT]):
@@ -231,7 +247,10 @@ class Judge(Generic[ParsedT, ConfigT]):
             batch.owner = batch.loop = batch.settings = None
             await batch.close_if_idle()
 
-    def _completion_client(self) -> AbstractAsyncContextManager[AsyncOpenAI]:
+    def _completion_client(
+        self, factory: Callable[[JudgeConfig], AsyncOpenAI] | None = None
+    ) -> AbstractAsyncContextManager[AsyncOpenAI]:
+        factory = factory or build_async_openai
         batch = _batch.get()
         # A hook may copy this context to a worker thread. Only the scoring
         # loop can own the shared transport, even on the first request.
@@ -240,7 +259,7 @@ class Judge(Generic[ParsedT, ConfigT]):
             or batch.owner is not self
             or batch.loop is not asyncio.get_running_loop()
         ):
-            return build_async_openai(self.config)
+            return factory(self.config)
         # Check resolved credentials too. A hook may change the endpoint or
         # environment between batches even when the config object is the same.
         settings = (
@@ -249,11 +268,13 @@ class Judge(Generic[ParsedT, ConfigT]):
             resolve_headers(self.config),
             self.config.timeout.model_dump(),
         )
-        if batch.client is None:
-            batch.client = build_async_openai(self.config)
+        if batch.settings is None:
+            first = factory(self.config)
             batch.settings = settings
-        if batch.settings != settings:
-            return build_async_openai(self.config)
+            return batch.borrow(first)
+        # A second caller can arrive before the first client finishes opening.
+        if batch.client is None or batch.settings != settings:
+            return factory(self.config)
         return batch.borrow()
 
     async def complete(
