@@ -912,7 +912,6 @@ class Agent:
                     )
                     run = await self._run_once(
                         task,
-                        runtime,
                         params,
                         on_trace,
                         collect_artifacts,
@@ -1062,7 +1061,6 @@ class Agent:
     async def _run_once(
         self,
         task: Task,
-        runtime: Runtime | None,
         params: dict[str, Any],
         on_trace: Callable[[Trace], None] | None,
         collect_artifacts: bool,
@@ -1141,13 +1139,11 @@ class Agent:
                         handle._active = None
                 if run.ok:
                     run.trace.stop("agent_completed")
-            trace = await run.close()
+            await run.close()
         except BaseException:
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise
-        if trace.agent.runtime is not None:
-            trace.agent.runtime.borrowed = runtime is not None
         return run
 
     @asynccontextmanager
@@ -1209,9 +1205,7 @@ class Agent:
             async with self._gate or nullcontext():
                 opened = await run.open()
                 if not opened and (failure := run.failure) is not None:
-                    trace = await run.close()
-                    if trace.agent.runtime is not None:
-                        trace.agent.runtime.borrowed = runtime is not None
+                    await run.close()
                     raise failure
             try:
                 yield interaction
@@ -1220,12 +1214,11 @@ class Agent:
                 raise
             except BaseException:
                 await interaction._cancel_deliveries()
-                await run.abort()
+                await run_shielded(run.abort())
                 raise
             finally:
-                trace = run.trace if run.closed else await interaction.close()
-                if trace.agent.runtime is not None:
-                    trace.agent.runtime.borrowed = runtime is not None
+                if not run.closed:
+                    await interaction.close()
 
     def _rollout_params(
         self,
@@ -1334,9 +1327,8 @@ class _EpisodeAgent(Agent):
 
         def watch(trace: Trace) -> None:
             nonlocal last
-            if trace.agent is not None:
-                trace.agent.name = self._name
-                trace.agent.trainable = self.trainable
+            trace.agent.name = self._name
+            trace.agent.trainable = self.trainable
             # A per-agent retry replaces the trace under the same id: the abandoned
             # attempt must leave live views (only the final one joins the episode).
             if last is not None and self._on_discard is not None:
