@@ -500,6 +500,26 @@ def _concat(parts: list[list | np.ndarray], dtype: type[np.generic]) -> np.ndarr
     return np.concatenate([np.asarray(part, dtype=dtype) for part in parts])
 
 
+def _sampled_positions(
+    mask: np.ndarray, offset: int, limit: int | None = None
+) -> tuple[slice | np.ndarray, int]:
+    """Branch positions for the node's sampled tokens, capped by the available values."""
+    # A completion usually follows the prompt scaffold as one contiguous run.
+    # Copy it as a slice without allocating an integer index per token.
+    if isinstance(mask, np.ndarray) and mask.ndim == 1 and mask.size and mask[-1]:
+        count = int(np.count_nonzero(mask))
+        start = len(mask) - count
+        if not np.count_nonzero(mask[:start]):
+            if limit is not None:
+                count = min(count, limit)
+            return slice(offset + start, offset + start + count), count
+
+    positions = np.nonzero(mask)[0] if limit is None else np.flatnonzero(mask)[:limit]
+    if offset:
+        positions += offset
+    return positions, len(positions)
+
+
 class Branch(BaseModel):
     """A root-to-leaf message-graph path; each branch becomes one training sample."""
 
@@ -541,9 +561,8 @@ class Branch(BaseModel):
         for node in self.nodes:
             node_values = values(node)
             if node_values is not None and len(node_values):
-                positions = np.flatnonzero(node.mask)
-                k = min(len(positions), len(node_values))
-                out[offset + positions[:k]] = node_values[:k]
+                positions, k = _sampled_positions(node.mask, offset, len(node_values))
+                out[positions] = node_values[:k]
             offset += len(node.mask)
         return out
 
@@ -641,9 +660,7 @@ class Branch(BaseModel):
         offset = 0
         for node in self.nodes:
             if (support := node.sampler_support) is not None:
-                sampled = np.nonzero(node.mask)[0]
-                if offset:
-                    sampled += offset
+                sampled, _ = _sampled_positions(node.mask, offset)
                 counts[sampled] = support.counts
                 replayed[sampled] = support.replayed
             offset += len(node.mask)
