@@ -1847,12 +1847,13 @@ class Rollout:
         try:
             if trace.timing.agent.start and not trace.timing.agent.end:
                 trace.timing.agent.end = time.time()
-                logger.debug(
-                    "Stopped agent in %s turns=%d stop=%s",
-                    format_time(trace.timing.agent.duration),
-                    trace.num_turns,
-                    trace.stop_condition,
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Stopped agent in %s turns=%d stop=%s",
+                        format_time(trace.timing.agent.duration),
+                        trace.num_turns,
+                        trace.stop_condition,
+                    )
             if not self._agent_finished():
                 await self._close_harness()
             self._session.flush_rewrites()
@@ -2093,6 +2094,10 @@ class Rollout:
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             teardown = time.perf_counter() - started
+
+        # Counting branches and tokens for the summary walks the message graph.
+        if not logger.isEnabledFor(logging.INFO if trace.ok else logging.WARNING):
+            return trace
         timing = trace.timing
         spans = (
             ("boot", timing.boot),

@@ -65,7 +65,11 @@ def short_id(id: str) -> str:
 
 def clip(message: str, limit: int = 200) -> str:
     """The first line of an error message, short enough for a log line."""
-    line = message.strip().splitlines()[0] if message.strip() else ""
+    text = message.strip()
+    if limit >= 3:
+        # One extra character distinguishes a full line from a truncated one.
+        text = text[: limit + 1]
+    line = text.splitlines()[0] if text else ""
     return line if len(line) <= limit else f"{line[: limit - 3]}..."
 
 
