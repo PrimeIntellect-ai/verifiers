@@ -354,6 +354,17 @@ class ACPHarnessSession(HarnessSession):
             return None
         return {**state, **self._prompt, "runner": list(self._detached)}
 
+    def idle_memory_state(self) -> dict[str, Any] | None:
+        if self._detached is None or self._prompt is not None:
+            return None
+        return {"runner": list(self._detached)}
+
+    def reattach(self, state: dict[str, Any]) -> None:
+        if "job" in state:
+            super().reattach(state)
+        elif "runner" in state:
+            self._detached = list(state["runner"])
+
     async def _continue(self, state: dict[str, Any]) -> ProgramResult:
         # The restored box runs the runner and the request's job; only their result
         # is still to collect.
