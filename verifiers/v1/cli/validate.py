@@ -102,21 +102,40 @@ class _ResumePolicyError(ValueError):
     """The saved checks belong to an incompatible or unknown policy."""
 
 
-def _validation_key(task: Task, config: ValidateConfig, mode: str) -> str:
-    """Identify the policy separately from task.hash, which covers only wire data."""
-    return task_key(
-        {
-            "version": 1,
-            "mode": mode,
-            "taskset": config.taskset.id,
+def _validation_keys(
+    tasks: Sequence[Task], config: ValidateConfig, mode: str
+) -> list[str]:
+    """Digest the scoring policy separately from each task's wire data."""
+    from pydantic_core import to_json
+
+    if not tasks:
+        return []
+    shared = {
+        "version": 1,
+        "mode": mode,
+        "taskset": config.taskset.id,
+        "runtime": config.runtime.model_dump(mode="json"),
+        "deployment": config.deployment.model_dump(mode="json"),
+        "solved": SOLVED,
+    }
+    keys = []
+    previous = None
+    for task in tasks:
+        policy = {
             "task": f"{type(task).__module__}.{type(task).__qualname__}",
-            "config": task.config.model_dump(mode="json"),
             "scoring": task.scoring.model_dump(mode="json"),
-            "runtime": config.runtime.model_dump(mode="json"),
-            "deployment": config.deployment.model_dump(mode="json"),
-            "solved": SOLVED,
+            "config": task.config.model_dump(mode="json"),
         }
-    )
+        # Adjacent tasks often share one policy. Compare JSON because Python
+        # treats True, 1 and 1.0 as equal but their saved digests differ.
+        if policy == previous and to_json(policy, inf_nan_mode="constants") == to_json(
+            previous, inf_nan_mode="constants"
+        ):
+            keys.append(keys[-1])
+        else:
+            keys.append(task_key({**shared, **policy}))
+            previous = policy
+    return keys
 
 
 def _is_final(row: ResultRow, mode: str) -> bool:
@@ -486,7 +505,7 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     checks = "gold+noop" if mode == "all" else mode
     out = output_path(config)
     selected_keys = [task.hash for task in tasks]
-    policies = [_validation_key(task, config, mode) for task in tasks]
+    policies = _validation_keys(tasks, config, mode)
     if config.resume:
         rows = load_results(out, selected_keys, mode, policies=policies)
     else:
