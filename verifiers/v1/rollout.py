@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -69,6 +69,23 @@ from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
+
+
+@contextlib.contextmanager
+def _teardown(action: str, *, quiet: bool = False) -> Iterator[None]:
+    """Report cleanup failures without discarding the rollout or swallowing cancellation."""
+    try:
+        yield
+    except Exception as error:
+        if not quiet:
+            logger.warning(
+                "Failed to %s - %s: %s",
+                action,
+                type(error).__name__,
+                error,
+                exc_info=logger.isEnabledFor(logging.DEBUG),
+                stacklevel=3,
+            )
 
 
 def _group(name: str, fields: list[tuple[str, object]]) -> str:
@@ -354,6 +371,7 @@ class Rollout:
         self._deployment_started = False
         self._closed = False
         self._closing = asyncio.Event()
+        self._harness_closed = False
         self._harness_cleaned = False
         self._endpoint: str | None = None
         self._relay: Relay | None = None
@@ -1668,8 +1686,10 @@ class Rollout:
         can restore them (its teardown would fail them), or, with nothing to retry,
         stop waiting and leave them to be freed."""
         # A snapshot still being taken would start its upload after this returned.
-        await asyncio.gather(*self._captures, return_exceptions=True)
-        tasks = list(self._durable.values())
+        if self._captures:
+            await asyncio.gather(*self._captures, return_exceptions=True)
+        if not self._durable:
+            return
         if not wait:
             # An owner waits for its snapshots whatever becomes of this run (`save`).
             pinned = {c.id for c in self.trace.checkpoints if c.pinned}
@@ -1678,7 +1698,7 @@ class Rollout:
                     task.cancel()
         # Shielded: a cancelled close must not cancel the uploads an owner waits for.
         await asyncio.gather(
-            *(asyncio.shield(t) for t in tasks), return_exceptions=True
+            *(asyncio.shield(t) for t in self._durable.values()), return_exceptions=True
         )
         # A task cancelled before it first ran never reached its own cleanup.
         for checkpoint_id, task in list(self._durable.items()):
@@ -1688,16 +1708,20 @@ class Rollout:
     async def _cleanup_harness(self, runtime: Runtime) -> None:
         if self._harness_cleaned:
             return
-        try:
+        with _teardown("clean up harness"):
             await self.harness.cleanup(self.trace, runtime)
-        except Exception as e:
-            logger.warning(
-                "Failed to clean up harness - %s: %s",
-                type(e).__name__,
-                e,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
         self._harness_cleaned = True
+
+    async def _stop_runtime(self, runtime: Runtime | None) -> None:
+        if self.deployment is not None:
+            await self.deployment.close()
+        elif (
+            self._borrowed_runtime is None
+            and runtime is not None
+            and not runtime.backend.stopped
+        ):
+            # Setup can fail before a deployment takes ownership.
+            await runtime.backend.stop()
 
     async def abort(self) -> None:
         """Free everything this run holds — the entered servers and an owned
@@ -1708,24 +1732,12 @@ class Rollout:
         self._closing.set()
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
-        if self._harness_session is not None:
-            with contextlib.suppress(Exception):
-                await self._harness_session.close()
-        with contextlib.suppress(Exception):
-            await self._stack.aclose()
+        await self._close_harness(quiet=True)
         if self.runtime is not None:
             with contextlib.suppress(Exception):
                 await self._cleanup_harness(self.runtime)
-        if self.deployment is not None:
-            with contextlib.suppress(Exception):
-                await self.deployment.close()
-        elif (
-            self._borrowed_runtime is None
-            and self.runtime is not None
-            and not self.runtime.backend.stopped
-        ):
-            with contextlib.suppress(Exception):
-                await self.runtime.backend.stop()
+        with contextlib.suppress(Exception):
+            await self._stop_runtime(self.runtime)
         if self.runtime is not None:
             # Strays were never restorable, so nobody else knows of them.
             with contextlib.suppress(Exception):
@@ -1762,31 +1774,22 @@ class Rollout:
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
 
-    async def _close_harness(self) -> None:
-        """Close the harness session, then the tool servers and interception. Idempotent.
+    async def _close_harness(self, *, quiet: bool = False) -> None:
+        """Stop the session before the tool servers and interception.
 
-        Generation has already completed, so a teardown failure is logged rather than
-        raised: it must not discard an otherwise scoreable (or already scored)
-        trajectory."""
-        if self._harness_session is not None:
-            try:
+        A failed or interrupted close can be retried during final cleanup.
+        Keep the session reference for any capture still settling.
+        """
+        if self._harness_closed:
+            return
+        session_closed = False
+        with _teardown("close harness session", quiet=quiet):
+            if self._harness_session is not None:
                 await self._harness_session.close()
-            except Exception as e:
-                logger.warning(
-                    "Failed to close harness session - %s: %s",
-                    type(e).__name__,
-                    e,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-        try:
+            session_closed = True
+        with _teardown("stop tool servers or interception", quiet=quiet):
             await self._stack.aclose()
-        except Exception as e:
-            logger.warning(
-                "Failed to stop tool servers or interception - %s: %s",
-                type(e).__name__,
-                e,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
+            self._harness_closed = session_closed
 
     def _agent_finished(self) -> bool:
         """Whether the agent ended its last segment on its own, or waits between the
@@ -2044,11 +2047,7 @@ class Rollout:
         except Exception as e:  # noqa: BLE001 - finalize boundary records every rollout failure
             self.fail(e, stage="scoring" if trace.timing.scoring.start else "finalize")
         finally:
-            if self._harness_session is not None:
-                with contextlib.suppress(Exception):
-                    await self._harness_session.close()
-            with contextlib.suppress(Exception):
-                await self._stack.aclose()
+            await self._close_harness(quiet=True)
             trace.is_completed = True
             trace.ok = not self._failed
             now = time.time()
@@ -2072,27 +2071,12 @@ class Rollout:
             # not a live runtime. A borrowed runtime is its creator's to tear down,
             # not this rollout's.
             started = time.perf_counter()
-            try:
-                if self.deployment is not None:
-                    await self.deployment.close()
-                elif (
-                    self._borrowed_runtime is None
-                    and runtime is not None
-                    and not runtime.backend.stopped
-                ):
-                    # Setup can fail before a deployment takes ownership.
-                    await runtime.backend.stop()
+            with _teardown("tear down runtime"):
+                await self._stop_runtime(runtime)
                 if runtime is not None and runtime.backend.stray_snapshots:
                     await runtime.backend.discard_snapshots(
                         runtime.backend.stray_snapshots
                     )
-            except Exception as e:
-                logger.warning(
-                    "Failed to tear down runtime - %s: %s",
-                    type(e).__name__,
-                    e,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
             teardown = time.perf_counter() - started
 
         # Counting branches and tokens for the summary walks the message graph.
