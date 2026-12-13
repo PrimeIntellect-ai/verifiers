@@ -27,7 +27,7 @@ import time
 import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
-from itertools import chain
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -322,7 +322,10 @@ def message_hash(message: Message) -> str:
     kept = _HASHES.get(id(message))
     if kept is not None and kept[0]() is message:
         return kept[1]
-    digest = _message_hash(message)
+    return _remember_hash(message, _message_hash(message))
+
+
+def _remember_hash(message: Message, digest: str) -> str:
     key = id(message)
 
     def forget(ref: weakref.ref) -> None:
@@ -704,23 +707,35 @@ def prepare_turn(
     parent: int | None = None
     path_len = 0
     prefix_node_ids: list[int] = []
+    images = None
     for msg in prompt:
         existing = None
         if (
             isinstance(msg.content, list)
-            and len(idx) <= 10
-            and any(part.type == "image_url" for part in msg.content)
+            and id(msg) not in _HASHES
+            # A direct hash is cheaper than several comparisons for a short URL.
+            and any(
+                part.type == "image_url" and len(part.image_url.url) >= 16_384
+                for part in msg.content
+            )
         ):
-            children = [
-                _latest(variants)
-                for (node_parent, node_tools_hash, _), variants in idx.items()
-                if node_parent == parent
-                and (parent is not None or node_tools_hash == tools_hash)
-            ]
-            # Repeated image URLs are cheaper to compare than to encode and hash again.
-            # Only scan short, unambiguous parents; all other cases use the stable index.
-            if len(children) == 1 and trace.nodes[children[0]].message == msg:
-                existing = children[0]
+            if images is None:
+                # Children follow their parents. Share a single scan, bounded by
+                # prompt length so a short miss never walks the entire trace.
+                images = islice(idx.items(), max(10, 2 * len(prompt)))
+            for (owner, catalog, _), variants in images:
+                if owner != parent or (parent is None and catalog != tools_hash):
+                    continue
+                child = _latest(variants)
+                stored = trace.nodes[child].message
+                if stored == msg:
+                    # Reuse only a raw message hash. The index key may
+                    # include provider-specific changes made during replay.
+                    cached = _HASHES.get(id(stored))
+                    if cached is not None and cached[0]() is stored:
+                        _remember_hash(msg, cached[1])
+                    existing = child
+                    break
         if existing is None:
             message_key = replay_message_hash(trace, msg, dialect)
             variants = idx.get(
