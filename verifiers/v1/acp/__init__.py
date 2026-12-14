@@ -22,6 +22,7 @@ from verifiers.v1.runtimes.runtime import (
     post_control,
     python_program,
     run_control,
+    stage_program,
     start_control,
 )
 from verifiers.v1.semantic import (
@@ -129,11 +130,30 @@ class ACPHarnessSession(HarnessSession):
 
     async def _start(self) -> None:
         assert self.config is not None
-        runner = f"{self._dir}/runner.pyz"
-        await self.env.harness.write(runner, ACP_PROGRAM)
+        mcp = self.env.mcp if self.config.mcp is None else self.config.mcp
+        settings = {
+            "command": self.config.command,
+            "cwd": self.env.workspace.info.workdir,
+            "ready_file": self.config.ready_file,
+            "mcp": self.harness.config.mcp_servers(mcp),
+            "system_prompt": self.config.system_prompt or "",
+            "session_meta": self.config.session_meta or {},
+            "client_capabilities": self.config.client_capabilities or {},
+            "required_agent_metadata": self.config.required_agent_metadata,
+            "session_title": self.config.session_title,
+            "tool_interception": {
+                "url": self.env.base_url,
+                "secret": self.env.secret,
+            }
+            if self.harness.SUPPORTS_TOOL_INTERCEPTION
+            else None,
+        }
+        runner = await stage_program(
+            self.env.harness, ACP_PROGRAM, settings, prefix=f"{self._dir}/runner"
+        )
         await start_control(
             self.env.harness,
-            ["python3", "-I", runner, self._socket],
+            [*runner, self._socket],
             self.config.env,
             log=f"{self._dir}/runner.log",
             ready=self._socket,
@@ -215,27 +235,7 @@ class ACPHarnessSession(HarnessSession):
                 for message in prompt
             ]
         )
-        if self._running:
-            return {"user_contents": user_contents}
-        mcp = self.env.mcp if self.config.mcp is None else self.config.mcp
-        return {
-            "command": self.config.command,
-            "cwd": self.env.workspace.info.workdir,
-            "ready_file": self.config.ready_file,
-            "user_contents": user_contents,
-            "mcp": self.harness.config.mcp_servers(mcp),
-            "system_prompt": self.config.system_prompt or "",
-            "session_meta": self.config.session_meta or {},
-            "client_capabilities": self.config.client_capabilities or {},
-            "required_agent_metadata": self.config.required_agent_metadata,
-            "session_title": self.config.session_title,
-            "tool_interception": {
-                "url": self.env.base_url,
-                "secret": self.env.secret,
-            }
-            if self.harness.SUPPORTS_TOOL_INTERCEPTION
-            else None,
-        }
+        return {"user_contents": user_contents}
 
     async def _run(
         self, messages: Messages | None, attached: dict[str, Any] | None
@@ -252,7 +252,7 @@ class ACPHarnessSession(HarnessSession):
                     self._calls_before = attached["calls_before"]
                     result = await super()._run(messages, attached)
                 else:
-                    config = self._prompt(messages)
+                    prompt = self._prompt(messages)
                     if not self._running:
                         await self._start()
                     self._calls_before = len(self.env.trace.calls)
@@ -260,7 +260,7 @@ class ACPHarnessSession(HarnessSession):
                         self.env.harness,
                         self._socket,
                         "/prompt",
-                        config,
+                        prompt,
                         program=self.env.program,
                         reply=reply,
                     )

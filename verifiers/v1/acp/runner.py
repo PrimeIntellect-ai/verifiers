@@ -207,14 +207,12 @@ class ACPSession(Client):
             ]
         return []
 
-    async def run(self, config: dict) -> ACPTurn:
+    async def run(self, config: dict, user_contents: list) -> ACPTurn:
         self.turn = ACPTurn(reply="")
         self.message_id = None
         self.tool_inputs.clear()
         blocks = await self.start(config) if self.session_id is None else []
-        blocks.extend(
-            user_content_blocks(config["user_contents"], self.supports_images)
-        )
+        blocks.extend(user_content_blocks(user_contents, self.supports_images))
         if not blocks:
             raise ValueError("ACP prompt has no content")
         try:
@@ -313,7 +311,7 @@ def _safe_volume_paths(paths: dict[str, str]) -> bool:
     return True
 
 
-def serve(socket: str) -> None:
+def serve(socket: str, config: dict) -> None:
     """One detached session per harness, including during memory snapshots."""
     session = ACPSession()
 
@@ -322,7 +320,8 @@ def serve(socket: str) -> None:
         body = await request.json()
         try:
             if operation == "prompt":
-                result = (await session.run(body)).model_dump(mode="json")
+                turn = await session.run(config, body["user_contents"])
+                result = turn.model_dump(mode="json")
             elif operation == "check_paths":
                 result = await asyncio.to_thread(_safe_volume_paths, body["paths"])
             elif operation == "steer":
@@ -357,4 +356,8 @@ def serve(socket: str) -> None:
 
 
 if __name__ == "__main__":
-    serve(sys.argv[1])
+    # Only startup selects the command, gate marker, and credentials.
+    with open(sys.argv[1]) as source:
+        os.unlink(source.name)
+        settings = json.load(source)
+    serve(sys.argv[2], settings)

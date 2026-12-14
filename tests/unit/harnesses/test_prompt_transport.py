@@ -90,9 +90,11 @@ async def test_prompt_text_stays_off_argv(name):
     protocol = ""
     if isinstance(harness, ACPHarness):
         assert isinstance(session, ACPHarnessSession)
-        config = session.config
-        argvs = [*runtime.argvs, config.command]
-        protocol = f"{config.prompt} {config.system_prompt} {config.session_meta}"
+        prompt = session._prompt(None)
+        assert set(prompt) == {"user_contents"}
+        protocol = str(prompt["user_contents"])
+        await session._start()
+        argvs = [*runtime.argvs, session.config.command]
     else:
         await session.turn()
         argvs = runtime.argvs

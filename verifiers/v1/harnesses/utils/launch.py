@@ -1,7 +1,5 @@
 import asyncio
 import json
-import sys
-import uuid
 from abc import abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
@@ -27,9 +25,9 @@ from verifiers.v1.harnesses.utils.remote_shell import (
     WorkspaceShellTools,
     shell_tool_names,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime, session_client
+from verifiers.v1.runtimes import ProgramResult, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
-from verifiers.v1.runtimes.runtime import python_program
+from verifiers.v1.runtimes.runtime import python_program, stage_program
 from verifiers.v1.types import Messages
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -52,28 +50,13 @@ class CompactionConfig(BaseConfig):
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
-async def _stage_program(
-    runtime: Runtime, program: bytes, request: dict, *, python: str | None = None
-) -> list[str]:
-    """The prepared interpreter gets a private request file, keeping prompts and keys off argv."""
-    if python is None:
-        python = sys.executable if runtime.type == "subprocess" else "python3"
-    prefix = runtime.temp_path(f"vf-{uuid.uuid4().hex}")
-    script, config = f"{prefix}.pyz", f"{prefix}.json"
-    await asyncio.gather(
-        runtime.write(script, program),
-        runtime.write(config, json.dumps(request).encode()),
-    )
-    return [python, "-I", "-u", script, config]
-
-
 async def stage_tool_program(
     env: ExecutionEnv, target: str, *, python: str | None = None, **options
 ) -> list[str]:
     """Package a Python agent or hook with the same fail-closed workspace gate."""
     name = target.replace("-", "_")
     main = Path(__file__).parents[1] / name / "program.py"
-    return await _stage_program(
+    return await stage_program(
         env.harness,
         python_program(main, gate_client),
         {
@@ -114,7 +97,7 @@ async def worker_command(
     module_dir: str | None = None,
 ) -> list[str]:
     """Connect the agent's stdio to a registered worker in the workspace."""
-    return await _stage_program(
+    return await stage_program(
         env.harness,
         python_program(execution_bridge, session_client),
         {
@@ -212,5 +195,5 @@ async def run_python_program(
     env: ExecutionEnv, process_env: dict[str, str], program: bytes, request: dict
 ) -> ProgramResult:
     """Pass a program its private JSON request file as the only argument."""
-    command = await _stage_program(env.harness, program, request)
+    command = await stage_program(env.harness, program, request)
     return await env.harness.run(command, process_env, program=env.program)

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import io
 import json
+import sys
 import uuid
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -45,6 +47,26 @@ def python_program(main: Path | ModuleType, *modules: ModuleType) -> bytes:
         for package in packages:
             app.writestr(f"{package}/__init__.py", b"")
     return data.getvalue()
+
+
+async def stage_program(
+    runtime: Runtime,
+    program: bytes,
+    request: dict,
+    *,
+    prefix: str | None = None,
+    python: str | None = None,
+) -> list[str]:
+    """The prepared interpreter gets a private request file, keeping prompts and keys off argv."""
+    if python is None:
+        python = sys.executable if runtime.type == "subprocess" else "python3"
+    prefix = prefix or runtime.temp_path(f"vf-{uuid.uuid4().hex}")
+    script, config = f"{prefix}.pyz", f"{prefix}.json"
+    await asyncio.gather(
+        runtime.write(script, program),
+        runtime.write(config, json.dumps(request).encode()),
+    )
+    return [python, "-I", "-u", script, config]
 
 
 async def run_control(runtime: Runtime, argv: list[str]) -> ProgramResult:
