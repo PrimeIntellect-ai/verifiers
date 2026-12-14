@@ -18,6 +18,8 @@ compaction = { summarize_at_tokens = 100000 }
 
 Prime is the default. Each rollout gets a **harness sandbox** for the agent and its credentials and a **workspace sandbox** for the task, shell commands, and grading. The pair shares a private LAN. The harness session server talks directly to the workspace’s `sandboxd` on port `49983`. File tools see the workspace working directory through FUSE. On Docker, the same two roles run in separate containers and share a named volume at that directory.
 
+Use Prime for untrusted tasks. Third-party native file tools on Docker require `trust_workspace_files = true` under `[env.agent.runtime]`. A workspace process can change a symlink after a path check and before an external tool opens it. Bash’s built-in editor checks the opened descriptor and needs no opt-in.
+
 When using native file tools, choose an absolute working directory such as `/app` or `/workspace`. The shared mount must leave system directories, `/root` and its hidden configuration directories, and the staging areas under `/tmp` and `/var/tmp` private. The task’s `agent_user` applies to commands and file access in the workspace. FUSE issues requests as that user. Docker runs the harness process with the corresponding numeric UID and GID when sharing the volume.
 
 | Harness | Workspace access |

@@ -164,6 +164,8 @@ class SubprocessConfig(BaseConfig):
 
 class DockerConfig(NetworkPolicyConfig):
     type: Literal["docker"] = "docker"
+    trust_workspace_files: bool = False
+    """Let third-party file tools open a shared volume. Only enable for trusted tasks."""
     image: str = "python:3.11-slim"
     workdir: str | None = None
     """Working directory override; None uses the task's workdir, the image's WORKDIR, or /app."""

@@ -47,4 +47,8 @@ def test_skills_need_a_harness_that_discovers_them(tmp_path) -> None:
     (tmp_path / "SKILL.md").write_text("# a skill\n")
     with pytest.raises(ValueError, match="no native skill support"):
         validate_pairing(harness("bash", skills=[tmp_path]), vf.Task, DockerConfig())
-    validate_pairing(harness("claude-code", skills=[tmp_path]), vf.Task, DockerConfig())
+    claude = harness("claude-code", skills=[tmp_path])
+    validate_pairing(claude, vf.Task, vf.PrimeConfig())
+    with pytest.raises(ValueError, match="trust_workspace_files"):
+        validate_pairing(claude, vf.Task, DockerConfig())
+    validate_pairing(claude, vf.Task, DockerConfig(trust_workspace_files=True))
