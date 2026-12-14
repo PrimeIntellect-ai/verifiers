@@ -275,6 +275,9 @@ class HarnessSessionHandle:
         self._connected.set()
 
     async def finalize(self) -> dict[str, Any]:
+        # Setup can fail before the VM has a control socket.
+        if not self._connected.is_set() or self._closed:
+            return {}
         return await self._call("/finalize", {})
 
     async def wait_connected(self) -> None:

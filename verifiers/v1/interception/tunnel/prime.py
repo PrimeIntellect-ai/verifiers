@@ -69,13 +69,17 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
         `TunnelError`. While held, frpc is restarted if requests stop reaching `port`, which
         must answer `HEALTH_PATH`. The tunnel is torn down on exit."""
         from prime_tunnel import Tunnel as TunnelClient
+        from prime_tunnel import TunnelAuthError
 
         from verifiers.v1.errors import TunnelError
         from verifiers.v1.utils.retries import retrying
 
         label = f"host tunnel (port {port})"
         try:
-            async for attempt in retrying(retries=3, label=label):
+            # Other hosts share the token. Back off through one full rate window.
+            async for attempt in retrying(
+                retries=7, give_up=TunnelAuthError, label=label
+            ):
                 with attempt:
                     client = TunnelClient(local_port=port)
                     async with tunnel_limiter():

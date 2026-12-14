@@ -1069,6 +1069,7 @@ async def test_harness_session_handle_failure_detects_dead_daemon(
     local_runtime,
 ) -> None:
     dead = HarnessSessionHandle(local_runtime)
+    assert await dead.finalize() == {}
     assert await dead.failure() is None
     dead._connected.set()
     Path(dead.dir).mkdir()

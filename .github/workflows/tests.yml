@@ -92,7 +92,8 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 16
+      # Each job starts several harness pairs against the same tunnel quota.
+      max-parallel: 8
       matrix:
         include:
           # The checkpoint tests mostly wait on the provider: more workers per job.
