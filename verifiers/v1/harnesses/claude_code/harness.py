@@ -37,13 +37,16 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
         permissions = {"defaultMode": "default", "ask": ["*"]}
         await env.harness.write(
             f"{config_dir}/settings.json",
-            json.dumps({"permissions": permissions}).encode(),
+            json.dumps({"permissions": permissions, "disableAllHooks": True}).encode(),
         )
         await self.install_skills(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         session_meta = {
             "claudeCode": {
                 "options": {
+                    # Only the private CLAUDE_CONFIG_DIR is trusted. The mounted
+                    # workspace can contain project and local startup settings.
+                    "settingSources": ["user"],
                     "strictMcpConfig": True,
                     # Monitor and Workflow can start code outside the Bash gate.
                     "disallowedTools": [

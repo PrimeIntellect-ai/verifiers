@@ -44,19 +44,9 @@ gate = ToolGate()
 
 
 def execute(self, action, cwd="", *, timeout=None):
-    payload = {"command": action.get("command", "")}
-    resolved_cwd = cwd or getattr(self.config, "cwd", "")
-    if resolved_cwd:
-        payload["cwd"] = str(resolved_cwd)
-    env = getattr(self.config, "env", None)
-    if isinstance(env, dict) and env:
-        payload["env"] = {str(k): str(v) for k, v in env.items()}
-    resolved_timeout = (
-        timeout if timeout is not None else getattr(self.config, "timeout", None)
-    )
-    if resolved_timeout:
-        payload["timeout"] = float(resolved_timeout)
-    content = gate("bash", payload, action.get("tool_call_id"))["message"]["content"]
+    content = gate(
+        "bash", {"command": action.get("command", "")}, action.get("tool_call_id")
+    )["message"]["content"]
     try:
         output = json.loads(content)
     except (TypeError, ValueError):

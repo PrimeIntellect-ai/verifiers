@@ -72,9 +72,9 @@ class ChatStream:
         slot["type"] = kind
         native = slot.setdefault(kind, {"name": ""})
         delta = tool.get(kind) or {}
-        for key in ("name", "namespace"):
-            if delta.get(key):
-                native[key] = delta[key]
+        native["name"] += delta.get("name") or ""
+        if delta.get("namespace"):
+            native["namespace"] = delta["namespace"]
         field = "input" if kind == "custom" else "arguments"
         self.tool_inputs.setdefault(index, []).append(delta.get(field) or "")
 

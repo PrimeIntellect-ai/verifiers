@@ -218,9 +218,9 @@ class ACPHarnessSession(HarnessSession):
         return result
 
     def _prompt(self, messages: Messages | None) -> dict:
-        if self.config is None:
-            raise HarnessError("restored ACP session cannot start a fresh turn")
-        prompt = self.config.prompt if messages is None else messages
+        prompt = messages
+        if prompt is None and self.config is not None:
+            prompt = self.config.prompt
         if prompt is None:
             raise ValueError("ACP requires a prompt")
         if not isinstance(prompt, str) and (

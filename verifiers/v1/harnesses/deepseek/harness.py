@@ -38,6 +38,15 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
         patches: list[dict] = [
             {"id": "sdk-app-startup", "disabled": True},
             {"id": "sdk-jsonrpc-server", "disabled": True},
+            # One working directory for the FUSE mount and shell. Do not
+            # advertise session state that workspace commands cannot preserve.
+            {"id": "tool-working-directory", "disabled": True},
+            {
+                "id": "persistent-bash",
+                "config": {
+                    "description": "Run a fresh Bash command in the workspace. Use cd and export in the same command. Shell state does not persist."
+                },
+            },
             # Provider metadata is captured by verifiers, not uploaded by DSH.
             {"id": "session-log-deepseek", "disabled": True},
             {"id": "plugin-package-inventory-deepseek", "disabled": True},

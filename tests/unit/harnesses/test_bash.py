@@ -44,21 +44,21 @@ async def test_failed_cwd_stops_the_whole_script(workspace):
     assert not (workspace.backend.workdir / "output").exists()
 
 
-async def test_working_directory_recovers_after_a_job_moves_it():
+async def test_workspace_shell_contracts():
     async with provision_runtime(SubprocessConfig()) as rt:
-        tools = WorkspaceShellTools(rt, "deepseek")
-        root = rt.backend.workdir
-        (root / "job").mkdir()
 
-        async def cd(path):
-            call = vf.ToolCall(
-                id="cd", name="working_directory", arguments=json.dumps({"cd": path})
+        async def run(harness, command):
+            return await WorkspaceShellTools(rt, harness)(
+                vf.ToolCall(
+                    id="tool", name="bash", arguments=json.dumps({"command": command})
+                )
             )
-            return (await tools(call)).content
 
-        assert await cd("job") == str(root / "job")
-        (root / "job").rename(root / "renamed")
-        assert await cd(str(root)) == str(root)
+        assert (
+            "working_directory" not in WorkspaceShellTools(rt, "deepseek").native_tools
+        )
+        reply = await run("mini_swe_agent", 'echo "$PAGER:$MANPAGER:$PIP_PROGRESS_BAR"')
+        assert json.loads(reply.content)["output"].strip() == "cat:cat:off"
 
 
 async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspace):

@@ -58,7 +58,7 @@ def _with_cwd(command: str, cwd: str | None) -> str:
     return f"cd -- {shlex.quote(cwd)} || exit 1\n{command}" if cwd else command
 
 
-async def _shell_output(stream: AsyncIterator[bytes]) -> bytearray:
+async def collect_tool_output(stream: AsyncIterator[bytes]) -> bytearray:
     """Keep the beginning and end of the stream within the tool output budget."""
     data = bytearray()
     size = 0
@@ -119,7 +119,7 @@ async def run_shell(
         process = await backend.exec(runtime, argv, env, working_dir="/")
     else:
         process = await runtime.exec(argv, env)
-    return await base.collect_process(process, collect=_shell_output, stdin=stdin)
+    return await base.collect_process(process, collect=collect_tool_output, stdin=stdin)
 
 
 class _ShellFailure(Exception):
@@ -145,10 +145,6 @@ class _Shell(_Arguments):
     run_in_background: bool = Field(
         default=False, validation_alias=AliasChoices("run_in_background", "background")
     )
-
-
-class _Directory(_Arguments):
-    cd: str | None = None
 
 
 class _Task(_Arguments):
@@ -207,7 +203,7 @@ _SHELL_TOOLS: dict[str, dict[str, type[_Arguments]]] = {
     "kimi_code": {**_TASKS, "WaitFor": _Wait},
     "pi": {"bash": _Shell},
     "antigravity": {"run_command": _Shell},
-    "deepseek": {"bash": _Shell, "working_directory": _Directory},
+    "deepseek": {"bash": _Shell},
     "opencode": {"shell": _Shell},
     "openclaw": {"exec": _Shell, "process": _ProcessManage},
     "mini_swe_agent": {"bash": _Shell},
@@ -343,7 +339,6 @@ class WorkspaceShellTools:
     disabled_tools: tuple[str, ...] = ()
     native_tools: frozenset[str] = field(init=False)
     timeout: float = 300
-    _cwd: str | None = field(default=None, init=False)
     _jobs: dict[str, _Job] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -448,9 +443,8 @@ class WorkspaceShellTools:
                 if self.harness in _TIMEOUT_MS_HARNESSES
                 else args.timeout
             )
-        cwd = args.cwd or self._cwd
         if args.run_in_background and not mini:
-            task_id, job = await self._background(args.command, timeout, cwd=cwd)
+            task_id, job = await self._background(args.command, timeout, cwd=args.cwd)
             if self.harness == "openclaw":
                 return _shell_result(
                     "", sessionId=task_id, status=job.state, exitCode=job.status
@@ -464,9 +458,16 @@ class WorkspaceShellTools:
                 result = await run_shell(
                     self.runtime,
                     "exec 2>&1\n" + args.command if mini else args.command,
-                    args.env if mini else {},
+                    {
+                        "PAGER": "cat",
+                        "MANPAGER": "cat",
+                        "PIP_PROGRESS_BAR": "off",
+                        **args.env,
+                    }
+                    if mini
+                    else {},
                     shell="sh" if mini else "bash",
-                    cwd=cwd,
+                    cwd=args.cwd,
                 )
         except TimeoutError:
             if mini:
@@ -547,17 +548,6 @@ class WorkspaceShellTools:
             )
         return _shell_result(output, status=job.state, exit_code=job.status)
 
-    async def _exec_directory(self, args: _Directory) -> str:
-        # An absolute cd must still work if a workspace job moved the old cwd.
-        cwd = posixpath.join(self._cwd or "", args.cd or "")
-        res = await run_shell(self.runtime, "pwd -P", {}, cwd=cwd)
-        if res.exit_code:
-            raise _ShellFailure(f"error: {res.stderr.strip() or f'cannot cd to {cwd}'}")
-        path = res.stdout.removesuffix("\n")
-        if args.cd is not None:
-            self._cwd = path
-        return path
-
     async def _execute(self, call: ToolCall) -> str:
         if any(
             fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
@@ -571,8 +561,6 @@ class WorkspaceShellTools:
         args = schema.model_validate_json(call.arguments or "{}")
         if isinstance(args, _Shell):
             return await self._exec_bash(args)
-        if isinstance(args, _Directory):
-            return await self._exec_directory(args)
         if isinstance(args, _ProcessManage):
             return await self._exec_process_manage(args)
         if isinstance(args, _Task):

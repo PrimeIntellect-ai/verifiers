@@ -3,6 +3,7 @@ matches every process whose argv holds the word, so a harness that passes the ta
 system prompt on argv can be killed by the task it runs. Each harness delivers the
 text by file (`runtime.write`) or over its ACP channel instead."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -106,3 +107,21 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
+
+
+async def test_claude_ignores_workspace_settings_and_restored_acp_accepts_user_turns():
+    runtime = RecordingRuntime()
+    env = make_exec_env(runtime)
+    harness = load_harness(harness_config_type("claude-code")(id="claude-code"))
+    session = await harness.session(env)
+    options = session.config.session_meta["claudeCode"]["options"]
+    assert options["settingSources"] == ["user"]
+    assert json.loads(runtime.files[f"{env.agent_dir}/settings.json"])[
+        "disableAllHooks"
+    ]
+    restored = ACPHarnessSession(harness, env, None)
+    assert restored._prompt([vf.UserMessage(content="again")]) == {
+        "user_contents": ["again"]
+    }
+    with pytest.raises(ValueError, match="user messages"):
+        restored._prompt([vf.SystemMessage(content="no")])

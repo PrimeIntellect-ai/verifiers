@@ -22,6 +22,8 @@ export default {
       for (const { id } of editor.list()) {
         editor.update(id, (tool) => {
           const execute = tool.execute;
+          // The workspace shell returns content, with no local OpenCode job.
+          if (isNative(id)) delete tool.output;
           tool.execute = Effect.fn(function* (input, context) {
             const verdict = checked.get(context.id) ?? (yield* check(context.id, id, input));
             checked.delete(context.id);

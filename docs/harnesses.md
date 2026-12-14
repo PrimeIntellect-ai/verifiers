@@ -29,6 +29,8 @@ When using native file tools, choose an absolute working directory such as `/app
 | Codex, RLM, Prime Agent | Dedicated workspace workers via `/execution` |
 | Null | Optional task MCP servers |
 
+DeepSeek uses a fresh Bash shell for each command. Include any required `cd` and `export` in the same command. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
+
 The Prime filesystem worker keeps files open across renames and replacements. If the workspace has no Python 3, the evaluator supplies an isolated interpreter during setup. FUSE uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
 
 The Prime mount caches successful lookups and directory listings for up to 15 seconds. It can also fetch metadata for nearby files for half a second. File contents and missing names are never cached. A completed workspace tool refreshes the mount, so run a shell command to check the latest output from an active background job.

@@ -22,16 +22,18 @@ from agent import tool_executor
 original_dispatch = tool_executor._dispatch_authorized_once
 
 
-def gated_dispatch(agent, state, ref, **kwargs):
-    verdict = gate(ref.name, ref.args, ref.call_id)
-    if verdict["action"] in ("result", "deny"):
-        if kwargs.get("begin_execution") is not None:
-            kwargs["begin_execution"]()
+def gated_dispatch(agent, state, ref, *, execute, **kwargs):
+    # Hermes runs scope, plugin, context-pruning and guardrail checks before
+    # calling the executor. Replace only this last step.
+    def checked(args):
+        verdict = gate(ref.name, args, ref.call_id)
+        if verdict["action"] == "allow":
+            return execute(args)
         state.blocked = verdict["action"] == "deny"
-        state.dispatched = True
         content = verdict["message"]["content"]
         return content if isinstance(content, str) else json.dumps(content)
-    return original_dispatch(agent, state, ref, **kwargs)
+
+    return original_dispatch(agent, state, ref, execute=checked, **kwargs)
 
 
 tool_executor._dispatch_authorized_once = gated_dispatch
