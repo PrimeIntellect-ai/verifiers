@@ -199,6 +199,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
     ) -> dict[str, str]:
         home = self.trace_home(trace)
         await self.install_skills(runtime, f"{home}/skills")
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
         # The app server and its ACP sessions must start with the same provider.
         settings = {
             "model_provider": "custom-gateway",
@@ -218,6 +219,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "url": url,
                     "required": True,
                     "omit_tools_from": ["deferred", "code_mode"],
+                    "http_headers": mcp_headers.get(name, {}),
                     "startup_timeout_sec": 60.0,
                     "tool_timeout_sec": self.config.tool_timeout,
                 }
