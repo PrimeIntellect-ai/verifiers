@@ -26,7 +26,6 @@ from prime_sandboxes.models import validate_egress_lists
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import SandboxError, boundary
 from verifiers.v1.runtimes.base import (
-    SERVICE_PORT,
     BaseRuntimeInfo,
     Program,
     ProgramResult,
@@ -75,10 +74,6 @@ node, and the node may have no room until other boxes leave."""
 _LOST_PAUSE_SECONDS = 30
 """How long a lost network pause answer is looked for: the platform may still be taking
 the request that the client gave up on."""
-_PUBLIC_DOMAIN = "sandbox-v2-prod.pinfra.io"
-"""Domain of the public URLs `https://<port>-<sandbox-id>.<domain>` that a LAN network's
-`internet` rule publishes ports at."""
-_EXPOSE_TAG = "vf-exposed"
 
 
 BASE_LABELS: list[str] = []
@@ -411,7 +406,6 @@ class PrimeBackend(RuntimeBackend):
     SUPPORTS_MEMORY_LIMIT: ClassVar[bool] = True
     SUPPORTS_DISK_LIMIT: ClassVar[bool] = True
     SUPPORTS_COMPOSE: ClassVar[bool] = True
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = True
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = True
 
     def __init__(self, config: PrimeConfig, name: str | None = None) -> None:
@@ -433,11 +427,6 @@ class PrimeBackend(RuntimeBackend):
         self._egress_enforced: bool = False
         self._applied_egress: dict[str, list[str]] | None = None
         self._egress_lock = asyncio.Lock()
-        # Exposure state: a LAN network created on the first `expose`, separate from
-        # `lan`, and the ports its `internet` rule publishes.
-        self._expose_network_id: str | None = None
-        self._exposed_ports: list[int] = []
-        self._expose_lock = asyncio.Lock()
         self._awake = asyncio.Event()
         """Cleared while a memory snapshot stops the box: the platform refuses every
         call into a stopped box, so calls wait for it."""
@@ -446,12 +435,6 @@ class PrimeBackend(RuntimeBackend):
         """Memory snapshots taken of this box. Each one ended the open streams into it."""
         self._network_pauses: set[str] = set()
         """Network checkpoints of this box's pauses: a lost pause answer is a newer one."""
-
-    @property
-    def published_port(self) -> int:
-        # Any port can be exposed, but the public URL reaches only servers bound to
-        # 0.0.0.0, which `serve_in_runtime` arranges for a fixed published port.
-        return SERVICE_PORT
 
     def bind(self, *, env: Mapping[str, str] | None = None) -> Runtime:
         return super().bind(env=env).with_user(self.user)
@@ -1321,42 +1304,6 @@ class PrimeBackend(RuntimeBackend):
             stderr=stderr.decode(errors="replace"),
         )
 
-    async def expose(self, port: int) -> str:
-        """Publish `port` through a LAN network whose `internet` rule exposes it on this
-        sandbox. The URL has no Prime authentication."""
-        from prime_sandboxes import LanRule
-
-        async with self._expose_lock:
-            if port not in self._exposed_ports:
-                ports = [*self._exposed_ports, port]
-                rules = [
-                    LanRule(from_="internet", to=f"tag:{_EXPOSE_TAG}", ports=ports)
-                ]
-                try:
-                    if self._expose_network_id is None:
-                        # Shielded through the id capture, as in `start()`: a cancel
-                        # mid-POST would leave a network teardown cannot delete.
-                        async def create_and_capture_id() -> None:
-                            network = await self._client.create_lan_network(
-                                f"{self.name}-exposed", rules=rules
-                            )
-                            self._expose_network_id = network.id
-
-                        await run_shielded(create_and_capture_id())
-                    else:
-                        await self._client.set_lan_rules(self._expose_network_id, rules)
-                    # Joins (an idempotent PUT, so a retry re-adds a failed join) and
-                    # waits until the platform has pushed the membership and rules.
-                    await self._client._join_lan(
-                        self._expose_network_id,
-                        self.info.id,
-                        [_EXPOSE_TAG],
-                    )
-                except Exception as e:
-                    raise SandboxError(f"prime expose port {port} failed: {e}") from e
-                self._exposed_ports = ports
-        return f"https://{port}-{self.info.id}.{_PUBLIC_DOMAIN}"
-
     async def run_background(
         self, runtime: Runtime, argv: list[str], env: dict[str, str], log: str
     ) -> None:
@@ -1486,23 +1433,16 @@ class PrimeBackend(RuntimeBackend):
             client = SandboxClient(APIClient())
             with contextlib.suppress(Exception):
                 client.delete(self.info.id)
-            if self._expose_network_id is not None:
-                with contextlib.suppress(Exception):
-                    client.delete_lan_network(self._expose_network_id)
 
     async def teardown(self) -> None:
-        # Best-effort, idempotent teardown: delete the sandbox and any expose LAN
-        # concurrently. Runs via `stop`, shielded from cancellation, so it fires on
-        # success, error, and Ctrl-C.
+        # Best-effort, idempotent teardown: delete the sandbox (the costly resource). Runs via
+        # `stop`, shielded from cancellation, so it fires on success, error, and Ctrl-C.
         client, self._client = self._client, None  # `_client` is the idempotency guard
         if client is None:
             return
         try:
-
-            async def _delete_sandbox() -> None:
-                if self.info.id is None:
-                    return
-                try:
+            try:
+                if self.info.id is not None:  # keep info.id available after teardown
                     async for attempt in retrying(
                         on=Exception,
                         retries=2,
@@ -1515,29 +1455,13 @@ class PrimeBackend(RuntimeBackend):
                                 if "HTTP 404" in str(e):
                                     break
                                 raise
-                except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
-                    logger.warning(
-                        "Failed to delete prime runtime %s - %s: %s",
-                        self.info.id,
-                        type(e).__name__,
-                        e,
-                    )
-
-            async def _delete_expose_lan() -> None:
-                net_id, self._expose_network_id = self._expose_network_id, None
-                if net_id is None:
-                    return
-                try:
-                    await client.delete_lan_network(net_id)
-                except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
-                    logger.warning(
-                        "Failed to delete LAN network %s - %s: %s",
-                        net_id,
-                        type(e).__name__,
-                        e,
-                    )
-
-            await asyncio.gather(_delete_sandbox(), _delete_expose_lan())
+            except Exception as e:  # noqa: BLE001 - provider teardown is best-effort
+                logger.warning(
+                    "Failed to delete prime runtime %s - %s: %s",
+                    self.info.id,
+                    type(e).__name__,
+                    e,
+                )
         finally:
             await _release_client(client)
 

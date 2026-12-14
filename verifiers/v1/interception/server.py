@@ -1430,8 +1430,7 @@ class InterceptionServer(Interception):
         if (
             route is None
             or route.session.released
-            or len(request.headers.getall("Authorization", [])) != 1
-            or not authorized(request.headers, route.secret)
+            or not authorized(request.raw_headers, route.secret)
         ):
             return web.json_response({"error": "unauthorized"}, status=401)
         handler = asyncio.current_task()

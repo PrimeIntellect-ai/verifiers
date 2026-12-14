@@ -88,6 +88,8 @@ Declare the capabilities your harness implements.
 - `SUPPORTS_SKILLS` means the harness calls `install_skills` where the program discovers them.
 - `SUPPORTS_TOOL_INTERCEPTION` means the harness consults `env.gate_url` before executing tools.
 
+Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Clients with a different configuration format can use `self.config.resolve_mcp_headers(env.mcp)`. Managed servers require their bearer credentials, even on a private LAN.
+
 ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 
 Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Return a `RemoteToolHandler` from `def remote_tools(self, connection)` to handle model tool calls. This method runs alongside the tool gate in the Prime harness VM or on the evaluator for Docker. For example, `WorkspaceShellTools` runs shell commands on `connection.runtime` while the harness reads and edits files through the mount.

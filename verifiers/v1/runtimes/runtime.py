@@ -216,8 +216,8 @@ class Runtime:
     def host_url(self, url: str) -> str:
         return self.backend.host_url(url)
 
-    async def expose(self, port: int) -> str:
-        return await self.backend.expose(port)
+    def local_service_url(self, port: int) -> str:
+        return self.backend.local_service_url(port)
 
     async def set_network(
         self, network: NetworkPolicyConfig, *, routes: Sequence[str] = ()

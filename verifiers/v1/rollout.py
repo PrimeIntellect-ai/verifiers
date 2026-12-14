@@ -738,6 +738,11 @@ class Rollout:
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
                 internal = deployment.service_names.union(deployment.hosts.values())
+                internal.update(
+                    urlsplit(server.endpoint.url).hostname
+                    for server in self._shared_tools.values()
+                    if server.network_id is not None
+                )
                 remote_tools = [
                     endpoint.url
                     for endpoint in endpoints.values()

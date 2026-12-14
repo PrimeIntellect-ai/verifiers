@@ -291,7 +291,8 @@ def test_fuse_limits_individual_stats_and_rechecks_after_invalidation(
 async def test_worker_failure_trips_circuit(mounted_workspace, monkeypatch, timeout):
     _, fs, ops = mounted_workspace
     await fs.start_worker()
-    monkeypatch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.2)
+    # Time out the active worker, independently of thread and socket scheduling.
+    monkeypatch.setattr(fuse_mount, "_time_left", lambda _: 0.05)
     started = cancelled = 0
 
     async def fail(*args, **kwargs):

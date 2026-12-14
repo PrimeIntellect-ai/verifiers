@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.tunnel import PrimeTunnel
 from verifiers.v1.mcp.auth import MCPEndpoint, write_route
@@ -40,6 +40,11 @@ from verifiers.v1.runtimes import (
     provision_backend,
 )
 from verifiers.v1.runtimes.base import _ENSURE_UV
+from verifiers.v1.runtimes.private_network import (
+    join_shared_tool_network,
+    lan_host,
+    shared_tool_network,
+)
 from verifiers.v1.state import State
 from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -436,9 +441,12 @@ class SharedToolServer:
     endpoint: MCPEndpoint
     runtime: Runtime | None = field(default=None, repr=False)
     state_secret: str = field(default="", repr=False)
+    network_id: str | None = field(default=None, repr=False)
 
-    def for_rollout(self, env: ExecutionEnv, state_base: str) -> MCPEndpoint:
+    async def for_rollout(self, env: ExecutionEnv, state_base: str) -> MCPEndpoint:
         """Sign this rollout's state route without handing out the service secret."""
+        if self.network_id is not None:
+            await join_shared_tool_network(self.network_id, env.harness.backend)
         endpoint = self.endpoint
         if self.runtime is None or self.runtime.is_local:
             endpoint = endpoint.with_url(env.harness.host_url(endpoint.url))
@@ -461,6 +469,7 @@ async def _serve(
     server: ServerBase,
     *,
     harness_is_local: bool = True,
+    shared: bool = False,
     state_secret: str = "",
     state_base: str | None = None,
     proxy_mcp: MCPProxy | None = None,
@@ -476,8 +485,23 @@ async def _serve(
     own_vm = deployment is not None and name in deployment.tool_vms
     service = name if own_vm else getattr(cfg, "service", None)
     async with contextlib.AsyncExitStack() as stack:
-        host = None
-        if service is not None:
+        host = network_id = None
+        if shared and isinstance(cfg.runtime, PrimeConfig):
+            if harness_is_local:
+                raise ToolsetError(
+                    f"shared Prime server {name!r} requires a Prime harness runtime"
+                )
+            if cfg.runtime.network_restricted:
+                raise ToolsetError(
+                    f"shared Prime server {name!r} cannot enforce a per-rollout "
+                    "network policy; use a task-scoped tool server"
+                )
+            backend, network_id = await stack.enter_async_context(
+                shared_tool_network(cfg.runtime)
+            )
+            runtime = backend.bind()
+            host = lan_host(backend)
+        elif service is not None:
             if deployment is None or not (
                 own_vm or service in deployment.service_names
             ):
@@ -502,11 +526,11 @@ async def _serve(
                     "which needs a Prime runtime of its own beside an owned Prime "
                     "workspace (it then joins the rollout's private network)"
                 )
-            if not backend_cls(cfg.runtime).SUPPORTS_PORT_EXPOSURE:
+            if not backend_cls(cfg.runtime).is_local:
                 raise ToolsetError(
                     f"server {name!r} runs in its own runtime, but the "
-                    f"{cfg.runtime.type} runtime cannot expose a port; "
-                    "use a runtime that supports port exposure"
+                    f"{cfg.runtime.type} runtime has no host-local service URL; use an "
+                    "owned Prime workspace with a Prime tool VM, or a local tool runtime"
                 )
             backend = await stack.enter_async_context(provision_backend(cfg.runtime))
             runtime = backend.bind()
@@ -543,9 +567,9 @@ async def _serve(
         if host is not None:
             url = f"http://{host}:{port}/mcp"
         else:
-            base = await runtime.expose(port)
+            base = runtime.local_service_url(port)
             url = f"{base.rstrip('/')}/mcp"
-            if runtime.is_local and not harness_is_local:
+            if not harness_is_local:
                 # Close the route before releasing its server.
                 if proxy_mcp is not None:
                     url = await stack.enter_async_context(proxy_mcp(url, secret))
@@ -554,7 +578,9 @@ async def _serve(
                         PrimeTunnel().expose(urlsplit(base).port or 80)
                     )
                     url = f"{public.rstrip('/')}/mcp"
-        yield SharedToolServer(MCPEndpoint(url, secret), runtime, state_secret)
+        yield SharedToolServer(
+            MCPEndpoint(url, secret), runtime, state_secret, network_id
+        )
 
 
 @contextlib.asynccontextmanager
@@ -595,6 +621,7 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                 _serve(
                     toolset,
                     harness_is_local=harness_is_local,
+                    shared=True,
                     state_secret=secrets.token_urlsafe(24)
                     if toolset._state_cls is not State
                     else "",
@@ -618,7 +645,8 @@ async def serve_tools(
 ) -> AsyncIterator[dict[str, MCPEndpoint]]:
     """Connect task and shared servers to a rollout, preserving live endpoints on restore."""
     endpoints = {
-        name: server.for_rollout(env, state_base) for name, server in shared.items()
+        name: await server.for_rollout(env, state_base)
+        for name, server in shared.items()
     }
     async with contextlib.AsyncExitStack() as stack:
         for toolset in toolsets:

@@ -22,11 +22,12 @@ from collections.abc import (
 )
 from contextlib import AsyncExitStack, asynccontextmanager
 
+from prime_sandboxes import LanRule
+
 from verifiers.v1.runtimes import (
     PrimeBackend,
     PrimeConfig,
     RuntimeBackend,
-    make_backend,
 )
 from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
 from verifiers.v1.runtimes.base import register
@@ -45,8 +46,7 @@ SANDBOXD_LAN_PORT = 49983
 def tool_vms(toolsets, workspace, *, borrowed: bool) -> dict[str, PrimeConfig]:
     """The task's tool servers that join the workspace over the rollout's private
     network, by server name: those on Prime runtimes of their own beside a Prime
-    workspace of the rollout's own. Any other server keeps its runtime's published
-    port, which takes no network policy."""
+    workspace of the rollout's own."""
     from verifiers.v1.mcp.toolset import ToolsetConfig
 
     if borrowed or not isinstance(workspace, PrimeConfig):
@@ -116,7 +116,6 @@ async def private_network(
             f"private network, which needs the workspace on Prime, not "
             f"{workspace.config.type}"
         )
-    from prime_sandboxes import LanRule
 
     tags = {name: _tag(index) for index, name in enumerate(members)}
     memberships = {
@@ -166,11 +165,47 @@ async def private_network(
                 ports=None if "main" in harness_peers else [SANDBOXD_LAN_PORT],
             )
         )
-    async with AsyncExitStack() as stack:
-        client = await stack.enter_async_context(leased_client())
-        name = f"vf-{uuid.uuid4().hex[:16]}"
+    offline = set(boot_offline)
+    backends = {
+        name: PrimeBackend(cfg, f"{workspace.name}-{tags[name]}")
+        for name, cfg in members.items()
+    }
+    workspace._lan_has_peers = bool(backends)
+    group = {workspace: memberships["main"]}
+    for name, backend in backends.items():
+        backend.boot_offline = name in offline
+        group[backend] = memberships[name]
+    if harness is not None:
+        group[harness] = [HARNESS_TAG]
+    async with _lan_group(group, rules):
+        yield backends
 
-        prime_vms: list[PrimeBackend] = []
+
+@asynccontextmanager
+async def shared_tool_network(
+    config: PrimeConfig,
+) -> AsyncIterator[tuple[PrimeBackend, str]]:
+    """An eval-wide server on a separate LAN. Only harnesses join as consumers."""
+    backend = PrimeBackend(config)
+    rules = [LanRule(from_="tag:consumer", to="tag:tool")]
+    async with _lan_group({backend: ["tool"]}, rules) as network_id:
+        yield backend, network_id
+
+
+async def join_shared_tool_network(network_id: str, consumer: RuntimeBackend) -> None:
+    if not isinstance(consumer, PrimeBackend):
+        raise TypeError("a shared Prime tool server requires a Prime consumer")
+    async with leased_client() as client:
+        await client._join_lan(network_id, consumer.info.id, ["consumer"])
+
+
+@asynccontextmanager
+async def _lan_group(
+    members: dict[PrimeBackend, list[str]], rules: list[LanRule]
+) -> AsyncIterator[str]:
+    """Start and release the LAN and all its VMs together, including partial boots."""
+    vms = list(members)
+    async with leased_client() as client, AsyncExitStack() as stack:
 
         async def delete_network(network_id: str) -> None:
             try:
@@ -180,51 +215,31 @@ async def private_network(
                     "Failed to delete private LAN %s", network_id, exc_info=True
                 )
 
-        async def teardown_network_and_vms(network_id: str) -> None:
-            await asyncio.gather(
-                *(vm.stop() for vm in prime_vms),
-                delete_network(network_id),
-                return_exceptions=True,
+        async def teardown(network_id: str) -> None:
+            await run_shielded(
+                asyncio.gather(
+                    *(vm.stop() for vm in vms),
+                    delete_network(network_id),
+                    return_exceptions=True,
+                )
             )
 
-        async def create_network() -> str:
-            network = await client.create_lan_network(name, rules=rules)
-            stack.push_async_callback(
-                lambda nid=network.id: run_shielded(teardown_network_and_vms(nid))
+        async def create() -> str:
+            network = await client.create_lan_network(
+                f"vf-{uuid.uuid4().hex[:16]}", rules=rules
             )
+            stack.push_async_callback(teardown, network.id)
             return network.id
 
-        network_id = await run_shielded(create_network())
-        offline = set(boot_offline)
-        backends: dict[str, PrimeBackend] = {}
-        for member_name, cfg in members.items():
-            member_backend = make_backend(cfg, f"{workspace.name}-{tags[member_name]}")
-            assert isinstance(member_backend, PrimeBackend)
-            member_backend.boot_offline = member_name in offline
-            backends[member_name] = member_backend
-        workspace._lan_has_peers = bool(backends)
-        workspace.lan = network_id, memberships["main"]
-        for name, backend in backends.items():
-            backend.lan = network_id, memberships[name]
-        prime_vms.extend([workspace, *backends.values()])
-        if harness is not None:
-            harness.lan = network_id, [HARNESS_TAG]
-            prime_vms.append(harness)
-
-        # This context owns all LAN members, including partial startups.
-        for vm in prime_vms:
+        network_id = await run_shielded(create())
+        for vm, tags in members.items():
             register(vm)
-        if _can_gang(prime_vms):
-            await PrimeBackend.start_gang(prime_vms)
+            vm.lan = network_id, tags
+        if _can_gang(vms):
+            await PrimeBackend.start_gang(vms)
         else:
-            if len(prime_vms) > 1:
-                logger.debug(
-                    "Skipping Prime gang scheduling for %d VMs (outside gang limits)",
-                    len(prime_vms),
-                )
-            await run_concurrently(*(vm.start() for vm in prime_vms))
-        for vm in prime_vms:
-            if vm is not workspace or harness is not None:
-                await stack.enter_async_context(keepalive(vm))
-        logger.debug("Joined private LAN %s with %d VMs", network_id, len(prime_vms))
-        yield backends
+            await run_concurrently(*(vm.start() for vm in vms))
+        for vm in vms:
+            await stack.enter_async_context(keepalive(vm))
+        logger.debug("Joined private LAN %s with %d VMs", network_id, len(vms))
+        yield network_id
