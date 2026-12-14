@@ -33,7 +33,6 @@ from verifiers.v1.trace import (
 from verifiers.v1.types import (
     AssistantMessage,
     ToolCall,
-    ToolMessage,
     UserMessage,
 )
 
@@ -212,16 +211,13 @@ class SlowBackend:
 
 class FakeSessionHandle:
     upstream = "https://tunnel.example"
+    secret = "box-secret"
 
     def __init__(self) -> None:
-        self.state = {
-            "dir": "/tmp/vf-session/t",
-            "url": "http://127.0.0.1:4000",
-        }
         self.rerouted: list[str] = []
 
     async def quiesce(self) -> dict:
-        return {"settled": True, "state_dirty": False, "pending_outcomes": []}
+        return {"settled": True, "pending_outcomes": []}
 
     async def resume(self) -> None:
         return None
@@ -274,7 +270,6 @@ def make_rollout(
         memory_state=lambda: None if job is None else {"job": job}
     )
     run._remote_session = FakeSessionHandle()  # type: ignore[assignment]
-    run._secret = "box-secret"
     run._checkpointing = RolloutCheckpointConfig(interval=interval, keep=keep)
     run._inherited_checkpoints = 0
     run._durable = {}
@@ -309,7 +304,6 @@ def make_rollout(
     deployment.target_backends = {"main": backend}  # type: ignore[assignment]
     run.deployment = deployment
     run._tool_endpoints = {}
-    run._remote_session_finalized = False
     run._harness_runtime = None
     run._pruning = asyncio.Lock()
     run.deleted_snapshots = set()
@@ -627,8 +621,8 @@ def test_unsupported_checkpointing_warns_once(caplog, monkeypatch):
 async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     run, backend, session = make_rollout(stops=True)
     session.idempotent_requests = {
-        "retry:/v1/chat/completions:aa": IdempotentRequest(
-            binding=("/v1/chat/completions", b"aa"),
+        "retry:/gateway/turn:aa": IdempotentRequest(
+            binding=("/gateway/turn", b"aa"),
             response=ReplayResponse(200, b"{}", "application/json"),
             completed_at=time.monotonic(),
         ),
@@ -656,11 +650,10 @@ async def test_a_snapshot_holds_every_reply_until_the_box_runs_again():
     assert checkpoint.session is not None
     assert checkpoint.session["live"] == {
         "program": {"job": {"job_id": "j1"}},
-        "harness_session": run._remote_session.state,
         "secret": "box-secret",
     }
     # Only a reply the box may not have received yet is kept for its restore.
-    assert list(checkpoint.session["replays"]) == ["retry:/v1/chat/completions:aa"]
+    assert list(checkpoint.session["replays"]) == ["retry:/gateway/turn:aa"]
     assert not checkpoint.pinned
 
 
@@ -683,16 +676,13 @@ async def test_a_failed_memory_snapshot_lets_replies_flow_again():
 
 async def test_save_returns_a_trace_another_process_can_continue():
     run, backend, session = make_rollout()
-    session.pinned_tool_results = {
-        ("prefix", "c1"): ToolMessage(tool_call_id="c1", content="pinned")
-    }
     run.trace.info = {"nonce": "n"}
-    denied = ToolMessage(tool_call_id="c2", content="denied")
-    session.tool_decisions = {("prefix", "c1"): None, ("prefix", "c2"): denied}
-    session.gated_tools = {("prefix", "c1")}
-    session.tool_issuers[("prefix", "c1")] = {0}
-    session.tool_dialects[0] = "chat_completions"
-    session.prepared_users["user-key"] += 1
+    session.applied_outcome_ids.add("already-applied")
+    session.idempotent_requests["pending"] = IdempotentRequest(
+        binding=("/gateway/turn", b"hash"),
+        response=ReplayResponse(200, b"{}", "application/json"),
+        completed_at=time.monotonic(),
+    )
     backend.running.set()
     backend.durable.set()
     saved = await run.save()
@@ -723,13 +713,21 @@ async def test_save_returns_a_trace_another_process_can_continue():
         trace=trace,
     )
     fresh.restore(restored.session)
-    assert fresh.pinned_tool_results == session.pinned_tool_results
-    assert fresh.tool_decisions == {("prefix", "c1"): None, ("prefix", "c2"): denied}
-    assert fresh.gated_tools == {("prefix", "c1")}
-    # A request that names no path reaches the pin's node through its issuer.
-    assert fresh.tool_issuers == {("prefix", "c1"): {0}}
-    assert fresh.tool_dialects == {0: "chat_completions"}
-    assert fresh.prepared_users == {"user-key": 1}
+    assert fresh.applied_outcome_ids == {"already-applied"}
+    assert fresh.idempotent_requests["pending"].binding == ("/gateway/turn", b"hash")
+    assert (
+        fresh.idempotent_requests["pending"].response
+        == session.idempotent_requests["pending"].response
+    )
+    # The VM snapshot already owns all agent-local policy and tool state.
+    assert set(restored.session) == {
+        "state",
+        "info",
+        "rewrites",
+        "outcomes",
+        "replays",
+        "live",
+    }
     # The restored trace rewinds to the point like a retry's: the rewrite record
     # made after the save goes, the info comes back.
     trace.info = {}
@@ -1088,6 +1086,16 @@ async def test_an_owners_snapshot_outlives_the_rollout():
     assert kept(run.trace.checkpoints, "last") == {newest.id}
     assert not pinned.deleted
 
+    # A cancelled upload appears both in the trace and in the provider's strays.
+    backend.durable.clear()
+    run._last_capture = -float("inf")
+    await run._checkpoint()
+    await run._settle_checkpoints(wait=False)
+    run.deployment.close = AsyncMock()
+    await run._teardown(abort=True)
+    assert sorted(backend.deleted) == ["ck2", "ck2-h", "ck3", "ck3-h"]
+    assert not pinned.deleted
+
 
 async def test_a_snapshot_records_the_agent_time_spent():
     run, _, _ = make_rollout()
@@ -1179,8 +1187,10 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
             return config
 
     class FakeSessionClient:
-        def __init__(self, runtime, name, *, running=None):
-            self.url = running["url"]
+        def __init__(self, runtime, secret):
+            assert secret == "old-secret"
+            self.secret = secret
+            self.url = "http://127.0.0.1:4000"
 
         async def configure(self, *, gateway_url=None, **kwargs):
             events.append(f"session.configure:{gateway_url}")
@@ -1192,7 +1202,7 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
             return None
 
         async def finalize(self):
-            return {"state_dirty": False}
+            return {}
 
         async def stop(self, *, abandon: bool = False):
             pass
@@ -1245,17 +1255,9 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
         time=TimeSpan(start=1.0, end=2.0),
         session={
             **held(trace),
-            "pins": [],
-            "decisions": [],
-            "gated": [],
-            "prepared": {},
             "replays": {},
             "live": {
                 "program": {"job": {"session": "s1"}},
-                "harness_session": {
-                    "dir": "/tmp/vf-session/t",
-                    "url": "http://127.0.0.1:4000",
-                },
                 "secret": "old-secret",
             },
         },

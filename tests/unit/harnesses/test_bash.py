@@ -6,7 +6,6 @@ import os
 import shutil
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 import verifiers.v1 as vf
@@ -21,6 +20,7 @@ from verifiers.v1.harnesses.utils.core import edit_file, execute_tool
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, run_shell
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.runtimes.session_client import SessionClient
 from verifiers.v1.session import RolloutSession
 
 
@@ -173,11 +173,9 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
     async with (
         InterceptionServer() as server,
         server.acquire(session) as (base, key, _),
-        httpx.AsyncClient() as client,
+        SessionClient(base, key) as client,
     ):
         args = SimpleNamespace(
-            tool_interception_url=f"{base}/tool",
-            api_key=key,
             edit_root=workspace.info.workdir,
         )
 

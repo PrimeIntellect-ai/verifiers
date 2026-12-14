@@ -37,8 +37,7 @@ async def prepare_pi_args(
     await env.harness.write(f"{env.agent_dir}/models.json", json.dumps(models).encode())
 
     # Both agents include skill paths verbatim in the model prompt.
-    skills_dir = f"{env.agent_dir}/skills"
-    await harness.install_skills(env, skills_dir, mirror=True)
+    skills_dir = await harness.install_skills(env)
     args = ["--provider", provider, "--model", model]
     for skill in harness.config.skills:
         args += ["--skill", skill_destination(skill, skills_dir)]

@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import json
 import logging
-import time
 import uuid
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,10 +20,7 @@ from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
 
-_MAX_RECEIPTS = 100_000
-_RECEIPT_CHECKPOINT_WINDOW = 30.0
 _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
-_EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
 # Some tasks leave a service running for the grader. Record the worker's
 # original group so cleanup can distinguish these jobs from attached children.
@@ -94,43 +89,29 @@ class _StreamBuffer:
 class _Worker:
     name: str
     process: RuntimeProcess
-    stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     streams: dict[str, _StreamBuffer] = field(default_factory=dict)
-
-
-@dataclass
-class _Receipt:
-    fingerprint: bytes
-    task: asyncio.Task[dict]
-    sent: bool = False
+    input_seq: int = 0
+    input_digest: bytes = b""
+    last_write: asyncio.Task[dict] | None = None
 
 
 class ExecutionConnection:
     """Host-owned registration, stdio relay, and lifecycle for worker-sandbox processes.
 
     Harnesses can open only registered workers; neither model nor MCP credentials
-    enter the worker sandbox. Receipts preserve calls across transport retries.
+    enter the worker sandbox. Writes are ordered per process, including retries.
     """
 
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
-        self.receipts: dict[str, _Receipt] = {}
-        self._delivered: deque[tuple[float, str]] = deque()
         self._open_lock = asyncio.Lock()
         self._attached = asyncio.Event()
         self._attached.set()
         self.closed = False
         self._marker: str | None = None
         self._active_mutations: set[asyncio.Task[Any]] = set()
-
-    def _evict_receipts(self) -> None:
-        """Expire only delivered replies, in delivery order, without scanning live calls."""
-        cutoff = time.monotonic() - _RECEIPT_CHECKPOINT_WINDOW
-        while self._delivered and self._delivered[0][0] < cutoff:
-            _, request_id = self._delivered.popleft()
-            del self.receipts[request_id]
 
     def register(
         self,
@@ -155,15 +136,8 @@ class ExecutionConnection:
             self._marker = uuid.uuid4().hex
         return await self.runtime.exec(argv, {**env, "VF_EXEC_ID": self._marker})
 
-    def mark_sent(self, request_id: str) -> None:
-        receipt = self.receipts.get(request_id)
-        if receipt is not None and not receipt.sent:
-            receipt.sent = True
-            self._delivered.append((time.monotonic(), request_id))
-            self._evict_receipts()
-
     def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
-        """Track both local and HTTP mutations until it is safe to detach the streams."""
+        """Finish launches and relay writes before detaching the streams."""
         task = asyncio.create_task(operation)
         self._active_mutations.add(task)
         task.add_done_callback(self._active_mutations.discard)
@@ -251,6 +225,8 @@ class ExecutionConnection:
     def open_worker(self, process_id: str, name: str) -> asyncio.Task[dict]:
         async def start() -> dict:
             async with self._open_lock:
+                if self.closed:
+                    raise HarnessError("split execution bridge is closed")
                 existing = self.workers.get(process_id)
                 if existing is None:
                     process = await self.exec_worker(name)
@@ -262,27 +238,29 @@ class ExecutionConnection:
         # Finish acquiring the process handle so close() can reap it on cancellation.
         return self._mutate(run_shielded(start()))
 
-    def write_worker(
-        self, process_id: str, data: bytes, request_id: str
+    def _write_worker(
+        self, process_id: str, data: bytes, seq: int
     ) -> asyncio.Task[dict]:
+        # The relay waits for each acknowledgement before sending the next
+        # input. A retry joins the same write, even if its first caller left.
         worker = self._worker(process_id)
+        digest = hashlib.sha256(data).digest()
+        prior = worker.last_write
+        if prior and seq == worker.input_seq and digest == worker.input_digest:
+            return prior
+        if seq != worker.input_seq + 1 or (prior and not prior.done()):
+            raise HarnessError("reused or out-of-order worker input sequence")
 
         async def write() -> dict:
-            async with worker.stdin_lock:
-                await worker.process.write(
-                    data, input_uuid=str(uuid.uuid5(_EXEC_INPUT_NAMESPACE, request_id))
-                )
+            await worker.process.write(data)
             return {}
 
-        return self._mutate(write())
+        worker.input_seq, worker.input_digest = seq, digest
+        worker.last_write = self._mutate(write())
+        return worker.last_write
 
     async def handle(self, body: dict) -> dict:
-        """Replay open/write HTTP requests. Local FUSE calls need no replay receipts."""
-        if self.closed:
-            raise HarnessError("split execution bridge is closed")
-        request_id = body.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
-            raise HarnessError("split execution requires a request_id")
+        """Open or address a registered worker by its stable process ID."""
         process_id = body.get("process_id")
         if not isinstance(process_id, str) or not process_id:
             raise HarnessError("split execution requires a process_id")
@@ -298,32 +276,19 @@ class ExecutionConnection:
                 return await asyncio.shield(self._mutate(kill()))
             return {"exit_code": await process.wait()}
 
-        fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).digest()
-        if receipt := self.receipts.get(request_id):
-            if receipt.fingerprint != fingerprint:
-                raise HarnessError("split execution request_id was reused")
-            return await asyncio.shield(receipt.task)
-
-        self._evict_receipts()
-        if len(self.receipts) >= _MAX_RECEIPTS:
-            raise HarnessError("split execution exceeded its request receipt budget")
         if operation == "open":
             task = self.open_worker(process_id, body.get("worker", ""))
         elif operation == "write":
+            seq = body.get("seq")
+            if type(seq) is not int or seq < 1:
+                raise HarnessError("invalid worker input sequence")
             try:
                 data = base64.b64decode(body["data"], validate=True)
             except (KeyError, ValueError, TypeError) as error:
                 raise HarnessError("invalid split stdin payload") from error
-            task = self.write_worker(process_id, data, request_id)
+            task = self._write_worker(process_id, data, seq)
         else:
             raise HarnessError(f"unknown split execution operation {operation!r}")
-
-        def forget_failure(done: asyncio.Task[dict]) -> None:
-            if done.cancelled() or done.exception() is not None:
-                self.receipts.pop(request_id, None)
-
-        task.add_done_callback(forget_failure)
-        self.receipts[request_id] = _Receipt(fingerprint, task)
         return await asyncio.shield(task)
 
     async def _reap(self) -> None:
@@ -382,7 +347,5 @@ class ExecutionConnection:
                 "Timed out waiting for split workers to exit",
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
-        self.receipts.clear()
-        self._delivered.clear()
         self.workers.clear()
         await self._reap()

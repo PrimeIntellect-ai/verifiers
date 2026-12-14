@@ -14,6 +14,9 @@ from pathlib import Path
 
 import httpx
 
+if __package__:
+    from verifiers.v1.runtimes.session_client import SessionClient
+
 _HEADER = struct.Struct("!QI")
 _LIMIT = 16 * 1024 * 1024
 _REFUSED = "Supervisor callbacks are unavailable in split execution"
@@ -48,46 +51,31 @@ def _packets(buffer: bytearray, framed: bool) -> Iterator[tuple[bytes, dict]]:
 
 
 class Bridge:
-    def __init__(
-        self, client: httpx.AsyncClient, base_url: str, protocol: str, mcp_configs: dict
-    ):
+    def __init__(self, client: SessionClient, protocol: str, mcp_configs: dict):
         self.client = client
         self.protocol = protocol
-        self.url = f"{base_url}/execution"
-        self.tool_url = f"{base_url}/tool"
         self.mcp_configs = mcp_configs
         self.pid = uuid.uuid4().hex
         self.history: dict[str, asyncio.Future] = {}
         self.writing = asyncio.Lock()
+        self.input_seq = 0
         self.output = asyncio.Lock()
         self.slots = asyncio.Semaphore(16)
 
-    async def post(self, url: str, body: dict) -> dict:
-        for attempt in range(4):
-            try:
-                response = await self.client.post(url, json=body)
-                return response.raise_for_status().json()
-            except httpx.TransportError:
-                if attempt == 3:
-                    raise
-                await asyncio.sleep(0.2 * (attempt + 1))
-        raise AssertionError("unreachable")
-
     async def rpc(self, operation: str, **kwargs) -> dict:
-        # Keep the receipt ID stable across transport retries.
-        return await self.post(
-            self.url,
-            dict(
-                operation=operation,
-                process_id=self.pid,
-                request_id=uuid.uuid4().hex,
-                **kwargs,
-            ),
+        return await self.client.rpc(
+            "execution",
+            operation=operation,
+            process_id=self.pid,
+            **kwargs,
         )
 
     async def write(self, data: bytes) -> None:
         async with self.writing:
-            await self.rpc("write", data=base64.b64encode(data).decode())
+            await self.rpc(
+                "write", seq=self.input_seq + 1, data=base64.b64encode(data).decode()
+            )
+            self.input_seq += 1
 
     async def emit(self, data: bytes) -> None:
         async with self.output:
@@ -103,7 +91,7 @@ class Bridge:
             ready = False
             try:
                 async with self.client.stream(
-                    "GET", self.url + "/stream", params=params
+                    "GET", "execution/stream", params=params
                 ) as reply:
                     if reply.status_code in (502, 503, 504):
                         raise httpx.ReadError(
@@ -148,13 +136,10 @@ class Bridge:
         ):
             return await self.write(packet)
         params = message.get("params") or {}
-        verdict = await self.post(
-            self.tool_url,
-            {
-                "tool_call_id": "rlm:" + str(message["id"]),
-                "name": params["name"] if method == "tool" else method,
-                "arguments": params["args"] if method == "tool" else params,
-            },
+        verdict = await self.client.tool(
+            "rlm:" + str(message["id"]),
+            params["name"] if method == "tool" else method,
+            params["args"] if method == "tool" else params,
         )
         action = verdict["action"]
         if action == "allow":
@@ -339,15 +324,11 @@ class Bridge:
 
 
 async def main(
-    secret: str, worker: str, module_dir: str | None = None, **config
+    base_url: str, secret: str, worker: str, module_dir: str | None = None, **config
 ) -> int:
     if module_dir:
         sys.path.insert(0, module_dir)
-    async with httpx.AsyncClient(
-        headers={"Authorization": f"Bearer {secret}"},
-        timeout=httpx.Timeout(3600, connect=10),
-        trust_env=False,
-    ) as client:
+    async with SessionClient(base_url, secret, timeout=3600) as client:
         return await Bridge(client, **config).run(worker)
 
 

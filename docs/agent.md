@@ -97,37 +97,26 @@ format_violation = -1.0
 
 ## Retries and checkpoints
 
-`[env.agent.retries]` sets a retry budget per error type: `rules` are checked in order, and the first rule where all fields match sets the budget for that error; unmatched errors use the top-level `max_retries` budget.
+Use `[env.agent.retries]` to set retry budgets by error type. The first matching rule wins. Unmatched errors use `max_retries`.
 
-Rollout checkpointing is on by default: a rollout can be snapshotted, and a retry restores the newest snapshot of the box and continues the trace from there, instead of starting over.
-
-By default a rollout takes a snapshot only when its owner saves it (`save_all`, below). `interval` (in seconds) schedules periodic snapshots during harness execution, including long stretches without model calls. This covers failures that leave no box to snapshot: the box died, or the harness program crashed.
-
-Without a snapshot, a retry starts over.
-
-A snapshot holds the box's files and its memory. The restored box continues every process where the snapshot stopped it: the harness program, its sub-agents and shells, and the task's own processes. The harness gets no notice and starts no new process; a model call that was open is asked again. The snapshot stops the box for a few seconds.
-
-A rollout takes snapshots only when all of these hold. Otherwise a retry starts over, with a warning once per harness and runtime:
-
-- The runtime takes memory snapshots (`SUPPORTS_MEMORY_SNAPSHOTS`: prime).
-- The harness runs detached from the host (`SUPPORTS_MEMORY_RESTORE`: every built-in harness but browser-use).
-- The rollout runs in a box of its own, or in a borrowed box (an agentic judge in the box of the run it scores) that is not on a private network.
-- Each of the rollout's tool servers runs on a Prime VM of its own (a Prime `runtime` on its toolset, beside a Prime box), or the rollout has none. The rollout has no shared tools and no services of its own: they reach the host at an address that does not follow the box to its restore.
-
-A tool server on a VM of its own is snapshotted with the box in one pause of their private network, and restored beside it with its memory. The harness reaches each tool server VM through a relay in the box at `127.0.0.1`, so its connections survive a restore. The snapshot waits until no call between the box and a tool server VM is open, for at most 60 s, and the relays send no new call until the stop ends. These limits remain:
-
-- A tool server that changes its state on its own (a timer, a background job) can change it while the box and its VMs stop one after the other.
-- A restore does not undo what a tool server or the box did outside: a write to an outside service before the restore stays.
-- After a restore, a tool server VM has a new address: its own connections to outside services break, and it must open new ones.
-- After a restore, the clocks of the box and its VMs jump forward: a session or token that expires by time may have expired.
-- Traffic from the box to a tool server VM that bypasses the relay (a shell command that calls the VM by its LAN name) is not held, and after a restore that name reaches no VM.
-
-A retry also starts over when a restore fails before the restored attempt's first new turn. Every snapshot is deleted once the run is final. Set `--no-env.agent.checkpoint` to turn it off.
+On Prime, a retry can continue from the latest usable checkpoint. A rollout normally takes one when its owner calls `save_all()`. Set `interval` to capture periodically as well, including during long stretches without model calls. A retry starts over if there is no checkpoint or if the restore fails before the first new turn.
 
 ```toml
 [env.agent.checkpoint]
-# interval = 600   # capture every ten minutes during execution
-keep = "last"  # snapshots kept while the rollout runs: "last", or every k-th plus the newest
+interval = 600  # every ten minutes during execution
+keep = "last"   # or keep every k-th checkpoint plus the newest
 ```
 
-An owner that outlives its process, such as a training run that stops and resumes, saves its running rollouts instead of waiting for a failure. `verifiers.v1.restore.save_all()` takes a memory snapshot of every running rollout of the process now and returns the trace of each as plain data the owner stores. The trace holds everything a restore needs, on the entry of its checkpoint. A later process continues a rollout from its saved trace with `RunSlot(task, id=..., restore=trace)` (or `Agent.run(task, restore=trace)`): same trace, a new box, and the harness program still running. With `hold=True`, a save can take ownership of a recent periodic snapshot within the configured interval. A resume then repeats work since that capture. Each snapshot transfers to one owner. Fresh captures reset the periodic timer. The owner holds these snapshots; it deletes them with `PrimeBackend.discard` once nothing will restore them. A saved trace continues one rollout. For an episode with more than one agent run, `episode_restore_point(slot, saved)` builds the episode's restore point from what `save_all` returned, and `RunSlot(task, id=..., restore=point)` continues it: the env's program runs again, a finished agent call returns its saved trace, a running one continues from its snapshot, and one that had not started runs fresh. An agentic judge that the save took during its run continues in the box it borrowed, and the run it scores restores that box and scores again. A call asked for another task than at the save starts the episode over. An episode has no restore point when one of its running calls has none, for example an interaction.
+A live checkpoint includes **both the harness VM and the workspace VM**. Prime pauses the rollout’s LAN to capture their files, memory, and any dedicated tool VMs together. The harness retains sub-agents, tool decisions, and open files. Task processes and shells resume in the workspace. The evaluator restores the trace and can replay a response that the harness missed during the pause.
+
+Checkpointing requires a harness with `SUPPORTS_MEMORY_RESTORE` and a runtime with memory snapshots. Docker, Browser Use, interactive sessions, shared tools, and task deployments with services start fresh on retry. Tool servers must run on their own Prime VMs or support checkpointing inside the pair. An agent that borrows a workspace can save it only if it has no other LAN peers. Its own harness VM and the borrowed workspace pause separately.
+
+Calls to dedicated tool VMs go through the harness session server on loopback. A capture waits up to 60 seconds for outstanding calls to finish and holds new calls until the VMs resume. Direct LAN traffic from shell commands bypasses that protection. A restore can change VM addresses and interrupt external connections. Check expiring tokens and make external writes safe to repeat. Restoring a VM cannot undo those writes.
+
+Set `--no-env.agent.checkpoint` to disable checkpointing. At the end of the run, verifiers deletes checkpoints that have no owner.
+
+### Continuing in another process
+
+Use `verifiers.v1.restore.save_all()` to capture running rollouts. Store the returned traces and pass a saved trace to `RunSlot(task, id=..., restore=trace)` or `Agent.run(task, restore=trace)` in the next process. With `hold=True`, a save can claim a recent periodic snapshot and repeat work since that capture. Each snapshot has one owner. The owner must call `PrimeBackend.discard` on all of its VM snapshots when finished.
+
+For episodes with multiple agent runs, build `point = episode_restore_point(slot, saved)` and use `RunSlot(task, id=..., restore=point)`. As the environment runs again, completed calls return saved traces, active calls resume, and new calls start fresh. An agentic judge resumes with its borrowed workspace and the parent reruns scoring. A changed task restarts the episode. Every active call must be saveable to produce an episode restore point.

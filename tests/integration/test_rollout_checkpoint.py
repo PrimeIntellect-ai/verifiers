@@ -27,6 +27,8 @@ from tool_tick_restore import EXPECTED as TICKS
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.env import RunSlot
+from verifiers.v1.errors import ProviderError
+from verifiers.v1.interception.server import ModelExchange
 from verifiers.v1.restore import LIVE, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.utils.loaders import harness_class, load_environment
@@ -138,48 +140,6 @@ async def assert_no_leaks(taken: list[str]) -> None:
     assert leaked == {}
 
 
-async def restored_trace(
-    run, harness, harness_runtime, *, fail_turn: int, **checkpoint
-):
-    (episode,) = await run(
-        "memory-restore-v1",
-        harness=harness,
-        runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": fail_turn}},
-        env={
-            "agent": {
-                "retries": RETRIES,
-                "checkpoint": checkpoint,
-            }
-        },
-        max_turns=12,
-        max_tokens=4096,
-    )
-    (trace,) = episode.traces
-    assert trace.ok, [error.message for error in trace.errors]
-    if not trace.errors:
-        # The harness handled the failed reply itself and finished its run: nothing
-        # failed, so nothing was restored.
-        pytest.skip(f"{harness.id} recovers from a failed model call by itself")
-    # The process `setup` started kept its memory across the restore.
-    assert trace.reward == 1.0
-    assert [error.type for error in trace.errors] == ["ProviderError"]
-    assert [(error.attempt, error.stage) for error in trace.errors] == [(1, "agent")]
-    assert trace.attempt == 2
-    assert trace.has_restored
-    assert trace.agent.runtime is not None
-    restored_from = trace.agent.runtime.checkpoint
-    assert [c.id for c in trace.checkpoints if c.restored] == [restored_from]
-    # The harness program never restarted: one root.
-    assert sum(node.parent is None for node in trace.nodes) == 1
-    # Every turn kept has its call; the failed turn's call stays, unlinked.
-    assert [call.node for call in trace.calls if call.node is not None] == [
-        i for i, node in enumerate(trace.nodes) if node.sampled
-    ]
-    assert any(call.node is None for call in trace.calls)
-    return trace
-
-
 async def saved_rollout(config, ctx, ready=lambda trace: trace.num_turns >= 1):
     """Run the config's one rollout until `ready(trace)`, checkpoint it with `save_all`,
     and cancel it with everything it holds. Returns its slot and its restore point. By
@@ -207,13 +167,61 @@ async def saved_rollout(config, ctx, ready=lambda trace: trace.num_turns >= 1):
 
 
 @pytest.mark.parametrize("harness,harness_runtime", grid(needs=NEEDS), indirect=True)
-async def test_retry_restores_checkpoint(run, taken, harness, harness_runtime):
+async def test_retry_restores_checkpoint(
+    run, taken, harness, harness_runtime, monkeypatch
+):
     """A timed capture lets a failed harness resume in its original process."""
     shell = harness_class(harness.id).EXECUTES_CODE
     fail_turn = 2 if shell else 1
-    trace = await restored_trace(
-        run, harness, harness_runtime, fail_turn=fail_turn, interval=15
+    fetch = ModelExchange.fetch
+
+    async def fail_first_attempt(self, body, turn=None):
+        # Only the evaluator sees checkpoint durability and the retry number.
+        # Keep the gateway request in flight until it is captured.
+        trace = self.attempt.session.trace
+        if trace.attempt == 1 and trace.num_turns + 1 >= fail_turn:
+            async with asyncio.timeout(180):
+                while not any(point.time.end for point in trace.checkpoints):
+                    await asyncio.sleep(0.2)
+            raise ProviderError("injected mid-rollout failure", status_code=400)
+        return await fetch(self, body, turn)
+
+    monkeypatch.setattr(ModelExchange, "fetch", fail_first_attempt)
+    (episode,) = await run(
+        "memory-restore-v1",
+        harness=harness,
+        runtime=harness_runtime,
+        env={
+            "agent": {
+                "retries": RETRIES,
+                "checkpoint": {"interval": 15},
+            }
+        },
+        max_turns=12,
+        max_tokens=4096,
     )
+    (trace,) = episode.traces
+    assert trace.ok, [error.message for error in trace.errors]
+    if not trace.errors:
+        # The harness handled the failed reply itself and finished its run: nothing
+        # failed, so nothing was restored.
+        pytest.skip(f"{harness.id} recovers from a failed model call by itself")
+    # The process `setup` started kept its memory across the restore.
+    assert trace.reward == 1.0
+    assert [error.type for error in trace.errors] == ["ProviderError"]
+    assert [(error.attempt, error.stage) for error in trace.errors] == [(1, "agent")]
+    assert trace.attempt == 2
+    assert trace.has_restored
+    assert trace.agent.runtime is not None
+    restored_from = trace.agent.runtime.checkpoint
+    assert [c.id for c in trace.checkpoints if c.restored] == [restored_from]
+    # The harness program never restarted: one root.
+    assert sum(node.parent is None for node in trace.nodes) == 1
+    # Every turn kept has its call; the failed turn's call stays, unlinked.
+    assert [call.node for call in trace.calls if call.node is not None] == [
+        i for i, node in enumerate(trace.nodes) if node.sampled
+    ]
+    assert any(call.node is None for call in trace.calls)
     if shell:
         assert trace.num_turns >= 2
         assert trace.metrics["copied"] == 1.0
@@ -234,7 +242,6 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         max_turns=12,
         max_tokens=4096,
     )
@@ -291,7 +298,6 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         max_turns=12,
         max_tokens=4096,
     )
@@ -581,7 +587,6 @@ async def test_held_save_inside_rlm_cell(
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         env={"agent": {"checkpoint": {"interval": 150}, "retries": {"max_retries": 0}}},
         client=command_model,
         rollout_timeout=600,

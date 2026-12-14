@@ -18,7 +18,7 @@ compaction = { summarize_at_tokens = 100000 }
 
 Prime is the default. Each rollout gets a **harness sandbox** for the agent and its credentials and a **workspace sandbox** for the task, shell commands, and grading. The pair shares a private LAN. The harness session server talks directly to the workspace’s `sandboxd` on port `49983`. File tools see the workspace working directory through FUSE. On Docker, the same two roles run in separate containers and share a named volume at that directory.
 
-When using native file tools, choose an absolute working directory such as `/app` or `/workspace`. The shared mount must leave system directories, `/root`, and the framework’s staging areas under `/tmp` and `/var/tmp` private. The task’s `agent_user` applies to commands and file access in the workspace. FUSE issues requests as that user. Docker runs the harness process with the corresponding numeric UID and GID when sharing the volume.
+When using native file tools, choose an absolute working directory such as `/app` or `/workspace`. The shared mount must leave system directories, `/root` and its hidden configuration directories, and the staging areas under `/tmp` and `/var/tmp` private. The task’s `agent_user` applies to commands and file access in the workspace. FUSE issues requests as that user. Docker runs the harness process with the corresponding numeric UID and GID when sharing the volume.
 
 | Harness | Workspace access |
 | --- | --- |
@@ -35,7 +35,7 @@ The Prime mount caches successful lookups and directory listings for up to 15 se
 
 Each Prime filesystem request has a five-second budget. After a timeout, new requests fail fast with `EIO` for up to five seconds before one probes for recovery. The harness does not replay a write when a reply is lost. Check the workspace before retrying a failed edit, since a write may already have taken effect. A memory checkpoint skips a busy session if its commands cannot settle within five seconds.
 
-Use workspace shell commands for named pipes. Prime rejects native file opens on pipes, and Docker checks the paths supplied to native file tools for existing pipes. Foreground shell tools retain the beginning and end of long output. For a full log, redirect the command to a workspace file.
+Use workspace shell commands for named pipes. Prime rejects native file opens on pipes. Docker checks the paths supplied to native tools in the harness container, including symlink targets, before opening files. Foreground shell tools retain the beginning and end of long output. For a full log, redirect the command to a workspace file.
 
 Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). Codex, RLM, Prime Agent and the standalone filesystem interpreter use `/var/tmp/agent-tools`. The setup user needs write access there and the task user needs execute access.
 
@@ -81,12 +81,14 @@ Use `env.harness` for the agent and `env.workspace` for task commands. Only the 
 Declare the capabilities your harness implements.
 
 - `NEEDS_WORKSPACE_FS` mounts the workspace working directory for native file tools.
-- `APPENDS_SYSTEM_PROMPT`: passes `TaskData.system_prompt` as a separate system message; when `False`, `resolve_prompt` prepends it to the first user message instead.
-- `SUPPORTS_MCP`: indicates that `launch` wires `env.mcp` (`Mapping[str, MCPEndpoint]`) into the program.
-- `SUPPORTS_RESUME`: indicates that a multi-turn exchange can restart from the conversation so far (programs with native session state should override `resume` or `session` instead). Note that live mid-turn steering requires a `HarnessSession` that implements `steer`; conversation resume support alone is not enough (see [message delivery](agent.md#messages-during-an-active-turn)).
-- `SUPPORTS_MEMORY_RESTORE`: indicates that a box restored from a memory snapshot continues the harness (`agent.checkpoint`). The program must run as a job of the box that the host only waits for (`runtime.run(..., program=current_program.get())`), keep no connection to the host open, and reach the host only through the endpoint it was given: the harness session reconnects to the new interception server on restore.
-- `SUPPORTS_SKILLS`: indicates that the harness calls `install_skills` to copy configured skills into the directory where the program discovers them.
-- `SUPPORTS_TOOL_INTERCEPTION`: indicates that the harness checks tool calls against the rollout's tool gate (`env.gate_url`) before executing them.
+- `APPENDS_SYSTEM_PROMPT` keeps `TaskData.system_prompt` separate. Otherwise `resolve_prompt` prepends it to the first user message.
+- `SUPPORTS_MCP` means `launch` connects the program to the endpoints in `env.mcp`.
+- `SUPPORTS_RESUME` restarts from the conversation history. Override `resume` or `session` for native session state. Live [steering](agent.md#messages-during-an-active-turn) requires `HarnessSession.steer`.
+- `SUPPORTS_MEMORY_RESTORE` means the harness process survives a Prime checkpoint. Use `env.harness.run(..., program=env.program)` and send model calls to `env.endpoint`. The harness session server reconnects to the evaluator after restore.
+- `SUPPORTS_SKILLS` means the harness calls `install_skills` where the program discovers them.
+- `SUPPORTS_TOOL_INTERCEPTION` means the harness consults `env.gate_url` before executing tools.
+
+ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 
 Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Return a `RemoteToolHandler` from `def remote_tools(self, connection)` to handle model tool calls. This method runs alongside the tool gate in the Prime harness VM or on the evaluator for Docker. For example, `WorkspaceShellTools` runs shell commands on `connection.runtime` while the harness reads and edits files through the mount.
 

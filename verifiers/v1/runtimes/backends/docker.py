@@ -143,8 +143,8 @@ class ContainerProcess(RuntimeProcess):
         self._pid = pid
         self.stdout, self.stderr = process.stdout, process.stderr
 
-    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
-        await self._process.write(data, input_uuid=input_uuid)
+    async def write(self, data: bytes) -> None:
+        await self._process.write(data)
 
     async def wait(self) -> int:
         return await self._process.wait()
@@ -842,11 +842,13 @@ class DockerBackend(RuntimeBackend):
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
         parent = shlex.quote(str(PurePosixPath(path).parent))
+        # Some Docker daemons inherit umask 000. Native plugins reject writable
+        # paths, and staging must never relax a stricter mask.
         code, _, stderr = await _communicate(
             *self._exec_argv({}, user=runtime.user, stdin=True),
             "sh",
             "-c",
-            f"mkdir -p {parent} && cat > {shlex.quote(path)}",
+            f"umask go-w && mkdir -p -- {parent} && cat > {shlex.quote(path)}",
             input=data,
         )
         if code != 0:

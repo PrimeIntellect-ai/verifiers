@@ -116,10 +116,18 @@ async def test_network_guidance(runtime_config, default, override):
         assert policy["network_guidance"] is expected
 
 
-async def test_rlm_image_input_is_opt_in():
+async def test_rlm_policy_preserves_explicit_overrides():
     default = await _sent_contract(RLMHarnessConfig(id="rlm"), DockerConfig())
     enabled = await _sent_contract(
-        RLMHarnessConfig(id="rlm", vision=True), DockerConfig()
+        RLMHarnessConfig(
+            id="rlm", vision=True, compaction={"max_attempts": 2}, max_total_tokens=0
+        ),
+        DockerConfig(),
     )
     assert "vision" not in default["policy"]
-    assert enabled["policy"]["vision"] is True
+    assert enabled["policy"] == {
+        "vision": True,
+        "compaction": True,
+        "max_compaction_attempts": 2,
+        "max_total_tokens": None,
+    }

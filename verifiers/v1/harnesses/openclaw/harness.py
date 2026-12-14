@@ -185,7 +185,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
                 f"{gate_dir}/openclaw.plugin.json", json.dumps(GATE_MANIFEST).encode()
             ),
             env.harness.write(config_path, json.dumps(config).encode()),
-            self.install_skills(env, skills_dir, mirror=True),
+            self.install_skills(env),
         )
 
         process_env = {

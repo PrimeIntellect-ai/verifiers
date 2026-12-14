@@ -63,8 +63,7 @@ class SubprocessProcess(RuntimeProcess):
         self.stdout = read_stream(process.stdout)
         self.stderr = read_stream(process.stderr)
 
-    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
-        del input_uuid
+    async def write(self, data: bytes) -> None:
         self._stdin.write(data)
         await self._stdin.drain()
 

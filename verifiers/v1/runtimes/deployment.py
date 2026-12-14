@@ -198,12 +198,6 @@ class Deployment:
         self.resources = AsyncExitStack()
         self._close_task: asyncio.Task[None] | None = None
 
-    @property
-    def destroys_workspace_on_close(self) -> bool:
-        """Whether closing this deployment deletes the workspace VM outright (so
-        host-side worker cleanup can be skipped on shutdown)."""
-        return self.borrowed_runtime is None and self.execution_backend.type == "prime"
-
     async def own(self, backend: RuntimeBackend) -> None:
         """Register cleanup before startup can partially fail."""
         register(backend)
@@ -383,14 +377,12 @@ class Deployment:
                 raise result
         return snapshots
 
-    def stray_snapshots(self) -> list[Snapshot]:
-        return list(
-            {
-                snap.id: snap
-                for vm in self.snapshot_backends.values()
-                for snap in vm.stray_snapshots
-            }.values()
-        )
+    def stray_snapshots(self) -> dict[str, Snapshot]:
+        return {
+            snap.id: snap
+            for vm in self.snapshot_backends.values()
+            for snap in vm.stray_snapshots
+        }
 
     async def close(self) -> None:
         if self._close_task is None:

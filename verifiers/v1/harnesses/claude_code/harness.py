@@ -39,7 +39,7 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             f"{config_dir}/settings.json",
             json.dumps({"permissions": permissions}).encode(),
         )
-        await self.install_skills(env, f"{config_dir}/skills")
+        await self.install_skills(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         session_meta = {
             "claudeCode": {

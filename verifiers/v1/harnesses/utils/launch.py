@@ -13,6 +13,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.acp import ACPHarness
 from verifiers.v1.configs.harness import HarnessConfig
+from verifiers.v1.dialects import chat_stream
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import (
@@ -26,8 +27,7 @@ from verifiers.v1.harnesses.utils.remote_shell import (
     WorkspaceShellTools,
     shell_tool_names,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes import ProgramResult, Runtime, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.types import Messages
 
@@ -35,7 +35,8 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 # The program runs in the prepared image, isolated from imports in the workspace.
 CHAT_PROGRAM_SOURCE = "\n".join(
-    inspect.getsource(module) for module in (mcp, compaction, core)
+    inspect.getsource(module)
+    for module in (session_client, chat_stream, mcp, compaction, core)
 )
 
 
@@ -114,7 +115,7 @@ async def worker_command(
     """Connect the agent's stdio to a registered worker in the workspace."""
     return await _stage_program(
         env.harness,
-        inspect.getsource(execution_bridge),
+        inspect.getsource(session_client) + "\n" + inspect.getsource(execution_bridge),
         {
             "base_url": env.base_url,
             "secret": env.secret,
@@ -185,7 +186,6 @@ async def launch_chat_program(
     policy: CompactionConfig | None = None,
 ) -> ProgramResult:
     """Run the chat loop in the harness, with every tool call gated."""
-    runtime = env.harness
     messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
     if isinstance(prompt, str):
         if prompt:
@@ -193,9 +193,8 @@ async def launch_chat_program(
     else:
         messages.extend(message_to_wire(message) for message in prompt or [])
     request = core.ChatRequest(
-        base_url=env.endpoint,
+        session_url=env.base_url,
         api_key=env.secret,
-        tool_interception_url=env.gate_url,
         model=env.ctx.model,
         messages=messages,
         tools=list(tools),
@@ -204,13 +203,13 @@ async def launch_chat_program(
         servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),
     )
     return await run_python_program(
-        runtime, config.resolved_env, CHAT_PROGRAM_SOURCE, vars(request)
+        env, config.resolved_env, CHAT_PROGRAM_SOURCE, vars(request)
     )
 
 
 async def run_python_program(
-    runtime: Runtime, env: dict[str, str], source: str, request: dict
+    env: ExecutionEnv, process_env: dict[str, str], source: str, request: dict
 ) -> ProgramResult:
     """Pass a program its private JSON request file as the only argument."""
-    command = await _stage_program(runtime, source, request)
-    return await runtime.run(command, env, program=current_program.get())
+    command = await _stage_program(env.harness, source, request)
+    return await env.harness.run(command, process_env, program=env.program)

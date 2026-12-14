@@ -42,7 +42,12 @@ class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
             context_window_tokens=self.config.context_window_tokens,
             max_tokens=env.ctx.sampling.max_tokens or 8192,
             skills_dir="skills" if self.config.skills else None,
-            tool_timeout=self.config.tool_timeout,
+            system_prompt=system_prompt,
+            servers=self.config.mcp_servers(
+                env.mcp,
+                timeout=self.config.tool_timeout,
+                sse_read_timeout=self.config.tool_timeout,
+            ),
             disabled_tools=self.config.disabled_tools or [],
         )
         await self.install_skills(env, "skills")
@@ -50,5 +55,5 @@ class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
             env=self.config.resolved_env,
             command=program,
             prompt=prompt,
-            system_prompt=system_prompt,
+            mcp={},
         )

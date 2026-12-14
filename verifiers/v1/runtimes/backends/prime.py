@@ -182,80 +182,43 @@ def _process_errors():
         raise SandboxError(f"prime process I/O failed: {error}") from error
 
 
-async def _send_input_rpc(
-    client: Any,
-    sandbox_id: str,
-    session_uuid: str,
-    data: bytes,
-    input_uuid: str | None = None,
-) -> None:
-    from prime_sandboxes.rpc_command_session import (
-        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
-        build_command_session_send_input_request,
-    )
-    from prime_sandboxes.sandbox import _PROCESS_INPUT_TIMEOUT_MS
-
-    await client._execute_process_control_rpc(
-        sandbox_id,
-        build_command_session_send_input_request(
-            session_uuid=session_uuid,
-            data=data,
-            input_uuid=input_uuid or str(uuid.uuid4()),
-        ),
-        COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
-        _PROCESS_INPUT_TIMEOUT_MS,
-        "stdin",
-    )
-
-
-_ATTACH_LOCK: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-    weakref.WeakKeyDictionary()
-)
-
-
 async def _attach_process_at(
-    client: Any,
-    sandbox_id: str,
-    session_uuid: str,
-    after_sequence: int = 0,
+    client: Any, sandbox_id: str, session_uuid: str, cursor: int
 ) -> Any:
-    """Attach to an existing sandboxd `command_session` strictly after `after_sequence`.
-
-    Delegates to `client.attach_process` (preserving its `reconnect` handler and
-    command-pool lease) and scopes the Connect/init override strictly to `session_uuid`
-    so concurrent processes on the same event loop are never affected.
-    """
-    if after_sequence == 0:
+    """Resume the SDK's stream at the last frame received before the snapshot."""
+    if not cursor:
         return await client.attach_process(sandbox_id, session_uuid)
 
-    from prime_sandboxes import process as proc_mod
-    from prime_sandboxes import sandbox as sb_mod
+    from types import FunctionType
 
-    loop = asyncio.get_running_loop()
-    lock = _ATTACH_LOCK.setdefault(loop, asyncio.Lock())
-    async with lock:
-        orig_build = sb_mod.build_command_session_connect_request
-        orig_init = proc_mod.AsyncSandboxProcess.__init__
-        target_session = session_uuid
-        target_seq = after_sequence
+    from prime_sandboxes import sandbox as sdk
 
-        def patched_build(session_uuid: str, after_sequence: int = 0):
-            if session_uuid == target_session and after_sequence == 0:
-                return orig_build(session_uuid=session_uuid, after_sequence=target_seq)
-            return orig_build(session_uuid=session_uuid, after_sequence=after_sequence)
+    # The SDK starts both Connect and its replay cursor at zero. Until
+    # attach_process accepts a cursor, give this invocation of its factory
+    # local bindings. Never patch global SDK functions across concurrent VMs.
+    class ResumedProcess(sdk.AsyncSandboxProcess):
+        async def _pump(self):
+            self._cursor.sequence = cursor
+            await super()._pump()
 
-        def patched_init(self, *args, **kwargs):
-            orig_init(self, *args, **kwargs)
-            if self.session_uuid == target_session:
-                self._cursor.sequence = target_seq
+    def connect(*, session_uuid, after_sequence=0):
+        return sdk.build_command_session_connect_request(
+            session_uuid=session_uuid, after_sequence=after_sequence or cursor
+        )
 
-        sb_mod.build_command_session_connect_request = patched_build
-        proc_mod.AsyncSandboxProcess.__init__ = patched_init
-        try:
-            return await client.attach_process(sandbox_id, session_uuid)
-        finally:
-            sb_mod.build_command_session_connect_request = orig_build
-            proc_mod.AsyncSandboxProcess.__init__ = orig_init
+    factory = sdk.AsyncSandboxClient._live_process
+    attach = FunctionType(
+        factory.__code__,
+        dict(
+            vars(sdk),
+            AsyncSandboxProcess=ResumedProcess,
+            build_command_session_connect_request=connect,
+        ),
+        argdefs=factory.__defaults__,
+    )
+    return await attach(
+        client, sandbox_id, session_uuid, sdk._LIVE_PROCESS_NO_TIMEOUT_MS
+    )
 
 
 class PrimeProcess(RuntimeProcess):
@@ -264,16 +227,12 @@ class PrimeProcess(RuntimeProcess):
     def __init__(self, process: Any, backend: PrimeBackend) -> None:
         self._process = process
         self._backend = backend
-        self.session_uuid: str | None = getattr(process, "session_uuid", None)
+        self.session_uuid: str = process.session_uuid
         self._after_sequence = 0
         self._exit_code: int | None = None
         self._pending: dict[str, deque[bytes]] = {"stdout": deque(), "stderr": deque()}
         self._attached = asyncio.Event()
         self._attached.set()
-
-    @property
-    def _detached(self) -> bool:
-        return not self._attached.is_set()
 
     @property
     def stdout(self) -> AsyncIterator[bytes]:
@@ -295,7 +254,6 @@ class PrimeProcess(RuntimeProcess):
                 return
             try:
                 async for chunk in getattr(proc, name):
-                    self._after_sequence = proc._cursor.sequence
                     yield chunk
             except Exception as error:
                 if proc is self._process:
@@ -319,8 +277,6 @@ class PrimeProcess(RuntimeProcess):
         return proc
 
     async def detach(self) -> bool:
-        if self.session_uuid is None:
-            return False
         self._attached.clear()
         proc = await self._disconnect()
         if proc is not None:
@@ -336,61 +292,30 @@ class PrimeProcess(RuntimeProcess):
                         break
                     pending.append(item)
             self._after_sequence = proc._cursor.sequence
-            self._exit_code = getattr(proc, "returncode", None)
+            self._exit_code = proc.returncode
         return True
 
     async def reattach(self) -> None:
-        if not self._detached:
+        if self._attached.is_set():
             return
         if self._exit_code is None:
-            if self.session_uuid is None:
-                raise SandboxError("cannot reattach PrimeProcess without session")
             await self._backend._awake.wait()
             self._process = await _attach_process_at(
                 self._backend._client,
                 self._backend.info.id,
                 self.session_uuid,
-                after_sequence=self._after_sequence,
+                self._after_sequence,
             )
         self._attached.set()
 
-    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
-        if not data:
-            return
-        token = input_uuid or str(uuid.uuid4())
-        for attempt in range(4):
-            await self._backend._awake.wait()
-            snapshots = self._backend._snapshots
-            try:
-                if (
-                    self._backend._client is not None
-                    and self._backend.info.id is not None
-                    and self.session_uuid is not None
-                ):
-                    with _process_errors():
-                        await _send_input_rpc(
-                            self._backend._client,
-                            self._backend.info.id,
-                            self.session_uuid,
-                            data,
-                            input_uuid=token,
-                        )
-                    return
-                assert self._process is not None
-                with _process_errors():
-                    await self._process.write_stdin(data)
-                return
-            except Exception as error:
-                if attempt < 3 and (
-                    snapshots != self._backend._snapshots
-                    or (
-                        not self._backend._awake.is_set()
-                        and self._backend._stopped_by_snapshot(error)
-                    )
-                ):
-                    await self._backend._awake.wait()
-                    continue
-                raise
+    async def write(self, data: bytes) -> None:
+        # The session drains stdin before a checkpoint. The SDK owns the
+        # input UUID and retries for this single write.
+        await self._attached.wait()
+        if self._process is None:
+            raise SandboxError("cannot write to an exited Prime process")
+        with _process_errors():
+            await self._process.write_stdin(data)
 
     async def wait(self) -> int:
         while True:
@@ -422,11 +347,7 @@ class PrimeProcess(RuntimeProcess):
         if self._exit_code is not None:
             self._attached.set()
             return
-        if (
-            self._backend._client is not None
-            and self._backend.info.id is not None
-            and self.session_uuid is not None
-        ):
+        if self._backend._client is not None and self._backend.info.id is not None:
             from prime_sandboxes.rpc_command_session import (
                 COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
                 build_command_session_send_signal_request,

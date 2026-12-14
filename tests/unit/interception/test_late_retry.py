@@ -101,7 +101,7 @@ def _session(url: str) -> RolloutSession:
 
 
 @pytest.fixture
-async def gateway(tmp_path):
+async def gateway(tmp_path, unused_tcp_port):
     async with (
         ScriptedModel() as model,
         InterceptionServer() as host,
@@ -116,12 +116,13 @@ async def gateway(tmp_path):
             box_secret="box",
             gateway=GatewayClient(host.base_url, secret),
             control_socket_path=sock,
+            upstreams={},
         )
-        url = await server.start()
+        await server.start(unused_tcp_port)
 
         async def send(messages, **headers):
             return await http.post(
-                f"{url}/v1/chat/completions",
+                f"http://127.0.0.1:{unused_tcp_port}/v1/chat/completions",
                 json={"model": "scripted", "messages": messages},
                 headers={"Authorization": "Bearer box", **headers},
             )

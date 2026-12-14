@@ -438,6 +438,9 @@ async def test_a_tool_proxy_release_is_retried(monkeypatch):
     class Runtime:
         type = "prime"
 
+        def temp_path(self, name):
+            return f"/tmp/{name}"
+
         async def run(self, argv, env):
             attempts.append(1)
             failed = len(attempts) < 3
@@ -449,10 +452,6 @@ async def test_a_tool_proxy_release_is_retried(monkeypatch):
         return None
 
     monkeypatch.setattr(launcher_module.asyncio, "sleep", sleep)
-    handle = launcher_module.HarnessSessionHandle(
-        Runtime(),  # type: ignore[arg-type]
-        "t",
-        running={"dir": "/r", "url": ""},
-    )
+    handle = launcher_module.HarnessSessionHandle(Runtime())  # type: ignore[arg-type]
     await handle.release_tools()
     assert len(attempts) == 3

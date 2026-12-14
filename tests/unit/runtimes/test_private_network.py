@@ -228,6 +228,10 @@ async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_worksp
         assert backend.direct_lan_active()
         with pytest.raises(SandboxError, match="refused"):
             await client._auth_cache.get_or_refresh("another-workspace")
+        with pytest.raises(SandboxError, match="no Prime API credentials"):
+            await client.client.request("GET", "/sandbox")
+        await client._auth_cache.invalidate("sbx-ws")
+        assert await client._auth_cache.get_or_refresh("sbx-ws") == auth
         backend.pause()
         restored = {**auth, "sandbox_id": "new-ws", "job_id": "new-ws"}
         backend.restore_auth(restored)
@@ -235,6 +239,10 @@ async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_worksp
         fresh = backend._client
         assert fresh is not client and not backend.direct_lan_active()
         assert await fresh._auth_cache.get_or_refresh("new-ws") == restored
+        # A stale evaluator reply cannot bind the restored client to the old VM.
+        await fresh._auth_cache.invalidate("new-ws")
+        with pytest.raises(SandboxError, match="different workspace"):
+            await fresh._auth_cache.get_or_refresh("new-ws")
         backend.resume()
         assert backend._client is fresh
     finally:

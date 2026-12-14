@@ -84,7 +84,7 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
         await env.harness.write(f"{home}/config.yaml", json.dumps(config).encode())
         if not self.config.use_bundled_skill:
             await env.harness.write(f"{home}/.no-bundled-skills", b"")
-        await self.install_skills(env, f"{home}/skills")
+        await self.install_skills(env)
 
         process_env = {
             **self.config.resolved_env,

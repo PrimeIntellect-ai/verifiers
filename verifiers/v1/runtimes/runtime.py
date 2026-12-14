@@ -41,8 +41,8 @@ async def start_control(
     *,
     log: str,
     ready: str,
-) -> str:
-    """Wait inside the harness for a daemon's Unix socket or atomic port file."""
+) -> None:
+    """Wait inside the harness for the daemon's private Unix socket."""
     await runtime.run_background(
         [
             "sh",
@@ -62,11 +62,7 @@ async def start_control(
             "120",
             "sh",
             "-c",
-            (
-                'until [ -S "$1" ]; do '
-                'if [ -s "$1" ]; then exec cat "$1"; fi; '
-                '[ ! -e "$1.failed" ] || exit 1; sleep 0.05; done'
-            ),
+            'until [ -S "$1" ]; do [ ! -e "$1.failed" ] || exit 1; sleep 0.05; done',
             "vf",
             ready,
         ],
@@ -77,7 +73,6 @@ async def start_control(
         raise RuntimeError(
             f"harness daemon startup {reason}: {tail.stdout.strip() or result.stderr}"
         )
-    return result.stdout.strip()
 
 
 async def post_control(

@@ -14,7 +14,6 @@ import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlsplit
@@ -90,7 +89,7 @@ class RuntimeProcess(ABC):
     stderr: AsyncIterator[bytes]
 
     @abstractmethod
-    async def write(self, data: bytes, *, input_uuid: str | None = None) -> None:
+    async def write(self, data: bytes) -> None:
         pass
 
     @abstractmethod
@@ -242,13 +241,6 @@ class Program:
 
     job: dict[str, Any] | None = None
     """The provider's handle of the program while it runs; None before and after."""
-
-
-current_program: ContextVar[Program | None] = ContextVar(
-    "vf_current_program", default=None
-)
-"""The `Program` of the harness segment this task runs (`HarnessSession.turn`), for the
-launch that runs the segment's main program."""
 
 
 @dataclass

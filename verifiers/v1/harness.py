@@ -35,7 +35,7 @@ from verifiers.v1.errors import (
     boundary,
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program, require_separate_harness
+from verifiers.v1.runtimes.base import require_separate_harness
 from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import (
@@ -142,6 +142,10 @@ class ExecutionEnv:
     base_url: str
     secret: str
     mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
+    program: Program = field(default_factory=Program, repr=False, compare=False)
+    """The main harness job to follow across Prime checkpoints."""
+    restored_program: dict[str, Any] | None = None
+    """If present the first turn attaches to this job in the restored harness VM."""
 
     def __post_init__(self) -> None:
         require_separate_harness(self.harness.backend, self.workspace.backend)
@@ -282,51 +286,40 @@ class Harness(ABC, Generic[ConfigT]):
     def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
         """Refuse native modes whose execution cannot satisfy the active policy."""
 
-    async def install_skills(
-        self,
-        env: ExecutionEnv,
-        dest: str,
-        *,
-        mirror: bool = False,
-    ) -> None:
-        """Install skills in the harness, mirroring private paths used by remote tools."""
-        harness, workspace = env.harness, env.workspace
-        if not self.config.skills:
-            return
-        if self.needs_workspace_fs and not PurePosixPath(dest).is_absolute():
-            # Both runtimes see the same working directory through FUSE or a volume.
-            targets = (workspace,)
-        else:
-            targets = (harness, workspace) if mirror else (harness,)
-            if dest not in self.skill_roots:
-                self.skill_roots = (*self.skill_roots, dest)
+    async def install_skills(self, env: ExecutionEnv, dest: str | None = None) -> str:
+        """Expose the same skill paths to the agent and workspace commands."""
+        dest = dest or f"{env.agent_dir}/skills"
+        mounted = self.needs_workspace_fs and not PurePosixPath(dest).is_absolute()
+        if self.config.skills and self.needs_workspace_fs and not mounted:
+            self.skill_roots = (*self.skill_roots, dest)
         for skill in self.config.skills:
             root = PurePosixPath(skill_destination(skill, dest))
-            files = await _skill_files(workspace, skill)
-            for runtime in targets:
-                if (
-                    runtime is workspace
-                    and isinstance(skill, dict)
-                    and PurePosixPath(skill["runtime"]) == root
-                ):
-                    continue
-                await asyncio.gather(
-                    *(
-                        runtime.write(str(root / name), data)
-                        for name, (data, _) in files.items()
-                    )
+            # A relative discovery directory on the shared mount needs only
+            # one copy. Never copy a workspace skill over its own source.
+            targets = [] if mounted else [env.harness]
+            if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
+                targets.append(env.workspace)
+            files = await _skill_files(env.workspace, skill)
+            await asyncio.gather(
+                *(
+                    runtime.write(str(root / name), data)
+                    for runtime in targets
+                    for name, (data, _) in files.items()
                 )
-                scripts = [
-                    str(root / name)
-                    for name, (_, executable) in files.items()
-                    if executable
-                ]
-                if scripts:
+            )
+            scripts = [
+                str(root / name)
+                for name, (_, executable) in files.items()
+                if executable
+            ]
+            if scripts:
+                for runtime in targets:
                     result = await runtime.run(["chmod", "+x", "--", *scripts], {})
                     if result.exit_code:
                         raise HarnessError(
                             f"cannot mark skill files executable: {result.stderr}"
                         )
+        return dest
 
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult
@@ -360,10 +353,6 @@ class Harness(ABC, Generic[ConfigT]):
     async def session(self, env: ExecutionEnv) -> HarnessSession:
         """Create the rollout-scoped handle that drives this harness."""
         return HarnessSession(self, env)
-
-    async def restore_session(self, env: ExecutionEnv) -> HarnessSession:
-        """Stateful harnesses override this to reattach without repeating setup."""
-        return await self.session(env)
 
     async def score(self, trace: Trace, runtime: Runtime) -> None:
         """Run this harness's `@metric` methods over the finished trace, recording
@@ -420,10 +409,7 @@ class HarnessSession:
         self.harness = harness
         self.env = env
         self._closed = False
-        self.program = Program()
-        """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
-        self._attached: dict[str, Any] | None = None
-        """The state of the segment the restored box still runs (`reattach`)."""
+        self._attached = env.restored_program
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         """Deliver a user message during a running turn, if supported by the harness."""
@@ -438,34 +424,22 @@ class HarnessSession:
                 f"harness {self.harness.config.id!r} session is already closed"
             )
         attached, self._attached = self._attached, None
-        token = current_program.set(self.program)
-        try:
-            async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
-                if attached is not None:
-                    result = await self._continue(attached)
-                else:
-                    result = await self._run(messages)
-        finally:
-            current_program.reset(token)
+        async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
+            result = await self._run(messages, attached)
         await self.harness._check_result(self.env.trace, self.env.harness, result)
 
     def memory_state(self) -> dict[str, Any] | None:
-        """What `reattach` needs to continue the running segment in a box restored from
-        a memory snapshot taken now, or None when no segment runs."""
-        if self.program.job is None:
-            return None
-        return {"job": dict(self.program.job)}
+        """The running program to reattach after a checkpoint, if any."""
+        job = self.env.program.job
+        return {"job": dict(job)} if job is not None else None
 
-    def reattach(self, state: dict[str, Any]) -> None:
-        """Prepare this new session for a box restored from a memory snapshot: its
-        first `turn` waits for the segment the box still runs instead of starting
-        one. `state` is what `memory_state` returned when the snapshot was taken."""
-        self._attached = state
-
-    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
-        return await self.env.harness.attach(state["job"], program=self.program)
-
-    async def _run(self, messages: Messages | None) -> ProgramResult:
+    async def _run(
+        self, messages: Messages | None, attached: dict[str, Any] | None
+    ) -> ProgramResult:
+        if attached is not None:
+            return await self.env.harness.attach(
+                attached["job"], program=self.env.program
+            )
         if messages is None:
             return await self.harness.launch(self.env)
         return await self.harness.resume(self.env, messages)

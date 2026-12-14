@@ -7,7 +7,6 @@ from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import stage_tool_program
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
 
@@ -62,6 +61,4 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
         }
-        return await env.harness.run(
-            program, process_env, program=current_program.get()
-        )
+        return await env.harness.run(program, process_env, program=env.program)

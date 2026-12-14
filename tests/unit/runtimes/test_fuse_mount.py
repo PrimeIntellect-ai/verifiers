@@ -115,6 +115,8 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
         "/var",
         "/var/tmp/vf",
         "/root",
+        "/root/.config",
+        "/root/.local/bin",
         "/usr/local/bin",
         "/proc/self",
     ],
@@ -478,9 +480,7 @@ async def test_daemon_unlinks_boot_config_before_loading_hooks(tmp_path, monkeyp
 
     monkeypatch.setattr(hs_mod, "_build_daemon_session", stop_after_parse)
     with pytest.raises(RuntimeError, match="stop-test"):
-        await hs_mod._run_daemon(
-            str(cfg_path), str(tmp_path / "r"), str(tmp_path / "p")
-        )
+        await hs_mod._run_daemon(tmp_path)
 
 
 async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
@@ -651,8 +651,7 @@ async def test_timed_out_write_does_not_run_when_worker_input_unblocks(
     root, fs, bridge = fs_worker
     (root / "ready").touch()
     await fs.call("stat", "ready")
-    (worker,) = bridge.workers.values()
-    async with worker.stdin_lock:
+    async with fs._sending:
         with monkeypatch.context() as patch:
             patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.05)
             with pytest.raises(OSError) as exc:
@@ -729,21 +728,26 @@ async def test_open_reply_before_lost_send_acknowledgement(
 
 
 async def test_lost_opens_and_closes_are_reaped_on_next_request(fs_worker, monkeypatch):
-    root, fs, bridge = fs_worker
+    root, fs, _ = fs_worker
     (root / "held").touch()
     keep = await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
     closing = await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
-    (worker,) = bridge.workers.values()
     with monkeypatch.context() as patch:
         patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.1)
-        async with worker.stdin_lock:
+        async with fs._sending:
             with pytest.raises(OSError, match="timed out"):
                 await fs.call("release", **closing)
-        frames = []
-        patch.setattr(fs, "_deliver", frames.append)
-        with pytest.raises(OSError, match="timed out"):
-            await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
-    [late] = frames
+    # Lose the reply after the open succeeds, even on a busy test runner.
+    with monkeypatch.context() as patch:
+        frame = asyncio.get_running_loop().create_future()
+        patch.setattr(fs, "_deliver", frame.set_result)
+        opening = asyncio.create_task(
+            fs.call("open", "held", flags=os.O_RDONLY, mode=0)
+        )
+        late = await asyncio.wait_for(frame, 5)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
     fs._deliver(late)
     for fh in (closing["fh"], json.loads(late.partition(b" ")[2])["fh"]):
         with pytest.raises(OSError) as closed:
@@ -847,7 +851,6 @@ async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -
     ranged = await fs.call("read", **handle, offset=3, size=4)
     assert base64.b64decode(ranged["data"]) == b"3456"
     await fs.call("release", **handle)
-    assert not bridge.receipts
     (worker,) = bridge.workers.values()
     assert not worker.streams  # No HTTP replay queues for the local FUSE reader.
 
@@ -877,6 +880,8 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> No
     ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
 
     def check_ops() -> None:
+        assert ops.getattr("/")["st_mode"] == ws_dir.stat().st_mode
+        assert ops.statfs("/")["f_blocks"] == os.statvfs(ws_dir).f_blocks
         # 1. Evicting _stat_cache while _dir_cache is warm still finds existing child
         assert "present.txt" in ops.readdir("/", 0)
         ops._stat_cache.clear()

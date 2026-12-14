@@ -557,7 +557,7 @@ async def _handle_tool_request(
 
 
 async def _handle_execution_request(
-    request: web.Request, session: RolloutSession, body: dict
+    _request: web.Request, session: RolloutSession, body: dict
 ) -> web.Response:
     """Shared `/execution` RPC handler for host and harness-side session servers."""
     if session.execution_bridge is None:
@@ -566,16 +566,7 @@ async def _handle_execution_request(
     try:
         result = await session.execution_bridge.handle(body)
         await session.flowing.wait()
-        response = web.json_response(result)
-        try:
-            await response.prepare(request)
-            await response.write_eof()
-        except ConnectionResetError:
-            return response
-        req_id = body.get("request_id")
-        if isinstance(req_id, str):
-            session.execution_bridge.mark_sent(req_id)
-        return response
+        return web.json_response(result)
     except RolloutError as error:
         session.error = error
         return web.json_response({"error": str(error)}, status=400)

@@ -145,7 +145,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
 
     async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
         home = env.agent_dir
-        await self.install_skills(env, f"{home}/skills", mirror=True)
+        await self.install_skills(env)
         command = await worker_command(
             env,
             "codex",

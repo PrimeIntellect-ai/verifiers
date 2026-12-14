@@ -62,37 +62,52 @@ def session():
 
 
 @pytest.fixture
-async def session_server(tmp_path, local_runtime, session):
-    socket = str(tmp_path / "control.sock")
+async def session_server(tmp_path, local_runtime, session, unused_tcp_port):
+    # The absolute workspace cache path can exceed the Unix socket length limit.
+    handle = HarnessSessionHandle(local_runtime.with_env({"TMPDIR": str(tmp_path)}))
     server = HarnessSessionServer(
         session,
         box_secret="box-secret",
         gateway=GatewayClient("http://127.0.0.1:9", "gw-token"),
-        control_socket_path=socket,
+        control_socket_path=handle.control_socket,
+        upstreams={},
     )
     try:
-        handle = HarnessSessionHandle(
-            local_runtime,
-            "t",
-            running={
-                "dir": str(tmp_path),
-                "url": await server.start(),
-            },
-        )
+        await server.start(unused_tcp_port)
+        handle.url = f"http://127.0.0.1:{unused_tcp_port}"
         yield server, handle
     finally:
         await server.stop()
 
 
-async def test_launcher_uses_prepared_image(local_runtime, tmp_path):
+async def test_launcher_stages_sources_but_no_task_state_without_hooks(
+    local_runtime, tmp_path, session, monkeypatch
+):
+    from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
     from verifiers.v1.interception import launcher
 
-    root = tmp_path / "session dir"
-    python, env = await launcher._ensure_session_runtime(
-        local_runtime, str(root), task_cls=None
+    start = AsyncMock()
+    monkeypatch.setattr(launcher, "start_control", start)
+    handle = HarnessSessionHandle(local_runtime.with_env({"TMPDIR": str(tmp_path)}))
+    session.trace.state.artifacts["binary"] = b"\xff"
+    await handle.start(
+        gateway_url="https://gateway",
+        gateway_token="token",
+        bridge=vf.ExecutionConnection(local_runtime),
+        upstreams={},
+        workspace_auth={},
+        harness=NullHarness(NullHarnessConfig(id="null")),
+        task=vf.Task(session.trace.task.data),
+        session=session,
     )
-    assert python == "python3"
+    assert start.call_args.kwargs["ready"] == handle.control_socket
+    root = Path(handle.dir)
+    boot = json.loads((root / "boot.json").read_bytes())
+    assert boot["box_secret"] == handle.secret
+    assert not {"state", "task_cls", "task_data", "task_config"} & boot.keys()
     assert root.stat().st_mode & 0o777 == 0o700
+    _, command, env = start.call_args.args
+    assert command[0] == "python3"
     source = Path(env["PYTHONPATH"]) / "verifiers/v1"
     assert (source / "interception/launcher.py").read_bytes() == Path(
         launcher.__file__
@@ -282,17 +297,17 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
             assert resp.status == 404
 
     original = await handle.quiesce()
-    assert original["state_dirty"] is False and original["state"]["count"] == 1
+    assert "state" not in original
     assert fs.closed == 1
     await handle.resume()
     state = server.session.trace.state
     assert isinstance(state, _CustomState)
     state.count = 42
     changed = await handle.quiesce()
-    assert changed["state_dirty"] is True and changed["state"]["count"] == 42
+    assert changed["state"]["count"] == 42
     await handle.resume()
     final = await handle.finalize()
-    assert final["state_dirty"] is False and final["state"]["count"] == 42
+    assert "state" not in final
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux worker process groups")
@@ -350,7 +365,7 @@ async def test_worker_command_relays_output_and_exit(session_server, local_runti
             await bridge.aclose()
 
 
-async def test_execution_retries_keep_one_receipt_per_delivered_input(monkeypatch):
+async def test_execution_retries_replay_only_the_latest_acknowledgement(monkeypatch):
     from verifiers.v1.runtimes import execution
 
     process = AsyncMock()
@@ -358,29 +373,28 @@ async def test_execution_retries_keep_one_receipt_per_delivered_input(monkeypatc
     bridge.register("worker", ["worker"], {})
     monkeypatch.setattr(bridge, "exec_worker", AsyncMock(return_value=process))
     try:
-        await bridge.handle(
-            {
-                "operation": "open",
-                "worker": "worker",
-                "request_id": "a",
-                "process_id": "w",
-            }
-        )
-        write = {
-            "operation": "write",
-            "request_id": "b",
-            "process_id": "w",
-            "data": "eA==",
-        }
+        start = {"operation": "open", "worker": "worker", "process_id": "w"}
+        await asyncio.gather(bridge.handle(start), bridge.handle(start))
+        bridge.exec_worker.assert_awaited_once()
+        write = {"operation": "write", "seq": 1, "process_id": "w", "data": "eA=="}
         await asyncio.gather(bridge.handle(write), bridge.handle(write))
-        with pytest.raises(HarnessError, match="reused"):
-            await bridge.handle({**write, "data": "eQ=="})
         process.write.assert_awaited_once()
-        bridge.mark_sent("b")
-        bridge.mark_sent("b")
-        monkeypatch.setattr(execution, "_RECEIPT_CHECKPOINT_WINDOW", -1)
-        bridge._evict_receipts()
-        assert list(bridge.receipts) == ["a"]  # Still waiting for delivery.
+        for update in ({"data": "eQ=="}, {"seq": 3}, {"seq": None}):
+            with pytest.raises(HarnessError, match="sequence"):
+                await bridge.handle({**write, **update})
+        await bridge.handle({**write, "seq": 2})
+        with pytest.raises(HarnessError, match="sequence"):
+            await bridge.handle(write)
+        assert [call.args for call in process.write.await_args_list] == [
+            (b"x",),
+            (b"x",),
+        ]
+        # A transport failure can leave delivery uncertain. Replay its error too.
+        process.write.side_effect = BrokenPipeError()
+        for _ in range(2):
+            with pytest.raises(BrokenPipeError):
+                await bridge.handle({**write, "seq": 3})
+        assert process.write.await_count == 3
     finally:
         await bridge.aclose()
 
@@ -648,6 +662,8 @@ async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
     server.fuse_mount = mount
 
     def exercise():
+        assert view.stat().st_mode == workspace.stat().st_mode
+        assert os.statvfs(view).f_blocks == os.statvfs(workspace).f_blocks
         # A job can change a directory between shell calls. A confirmed
         # lookup or a failed open must correct an older listing.
         assert "job" not in os.listdir(view)
@@ -725,7 +741,6 @@ async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
     await mount.mount()
     await asyncio.to_thread(exercise)
     assert not bridge.workers[fs._worker_id].streams
-    assert not bridge.receipts
 
 
 async def test_resume_holds_replies_until_reattached_and_shutdown_reaps_workers(
@@ -951,27 +966,15 @@ async def test_tool_vm_proxy_retries_connect_until_reconfigured(session_server) 
 
 
 async def test_harness_session_handle_failure_detects_dead_daemon(
-    tmp_path, local_runtime
+    local_runtime,
 ) -> None:
-    rt = local_runtime
-    unstarted = HarnessSessionHandle(rt, "t")  # type: ignore[arg-type]
-    assert await unstarted.failure() is None
-
-    def running(name, pid):
-        directory = tmp_path / name
-        directory.mkdir()
-        (directory / "pid").write_text(f"{pid}\n")
-        return HarnessSessionHandle(
-            rt,
-            "t",
-            running={
-                "dir": str(directory),
-                "url": "http://127.0.0.1:9",
-            },
-        )
-
-    assert await running("alive", os.getpid()).failure() is None
-    dead = running("dead", 99999999)
+    dead = HarnessSessionHandle(local_runtime)
+    assert await dead.failure() is None
+    dead._connected.set()
+    Path(dead.dir).mkdir()
+    Path(dead.pid_path).write_text(str(os.getpid()))
+    assert await dead.failure() is None
+    Path(dead.pid_path).write_text("99999999")
     Path(dead.log_path).write_text("fatal: boom\n")
     err = await dead.failure()
     assert isinstance(err, RelayError)
@@ -1070,6 +1073,7 @@ async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
 
 async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     session_server,
+    tmp_path,
 ) -> None:
     from verifiers.v1.harnesses.utils.remote_shell import validate_workspace_tool_paths
 
@@ -1080,7 +1084,17 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         check_volume=check_volume,
     )
     assert reason and "named pipes" in reason
-    check_volume.assert_awaited_once_with(["/app/pipe", "/app/second"])
+    check_volume.assert_awaited_once_with({"/app/pipe": "/app", "/app/second": "/app"})
+
+    # Check a parent traversal against the resolved location, even if
+    # normalizing the submitted path looks like a workspace file.
+    (tmp_path / "here").symlink_to(".")
+    assert await validate_workspace_tool_paths(
+        {"filePath": "here/../private"}, str(tmp_path)
+    )
+    assert not await validate_workspace_tool_paths(
+        {"filePath": "here/task"}, str(tmp_path)
+    )
 
     skill_root = "/tmp/vf-pi-runs/t1/skills"
     skill = f"{skill_root}/project-codeword/SKILL.md"
@@ -1100,6 +1114,8 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     assert await validate("write_file", Path=skill)
     assert await validate("read", path="/tmp/vf-pi-runs/t1/models.json")
     assert await validate("read_file", Path="/tmp/outside.txt")
+    assert await validate("read", path="~/private")
+    assert await validate("read", path="work", FilePath="/tmp/outside.txt")
     assert await validate("apply_patch", patch=f"*** Update File: {skill}\n")
 
     server, handle = session_server

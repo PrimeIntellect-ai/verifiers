@@ -315,6 +315,11 @@ async def test_files(runtime) -> None:
     async with provisioned(runtime) as view:
         data = bytes(range(256)) * 64
         await view.write("vf-check/nested/data.bin", data)
+        if runtime.type == "docker":
+            paths = ["vf-check", "vf-check/nested", "vf-check/nested/data.bin"]
+            modes = await view.run(["stat", "-c", "%a", *paths], {})
+            assert modes.exit_code == 0
+            assert all(int(mode, 8) & 0o022 == 0 for mode in modes.stdout.split())
         assert await view.read("vf-check/nested/data.bin") == data
         assert await view.read("vf-check/nested/data.bin", max_bytes=len(data)) == data
         with pytest.raises(SandboxError):

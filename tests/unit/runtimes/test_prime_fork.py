@@ -326,74 +326,62 @@ def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
 
 
 async def test_prime_process_tracks_and_restores_replay_cursor_sequence(monkeypatch):
-    from prime_sandboxes import process as proc_mod
-    from prime_sandboxes import sandbox as sb_mod
+    from prime_sandboxes import sandbox as sdk
+    from prime_sandboxes.rpc_command_session import command_session_pb2
 
-    class Process:
-        session_uuid = "sess-42"
-        returncode = None
+    constructor = sdk.AsyncSandboxProcess.__init__
+    build = sdk.build_command_session_connect_request
+    connections = []
 
-        def __init__(self, sequence):
-            self._cursor = SimpleNamespace(sequence=sequence)
-            self.stdout = proc_mod._AsyncProcessStream()
-            self.stderr = proc_mod._AsyncProcessStream()
-            self.done = asyncio.Event()
-
-        async def wait(self):
-            await self.done.wait()
-            if self.returncode is None:
-                raise RuntimeError("detached")
-            return self.returncode
-
-        async def detach(self):
-            self.stdout.close()
-            self.stderr.close()
-            self.done.set()
-
-    class AttachClient:
-        async def attach_process(self, sandbox_id, session_uuid):
-            assert (sandbox_id, session_uuid) == ("sb1", "sess-42")
-            connect = sb_mod.build_command_session_connect_request(
-                session_uuid=session_uuid, after_sequence=0
-            )
-            assert connect.after_sequence == 4
-            proc_mod.AsyncSandboxProcess.__init__(resumed)
-            assert resumed._cursor.sequence == 4
-            return resumed
+    async def stream(self, *, request, **kwargs):
+        # Other attaches in this process must see the unmodified SDK.
+        assert sdk.AsyncSandboxProcess.__init__ is constructor
+        assert sdk.build_command_session_connect_request is build
+        connections.append(request.after_sequence)
+        frame = command_session_pb2.ConnectResponse
+        yield frame(event={"start": {"pid": 3, "output_replay": True}})
+        if len(connections) == 1:
+            yield frame(event={"data": {"stdout": b"a", "sequence": 1}})
+            yield frame(event={"data": {"stderr": b"warning", "sequence": 2}})
+            yield frame(event={"data": {"stdout": b"b", "sequence": 3}})
+            yield frame(event={"data": {"stderr": b"!", "sequence": 4}})
+            await asyncio.Future()
+        yield frame(event={"data": {"stdout": b"after", "sequence": 5}})
+        yield frame(event={"data": {"stderr": b"restored", "sequence": 6}})
+        yield frame(event={"end": {"exit_code": 7, "output_sequence": 6}})
 
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    monkeypatch.setattr(proc_mod.AsyncSandboxProcess, "__init__", lambda self: None)
+    monkeypatch.setattr(sdk.ConnectClient, "execute_server_stream", stream)
     backend = PrimeBackend(PrimeConfig())
-    backend._client = AttachClient()
     backend.info.id = "sb1"
-
-    initial, resumed = Process(4), Process(0)
-    initial.stdout.feed(b"a")
-    initial.stderr.feed(b"warning")
-    initial.stdout.feed(b"b")
-    initial.stderr.feed(b"!")
-    proc = prime.PrimeProcess(initial, backend)
-    out = proc.stdout
-    assert await anext(out) == b"a"
-    waiting = asyncio.create_task(proc.wait())
-    await asyncio.sleep(0)
-    assert await proc.detach()
-    assert proc._after_sequence == 4
-    await proc.reattach()
-    resumed.stdout.feed(b"after")
-    resumed.stderr.feed(b"restored")
-    resumed._cursor.sequence = 6
-    resumed.returncode = 7
-    await resumed.detach()
-    assert await asyncio.wait_for(waiting, 1) == 7
-    # A second snapshot after exit has no live worker to attach to. It
-    # preserves both pipes even when some of the first snapshot is still unread.
-    assert await proc.detach()
-    await proc.reattach()
-    assert proc._after_sequence == 6
-    assert [chunk async for chunk in out] == [b"b", b"after"]
-    assert [chunk async for chunk in proc.stderr] == [b"warning", b"!", b"restored"]
-    assert await proc.wait() == await proc.poll() == 7
+    auth = {
+        "gateway_url": "http://lan",
+        "user_ns": "ns",
+        "job_id": "sb1",
+        "token": "test",
+    }
+    async with sdk.AsyncSandboxClient(api_key="test") as client:
+        monkeypatch.setattr(client, "_sandbox_auth", AsyncMock(return_value=auth))
+        backend._client = client
+        initial = await client.attach_process("sb1", "sess-42")
+        proc = prime.PrimeProcess(initial, backend)
+        out = proc.stdout
+        assert await anext(out) == b"a"
+        waiting = asyncio.create_task(proc.wait())
+        await asyncio.sleep(0)
+        assert await proc.detach()
+        assert proc._after_sequence == 4
+        await proc.reattach()
+        assert await asyncio.wait_for(waiting, 1) == 7
+        # A second snapshot after exit has no live worker to attach to. It
+        # preserves both pipes even when some of the first snapshot is still unread.
+        assert await proc.detach()
+        await proc.reattach()
+        assert proc._after_sequence == 6
+        assert [chunk async for chunk in out] == [b"b", b"after"]
+        assert [chunk async for chunk in proc.stderr] == [b"warning", b"!", b"restored"]
+        assert await proc.wait() == await proc.poll() == 7
+        assert connections == [0, 4]
 
 
 def test_prime_run_converts_uncancelled_inner_cancel_to_sandbox_error(monkeypatch):

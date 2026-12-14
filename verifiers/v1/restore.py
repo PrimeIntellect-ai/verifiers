@@ -353,11 +353,6 @@ def scoring_point(
         "state": TypeAdapter(type(trace.state)).dump_python(trace.state, mode="json"),
         "info": copy.deepcopy(trace.info),
         "rewrites": (len(trace.request_rewrites), len(trace.response_rewrites)),
-        "pins": [],
-        "decisions": [],
-        "gated": [],
-        "prepared": {},
-        "replays": {},
     }
     from verifiers.v1.grading import grading_copy, staged_task_state
 

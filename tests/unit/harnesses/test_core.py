@@ -13,6 +13,7 @@ from openai import AsyncOpenAI
 from verifiers.v1.harnesses.utils.compaction import Compactor
 from verifiers.v1.harnesses.utils.core import chat, run_chat_loop
 from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM_SOURCE
+from verifiers.v1.runtimes.session_client import SessionClient
 
 
 def chunk(text: str, finish_reason: str | None = None) -> dict:
@@ -47,7 +48,23 @@ def chunk(text: str, finish_reason: str | None = None) -> dict:
 
 @pytest.mark.parametrize("interruption", [None, "disconnect", "timeout", "eof"])
 async def test_chat_preserves_streamed_reasoning(interruption):
-    events = [chunk("Plan: "), chunk("call ls", "stop")]
+    events = [chunk("Plan: "), chunk("call ls", "tool_calls")]
+    events[0]["choices"][0]["delta"]["tool_calls"] = [
+        {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":'},
+        }
+    ]
+    events[1]["choices"][0]["delta"]["tool_calls"] = [
+        {"index": 0, "function": {"arguments": '"ls"}'}}
+    ]
+    events[1]["usage"] = {
+        "prompt_tokens": 8,
+        "completion_tokens": 2,
+        "total_tokens": 10,
+    }
     content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
     content += "data: [DONE]\n\n"
 
@@ -100,6 +117,14 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     assert all(r.content == requests[0].content for r in requests)
     assert all(stream.closed for stream in streams)
     message = completion.choices[0].message.model_dump(exclude_none=True)
+    assert completion.usage.total_tokens == 10
+    assert message["tool_calls"] == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+        }
+    ]
     assert message["role"] == "assistant"
     assert message["reasoning"] == "Plan: call ls"
     assert message["reasoning_content"] == "Plan: call ls"
@@ -115,12 +140,11 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     ]
 
 
-def test_chat_requires_a_tool_gate(tmp_path):
+def test_chat_requires_a_session(tmp_path):
     request = tmp_path / "chat.json"
     request.write_text(
         json.dumps(
             {
-                "base_url": "http://host/v1",
                 "api_key": "k",
                 "model": "test",
                 "messages": [],
@@ -139,7 +163,7 @@ def test_chat_requires_a_tool_gate(tmp_path):
         capture_output=True,
         timeout=15,
     )
-    assert result.returncode and "tool_interception_url" in result.stderr
+    assert result.returncode and "session_url" in result.stderr
     assert not request.exists()
 
 
@@ -169,13 +193,11 @@ async def test_run_chat_loop_refuses_local_edit(tmp_path):
         async def complete(self, messages):
             return completion, messages
 
-    args = SimpleNamespace(
-        tool_interception_url="https://gate.test/tool", api_key="k", edit_root=None
-    )
+    args = SimpleNamespace(edit_root=None)
     transport = httpx.MockTransport(
         lambda _: httpx.Response(200, json={"action": "allow"})
     )
-    async with httpx.AsyncClient(transport=transport) as client:
+    async with SessionClient("https://gate.test", "k", transport=transport) as client:
         with pytest.raises(RuntimeError, match="allowed local execution"):
             await run_chat_loop(args, FakeCompactor(), [], {}, {}, client)
     assert target.read_text() == "before"

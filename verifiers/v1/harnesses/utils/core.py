@@ -19,7 +19,7 @@ from openai import (
     AsyncOpenAI,
     omit,
 )
-from openai.lib.streaming.chat import AsyncChatCompletionStream
+from openai.types.chat import ChatCompletion
 from tenacity import (
     AsyncRetrying,
     before_sleep_log,
@@ -27,6 +27,11 @@ from tenacity import (
     stop_after_attempt,
     wait_random_exponential,
 )
+
+if __package__:
+    # The isolated script bundles the same stream assembler before this module.
+    from verifiers.v1.dialects.chat_stream import ChatStream
+    from verifiers.v1.runtimes.session_client import SessionClient
 
 if TYPE_CHECKING:
     # The harness bundles this module into the generated script before execution.
@@ -112,56 +117,6 @@ BROWSER_TOOL = {
     },
 }
 
-_STREAMED_MESSAGE_FIELDS = (
-    "role",
-    "reasoning",
-    "reasoning_content",
-    "reasoning_details",
-)
-
-
-def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
-    """Accumulate message fields whose stream semantics differ from the SDK defaults."""
-    if role := delta.get("role"):
-        accumulated["role"] = role
-
-    for field_name in ("reasoning", "reasoning_content"):
-        if value := delta.get(field_name):
-            accumulated[field_name] = accumulated.get(field_name, "") + value
-
-    delta_details = delta.get("reasoning_details") or []
-    if not delta_details:
-        return
-    reasoning_details = accumulated.setdefault("reasoning_details", [])
-    for detail in delta_details:
-        previous = reasoning_details[-1] if reasoning_details else {}
-        detail_type = detail.get("type")
-        content_field = {
-            "reasoning.summary": "summary",
-            "reasoning.text": "text",
-        }.get(detail_type)
-        if (
-            content_field
-            and detail_type == previous.get("type")
-            and all(
-                previous.get(field_name) is None
-                or detail.get(field_name) is None
-                or previous[field_name] == detail[field_name]
-                for field_name in ("id", "index", "format")
-            )
-        ):
-            previous[content_field] = (previous.get(content_field) or "") + (
-                detail.get(content_field) or ""
-            )
-            for field_name in ("id", "index", "signature", "format"):
-                if (
-                    previous.get(field_name) is None
-                    and detail.get(field_name) is not None
-                ):
-                    previous[field_name] = detail[field_name]
-        else:
-            reasoning_details.append(dict(detail))
-
 
 async def chat(
     client: AsyncOpenAI,
@@ -204,47 +159,24 @@ async def chat(
         raise SystemExit(MODEL_TRANSPORT_ERROR_EXIT_CODE) from error
 
 
-async def _read_chat_completion(raw_stream):
-    # Accumulate native deltas without auto-parsing tool arguments or treating
-    # finish_reason="length" as an exception: compaction owns that decision.
-    async with AsyncChatCompletionStream(
-        raw_stream=raw_stream, response_format=omit, input_tools=[]
-    ) as response:
-        completion = None
-        message_overrides: dict[int, dict] = {}
-        async for event in response:
-            if event.type == "chunk":
-                completion = event.snapshot
-                for choice in event.chunk.choices:
-                    delta = choice.delta.model_dump(exclude_none=True)
-                    if any(
-                        delta.get(field_name) for field_name in _STREAMED_MESSAGE_FIELDS
-                    ):
-                        _accumulate_streamed_message(
-                            message_overrides.setdefault(choice.index, {}), delta
-                        )
-        if (
-            completion is None
-            or not completion.choices
-            or any(choice.finish_reason is None for choice in completion.choices)
-        ):
-            raise APIConnectionError(
-                message="Model stream ended before a completion finished",
-                request=raw_stream.response.request,
-            )
-        for choice in completion.choices:
-            overrides = message_overrides.setdefault(choice.index, {})
-            overrides.setdefault("role", "assistant")
-            for field_name, value in overrides.items():
-                setattr(choice.message, field_name, value)
-        return completion
+async def _read_chat_completion(raw_stream) -> ChatCompletion:
+    # Accumulate raw tool inputs and leave length handling to the compactor.
+    stream = ChatStream()
+    async with raw_stream:
+        async for chunk in raw_stream:
+            stream.add(chunk.model_dump(exclude_none=True))
+    if stream.finish_reason is None:
+        raise APIConnectionError(
+            message="Model stream ended before a completion finished",
+            request=raw_stream.response.request,
+        )
+    return ChatCompletion.model_validate(stream.completion())
 
 
 @dataclass
 class ChatRequest:
-    base_url: str
+    session_url: str
     api_key: str
-    tool_interception_url: str
     model: str
     messages: list[dict]
     tools: list[str]
@@ -316,7 +248,7 @@ def edit_file(workspace: str, arguments: dict) -> str:
 
 
 async def execute_tool(
-    client: httpx.AsyncClient, args: ChatRequest, call, dispatch: dict, servers: dict
+    client: SessionClient, args: ChatRequest, call, dispatch: dict, servers: dict
 ) -> dict:
     """Every call needs a verdict, including edits on the mounted directory."""
     name = call.function.name
@@ -324,13 +256,7 @@ async def execute_tool(
         arguments = json.loads(call.function.arguments or "{}")
     except json.JSONDecodeError:
         arguments = call.function.arguments
-    response = await client.post(
-        args.tool_interception_url,
-        headers={"Authorization": f"Bearer {args.api_key}"},
-        json={"tool_call_id": call.id, "name": name, "arguments": arguments},
-    )
-    response.raise_for_status()
-    decision = response.json()
+    decision = await client.tool(call.id, name, arguments)
     action = decision["action"]
     if action == "stop":
         raise RuntimeError(decision["reason"])
@@ -354,7 +280,7 @@ async def run_chat_loop(
     messages: list[dict],
     dispatch: dict,
     servers: dict,
-    tool_client: httpx.AsyncClient,
+    tool_client: SessionClient,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
     while True:
@@ -386,14 +312,14 @@ async def run_chat_loop(
 async def main(args: ChatRequest) -> None:
     bash = "bash" in args.tools
     client = AsyncOpenAI(
-        base_url=args.base_url,
+        base_url=f"{args.session_url}/v1",
         api_key=args.api_key,
         timeout=httpx.Timeout(600.0 if bash else None, connect=5.0),
     )
     native = {"bash": BASH_TOOL, "edit": EDIT_TOOL, "browser": BROWSER_TOOL}
     tools = [native[name] for name in args.tools]
     async with (
-        httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0)) as tool_client,
+        SessionClient(args.session_url, args.api_key) as tool_client,
         AsyncExitStack() as mcp_stack,
     ):
         mcp_tools, dispatch, servers = await asyncio.wait_for(

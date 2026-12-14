@@ -1093,9 +1093,7 @@ class Agent:
                 if handle is not None:
                     handle._active = run
                 try:
-                    continuable = (
-                        await run.restore() if restore is not None else await run.step()
-                    )
+                    continuable = await run.step()
                     while continuable and run.runtime is not None:
                         loop = asyncio.get_running_loop()
                         budget = run._agent_time_remaining

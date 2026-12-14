@@ -233,40 +233,46 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             keep_detached=True,
         )
 
-    def _network_guidance(self, runtime: Runtime) -> bool | None:
-        if self.config.network_guidance is not None:
-            return self.config.network_guidance
-        # The rollout's runtime config already carries the task's network policy.
-        policy = runtime.config
-        if isinstance(policy, NetworkPolicyConfig) and not policy.allow:
-            return False
-        return None
+    def _policy(self, runtime: Runtime) -> dict[str, Any]:
+        # Omit unset options so nano-rlm supplies its own defaults.
+        policy = self.config.model_dump(
+            include={
+                "max_depth",
+                "max_concurrent_subagents",
+                "max_subagent_calls",
+                "delegation_prompt",
+                "exec_timeout",
+                "allow_git",
+                "network_guidance",
+                "max_total_turns",
+                "max_total_tokens",
+                "max_tool_output_bytes",
+            },
+            exclude_none=True,
+        )
+        network = runtime.config
+        if isinstance(network, NetworkPolicyConfig) and not network.allow:
+            policy.setdefault("network_guidance", False)
+        if self.config.max_total_tokens == 0:
+            policy["max_total_tokens"] = None  # explicit null means unbounded
+        if self.config.vision:
+            policy["vision"] = True
+        compaction = self.config.compaction
+        if isinstance(compaction, bool):
+            policy["compaction"] = compaction
+        elif compaction is not None:
+            options = compaction.model_dump(exclude_none=True)
+            if "max_attempts" in options:
+                options["max_compaction_attempts"] = options.pop("max_attempts")
+            policy.update(compaction=True, **options)
+        return policy
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
-        await self.install_skills(env, f"{self._home}/skills", mirror=True)
-        compaction = self.config.compaction
-        policy_knobs: dict[str, Any] = {
-            "max_depth": self.config.max_depth,
-            "max_concurrent_subagents": self.config.max_concurrent_subagents,
-            "max_subagent_calls": self.config.max_subagent_calls,
-            "delegation_prompt": self.config.delegation_prompt,
-            "exec_timeout": self.config.exec_timeout,
-            "allow_git": self.config.allow_git,
-            "network_guidance": self._network_guidance(env.workspace),
-            "max_total_turns": self.config.max_total_turns,
-            "max_total_tokens": self.config.max_total_tokens or None,
-            "max_tool_output_bytes": self.config.max_tool_output_bytes,
-        }
-        if self.config.vision:
-            policy_knobs["vision"] = True
-        if isinstance(compaction, bool):
-            policy_knobs["compaction"] = compaction
-        elif compaction is not None:
-            policy_knobs["compaction"] = True
-            policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
-            policy_knobs["max_compactions"] = compaction.max_compactions
-            policy_knobs["max_compaction_attempts"] = compaction.max_attempts
+        await self.install_skills(env, f"{self._home}/skills")
+        provider = {"base_url": env.endpoint, "api_key": env.secret}
+        if self.config.provider_max_retries is not None:
+            provider["max_retries"] = self.config.provider_max_retries
         appends = [
             text
             for text in (
@@ -279,26 +285,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         payload = {
             "session_id": env.trace.id,
             "model": env.ctx.model,
-            "provider": {
-                "base_url": env.endpoint,
-                "api_key": env.secret,
-                **(
-                    {"max_retries": self.config.provider_max_retries}
-                    if self.config.provider_max_retries is not None
-                    else {}
-                ),
-            },
-            # None = passthrough: the key stays off the wire and nano-rlm's own
-            # default applies.
-            "policy": {
-                **{k: v for k, v in policy_knobs.items() if v is not None},
-                # explicit null: nano-rlm reads it as unbounded (its own default is 1M)
-                **(
-                    {"max_total_tokens": None}
-                    if self.config.max_total_tokens == 0
-                    else {}
-                ),
-            },
+            "provider": provider,
+            "policy": self._policy(env.workspace),
             "system_prompt_path": None,
             "append_to_system_prompt": "\n\n".join(appends) or None,
             "subagent_append_to_system_prompt": (

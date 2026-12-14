@@ -7,7 +7,6 @@ from contextlib import redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated
-from uuid import uuid4
 
 from acp import (
     PROTOCOL_VERSION,
@@ -16,16 +15,10 @@ from acp import (
     stdio_streams,
 )
 from acp.schema import (
-    AgentCapabilities,
     AgentMessageChunk,
-    CloseSessionResponse,
     InitializeResponse,
-    McpCapabilities,
     NewSessionResponse,
     PromptResponse,
-    SessionCapabilities,
-    SessionCloseCapabilities,
-    SessionSystemPromptCapabilities,
     TextContentBlock,
 )
 from openai import APIError
@@ -82,9 +75,7 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
 
 
 _RAW_REASONING_KEY = "_vf_raw_reasoning"
-_raw_reasoning: ContextVar[list[dict] | None] = ContextVar(
-    "_vf_raw_reasoning", default=None
-)
+_raw_reasoning: ContextVar[dict] = ContextVar(_RAW_REASONING_KEY)
 _orig_to_openai_messages = _stirrup_cc.to_openai_messages
 
 
@@ -113,37 +104,21 @@ class _ReasoningChatClient(ChatCompletionsClient):
 
         async def _create(**req_kwargs):
             resp = await orig_create(**req_kwargs)
-            msg = resp.choices[0].message if resp.choices else None
-            raw = {}
-            if msg is not None:
-                details = getattr(msg, "reasoning_details", None)
-                if isinstance(details, list) and details:
-                    raw["reasoning_details"] = details
-                reasoning = getattr(msg, "reasoning", None)
-                if isinstance(reasoning, str) and reasoning:
-                    raw["reasoning"] = reasoning
-            slot = _raw_reasoning.get()
-            if raw and slot is not None:
-                slot.append(raw)
-            if (
-                msg is not None
-                and not getattr(msg, "reasoning_content", None)
-                and "reasoning" in raw
-            ):
+            msg = resp.choices[0].message
+            raw = msg.model_dump(
+                include={"reasoning", "reasoning_details"}, exclude_none=True
+            )
+            _raw_reasoning.set(raw)
+            if raw.get("reasoning") and not getattr(msg, "reasoning_content", None):
                 msg.reasoning_content = raw["reasoning"]
             return resp
 
         self._client.chat.completions.create = _create
 
     async def generate(self, messages, tools):
-        slot: list[dict] = []
-        token = _raw_reasoning.set(slot)
-        try:
-            result = await super().generate(messages, tools)
-        finally:
-            _raw_reasoning.reset(token)
-        if slot:
-            result.metadata[_RAW_REASONING_KEY] = slot[-1]
+        result = await super().generate(messages, tools)
+        if raw := _raw_reasoning.get():
+            result.metadata[_RAW_REASONING_KEY] = raw
         return result
 
 
@@ -189,238 +164,101 @@ class RuntimeSessionAgent(SessionAgent):
         return removed, active
 
 
-class Session:
-    """One worker owns the tool context for its entire lifetime.
-
-    MCP uses task-scoped context managers. Entering in session/new and exiting in
-    session/close's separate RPC task would violate their lifetime rules.
-    """
-
-    def __init__(self, args, servers, system_prompt=None):
-        self.args = args
-        self.servers = servers
-        self.system_prompt = system_prompt
-        self.queue = asyncio.Queue()
-        self.ready = asyncio.get_running_loop().create_future()
-        self.worker = asyncio.create_task(self.run())
-
-    async def run(self):
-        current = None
-        client = None
-        try:
-            args = self.args
-            client = _ReasoningChatClient(
-                model=args.model,
-                base_url=args.base_url,
-                api_key=args.api_key,
-                max_tokens=args.max_tokens,
-                context_window_tokens=args.context_window_tokens,
-                max_retries=0,  # Verifiers owns request recovery.
-            )
-            tools = [RuntimeCodeExecToolProvider(), WebToolProvider()]
-            if self.servers:
-                tools.append(
-                    MCPToolProvider(
-                        MCPConfig.model_validate(
-                            {
-                                "mcpServers": self.servers,
-                            }
-                        )
-                    )
-                )
-            agent = Agent(
-                name="stirrup",
-                client=client,
-                tools=tools,
-                system_prompt=self.system_prompt,
-                max_turns=sys.maxsize,  # Verifiers owns per-run limits.
-            )
-            async with agent.session(
-                skills_dir=args.skills_dir,
-                cache_on_interrupt=False,
-            ) as active_session:
-                # The pinned API requires the parent and its live session state.
-                session = RuntimeSessionAgent.from_agent(
-                    active_session, active_session._output_state
-                )
-                for name in args.disabled_tools:
-                    session.tools.pop(name, None)
-                self.ready.set_result(None)
-                history = []
-                while item := await self.queue.get():
-                    prompt, current = item
-                    session.accepted_history = [*history, UserMessage(content=prompt)]
-                    try:
-                        finish, groups, _ = await session.run(session.accepted_history)
-                    except OutputTokenLimitError as error:
-                        history = session.accepted_history
-                        current.set_exception(error)
-                        current = None
-                        continue
-                    except Exception as error:  # noqa: BLE001 - preserve the original error before MCP teardown can group it
-                        current.set_exception(error)
-                        current = None
-                        return
-                    # run() prepends its system prompt each time. Retain only
-                    # the active tail (including any summary), not compacted groups.
-                    history = groups[-1][1:]
-                    if finish is None:
-                        raise RuntimeError("Stirrup ended without a finish result")
-                    if not current.done():
-                        current.set_result(finish.reason)
-                    current = None
-        except asyncio.CancelledError:
-            if current is not None and not current.done():
-                current.set_result(None)
-        except Exception as error:  # noqa: BLE001 - propagate worker failures to RPC callers
-            target = current if self.ready.done() else self.ready
-            if target is not None and not target.done():
-                target.set_exception(error)
-        finally:
-            if not self.ready.done():
-                self.ready.set_exception(
-                    RuntimeError("Stirrup session closed during setup")
-                )
-            while not self.queue.empty():
-                item = self.queue.get_nowait()
-                if item is not None and not item[1].done():
-                    item[1].set_exception(RuntimeError("Stirrup session is closed"))
-            if client is not None:
-                await client._client.close()
-
-    async def prompt(self, text):
-        if self.worker.done():
-            raise RuntimeError("Stirrup session is closed")
-        future = asyncio.get_running_loop().create_future()
-        await self.queue.put((text, future))
-        return await asyncio.shield(future)
-
-    async def close(self, *, cancel=False):
-        if cancel:
-            self.worker.cancel()
-        else:
-            await self.queue.put(None)
-        await self.worker
-
-
 class StirrupACPAgent:
-    def __init__(self, args):
-        self.args = args
-        self.sessions = {}
+    """One ACP peer, one native session for the lifetime of the harness process."""
+
+    def __init__(self, session):
+        self.session = session
+        self.history = []
+        self.current = None
 
     def on_connect(self, conn):
         self.connection = conn
 
     async def initialize(self, protocol_version, **kwargs):
-        return InitializeResponse(
-            protocol_version=PROTOCOL_VERSION,
-            agent_capabilities=AgentCapabilities(
-                mcp_capabilities=McpCapabilities(http=True, sse=False),
-                session_capabilities=SessionCapabilities(
-                    close=SessionCloseCapabilities(),
-                    system_prompt=SessionSystemPromptCapabilities(),
-                ),
-            ),
-        )
+        return InitializeResponse(protocol_version=PROTOCOL_VERSION)
 
-    async def new_session(self, cwd, mcp_servers=None, system_prompt=None, **kwargs):
-        if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
-            raise RequestError.invalid_params(
-                {"details": "cwd must be an existing absolute directory"}
-            )
-        prompt_text = None
-        if system_prompt is not None:
-            if system_prompt.mode != "append" or not system_prompt.content:
-                raise RequestError.invalid_params(
-                    {"details": "Stirrup supports non-empty append systemPrompt only"}
-                )
-            if any(block.type != "text" for block in system_prompt.content):
-                raise RequestError.invalid_params(
-                    {"details": "Stirrup accepts text systemPrompt blocks only"}
-                )
-            prompt_text = "\n\n".join(block.text for block in system_prompt.content)
-        servers = {}
-        for server in mcp_servers or []:
-            if getattr(server, "type", None) != "http":
-                raise RequestError.invalid_params(
-                    {"details": "Stirrup accepts HTTP MCP servers only"}
-                )
-            servers[server.name] = {
-                "url": server.url,
-                "headers": {header.name: header.value for header in server.headers},
-                "timeout": self.args.tool_timeout,
-                "sse_read_timeout": self.args.tool_timeout,
-            }
-        session_id = uuid4().hex
-        session = Session(self.args, servers, system_prompt=prompt_text)
-        self.sessions[session_id] = session
-        try:
-            await session.ready
-        except BaseException:
-            self.sessions.pop(session_id, None)
-            await session.close(cancel=True)
-            raise
-        return NewSessionResponse(session_id=session_id)
-
-    def session(self, session_id):
-        if session_id not in self.sessions:
-            raise RequestError.resource_not_found(session_id)
-        return self.sessions[session_id]
+    async def new_session(self, cwd, **kwargs):
+        return NewSessionResponse(session_id="stirrup")
 
     async def prompt(self, session_id, prompt, **kwargs):
         if not prompt or any(block.type != "text" for block in prompt):
             raise RequestError.invalid_params(
                 {"details": "Stirrup accepts text prompts only"}
             )
+        text = "".join(block.text for block in prompt)
+        self.session.accepted_history = [*self.history, UserMessage(content=text)]
+        self.current = asyncio.current_task()
         try:
-            reply = await self.session(session_id).prompt(
-                "".join(block.text for block in prompt)
-            )
+            finish, groups, _ = await self.session.run(self.session.accepted_history)
         except OutputTokenLimitError:
+            self.history = self.session.accepted_history
             return PromptResponse(stop_reason="max_tokens")
         except APIError as error:
             raise RequestError.internal_error(
-                {
-                    "kind": "model_transport",
-                    "details": str(error),
-                }
+                {"kind": "model_transport", "details": str(error)}
             ) from error
-        if reply is None:
+        except asyncio.CancelledError:
             return PromptResponse(stop_reason="cancelled")
+        finally:
+            self.current = None
+
+        # run() prepends the system prompt each time. Keep the active tail,
+        # including any summary, without the earlier compacted groups.
+        self.history = groups[-1][1:]
+        if finish is None:
+            raise RuntimeError("Stirrup ended without a finish result")
         await self.connection.session_update(
             session_id=session_id,
-            update=AgentMessageChunk(content=TextContentBlock(text=reply)),
+            update=AgentMessageChunk(content=TextContentBlock(text=finish.reason)),
         )
         return PromptResponse(stop_reason="end_turn")
 
     async def cancel(self, session_id, **kwargs):
-        await self.session(session_id).close(cancel=True)
-
-    async def close_session(self, session_id, **kwargs):
-        session = self.sessions.pop(session_id, None)
-        if session is not None:
-            await session.close()
-        return CloseSessionResponse()
-
-    async def close(self):
-        for session in self.sessions.values():
-            await session.close(cancel=True)
-        self.sessions.clear()
+        if self.current:
+            self.current.cancel()
 
 
 async def main() -> None:
-    agent = StirrupACPAgent(gate.config)
-    reader, writer = await stdio_streams()
-    # Reserve stdout for ACP packets; Stirrup's logger prints rich console output.
+    args = gate.config
+    output_stream, input_stream = await stdio_streams()
+    # Reserve stdout for ACP packets. The same task opens and closes Stirrup
+    # and MCP, with the runner's stdin providing the session lifetime.
     with redirect_stdout(sys.stderr):
-        try:
-            await run_agent(
-                agent,
-                input_stream=writer,
-                output_stream=reader,
+        client = _ReasoningChatClient(
+            model=args.model,
+            base_url=args.base_url,
+            api_key=args.api_key,
+            max_tokens=args.max_tokens,
+            context_window_tokens=args.context_window_tokens,
+            max_retries=0,  # Verifiers owns request recovery.
+        )
+        tools = [RuntimeCodeExecToolProvider(), WebToolProvider()]
+        if args.servers:
+            tools.append(
+                MCPToolProvider(MCPConfig.model_validate({"mcpServers": args.servers}))
             )
-        finally:
-            await agent.close()
+        agent = Agent(
+            name="stirrup",
+            client=client,
+            tools=tools,
+            system_prompt=args.system_prompt,
+            max_turns=sys.maxsize,
+        )
+        async with (
+            client._client,
+            agent.session(
+                skills_dir=args.skills_dir, cache_on_interrupt=False
+            ) as active,
+        ):
+            session = RuntimeSessionAgent.from_agent(active, active._output_state)
+            for name in args.disabled_tools:
+                session.tools.pop(name, None)
+            await run_agent(
+                StirrupACPAgent(session),
+                input_stream=input_stream,
+                output_stream=output_stream,
+            )
 
 
 if __name__ == "__main__":

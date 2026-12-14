@@ -39,8 +39,7 @@ class KimiCodeHarness(MountedACPHarness[KimiCodeHarnessConfig]):
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         kimi_home = env.agent_dir
-        skills_dir = f"{kimi_home}/skills"
-        await self.install_skills(env, skills_dir)
+        skills_dir = await self.install_skills(env)
         provider_type = {
             "chat_completions": "openai",
             "responses": "openai_responses",

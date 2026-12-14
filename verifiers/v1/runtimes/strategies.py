@@ -48,7 +48,11 @@ def _prepare_harness_backend(
             except ValueError as exc:
                 raise SandboxError(f"invalid workspace mount: {exc}") from exc
             # Task files must not replace harness executables, system files or HOME.
-            if path.parts[1] in _SYSTEM_DIRS or str(path) == "/root":
+            if (
+                path.parts[1] in _SYSTEM_DIRS
+                or str(path) == "/root"
+                or str(path).startswith("/root/.")
+            ):
                 raise SandboxError(
                     f"workspace mount {path} covers private harness files"
                 )

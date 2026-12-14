@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import shlex
 from abc import abstractmethod
@@ -15,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv, Harness, HarnessSession
-from verifiers.v1.runtimes import ProgramResult
+from verifiers.v1.runtimes import ProgramResult, session_client
 from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
 from verifiers.v1.semantic import (
     ACP_SEMANTIC_EDGES_METADATA_KEY,
@@ -28,7 +29,11 @@ from verifiers.v1.utils.aio import run_shielded
 if TYPE_CHECKING:
     from verifiers.v1.mcp.auth import MCPEndpoint
 
-ACP_SOURCE = Path(__file__).with_name("runner.py").read_bytes()
+ACP_SOURCE = (
+    inspect.getsource(session_client)
+    + "\n"
+    + Path(__file__).with_name("runner.py").read_text()
+).encode()
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
     "max_turn_requests": "max_turns",
@@ -99,6 +104,8 @@ class ACPHarness(Harness[ConfigT]):
         """Prepare the ACP client in the harness sandbox."""
 
     async def session(self, env: ExecutionEnv) -> HarnessSession:
+        if env.restored_program is not None:
+            return ACPHarnessSession(self, env, config=None)
         # Prepare private state before the client writes any config or credentials.
         paths = [env.agent_dir, f"{env.agent_dir}/.acp"]
         if not self.needs_workspace_fs and env.workspace.info.workdir:
@@ -110,25 +117,10 @@ class ACPHarness(Harness[ConfigT]):
             raise HarnessError(f"cannot create private ACP directory: {created.stderr}")
         return ACPHarnessSession(self, env, await self.prepare_acp(env))
 
-    async def restore_session(self, env: ExecutionEnv) -> HarnessSession:
-        """Reattach to the detached ACP runner without starting a new client."""
-        return ACPHarnessSession(self, env, config=None)
-
     async def launch(self, env: ExecutionEnv) -> ProgramResult:
         raise HarnessError(
             f"harness {self.config.id!r} requires a rollout-scoped session"
         )
-
-
-def _require_model_turn(trace: Trace, calls_before: int, result: ProgramResult) -> None:
-    if (
-        result.exit_code
-        or trace.stop_condition is not None
-        or any(call.node is not None for call in trace.calls[calls_before:])
-    ):
-        return
-    detail = (result.stderr or result.stdout).strip()[-500:] or "<no output>"
-    raise RuntimeError("ACP agent completed without committing a model turn: " + detail)
 
 
 class ACPHarnessSession(HarnessSession):
@@ -142,8 +134,8 @@ class ACPHarnessSession(HarnessSession):
         self._lock = asyncio.Lock()
         self._dir = f"{env.agent_dir}/.acp"
         self._socket = f"{self._dir}/socket"
-        self._running = False
-        self._prompt: dict[str, Any] | None = None
+        self._running = config is None
+        self._calls_before = 0
 
     async def _start(self) -> None:
         assert self.config is not None
@@ -167,27 +159,14 @@ class ACPHarnessSession(HarnessSession):
         return ""
 
     async def _request(self, operation: str, **payload: Any) -> JsonObject:
-        # A prompt is a job in the harness VM. Its socket connection and reply
-        # file survive a snapshot, so only the host's wait needs to reattach.
-        prompt = operation == "prompt"
-        reply = f"{self._dir}/prompt.reply" if prompt else None
-        if prompt:
-            self._prompt = {"reply": reply, "calls_before": len(self.env.trace.calls)}
-        try:
-            result = await post_control(
-                self.env.harness,
-                self._socket,
-                f"/{operation}",
-                payload,
-                program=self.program if prompt else None,
-                reply=reply,
-            )
-            return await self._reply(result, reply)
-        finally:
-            if prompt:
-                self._prompt = None
+        result = await post_control(
+            self.env.harness, self._socket, f"/{operation}", payload
+        )
+        return await self._reply(result)
 
-    async def _reply(self, result: ProgramResult, reply: str | None) -> JsonObject:
+    async def _reply(
+        self, result: ProgramResult, reply: str | None = None
+    ) -> JsonObject:
         if result.exit_code:
             detail = (result.stderr or result.stdout).strip()[-1000:]
             raise RuntimeError(
@@ -202,30 +181,9 @@ class ACPHarnessSession(HarnessSession):
 
     def memory_state(self) -> dict[str, Any] | None:
         state = super().memory_state()
-        return {**state, **self._prompt} if state and self._prompt else None
+        return {**state, "calls_before": self._calls_before} if state else None
 
-    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
-        # The restored box runs the runner and the request's job; only their result
-        # is still to collect.
-        self._running = True
-        async with self._lock:
-            self._prompt = {
-                "reply": state["reply"],
-                "calls_before": state["calls_before"],
-            }
-            try:
-                result = await self.env.harness.attach(
-                    state["job"], program=self.program
-                )
-                response = await self._reply(result, state["reply"])
-            except BaseException:
-                await run_shielded(self._stop(graceful=False))
-                raise
-            finally:
-                self._prompt = None
-        return self._finish(response, state["calls_before"])
-
-    async def check_volume_paths(self, paths: list[str]) -> bool:
+    async def check_volume_paths(self, paths: dict[str, str]) -> bool:
         """Check Docker's shared files in the running harness."""
         async with asyncio.timeout(5):
             reply = await self._request("check_paths", paths=paths)
@@ -249,7 +207,7 @@ class ACPHarnessSession(HarnessSession):
             raise TypeError("invalid ACP steering receipt")
         return result
 
-    async def _run(self, messages: Messages | None) -> ProgramResult:
+    def _prompt(self, messages: Messages | None) -> dict:
         if self.config is None:
             raise HarnessError("restored ACP session cannot start a fresh turn")
         prompt = self.config.prompt if messages is None else messages
@@ -267,43 +225,62 @@ class ACPHarnessSession(HarnessSession):
                 for message in prompt
             ]
         )
+        if self._running:
+            return {"user_contents": user_contents}
         mcp = self.env.mcp if self.config.mcp is None else self.config.mcp
-        config = {
+        return {
             "command": self.config.command,
             "cwd": self.env.workspace.info.workdir,
             "ready_file": self.config.ready_file,
             "user_contents": user_contents,
-            "mcp_urls": {name: ep.url for name, ep in mcp.items()},
-            "mcp_headers": self.harness.config.resolve_mcp_headers(mcp),
+            "mcp": self.harness.config.mcp_servers(mcp),
             "system_prompt": self.config.system_prompt or "",
             "session_meta": self.config.session_meta or {},
             "client_capabilities": self.config.client_capabilities or {},
             "required_agent_metadata": self.config.required_agent_metadata,
             "session_title": self.config.session_title,
             "tool_interception": {
-                "url": self.env.gate_url,
+                "url": self.env.base_url,
                 "secret": self.env.secret,
             }
             if self.harness.SUPPORTS_TOOL_INTERCEPTION
             else None,
         }
+
+    async def _run(
+        self, messages: Messages | None, attached: dict[str, Any] | None
+    ) -> ProgramResult:
+        # Both the prompt job and its reply file survive a VM snapshot.
+        reply = f"{self._dir}/prompt.reply"
         async with self._lock:
             if self._closed:
                 raise HarnessError(
                     f"harness {self.harness.config.id!r} session is already closed"
                 )
-            if not self._running:
-                await self._start()
-            calls_before = len(self.env.trace.calls)
             try:
-                response = await self._request("prompt", config=config)
+                if attached is not None:
+                    self._calls_before = attached["calls_before"]
+                    result = await super()._run(messages, attached)
+                else:
+                    config = self._prompt(messages)
+                    if not self._running:
+                        await self._start()
+                    self._calls_before = len(self.env.trace.calls)
+                    result = await post_control(
+                        self.env.harness,
+                        self._socket,
+                        "/prompt",
+                        config,
+                        program=self.env.program,
+                        reply=reply,
+                    )
+                response = await self._reply(result, reply)
             except BaseException:
                 await run_shielded(self._stop(graceful=False))
                 raise
-        return self._finish(response, calls_before)
+        return self._finish(response)
 
-    def _finish(self, response: JsonObject, calls_before: int) -> ProgramResult:
-        """Consume a prompt request's response as the segment's result."""
+    def _finish(self, response: JsonObject) -> ProgramResult:
         turn = ACPTurn.model_validate(response.get("result"))
         self.env.trace.root_reply = turn.reply.strip()
         self.env.trace.info["acp_stop_reason"] = turn.stop_reason
@@ -323,9 +300,15 @@ class ACPHarnessSession(HarnessSession):
         harness.acp_turn_result(self.env.trace, turn)
         if condition := _STOP_CONDITIONS.get(turn.stop_reason or ""):
             self.env.trace.stop(condition)
-        result = ProgramResult(exit_code=0, stdout=turn.reply, stderr="")
-        _require_model_turn(self.env.trace, calls_before, result)
-        return result
+        trace = self.env.trace
+        if trace.stop_condition is None and not any(
+            call.node is not None for call in trace.calls[self._calls_before :]
+        ):
+            detail = turn.reply.strip()[-500:] or "<no output>"
+            raise RuntimeError(
+                "ACP agent completed without committing a model turn: " + detail
+            )
+        return ProgramResult(exit_code=0, stdout=turn.reply, stderr="")
 
     async def _stop(self, *, graceful: bool) -> dict[str, Any]:
         if not self._running:

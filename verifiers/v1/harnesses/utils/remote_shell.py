@@ -10,6 +10,7 @@ import shlex
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -121,6 +122,10 @@ async def run_shell(
     return await base.collect_process(process, collect=_shell_output, stdin=stdin)
 
 
+class _ShellFailure(Exception):
+    """A failed workspace operation with its model-facing output."""
+
+
 class _Arguments(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, populate_by_name=True)
 
@@ -221,76 +226,52 @@ def shell_tool_names(harness: str) -> frozenset[str]:
     return frozenset(_SHELL_TOOLS[harness])
 
 
-# Guard harness-local file/search/patch tools against path escapes outside the
-# mounted workspace (prevents reading Harness VM secrets like /proc or /tmp).
-_PATH_KEYS = (
-    "file_path",
+# Normalize plugin argument spellings (file_path, filePath, Path, Cwd, ...).
+_PATH_KEYS = {
+    "filepath",
     "path",
-    "filePath",
-    "Path",  # Antigravity read_file, write_file and edit_file
-    "notebook_path",
+    "notebookpath",
     "directory",
     "dir",
     "root",
     "cwd",
-    "Cwd",
-    "Workspace",
     "workspace",
     "target",
-)
-
-
-def _path_within_roots(
-    raw_path: str, workspace_root: str, extra_roots: tuple[str, ...] = ()
-) -> bool:
-    path = posixpath.normpath(posixpath.join(workspace_root, raw_path))
-    roots = (
-        posixpath.normpath(root) for root in (workspace_root, *extra_roots) if root
-    )
-    return any(path == root or path.startswith(root + "/") for root in roots)
-
-
-_READ_ONLY_TOOL_NAMES = frozenset(
-    {
-        "read",
-        "read_file",
-        "view",
-        "cat",
-        "glob",
-        "grep",
-        "rg",
-        "ripgrep",
-        "search",
-        "find",
-        "find_by_name",
-        "grep_search",
-        "list",
-        "ls",
-        "list_dir",
-        "list_directory",
-        "view_file",
-        "view_file_outline",
-        "view_code_item",
-    }
-)
-
-
-_WRITE_KEYS = {
-    "old_str",
-    "new_str",
+}
+_PATCH_KEYS = {"patch", "patchtext", "input"}
+_WRITE_KEYS = _PATCH_KEYS | {
+    "oldstr",
+    "newstr",
     "oldstring",
     "newstring",
-    "old_string",
-    "new_string",
     "content",
     "contents",
     "text",
     "edits",
-    "patch",
-    "patchtext",
-    "new_source",
+    "newsource",
 }
 _PATCH_HEADERS = {"*** Add File", "*** Update File", "*** Delete File", "*** Move to"}
+_READ_ONLY_TOOL_NAMES = {
+    "read",
+    "read_file",
+    "view",
+    "cat",
+    "glob",
+    "grep",
+    "rg",
+    "ripgrep",
+    "search",
+    "find",
+    "find_by_name",
+    "grep_search",
+    "list",
+    "ls",
+    "list_dir",
+    "list_directory",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+}
 
 
 async def validate_workspace_tool_paths(
@@ -299,9 +280,9 @@ async def validate_workspace_tool_paths(
     *,
     tool_name: str | None = None,
     allowed_roots: tuple[str, ...] = (),
-    check_volume: Callable[[list[str]], Awaitable[bool]] | None = None,
+    check_volume: Callable[[dict[str, str]], Awaitable[bool]] | None = None,
 ) -> str | None:
-    """Confine native tool paths and check Docker volumes for blocking pipes."""
+    """Confine native file tools to the mount and read-only skill directories."""
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
@@ -309,39 +290,45 @@ async def validate_workspace_tool_paths(
             return None
     if not isinstance(arguments, dict):
         return None
-    name = (tool_name or "").lower()
-    is_read_only = name in _READ_ONLY_TOOL_NAMES and _WRITE_KEYS.isdisjoint(
-        str(key).lower() for key in arguments
-    )
-    roots = allowed_roots if is_read_only else ()
+
+    read_only = (tool_name or "").lower() in _READ_ONLY_TOOL_NAMES
     paths = []
-    for key in _PATH_KEYS:
-        val = arguments.get(key)
-        if not isinstance(val, str) or not val:
+    for name, value in arguments.items():
+        key = name.replace("_", "").lower()
+        if key in _WRITE_KEYS:
+            read_only = False
+        if not isinstance(value, str) or not value:
             continue
-        paths.append(val)
-        if not _path_within_roots(val, workspace_root, roots):
+        if key in _PATH_KEYS:
+            paths.append(value)
+        elif key in _PATCH_KEYS:
+            for line in value.splitlines():
+                header, _, target = line.strip().partition(":")
+                if header in _PATCH_HEADERS and target.strip():
+                    paths.append(target.strip())
+
+    roots = (workspace_root, *allowed_roots) if read_only else (workspace_root,)
+    volume_paths = {}
+    for raw in paths:
+        path = posixpath.join(workspace_root, raw)
+        target = PurePosixPath(posixpath.normpath(path))
+        root = next((r for r in roots if target.is_relative_to(r)), None)
+        if not root or raw.startswith("~") or "\x00" in raw:
             return (
-                f"access denied: path {val!r} is outside workspace {workspace_root!r}"
+                f"access denied: path {raw!r} is outside workspace {workspace_root!r}"
             )
-    for patch_key in ("patch", "patchText", "input"):
-        patch = arguments.get(patch_key)
-        if not isinstance(patch, str) or "*** " not in patch:
-            continue
-        for line in patch.splitlines():
-            header, _, target = line.strip().partition(":")
-            target = target.strip()
-            if header not in _PATCH_HEADERS or not target:
-                continue
-            if not _path_within_roots(target, workspace_root):
-                return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
-            paths.append(target)
-    if check_volume and paths:
+        # Docker resolves links in the harness mount namespace. FUSE confines
+        # links itself, but a parent traversal can depend on a link's target.
+        if check_volume:
+            volume_paths[path] = root
+        elif ".." in raw.split("/"):
+            resolved = await asyncio.to_thread(posixpath.realpath, path)
+            if not PurePosixPath(resolved).is_relative_to(root):
+                return f"access denied: path {raw!r} leaves {root!r}"
+    if check_volume and volume_paths:
         try:
-            if not await check_volume(
-                [posixpath.join(workspace_root, p) for p in paths]
-            ):
-                return "access denied: use a workspace shell for named pipes"
+            if not await check_volume(volume_paths):
+                return "access denied: links outside the workspace and named pipes require a workspace shell"
         except (RuntimeError, OSError):
             return "access denied: could not check the shared workspace"
     return None
@@ -489,7 +476,9 @@ class WorkspaceShellTools:
                     returncode=-1,
                     exception_info="Command timed out",
                 )
-            return f"error: command timed out after {timeout:g} seconds"
+            raise _ShellFailure(
+                f"error: command timed out after {timeout:g} seconds"
+            ) from None
         content = result.stdout + result.stderr
         if mini:
             return _shell_result(
@@ -501,7 +490,9 @@ class WorkspaceShellTools:
         if self.harness == "openclaw":
             return _shell_result(content, status="completed", exitCode=result.exit_code)
         if result.exit_code:
-            return f"{content}\n[Command finished with exit code {result.exit_code}]"
+            raise _ShellFailure(
+                f"{content}\n[Command finished with exit code {result.exit_code}]"
+            )
         return content
 
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
@@ -561,7 +552,7 @@ class WorkspaceShellTools:
         cwd = posixpath.join(self._cwd or "", args.cd or "")
         res = await run_shell(self.runtime, "pwd -P", {}, cwd=cwd)
         if res.exit_code:
-            return f"error: {res.stderr.strip() or f'cannot cd to {cwd}'}"
+            raise _ShellFailure(f"error: {res.stderr.strip() or f'cannot cd to {cwd}'}")
         path = res.stdout.removesuffix("\n")
         if args.cd is not None:
             self._cwd = path
@@ -571,10 +562,12 @@ class WorkspaceShellTools:
         if any(
             fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
         ):
-            return f"error: tool {call.name!r} is disabled"
+            raise _ShellFailure(f"error: tool {call.name!r} is disabled")
         schema = _SHELL_TOOLS[self.harness].get(call.name)
         if schema is None:
-            return f"error: no remote implementation for tool {call.name!r}"
+            raise _ShellFailure(
+                f"error: no remote implementation for tool {call.name!r}"
+            )
         args = schema.model_validate_json(call.arguments or "{}")
         if isinstance(args, _Shell):
             return await self._exec_bash(args)
@@ -585,7 +578,7 @@ class WorkspaceShellTools:
         if isinstance(args, _Task):
             job = self._jobs.get(args.task_id)
             if job is None:
-                return f"error: task {args.task_id!r} not found"
+                raise _ShellFailure(f"error: task {args.task_id!r} not found")
             if call.name != "TaskOutput":
                 await self._kill_job(job)
             elif args.block:
@@ -607,10 +600,16 @@ class WorkspaceShellTools:
         )
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
+        result = ToolMessage(
+            tool_call_id=call.id, name=call.name, content="", is_error=True
+        )
         try:
-            content = await self._execute(call)
+            result.content = await self._execute(call)
+            result.is_error = False
+        except _ShellFailure as error:
+            result.content = str(error)
         except TimeoutError:
-            content = f"error: {call.name} timed out"
+            result.content = f"error: {call.name} timed out"
         except ValueError as error:
-            content = f"error: invalid arguments for {call.name}: {error}"
-        return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
+            result.content = f"error: invalid arguments for {call.name}: {error}"
+        return result

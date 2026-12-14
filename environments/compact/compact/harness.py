@@ -39,7 +39,7 @@ class CompactingHarness(Harness[CompactingHarnessConfig]):
             "OPENAI_MODEL": env.ctx.model,
         }
         return await run_python_program(
-            env.harness,
+            env,
             process_env,
             PROGRAM_SOURCE,
             {

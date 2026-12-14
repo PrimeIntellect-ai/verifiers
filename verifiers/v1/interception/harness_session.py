@@ -1,17 +1,6 @@
-"""Harness-side session server (the sandbox half of split `InterceptionServer`).
-
-Runs on `127.0.0.1` inside the harness sandbox (or in-process in tests), owning:
-- Dialect parsing/rewriting, local `RolloutLimits`, `@intercept`, `@stop`
-- `/tool` policy gating and direct local tool execution (`SandboxTools` / `remote_tools`)
-- `/execution` and `/execution/stream` (`ExecutionConnection`) talking directly to the
-  workspace VM's `sandboxd` via `ScopedPrimeBackend` (no custom daemon in workspace)
-- Tunnel failover, keepalives, and idempotency retries against the cluster Host Gateway
-- A local Unix control socket (`/run/vf-session/control.sock` or configured path) for
-  `configure`, `prepare_users`, `quiesce`, `resume`, and `finalize`.
-
-Only one HTTP RPC per model turn (`POST /gateway/turn`) crosses Prime Tunnel to the
-cluster host; `TrainClient`, `ElasticRendererPool`, numpy `TurnTokens`/`routed_experts`,
-and ZMQ stay entirely on the cluster host.
+"""Prime harness daemon. Serve the harness on loopback and the evaluator over a
+private Unix socket. Workspace tools and FUSE talk to sandboxd over the private
+LAN. Model requests and evaluator-owned state cross the tunnel.
 """
 
 from __future__ import annotations
@@ -21,20 +10,22 @@ import base64
 import contextlib
 import json
 import os
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from pkgutil import resolve_name
 from typing import TYPE_CHECKING, Any
 
 import httpx
 from aiohttp import web
-from pydantic import TypeAdapter
 from pydantic_core import from_json
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import Dialect
 from verifiers.v1.errors import RolloutError, SandboxError
+from verifiers.v1.interception.launcher import SESSION_PORT
 from verifiers.v1.interception.server import (
     IDEMPOTENCY_KEY_HEADER,
     MAX_REQUEST_BODY,
@@ -299,7 +290,8 @@ class HarnessSessionServer:
         box_secret: str,
         gateway: GatewayClient,
         workspace: ScopedPrimeBackend | None = None,
-        control_socket_path: str | None = None,
+        control_socket_path: str,
+        upstreams: dict[str, str],
         fuse_mount: WorkspaceFuseMount | None = None,
     ) -> None:
         self.session = session
@@ -308,9 +300,6 @@ class HarnessSessionServer:
         self.workspace = workspace
         self.control_socket_path = control_socket_path
         self.fuse_mount = fuse_mount
-        self.host = "127.0.0.1"
-        self.port = 0
-        self.base_url = ""
         self._runner: web.AppRunner | None = None
         self._control_runner: web.AppRunner | None = None
         self._pending_outcomes: list[dict[str, Any]] = []
@@ -323,7 +312,7 @@ class HarnessSessionServer:
         # still detaching streams. Keep other control routes independent.
         self._checkpoint_lock = asyncio.Lock()
         self._judge_token: Any = None
-        self._tool_upstreams: dict[str, str] = {}
+        self._tool_upstreams = upstreams
         self._tools_flowing = asyncio.Event()
         self._tools_flowing.set()
         self._open_tool_calls = 0
@@ -333,7 +322,7 @@ class HarnessSessionServer:
         self._tool_client: httpx.AsyncClient | None = None
         self._tool_client_uses: dict[httpx.AsyncClient, int] = {}
 
-    async def start(self) -> str:
+    async def start(self, port: int = SESSION_PORT) -> None:
         app = web.Application(client_max_size=MAX_REQUEST_BODY)
         register_session_routes(
             app,
@@ -373,20 +362,11 @@ class HarnessSessionServer:
 
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self.host, 0)
-        await site.start()
-        self.port = site._server.sockets[0].getsockname()[1]
-        self.base_url = f"http://{self.host}:{self.port}"
+        await web.TCPSite(self._runner, "127.0.0.1", port).start()
 
-        if self.control_socket_path:
-            await self._start_control_socket(self.control_socket_path)
-        return self.base_url
-
-    async def _start_control_socket(self, sock_path: str) -> None:
-        path = Path(sock_path)
+        path = Path(self.control_socket_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
+        path.unlink(missing_ok=True)
         ctrl = web.Application(client_max_size=MAX_REQUEST_BODY)
         ctrl.router.add_post("/configure", self.control_configure)
         ctrl.router.add_post("/hold_tools", self.control_hold_tools)
@@ -398,10 +378,8 @@ class HarnessSessionServer:
         ctrl.router.add_post("/shutdown", self.control_shutdown)
         self._control_runner = web.AppRunner(ctrl, access_log=None)
         await self._control_runner.setup()
-        site = web.UnixSite(self._control_runner, sock_path)
-        await site.start()
-        with contextlib.suppress(OSError):
-            os.chmod(sock_path, 0o600)
+        await web.UnixSite(self._control_runner, path).start()
+        path.chmod(0o600)
 
     async def _release_workspace(self) -> None:
         """Reap workers before acknowledging shutdown of a borrowed workspace."""
@@ -442,9 +420,7 @@ class HarnessSessionServer:
         if self._control_runner is not None:
             await self._control_runner.cleanup()
             self._control_runner = None
-        if self.control_socket_path:
-            with contextlib.suppress(FileNotFoundError):
-                Path(self.control_socket_path).unlink()
+        Path(self.control_socket_path).unlink(missing_ok=True)
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -723,12 +699,6 @@ class HarnessSessionServer:
                 gateway_token=body.get("gateway_token"),
                 abort_inflight=bool(body.get("abort_inflight")),
             )
-        if workers := body.get("workers"):
-            bridge = self.session.execution_bridge
-            if bridge is None:
-                return web.json_response({"error": "execution unavailable"}, status=409)
-            for name, (argv, env) in workers.items():
-                bridge.register(name, argv, env)
         if upstreams := body.get("upstreams"):
             self._tool_upstreams.update(
                 {name: url.rstrip("/") for name, url in upstreams.items()}
@@ -776,15 +746,14 @@ class HarnessSessionServer:
         state_json = self.session.state_adapter.dump_python(
             self.session.trace.state, mode="json"
         )
-        dirty = state_json != self._initial_state_json
-        self._initial_state_json = state_json
         outcomes, self._pending_outcomes = self._pending_outcomes, []
-        return {
-            "state": state_json,
-            "state_dirty": dirty,
+        summary: dict[str, Any] = {
             "pending_outcomes": outcomes,
             "request_rewrites": self._take_request_rewrites(),
         }
+        if state_json != self._initial_state_json:
+            summary["state"] = self._initial_state_json = state_json
+        return summary
 
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request
@@ -843,18 +812,6 @@ class HarnessSessionServer:
         )
 
 
-def _import_symbol(ref: str) -> Any:
-    import importlib
-
-    mod_name, _, qualname = ref.partition(":")
-    if not mod_name or not qualname:
-        raise ValueError(f"invalid symbol reference {ref!r}")
-    obj: Any = importlib.import_module(mod_name)
-    for attr in qualname.split("."):
-        obj = getattr(obj, attr)
-    return obj
-
-
 async def _build_daemon_session(
     boot: dict[str, Any], gateway: GatewayClient
 ) -> tuple[RolloutSession, ScopedPrimeBackend, WorkspaceFuseMount | None]:
@@ -872,8 +829,8 @@ async def _build_daemon_session(
     from verifiers.v1.trace import AgentInfo, Trace, TraceTask
 
     # Missing harness code must fail startup. A stub would silently skip tool gates.
-    harness_cls = _import_symbol(boot["harness_cls"])
-    harness_cfg_cls = _import_symbol(boot["harness_config_cls"])
+    harness_cls = resolve_name(boot["harness_cls"])
+    harness_cfg_cls = resolve_name(boot["harness_config_cls"])
     harness = harness_cls(harness_cfg_cls.model_validate(boot["harness_config"]))
 
     ws_info = boot["workspace"]
@@ -891,49 +848,34 @@ async def _build_daemon_session(
     for name, (argv, env) in boot["workers"].items():
         bridge.register(name, argv, env)
 
-    # Reconstruct Task + hooks (only when the task defines @intercept or @stop hooks,
-    # or custom State; otherwise a plain Task(TaskData) suffices).
-    task_ref = boot.get("task_cls")
-    if task_ref:
-        task_cls = _import_symbol(task_ref)
-        data_cls = _import_symbol(boot["task_data_cls"])
-        cfg_cls = _import_symbol(boot["task_config_cls"])
-        task_data = data_cls.model_validate(boot["task_data"])
-        task_cfg = cfg_cls.model_validate(boot.get("task_config") or {})
-        task = task_cls(task_data, task_cfg)
+    # Only hook-bearing tasks send their data, configuration and state into the VM.
+    if "task_cls" in boot:
+        task = resolve_name(boot["task_cls"])(
+            resolve_name(boot["task_data_cls"]).model_validate(boot["task_data"]),
+            resolve_name(boot["task_config_cls"]).model_validate(boot["task_config"]),
+        )
     else:
-        task = Task(TaskData.model_validate(boot["task_data"]))
-
-    route_info = boot["route"]
-    sampling = SamplingConfig.model_validate(route_info.get("sampling") or {})
+        task = Task(TaskData())
     model_route = ModelRoute(
         ModelContext(
-            model=str(route_info.get("model") or ""),
+            model=boot["model"],
             client=EvalClientConfig(base_url=gateway.gateway_url),
-            sampling=sampling,
+            sampling=SamplingConfig.model_validate(boot["sampling"]),
         )
     )
-    limits = RolloutLimits(**(boot.get("limits") or {}))
-    network_policy = NetworkPolicyConfig.model_validate(
-        boot.get("network_policy") or {}
-    )
-    agent_cfg = AgentConfig(model=str(route_info.get("model") or "model"))
     trace = Trace(
-        id=str(boot["trace_id"]),
+        id=boot["trace_id"],
         task=TraceTask.from_task(task),
-        state=state_cls(type(task))(),
-        agent=AgentInfo(config=agent_cfg),
+        state=state_cls(type(task)).model_validate(boot.get("state", {})),
+        agent=AgentInfo(config=AgentConfig(model=boot["model"])),
     )
     trace._replay_view = harness.replay_view
-    trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
-
     fs_python = ws_info["fs_python"]
     session = RolloutSession(
         route=model_route,
         trace=trace,
-        network_policy=network_policy,
-        limits=limits,
-        codex_version=boot.get("codex_version"),
+        network_policy=NetworkPolicyConfig.model_validate(boot["network_policy"]),
+        limits=RolloutLimits(**boot["limits"]),
         remote_tool_handler=harness.remote_tools(bridge),
         execution_bridge=bridge,
         workspace_root=ws_info["workdir"] if fs_python else None,
@@ -951,10 +893,10 @@ async def _build_daemon_session(
     return session, ws_backend, mount
 
 
-async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
+async def _run_daemon(root: Path) -> None:
     import signal
 
-    cfg_file = Path(config_path)
+    cfg_file = root / "boot.json"
     boot = json.loads(cfg_file.read_text())
     with contextlib.suppress(OSError):
         cfg_file.unlink()
@@ -966,13 +908,13 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         box_secret=str(boot["box_secret"]),
         gateway=gateway,
         workspace=ws_backend,
-        control_socket_path=str(boot["control_socket"]),
+        control_socket_path=str(root / "control.sock"),
+        upstreams=boot["upstreams"],
         fuse_mount=mount,
     )
     async with contextlib.AsyncExitStack() as stack:
         stack.push_async_callback(ws_backend.teardown)
         stack.push_async_callback(server.stop)
-        await server.start()
         if mount is not None:
             await run_concurrently(mount.fs.start_worker(), mount.mount())
         loop = asyncio.get_running_loop()
@@ -980,28 +922,14 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, server._shutdown_event.set)
 
-        Path(pid_path).write_text(str(os.getpid()))
-        ready_tmp = Path(f"{ready_path}.tmp")
-        ready_tmp.write_text(str(server.port))
-        ready_tmp.replace(ready_path)
+        (root / "pid").write_text(str(os.getpid()))
+        # Expose the control socket only once the mount and listener are ready.
+        await server.start()
         await server._shutdown_event.wait()
 
 
-def main() -> None:
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Run the harness-side split InterceptionServer daemon."
-    )
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--ready", required=True)
-    parser.add_argument("--pid", required=True)
-    args = parser.parse_args()
-    asyncio.run(_run_daemon(args.config, args.ready, args.pid))
-
-
 if __name__ == "__main__":
-    main()
+    asyncio.run(_run_daemon(Path(sys.argv[1])))
 
 
 __all__ = [

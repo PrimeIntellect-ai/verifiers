@@ -42,20 +42,9 @@ _FS_CONCURRENCY = 16
 _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 FUSE_OP_TIMEOUT = 5.0
-_RETRYABLE_READS = {"stat", "fstat", "readdir", "readlink", "read"}
+_RETRYABLE_READS = {"stat", "fstat", "statfs", "readdir", "readlink", "read"}
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
-_ROOT_SYNTHETIC_ST = {
-    "st_mode": stat_mod.S_IFDIR | 0o755,
-    "st_size": 4096,
-    "st_nlink": 2,
-    "st_uid": 0,
-    "st_gid": 0,
-    "st_atime": 0,
-    "st_mtime": 0,
-    "st_ctime": 0,
-}
-
 FUSE_START_SECONDS = 30
 
 
@@ -205,8 +194,14 @@ def _handle(req):
         fh = req["fh"]
         handles[fh] = fd
         return {"fh": fh}
+    if op == "statfs":
+        stats = os.statvfs(ROOT)
+        keys = "f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail f_namemax"
+        return {"stats": {key: getattr(stats, key) for key in keys.split()}}
     if op == "stat":
         global last_dir
+        if full == ROOT:
+            return {"st": _metadata(os.stat(ROOT))}
         path = _guard_parent(full)
         result = {"st": _metadata(os.lstat(path))}
         # Only read ahead on a run of distinct, successful sibling lookups.
@@ -406,14 +401,15 @@ class WorkspaceFSClient:
             self._fail_pending(self._pending, reason)
             self._pending.clear()
 
-    async def _send(self, payload: bytes, req_id: str) -> None:
+    async def _send(self, payload: bytes) -> None:
         # Keep idempotent closes until accepted. The next request also
         # collects abandoned opens even if their reply was lost.
         releasing = list(self._releases)
         if releasing:
             close = json.dumps({"op": "release", "handles": releasing}).encode()
             payload = b"- " + close + b"\n" + payload
-        await self.bridge.write_worker(self._worker_id, payload, req_id)
+        # FUSE already serializes writes and holds the session until the reply.
+        await self.bridge.workers[self._worker_id].process.write(payload)
         self._releases.difference_update(releasing)
 
     async def _call_worker(
@@ -424,10 +420,9 @@ class WorkspaceFSClient:
             await asyncio.sleep(0.001)
             async with self._sending:
                 if self._releases:
-                    await self._send(b"", uuid.uuid4().hex)
+                    await self._send(b"")
             return b'{"ok":true}'
-        req_id = uuid.uuid4().hex
-        key = req_id.encode()
+        key = uuid.uuid4().hex.encode()
         # Share a send for adjacent reads queued behind an RPC.
         # Never batch a filesystem mutation or retry an open with a lost reply.
         if op in _RETRYABLE_READS or (
@@ -447,7 +442,7 @@ class WorkspaceFSClient:
                     if batch is self._batch:
                         self._batch = {}
                     try:
-                        await self._send(b"".join(batch.values()), req_id)
+                        await self._send(b"".join(batch.values()))
                     except BaseException:
                         batch.pop(key, None)
                         self._fail_pending(batch, "workspace fs input interrupted")
@@ -598,7 +593,6 @@ def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> No
 def _make_fuse_ops(
     rpc: Any,
     *,
-    ready_path: str = "",
     mountpoint: str = "/workspace",
     invalidate_file: str | None = None,
 ) -> Any:
@@ -620,8 +614,7 @@ def _make_fuse_ops(
             self._circuit_open_until = 0.0
 
         def init(self, path: str) -> None:
-            if ready_path:
-                Path(ready_path).touch()
+            os.write(1, b"1")  # The parent waits for the kernel's init callback.
 
         def _check_invalidation(self) -> None:
             if not invalidate_file:
@@ -759,8 +752,6 @@ def _make_fuse_ops(
             return entries
 
         def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
-            if path == "/":
-                return dict(_ROOT_SYNTHETIC_ST)
             if fi and fi.fh:
                 return _to_fuse_stat(self._rpc("fstat", fh=fi.fh)["st"])
             return self._cached_stat(path)
@@ -864,17 +855,7 @@ def _make_fuse_ops(
             return []
 
         def statfs(self, path: str) -> dict[str, int]:
-            return {
-                "f_bsize": 4096,
-                "f_frsize": 4096,
-                "f_blocks": 1024 * 1024,
-                "f_bfree": 512 * 1024,
-                "f_bavail": 512 * 1024,
-                "f_files": 1024 * 1024,
-                "f_ffree": 512 * 1024,
-                "f_favail": 512 * 1024,
-                "f_namemax": 255,
-            }
+            return self._rpc("statfs")["stats"]
 
     return _WorkspaceFuseOps()
 
@@ -952,7 +933,7 @@ class WorkspaceFuseMount:
     def invalidate_cache(self) -> None:
         if self._tmp_dir:
             with contextlib.suppress(OSError):
-                (self._tmp_dir / "invalidate").touch()
+                os.utime(self._tmp_dir / "fs.sock")
 
     async def mount(self) -> None:
         if self._mounted:
@@ -960,7 +941,6 @@ class WorkspaceFuseMount:
         _prepare_mountpoint(self.mountpoint)
         path = await self.listen()
         tmp_dir = path.parent
-        ready_path = tmp_dir / "ready"
         with (tmp_dir / "fuse.log").open("wb") as log:
             self._proc = await asyncio.create_subprocess_exec(
                 # fusepy belongs to the harness image, independent of the task venv.
@@ -969,21 +949,18 @@ class WorkspaceFuseMount:
                 str(Path(__file__).resolve()),
                 self.mountpoint,
                 str(path),
-                stdout=log,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=log,
                 cwd="/",
                 start_new_session=True,
             )
 
-        deadline = time.monotonic() + FUSE_START_SECONDS
-        while True:
-            if ready_path.exists():
-                self._mounted = True
-                return
-            if self._proc.returncode is not None or time.monotonic() > deadline:
-                break
-            await asyncio.sleep(0.05)
-
+        assert self._proc.stdout is not None
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(FUSE_START_SECONDS):
+                if await self._proc.stdout.read(1) == b"1":
+                    self._mounted = True
+                    return
         log_tail = ""
         with contextlib.suppress(OSError):
             log_tail = (tmp_dir / "fuse.log").read_text(errors="replace")[-800:]
@@ -1044,7 +1021,6 @@ def _main() -> None:
     codecs.register(lambda name: paths if name == paths.name else None)
 
     mountpoint, path = sys.argv[1:]
-    tmp_dir = Path(path).parent
     with contextlib.suppress(OSError, ValueError):
         import resource
 
@@ -1058,12 +1034,7 @@ def _main() -> None:
         resource.setrlimit(resource.RLIMIT_DATA, (cap, hard))
 
     with contextlib.closing(_FuseClient(path)) as client:
-        ops = _make_fuse_ops(
-            client,
-            ready_path=f"{tmp_dir}/ready",
-            mountpoint=mountpoint,
-            invalidate_file=f"{tmp_dir}/invalidate",
-        )
+        ops = _make_fuse_ops(client, mountpoint=mountpoint, invalidate_file=path)
         FUSE(
             ops,
             mountpoint,

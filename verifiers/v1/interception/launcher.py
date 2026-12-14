@@ -6,18 +6,19 @@ import asyncio
 import contextlib
 import io
 import json
+import secrets
 import shlex
 import sys
 import tarfile
 from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from verifiers.v1.errors import RelayError, ToolsetError
 from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
 from verifiers.v1.runtimes.worker_install import workspace_python
-from verifiers.v1.utils.logging import clip, get_logger
+from verifiers.v1.utils.logging import clip
 
 if TYPE_CHECKING:
     from verifiers.v1.harness import Harness
@@ -26,9 +27,8 @@ if TYPE_CHECKING:
     from verifiers.v1.session import RolloutSession
     from verifiers.v1.task import Task
 
-logger = get_logger(__name__)
-
-SESSION_ROOT = "/tmp/vf-session"
+# Each Prime harness owns its VM, including this loopback listener.
+SESSION_PORT = 17321
 RELEASE_ATTEMPTS = 5
 """Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
 
@@ -126,7 +126,8 @@ async def _ensure_session_runtime(
     return task_python or "python3", env
 
 
-def _symbol_ref(cls: type) -> str:
+def _symbol_ref(obj: object) -> str:
+    cls = type(obj)
     return f"{cls.__module__}:{cls.__qualname__}"
 
 
@@ -141,45 +142,44 @@ def _task_needs_packaging(session: RolloutSession) -> bool:
     )
 
 
+class _SessionUpdate(TypedDict, total=False):
+    gateway_url: str
+    gateway_token: str
+    workspace_auth: dict[str, Any] | None
+    allowed_tool_roots: tuple[str, ...]
+    upstreams: dict[str, str]
+    abort_inflight: bool
+
+
 class HarnessSessionHandle:
     """Host controller for one `HarnessSessionServer` process inside the harness VM."""
 
-    def __init__(
-        self,
-        harness_runtime: Runtime,
-        trace_id: str,
-        *,
-        running: dict[str, str] | None = None,
-    ) -> None:
-        self.runtime = harness_runtime
-        self.dir = f"{SESSION_ROOT}/{trace_id}" if running is None else running["dir"]
-        self.url = "" if running is None else running["url"]
+    url = f"http://127.0.0.1:{SESSION_PORT}"
+
+    def __init__(self, runtime: Runtime, secret: str | None = None) -> None:
+        self.runtime = runtime
+        self.secret = secret or secrets.token_urlsafe(32)
+        self.dir = runtime.temp_path("vf-session")
         self.control_socket = f"{self.dir}/control.sock"
         self.pid_path = f"{self.dir}/pid"
-        self.config_path = f"{self.dir}/boot.json"
         self.log_path = f"{self.dir}/session.log"
-        self._started = running is not None
+        self._closed = False
         self._connected = asyncio.Event()
         self._configuring = asyncio.Lock()
-
-    @property
-    def state(self) -> dict[str, Any]:
-        """Plain state persisted on `Checkpoint.session['live']['harness_session']`."""
-        return {"dir": self.dir, "url": self.url}
 
     async def start(
         self,
         *,
         gateway_url: str,
         gateway_token: str,
-        box_secret: str,
         bridge: ExecutionConnection,
+        upstreams: dict[str, str],
         workspace_auth: dict[str, Any],
         harness: Harness,
         task: Task,
         session: RolloutSession,
-    ) -> str:
-        """Launch the daemon in the prepared image and return its loopback URL."""
+    ) -> None:
+        """Launch the daemon and wait for its private control socket."""
         workspace = bridge.runtime
         needs_task_pkg = _task_needs_packaging(session)
         python, extra_env = await _ensure_session_runtime(
@@ -193,8 +193,7 @@ class HarnessSessionHandle:
             "trace_id": session.trace.id,
             "gateway_url": gateway_url.rstrip("/"),
             "gateway_token": gateway_token,
-            "box_secret": box_secret,
-            "control_socket": self.control_socket,
+            "box_secret": self.secret,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
                 "fs_python": await workspace_python(workspace)
@@ -208,59 +207,48 @@ class HarnessSessionHandle:
             },
             "workspace_auth": workspace_auth,
             "workers": bridge.commands,
-            "harness_cls": _symbol_ref(type(harness)),
-            "harness_config_cls": _symbol_ref(type(harness.config)),
+            "upstreams": upstreams,
+            "harness_cls": _symbol_ref(harness),
+            "harness_config_cls": _symbol_ref(harness.config),
             "harness_config": harness.config.model_dump(mode="json"),
-            "codex_version": session.codex_version,
-            "task_data": task.data.model_dump(mode="json"),
-            "route": {
-                "model": session.ctx.model,
-                "sampling": session.ctx.sampling.model_dump(exclude_none=True),
-            },
+            "model": session.ctx.model,
+            "sampling": session.ctx.sampling.model_dump(exclude_none=True),
             "limits": asdict(session.limits),
             "network_policy": {
                 "allow": list(session.network_policy.allow),
                 "block": list(session.network_policy.block),
             },
-            "state": session.state_adapter.dump_python(
-                session.trace.state, mode="json"
-            ),
         }
         if needs_task_pkg:
-            boot["task_cls"] = _symbol_ref(type(task))
-            boot["task_data_cls"] = _symbol_ref(type(task.data))
-            boot["task_config_cls"] = _symbol_ref(type(task.config))
-            boot["task_config"] = task.config.model_dump(mode="json")
+            boot.update(
+                task_cls=_symbol_ref(task),
+                task_data_cls=_symbol_ref(task.data),
+                task_data=task.data.model_dump(mode="json"),
+                task_config_cls=_symbol_ref(task.config),
+                task_config=task.config.model_dump(mode="json"),
+                state=session.state_adapter.dump_python(
+                    session.trace.state, mode="json"
+                ),
+            )
 
-        ready = f"{self.dir}/port"
-        await self.runtime.write(self.config_path, json.dumps(boot).encode())
+        await self.runtime.write(f"{self.dir}/boot.json", json.dumps(boot).encode())
         try:
-            port = await start_control(
+            await start_control(
                 self.runtime,
                 [
                     python,
                     "-P",
                     "-m",
                     "verifiers.v1.interception.harness_session",
-                    "--config",
-                    self.config_path,
-                    "--ready",
-                    ready,
-                    "--pid",
-                    self.pid_path,
+                    self.dir,
                 ],
                 extra_env,
                 log=self.log_path,
-                ready=ready,
+                ready=self.control_socket,
             )
         except RuntimeError as error:
             raise RelayError(str(error)) from error
-        if not port.isdecimal():
-            raise RelayError(f"harness session server returned invalid port {port!r}")
-        self.url = f"http://127.0.0.1:{port}"
-        self._started = True
         self._connected.set()
-        return self.url
 
     async def _call(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = await post_control(self.runtime, self.control_socket, route, payload)
@@ -271,30 +259,9 @@ class HarnessSessionHandle:
             )
         return json.loads(result.stdout) if result.stdout.strip() else {}
 
-    async def configure(
-        self,
-        *,
-        gateway_url: str | None = None,
-        gateway_token: str | None = None,
-        workspace_auth: dict[str, Any] | None = None,
-        allowed_tool_roots: tuple[str, ...] | None = None,
-        workers: dict[str, tuple[list[str], dict[str, str]]] | None = None,
-        upstreams: dict[str, str] | None = None,
-        abort_inflight: bool = False,
-    ) -> None:
+    async def configure(self, **changes: Unpack[_SessionUpdate]) -> None:
         async with self._configuring:
-            await self._call(
-                "/configure",
-                {
-                    "gateway_url": gateway_url,
-                    "gateway_token": gateway_token,
-                    "workspace_auth": workspace_auth,
-                    "allowed_tool_roots": allowed_tool_roots,
-                    "workers": workers,
-                    "upstreams": upstreams,
-                    "abort_inflight": abort_inflight,
-                },
-            )
+            await self._call("/configure", changes)
             self._connected.set()
 
     async def hold_tools(self, timeout: float) -> bool:
@@ -336,7 +303,7 @@ class HarnessSessionHandle:
     async def failure(self) -> RelayError | None:
         """The session daemon's failure if it exited unexpectedly; for a harness that
         died, so the trace names `RelayError` rather than `HarnessError`."""
-        if not self._started:
+        if not self._connected.is_set() or self._closed:
             return None
         pid = shlex.quote(self.pid_path)
         log = shlex.quote(self.log_path)
@@ -356,22 +323,19 @@ class HarnessSessionHandle:
         return None
 
     async def stop(self, *, abandon: bool = False) -> None:
-        self._connected.set()
-        if not self._started:
+        if self._closed:
             return
-        self._started = False
+        self._closed = True
+        self._connected.set()
         if abandon:
             return
         with contextlib.suppress(Exception):
             await self._call("/shutdown", {})
+            return
         with contextlib.suppress(Exception):
             await run_control(
                 self.runtime,
-                [
-                    "sh",
-                    "-c",
-                    f'kill "$(cat {shlex.quote(self.pid_path)})" 2>/dev/null; rm -rf {shlex.quote(self.dir)}',
-                ],
+                ["sh", "-c", 'kill "$(cat "$1")"', "sh", self.pid_path],
             )
 
 
