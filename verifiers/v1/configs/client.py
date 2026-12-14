@@ -99,6 +99,32 @@ class TrainClientConfig(BaseClientConfig):
     demand, so N concurrent rollouts hold ~N/multiplex tokenizers. A renderer is only busy
     for the render itself (ms against a multi-second turn), so one absorbs many rollouts;
     lower this when rendering is the slow part (very long prompts, frequent bridge misses)."""
+    kv_programming: bool = False
+    """Enable live KV-cache weight-space programming: runs resumable vLLM sessions over
+    `/kv_lab/session/turn`, exposes `/kv/{capability}` on the interception server, and
+    records the authoritative `MutationProgram` onto `trace.info` for MVCC RL training."""
+    kv_auto_pin_system: bool = True
+    """Automatically pin system prompt tokens against accidental KV eviction."""
+    kv_unit_block_size: int = Field(64, ge=1)
+    """Default unit KV block size (auto-refreshed from vLLM anatomy at session start)."""
+    kv_subagent_mode: Literal["isolated", "fork", "shared_dag"] = "isolated"
+    """Multi-agent KV policy: 'isolated' (Level 1), 'fork' (Level 2a tree), or 'shared_dag' (Level 2b)."""
+    kv_allow_cross_agent_probe: bool = False
+    """Allow read-only `kv.of(child)` probing even when `kv_subagent_mode='isolated'`."""
+    kv_max_parked_kv_sessions: int = Field(4, ge=1)
+    """Cap on concurrent parked vLLM KV sessions + CoW snapshots per rollout."""
+    kv_max_copacked_tokens: int = Field(32768, ge=256)
+    """Hard ceiling on total tokens in a KV-connected multi-agent rollout component."""
+    kv_detach_cross_agent_kv: bool = False
+    """Option A (False, default) = full end-to-end gradient across cross-agent KV; Option B (True) = stop-grad."""
+    kv_engine_urls: list[str] | None = None
+    """Optional direct vLLM engine base URLs for stateful KV-cache programming (bypassing routers
+    like vllm-router). When set, each rollout pins itself to one replica for all turns, subagents,
+    CoW snapshots, and `/kv_lab_rpc` calls."""
+    max_context_tokens: int | None = Field(None, ge=128)
+    """Optional software context-window ceiling enforced by `TrainClient` (prompt + max_tokens <= limit).
+    Enables simultaneous multi-budget 4-arm evaluation (e.g. Unconstrained 65K vs No-KV @ B vs Compact @ B)
+    against a single 65K vLLM server without restarting vLLM."""
 
 
 # Discriminated union for a CLI-selectable client (`--client.type eval|train`).

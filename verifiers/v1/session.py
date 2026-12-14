@@ -23,7 +23,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import get_origin, get_type_hints
+from typing import Any, get_origin, get_type_hints
 
 from pydantic import TypeAdapter
 
@@ -221,6 +221,15 @@ class RolloutSession:
     last_request: tuple[list, Messages] = ((), [])
     """The last chat request's raw messages (copied: the server rewrites a body in place) and
     their parse, which the next request's equal prefix reuses instead of parsing again."""
+    kv_controller: object | None = None
+    """Optional `KVSessionController` when KV-cache weight-space programming is enabled."""
+    system_prompt_rewriter: Callable[[dict[str, Any]], Any] | None = None
+    """Optional deterministic pre-parse rewriter applied to raw request bodies (e.g. compacting
+    nano-rlm's built-in runtime prompt identically on every turn before tracing/tokenizing)."""
+    kv_token: str | None = None
+    """Per-rollout bearer token authenticating `/kv/{capability}/{op}` calls."""
+    register_kv: Callable[[], tuple[str, str]] | None = None
+    """Bound by `InterceptionServer.register` to mint a `/kv/{capability}` URL + bearer token."""
 
     @property
     def ctx(self) -> ModelContext:
@@ -648,6 +657,10 @@ class RolloutSession:
             self.trace.stop(limit)
             logger.debug("Reached the %s limit", limit)
             return limit
+        if self.kv_controller is not None and getattr(self.kv_controller, "live_limit_exceeded", False):
+            self.trace.stop("kv_context_exceeded")
+            logger.debug("Reached the kv_context_exceeded limit")
+            return "kv_context_exceeded"
         for stop in self.trace_stops:
             result = await call_hook(stop, {Trace: self.trace})
             if not isinstance(result, bool):

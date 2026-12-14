@@ -27,6 +27,10 @@ from verifiers.v1.harnesses.prime_agent import (
     PrimeAgentHarnessConfig,
 )
 from verifiers.v1.harnesses.rlm import RLMHarness, RLMHarnessConfig
+from verifiers.v1.harnesses.stateless_kv_python import (
+    StatelessKVPythonHarness,
+    StatelessKVPythonHarnessConfig,
+)
 from verifiers.v1.harnesses.stirrup import StirrupHarness, StirrupHarnessConfig
 from verifiers.v1.harnesses.terminus_2 import Terminus2Harness, Terminus2HarnessConfig
 
@@ -59,6 +63,8 @@ __all__ = [
     "PrimeAgentHarnessConfig",
     "RLMHarness",
     "RLMHarnessConfig",
+    "StatelessKVPythonHarness",
+    "StatelessKVPythonHarnessConfig",
     "StirrupHarness",
     "StirrupHarnessConfig",
     "Terminus2Harness",

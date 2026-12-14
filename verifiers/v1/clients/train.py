@@ -130,7 +130,11 @@ def response_from_generate(
         for i, tc in enumerate(result.get("tool_calls") or [])
         if getattr(tc, "name", None)
         # TODO: we need a better way for renderers to expose this
-        and getattr(tc, "status", None) != ToolCallParseStatus.UNKNOWN_TOOL
+        and getattr(tc, "status", None)
+        not in (
+            ToolCallParseStatus.UNKNOWN_TOOL,
+            ToolCallParseStatus.UNCLOSED_BLOCK,
+        )
     ] or None
     # The renderer tokenizes into lists; the turn's streams hold one array each from here on.
     prompt_ids = np.asarray(result.get("prompt_ids") or (), dtype=np.int32)
@@ -470,6 +474,21 @@ class TrainClient(Client):
                 )
                 prompt_ids = rendered.token_ids
                 prompt_attribution = rendered
+
+            max_ctx = getattr(self.config, "max_context_tokens", None)
+            if max_ctx is not None:
+                n_prompt = len(prompt_ids)
+                if n_prompt >= max_ctx:
+                    raise ProviderError(
+                        f"This model's maximum context length is {max_ctx} tokens. "
+                        f"However, you requested {n_prompt} tokens in the messages.",
+                        status_code=400,
+                    )
+                remaining = max(1, max_ctx - n_prompt)
+                cur_max = sampling_params.get("max_tokens")
+                sampling_params["max_tokens"] = (
+                    min(int(cur_max), remaining) if cur_max is not None else remaining
+                )
 
             try:
                 result = await generate(
