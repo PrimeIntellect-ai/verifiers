@@ -21,6 +21,7 @@ from verifiers.v1.runtimes.base import (
     RuntimeBackend,
     RuntimeProcess,
     ScriptCache,
+    collect_process,
 )
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.paths import CACHE_DIR
@@ -56,16 +57,15 @@ def signal_process(
 class SubprocessProcess(RuntimeProcess):
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self._process = process
-        assert process.stdin is not None
         assert process.stdout is not None
         assert process.stderr is not None
-        self._stdin = process.stdin
         self.stdout = read_stream(process.stdout)
         self.stderr = read_stream(process.stderr)
 
     async def write(self, data: bytes) -> None:
-        self._stdin.write(data)
-        await self._stdin.drain()
+        assert self._process.stdin is not None
+        self._process.stdin.write(data)
+        await self._process.stdin.drain()
 
     async def wait(self) -> int:
         return await self._process.wait()
@@ -94,7 +94,7 @@ class SubprocessBackend(RuntimeBackend):
         self.cache.scripts = _SCRIPTS
         self.config = config
         self.info = SubprocessRuntimeInfo(**config.model_dump())
-        self.workdir: Path | None = None
+        self.workdir: Path
         self._children: list[asyncio.subprocess.Process] = []
 
     async def start(self) -> None:
@@ -107,50 +107,33 @@ class SubprocessBackend(RuntimeBackend):
     async def run(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> ProgramResult:
-        full_env = {k: v for k, v in os.environ.items() if "API_KEY" not in k.upper()}
-        full_env.update(runtime.process_env(env))
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            env=full_env,
-            cwd=self.workdir,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # own process group, so we can reap the whole tree
+        process = await self._spawn(
+            runtime, argv, env, stdin=asyncio.subprocess.DEVNULL
         )
-        try:
-            stdout, stderr = await proc.communicate()
-        finally:
-            # If the await didn't finish, the caller cancelled it (e.g. the rollout's
-            # `timeout.scoring` / `timeout.agent` fired): communicate() leaves the process
-            # running, so SIGKILL its whole group (start_new_session => pgid == pid) — otherwise
-            # a hung child (a wedged uv/sympy verify) outlives the rollout and leaks CPU. A
-            # no-op once it has exited on its own.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        return ProgramResult(
-            exit_code=proc.returncode or 0,
-            stdout=stdout.decode(errors="replace"),
-            stderr=stderr.decode(errors="replace"),
-        )
+        return await collect_process(process)
 
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
+        return await self._spawn(runtime, argv, env, stdin=asyncio.subprocess.PIPE)
+
+    async def _spawn(
+        self, runtime: Runtime, argv: list[str], env: dict[str, str], *, stdin: int
+    ) -> SubprocessProcess:
         full_env = {k: v for k, v in os.environ.items() if "API_KEY" not in k.upper()}
         full_env.update(runtime.process_env(env))
         proc = await asyncio.create_subprocess_exec(
             *argv,
             env=full_env,
             cwd=self.workdir,
-            stdin=asyncio.subprocess.PIPE,
+            stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        self._children = [p for p in self._children if p.returncode is None]
-        self._children.append(proc)
+        if stdin == asyncio.subprocess.PIPE:
+            self._children = [p for p in self._children if p.returncode is None]
+            self._children.append(proc)
         return SubprocessProcess(proc)
 
     async def read(
@@ -187,35 +170,25 @@ class SubprocessBackend(RuntimeBackend):
 
     async def teardown(self) -> None:
         """Stop and reap background servers before their event loop closes."""
-        background = list(self._children)
-        for proc in background:
-            signal_process(proc, signal.SIGTERM)
-        if background:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for proc in self._children:
+                signal_process(proc, sig)
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        *(proc.wait() for proc in background), return_exceptions=True
-                    ),
-                    timeout=_BACKGROUND_STOP_TIMEOUT,
-                )
-            except TimeoutError:
-                for proc in background:
-                    signal_process(proc, signal.SIGKILL)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        asyncio.gather(
-                            *(proc.wait() for proc in background),
-                            return_exceptions=True,
-                        ),
-                        timeout=_BACKGROUND_STOP_TIMEOUT,
+                async with asyncio.timeout(_BACKGROUND_STOP_TIMEOUT):
+                    await asyncio.gather(
+                        *(proc.wait() for proc in self._children),
+                        return_exceptions=True,
                     )
-        self._children = []
-        if self.workdir is not None:
+                break
+            except TimeoutError:
+                continue
+        self._children.clear()
+        if self.info.id is not None:
             await asyncio.to_thread(shutil.rmtree, self.workdir, True)
 
     def cleanup(self) -> None:
         for proc in self._children:
             signal_process(proc, signal.SIGTERM)
-        self._children = []
-        if self.workdir is not None:
+        self._children.clear()
+        if self.info.id is not None:
             shutil.rmtree(self.workdir, ignore_errors=True)

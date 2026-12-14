@@ -172,8 +172,8 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
     await session.gate_tool_calls(node, "chat_completions")
     async with (
         InterceptionServer() as server,
-        server.acquire(session) as (base, key, _),
-        SessionClient(base, key) as client,
+        server.acquire(session) as slot,
+        SessionClient(server.base_url, slot.model_secret) as client,
     ):
         args = SimpleNamespace(
             edit_root=workspace.info.workdir,

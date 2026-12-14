@@ -280,14 +280,12 @@ def skip_harness(cells: list, harness: str, reason: str) -> list:
 def placements(
     harness_runtimes: tuple[str, ...] = ("prime",),
     tool_runtimes: tuple[str, ...] = ("subprocess", "prime"),
-    *,
-    shared: bool = False,
 ) -> list:
     """`(harness_runtime, tool_runtime)` cells for a tool server placed in a native
     service VM beside the harness (`service`), or in its own runtime
     (on Prime beside a Prime harness, a VM on the rollout's private network). A
     `subprocess` tool runtime is a server on the host, reached from the sandbox through
-    the tunnel. A `shared` Prime server runs once per eval on its own LAN."""
+    the tunnel. A shared Prime server runs once per eval on its own LAN."""
     cells = []
     for harness_runtime in harness_runtimes:
         for tool_runtime in tool_runtimes:

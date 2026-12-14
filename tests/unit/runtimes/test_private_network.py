@@ -6,6 +6,7 @@ import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.errors import SandboxError, ToolsetError
+from verifiers.v1.interception import Slot
 from verifiers.v1.mcp import launch
 from verifiers.v1.runtimes import (
     DockerBackend,
@@ -538,15 +539,13 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     async with launch.serve_shared([shared_tool], harness_is_local=False) as servers:
         shared = servers["atlas"]
         assert shared.network_id == "net1"
-        endpoint = await shared.for_rollout(
-            SimpleNamespace(harness=consumer.bind()), ""
-        )
-        assert endpoint.url == "http://tool-sb.sandbox.internal:4321/mcp"
-        assert endpoint.secret
+        slot = Slot(SimpleNamespace(), "model", "state")
+        async with shared.connect(consumer.bind(), slot) as endpoint:
+            assert endpoint.url == "http://tool-sb.sandbox.internal:4321/mcp"
+            assert endpoint.secret
         with pytest.raises(TypeError, match="Prime consumer"):
-            await shared.for_rollout(
-                SimpleNamespace(harness=DockerBackend(DockerConfig()).bind()), ""
-            )
+            async with shared.connect(DockerBackend(DockerConfig()).bind(), slot):
+                pass
 
     assert events == [
         ("network", [("tag:consumer", "tag:tool", None)]),
@@ -565,12 +564,13 @@ async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
         return 4321
 
     @asynccontextmanager
-    async def expose(self, port):
-        yield "https://tunnel.example"
+    async def proxy(token, url, secret):
+        assert token == "model"
+        assert url == "http://127.0.0.1:4321/mcp"
+        assert secret == starts[-1]
+        yield "https://tunnel.example/mcp"
 
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
-    monkeypatch.setattr(launch.PrimeTunnel, "__init__", lambda self, config=None: None)
-    monkeypatch.setattr(launch.PrimeTunnel, "expose", expose)
 
     class LocalTool(vf.Toolset[vf.SharedToolsetConfig, vf.State]):
         pass
@@ -578,20 +578,34 @@ async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
     server = LocalTool(vf.SharedToolsetConfig())
     server.TOOL_PREFIX = "echo"
 
-    async with launch.serve(server, harness_is_local=True) as local:
+    async with launch.serve(server) as local:
         assert starts[-1] and local.secret == starts[-1]
         assert local.url == "http://127.0.0.1:4321/mcp"
 
-    async with launch.serve_shared([server], harness_is_local=False) as shared:
+    slot = Slot(SimpleNamespace(proxy_mcp=proxy), "model", "state")
+    async with (
+        launch.serve_shared([server], harness_is_local=False) as shared,
+        shared["echo"].connect(SimpleNamespace(is_local=False), slot) as endpoint,
+    ):
         secret = starts[-1]
         assert secret and secret != local.secret
-        env = SimpleNamespace(harness=SimpleNamespace(host_url=lambda url: url))
-        endpoint = await shared["echo"].for_rollout(env, "")
         assert endpoint.url == "https://tunnel.example/mcp"
         assert secret not in repr(endpoint)
-        assert vf.HarnessConfig().resolve_mcp_headers({"echo": endpoint}) == {
-            "echo": {"Authorization": f"Bearer {secret}"}
+        monkeypatch.setenv("TEAM_ID", "team")
+        config = vf.HarnessConfig(
+            mcp_header_env={
+                "echo": {"authorization": "MISSING", "X-Team": "TEAM_ID"},
+            }
+        )
+        assert config.mcp_servers({"echo": endpoint}, header_key="http_headers") == {
+            "echo": {
+                "url": endpoint.url,
+                "http_headers": {"Authorization": f"Bearer {secret}", "X-Team": "team"},
+            }
         }
+        monkeypatch.delenv("MISSING", raising=False)
+        with pytest.raises(ValueError, match="MISSING"):
+            config.mcp_servers({"echo": vf.MCPEndpoint(local.url)})
 
 
 def test_mcp_bearer_authorization_helper():

@@ -627,10 +627,9 @@ class Agent:
 
     Built from an `AgentConfig` alone; `interception=` injects a live resource to
     borrow — its owner keeps the lifecycle. The endpoint stays config: the interception
-    server owns the `Client`, so an agent holds no transport. The config's
-    `runtime` is a *policy*: each `run` provisions a fresh box from it, resolved
-    per task; `run(runtime=...)` places the run into an existing box instead
-    (borrowed boxes are never started or torn down by the run)."""
+    server owns the client. Each run starts a dedicated harness and provisions
+    a workspace using the task's runtime policy. Passing `runtime=...` borrows
+    only the workspace and leaves its lifecycle to the owner."""
 
     def __init__(
         self,
@@ -709,28 +708,6 @@ class Agent:
         server, self._server = self._server, None
         if server is not None:
             await server.__aexit__(*exc)
-
-    def _interception_for(
-        self, run_is_local: bool, task: Task, shared_tools: Mapping
-    ) -> Interception | None:
-        """Which interception this run rides: an injected one always (its owner
-        sized its reach); the owned server only when provably reachable from all
-        the run's consumers — when it tunnels, else for a local run with no tool
-        servers in play (such servers may sit in a remote runtime and must reach
-        `/state`). Otherwise `None`: a per-run server sized to the task."""
-        if self.interception is not None:
-            return self.interception
-        if self._server is None:
-            return None
-        if any(tool.state_secret for tool in shared_tools.values()):
-            # Shared state credentials are attached per run, after this owned
-            # server was created; let the rollout size a scoped server instead.
-            return None
-        if self._server.tunnel is not None or (
-            run_is_local and not shared_tools and not task.toolsets(task.config)
-        ):
-            return self._server
-        return None
 
     def _checkpointing(self) -> RolloutCheckpointConfig | None:
         """The checkpoint config when this harness on this runtime can take and restore
@@ -1225,31 +1202,33 @@ class Agent:
         if runtime is not None:
             _check_borrowed_placement(task, runtime, self.runtime_config)
             runtime_config = runtime.config
-            run_is_local = runtime.is_local
         else:
             runtime_config = resolve_runtime_config(
                 self.runtime_config, task, self._warned_resources
             )
-            run_is_local = runtime_is_local(runtime_config)
         # Skill installations and split execution workers hold run-specific state,
         # such as RLM's package environment or Codex's executor cwd.
         harness = type(harness)(harness.config.model_copy(update={"skills": skills}))
+        # Build task tools at setup unless we must reject an unsupported pairing here.
+        tools = () if harness.SUPPORTS_MCP else task.toolsets(task.config)
         validate_pairing(
-            harness,
-            type(task),
-            runtime_config,
-            tools=[*task.toolsets(task.config), *shared_tools.values()],
+            harness, type(task), runtime_config, tools=shared_tools or tools
         )
-        timeouts = resolve_rollout_timeouts(self.timeout, task)
+        # A standalone agent's server predates any shared state credentials.
+        interception = self.interception
+        if interception is None and not any(
+            t.state_secret for t in shared_tools.values()
+        ):
+            interception = self._server
         return {
             "agent_config": self.config,
             "harness": harness,
             "route": route,
             "runtime_config": runtime_config,
-            "timeouts": timeouts,
+            "timeouts": resolve_rollout_timeouts(self.timeout, task),
             "limits": self.limits,
             "shared_tools": shared_tools,
-            "interception": self._interception_for(run_is_local, task, shared_tools),
+            "interception": interception,
             "runtime": runtime,
         }
 

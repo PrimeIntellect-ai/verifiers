@@ -161,7 +161,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 {"id": "task", "program": command[0], "args": command[1:]}
             ],
         }
-        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config_path = f"{home}/config.toml"
         # The app server and its ACP sessions must start with the same provider.
         settings: dict[str, object] = {
@@ -177,17 +176,14 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             },
             "features": {"mcp_2026_07_28": True},
             "web_search": self.config.web_search,
-            "mcp_servers": {
-                name: {
-                    "url": ep.url,
-                    "required": True,
-                    "http_headers": mcp_headers.get(name, {}),
-                    "omit_tools_from": ["deferred", "code_mode"],
-                    "startup_timeout_sec": 60.0,
-                    "tool_timeout_sec": self.config.tool_timeout,
-                }
-                for name, ep in env.mcp.items()
-            },
+            "mcp_servers": self.config.mcp_servers(
+                env.mcp,
+                header_key="http_headers",
+                required=True,
+                omit_tools_from=["deferred", "code_mode"],
+                startup_timeout_sec=60.0,
+                tool_timeout_sec=self.config.tool_timeout,
+            ),
         }
         # Codex asks its ACP client only when a command escapes the sandbox, and never in
         # full access, so the gate is a PreToolUse hook instead.

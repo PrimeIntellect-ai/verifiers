@@ -221,7 +221,6 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
 
 
 class _NativeComposeDeployment(_PrivateNetworkDeployment):
-    _processes = None
     _apply_internal_at_start = False
 
     @asynccontextmanager

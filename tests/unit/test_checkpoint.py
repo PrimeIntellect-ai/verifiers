@@ -18,7 +18,7 @@ from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.configs.agent import RolloutCheckpointConfig
 from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.interception import InterceptionServer
+from verifiers.v1.interception import InterceptionServer, Slot
 from verifiers.v1.restore import open_restore, restorable, restore_entry, unsaveable
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
@@ -1141,7 +1141,11 @@ async def test_restore_reconnects_a_complete_pair_after_applying_egress(
         rollout_module,
         "serve_interception",
         lambda *a: contextlib.nullcontext(
-            ("https://new-tunnel.example", "new-secret", "state-secret")
+            Slot(
+                SimpleNamespace(base_url="https://new-tunnel.example"),
+                "new-secret",
+                "state-secret",
+            )
         ),
     )
     monkeypatch.setattr(
@@ -1302,9 +1306,9 @@ async def test_tool_vm_drains_before_gateway_hold_and_resume_is_retried(monkeypa
     async def drain():
         # An active MCP call must still be able to finish its state write.
         async with http.put(
-            f"{url}/state",
+            f"{server.base_url}/state",
             json={"artifacts": {"tick": "1"}},
-            headers={"Authorization": f"Bearer {state_key}"},
+            headers={"Authorization": f"Bearer {slot.state_secret}"},
         ) as response:
             assert response.status == 200
         return {"settled": True}
@@ -1320,7 +1324,7 @@ async def test_tool_vm_drains_before_gateway_hold_and_resume_is_retried(monkeypa
     async with (
         asyncio.timeout(2),
         InterceptionServer() as server,
-        server.acquire(session) as (url, _, state_key),
+        server.acquire(session) as slot,
         aiohttp.ClientSession() as http,
     ):
         saved = await run.save(hold=True)

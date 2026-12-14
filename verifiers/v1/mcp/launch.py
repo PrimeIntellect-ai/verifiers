@@ -20,7 +20,6 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
 from verifiers.v1.errors import ToolsetError
-from verifiers.v1.interception.tunnel import PrimeTunnel
 from verifiers.v1.mcp.auth import MCPEndpoint, write_route
 from verifiers.v1.mcp.server import (
     STATE_ROUTE_PARAM,
@@ -51,9 +50,9 @@ from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.harness import ExecutionEnv
+    from verifiers.v1.interception.base import Slot
     from verifiers.v1.mcp.toolset import Toolset
     from verifiers.v1.runtimes.deployment import Deployment
-    from verifiers.v1.session import MCPProxy
 
 logger = get_logger(__name__)
 
@@ -443,36 +442,42 @@ class SharedToolServer:
     state_secret: str = field(default="", repr=False)
     network_id: str | None = field(default=None, repr=False)
 
-    async def for_rollout(self, env: ExecutionEnv, state_base: str) -> MCPEndpoint:
-        """Sign this rollout's state route without handing out the service secret."""
-        if self.network_id is not None:
-            await join_shared_tool_network(self.network_id, env.harness.backend)
+    @contextlib.asynccontextmanager
+    async def connect(
+        self, harness: Runtime, slot: Slot, route: str | None = None
+    ) -> AsyncIterator[MCPEndpoint]:
+        """Bind the endpoint and any signed state route to this rollout."""
         endpoint = self.endpoint
-        if self.runtime is None or self.runtime.is_local:
-            endpoint = endpoint.with_url(env.harness.host_url(endpoint.url))
-        if not self.state_secret or self.runtime is None:
-            return endpoint
-        state_url = self.runtime.host_url(f"{state_base.rstrip('/')}/state")
-        route = env.trace.id
-        parts = urlsplit(endpoint.url)
-        query = dict(parse_qsl(parts.query))
-        query[STATE_URL_PARAM] = state_url
-        query[STATE_ROUTE_PARAM] = route
-        query[STATE_SIGNATURE_PARAM] = state_signature(
-            self.state_secret, state_url, route
-        )
-        return endpoint.with_url(parts._replace(query=urlencode(query)).geturl())
+        if self.network_id is not None:
+            await join_shared_tool_network(self.network_id, harness.backend)
+        if self.runtime is not None and route and self.state_secret:
+            state_url = f"{slot.url(self.runtime)}/state"
+            parts = urlsplit(endpoint.url)
+            query = dict(parse_qsl(parts.query))
+            query[STATE_URL_PARAM] = state_url
+            query[STATE_ROUTE_PARAM] = route
+            query[STATE_SIGNATURE_PARAM] = state_signature(
+                self.state_secret, state_url, route
+            )
+            endpoint = endpoint.with_url(
+                parts._replace(query=urlencode(query)).geturl()
+            )
+        if self.runtime is not None and self.runtime.is_local and not harness.is_local:
+            # Host tools share the evaluator tunnel. Revoke the route before teardown.
+            async with slot.server.proxy_mcp(
+                slot.model_secret, endpoint.url, endpoint.secret
+            ) as url:
+                yield endpoint.with_url(url)
+        else:
+            yield endpoint.with_url(harness.host_url(endpoint.url))
 
 
 @contextlib.asynccontextmanager
 async def _serve(
     server: ServerBase,
     *,
-    harness_is_local: bool = True,
     shared: bool = False,
-    state_secret: str = "",
-    state_base: str | None = None,
-    proxy_mcp: MCPProxy | None = None,
+    slot: Slot | None = None,
     deployment: Deployment | None = None,
     restored: Mapping[str, MCPEndpoint] | None = None,
 ) -> AsyncIterator[SharedToolServer]:
@@ -487,10 +492,6 @@ async def _serve(
     async with contextlib.AsyncExitStack() as stack:
         host = network_id = None
         if shared and isinstance(cfg.runtime, PrimeConfig):
-            if harness_is_local:
-                raise ToolsetError(
-                    f"shared Prime server {name!r} requires a Prime harness runtime"
-                )
             if cfg.runtime.network_restricted:
                 raise ToolsetError(
                     f"shared Prime server {name!r} cannot enforce a per-rollout "
@@ -535,9 +536,10 @@ async def _serve(
             backend = await stack.enter_async_context(provision_backend(cfg.runtime))
             runtime = backend.bind()
 
-        state_url = (
-            runtime.host_url(f"{state_base.rstrip('/')}/state") if state_base else None
-        )
+        state_url = f"{slot.url(runtime)}/state" if slot else None
+        state_secret = slot.state_secret if slot else ""
+        if shared and server._state_cls is not State:
+            state_secret = secrets.token_urlsafe(24)
         if own_vm and restored and name in restored:
             # This server still runs at the saved port. Point it at the new evaluator.
             await write_route(
@@ -564,37 +566,31 @@ async def _serve(
             mcp_secret=secret,
             state_file=state_route_path(server) if own_vm else None,
         )
-        if host is not None:
-            url = f"http://{host}:{port}/mcp"
-        else:
-            base = runtime.local_service_url(port)
-            url = f"{base.rstrip('/')}/mcp"
-            if not harness_is_local:
-                # Close the route before releasing its server.
-                if proxy_mcp is not None:
-                    url = await stack.enter_async_context(proxy_mcp(url, secret))
-                else:
-                    public = await stack.enter_async_context(
-                        PrimeTunnel().expose(urlsplit(base).port or 80)
-                    )
-                    url = f"{public.rstrip('/')}/mcp"
+        base = f"http://{host}:{port}" if host else runtime.local_service_url(port)
         yield SharedToolServer(
-            MCPEndpoint(url, secret), runtime, state_secret, network_id
+            MCPEndpoint(f"{base.rstrip('/')}/mcp", secret),
+            runtime,
+            state_secret,
+            network_id,
         )
 
 
 @contextlib.asynccontextmanager
 async def serve(
-    server: ServerBase, harness_runtime: Runtime | None = None, **options
+    server: ServerBase,
+    harness_runtime: Runtime | None = None,
+    *,
+    slot: Slot | None = None,
+    **options,
 ) -> AsyncIterator[MCPEndpoint]:
-    """Serve one MCP server and yield the URL visible to its consumer."""
-    if harness_runtime is not None:
-        options["harness_is_local"] = harness_runtime.is_local
-    async with _serve(server, **options) as served:
-        endpoint = served.endpoint
-        if harness_runtime is not None:
-            endpoint = endpoint.with_url(harness_runtime.host_url(endpoint.url))
-        yield endpoint
+    """Serve a task-scoped MCP server and connect it to the rollout."""
+    async with _serve(server, slot=slot, **options) as served:
+        if harness_runtime is None:
+            yield served.endpoint
+            return
+        assert slot is not None
+        async with served.connect(harness_runtime, slot) as endpoint:
+            yield endpoint
 
 
 @contextlib.asynccontextmanager
@@ -617,15 +613,16 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                     "or construct it in `Task.toolsets` to run it per-rollout.",
                     name,
                 )
-            servers[name] = await stack.enter_async_context(
-                _serve(
-                    toolset,
-                    harness_is_local=harness_is_local,
-                    shared=True,
-                    state_secret=secrets.token_urlsafe(24)
-                    if toolset._state_cls is not State
-                    else "",
+            if (
+                harness_is_local
+                and not toolset.config.url
+                and isinstance(toolset.config.runtime, PrimeConfig)
+            ):
+                raise ToolsetError(
+                    f"shared Prime server {name!r} requires a Prime harness runtime"
                 )
+            servers[name] = await stack.enter_async_context(
+                _serve(toolset, shared=True)
             )
             logger.info("Started shared tool server %s", name)
         yield servers
@@ -637,18 +634,18 @@ async def serve_tools(
     env: ExecutionEnv,
     *,
     shared: Mapping[str, SharedToolServer],
-    state_secret: str,
-    state_base: str,
-    proxy_mcp: MCPProxy | None,
+    slot: Slot,
     deployment: Deployment,
     restored: Mapping[str, MCPEndpoint] | None = None,
 ) -> AsyncIterator[dict[str, MCPEndpoint]]:
     """Connect task and shared servers to a rollout, preserving live endpoints on restore."""
-    endpoints = {
-        name: await server.for_rollout(env, state_base)
-        for name, server in shared.items()
-    }
     async with contextlib.AsyncExitStack() as stack:
+        endpoints = {
+            name: await stack.enter_async_context(
+                server.connect(env.harness, slot, env.trace.id)
+            )
+            for name, server in shared.items()
+        }
         for toolset in toolsets:
             name = toolset.server_name
             if name in endpoints:
@@ -663,9 +660,7 @@ async def serve_tools(
                 toolset.serve(
                     env,
                     deployment=deployment,
-                    state_secret=state_secret,
-                    state_base=state_base,
-                    proxy_mcp=proxy_mcp,
+                    slot=slot,
                     restored=restored,
                 )
             )

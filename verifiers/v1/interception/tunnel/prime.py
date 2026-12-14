@@ -57,7 +57,7 @@ async def _keep_serving(client: "TunnelClient", on_gone=None) -> None:
 
 
 class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
-    def __init__(self, config: PrimeTunnelConfig | None = None) -> None:
+    def __init__(self, config: PrimeTunnelConfig) -> None:
         ensure_prime_auth()
         super().__init__(config)
 

@@ -109,12 +109,12 @@ async def gateway(tmp_path, unused_tcp_port):
     ):
         evaluator, harness = _session(model.url), _session("http://127.0.0.1:9/v1")
         evaluator.workspace_auth_provider = AsyncMock()
-        secret, state = host.register(evaluator)
+        slot = host.register(evaluator)
         sock = str(tmp_path / "control.sock")
         server = HarnessSessionServer(
             harness,
             box_secret="box",
-            gateway=GatewayClient(host.base_url, secret),
+            gateway=GatewayClient(host.base_url, slot.model_secret),
             control_socket_path=sock,
             upstreams={},
         )
@@ -136,7 +136,7 @@ async def gateway(tmp_path, unused_tcp_port):
             evaluator.resume()
             harness.resume()
             await server.stop()
-            host.unregister(secret, state)
+            host.unregister(slot)
 
 
 async def test_split_session_distinguishes_repeated_prompts_from_retries(gateway):
@@ -270,18 +270,21 @@ async def test_retried_score_leaves_the_agent_trace_closed():
         trace = session.trace
         trace.stop("finished")
         async with (
-            server.acquire(session) as (url, token, _),
+            server.acquire(session) as slot,
             aiohttp.ClientSession(
-                headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "grade"}
+                headers={
+                    "Authorization": f"Bearer {slot.model_secret}",
+                    "Idempotency-Key": "grade",
+                }
             ) as http,
         ):
             for _ in range(2):
                 async with http.post(
-                    f"{url}/v1/chat/completions",
+                    f"{server.base_url}/v1/chat/completions",
                     json={"model": "scripted", "messages": _messages(0)},
                 ) as reply:
                     assert reply.status == 200
-            async with http.post(f"{url}/tool", json={}) as reply:
+            async with http.post(f"{server.base_url}/tool", json={}) as reply:
                 assert reply.status == 401
         assert model.requests == {1: 1}
         assert (
@@ -294,11 +297,11 @@ async def _rollout(retry_turn_2: bool, *, continue_after: bool):
     async with ScriptedModel() as model, InterceptionServer() as server:
         session = _session(model.url)
         trace = session.trace
-        model_secret, state_secret = server.register(session)
+        slot = server.register(session)
         url = f"{server.base_url}/v1/chat/completions"
 
         async def send(turns: int, retry: int = 0) -> str:
-            headers = {"Authorization": f"Bearer {model_secret}"}
+            headers = {"Authorization": f"Bearer {slot.model_secret}"}
             if retry:
                 headers["x-stainless-retry-count"] = str(retry)
             body = {"model": "scripted", "messages": _messages(turns)}
@@ -316,7 +319,7 @@ async def _rollout(retry_turn_2: bool, *, continue_after: bool):
         if continue_after:
             assert await send(2) == "a3"
         cached = list(session.idempotent_requests.values())
-        server.unregister(model_secret, state_secret)
+        server.unregister(slot)
         return trace, model.requests, cached
 
 

@@ -168,12 +168,12 @@ async def test_host_interception_has_no_workspace_fs(session) -> None:
     assert not hasattr(session, "workspace_fs")
     async with (
         InterceptionServer() as server,
-        server.acquire(session) as (base, model_secret, _),
+        server.acquire(session) as slot,
         aiohttp.ClientSession() as http,
         http.post(
-            f"{base}/workspace-fs",
+            f"{server.base_url}/workspace-fs",
             json={"op": "stat", "path": ""},
-            headers={"Authorization": f"Bearer {model_secret}"},
+            headers={"Authorization": f"Bearer {slot.model_secret}"},
         ) as resp,
     ):
         assert resp.status == 404
@@ -190,10 +190,12 @@ async def test_daemon_relays_token_counts_with_the_resolved_model(
     path = "/v1beta/models/scripted:countTokens"
     async with (
         InterceptionServer() as gateway,
-        gateway.acquire(host) as (url, token, _),
+        gateway.acquire(host) as slot,
         aiohttp.ClientSession(headers={"x-goog-api-key": "box-secret"}) as http,
     ):
-        server.gateway.reconnect(gateway_url=url, gateway_token=token)
+        server.gateway.reconnect(
+            gateway_url=gateway.base_url, gateway_token=slot.model_secret
+        )
         relay = AsyncMock(return_value={"totalTokens": 12})
         monkeypatch.setattr(gateway._client(ctx.client), "relay_aux", relay)
         async with http.post(handle.url + path, json={"contents": []}) as reply:
@@ -231,9 +233,11 @@ async def test_judge_replay_keeps_evidence_out_of_the_trace(
     monkeypatch.setattr(server.gateway, "_post", replay)
     async with (
         InterceptionServer() as gateway,
-        gateway.acquire(host) as (url, token, _),
+        gateway.acquire(host) as slot,
     ):
-        server.gateway.reconnect(gateway_url=url, gateway_token=token)
+        server.gateway.reconnect(
+            gateway_url=gateway.base_url, gateway_token=slot.model_secret
+        )
         result = await vf.DecisionJudge().evaluate(
             trace=vm.trace, images=["private"], trace_state={}, artifact="private"
         )
@@ -249,18 +253,22 @@ async def test_judge_replay_keeps_evidence_out_of_the_trace(
 async def test_only_the_daemon_can_call_the_host_gateway(session):
     async with (
         InterceptionServer() as server,
-        server.acquire(session) as (base, secret, _),
-        aiohttp.ClientSession(headers={"Authorization": f"Bearer {secret}"}) as http,
+        server.acquire(session) as slot,
+        aiohttp.ClientSession(
+            headers={"Authorization": f"Bearer {slot.model_secret}"}
+        ) as http,
     ):
         async with http.post(
-            f"{base}/gateway/stop", json={"condition": "unexpected"}
+            f"{server.base_url}/gateway/stop", json={"condition": "unexpected"}
         ) as response:
             assert response.status == 401
             assert not session.trace.stop_condition
         session.workspace_auth_provider = AsyncMock(return_value={"id": "workspace"})
-        async with http.post(f"{base}/gateway/workspace-auth", json={}) as response:
+        async with http.post(
+            f"{server.base_url}/gateway/workspace-auth", json={}
+        ) as response:
             assert await response.json() == {"id": "workspace"}
-        async with http.get(f"{base}/execution/stream") as response:
+        async with http.get(f"{server.base_url}/execution/stream") as response:
             assert response.status == 401
 
 
@@ -281,10 +289,12 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
     vm.request_stops.append(stop)
     async with (
         InterceptionServer() as gateway,
-        gateway.acquire(host) as (url, token, _),
+        gateway.acquire(host) as slot,
         aiohttp.ClientSession() as http,
     ):
-        server.gateway.reconnect(gateway_url=url, gateway_token=token)
+        server.gateway.reconnect(
+            gateway_url=gateway.base_url, gateway_token=slot.model_secret
+        )
         async with http.post(
             handle.url + "/v1/chat/completions",
             headers={"Authorization": "Bearer box-secret"},
@@ -845,6 +855,41 @@ async def test_shutdown_reaps_workers_even_when_workspace_tool_cleanup_hangs(
 async def upstream(handler):
     async with test_utils.RawTestServer(handler) as site:
         yield str(site.make_url("/")).rstrip("/")
+
+
+async def test_shared_host_tool_uses_its_rollouts_fixed_state_route(
+    session, local_runtime
+):
+    from verifiers.v1.mcp import SharedToolServer
+
+    async def tool(request):
+        assert request.headers["Authorization"] == "Bearer tool-secret"
+        return web.json_response(dict(request.query))
+
+    async with (
+        upstream(tool) as url,
+        InterceptionServer() as server,
+        server.acquire(session) as slot,
+        aiohttp.ClientSession() as http,
+    ):
+        shared = SharedToolServer(
+            vf.MCPEndpoint(f"{url}/mcp", "tool-secret"), local_runtime, "state-secret"
+        )
+        harness = SimpleNamespace(is_local=False)
+        auth = {"Authorization": "Bearer tool-secret"}
+        async with shared.connect(harness, slot, session.trace.id) as endpoint:
+            assert "?" not in endpoint.url
+            async with http.get(endpoint.url) as response:
+                assert response.status == 401
+            async with http.get(
+                endpoint.url, headers=auth, params={"vf_state_route": "other"}
+            ) as response:
+                query = await response.json()
+            assert query["vf_state_url"] == f"http://127.0.0.1:{server.port}/state"
+            assert query["vf_state_route"] == session.trace.id
+            assert query["vf_state_signature"]
+        async with http.get(endpoint.url, headers=auth) as response:
+            assert response.status == 401
 
 
 async def test_resume_replays_interrupted_turn_once(session_server):

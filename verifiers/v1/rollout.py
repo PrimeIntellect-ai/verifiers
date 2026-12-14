@@ -641,10 +641,6 @@ class Rollout:
                     format_time(time.perf_counter() - started),
                 )
                 started = time.perf_counter()
-                # `base_url` is the interception server's reachable URL for this rollout.
-                # The harness reaches the model at `{base_url}/v1`; tool servers reach this
-                # rollout's `/state` + `/task` at `base_url` — it's universally reachable
-                # (the interception is exposed whenever any consumer is remote).
                 # The session daemon follows the server to a replacement tunnel, unless tool
                 # servers or services reach the server too. Set before the server
                 # registers the session: a tunnel lost while the daemon starts waits.
@@ -655,32 +651,25 @@ class Rollout:
                     and deployment.spec is None
                 ):
                     self._session.reroute = self._reroute
-                (
-                    base_url,
-                    model_secret,
-                    state_secret,
-                ) = await self._stack.enter_async_context(
+                slot = await self._stack.enter_async_context(
                     serve_interception(
                         self._interception,
                         harness_runtime,
                         self._session,
-                        toolsets,
                         self._shared_tools,
                     )
                 )
                 # A restored program keeps its loopback secret. Only its gateway
                 # token and the workspace credentials change across restores.
-                self._gateway_url = base_url.rstrip("/")
+                self._gateway_url = slot.server.base_url.rstrip("/")
                 env = ExecutionEnv(
                     harness=harness_runtime,
                     bridge=bridge,
                     ctx=self.route.ctx,
                     trace=self.trace,
                     data=self.trace.task.data,
-                    base_url=remote.url
-                    if remote
-                    else harness_runtime.host_url(self._gateway_url).rstrip("/"),
-                    secret=remote.secret if remote else model_secret,
+                    base_url=remote.url if remote else slot.url(harness_runtime),
+                    secret=remote.secret if remote else slot.model_secret,
                 )
                 # Toolsets register their workers before the daemon gets the complete
                 # command list. No running harness can add workspace commands.
@@ -690,9 +679,7 @@ class Rollout:
                         env,
                         deployment=deployment,
                         shared=self._shared_tools,
-                        state_secret=state_secret,
-                        state_base=base_url,
-                        proxy_mcp=self._session.proxy_mcp,
+                        slot=slot,
                         restored=live.tools if live else None,
                     )
                 )
@@ -714,7 +701,7 @@ class Rollout:
                     assert self._session.workspace_auth_provider is not None
                     routes = SessionRoutes(
                         gateway_url=self._gateway_url,
-                        gateway_token=model_secret,
+                        gateway_token=slot.model_secret,
                         workspace_auth=await self._session.workspace_auth_provider(),
                         upstreams=tool_upstreams,
                     )
@@ -739,9 +726,10 @@ class Rollout:
                 # names), not as egress.
                 internal = deployment.service_names.union(deployment.hosts.values())
                 internal.update(
-                    urlsplit(server.endpoint.url).hostname
+                    host
                     for server in self._shared_tools.values()
-                    if server.network_id is not None
+                    if server.network_id
+                    and (host := urlsplit(server.endpoint.url).hostname)
                 )
                 remote_tools = [
                     endpoint.url
@@ -760,7 +748,7 @@ class Rollout:
                     and (gateway := routes["workspace_auth"].get("gateway_url"))
                 ):
                     framework_routes.append(gateway)
-                control_routes = [base_url, env.endpoint, *remote_tools]
+                control_routes = [self._gateway_url, env.endpoint, *remote_tools]
                 async with boundary(HarnessError, "preparing the harness prompt"):
                     harness_data = await self._harness_data()
 

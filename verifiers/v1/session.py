@@ -24,7 +24,6 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import cached_property
@@ -72,7 +71,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 MESSAGES_ADAPTER = TypeAdapter(Messages)
-MCPProxy = Callable[[str, str], AbstractAsyncContextManager[str]]
 ToolResultKey = tuple[int | str, str]
 # These Codex releases give brokered calls an exec-prefixed v4 UUID.
 _CODEX_NESTED_ID = re.compile(
@@ -425,8 +423,6 @@ class RolloutSession:
     server-owned client for its route's endpoint config (one per distinct config) at
     `register` and again when the route changes, so every rollout it multiplexes shares one
     keepalive connection pool instead of opening its own."""
-    proxy_mcp: MCPProxy | None = field(default=None, repr=False)
-    """Register a host MCP backend on this session's interception server while serving."""
     reroute: Callable[[str], Awaitable[None]] | None = field(default=None, repr=False)
     """Point everything this rollout reaches the interception server through at a new
     base URL (the server replaced its tunnel). None when the rollout cannot move: its

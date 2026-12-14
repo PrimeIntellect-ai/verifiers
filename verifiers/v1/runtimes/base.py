@@ -297,7 +297,7 @@ class RuntimeBackend(ABC):
     `Runtime` views (`bind`), which add user and environment bindings.
     """
 
-    is_local: bool = False
+    is_local: ClassVar[bool] = False
     """Whether this runtime exchanges host-local URLs without a public tunnel, as
     subprocess and docker do. Remote runtimes use a host `Tunnel` inward."""
 

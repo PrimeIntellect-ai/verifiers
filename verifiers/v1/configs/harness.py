@@ -52,37 +52,33 @@ class HarnessConfig(BaseConfig):
     def resolve_mcp_headers(
         self, servers: Mapping[str, str | MCPEndpoint]
     ) -> dict[str, dict[str, str]]:
-        from verifiers.v1.mcp.auth import MCPEndpoint
-
         resolved = {}
-        for name, headers in self.mcp_header_env.items():
-            if name not in servers:
-                continue
-            resolved[name] = {}
-            for header, variable in headers.items():
-                value = os.environ.get(variable)
-                if not value:
+        for name, endpoint in servers.items():
+            secret = "" if isinstance(endpoint, str) else endpoint.secret
+            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+            for header, variable in self.mcp_header_env.get(name, {}).items():
+                if secret and header.lower() == "authorization":
+                    continue
+                if not (value := os.environ.get(variable)):
                     raise ValueError(
                         f"MCP header environment variable {variable!r} is missing"
                     )
-                resolved[name][header] = value
-        for name, endpoint in servers.items():
-            if isinstance(endpoint, MCPEndpoint) and endpoint.secret:
-                # Managed endpoints always use their launcher-minted credential.
-                headers = resolved.setdefault(name, {})
-                for key in list(headers):
-                    if key.lower() == "authorization":
-                        del headers[key]
-                headers["Authorization"] = f"Bearer {endpoint.secret}"
+                headers[header] = value
+            if headers:
+                resolved[name] = headers
         return resolved
 
     def mcp_servers(
-        self, servers: Mapping[str, MCPEndpoint], **options: Any
+        self,
+        servers: Mapping[str, MCPEndpoint],
+        *,
+        header_key: str = "headers",
+        **options: Any,
     ) -> dict[str, dict[str, Any]]:
         """HTTP server entries with per-rollout credentials and client options."""
         headers = self.resolve_mcp_headers(servers)
         return {
-            name: {**options, "url": ep.url, "headers": headers.get(name, {})}
+            name: {**options, "url": ep.url, header_key: headers.get(name, {})}
             for name, ep in servers.items()
         }
 

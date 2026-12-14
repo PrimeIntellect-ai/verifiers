@@ -216,12 +216,12 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider, models):
     async def capture_serve(interception, harness, *args):
         async with orig_serve(interception, harness, *args) as slot:
             await harness.write(marker, b"harness marker")
-            base = harness.host_url(slot[0]).rstrip("/")
+            base = slot.url(harness)
             probe = ["python3", "-I", "-c", _BOUNDARY_PROBE, base, HEALTH_PATH, marker]
             checked = await harness.run(probe, {})
             assert checked.exit_code == 0, checked.stderr
             harness_ns.append(json.loads(checked.stdout))
-            credentials.extend(s for s in slot[1:] if s)
+            credentials.extend((slot.model_secret, slot.state_secret))
             fingerprints = [
                 f"{len(s)}:{hashlib.sha256(s.encode()).hexdigest()}"
                 for s in credentials

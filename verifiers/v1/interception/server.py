@@ -1357,27 +1357,24 @@ class InterceptionServer(Interception):
             self.stack.push_async_callback(client.close)
         return client
 
-    def register(self, session: RolloutSession) -> tuple[str, str]:
+    def register(self, session: RolloutSession) -> Slot:
         """Register separate capabilities for model inference and private task state, and
         assign the session its server-owned model client."""
         if not self.healthy:
             raise TunnelError("interception tunnel lost")
         session.client = self._client(session.ctx.client)
-        model_secret = secrets.token_urlsafe(16)
-        state_secret = secrets.token_urlsafe(16)
-        self.sessions[model_secret] = session
+        slot = Slot(self, secrets.token_urlsafe(16), secrets.token_urlsafe(16))
+        self.sessions[slot.model_secret] = session
         if not session.judge_only:
-            self.state_sessions[state_secret] = session
+            self.state_sessions[slot.state_secret] = session
             self.state_routes[session.trace.id] = session
-            session.proxy_mcp = partial(self.proxy_mcp, model_secret)
-        return model_secret, state_secret
+        return slot
 
-    def unregister(self, model_secret: str, state_secret: str) -> None:
-        session = self.sessions.pop(model_secret, None)
-        self.state_sessions.pop(state_secret, None)
+    def unregister(self, slot: Slot) -> None:
+        session = self.sessions.pop(slot.model_secret, None)
+        self.state_sessions.pop(slot.state_secret, None)
         if session is not None:
             if not session.judge_only:
-                session.proxy_mcp = None
                 self.state_routes.pop(session.trace.id, None)
                 for capability, route in list(self.mcp_routes.items()):
                     if route.session is session:
@@ -1389,11 +1386,11 @@ class InterceptionServer(Interception):
 
     @asynccontextmanager
     async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
-        model_secret, state_secret = self.register(session)
+        slot = self.register(session)
         try:
-            yield self.base_url, model_secret, state_secret
+            yield slot
         finally:
-            self.unregister(model_secret, state_secret)
+            self.unregister(slot)
 
     @asynccontextmanager
     async def proxy_mcp(
@@ -1449,9 +1446,9 @@ class InterceptionServer(Interception):
         headers["Authorization"] = f"Bearer {route.secret}"
         upstream = httpx.Request(
             request.method,
-            httpx.URL(route.url).copy_with(
-                query=request.rel_url.raw_query_string.encode()
-            ),
+            # A shared server's signed state route belongs to this registration.
+            # Never let a client replace the query with another rollout's route.
+            route.url,
             headers=headers,
             content=request.content.iter_any() if request.can_read_body else b"",
         )
