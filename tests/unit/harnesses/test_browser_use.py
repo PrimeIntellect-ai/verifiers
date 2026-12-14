@@ -13,7 +13,9 @@ async def test_browser_streams_multiline_code_to_registered_worker(monkeypatch):
     installer = AsyncMock(return_value=[sys.executable])
     monkeypatch.setattr(harness, "install_python_worker_bundle", installer)
     config = harness.BrowserUseHarnessConfig(
-        browser="cdp", cdp_url="ws://example.invalid"
+        browser="cdp",
+        cdp_url="ws://example.invalid",
+        env={"BH_CHROME_PATH": "/opt/chrome", "PRIVATE_KEY": "private"},
     )
     browser = harness.BrowserUseHarness(config)
     async with (
@@ -25,6 +27,7 @@ async def test_browser_streams_multiline_code_to_registered_worker(monkeypatch):
             b"import os, sys\nprint(os.environ['BU_CDP_WS'], len(sys.stdin.read()))",
         )
         await browser.setup_worker(connection)
+        assert connection.commands["browser"][1] == {"BH_CHROME_PATH": "/opt/chrome"}
         code = "print('vf_code_sentinel_751cc7')\n#" + "a" * 180000 + "\nprint('after')"
         call = vf.ToolCall(
             id="code", name="browser", arguments=json.dumps({"code": code})
@@ -32,3 +35,10 @@ async def test_browser_streams_multiline_code_to_registered_worker(monkeypatch):
         reply = await browser.remote_tools(connection)(call)
         assert reply.content.strip() == f"{config.cdp_url} {len(code)}"
         assert "vf_code_sentinel_751cc7" not in str(connection.commands)
+        await runtime.write(
+            "browser_harness/run.py",
+            b"import sys\nfor fd in (sys.stdout,sys.stderr): print('head'+'x'*200000+'tail',file=fd)",
+        )
+        reply = await browser.remote_tools(connection)(call)
+        assert reply.content.count("truncated") == 2
+        assert reply.content.count("head") == reply.content.count("tail") == 2

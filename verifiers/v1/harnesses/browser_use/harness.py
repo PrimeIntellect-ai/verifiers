@@ -1,6 +1,5 @@
 import asyncio
 import json
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -12,6 +11,7 @@ from pydantic import model_validator
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
 from verifiers.v1.harnesses.utils.launch import ChatHarness
+from verifiers.v1.harnesses.utils.remote_shell import collect_tool_output
 from verifiers.v1.runtimes.base import collect_process
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.types import ToolCall, ToolMessage
@@ -39,7 +39,9 @@ class _BrowserRemoteTools:
                 async with asyncio.timeout(3600):
                     process = await self.connection.exec_worker("browser")
                     result = await collect_process(
-                        process, stdin=json.dumps(code).encode() + b"\n"
+                        process,
+                        collect=collect_tool_output,
+                        stdin=json.dumps(code).encode() + b"\n",
                     )
                 content = result.stdout + result.stderr or "(no output)"
             except TimeoutError:
@@ -94,7 +96,6 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
             python_version="3.14",
             requirements=lambda _: [f"browser-harness=={self.config.version}"],
         )
-        state = workspace.temp_path(f"vf-browser-{secrets.token_hex(16)}")
         url = self.config.cdp_url
         endpoint = workspace.host_url(url) if url else ""
         if url and endpoint != url and urlsplit(url).scheme in ("http", "https"):
@@ -105,7 +106,13 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
                     version.raise_for_status().json()["webSocketDebuggerUrl"]
                 )
         connection.register(
-            "browser", [*python, "-c", PROGRAM_SOURCE, state, endpoint], {}
+            "browser",
+            [*python, "-c", PROGRAM_SOURCE, connection.worker_home, endpoint],
+            {
+                key: value
+                for key, value in self.config.resolved_env.items()
+                if key in ("BH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH")
+            },
         )
 
     def remote_tools(self, connection: ExecutionConnection) -> _BrowserRemoteTools:

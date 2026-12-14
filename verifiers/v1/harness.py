@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -61,24 +62,32 @@ config, so it fires once per process, not once per rollout."""
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
-# Task images need neither Python nor tar. Encode names as well as contents so
-# embedded tabs and newlines cannot create extra entries.
-_READ_SKILLS = r"""
-[ -d "$1" ] || { echo "skill directory not found: $1" >&2; exit 1; }
-cd -- "$1"
-find . -type f -exec sh -ec '
-    for f do
-        printf "%s" "${f#./}" | base64 | tr -d "\r\n"
-        if [ -x "$f" ]; then printf "\t1\t"; else printf "\t0\t"; fi
-        base64 < "$f" | tr -d "\r\n"
-        echo
-    done
-' vf-skills {} +
+# Use the same isolated interpreter as the filesystem worker. Materialize
+# links to files inside the skill tree, never follow links outside it.
+_READ_SKILLS = """
+import base64, json, os, sys
+from pathlib import Path
+
+root, dest = (Path(p).resolve() for p in sys.argv[1:])
+def visit(folder, seen):
+    resolved = folder.resolve(strict=True)
+    if resolved in seen or (resolved == dest and dest != root):
+        return
+    for path in folder.iterdir():
+        target = path.resolve(strict=True)
+        if root not in target.parents:
+            continue
+        if target.is_dir():
+            visit(path, seen | {resolved})
+        elif target.is_file():
+            print(json.dumps((str(path.relative_to(root)), os.access(target, os.X_OK),
+                              base64.b64encode(target.read_bytes()).decode())))
+visit(root, set())
 """
 
 
 async def _skill_files(
-    workspace: Runtime, source: SkillSource
+    workspace: Runtime, source: SkillSource, dest: str
 ) -> dict[str, tuple[bytes, bool]]:
     """Read a skill once, preserving executable files across both sandboxes."""
     if not isinstance(source, dict):
@@ -94,8 +103,11 @@ async def _skill_files(
             if file.is_file()
         }
 
+    from verifiers.v1.runtimes.worker_install import workspace_python
+
+    python = await workspace_python(workspace)
     result = await workspace.run(
-        ["sh", "-ec", _READ_SKILLS, "vf-skills", source["runtime"]], {}
+        [python, "-I", "-S", "-c", _READ_SKILLS, source["runtime"], dest], {}
     )
     if result.exit_code:
         raise RuntimeError(
@@ -103,12 +115,11 @@ async def _skill_files(
         )
     files = {}
     for line in result.stdout.splitlines():
-        name, mode, content = line.split("\t")
-        rel = base64.b64decode(name, validate=True).decode(errors="surrogateescape")
+        rel, executable, content = json.loads(line)
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
             raise ValueError(f"invalid runtime skill path {rel!r}")
-        files[rel] = base64.b64decode(content, validate=True), mode == "1"
+        files[rel] = base64.b64decode(content, validate=True), executable is True
     return files
 
 
@@ -297,7 +308,7 @@ class Harness(ABC, Generic[ConfigT]):
             targets = [] if mounted else [env.harness]
             if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
                 targets.append(env.workspace)
-            files = await _skill_files(env.workspace, skill)
+            files = await _skill_files(env.workspace, skill, dest)
             await asyncio.gather(
                 *(
                     runtime.write(str(root / name), data)

@@ -1,8 +1,6 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
-import secrets
-from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,7 +32,6 @@ RLM_TARBALL_URL = "https://github.com/PrimeIntellect-ai/nano-rlm/archive"
 RLM_CACHE_DIR = "/var/tmp/vf-rlm"
 EXECUTOR_DIR = "/var/tmp/agent-tools/rlm-worker-{digest}"
 WORKER_PYTHON_VERSION = "3.14"
-RLM_STATE_DIR = "/tmp/vf-rlm-state"
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
 
@@ -154,10 +151,6 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
     SUPPORTS_TOOL_INTERCEPTION = True
     _python_skills: str | None = None
 
-    @cached_property
-    def _home(self) -> str:
-        return f"{RLM_STATE_DIR}/{secrets.token_hex(16)}"
-
     def _worker_cache_id(self, skill_packages: list[Path]) -> str:
         hasher = hashlib.sha256()
         hasher.update(f"rlm:{self.config.version}\0".encode())
@@ -197,18 +190,24 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             skill["runtime"] for skill in self.config.skills if isinstance(skill, dict)
         ]
         if runtime_skills:
+            # Editable installs must never mutate the reusable workspace bundle.
+            home = connection.worker_home
+            python[-1] = f"{home}/venv"
             script = """
-                dir="$1"; shift
+                cache=$1; home=$2; shift 2
+                mkdir -m 700 "$home"
+                ln -s "$cache/py" "$home/py"
+                dir="$home/venv"
+                cp -R "$cache/venv" "$dir"
                 for root do
                     for skill in "$root" "$root"/*; do
                         [ -f "$skill/pyproject.toml" ] || continue
                         "$dir/bin/uv" pip install --python "$dir/bin/python" -e "$skill"
                     done
                 done
-                chmod -R a+rX "$dir"
             """
-            result = await target_root.run(
-                ["sh", "-ec", script, "sh", f"{directory}/venv", *runtime_skills], {}
+            result = await connection.runtime.run(
+                ["sh", "-ec", script, "sh", directory, home, *runtime_skills], {}
             )
             if result.exit_code:
                 raise RuntimeError(
@@ -229,7 +228,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         connection.register(
             "rlm",
             [*python, "-m", "rlm.execution"],
-            {"RLM_HOME": self._home},
+            {"RLM_HOME": connection.worker_home},
             keep_detached=True,
         )
 
@@ -269,7 +268,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
-        await self.install_skills(env, f"{self._home}/skills")
+        await self.install_skills(env, f"{env.bridge.worker_home}/skills")
         provider = {"base_url": env.endpoint, "api_key": env.secret}
         if self.config.provider_max_retries is not None:
             provider["max_retries"] = self.config.provider_max_retries
@@ -309,7 +308,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             payload["builtin_tools"] = list(self.config.builtin_tools)
         version = hashlib.sha256(self.config.version.encode()).hexdigest()
         return ACPConfig(
-            env={**self.config.resolved_env, "RLM_HOME": self._home},
+            env={**self.config.resolved_env, "RLM_HOME": env.bridge.worker_home},
             command=[f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
             prompt=prompt,
             required_agent_metadata="ai.prime.rlm/execution-v1",

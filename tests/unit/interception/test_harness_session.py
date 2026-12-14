@@ -1241,13 +1241,21 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         (src_skill / "sub" / "run.sh").chmod(0o755)
         (src_skill / "weird\nname.txt").write_text("newline ok\n")
 
-        dest_dir = tmp_path / "harness-skills"
+        (src_skill / "sub" / "SKILL.md").symlink_to("../SKILL.md")
+        (src_skill / "loop").symlink_to(".")
+        (tmp_path / "private").write_text("out of scope")
+        (src_skill / "outside").symlink_to("../private")
+        dest_dir = src_skill / "harness-skills"
         cfg = NullHarnessConfig(skills=[{"runtime": str(src_skill)}])
         assert isinstance(cfg, HarnessConfig)
         harness = NullHarness(cfg)
-        await harness.install_skills(
-            SimpleNamespace(harness=local_runtime, workspace=workspace), str(dest_dir)
-        )
+        env = SimpleNamespace(harness=local_runtime, workspace=workspace)
+        for _ in range(2):
+            await harness.install_skills(env, str(dest_dir))
+        assert not (dest_dir / dest_dir.name).exists()
+        assert not (dest_dir / "outside").exists()
+        assert not (dest_dir / "loop").exists()
+        assert (dest_dir / "sub" / "SKILL.md").read_text() == "# Valid skill\n"
         installed = dest_dir / "SKILL.md"
         assert installed.read_text() == "# Valid skill\n"
         assert os.access(dest_dir / "sub" / "run.sh", os.X_OK)

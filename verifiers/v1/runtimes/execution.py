@@ -111,7 +111,15 @@ class ExecutionConnection:
         self._attached.set()
         self.closed = False
         self._marker: str | None = None
+        self._home: str | None = None
         self._active_mutations: set[asyncio.Task[Any]] = set()
+
+    @property
+    def worker_home(self) -> str:
+        """Private, disposable workspace state, separate from cached worker bundles."""
+        if self._home is None:
+            self._home = f"/tmp/vf-worker-{uuid.uuid4().hex}"
+        return self._home
 
     def register(
         self,
@@ -307,6 +315,9 @@ class ExecutionConnection:
             "worker-cleanup",
             f"VF_EXEC_ID={self._marker}",
         ]
+        await self._cleanup(argv)
+
+    async def _cleanup(self, argv: list[str]) -> None:
         try:
             result = await run_control(self.runtime.with_env({}), argv)
             if result.exit_code:
@@ -349,3 +360,5 @@ class ExecutionConnection:
             )
         self.workers.clear()
         await self._reap()
+        if self._home is not None:
+            await self._cleanup(["/bin/rm", "-rf", "--", self._home])

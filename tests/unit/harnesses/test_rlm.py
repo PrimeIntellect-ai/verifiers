@@ -1,5 +1,7 @@
 """The rlm harness's runtime contract and stop-reason mapping."""
 
+from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -131,3 +133,35 @@ async def test_rlm_policy_preserves_explicit_overrides():
         "max_compaction_attempts": 2,
         "max_total_tokens": None,
     }
+
+
+async def test_runtime_skills_leave_the_shared_worker_unchanged(tmp_path, monkeypatch):
+    from verifiers.v1.harnesses.rlm import harness
+    from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+
+    bundle = tmp_path / "cached"
+    tools = bundle / "venv/bin"
+    tools.mkdir(parents=True)
+    (bundle / "py").mkdir()
+    for name, script in {
+        "uv": 'touch "$(dirname "$0")/installed"',
+        "python": "echo sample",
+    }.items():
+        tool = tools / name
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+
+    async def install(*args, **kwargs):
+        return ["sh", "-ec", 'exec "$0/bin/python" "$@"', str(bundle / "venv")]
+
+    monkeypatch.setattr(harness, "install_python_worker_bundle", install)
+    monkeypatch.setattr(harness, "EXECUTOR_DIR", str(bundle))
+    agent = RLMHarness(RLMHarnessConfig(id="rlm", skills=[{"runtime": "skill"}]))
+    async with provision_runtime(SubprocessConfig()) as workspace:
+        await workspace.write("skill/pyproject.toml", b"")
+        async with aclosing(vf.ExecutionConnection(workspace)) as bridge:
+            await agent.setup_worker(bridge)
+            home = Path(bridge.worker_home)
+            assert (home / "venv/bin/installed").is_file()
+            assert not (tools / "installed").exists()
+        assert not home.exists()
