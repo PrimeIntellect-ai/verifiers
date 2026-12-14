@@ -1218,6 +1218,20 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     assert await validate("read", path="~/private")
     assert await validate("read", path="work", FilePath="/tmp/outside.txt")
     assert await validate("apply_patch", patch=f"*** Update File: {skill}\n")
+    for patch in (
+        f"***Add File: {skill}",
+        f"*** Move File: work -> {skill}",
+        f"***Move File: {skill} -> work",
+        f"*** Move to: {skill}",
+        "*** Move File: work",
+        "*** Update File: work\n*** Unknown: other",
+        "no path",
+    ):
+        assert await validate("apply_patch", patch=patch)
+    assert not await validate(
+        "apply_patch",
+        patch="*** Begin Patch\n***Move File: first -> second\n*** End Patch",
+    )
 
     server, handle = session_server
     server.session.workspace_root = "/app"
@@ -1243,6 +1257,7 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
 
         (src_skill / "sub" / "SKILL.md").symlink_to("../SKILL.md")
         (src_skill / "loop").symlink_to(".")
+        (src_skill / "broken").symlink_to("missing")
         (tmp_path / "private").write_text("out of scope")
         (src_skill / "outside").symlink_to("../private")
         dest_dir = src_skill / "harness-skills"
@@ -1255,6 +1270,7 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         assert not (dest_dir / dest_dir.name).exists()
         assert not (dest_dir / "outside").exists()
         assert not (dest_dir / "loop").exists()
+        assert not (dest_dir / "broken").is_symlink()
         assert (dest_dir / "sub" / "SKILL.md").read_text() == "# Valid skill\n"
         installed = dest_dir / "SKILL.md"
         assert installed.read_text() == "# Valid skill\n"

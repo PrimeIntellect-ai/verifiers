@@ -246,7 +246,7 @@ _WRITE_KEYS = _PATCH_KEYS | {
     "edits",
     "newsource",
 }
-_PATCH_HEADERS = {"*** Add File", "*** Update File", "*** Delete File", "*** Move to"}
+_PATCH_HEADERS = {"Add File", "Update File", "Delete File", "Move to", "Move File"}
 _READ_ONLY_TOOL_NAMES = {
     "read",
     "read_file",
@@ -297,11 +297,27 @@ async def validate_workspace_tool_paths(
             continue
         if key in _PATH_KEYS:
             paths.append(value)
-        elif key in _PATCH_KEYS:
+        elif key in _PATCH_KEYS and (
+            key != "input" or "***" in value or tool_name == "apply_patch"
+        ):
+            before = len(paths)
             for line in value.splitlines():
-                header, _, target = line.strip().partition(":")
-                if header in _PATCH_HEADERS and target.strip():
-                    paths.append(target.strip())
+                if not line.lstrip().startswith("***"):
+                    continue
+                header, _, target = line.strip()[3:].partition(":")
+                op = " ".join(header.split())
+                if op in {"Begin Patch", "End Patch", "End of File"}:
+                    continue
+                endpoints = target.split("->") if op == "Move File" else [target]
+                if (
+                    op not in _PATCH_HEADERS
+                    or (op == "Move File" and len(endpoints) != 2)
+                    or not all(path.strip() for path in endpoints)
+                ):
+                    return "access denied: unrecognized patch header"
+                paths.extend(path.strip() for path in endpoints)
+            if len(paths) == before:
+                return "access denied: no patch path"
 
     roots = (workspace_root, *allowed_roots) if read_only else (workspace_root,)
     volume_paths = {}
