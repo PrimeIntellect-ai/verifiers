@@ -71,7 +71,7 @@ def standalone_python(platform: WorkerPlatform, version: str) -> Path:
 
 @lru_cache(maxsize=2)
 def bootstrap_files(platform: WorkerPlatform) -> dict[str, bytes]:
-    """A standalone interpreter and pure Python stdlib for images without tar or Python."""
+    """An isolated interpreter for tar extraction and the workspace filesystem."""
     root = standalone_python(platform, "3.14")
     lib = root / "lib/python3.14"
     data = io.BytesIO()
@@ -89,6 +89,13 @@ def bootstrap_files(platform: WorkerPlatform) -> dict[str, bytes]:
     return {
         "bin/python": (root / "bin/python3.14").read_bytes(),
         "lib/python314.zip": data.getvalue(),
+        # Standalone builds can ship these as extensions instead of built-ins.
+        # zipimport needs zlib before it can read even the first Python module.
+        **{
+            str(path.relative_to(root)): path.read_bytes()
+            for path in (lib / "lib-dynload").glob("*.so")
+            if path.name.split(".")[0] in {"zlib", "_struct", "binascii", "_json"}
+        },
     }
 
 

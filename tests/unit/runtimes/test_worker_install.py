@@ -13,6 +13,24 @@ from verifiers.v1.runtimes import (
 )
 
 
+def test_bootstrap_includes_dynamic_stdlib_modules(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_install, "standalone_python", lambda *_: tmp_path)
+    python = tmp_path / "bin/python3.14"
+    python.parent.mkdir()
+    python.touch()
+    lib = tmp_path / "lib/python3.14/lib-dynload"
+    lib.mkdir(parents=True)
+    needed = {"zlib", "_struct", "binascii", "_json"}
+    for name in needed | {"_tkinter"}:
+        (lib / f"{name}.cpython-314-x86_64-linux-gnu.so").write_bytes(name.encode())
+    files = worker_install.bootstrap_files.__wrapped__(
+        worker_install.WorkerPlatform("x86_64", "gnu")
+    )
+    assert {
+        data.decode() for path, data in files.items() if path.endswith(".so")
+    } == needed
+
+
 @pytest.mark.parametrize("mode", ["direct", "offline", "minimal"])
 async def test_worker_archive_install(monkeypatch, tmp_path, mode):
     """Direct tar downloads and offline uploads work without guest Python."""
