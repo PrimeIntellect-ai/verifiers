@@ -161,6 +161,19 @@ def test_episode_json_keeps_task_subclass_fields_like_its_record():
     assert episode.to_json() == encode_record_json(episode.to_record())
 
 
+@pytest.mark.parametrize(
+    "score,weight", [(1e308, 1e308), (0.0, float("inf")), (1.0, float("nan"))]
+)
+def test_record_reward_rejects_nonfinite_product_before_replacing_score(score, weight):
+    trace = _streamed_trace()
+    trace.record_reward("accuracy", 0.5, weight=0.25)
+
+    with pytest.raises(ValueError, match="weighted reward 'accuracy' must be finite"):
+        trace.record_reward("accuracy", score, weight=weight)
+
+    assert trace.reward == 0.125
+
+
 def test_record_run_stamps_the_episode_and_every_trace():
     work = vf.TrainWorkInfo(step=3, policy=vf.PolicySpan(start=0, end=1))
     episode = vf.Episode(

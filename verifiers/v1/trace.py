@@ -1074,6 +1074,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         if not math.isfinite(value):
             raise ValueError(f"reward {name!r} must be finite, got {value}")
         reward = Reward(score=float(value), weight=float(weight))
+        if not math.isfinite(reward.value):
+            raise ValueError(
+                f"weighted reward {name!r} must be finite, got {reward.value}"
+            )
         self.rewards[name] = reward
 
     def record_judge_call(
