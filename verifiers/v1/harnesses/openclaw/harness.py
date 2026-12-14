@@ -112,10 +112,6 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
-    async def setup(self, runtime: Runtime) -> None:
-        self._cataloged: dict[str, bool] = {}
-        await super().setup(runtime)
-
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
         cataloged: dict[str, bool] = getattr(self, "_cataloged", {})

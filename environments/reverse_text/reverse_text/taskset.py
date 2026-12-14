@@ -1,12 +1,13 @@
 """reverse-text: reverse a string character-by-character (single-turn).
 
 The model is asked to reverse the prompt and wrap the answer in `<reversed_text>`
-tags; the reward is the LCS ratio between the parsed answer and the ground-truth
+tags. The reward is the SequenceMatcher ratio between the parsed answer and the ground-truth
 reversal. A pure-trace reward (no runtime needed) — the canonical tiny RL env, and
 the starter for prime-rl training.
 """
 
 import re
+from collections.abc import Iterator
 from difflib import SequenceMatcher
 
 import verifiers.v1 as vf
@@ -30,8 +31,7 @@ class ReverseTextTask(vf.Task[ReverseTextData]):
 
     @vf.reward(weight=1.0)
     async def lcs(self, trace: vf.Trace) -> float:
-        completion = trace.last_reply
-        match = _TAG.search(completion or "")
+        match = _TAG.search(trace.last_reply)
         response = match.group(1).strip() if match else ""
         return SequenceMatcher(None, response, self.data.answer).ratio()
 
@@ -42,12 +42,12 @@ class ReverseTextConfig(vf.TasksetConfig):
 
 
 class ReverseTextTaskset(vf.Taskset[ReverseTextTask, ReverseTextConfig]):
-    def load(self) -> list[ReverseTextTask]:
+    def load(self) -> Iterator[ReverseTextTask]:
         from datasets import load_dataset
 
         rows = load_dataset(self.config.dataset_name, split=self.config.dataset_split)
-        return [
-            ReverseTextTask(
+        for row in rows:
+            yield ReverseTextTask(
                 ReverseTextData(
                     prompt=row["prompt"],
                     system_prompt=SYSTEM,
@@ -55,5 +55,3 @@ class ReverseTextTaskset(vf.Taskset[ReverseTextTask, ReverseTextConfig]):
                 ),
                 self.config.task,
             )
-            for row in rows
-        ]

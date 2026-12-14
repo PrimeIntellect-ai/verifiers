@@ -301,7 +301,6 @@ class Runtime:
                         share_py = (
                             {
                                 "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
-                                "UV_CACHE_DIR": f"{directory}/uv-cache",
                             }
                             if self.user is None
                             else {}
@@ -328,6 +327,11 @@ class Runtime:
                             '&& printf "%s\n" "$python"'
                         )
                         run_env = {**share_py, **(env or {}), "UV_OFFLINE": "false"}
+                        if (
+                            "UV_CACHE_DIR" not in self.env
+                            and "UV_CACHE_DIR" not in run_env
+                        ):
+                            run_env["UV_CACHE_DIR"] = f"{directory}/.uv-cache"
                         # Bootstrap dependencies before task networking is restricted;
                         # keep task offline settings on the returned program's processes.
                         # Scripts prepare in parallel once uv is there; until then one at

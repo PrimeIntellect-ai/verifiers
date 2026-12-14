@@ -9,11 +9,10 @@ from pathlib import Path
 from pydantic import TypeAdapter
 from pydantic_core import from_json, to_json
 
-from verifiers.v1.delta import TRAINING_ARRAY_FIELDS
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.state import StateT
 from verifiers.v1.task import DataT
-from verifiers.v1.trace import AgentConfigT, Trace
+from verifiers.v1.trace import EXCLUDE_FIELDS, AgentConfigT, Trace
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import save_artifacts
 from verifiers.v1.utils.blobs import externalize_blobs
@@ -21,7 +20,7 @@ from verifiers.v1.utils.blobs import externalize_blobs
 TRACES_FILE = "traces.jsonl"
 type_adapter = cache(TypeAdapter)
 # Training arrays serialize as raw bytes for a binary wire, which JSON can't hold.
-RECORD_EXCLUDE = {"traces": {"__all__": {"nodes": {"__all__": TRAINING_ARRAY_FIELDS}}}}
+RECORD_EXCLUDE = {"traces": {"__all__": EXCLUDE_FIELDS}}
 
 
 def _prepare_episode(
