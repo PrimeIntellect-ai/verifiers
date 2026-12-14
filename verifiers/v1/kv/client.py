@@ -1,0 +1,469 @@
+"""Stateful resumable vLLM TrainClient for KV-cache weight-space programming (`KVTrainClient`).
+
+Extends `TrainClient` so each rollout session executes turns over vLLM's resumable
+`/kv_lab/session/turn` endpoint while keeping GPU KV blocks parked between turns for
+live agent-authored probes & mutations through `KVSessionController`.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Mapping
+from typing import Any
+
+import httpx
+import numpy as np
+from renderers import RenderedTokens
+from renderers.base import ToolCallParseStatus, is_multimodal
+
+from verifiers.v1.clients.train import (
+    ElasticRendererPool,
+    TrainClient,
+    _is_valid_incremental_tail,
+    _previous_tool_call_ids,
+    response_from_generate,
+    serialize_completion,
+    tool_to_wire,
+)
+from verifiers.v1.configs.client import TrainClientConfig, resolve_api_key, resolve_headers
+from verifiers.v1.configs.sampling import SamplingConfig
+from verifiers.v1.dialects import ChatDialect, Dialect
+from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.errors import ProviderError
+from verifiers.v1.graph import PendingTurn
+from verifiers.v1.kv.controller import (
+    KVRolloutRegistry,
+    KVSessionController,
+    _vllm_root_url,
+)
+from verifiers.v1.types import Response
+from verifiers.v1.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def _extract_relative_message_spans(
+    wire_messages: list[dict[str, Any]],
+    attribution: RenderedTokens | None,
+    *,
+    offset_start: int = 0,
+    total_len: int | None = None,
+) -> list[tuple[str, int, int]]:
+    """Convert renderer message spans into `(role, rel_start, rel_end)` relative to `offset_start`."""
+    if attribution is None:
+        return []
+    try:
+        raw_spans = attribution.message_token_spans()
+    except Exception:
+        return []
+    if not raw_spans:
+        return []
+    # `bridge_to_next_turn` returns spans only for the newly appended `wire_tail` messages,
+    # whereas `render` returns one span per message in `wire_messages`. Align from the right!
+    aligned_msgs = (
+        wire_messages[-len(raw_spans) :] if len(raw_spans) <= len(wire_messages) else wire_messages
+    )
+    out: list[tuple[str, int, int]] = []
+    for msg, span in zip(aligned_msgs, raw_spans):
+        if span is None:
+            continue
+        s, e = int(span[0]), int(span[1])
+        if e <= offset_start:
+            continue
+        rs = max(0, s - offset_start)
+        re_ = e - offset_start
+        if total_len is not None:
+            re_ = min(re_, total_len)
+        if re_ > rs:
+            out.append((str(msg.get("role", "unknown")), rs, re_))
+    return out
+
+
+def _slice_routed_experts_tail(
+    wire: dict[str, Any] | None,
+    *,
+    tail_rows: int,
+    logical_start: int,
+) -> dict[str, Any] | None:
+    """Slice the last `tail_rows` from base64-encoded routed_experts and stamp logical `start`."""
+    if not wire or not wire.get("data") or tail_rows <= 0:
+        return wire
+    try:
+        shape = list(wire["shape"])
+        dtype = np.dtype(wire["dtype"])
+        raw = base64.b64decode(wire["data"])
+        arr = np.frombuffer(raw, dtype=dtype).reshape(shape)
+        if arr.shape[0] > tail_rows:
+            arr = np.ascontiguousarray(arr[-tail_rows:])
+        return {
+            "data": base64.b64encode(arr.tobytes()).decode("ascii"),
+            "shape": list(arr.shape),
+            "dtype": arr.dtype.name,
+            "start": int(logical_start),
+        }
+    except Exception:
+        return wire
+
+
+class KVTrainClient(TrainClient):
+    """Resumable-session `TrainClient` wired to vLLM `/kv_lab/session/turn`."""
+
+    def __init__(self, config: TrainClientConfig) -> None:
+        super().__init__(config)
+        self._kv_headers = dict(resolve_headers(config))
+        api_key = resolve_api_key(config)
+        if api_key and api_key != "EMPTY":
+            self._kv_headers.setdefault("Authorization", f"Bearer {api_key}")
+        root_url = _vllm_root_url(config.base_url)
+        self._kv_http = self._make_kv_http(root_url)
+        self._kv_http_by_root: dict[str, httpx.AsyncClient] = {root_url: self._kv_http}
+
+    def _make_kv_http(self, root_url: str) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=root_url,
+            headers=self._kv_headers,
+            timeout=httpx.Timeout(1200.0, connect=30.0),
+            limits=httpx.Limits(max_connections=2048, max_keepalive_connections=512),
+            trust_env=False,
+        )
+
+    def _get_kv_http(self, root_url: str | None) -> httpx.AsyncClient:
+        if not root_url:
+            return self._kv_http
+        normalized = _vllm_root_url(root_url)
+        client = self._kv_http_by_root.get(normalized)
+        if client is None:
+            client = self._make_kv_http(normalized)
+            self._kv_http_by_root[normalized] = client
+        return client
+
+    async def get_response(
+        self,
+        dialect: Dialect,
+        body: dict,
+        sampling: SamplingConfig,
+        session_id: str | None = None,
+        turn: PendingTurn | None = None,
+        headers: Mapping[str, str] | None = None,
+        kv_controller: KVSessionController | KVRolloutRegistry | None = None,
+        agent_id: str | None = None,
+    ) -> Response:
+        if kv_controller is None:
+            return await super().get_response(
+                dialect,
+                body,
+                sampling,
+                session_id=session_id,
+                turn=turn,
+                headers=headers,
+            )
+
+        if isinstance(kv_controller, KVRolloutRegistry):
+            ctrl = await kv_controller.get_or_create_agent(agent_id)
+            if ctrl.session_started and turn is not None:
+                if ctrl.leaf_node_id is not None:
+                    continues_parked_leaf = (
+                        bool(turn.prefix_node_ids)
+                        and int(turn.prefix_node_ids[-1]) == int(ctrl.leaf_node_id)
+                    )
+                else:
+                    continues_parked_leaf = turn.previous_renderer_token_ids() is not None
+                if not continues_parked_leaf:
+                    ctrl = await kv_controller.rotate_agent_controller(ctrl.agent_id)
+        else:
+            ctrl = kv_controller
+
+        if not isinstance(dialect, ChatDialect):
+            raise NotImplementedError(
+                f"KVTrainClient only supports ChatDialect, got {type(dialect).__name__}."
+            )
+
+        if turn is not None:
+            prompt = turn.prompt
+            tools = turn.tools
+        else:
+            request = dialect.parse_request(body)
+            prompt = request.messages
+            tools = request.tools
+
+        wire_tools = [tool_to_wire(t) for t in tools] if tools else None
+        wire_messages = [message_to_wire(m) for m in prompt]
+        wire_tail = [message_to_wire(m) for m in turn.tail] if turn is not None else []
+        model = body["model"]
+
+        sampling_params = {
+            "top_k": -1,
+            "min_p": 0.0,
+            **sampling.model_dump(exclude_none=True),
+        }
+        chat_template_kwargs = sampling_params.pop("chat_template_kwargs", None)
+        sampling_params.pop("cache_salt", None)
+
+        pool = ElasticRendererPool(
+            self.config.renderer_model_name or model,
+            self.config.renderer,
+            chat_template_kwargs=chat_template_kwargs,
+            multiplex=self.config.multiplex,
+        )
+
+        # Auto-flush any un-committed staged KV edits before starting the next turn
+        await ctrl.prepare_next_turn()
+
+        prompt_ids: list[int] | None = None
+        prompt_attribution: RenderedTokens | None = None
+        bridged_turn: PendingTurn | None = None
+        vllm_input_ids: list[int]
+        rel_msg_spans: list[tuple[str, int, int]] = []
+        init_snapshot_id: str | None = None
+
+        async with pool.acquire() as slot:
+            renderer = slot.renderer
+            mm_token_type_id_map = (
+                renderer.mm_token_type_id_map if is_multimodal(renderer) else None
+            )
+            # Bind tokenizer decoder to controller once so kv.read_text() / kv.find() work
+            tokenizer = getattr(renderer, "tokenizer", None) or getattr(renderer, "_tokenizer", None)
+            if tokenizer is not None:
+                ctrl.bind_decoder(
+                    lambda toks, _tok=tokenizer: _tok.decode(toks, skip_special_tokens=False)
+                )
+
+            bridge_kwargs: dict[str, Any] = {}
+            if getattr(renderer, "supports_previous_tool_call_ids", False):
+                bridge_kwargs["previous_tool_call_ids"] = _previous_tool_call_ids(
+                    wire_messages, len(wire_tail)
+                )
+
+            can_bridge = (
+                ctrl.session_started
+                and turn is not None
+                and _is_valid_incremental_tail(wire_tail)
+            )
+            previous_ids = turn.previous_renderer_token_ids() if can_bridge else None
+            if previous_ids is not None:
+                prev_prompt_ids, prev_completion_ids = previous_ids
+
+                def _bridge():
+                    return renderer.bridge_to_next_turn(
+                        prev_prompt_ids,
+                        prev_completion_ids,
+                        wire_tail,
+                        tools=wire_tools,
+                        **bridge_kwargs,
+                    )
+
+                bridged = await slot.run(_bridge)
+                if bridged is not None:
+                    prompt_ids = list(bridged.token_ids)
+                    prompt_attribution = bridged
+                    bridged_turn = turn
+
+            if prompt_ids is None:
+                rendered = await slot.run(
+                    lambda: renderer.render(
+                        wire_messages,
+                        tools=wire_tools,
+                        add_generation_prompt=True,
+                    )
+                )
+                prompt_ids = list(rendered.token_ids)
+                prompt_attribution = rendered
+
+            # If the session was already started and `bridge_to_next_turn` declined (falling
+            # back to full `renderer.render`), check whether `prompt_ids` still starts with
+            # the exact parked token prefix. If re-rendering changed any token (e.g. BPE
+            # re-tokenization of a prior assistant turn), `graph.py` will fork a new branch
+            # at the divergence point; rotating onto a fresh KV session ensures vLLM prefills
+            # from token 0 with `logical_re_start = 0` so every node on the new branch gets
+            # complete `routed_experts` and an aligned `MutationProgram`.
+            if ctrl.session_started and bridged_turn is None:
+                if previous_ids is not None:
+                    prev_prefix = list(previous_ids[0]) + list(previous_ids[1])
+                else:
+                    prev_prefix = [
+                        t
+                        for s in ctrl.program.segments
+                        for t in (
+                            list(s.input_token_ids)
+                            + (
+                                list(s.generated_token_ids[:-1])
+                                if (s.dropped_trailing_token and s.generated_token_ids)
+                                else list(s.generated_token_ids)
+                            )
+                        )
+                    ]
+                prefix_matches = (
+                    len(prompt_ids) >= len(prev_prefix)
+                    and prompt_ids[: len(prev_prefix)] == prev_prefix
+                )
+                if not prefix_matches and isinstance(kv_controller, KVRolloutRegistry):
+                    ctrl = await kv_controller.rotate_agent_controller(ctrl.agent_id)
+                    if tokenizer is not None:
+                        ctrl.bind_decoder(
+                            lambda toks, _tok=tokenizer: _tok.decode(toks, skip_special_tokens=False)
+                        )
+
+            stop_token_ids = list(renderer.get_stop_token_ids() or [])
+            if stop_token_ids:
+                sampling_params["stop_token_ids"] = stop_token_ids
+
+            # Compute exact tokens to feed to vLLM for this turn:
+            # - Turn 0 (not started, optionally forked from `init_snapshot_id`): full rendered `prompt_ids`
+            # - Turn >= 1 (resuming parked session): `[pending_trailing_token] + delta_after_prev`
+            if not ctrl.session_started:
+                vllm_input_ids = list(prompt_ids)
+                init_snapshot_id = ctrl.init_snapshot_id
+                rel_msg_spans = _extract_relative_message_spans(
+                    wire_messages,
+                    prompt_attribution,
+                    offset_start=0,
+                    total_len=len(vllm_input_ids),
+                )
+                logical_re_start = 0
+                snapshot_re_start = len(ctrl.live_tokens)
+            else:
+                if bridged_turn is not None and previous_ids is not None:
+                    prev_total = len(previous_ids[0]) + len(previous_ids[1])
+                else:
+                    prev_total = sum(
+                        len(s.input_token_ids) + max(0, len(s.generated_token_ids) - 1)
+                        for s in ctrl.program.segments
+                    ) + (1 if ctrl.pending_trailing_token is not None else 0)
+                delta_after_prev = list(prompt_ids[prev_total:])
+                if ctrl.pending_trailing_token is not None:
+                    vllm_input_ids = [ctrl.pending_trailing_token, *delta_after_prev]
+                    msg_offset = max(prev_total - 1, 0)
+                else:
+                    vllm_input_ids = delta_after_prev
+                    msg_offset = prev_total
+                rel_msg_spans = _extract_relative_message_spans(
+                    wire_messages,
+                    prompt_attribution,
+                    offset_start=msg_offset,
+                    total_len=len(vllm_input_ids),
+                )
+                logical_re_start = max(prev_total - 1, 0)
+                snapshot_re_start = len(ctrl.live_tokens)
+
+            # Enforce optional harness-level live KV cap (decoupled from vllm max_model_len)
+            if ctrl.kv_live_limit_tokens is not None:
+                safe_limit = max(1, ctrl.kv_live_limit_tokens - 2)
+                next_live = len(ctrl.live_tokens) + len(vllm_input_ids)
+                if next_live >= safe_limit:
+                    ctrl.live_limit_exceeded = True
+                    raise ProviderError(
+                        f"maximum context length ({ctrl.kv_live_limit_tokens}) exceeded: "
+                        f"live KV has {len(ctrl.live_tokens)} tokens + {len(vllm_input_ids)} new = {next_live}",
+                        status_code=400,
+                    )
+                remaining = safe_limit - next_live
+                cur_max = sampling_params.get("max_tokens")
+                if cur_max is None or int(cur_max) > remaining:
+                    sampling_params["max_tokens"] = max(1, remaining)
+
+            # Call vLLM resumable session turn endpoint while marking agent GENERATING
+            ctrl.state = "GENERATING"
+            try:
+                turn_payload: dict[str, Any] = {
+                    "session_id": ctrl.session_id,
+                    "token_ids": vllm_input_ids,
+                    "sampling_params": sampling_params,
+                    "return_routed_experts": True,
+                    "snapshot_routed_experts_start": snapshot_re_start,
+                }
+                if init_snapshot_id is not None:
+                    turn_payload["init_snapshot_id"] = init_snapshot_id
+                kv_http = self._get_kv_http(ctrl.vllm_root)
+                http_resp = await kv_http.post("/kv_lab/session/turn", json=turn_payload)
+                if http_resp.status_code >= 400:
+                    if http_resp.status_code == 400 and "maximum context length" in http_resp.text.lower():
+                        ctrl.live_limit_exceeded = True
+                    raise ProviderError(
+                        f"vLLM /kv_lab/session/turn failed ({http_resp.status_code}): {http_resp.text}",
+                        status_code=http_resp.status_code,
+                    )
+                turn_data = http_resp.json()["result"]
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(f"vLLM /kv_lab/session/turn error: {exc}", status_code=502) from exc
+            finally:
+                if not ctrl._closed:
+                    ctrl.state = "IDLE_PARKED"
+
+            completion_ids = [int(t) for t in turn_data["completion_ids"]]
+            completion_logprobs = [
+                float(lp) if lp is not None else -9999.0
+                for lp in (turn_data.get("completion_logprobs") or [])
+            ]
+            if len(completion_logprobs) < len(completion_ids):
+                completion_logprobs.extend([-9999.0] * (len(completion_ids) - len(completion_logprobs)))
+
+            parsed = renderer.parse_response(
+                completion_ids,
+                prompt_ids=list(prompt_ids),
+                tools=wire_tools,
+            )
+
+            finish_reason = turn_data.get("finish_reason") or "stop"
+            ok_tool_calls = [
+                tc for tc in parsed.tool_calls if tc.status == ToolCallParseStatus.OK
+            ]
+            if ok_tool_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+
+            # Slice routed_experts to exact computed token count for this turn segment
+            n_comp_turn = len(vllm_input_ids) + max(0, len(completion_ids) - 1)
+            routed_experts = _slice_routed_experts_tail(
+                turn_data.get("routed_experts"),
+                tail_rows=n_comp_turn,
+                logical_start=logical_re_start,
+            )
+
+            # Record completed turn on KVSessionController (updates live spans + MutationProgram)
+            ctrl.record_turn(
+                turn_idx=int(turn_data.get("turn_idx", len(ctrl.program.segments))),
+                vllm_input_token_ids=vllm_input_ids,
+                completion_ids=completion_ids,
+                completion_logprobs=completion_logprobs,
+                message_spans=rel_msg_spans,
+                free_blocks=turn_data.get("free_blocks"),
+            )
+
+            cached_tokens = max(len(prompt_ids) - len(vllm_input_ids), 0)
+            result = {
+                "request_id": str(turn_data.get("internal_req_id") or ctrl.session_id),
+                "usage": {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": len(completion_ids),
+                    "total_tokens": len(prompt_ids) + len(completion_ids),
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                },
+                "prompt_ids": prompt_ids,
+                "renderer_prompt_ids": None,
+                "mm_placeholders": None,
+                "completion_ids": completion_ids,
+                "completion_logprobs": completion_logprobs,
+                "sampler_support": None,
+                "content": parsed.content,
+                "reasoning_content": parsed.reasoning_content,
+                "tool_calls": parsed.tool_calls,
+                "finish_reason": finish_reason,
+                "reasoning_complete": parsed.reasoning_complete,
+                "routed_experts": routed_experts,
+                "weight_versions": turn_data.get("weight_versions"),
+                "multi_modal_data": None,
+                "prompt_attribution": prompt_attribution,
+            }
+
+        response = response_from_generate(
+            result, model, bridged_turn, mm_token_type_id_map
+        )
+        response.raw = serialize_completion(response, model)
+        return response
+
+    async def close(self) -> None:
+        for client in list(self._kv_http_by_root.values()):
+            await client.aclose()
+        self._kv_http_by_root.clear()
+        await super().close()

@@ -2,9 +2,10 @@
 
 import asyncio
 import contextlib
+import itertools
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -48,6 +49,13 @@ from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger
 
 logger = get_logger(__name__)
+
+_KV_REPLICA_RR = itertools.count()
+
+
+def _select_kv_engine_url(urls: Sequence[str]) -> str:
+    """Pick one sticky vLLM engine replica URL per rollout via round-robin."""
+    return urls[next(_KV_REPLICA_RR) % len(urls)]
 
 
 def _group(name: str, fields: list[tuple[str, object]]) -> str:
@@ -379,6 +387,21 @@ class Rollout:
                     format_time(time.perf_counter() - started),
                 )
                 started = time.perf_counter()
+                # If the harness requested KV programming with a TrainClient, enable
+                # resumable KV sessions on the client config before registering on the server.
+                if (
+                    getattr(self.harness.config, "kv_programming", False)
+                    and hasattr(self.route.ctx.client, "kv_programming")
+                    and not getattr(self.route.ctx.client, "kv_programming", False)
+                ):
+                    from dataclasses import replace as _replace
+
+                    self.route.ctx = _replace(
+                        self.route.ctx,
+                        client=self.route.ctx.client.model_copy(
+                            update={"kv_programming": True}
+                        ),
+                    )
                 # `base_url` is the interception server's reachable URL for this rollout.
                 # The harness reaches the model at `{base_url}/v1`; tool servers reach this
                 # rollout's `/state` + `/task` at `base_url` — it's universally reachable
@@ -398,6 +421,75 @@ class Rollout:
                 )
                 self._endpoint = runtime.host_url(f"{base_url.rstrip('/')}/v1")
                 self._secret = model_secret
+                extra_framework_urls: list[str] = []
+                client_cfg = self.route.ctx.client
+                kv_enabled = bool(
+                    getattr(client_cfg, "kv_programming", False)
+                    or getattr(self.harness.config, "kv_programming", False)
+                )
+                if kv_enabled and self._session.register_kv is not None:
+                    from verifiers.v1.configs.client import (
+                        resolve_api_key,
+                        resolve_headers,
+                    )
+                    from verifiers.v1.kv.controller import KVRolloutRegistry
+                    from verifiers.v1.kv.types import KVSubagentConfig
+
+                    hcfg = self.harness.config
+                    subagent_cfg = KVSubagentConfig(
+                        mode=(
+                            getattr(hcfg, "kv_subagent_mode", None)
+                            or getattr(client_cfg, "kv_subagent_mode", "isolated")
+                        ),
+                        allow_cross_agent_probe=bool(
+                            getattr(hcfg, "kv_allow_cross_agent_probe", None)
+                            if getattr(hcfg, "kv_allow_cross_agent_probe", None) is not None
+                            else getattr(client_cfg, "kv_allow_cross_agent_probe", False)
+                        ),
+                        max_parked_kv_sessions=int(
+                            getattr(hcfg, "kv_max_parked_kv_sessions", None)
+                            or getattr(client_cfg, "kv_max_parked_kv_sessions", 4)
+                        ),
+                        max_copacked_tokens=int(
+                            getattr(hcfg, "kv_max_copacked_tokens", None)
+                            or getattr(client_cfg, "kv_max_copacked_tokens", 32768)
+                        ),
+                        detach_cross_agent_kv=bool(
+                            getattr(hcfg, "kv_detach_cross_agent_kv", None)
+                            if getattr(hcfg, "kv_detach_cross_agent_kv", None) is not None
+                            else getattr(client_cfg, "kv_detach_cross_agent_kv", False)
+                        ),
+                    )
+                    kv_engine_urls = getattr(client_cfg, "kv_engine_urls", None) or []
+                    kv_base_url = (
+                        _select_kv_engine_url(kv_engine_urls)
+                        if kv_engine_urls
+                        else client_cfg.base_url
+                    )
+                    kv_controller = KVRolloutRegistry(
+                        trace=self.trace,
+                        vllm_base_url=kv_base_url,
+                        api_key=resolve_api_key(client_cfg),
+                        headers=resolve_headers(client_cfg),
+                        unit_block_size=int(getattr(client_cfg, "kv_unit_block_size", 64)),
+                        auto_pin_system=bool(getattr(client_cfg, "kv_auto_pin_system", True)),
+                        subagent_config=subagent_cfg,
+                        kv_live_limit_tokens=getattr(hcfg, "kv_live_limit_tokens", None),
+                        kv_warn_fraction=float(getattr(hcfg, "kv_warn_fraction", 0.75)),
+                        kv_max_trajectory_tokens=getattr(hcfg, "kv_max_trajectory_tokens", None),
+                    )
+                    self._session.kv_controller = kv_controller
+                    self._stack.push_async_callback(kv_controller.close)
+                    kv_raw_url, kv_token = self._session.register_kv()
+                    kv_agent_url = self._agent_runtime.host_url(kv_raw_url)
+                    self._agent_runtime = self._agent_runtime.with_env(
+                        {
+                            **self._agent_runtime.env,
+                            "KV_API_URL": kv_agent_url,
+                            "KV_API_TOKEN": kv_token,
+                        }
+                    )
+                    extra_framework_urls.append(kv_agent_url)
                 services = (
                     {
                         name: self.deployment.target(name)
@@ -437,7 +529,7 @@ class Rollout:
                 await self.deployment.prepare_execution(
                     [
                         url
-                        for url in [self._endpoint, *self._urls.values()]
+                        for url in [self._endpoint, *extra_framework_urls, *self._urls.values()]
                         if urlsplit(url).hostname not in internal
                     ],
                     state_route=f"{base_url.rstrip('/')}/state",

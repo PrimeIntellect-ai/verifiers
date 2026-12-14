@@ -75,6 +75,10 @@ class Client(ABC):
 
 def resolve_client(config: BaseClientConfig) -> Client:
     if isinstance(config, TrainClientConfig):
+        if config.kv_programming:
+            from verifiers.v1.kv.client import KVTrainClient
+
+            return KVTrainClient(config)
         from verifiers.v1.clients.train import TrainClient
 
         return TrainClient(config)

@@ -1,8 +1,10 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
+import os
 import secrets
 import shlex
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import (
@@ -35,6 +37,26 @@ RLM_CACHE_DIR = "/tmp/vf-rlm"
 RLM_STATE_DIR = "/tmp/vf-rlm-state"
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
+
+KV_SYSTEM_PROMPT = """\
+You have direct programmatic control over your own live GPU KV cache via the pre-imported `kv` Python module in IPython.
+
+Your performance depends on both answer accuracy and live KV-cache efficiency: every turn you take attends over your current live KV cache, so letting stale, bulky, or low-value context accumulate increases KV serving cost and dilutes attention. Actively manage your live KV cache throughout the trajectory rather than leaving it untouched.
+
+Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, and `kv.slice(...)` return `Span` objects with `.start`, `.end`, `.length`, `.role`, `.preview`, `.text`; the system prompt is pinned automatically):
+- Inspect & label: `kv.info()`, `kv.messages()`, `kv.turns()`, `kv.find(query, regex=False, role=None)`, `kv.slice(start, end)`, `kv.read_text(span)`, `kv.pin(span)`, `kv.tag(name, span)`.
+- GPU probes (read-only): `kv.stats(span, scope="all_attn")`, `kv.probe_attention(query, keys, scope="full_attn", metric="softmax", value_weighted=True)`.
+- KV edits (staged; pass `Span` objects and call `kv.commit()` to apply atomically):
+  - `kv.evict(span)` / `kv.keep_only(spans)` — remove context you no longer need in live KV.
+  - `kv.scale(span, k=..., v=..., scope="full_attn")` / `kv.affine(span, k_scale=..., v_scale=..., k_bias=..., v_bias=...)` — adjust the influence of specific spans in attention.
+  - `kv.copy(src, dst, alpha=...)` / `kv.merge(sources, dst, weights=..., evict_sources=True)` — consolidate or blend KV representations across spans.
+
+You choose when and how to inspect, probe, or edit your KV cache (combining `kv` calls with your normal IPython work keeps turn count low). Always preserve any facts needed for your final answer. See the `kv` skill (`SKILL.md`) for full API details."""
+
+KV_MULTIAGENT_SYSTEM_PROMPT = """\
+Multi-agent KV operations (when delegating to sub-agents):
+- Editable zero-copy CoW snapshot: `snap = kv.snapshot()`, edit `snap` (`snap.evict(...)`, `snap.scale(...)`, `snap.commit()`), then fork sub-agents onto it with `worker = await kv.spawn(task, name=..., kv_init=snap, keep_kv=True, persistent=...)`.
+- Direct-child KV view & cross-agent transfer: `child_kv = kv.of(worker)` (full `kv` API on idle direct children), `imported = kv.import_span(child_span, dst=None, alpha=1.0, scope="all_attn")` (appends if `dst=None`, blends if `dst` given; returns a local `Span` for chaining `kv.scale(imported, ...)` before `kv.commit()`), `kv.children()`, and `worker.release()` / `snap.release()` to free GPU blocks."""
 
 
 class _SessionSnapshot(BaseModel):
@@ -130,6 +152,28 @@ class RLMHarnessConfig(HarnessConfig):
     `max_depth`); unset falls back to `append_to_system_prompt`."""
     leaf_append_to_system_prompt: str | None = None
     """Append for depth-capped leaf engines; unset falls back to the sub-agent append."""
+    kv_programming: bool = False
+    """Enable KV-cache weight-space programming: bundles the `kv` Python skill package
+    into `$RLM_HOME/skills/kv`, disables text compaction by default, and exposes the
+    rollout's `/kv/{capability}` control plane via `KV_API_URL`/`KV_API_TOKEN`."""
+    kv_system_prompt: bool = True
+    """When `kv_programming=True`, append concise `kv` API instructions to the system prompt."""
+    kv_subagent_mode: Literal["isolated", "fork", "shared_dag"] | None = None
+    """Override multi-agent KV mode ('isolated' | 'fork' | 'shared_dag') on the rollout controller."""
+    kv_allow_cross_agent_probe: bool | None = None
+    kv_max_parked_kv_sessions: PositiveInt | None = None
+    kv_max_copacked_tokens: PositiveInt | None = None
+    kv_detach_cross_agent_kv: bool | None = None
+    kv_live_limit_tokens: PositiveInt | None = None
+    """Optional live-KV token cap enforced per session (independent of vLLM `max_model_len`)."""
+    kv_warn_fraction: float = Field(default=0.75, ge=0.0, le=1.0)
+    """Fraction of `kv_live_limit_tokens` at which the IPython post-cell hook prints a 1-line KV warning."""
+    kv_max_trajectory_tokens: PositiveInt | None = None
+    """Optional cumulative trajectory token budget (`L_cum`, matching trainer `seq_len`). When set and
+    `max_total_tokens` was left at its 10M default, also wires `max_total_tokens` to this value."""
+    allow_subprocess: bool = False
+    """Explicit opt-in to run RLMHarness under `SubprocessConfig` (for local/Slurm smoke tests
+    without a container daemon)."""
 
     @model_validator(mode="after")
     def reject_disabled_tools(self) -> "RLMHarnessConfig":
@@ -138,6 +182,25 @@ class RLMHarnessConfig(HarnessConfig):
                 "the rlm harness does not support `disabled_tools`; select the tool "
                 "set with `builtin_tools` and skills with `builtin_skills` instead."
             )
+        if self.kv_programming:
+            from pathlib import Path
+
+            from verifiers.v1.kv import KV_SKILL_DIR
+
+            has_kv_skill = any(
+                (isinstance(s, Path) and s.name == "kv")
+                or (isinstance(s, dict) and str(s.get("runtime", "")).rstrip("/").endswith("/kv"))
+                for s in self.skills
+            )
+            if not has_kv_skill:
+                self.skills = [*self.skills, KV_SKILL_DIR]
+            if self.compaction is None:
+                self.compaction = False
+            if (
+                self.kv_max_trajectory_tokens is not None
+                and "max_total_tokens" not in self.model_fields_set
+            ):
+                self.max_total_tokens = self.kv_max_trajectory_tokens
         return self
 
 
@@ -147,51 +210,67 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
     SUPPORTS_SKILLS = True
     _skills_install_dir: str | None = None
 
+    @property
+    def NEEDS_CONTAINER(self) -> bool:  # type: ignore[override]
+        return not self.config.allow_subprocess
+
     async def setup(self, runtime: Runtime) -> None:
-        if self.config.skills:
-            # Editable skill packages and uv's tool environment must belong to this run.
-            self._skills_install_dir = runtime.temp_path(
-                f"rlm-skills-{secrets.token_hex(16)}", env=self.config.resolved_env
-            )
-            await self.install_skills(runtime, f"{self._skills_home()}/skills")
         directory = self._install_dir()
         binary = f"{directory}/bin/rlm"
         checkout = f"{directory}/checkout"
         ready = f"{directory}/.ready"
-        # install.sh installs the Python skill packages under $RLM_HOME/skills.
-        home = self._skills_home()
-        home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
-        # install.sh fetches curl/uv itself; add git only when the image lacks it.
-        install = (
-            f"rm -f {shlex.quote(ready)} && "
-            "(command -v git >/dev/null 2>&1 || "
-            "{ apt-get update -qq && apt-get install -y -qq git; } || dnf install -y -q git || apk add --no-cache git && "
-            f"rm -rf {shlex.quote(checkout)} && git clone https://{RLM_REPO} {shlex.quote(checkout)} && "
-            f"git -C {shlex.quote(checkout)} checkout {shlex.quote(self.config.version)} && "
-            # The editable install needs the files, not the history; agents searching
-            # their workspace for a repository must not find the harness's own.
-            f"rm -rf {shlex.quote(checkout + '/.git')} && "
+        ready_check = f"[ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(binary)} ]"
+
+        # Fast path: reuse content-addressed shared cache (including baked-in skills)
+        # across concurrent rollouts without re-cloning or re-installing uv/venv.
+        probe = await runtime.run(["sh", "-c", ready_check], {})
+        if probe.exit_code != 0:
+            if self.config.skills:
+                await self.install_skills(runtime, f"{directory}/home/skills")
+            home = f"{directory}/home" if self.config.skills else None
+            home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
+            local_checkout = self._local_checkout()
+            if local_checkout:
+                fetch_cmd = (
+                    f"rm -rf {shlex.quote(checkout)} && "
+                    f"cp -a {shlex.quote(local_checkout)} {shlex.quote(checkout)} && "
+                    f"rm -rf {shlex.quote(checkout + '/.git')} && "
+                )
+            else:
+                fetch_cmd = (
+                    "(command -v git >/dev/null 2>&1 || "
+                    "{ apt-get update -qq && apt-get install -y -qq git; } || dnf install -y -q git || apk add --no-cache git) && "
+                    f"rm -rf {shlex.quote(checkout)} && git clone https://{RLM_REPO} {shlex.quote(checkout)} && "
+                    f"git -C {shlex.quote(checkout)} checkout {shlex.quote(self.config.version)} && "
+                    # The editable install needs the files, not the history; agents searching
+                    # their workspace for a repository must not find the harness's own.
+                    f"rm -rf {shlex.quote(checkout + '/.git')} && "
+                )
+            # install.sh installs the Python skill packages under $RLM_HOME/skills.
             # Unmanaged: install.sh's uv installer then writes no receipt under root's
             # $HOME/.config/uv, which a task image can point at the agent's workspace.
-            f"{home_env}UV_INSTALL_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_UNMANAGED_INSTALL={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
-            f"RLM_CHECKOUT_PATH={shlex.quote(checkout)} bash {shlex.quote(checkout + '/install.sh')} && "
-            f"touch {shlex.quote(ready)})"
-        )
-        logger.debug("Ensuring rlm %s is installed", self.config.version)
-        env = self.config.resolved_env.copy()
-        extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
-        env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
-        await ensure_installed(
-            runtime,
-            directory=directory,
-            ready=f"[ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(binary)} ]",
-            install=install,
-            env=env,
-            label="rlm",
-        )
+            install = (
+                f"rm -f {shlex.quote(ready)} && "
+                f"({fetch_cmd}"
+                f"{home_env}UV_INSTALL_DIR={shlex.quote(directory + '/bin')} "
+                f"UV_UNMANAGED_INSTALL={shlex.quote(directory + '/bin')} "
+                f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
+                f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
+                f"RLM_CHECKOUT_PATH={shlex.quote(checkout)} bash {shlex.quote(checkout + '/install.sh')} && "
+                f"touch {shlex.quote(ready)})"
+            )
+            logger.debug("Ensuring rlm %s is installed at %s", self.config.version, directory)
+            env = self.config.resolved_env.copy()
+            extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
+            env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
+            await ensure_installed(
+                runtime,
+                directory=directory,
+                ready=ready_check,
+                install=install,
+                env=env,
+                label="rlm",
+            )
         await super().setup(runtime)
 
     def _runtime_metadata(
@@ -223,9 +302,19 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
+        kv_mode = self.config.kv_subagent_mode
+        kv_prompt: str | None = None
+        if self.config.kv_programming and self.config.kv_system_prompt:
+            kv_prompt = KV_SYSTEM_PROMPT
+            if kv_mode in ("fork", "shared_dag") and self.config.max_depth != 0:
+                kv_prompt = f"{KV_SYSTEM_PROMPT}\n\n{KV_MULTIAGENT_SYSTEM_PROMPT}"
         appends = [
             text
-            for text in (system_prompt, self.config.append_to_system_prompt)
+            for text in (
+                system_prompt,
+                kv_prompt,
+                self.config.append_to_system_prompt,
+            )
             if text
         ]
         payload = {
@@ -291,8 +380,21 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
+        rlm_home = self._home(trace)
+        if self.config.skills:
+            # Per-trace isolated RLM_HOME symlinking shared read-only skills dir so
+            # 512+ concurrent rollouts never collide on session state or re-install skills.
+            shared_skills = f"{self._install_dir()}/home/skills"
+            await runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir -p {shlex.quote(rlm_home)} && ln -sfn {shlex.quote(shared_skills)} {shlex.quote(rlm_home + '/skills')}",
+                ],
+                {},
+            )
         return ACPConfig(
-            env={**self.config.resolved_env, "RLM_HOME": self._home(trace)},
+            env={**self.config.resolved_env, "RLM_HOME": rlm_home},
             command=[f"{self._install_dir()}/bin/rlm", "--acp"],
             prompt=prompt,
             session_meta=self._runtime_metadata(
@@ -327,15 +429,40 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             )
 
     def _home(self, trace: Trace) -> str:
-        return self._skills_home() or f"{RLM_STATE_DIR}/{trace.id}/home"
+        return f"{RLM_STATE_DIR}/{trace.id}/home"
 
     def _skills_home(self) -> str | None:
-        """rlm's home for a run that carries skills: they sit in its `skills/`, where
-        rlm installs and lists them, so the install and the process share it."""
-        if self._skills_install_dir is None:
+        """rlm's shared skills home inside the content-addressed cache dir."""
+        if not self.config.skills:
             return None
-        return f"{self._skills_install_dir}/home"
+        return f"{self._install_dir()}/home"
+
+    def _local_checkout(self) -> str | None:
+        raw = self.config.resolved_env.get("RLM_LOCAL_CHECKOUT") or os.environ.get("RLM_LOCAL_CHECKOUT")
+        if raw and os.path.isdir(raw):
+            return os.path.abspath(raw)
+        return None
 
     def _install_dir(self) -> str:
-        cache_key = hashlib.sha256(self.config.version.encode()).hexdigest()
-        return self._skills_install_dir or f"{RLM_CACHE_DIR}-{cache_key}"
+        h = hashlib.sha256()
+        h.update(self.config.version.encode())
+        local = self._local_checkout()
+        if local:
+            h.update(b"|local:")
+            h.update(local.encode())
+        if self.config.skills:
+            h.update(b"|skills:")
+            for raw_path in sorted(str(p) for p in self.config.skills):
+                p = Path(raw_path)
+                h.update(raw_path.encode())
+                if p.is_dir():
+                    for f in sorted(p.rglob("*")):
+                        if f.is_file() and "__pycache__" not in f.parts:
+                            st = f.stat()
+                            h.update(
+                                f"|{f.relative_to(p)}:{st.st_size}:{int(st.st_mtime)}".encode()
+                            )
+                elif p.is_file():
+                    st = p.stat()
+                    h.update(f"|{st.st_size}:{int(st.st_mtime)}".encode())
+        return f"{RLM_CACHE_DIR}-{h.hexdigest()[:24]}"

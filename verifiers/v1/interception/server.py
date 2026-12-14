@@ -364,6 +364,7 @@ class InterceptionServer(Interception):
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
         self.mcp_routes: dict[str, _MCPRoute] = {}
+        self.kv_routes: dict[str, RolloutSession] = {}
         self.state_service_secrets = frozenset(state_service_secrets)
         self.config = config or InterceptionServerConfig()
         self.tunnel: Tunnel | None = (
@@ -414,6 +415,7 @@ class InterceptionServer(Interception):
         self.state_sessions[state_secret] = session
         self.state_routes[session.trace.id] = session
         session.proxy_mcp = partial(self.proxy_mcp, model_secret)
+        session.register_kv = partial(self.register_kv, model_secret)
         return model_secret, state_secret
 
     def unregister(self, model_secret: str, state_secret: str) -> None:
@@ -421,14 +423,58 @@ class InterceptionServer(Interception):
         self.state_sessions.pop(state_secret, None)
         if session is not None:
             session.proxy_mcp = None
+            session.register_kv = None
             self.state_routes.pop(session.trace.id, None)
             for capability, route in list(self.mcp_routes.items()):
                 if route.session is session:
                     del self.mcp_routes[capability]
+            for capability, kv_sess in list(self.kv_routes.items()):
+                if kv_sess is session:
+                    del self.kv_routes[capability]
             # The rollout concluded; its trace is sealed. Cancel straggler handlers
             # (aiohttp keeps them alive past client death) so a slow upstream call
             # can't commit a late turn onto the concluded trace.
             session.release()
+
+    def register_kv(self, model_secret: str) -> tuple[str, str]:
+        """Mint an authenticated `/kv/{capability}` control-plane route for this rollout."""
+        session = self.sessions[model_secret]
+        capability = secrets.token_urlsafe(24)
+        token = secrets.token_urlsafe(24)
+        session.kv_token = token
+        self.kv_routes[capability] = session
+        return f"{self.base_url.rstrip('/')}/kv/{capability}", token
+
+    async def handle_kv(self, request: web.Request) -> web.Response:
+        """Dispatch an authenticated agent KV-cache API call to `session.kv_controller`."""
+        capability = request.match_info["capability"]
+        op = request.match_info["op"]
+        session = self.kv_routes.get(capability)
+        if session is None or session.released:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        expected = session.kv_token
+        auth = request.headers.get("Authorization", "")
+        provided = auth[len("Bearer ") :] if auth.startswith("Bearer ") else ""
+        if not expected or not secrets.compare_digest(provided, expected):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        controller = session.kv_controller
+        if controller is None:
+            return web.json_response({"error": "kv programming not enabled"}, status=404)
+        session.adopt(asyncio.current_task())
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        try:
+            result = await controller.handle_rpc(op, body)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001 - surface KV runtime errors cleanly to agent
+            logger.warning("KV RPC %s failed: %s", op, exc)
+            return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+        return web.json_response({"ok": True, "result": result})
 
     @asynccontextmanager
     async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
@@ -589,6 +635,7 @@ class InterceptionServer(Interception):
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
         app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
+        app.router.add_post("/kv/{capability}/{op}", self.handle_kv)
         # MCP paths are bearer capabilities, so do not write them to access logs.
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
@@ -910,8 +957,20 @@ class InterceptionServer(Interception):
 
         try:
             body, policy_paths = self.mediate_capabilities(session, dialect, body)
-            # Restricted mediation can mutate the body without reporting policy paths.
-            if request_rewrites or session.network_policy.network_restricted:
+            agent_session_id = acp.agent_session_id if acp is not None else None
+            stripped_kv_ticket = None
+            if session.kv_controller is not None and hasattr(
+                session.kv_controller, "strip_and_bind_spawn_ticket"
+            ):
+                stripped_kv_ticket = session.kv_controller.strip_and_bind_spawn_ticket(
+                    agent_session_id, body
+                )
+            # Restricted mediation or KV spawn-ticket stripping can mutate `body`.
+            if (
+                request_rewrites
+                or session.network_policy.network_restricted
+                or stripped_kv_ticket is not None
+            ):
                 model_request = dialect.parse_request(body)
             turn = graph.prepare_turn(
                 session.trace, model_request.messages, model_request.tools, dialect.name
@@ -964,6 +1023,15 @@ class InterceptionServer(Interception):
                         )
                         call_response, events = await _collect_stream(dialect, reply)
                     else:
+                        extra_kwargs = (
+                            {
+                                "kv_controller": session.kv_controller,
+                                "agent_id": agent_session_id,
+                            }
+                            if session.kv_controller is not None
+                            and hasattr(client, "_kv_http")
+                            else {}
+                        )
                         call_response = await client.get_response(
                             dialect,
                             body,
@@ -971,6 +1039,7 @@ class InterceptionServer(Interception):
                             headers=upstream_headers,
                             session_id=upstream_session_id,
                             turn=turn,
+                            **extra_kwargs,
                         )
                     usage = call_response.usage
                     logger.debug(
@@ -1010,6 +1079,10 @@ class InterceptionServer(Interception):
                             status=400,
                         )
                     node = turn.commit(call_response)
+                    if session.kv_controller is not None and hasattr(
+                        session.kv_controller, "record_agent_leaf"
+                    ):
+                        session.kv_controller.record_agent_leaf(agent_session_id, node)
                     session.consume_prepared(turn.tail)
                     session.trace.response_rewrites.extend(response_rewrites)
                     if stopped is None:
@@ -1020,6 +1093,20 @@ class InterceptionServer(Interception):
                             dialect, f"rollout stopped: {stopped}", status=400
                         )
                 except RolloutError as e:
+                    if (
+                        session.kv_controller is not None
+                        and getattr(session.kv_controller, "live_limit_exceeded", False)
+                    ):
+                        session.trace.stop("kv_context_exceeded")
+                        logger.debug(
+                            "Stopped rollout cleanly on kv_context_exceeded: %s",
+                            clip(str(e)),
+                        )
+                        return _error_response(
+                            dialect,
+                            "rollout stopped: kv_context_exceeded",
+                            status=400,
+                        )
                     # Stash the real cause; the rollout re-raises it after the harness returns.
                     # Relay the provider's status so the harness SDK retries 5xx/429 and not 4xx.
                     error = e

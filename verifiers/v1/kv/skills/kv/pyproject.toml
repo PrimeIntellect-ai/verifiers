@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rlm-skill-kv"
+version = "0.1.0"
+description = "Expressive Python API for live KV-cache inspection, probing, and differentiable weight-space programming."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+kv = "rlm.skill:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
