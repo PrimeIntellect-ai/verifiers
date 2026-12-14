@@ -2,6 +2,7 @@
 
 import json
 import struct
+import sys
 from unittest.mock import AsyncMock
 
 import httpx
@@ -62,3 +63,15 @@ async def test_prime_kernel_cannot_call_supervisor(kind):
     packet = bridge.write.await_args.args[0]
     assert json.loads(packet)["data"]["status"] == "error"
     assert b"callbacks are unavailable" in packet and b"token" not in packet
+
+
+async def test_prime_import_probe_uses_workspace_even_with_closed_stdin(monkeypatch):
+    monkeypatch.setattr(
+        sys, "argv", ["bridge", "config", "-P", "-s", "-c", "import rlm"]
+    )
+    bridge = Bridge(AsyncMock(), "http://session", "prime", {})
+    bridge.rpc = AsyncMock(return_value={"exit_code": 1})
+    bridge.write = AsyncMock()
+    assert await bridge.run("prime_agent") == 1
+    bridge.rpc.assert_any_await("open", worker="prime_probe")
+    bridge.write.assert_awaited_once_with(b"import rlm\n")

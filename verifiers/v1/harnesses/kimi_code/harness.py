@@ -13,7 +13,6 @@ from verifiers.v1.types import Message
 
 KIMI_DIR = "/var/tmp/vf-kimi-code"
 KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
-KIMI_HOME = "/tmp/vf-kimi-code"
 ACP_COMMAND = ["node", KIMI_BIN, "acp"]
 
 
@@ -39,7 +38,7 @@ class KimiCodeHarness(MountedACPHarness[KimiCodeHarnessConfig]):
         return drop_blank_text(message)
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
-        kimi_home = f"{KIMI_HOME}/{env.trace.id}"
+        kimi_home = env.agent_dir
         skills_dir = f"{kimi_home}/skills"
         await self.install_skills(env, skills_dir)
         provider_type = {

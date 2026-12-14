@@ -40,7 +40,7 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
         if self.config.disabled_tools:
             raise ValueError("Hermes Agent ACP does not support disabling tools")
 
-        home = f"/tmp/vf-hermes/{env.trace.id}"
+        home = env.agent_dir
         # Keep interception routing separate from vendor names that Hermes may resolve
         # to built-in cloud providers instead of the configured endpoint.
         model = {
@@ -63,6 +63,9 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
             provider["transport"] = "${HERMES_INTERCEPT_TRANSPORT}"
         config = {
             "model": model,
+            # Both tools have local Python kernels. Keep execution on the
+            # workspace side of the terminal gate.
+            "agent": {"disabled_toolsets": ["code_execution", "browser-use"]},
             # The ACP client already approves tool requests. Avoid routing Hermes'
             # redundant smart-approval model calls through interception as turns.
             "approvals": {"mode": "off"},

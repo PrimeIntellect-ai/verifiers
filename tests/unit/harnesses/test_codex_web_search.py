@@ -19,5 +19,5 @@ async def test_codex_web_search_is_off_unless_asked(config, expected):
     runtime = RecordingRuntime()
     env = make_exec_env(runtime)
     await harness.build_env(env)
-    written = runtime.files[f"{harness.trace_home(env.trace)}/config.toml"]
+    written = runtime.files[f"{env.agent_dir}/config.toml"]
     assert tomllib.loads(written.decode())["web_search"] == expected

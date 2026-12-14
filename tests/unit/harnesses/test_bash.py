@@ -98,6 +98,28 @@ async def test_noisy_shell_preserves_structured_exit_code(harness, name, status)
     assert result["output"].startswith("head") and result["output"].endswith("tail")
 
 
+async def test_mini_shell_merges_stderr_and_reports_timeouts():
+    async with provision_runtime(SubprocessConfig()) as rt:
+        tools = WorkspaceShellTools(rt, "mini_swe_agent", timeout=0.1)
+
+        async def execute(command, **options):
+            call = vf.ToolCall(
+                id="call",
+                name="bash",
+                arguments=json.dumps({"command": command, **options}),
+            )
+            return json.loads((await tools(call)).content)
+
+        result = await execute(
+            'printf %s "$CHECK"; printf %s "-err-" >&2; printf end; exit 7',
+            env={"CHECK": "start"},
+            timeout=2,
+        )
+        assert result["output"] == "start-err-end" and result["returncode"] == 7
+        timeout = await execute("sleep 5")
+        assert timeout["returncode"] == -1 and "timed out" in timeout["exception_info"]
+
+
 def edit(path="note", old="before", new="after", call_id="edit-1"):
     return vf.ToolCall(
         id=call_id,

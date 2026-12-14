@@ -9,8 +9,8 @@ import json
 import logging
 import time
 import uuid
-from collections import deque
-from collections.abc import AsyncGenerator, Coroutine
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,8 +24,7 @@ logger = get_logger(__name__)
 
 _MAX_RECEIPTS = 100_000
 _RECEIPT_CHECKPOINT_WINDOW = 30.0
-_RETAIN_UNACKED_BYTES = 2 * 1024 * 1024
-_MAX_STREAM_BUF_BYTES = 16 * 1024 * 1024
+_MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 _EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
 # Some tasks leave a service running for the grader. Record the worker's
@@ -60,31 +59,35 @@ exit 0
 
 @dataclass
 class _StreamBuffer:
-    """Sequence-numbered ring buffer for one worker output stream."""
+    """Pull one chunk on demand and keep a bounded window for reconnects."""
 
     seq: int = 0
-    chunks: dict[int, bytes] = field(default_factory=dict)
-    total_bytes: int = 0
-    dropped_seq: int = 0
-    acked_seq: int = 0
-    waiting_bytes: int = 0
+    chunks: OrderedDict[int, bytes] = field(default_factory=OrderedDict)
+    size: int = 0
+    reader: AsyncIterator[bytes] | None = None
+    pending: asyncio.Task[None] | None = None
     eof: bool = False
-    cond: asyncio.Condition = field(default_factory=asyncio.Condition)
-    pump: asyncio.Task[None] | None = None
+    error: Exception | None = None
 
-    def append(self, chunk: bytes) -> None:
-        self.seq += 1
-        self.chunks[self.seq] = chunk
-        self.total_bytes += len(chunk)
-
-    def trim_through(self, cursor: int, *, retain_bytes: int = 0) -> None:
-        while self.dropped_seq < min(cursor, self.seq):
-            seq = self.dropped_seq + 1
-            remaining = self.total_bytes - len(self.chunks[seq])
-            if seq > self.acked_seq and remaining < retain_bytes:
-                break
-            del self.chunks[seq]
-            self.dropped_seq, self.total_bytes = seq, remaining
+    async def read(self, process: RuntimeProcess, stream: str) -> None:
+        try:
+            if self.reader is None:
+                self.reader = process.stdout if stream == "stdout" else process.stderr
+            chunk = await anext(self.reader, None)
+        except asyncio.CancelledError:
+            # Detach before a checkpoint. Readers resume on the new transport.
+            return
+        except Exception as exc:  # noqa: BLE001 - surface the same failure to every reader
+            self.error = exc
+            return
+        if chunk is None:
+            self.eof = True
+        elif chunk:
+            self.seq += 1
+            self.chunks[self.seq] = chunk
+            self.size += len(chunk)
+            while self.size > _MAX_STREAM_BUF_BYTES and len(self.chunks) > 1:
+                self.size -= len(self.chunks.popitem(last=False)[1])
 
 
 @dataclass
@@ -92,9 +95,7 @@ class _Worker:
     name: str
     process: RuntimeProcess
     stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    streams: dict[str, _StreamBuffer] = field(
-        default_factory=lambda: {"stdout": _StreamBuffer(), "stderr": _StreamBuffer()}
-    )
+    streams: dict[str, _StreamBuffer] = field(default_factory=dict)
 
 
 @dataclass
@@ -118,6 +119,8 @@ class ExecutionConnection:
         self.receipts: dict[str, _Receipt] = {}
         self._delivered: deque[tuple[float, str]] = deque()
         self._open_lock = asyncio.Lock()
+        self._attached = asyncio.Event()
+        self._attached.set()
         self.closed = False
         self._marker: str | None = None
         self._active_mutations: set[asyncio.Task[Any]] = set()
@@ -174,110 +177,50 @@ class ExecutionConnection:
             raise HarnessError("split execution requested an unknown process")
         return worker
 
-    async def _stop_worker_pumps(self, worker: _Worker) -> None:
-        pumps: list[asyncio.Task[None]] = []
-        for buf in worker.streams.values():
-            if buf.pump is not None:
-                pumps.append(buf.pump)
-                buf.pump = None
-        for task in pumps:
-            if not task.done():
-                task.cancel()
-        if pumps:
-            await asyncio.gather(*pumps, return_exceptions=True)
-
-    def _ensure_stream_pump(self, worker: _Worker, stream: str) -> None:
-        buf = worker.streams[stream]
-        if buf.pump is not None and not buf.pump.done():
-            return
-
-        async def pump() -> None:
-            pending_chunk: bytes | None = None
-            cancelled = False
-            try:
-                async for chunk in getattr(worker.process, stream):
-                    if not chunk:
-                        continue
-                    pending_chunk = chunk
-                    async with buf.cond:
-                        # Apply backpressure instead of silently discarding unread bytes
-                        # when a consumer lags behind or is held during a snapshot.
-                        chunk_len = len(chunk)
-                        buf.waiting_bytes = chunk_len
-                        buf.cond.notify_all()
-                        try:
-                            await buf.cond.wait_for(
-                                lambda size=chunk_len: (
-                                    buf.total_bytes + size <= _MAX_STREAM_BUF_BYTES
-                                    or buf.total_bytes == 0
-                                    or self.closed
-                                )
-                            )
-                        finally:
-                            buf.waiting_bytes = 0
-                        if self.closed:
-                            pending_chunk = None
-                            break
-                        buf.append(chunk)
-                        pending_chunk = None
-                        buf.cond.notify_all()
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            except Exception:
-                logger.debug("Worker %s closed %s", worker.name, stream, exc_info=True)
-            finally:
-                async with buf.cond:
-                    # The provider cursor advanced before backpressure could block.
-                    # A checkpoint must retain that last chunk and wake its reader.
-                    if pending_chunk is not None and not self.closed:
-                        buf.append(pending_chunk)
-                    buf.eof = not cancelled
-                    buf.cond.notify_all()
-
-        buf.pump = asyncio.create_task(pump())
+    def _stop_readers(self) -> list[asyncio.Task[None]]:
+        tasks = []
+        for worker in self.workers.values():
+            for buf in worker.streams.values():
+                if buf.pending is not None:
+                    buf.pending.cancel()
+                    tasks.append(buf.pending)
+                    buf.pending = None
+                buf.reader = None
+        return tasks
 
     async def iter_stream(
-        self, process_id: str, stream: str, *, after_seq: int = 0, replay: bool = True
+        self, process_id: str, stream: str, *, after_seq: int = 0
     ) -> AsyncGenerator[tuple[int, bytes], None]:
-        """Stream from a sequence cursor. Only remote readers need a replay window."""
+        """A slow HTTP consumer applies backpressure directly to the process."""
         worker = self._worker(process_id)
-        if stream not in worker.streams:
+        if stream not in ("stdout", "stderr"):
             raise HarnessError("invalid split output stream")
-        buf = worker.streams[stream]
+        buf = worker.streams.setdefault(stream, _StreamBuffer())
         if after_seq > buf.seq:
             raise HarnessError("split execution cursor exceeds the output sequence")
-        buf.acked_seq = max(after_seq, buf.acked_seq)
-        if not buf.eof:
-            self._ensure_stream_pump(worker, stream)
-        cursor = after_seq
-        retain = min(_RETAIN_UNACKED_BYTES, _MAX_STREAM_BUF_BYTES // 4) if replay else 0
         while True:
-            async with buf.cond:
-                if cursor < buf.dropped_seq:
+            await self._attached.wait()
+            if self.closed:
+                return
+            if after_seq < buf.seq:
+                chunk = buf.chunks.get(after_seq + 1)
+                if chunk is None:
                     raise HarnessError(
-                        f"split execution {stream} buffer overflowed past sequence {cursor}"
+                        f"split execution {stream} buffer overflowed past sequence {after_seq}"
                     )
-                # Retain a trailing window for HTTP reconnects unless it would
-                # block the producer. FUSE consumes each chunk in this same VM.
-                if (
-                    not replay
-                    or buf.total_bytes >= _MAX_STREAM_BUF_BYTES // 2
-                    or buf.waiting_bytes
-                ):
-                    buf.trim_through(cursor, retain_bytes=retain)
-                    if buf.total_bytes + buf.waiting_bytes > _MAX_STREAM_BUF_BYTES:
-                        buf.trim_through(cursor)
-                    if buf.waiting_bytes:
-                        buf.cond.notify_all()
-                if cursor == buf.seq:
-                    if buf.eof or self.closed:
-                        return
-                    await buf.cond.wait()
-                    continue
-                cursor += 1
-                chunk = buf.chunks[cursor]
-            yield cursor, chunk
+                after_seq += 1
+                yield after_seq, chunk
+            elif buf.error is not None:
+                raise HarnessError(
+                    f"worker {worker.name} {stream} failed"
+                ) from buf.error
+            elif buf.eof:
+                return
+            else:
+                # Share a single read even if the previous HTTP consumer disconnects.
+                if buf.pending is None or buf.pending.done():
+                    buf.pending = asyncio.create_task(buf.read(worker.process, stream))
+                await asyncio.shield(buf.pending)
 
     async def drain(self) -> None:
         """A cancelled checkpoint must leave in-flight commands running."""
@@ -286,8 +229,9 @@ class ExecutionConnection:
 
     async def detach_streams(self) -> None:
         """Detach every live worker stream once the held session has drained."""
+        self._attached.clear()
+        await asyncio.gather(*self._stop_readers(), return_exceptions=True)
         for worker in self.workers.values():
-            await self._stop_worker_pumps(worker)
             if not await worker.process.detach():
                 raise SandboxError(
                     f"worker {worker.name!r} does not support stream detach"
@@ -295,28 +239,14 @@ class ExecutionConnection:
 
     async def reattach(self) -> None:
         """Reattach every detached worker stream after a VM pause/resume or restore."""
-        workers = [
-            worker
-            for worker in self.workers.values()
-            if getattr(worker.process, "_detached", True)
-        ]
-        if not workers:
-            return
         results = await asyncio.gather(
-            *(worker.process.reattach() for worker in workers),
+            *(w.process.reattach() for w in self.workers.values()),
             return_exceptions=True,
         )
-        first_error: BaseException | None = None
-        for worker, result in zip(workers, results):
+        for result in results:
             if isinstance(result, BaseException):
-                if first_error is None:
-                    first_error = result
-                continue
-            for stream, buf in worker.streams.items():
-                if not buf.eof:
-                    self._ensure_stream_pump(worker, stream)
-        if first_error is not None:
-            raise first_error
+                raise result
+        self._attached.set()
 
     def open_worker(self, process_id: str, name: str) -> asyncio.Task[dict]:
         async def start() -> dict:
@@ -429,14 +359,11 @@ class ExecutionConnection:
         if self.closed:
             return
         self.closed = True
-        tasks: list[asyncio.Future[Any]] = list(self._active_mutations)
-        for worker in self.workers.values():
-            for buf in worker.streams.values():
-                if buf.pump is not None:
-                    tasks.append(buf.pump)
-                    buf.pump = None
-                async with buf.cond:
-                    buf.cond.notify_all()
+        self._attached.set()
+        tasks: list[asyncio.Future[Any]] = [
+            *self._active_mutations,
+            *self._stop_readers(),
+        ]
         for task in tasks:
             if not task.done():
                 task.cancel()

@@ -8,18 +8,14 @@ from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
-from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_node_gate
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.types import Message, ToolCall
 
 OPENCODE_DIR = "/var/tmp/vf-opencode"
-STATE_ROOT = "/tmp/vf-opencode-runs"
 KEY_VAR = "VF_OPENCODE_API_KEY"
 HERE = Path(__file__).resolve().parent
 MCP_READY = (HERE / "mcp-ready.js").read_bytes()
-GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
-TOOL_GATE = (HERE / "gate.js").read_bytes()
 UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
 
@@ -53,7 +49,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
         return message
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
-        root = f"{STATE_ROOT}/{env.trace.id}"
+        root = env.agent_dir
         config_dir = f"{root}/config/opencode"
         await self.install_skills(env, f"{config_dir}/skills")
         system_prompt, prompt = self.resolve_prompt(env.data)
@@ -78,7 +74,6 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             ),
         ]
         gate_dir = f"{root}/config/tool-gate"
-        ready_file = f"{gate_dir}/ready"
         # OpenCode drops thinking blocks with an empty signature on replay over
         # Anthropic messages unless the model opts out of requiring one, and its
         # config schema strips that option. Non-Claude models behind interception
@@ -87,8 +82,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
         thinking_dir = f"{root}/unsigned-thinking"
         writes = [
             env.harness.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING),
-            env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT),
-            env.harness.write(f"{gate_dir}/index.js", TOOL_GATE),
+            stage_node_gate(env, gate_dir, HERE / "gate.js", shell=self.HARNESS_TARGET),
         ]
         if system_prompt:
             writes.append(
@@ -114,17 +108,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             )
         await asyncio.gather(*writes)
         permissions.append({"action": "execute", "resource": "*", "effect": "deny"})
-        plugins.append(
-            {
-                "package": gate_dir,
-                "options": {
-                    "url": env.gate_url,
-                    "secret": env.secret,
-                    "nativeTools": sorted(shell_tool_names("opencode")),
-                    "readyFile": ready_file,
-                },
-            }
-        )
+        plugins.append({"package": gate_dir})
         settings = {
             "model": "intercept/model",
             "providers": {
@@ -162,5 +146,5 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
                 "OPENCODE_DISABLE_MODELS_FETCH": "1",
             },
             prompt=prompt,
-            ready_file=ready_file,
+            ready_file=f"{gate_dir}/ready",
         )

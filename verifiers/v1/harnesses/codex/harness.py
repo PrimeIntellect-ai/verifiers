@@ -12,7 +12,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.launch import stage_node_gate, worker_command
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
@@ -33,10 +33,9 @@ _LINUX_VENDOR = {
 _EXECUTOR_FILES = ("bin/codex", "codex-resources/bwrap", "codex-path/rg")
 
 
-GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 GATE_HANDLER = {
     "type": "command",
-    "command": 'node "$CODEX_HOME/tool-gate.mjs"',
+    "command": 'node "$CODEX_HOME/tool-gate/index.mjs"',
     "timeout": 120,
     "async": False,
 }
@@ -127,7 +126,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
             ],
             prompt=prompt,
-            cwd=env.workspace.info.workdir,
             # Codex reads MCP servers from the config written by build_env().
             mcp={},
             system_prompt=system_prompt,
@@ -145,12 +143,8 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             },
         )
 
-    @staticmethod
-    def trace_home(trace: Trace) -> str:
-        return f"/tmp/vf-codex-home-{trace.id}"
-
     async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
-        home = self.trace_home(env.trace)
+        home = env.agent_dir
         await self.install_skills(env, f"{home}/skills", mirror=True)
         command = await worker_command(
             env,
@@ -167,11 +161,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 {"id": "task", "program": command[0], "args": command[1:]}
             ],
         }
-        writes = [
-            env.harness.write(
-                f"{home}/environments.toml", tomli_w.dumps(environments).encode()
-            )
-        ]
         mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config_path = f"{home}/config.toml"
         # The app server and its ACP sessions must start with the same provider.
@@ -212,16 +201,15 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 f"{config_path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"}
             },
         }
-        writes.append(
+        await asyncio.gather(
+            stage_node_gate(
+                env, f"{home}/tool-gate", Path(__file__).with_name("gate.mjs")
+            ),
             env.harness.write(
-                f"{home}/tool-gate.mjs",
-                GATE_HOOK.replace("__URL__", json.dumps(env.gate_url))
-                .replace("__SECRET__", json.dumps(env.secret))
-                .encode(),
-            )
+                f"{home}/environments.toml", tomli_w.dumps(environments).encode()
+            ),
+            env.harness.write(config_path, tomli_w.dumps(settings).encode()),
         )
-        writes.append(env.harness.write(config_path, tomli_w.dumps(settings).encode()))
-        await asyncio.gather(*writes)
         disabled = set(self.config.disabled_tools or ())
         features: dict[str, object] = {
             "apps": False,

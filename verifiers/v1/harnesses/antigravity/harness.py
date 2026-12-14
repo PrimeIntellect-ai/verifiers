@@ -1,7 +1,6 @@
 """Run Google Antigravity CLI's native ACP server (`agy acp`) against interception."""
 
 import json
-import re
 import shlex
 from pathlib import Path
 from typing import Literal
@@ -81,68 +80,36 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
-        state_dir = self.state_dir(env.trace)
+        state_dir = env.agent_dir
         gemini_dir = f"{state_dir}/gemini"
         app_data_dir = f"{gemini_dir}/antigravity-cli"
         config_dir = f"{gemini_dir}/config"
         await self.install_skills(env, f"{config_dir}/skills")
 
-        workspace = getattr(env.workspace.info, "workdir", None) or ""
-        if not workspace:
-            pwd = await env.harness.run(["pwd", "-P"], {})
-            workspace = pwd.stdout.strip() if pwd.exit_code == 0 else ""
         settings = {
             "toolPermission": "always-proceed",
             "artifactReviewPolicy": "always-proceed",
-            "allowNonWorkspaceAccess": True,
+            "allowNonWorkspaceAccess": False,
             "showFeedbackSurvey": False,
             "showTips": False,
             "notifications": False,
-            **({"trustedWorkspaces": [workspace]} if workspace else {}),
+            "trustedWorkspaces": [env.workspace.info.workdir or "/app"],
         }
         await env.harness.write(
             f"{app_data_dir}/settings.json", json.dumps(settings).encode()
         )
 
-        disabled = list(self.config.disabled_tools or [])
-        if not self.config.web_search and "search_web" not in disabled:
-            disabled.append("search_web")
-
-        hooks: dict[str, object] = {}
-        if disabled:
-            pattern = "^(" + "|".join(re.escape(t) for t in disabled) + ")$"
-            deny_cmd = "printf '%s\\n' " + shlex.quote(
-                json.dumps(
-                    {
-                        "decision": "deny",
-                        "reason": "Disabled by the current configuration.",
-                    }
-                )
-            )
-            hooks["vf-disabled-tools"] = {
-                "PreToolUse": [
-                    {
-                        "matcher": pattern,
-                        "hooks": [
-                            {"type": "command", "command": deny_cmd, "timeout": 10}
-                        ],
-                    }
-                ]
-            }
-        gate_program = await stage_tool_program(env, self.HARNESS_TARGET, GATE_HOOK)
-        hooks["vf-tool-gate"] = {
-            "PreToolUse": [
-                {
-                    "matcher": "*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": shlex.join(gate_program),
-                            "timeout": 120,
-                        }
-                    ],
-                }
-            ]
+        # Workflows run scripts inside the CLI process. Commands must go
+        # through run_command so only the workspace runs model-supplied code.
+        disabled = {"run_workflow", *(self.config.disabled_tools or ())}
+        if not self.config.web_search:
+            disabled.add("search_web")
+        gate_program = await stage_tool_program(
+            env, self.HARNESS_TARGET, GATE_HOOK, disabled=sorted(disabled)
+        )
+        hook = {"type": "command", "command": shlex.join(gate_program), "timeout": 120}
+        hooks = {
+            "vf-tool-gate": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]},
         }
         await env.harness.write(f"{config_dir}/hooks.json", json.dumps(hooks).encode())
 
@@ -189,10 +156,6 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
 
     def _bin(self) -> str:
         return ANTIGRAVITY_BIN.format(version=self.config.version)
-
-    @staticmethod
-    def state_dir(trace: Trace) -> str:
-        return f"/tmp/vf-antigravity-{trace.id}"
 
 
 def _normalize_gemini_replay(message: Message) -> Message:

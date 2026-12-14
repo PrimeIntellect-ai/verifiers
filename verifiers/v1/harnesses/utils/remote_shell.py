@@ -73,19 +73,16 @@ async def _shell_output(stream: AsyncIterator[bytes]) -> bytearray:
     return data
 
 
-def _shell_result(fields: dict[str, Any]) -> str:
-    # Bound the output before the tool gate truncates the JSON itself. Allow
-    # for escaping in the final payload so the agent still sees the exit code.
-    while len(encoded := json.dumps(fields)) > TOOL_OUTPUT_MAX_BYTES:
-        key = max(("stdout", "stderr", "output"), key=lambda k: len(fields.get(k, "")))
-        text = fields.get(key, "")
-        if len(text) < 64:
-            break
-        # Remove just the excess plus space for the marker for plain ASCII.
-        # Escaped strings may need another pass.
+def _shell_result(output: str, **fields: Any) -> str:
+    """Keep the exit status and valid JSON even when escaping expands the output."""
+    while (
+        len(encoded := json.dumps({"output": output, **fields})) > TOOL_OUTPUT_MAX_BYTES
+    ):
         excess = len(encoded) - TOOL_OUTPUT_MAX_BYTES
-        keep = max(len(text) // 4, (len(text) - excess - 32) // 2)
-        fields[key] = text[:keep] + "\n[... output truncated ...]\n" + text[-keep:]
+        keep = max(len(output) // 4, (len(output) - excess - 32) // 2)
+        if keep < 1:
+            break
+        output = output[:keep] + "\n[... output truncated ...]\n" + output[-keep:]
     return encoded
 
 
@@ -108,8 +105,6 @@ async def run_shell(
     command = _with_cwd(command, cwd)
     data = command.encode()
     if len(data) <= 65536:
-        if backend is None:
-            return await runtime.run([shell, "-c", command], env)
         argv = [shell, "-c", "exec </dev/null\n" + command]
         stdin = b""
     else:
@@ -135,8 +130,9 @@ class _Shell(_Arguments):
     cwd: str | None = Field(
         default=None, validation_alias=AliasChoices("cwd", "workdir", "Cwd")
     )
-    timeout: float = Field(
-        default=300,
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout: float | None = Field(
+        default=None,
         ge=0,
         validation_alias=AliasChoices("timeout", "timeoutSeconds"),
     )
@@ -194,42 +190,35 @@ class _Job:
         return "running" if self.status is None else "completed"
 
 
-_SHELL_TOOLS: dict[str, frozenset[str]] = {
-    "bash": frozenset({"bash"}),
-    "claude_code": frozenset(
-        {"Bash", "TaskOutput", "TaskStop", "TaskList", "KillShell"}
-    ),
-    "kimi_code": frozenset({"Bash", "TaskOutput", "TaskStop", "TaskList", "WaitFor"}),
-    "pi": frozenset({"bash"}),
-    "antigravity": frozenset({"run_command"}),
-    "deepseek": frozenset({"bash", "working_directory"}),
-    "opencode": frozenset({"shell"}),
-    "openclaw": frozenset({"exec", "process"}),
-    "mini_swe_agent": frozenset({"bash"}),
-    "hermes_agent": frozenset({"terminal", "process", "process_manage"}),
-    "stirrup": frozenset({"code_exec"}),
+_TASKS = {
+    "Bash": _Shell,
+    "TaskOutput": _Task,
+    "TaskStop": _Task,
+    "TaskList": _Arguments,
 }
-
+_SHELL_TOOLS: dict[str, dict[str, type[_Arguments]]] = {
+    "bash": {"bash": _Shell},
+    "claude_code": {**_TASKS, "KillShell": _Task},
+    "kimi_code": {**_TASKS, "WaitFor": _Wait},
+    "pi": {"bash": _Shell},
+    "antigravity": {"run_command": _Shell},
+    "deepseek": {"bash": _Shell, "working_directory": _Directory},
+    "opencode": {"shell": _Shell},
+    "openclaw": {"exec": _Shell, "process": _ProcessManage},
+    "mini_swe_agent": {"bash": _Shell},
+    "hermes_agent": {
+        "terminal": _Shell,
+        "process": _ProcessManage,
+        "process_manage": _ProcessManage,
+    },
+    "stirrup": {"code_exec": _Shell},
+}
 _TIMEOUT_MS_HARNESSES = frozenset({"claude_code", "opencode"})
-
-_SHELL_ARGS: dict[str, type[_Arguments]] = {
-    **dict.fromkeys(
-        ("bash", "shell", "terminal", "code_exec", "exec", "run_command"), _Shell
-    ),
-    "working_directory": _Directory,
-    "taskoutput": _Task,
-    "taskstop": _Task,
-    "killshell": _Task,
-    "tasklist": _Arguments,
-    "process": _ProcessManage,
-    "process_manage": _ProcessManage,
-    "waitfor": _Wait,
-}
 
 
 def shell_tool_names(harness: str) -> frozenset[str]:
-    """Tool names that must execute remotely inside the Workspace VM."""
-    return _SHELL_TOOLS[harness]
+    """Tools whose calls must run in the workspace."""
+    return frozenset(_SHELL_TOOLS[harness])
 
 
 # Guard harness-local file/search/patch tools against path escapes outside the
@@ -238,11 +227,15 @@ _PATH_KEYS = (
     "file_path",
     "path",
     "filePath",
+    "Path",  # Antigravity read_file, write_file and edit_file
     "notebook_path",
     "directory",
     "dir",
     "root",
     "cwd",
+    "Cwd",
+    "Workspace",
+    "workspace",
     "target",
 )
 
@@ -250,20 +243,11 @@ _PATH_KEYS = (
 def _path_within_roots(
     raw_path: str, workspace_root: str, extra_roots: tuple[str, ...] = ()
 ) -> bool:
-    if not raw_path:
-        return True
-    norm = posixpath.normpath(
-        raw_path
-        if raw_path.startswith("/")
-        else posixpath.join(workspace_root, raw_path)
+    path = posixpath.normpath(posixpath.join(workspace_root, raw_path))
+    roots = (
+        posixpath.normpath(root) for root in (workspace_root, *extra_roots) if root
     )
-    for raw_root in (workspace_root, *extra_roots):
-        if not raw_root:
-            continue
-        root = posixpath.normpath(raw_root)
-        if norm == root or norm.startswith(root + "/"):
-            return True
-    return False
+    return any(path == root or path.startswith(root + "/") for root in roots)
 
 
 _READ_ONLY_TOOL_NAMES = frozenset(
@@ -291,6 +275,24 @@ _READ_ONLY_TOOL_NAMES = frozenset(
 )
 
 
+_WRITE_KEYS = {
+    "old_str",
+    "new_str",
+    "oldstring",
+    "newstring",
+    "old_string",
+    "new_string",
+    "content",
+    "contents",
+    "text",
+    "edits",
+    "patch",
+    "patchtext",
+    "new_source",
+}
+_PATCH_HEADERS = {"*** Add File", "*** Update File", "*** Delete File", "*** Move to"}
+
+
 async def validate_workspace_tool_paths(
     arguments: object,
     workspace_root: str,
@@ -307,27 +309,9 @@ async def validate_workspace_tool_paths(
             return None
     if not isinstance(arguments, dict):
         return None
-    has_write_key = any(
-        k in arguments
-        for k in (
-            "old_str",
-            "new_str",
-            "oldString",
-            "newString",
-            "old_string",
-            "new_string",
-            "content",
-            "contents",
-            "text",
-            "edits",
-            "patch",
-            "patchText",
-            "new_source",
-        )
-    )
-    is_read_only = (
-        bool(tool_name and tool_name.lower() in _READ_ONLY_TOOL_NAMES)
-        and not has_write_key
+    name = (tool_name or "").lower()
+    is_read_only = name in _READ_ONLY_TOOL_NAMES and _WRITE_KEYS.isdisjoint(
+        str(key).lower() for key in arguments
     )
     roots = allowed_roots if is_read_only else ()
     paths = []
@@ -345,18 +329,13 @@ async def validate_workspace_tool_paths(
         if not isinstance(patch, str) or "*** " not in patch:
             continue
         for line in patch.splitlines():
-            for prefix in (
-                "*** Add File: ",
-                "*** Update File: ",
-                "*** Delete File: ",
-                "*** Move to: ",
-            ):
-                if line.startswith(prefix):
-                    target = line[len(prefix) :].strip()
-                    if target and not _path_within_roots(target, workspace_root):
-                        return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
-                    if target:
-                        paths.append(target)
+            header, _, target = line.strip().partition(":")
+            target = target.strip()
+            if header not in _PATCH_HEADERS or not target:
+                continue
+            if not _path_within_roots(target, workspace_root):
+                return f"access denied: patch path {target!r} is outside workspace {workspace_root!r}"
+            paths.append(target)
     if check_volume and paths:
         try:
             if not await check_volume(
@@ -376,7 +355,7 @@ class WorkspaceShellTools:
     harness: str
     disabled_tools: tuple[str, ...] = ()
     native_tools: frozenset[str] = field(init=False)
-    timeout: float | None = None
+    timeout: float = 300
     _cwd: str | None = field(default=None, init=False)
     _jobs: dict[str, _Job] = field(default_factory=dict)
 
@@ -472,25 +451,22 @@ class WorkspaceShellTools:
         return task_id, job
 
     async def _exec_bash(self, args: _Shell) -> str:
+        mini = self.harness == "mini_swe_agent"
+        timeout = self.timeout
         if args.timeoutMs is not None:
             timeout = args.timeoutMs / 1000
-        elif (
-            self.harness in _TIMEOUT_MS_HARNESSES and "timeout" in args.model_fields_set
-        ):
-            timeout = args.timeout / 1000
-        else:
-            timeout = args.timeout
+        elif args.timeout is not None:
+            timeout = (
+                args.timeout / 1000
+                if self.harness in _TIMEOUT_MS_HARNESSES
+                else args.timeout
+            )
         cwd = args.cwd or self._cwd
-        if args.run_in_background:
+        if args.run_in_background and not mini:
             task_id, job = await self._background(args.command, timeout, cwd=cwd)
             if self.harness == "openclaw":
-                return json.dumps(
-                    {
-                        "sessionId": task_id,
-                        "status": job.state,
-                        "exitCode": job.status,
-                        "output": "",
-                    }
+                return _shell_result(
+                    "", sessionId=task_id, status=job.state, exitCode=job.status
                 )
             return (
                 f"task_id: {task_id}\nstatus: running\noutput_path: {job.log}\n"
@@ -498,56 +474,35 @@ class WorkspaceShellTools:
             )
         try:
             async with asyncio.timeout(timeout or None):
-                result = await run_shell(self.runtime, args.command, {}, cwd=cwd)
-            content = result.stdout + result.stderr
-            if self.harness == "openclaw":
-                return _shell_result(
-                    {
-                        "status": "completed",
-                        "exitCode": result.exit_code,
-                        "output": content,
-                    }
-                )
-            if result.exit_code:
-                return (
-                    f"{content}\n[Command finished with exit code {result.exit_code}]"
-                )
-            return content
-        except TimeoutError:
-            return f"error: command timed out after {timeout:g} seconds"
-
-    async def _exec_mini_swe_bash(self, raw_args: dict[str, Any]) -> str:
-        command = raw_args.get("command")
-        if not isinstance(command, str):
-            raise TypeError("remote environment requires a bash command")
-        timeout = raw_args.get("timeout") or self.timeout or 86400
-        raw_env = raw_args.get("env")
-        env = (
-            {str(k): str(v) for k, v in raw_env.items()}
-            if isinstance(raw_env, dict)
-            else {}
-        )
-        try:
-            async with asyncio.timeout(timeout):
                 result = await run_shell(
                     self.runtime,
-                    "exec 2>&1\n" + command,
-                    env,
-                    shell="sh",
-                    cwd=raw_args.get("cwd") or None,
+                    "exec 2>&1\n" + args.command if mini else args.command,
+                    args.env if mini else {},
+                    shell="sh" if mini else "bash",
+                    cwd=cwd,
                 )
-            output = {
-                "output": result.stdout + result.stderr,
-                "returncode": result.exit_code,
-                "exception_info": "",
-            }
         except TimeoutError:
-            output = {
-                "output": "",
-                "returncode": -1,
-                "exception_info": "Command timed out",
-            }
-        return _shell_result({"_vf_shell_result": True, **output})
+            if mini:
+                return _shell_result(
+                    "",
+                    _vf_shell_result=True,
+                    returncode=-1,
+                    exception_info="Command timed out",
+                )
+            return f"error: command timed out after {timeout:g} seconds"
+        content = result.stdout + result.stderr
+        if mini:
+            return _shell_result(
+                content,
+                _vf_shell_result=True,
+                returncode=result.exit_code,
+                exception_info="",
+            )
+        if self.harness == "openclaw":
+            return _shell_result(content, status="completed", exitCode=result.exit_code)
+        if result.exit_code:
+            return f"{content}\n[Command finished with exit code {result.exit_code}]"
+        return content
 
     async def _exec_process_manage(self, args: _ProcessManage) -> str:
         is_openclaw = self.harness == "openclaw"
@@ -580,12 +535,8 @@ class WorkspaceShellTools:
             del self._jobs[sid]
             return json.dumps({id_key: sid, "status": "removed"})
         if args.action == "wait":
-            wait_s = (
-                (args.timeout / 1000 if args.timeout else None)
-                if is_openclaw
-                else (args.timeout or None)
-            )
-            await self._wait_jobs([job], wait_s)
+            seconds = args.timeout / 1000 if is_openclaw else args.timeout
+            await self._wait_jobs([job], seconds or None)
         elif args.action == "poll" and is_openclaw and args.timeout:
             await self._wait_jobs([job], min(args.timeout, 30000) / 1000)
         output = await self._poll_jobs(
@@ -601,16 +552,9 @@ class WorkspaceShellTools:
             output = "\n".join(lines[start : start + args.limit])
         if is_openclaw:
             return _shell_result(
-                {
-                    "sessionId": sid,
-                    "status": job.state,
-                    "exitCode": job.status,
-                    "output": output,
-                }
+                output, sessionId=sid, status=job.state, exitCode=job.status
             )
-        return _shell_result(
-            {"status": job.state, "exit_code": job.status, "output": output}
-        )
+        return _shell_result(output, status=job.state, exit_code=job.status)
 
     async def _exec_directory(self, args: _Directory) -> str:
         # An absolute cd must still work if a workspace job moved the old cwd.
@@ -628,13 +572,8 @@ class WorkspaceShellTools:
             fnmatch.fnmatchcase(call.name, pattern) for pattern in self.disabled_tools
         ):
             return f"error: tool {call.name!r} is disabled"
-        if self.harness == "mini_swe_agent":
-            if call.name != "bash":
-                raise ValueError("remote environment requires a bash command")
-            return await self._exec_mini_swe_bash(json.loads(call.arguments or "{}"))
-        name = call.name.lower()
-        schema = _SHELL_ARGS.get(name)
-        if schema is None or call.name not in self.native_tools:
+        schema = _SHELL_TOOLS[self.harness].get(call.name)
+        if schema is None:
             return f"error: no remote implementation for tool {call.name!r}"
         args = schema.model_validate_json(call.arguments or "{}")
         if isinstance(args, _Shell):
@@ -647,7 +586,7 @@ class WorkspaceShellTools:
             job = self._jobs.get(args.task_id)
             if job is None:
                 return f"error: task {args.task_id!r} not found"
-            if name != "taskoutput":
+            if call.name != "TaskOutput":
                 await self._kill_job(job)
             elif args.block:
                 await self._wait_jobs([job], args.timeout / 1000)

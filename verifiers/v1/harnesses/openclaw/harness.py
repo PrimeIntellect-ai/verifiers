@@ -8,13 +8,14 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
-from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_node_gate
 from verifiers.v1.runtimes import Runtime
 
-HERE = Path(__file__).resolve().parent
-GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
-GATE_SOURCE = (HERE / "gate.mjs").read_text()
+GATE_MANIFEST = {
+    "id": "execution-gate",
+    "activation": {"onStartup": True},
+    "configSchema": {"type": "object", "additionalProperties": False},
+}
 
 # OpenClaw exceeds the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
@@ -33,62 +34,34 @@ OPENCLAW_COMMAND = [
     "-c",
     r"""
 set -eu
+# Every gateway owns its harness sandbox and loopback port. Give each
+# OpenClaw process tree a separate group so cleanup reaches Node's children.
 exec 3<&0
-gateway_pid=
-acp_pid=
+log="$OPENCLAW_STATE_DIR/gateway.log"
+setsid "$VF_OPENCLAW_BIN" gateway run </dev/null >"$log" 2>&1 &
+gateway=$!
+groups="-$gateway"
 cleanup() {
     trap - EXIT HUP INT TERM
-    [ -z "$acp_pid" ] || kill -TERM -"$acp_pid" 2>/dev/null || true
-    [ -z "$gateway_pid" ] || kill -TERM -"$gateway_pid" 2>/dev/null || true
-    [ -z "$acp_pid$gateway_pid" ] || sleep 1
-    [ -z "$acp_pid" ] || kill -KILL -"$acp_pid" 2>/dev/null || true
-    [ -z "$gateway_pid" ] || kill -KILL -"$gateway_pid" 2>/dev/null || true
-    [ -z "$acp_pid" ] || wait "$acp_pid" 2>/dev/null || true
-    [ -z "$gateway_pid" ] || wait "$gateway_pid" 2>/dev/null || true
+    kill -TERM $groups 2>/dev/null || true
+    sleep 1
+    kill -KILL $groups 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 143' HUP INT TERM
-gateway_attempt=0
-while [ "$gateway_attempt" -lt 5 ]; do
-    rm -f "$AGENT_OPENCLAW_GATE_READY"
-    port=$(node -e 'const net=require("node:net");const server=net.createServer();server.listen(0,"127.0.0.1",()=>{process.stdout.write(String(server.address().port));server.close();});')
-    export OPENCLAW_GATEWAY_PORT="$port"
-    # OpenClaw respawns Node; separate groups let the trap reap both process trees.
-    setsid "$VF_OPENCLAW_BIN" gateway run </dev/null >"$OPENCLAW_STATE_DIR/gateway.log" &
-    gateway_pid=$!
-    attempt=0
-    while ! node -e 'fetch("http://127.0.0.1:"+process.argv[1]+"/readyz").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' "$port" >/dev/null 2>&1; do
-        if ! kill -0 "$gateway_pid" 2>/dev/null; then
-            wait "$gateway_pid" 2>/dev/null || true
-            gateway_pid=
-            break
-        fi
-        attempt=$((attempt + 1))
-        [ "$attempt" -lt 120 ] || { tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2; exit 1; }
-        sleep 1
-    done
-    [ -n "$gateway_pid" ] && break
-    # The probe releases its socket before Gateway binds, so retry early exits
-    # when concurrent host-network rollouts select the same port.
-    gateway_attempt=$((gateway_attempt + 1))
-done
-if [ -z "$gateway_pid" ]; then
-    tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
-    exit 1
-fi
 attempt=0
-while [ ! -f "$AGENT_OPENCLAW_GATE_READY" ]; do
+until curl -fs --noproxy '*' --max-time 2 "http://127.0.0.1:$OPENCLAW_GATEWAY_PORT/readyz" >/dev/null; do
     attempt=$((attempt + 1))
-    if [ "$attempt" -gt 30 ] || ! kill -0 "$gateway_pid" 2>/dev/null; then
-        echo "OpenClaw execution gate did not register" >&2
-        tail -100 "$OPENCLAW_STATE_DIR/gateway.log" >&2
+    if [ "$attempt" -ge 120 ] || ! kill -0 "$gateway" 2>/dev/null; then
+        tail -100 "$log" >&2
         exit 1
     fi
     sleep 1
 done
-setsid "$VF_OPENCLAW_BIN" acp --verbose --session "agent:main:acp-bridge:$OPENCLAW_GATEWAY_TOKEN" --no-prefix-cwd <&3 >&1 &
-acp_pid=$!
-wait "$acp_pid"
+setsid "$VF_OPENCLAW_BIN" acp --verbose --session "agent:main:acp-bridge:$OPENCLAW_GATEWAY_TOKEN" --no-prefix-cwd <&3 &
+acp=$!
+groups="$groups -$acp"
+wait "$acp"
 """,
 ]
 
@@ -126,7 +99,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
         provider, _, model_id = env.ctx.model.partition("/")
-        state_dir = f"/tmp/vf-openclaw/{env.trace.id}"
+        state_dir = env.agent_dir
         config_path = f"{state_dir}/openclaw.json"
         skills_dir = f"{state_dir}/skills"
         provider_config = {
@@ -197,48 +170,23 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
         gate_dir = f"{state_dir}/execution-gate"
-        gate_ready = f"{gate_dir}/ready"
-        native = sorted(shell_tool_names("openclaw"))
-        await asyncio.gather(
-            env.harness.write(f"{gate_dir}/gate-client.mjs", GATE_CLIENT),
-            env.harness.write(
-                f"{gate_dir}/index.mjs",
-                GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
-                .replace("__SECRET__", json.dumps(env.secret))
-                .replace("__NATIVE_TOOLS__", json.dumps(native))
-                .replace("__READY__", json.dumps(gate_ready))
-                .encode(),
-            ),
-            env.harness.write(
-                f"{gate_dir}/package.json",
-                json.dumps(
-                    {
-                        "name": "execution-gate",
-                        "type": "module",
-                        "openclaw": {"extensions": ["./index.mjs"]},
-                    }
-                ).encode(),
-            ),
-            env.harness.write(
-                f"{gate_dir}/openclaw.plugin.json",
-                json.dumps(
-                    {
-                        "id": "execution-gate",
-                        "activation": {"onStartup": True},
-                        "configSchema": {
-                            "type": "object",
-                            "additionalProperties": False,
-                        },
-                    }
-                ).encode(),
-            ),
-        )
         config["plugins"] = {
             "load": {"paths": [gate_dir]},
             "entries": {"execution-gate": {"enabled": True}},
         }
-        await env.harness.write(config_path, json.dumps(config).encode())
-        await self.install_skills(env, skills_dir, mirror=True)
+        await asyncio.gather(
+            stage_node_gate(
+                env,
+                gate_dir,
+                Path(__file__).with_name("gate.mjs"),
+                shell=self.HARNESS_TARGET,
+            ),
+            env.harness.write(
+                f"{gate_dir}/openclaw.plugin.json", json.dumps(GATE_MANIFEST).encode()
+            ),
+            env.harness.write(config_path, json.dumps(config).encode()),
+            self.install_skills(env, skills_dir, mirror=True),
+        )
 
         process_env = {
             **self.config.resolved_env,
@@ -250,13 +198,14 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             "OPENCLAW_SUPPRESS_NOTES": "1",
             "NO_COLOR": "1",
             "VF_OPENCLAW_BIN": OPENCLAW_BIN.format(version=self.config.version),
-            "AGENT_OPENCLAW_GATE_READY": gate_ready,
+            "OPENCLAW_GATEWAY_PORT": "18789",
         }
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.
         return ACPConfig(
             env=process_env,
             command=OPENCLAW_COMMAND,
+            ready_file=f"{gate_dir}/ready",
             prompt=prompt,
             mcp={},
             system_prompt=system_prompt,

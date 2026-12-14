@@ -18,6 +18,9 @@ def main() -> None:
         return
 
     if decision["action"] == "allow":
+        if call["name"] in gate.config.disabled:
+            deny("Disabled by the current configuration.")
+            return
         print(json.dumps({"decision": "allow"}))
         return
     reason = decision["message"]["content"]

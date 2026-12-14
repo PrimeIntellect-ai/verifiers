@@ -15,9 +15,6 @@ PACKAGES_DIR = f"{CLAUDE_ACP_DIR}/packages"
 ACP_VERSION = "0.108.1"
 CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
-CLAUDE_CONFIG_ROOT = "/tmp/vf-claude"
-# Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
-CLAUDE_PERMISSIONS = {"defaultMode": "default"}
 
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
@@ -35,8 +32,9 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
-        config_dir = f"{CLAUDE_CONFIG_ROOT}/{env.trace.id}"
-        permissions = {**CLAUDE_PERMISSIONS, "ask": ["*"]}
+        config_dir = env.agent_dir
+        # Manual mode routes tool approvals to ACP.
+        permissions = {"defaultMode": "default", "ask": ["*"]}
         await env.harness.write(
             f"{config_dir}/settings.json",
             json.dumps({"permissions": permissions}).encode(),
@@ -47,7 +45,12 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "claudeCode": {
                 "options": {
                     "strictMcpConfig": True,
-                    "disallowedTools": self.config.disabled_tools or [],
+                    # Monitor and Workflow can start code outside the Bash gate.
+                    "disallowedTools": [
+                        "Monitor",
+                        "Workflow",
+                        *(self.config.disabled_tools or ()),
+                    ],
                     # Evaluations do not need a model-generated next-user prompt.
                     "promptSuggestions": False,
                     # A supplied title prevents the adapter's background title-model call.

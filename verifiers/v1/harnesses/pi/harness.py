@@ -1,7 +1,6 @@
 """Pi harness using the upstream pi-acp adapter."""
 
 import json
-import shlex
 from pathlib import Path
 from typing import Literal
 
@@ -10,18 +9,16 @@ from verifiers.v1.configs.harness import (
     DialectName,
     HarnessConfig,
     PinnedVersion,
-    skill_destination,
 )
-from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness
+from verifiers.v1.harnesses.utils.pi import install_wrapper, prepare_pi_args
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.types import Message
 
 KEY_VAR = "PI_INTERCEPT_KEY"
 
 PI_DIR = "/var/tmp/vf-pi"
-STATE_ROOT = "/tmp/vf-pi-runs"
 PACKAGES_DIR = f"{PI_DIR}/mcp"
 PI_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi-acp"
@@ -56,18 +53,6 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         return message
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(env.data)
-        agent_dir = f"{STATE_ROOT}/{env.trace.id}"
-        skills_dir = f"{agent_dir}/skills"
-        # Pi puts skill file paths in its system prompt for the model to `read` in B.
-        await self.install_skills(env, skills_dir, mirror=True)
-        reasoning = env.ctx.sampling.reasoning_effort not in (
-            None,
-            "none",
-        ) or env.ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
-        provider, separator, model = env.ctx.model.partition("/")
-        if not separator:
-            provider, model = "openai", env.ctx.model
         api = {
             "chat_completions": "openai-completions",
             "responses": "openai-responses",
@@ -79,83 +64,42 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
             if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
             else env.endpoint
         )
-        model_config = {
-            "id": model,
-            "reasoning": reasoning,
-            "input": ["text", "image"],
-            **(
-                {"compat": {"sessionAffinityFormat": "openai-nosession"}}
-                if self.config.dialect == "responses"
-                else {}
-            ),
-        }
-        if (
+        compat = None
+        if self.config.dialect == "responses":
+            compat = {"sessionAffinityFormat": "openai-nosession"}
+        elif (
             self.config.dialect == "chat_completions"
             and self.config.supports_developer_role is not None
         ):
-            model_config["compat"] = {
-                "supportsDeveloperRole": self.config.supports_developer_role
-            }
+            compat = {"supportsDeveloperRole": self.config.supports_developer_role}
         elif (
             self.config.dialect == "anthropic_messages"
             and "claude" not in env.ctx.model.lower()
         ):
-            model_config["compat"] = {"allowEmptySignature": True}
-        models = {
-            "providers": {
-                provider: {
-                    "baseUrl": base_url,
-                    "api": api,
-                    "apiKey": f"${KEY_VAR}",
-                    "models": [model_config],
-                }
-            }
-        }
-        await env.harness.write(f"{agent_dir}/models.json", json.dumps(models).encode())
-
+            compat = {"allowEmptySignature": True}
+        args, prompt = await prepare_pi_args(
+            self, env, api_key=f"${KEY_VAR}", base_url=base_url, api=api, compat=compat
+        )
         if env.mcp:
             mcp = {"mcpServers": self.config.mcp_servers(env.mcp, exposure="direct")}
-            await env.harness.write(f"{agent_dir}/mcp.json", json.dumps(mcp).encode())
+            await env.harness.write(
+                f"{env.agent_dir}/mcp.json", json.dumps(mcp).encode()
+            )
 
         process_env = {
             **self.config.resolved_env,
             KEY_VAR: env.secret,
-            "PI_CODING_AGENT_DIR": agent_dir,
+            "PI_CODING_AGENT_DIR": env.agent_dir,
             "PI_OFFLINE": "1",
             "PI_TELEMETRY": "0",
         }
-        skill_args = [
-            arg
-            for skill in self.config.skills
-            for arg in ("--skill", skill_destination(skill, skills_dir))
-        ]
-        pi_args = [
-            PI_BIN,
-            "--no-approve",
-            "--provider",
-            provider,
-            "--model",
-            model,
-            *skill_args,
-        ]
         if self.config.disabled_tools:
-            pi_args += ["--exclude-tools", ",".join(self.config.disabled_tools)]
-        if system_prompt:
-            # Pi reads a path argument as the file's contents, and rereads it on
-            # resource reloads, so the file stays for the rollout.
-            path = f"{agent_dir}/system-prompt.md"
-            await env.harness.write(path, system_prompt.encode())
-            pi_args += ["--append-system-prompt", path]
-        gate_path = f"{agent_dir}/gate.mjs"
+            args += ["--exclude-tools", ",".join(self.config.disabled_tools)]
+        gate_path = f"{env.agent_dir}/gate.mjs"
         await env.harness.write(gate_path, GATE_EXTENSION.encode())
-        pi_args += ["--extension", gate_path]
-        pi_wrapper = f"{agent_dir}/pi"
-        await env.harness.write(
-            pi_wrapper,
-            f'#!/bin/sh\nexec node {shlex.join(pi_args)} "$@"\n'.encode(),
+        process_env["PI_ACP_PI_COMMAND"] = await install_wrapper(
+            env, "pi", ["node", PI_BIN, "--no-approve", *args, "--extension", gate_path]
         )
-        await env.harness.run(["chmod", "+x", pi_wrapper], {})
-        process_env["PI_ACP_PI_COMMAND"] = pi_wrapper
         return ACPConfig(
             env=process_env,
             command=ACP_COMMAND,

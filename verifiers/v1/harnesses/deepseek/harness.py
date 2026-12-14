@@ -31,7 +31,7 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
         if self.config.disabled_tools:
             raise ValueError("DeepSeek minimal ACP does not support disabling tools")
 
-        home = f"/tmp/vf-deepseek/{env.trace.id}"
+        home = env.agent_dir
         system_prompt, prompt = self.resolve_prompt(env.data)
         # Keep the upstream minimal tree; replace only its SDK stdio front door.
         # https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/bundle/sdk-minimal

@@ -1,48 +1,19 @@
 # syntax=docker/dockerfile:1
-FROM docker.io/library/python:3.14-bookworm AS base
-COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/bin/node /usr/local/bin/node
-COPY --from=docker.io/library/node:24.22.3-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
+FROM docker.io/library/python:3.14-slim-bookworm AS base
+COPY --from=docker.io/library/node:24.22.3-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/node:24.22.3-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /usr/local/bin/
-# Keep Dockerfile base lean with core ACP/chat runner and split session server packages.
-RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
+# Keep the image compatible with the evaluator's wheel, including offline MCP
+# installs. Each session uploads its own code so images only ship dependencies.
+RUN --mount=type=bind,source=pyproject.toml,target=/vf/pyproject.toml \
+    ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends curl ca-certificates git libfuse2 \
  && rm -rf /var/lib/apt/lists/* \
- && uv pip install --system --no-cache \
-      "agent-client-protocol==1.1.0" \
-      "openai>=2.54.0,<3.0.0" \
-      "mcp==2.3.0" \
-      "httpx>=0.27.0" \
-      "httpx2>=2.12.0" \
-      "tenacity>=8.5.0" \
-      "certifi" \
-      "packaging" \
-      "fusepy==3.0.1" \
-      "aiohttp>=3.14.1" \
-      "pydantic>=2.12.3" \
-      "prime-pydantic-config[toml]>=0.4.3" \
-      "prime-sandboxes>=0.5.25" \
-      "loguru>=0.7.0" \
-      "tomli-w>=1.0.0" \
-      "numpy>=2.1.0" \
-      "anthropic>=1.0.0" \
-      "renderers>=0.2.1.dev17"
-
-# Use the launcher's archive so its digest and the baked source always agree.
-RUN --mount=type=bind,source=verifiers,target=/src/verifiers PYTHONPATH=/src python3 - <<'PY'
-import compileall, io, tarfile
-from pathlib import Path
-from verifiers.v1.interception.launcher import _verifiers_source_archive
-
-digest, data = _verifiers_source_archive()
-dest = Path(f"/var/tmp/vf-src-{digest}")
-with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-    archive.extractall(dest, filter="data")
-compileall.compile_dir(dest, quiet=1)
-(dest / ".ready").touch()
-PY
+ && uv pip install --system --no-cache -r /vf/pyproject.toml \
+      "agent-client-protocol==1.1.0" "fusepy==3.0.1"
 
 FROM base AS antigravity
 ARG VERSION=1.5.23-4790387785728000
@@ -203,10 +174,8 @@ RUN dir="/var/tmp/vf-prime-agent" \
  && echo "$sha  /tmp/pa.tgz" | sha256sum -c - \
  && tar -xzf /tmp/pa.tgz -C "$prefix/bin" \
  && rm -f /tmp/pa.tgz \
- && HOME="$dir/home" PRIME_AGENT_KERNEL_VENV="$prefix/kernel-venv" "$prefix/bin/prime-agent" --prime-agent-bootstrap \
- && set -- && for p in "$prefix/bin/skills/"*/pyproject.toml; do set -- "$@" --editable "${p%/pyproject.toml}"; done \
- && uv pip install --python "$prefix/kernel-venv/bin/python" --no-cache "$@" \
- && test -x "$prefix/kernel-venv/bin/python" \
+ && test -f "$prefix/bin/prime-agent-runtime/src/rlm/mcp.py" \
+ && test -x "$prefix/bin/prime-agent" \
  && chmod -R a+rX "$dir"
 
 FROM base AS rlm

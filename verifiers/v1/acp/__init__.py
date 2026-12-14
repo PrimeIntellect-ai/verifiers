@@ -29,8 +29,6 @@ if TYPE_CHECKING:
     from verifiers.v1.mcp.auth import MCPEndpoint
 
 ACP_SOURCE = Path(__file__).with_name("runner.py").read_bytes()
-ACP_ROOT = "/tmp/vf-acp"
-"""Where a detached runner keeps its socket, log and request files, per rollout."""
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
     "max_turn_requests": "max_turns",
@@ -67,8 +65,6 @@ class ACPConfig:
     prompt: str | Messages | None
     mcp: Mapping[str, "MCPEndpoint"] | None = None
     system_prompt: str | None = None
-    cwd: str | None = None
-    """The session's working directory, such as the worker sandbox's workdir."""
     session_meta: JsonObject | None = None
     client_capabilities: JsonObject | None = None
     required_agent_metadata: str | None = None
@@ -103,6 +99,15 @@ class ACPHarness(Harness[ConfigT]):
         """Prepare the ACP client in the harness sandbox."""
 
     async def session(self, env: ExecutionEnv) -> HarnessSession:
+        # Prepare private state before the client writes any config or credentials.
+        paths = [env.agent_dir, f"{env.agent_dir}/.acp"]
+        if not self.needs_workspace_fs and env.workspace.info.workdir:
+            paths.append(env.workspace.info.workdir)
+        created = await run_control(
+            env.harness, ["mkdir", "-p", "-m", "700", "--", *paths]
+        )
+        if created.exit_code:
+            raise HarnessError(f"cannot create private ACP directory: {created.stderr}")
         return ACPHarnessSession(self, env, await self.prepare_acp(env))
 
     async def restore_session(self, env: ExecutionEnv) -> HarnessSession:
@@ -135,7 +140,7 @@ class ACPHarnessSession(HarnessSession):
         super().__init__(harness, env)
         self.config = config
         self._lock = asyncio.Lock()
-        self._dir = f"{ACP_ROOT}/{env.trace.id}"
+        self._dir = f"{env.agent_dir}/.acp"
         self._socket = f"{self._dir}/socket"
         self._running = False
         self._prompt: dict[str, Any] | None = None
@@ -143,11 +148,6 @@ class ACPHarnessSession(HarnessSession):
     async def _start(self) -> None:
         assert self.config is not None
         runner = f"{self._dir}/runner.py"
-        result = await run_control(
-            self.env.harness, ["mkdir", "-p", "-m", "700", self._dir]
-        )
-        if result.exit_code:
-            raise HarnessError(f"cannot create private ACP directory: {result.stderr}")
         await self.env.harness.write(runner, ACP_SOURCE)
         await start_control(
             self.env.harness,
@@ -270,7 +270,7 @@ class ACPHarnessSession(HarnessSession):
         mcp = self.env.mcp if self.config.mcp is None else self.config.mcp
         config = {
             "command": self.config.command,
-            "cwd": self.config.cwd or getattr(self.env.workspace.info, "workdir", None),
+            "cwd": self.env.workspace.info.workdir,
             "ready_file": self.config.ready_file,
             "user_contents": user_contents,
             "mcp_urls": {name: ep.url for name, ep in mcp.items()},

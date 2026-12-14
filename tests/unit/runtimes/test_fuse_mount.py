@@ -849,7 +849,7 @@ async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -
     await fs.call("release", **handle)
     assert not bridge.receipts
     (worker,) = bridge.workers.values()
-    assert not worker.streams["stdout"].chunks
+    assert not worker.streams  # No HTTP replay queues for the local FUSE reader.
 
     # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
     outside_dir = tmp_path / "outside"
@@ -916,7 +916,9 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> No
         ops.write("/old.txt", b"first", 0, fh)
         ops.fsync("/old.txt", 0, fh)
         ops.rename("/old.txt", "/new.txt")
+        assert ops.getattr("/new.txt")["st_size"] == 5
         ops.write("/old.txt", b"-second", 5, fh)
+        assert ops.getattr("/new.txt")["st_size"] == 12
         ops.release("/new.txt", fh)
         assert not (ws_dir / "old.txt").exists()
         assert (ws_dir / "new.txt").read_bytes() == b"first-second"
@@ -924,6 +926,8 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> No
 
         # 3. A stale cached size must not limit a read or cause whole-file I/O.
         offset = 10 * 1024 * 1024
+        (ws_dir / "alias.txt").hardlink_to(ws_dir / "present.txt")
+        assert ops.getattr("/alias.txt")["st_size"] == 3
         ops.open("/present.txt", fh)
         with (ws_dir / "present.txt").open("r+b") as f:
             f.seek(offset)
@@ -931,6 +935,7 @@ async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> No
         assert ops.read("/present.txt", 3, offset, fh) == b"xyz"
         ops.write("/present.txt", b"Z", offset + 1, fh)
         assert ops.getattr("/present.txt", fh)["st_size"] == offset + 3
+        assert ops.getattr("/alias.txt")["st_size"] == offset + 3
         # One write spanning multiple stdin frames, including arbitrary bytes.
         payload = bytes(range(256)) * 257
         assert ops.write("/present.txt", payload, offset, fh) == len(payload)

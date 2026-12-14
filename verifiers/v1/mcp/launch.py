@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
 import secrets
 import shlex
 import shutil
@@ -59,25 +58,6 @@ _PACKAGE_BUILD_TIMEOUT_SECONDS = 300
 _PACKAGE_BUILDS: dict[
     tuple[Path, asyncio.AbstractEventLoop], asyncio.Task[tuple[str, bytes]]
 ] = {}
-
-# Any HTTP response, including MCP's 406 to a bare GET, proves the server is listening.
-_PROBE = """
-import sys, time, urllib.error, urllib.request
-deadline = time.monotonic() + float(sys.argv[2])
-interval = 0.1
-while True:
-    try:
-        urllib.request.urlopen(sys.argv[1], timeout=2); sys.exit(0)
-    except urllib.error.HTTPError:
-        sys.exit(0)
-    except Exception:
-        pass
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        sys.exit(1)
-    time.sleep(min(interval, remaining))
-    interval = min(interval * 1.5, 0.5)
-"""
 
 _PURE_WHEEL_SUFFIXES = ("-py3-none-any.whl", "-py2.py3-none-any.whl")
 
@@ -332,35 +312,6 @@ async def install_in_runtime(
     return f"{base}/.vf-venv/bin/python"
 
 
-async def log_tail(runtime: Runtime, log: str, limit: int = 2000) -> str:
-    if limit <= 0:
-        return ""
-    with contextlib.suppress(Exception):
-        # Tail in place so a large remote log never crosses into host memory in full.
-        result = await runtime.run(["tail", "-c", str(limit), log], {})
-        if result.exit_code == 0:
-            return result.stdout
-    return ""
-
-
-async def _read_back_port(runtime: Runtime, path: str, deadline: float) -> int:
-    """Poll the server's port file until the server writes it."""
-    loop = asyncio.get_running_loop()
-    interval = 0.2
-    while True:
-        with contextlib.suppress(Exception):
-            data = (await runtime.read(path)).decode().strip()
-            if data.isdigit():
-                return int(data)
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise ToolsetError(
-                f"server did not report its port at {path} in its runtime"
-            )
-        await asyncio.sleep(min(interval, remaining))
-        interval = min(interval * 1.5, 1.0)
-
-
 def state_route_path(server: ServerBase) -> str:
     """Where a server on a VM of its own reads its state channel, as a route config."""
     return f"/tmp/vf-state-route-{server.server_name}.json"
@@ -380,8 +331,9 @@ async def serve_in_runtime(
 ) -> int:
     """Start a server and return its bound port.
 
-    Exposed servers use the runtime's forwarded port when one is configured. Otherwise,
-    the OS chooses a port and reports it through a file. With a state channel, the server
+    Exposed servers use the runtime's forwarded port when configured. Otherwise the
+    OS chooses one. In either case the server reports its listening port on a
+    dedicated pipe after setup. With a state channel, the server
     fetches the current rollout task from the adjacent `/task` endpoint. With
     `state_file`, the server reads the channel from that file in its runtime, which a
     restore from a memory snapshot rewrites.
@@ -403,15 +355,10 @@ async def serve_in_runtime(
         # Keep provider temp files in the runtime workdir so cleanup removes them.
         assert runtime.info.id is not None
         env["TMPDIR"] = runtime.info.id
-    if listen_all or (exposed and runtime.published_port is not None):
-        env["MCP_HOST"] = "0.0.0.0"
     fixed = runtime.published_port if exposed else None
-    port_file = None
-    if fixed is not None:
-        env["MCP_PORT"] = str(fixed)
-    else:
-        port_file = runtime.temp_path(f"tool-port-{uuid.uuid4().hex}", env=env)
-        env["MCP_PORT_FILE"] = port_file
+    env["MCP_HOST"] = "0.0.0.0" if listen_all or fixed else "127.0.0.1"
+    env["MCP_PORT"] = str(fixed or 0)
+    env["MCP_READY_FD"] = "3"
     python = await install_in_runtime(
         type(server), runtime, label=f"server {server.server_name!r}"
     )
@@ -426,11 +373,8 @@ async def serve_in_runtime(
             "-c",
             f'export PATH="{path}"; exec {shlex.join(command)}',
         ]
-    log = f"vf_tool_{server.server_name}.log"
-    if runtime.user is not None:
-        # The agent user may not be able to write the workdir.
-        log = f"/tmp/vf_tool_{server.server_name}-{uuid.uuid4().hex[:8]}.log"
-    loop = asyncio.get_running_loop()
+    # The harness workdir may be a FUSE mount or a shared task volume.
+    log = runtime.temp_path(f"vf-tool-{uuid.uuid4().hex}.log", env=env)
     # Servers without a toolset config, such as custom `ServerBase` subclasses, keep the default.
     timeouts = (
         server.config.timeout
@@ -438,11 +382,18 @@ async def serve_in_runtime(
         else ToolsetTimeoutConfig()
     )
     timeout = timeouts.startup
-    deadline = loop.time() + (math.inf if timeout is None else timeout)
     # A rollout's tool server can run in a service or sandbox owned by its caller.
     # Keep a process handle so closing this server never stops its borrowed runtime.
+    # Reserve stdout for readiness even if the server prints during import.
     process = await runtime.exec(
-        ["sh", "-c", 'log=$1; shift; exec "$@" > "$log" 2>&1', "mcp", log, *command],
+        [
+            "sh",
+            "-c",
+            'log=$1; shift; exec "$@" 3>&1 >"$log" 2>&1',
+            "mcp",
+            log,
+            *command,
+        ],
         env,
     )
 
@@ -458,29 +409,24 @@ async def serve_in_runtime(
                     await process.wait()
 
     stack.push_async_callback(stop_server)
-    if fixed is not None:
-        port = fixed
-    else:
-        try:
-            port = await _read_back_port(runtime, port_file, deadline)
-        except ToolsetError as e:
-            raise ToolsetError(f"{e}: {await log_tail(runtime, log)}") from e
-    probe = await runtime.run(
-        [
-            python,
-            "-c",
-            _PROBE,
-            f"http://127.0.0.1:{port}/mcp",
-            str(max(deadline - loop.time(), 1)),
-        ],
-        {},
-    )
-    if probe.exit_code != 0:
-        raise ToolsetError(
-            f"tool server {server.server_name!r} not serving in runtime after "
-            f"{timeout}s (raise its timeout.startup): {await log_tail(runtime, log)}"
-        )
-    return port
+    try:
+        async with asyncio.timeout(timeout):
+            data = bytearray()
+            async for chunk in process.stdout:
+                data.extend(chunk)
+                if b"\n" in data or len(data) >= 6:
+                    break
+        if len(data) <= 6 and data.endswith(b"\n") and data[:-1].isdigit():
+            port = int(data)
+            if 0 < port <= 65535 and fixed in (None, port):
+                return port
+        reason = "did not report a valid listening port"
+    except TimeoutError:
+        reason = f"not serving after {timeout}s (raise its timeout.startup)"
+    detail = ""
+    with contextlib.suppress(Exception):
+        detail = (await runtime.run(["tail", "-c", "2000", log], {})).stdout
+    raise ToolsetError(f"tool server {server.server_name!r} {reason}: {detail}")
 
 
 @dataclass(frozen=True)

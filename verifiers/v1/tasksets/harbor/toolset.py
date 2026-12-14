@@ -158,7 +158,6 @@ def _harbor_client(spec: dict) -> Client:
                     "TOOL_SERVICE_MCP_SECRET",
                     "MCP_HOST",
                     "MCP_PORT",
-                    "MCP_PORT_FILE",
                 }
             }
             transport = stdio_client(

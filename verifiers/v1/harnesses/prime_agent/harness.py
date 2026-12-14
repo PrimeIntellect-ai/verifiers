@@ -3,18 +3,17 @@
 import hashlib
 import io
 import json
-import shlex
 import tarfile
 from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
-from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
+from verifiers.v1.configs.harness import DialectName, HarnessConfig
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
 from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.pi import install_wrapper, prepare_pi_args
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import download
@@ -53,12 +52,11 @@ _KERNEL_EXTRA_PACKAGES = (
     "tyro",
     "pillow",
 )
-STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
 KEY_VAR = "PRIME_AGENT_INTERCEPT_KEY"
 ENV_AGENT_DIR = "PRIME_AGENT_CODING_AGENT_DIR"
 
-_SPLIT_KERNEL_SHIM = r"""
+_KERNEL = r"""
 import rlm, rlm.mcp as _mcp, rlm.repl as _repl
 
 _mcp.list_tools = lambda server: rlm.host_request("mcp.tools", {"server": server})
@@ -184,7 +182,20 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             python_version=WORKER_PYTHON_VERSION,
             requirements=prepare_requirements,
         )
-        connection.register("prime_agent", [*python, "-c", _SPLIT_KERNEL_SHIM], {})
+        connection.register("prime_agent", [*python, "-c", _KERNEL], {})
+        # The pinned CLI also issues one-line import checks (-P -s -c).
+        # Check the interpreter and installed packages the kernel will use.
+        connection.register(
+            "prime_probe",
+            [
+                "sh",
+                "-ec",
+                'IFS= read -r code; exec "$@" -c "$code" >/dev/null 2>&1',
+                "sh",
+                *python,
+            ],
+            {},
+        )
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
@@ -193,85 +204,29 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 "surface is ipython"
             )
 
-        root = self._root(env.trace)
-        agent_dir = f"{root}/agent"
-        skills_dir = f"{agent_dir}/skills"
-        created = await env.harness.run(
-            [
-                "mkdir",
-                "-p",
-                "-m",
-                "700",
-                root,
-                agent_dir,
-                f"{root}/tmp",
-            ],
-            {},
+        options, prompt = await prepare_pi_args(
+            self,
+            env,
+            api_key=KEY_VAR,
+            base_url=env.base_url,
+            api=self.config.api,
+            provider_override="prime-inference"
+            if env.ctx.model.startswith(("internal/", "dev/"))
+            else None,
         )
-        if created.exit_code != 0:
-            raise RuntimeError(
-                f"prime-agent state directory failed: {created.stderr.strip()[-500:]}"
-            )
-        # Prime Agent puts skill file paths in its system prompt for the kernel to read.
-        await self.install_skills(env, skills_dir, mirror=True)
-        reasoning = env.ctx.sampling.reasoning_effort not in (
-            None,
-            "none",
-        ) or env.ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
-        provider, separator, model = env.ctx.model.partition("/")
-        if not separator:
-            provider, model = "openai", env.ctx.model
-        elif provider in ("internal", "dev"):
-            provider, model = "prime-inference", env.ctx.model
-        models = {
-            "providers": {
-                provider: {
-                    # The native provider owns its API path, including any version prefix.
-                    "baseUrl": env.base_url,
-                    "apiKey": KEY_VAR,
-                    **({"api": self.config.api} if self.config.api else {}),
-                    "models": [
-                        {
-                            "id": model,
-                            "reasoning": reasoning,
-                            "input": ["text", "image"],
-                        }
-                    ],
-                }
-            }
-        }
-        models_path = f"{agent_dir}/models.json"
-        await env.harness.write(models_path, json.dumps(models).encode())
-        secured = await env.harness.run(["chmod", "600", models_path], {})
-        if secured.exit_code != 0:
-            raise RuntimeError(
-                f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
-            )
-
-        system_prompt, prompt = self.resolve_prompt(env.data)
+        bindir = f"{PRIME_AGENT_DIR}/{self.config.commit}/bin"
         args = [
-            self._bin(),
+            f"{bindir}/prime-agent",
             "--mode",
             "acp",
-            "--no-session",  # The ACP connection owns the session's lifetime.
-            "--provider",
-            provider,
-            "--model",
-            model,
+            "--no-session",
             "--daemon-socket",
-            f"{root}/daemon.sock",
+            f"{env.agent_dir}/daemon.sock",
             "--offline",
+            *options,
         ]
         if self.config.autonomous:
             args.append("--autonomous")
-        for skill in self.config.skills:
-            args += ["--skill", skill_destination(skill, skills_dir)]
-        if system_prompt:
-            # prime-agent reads a path argument as the file's contents when it
-            # builds a session, so the file stays for the rollout.
-            path = f"{agent_dir}/system-prompt.md"
-            await env.harness.write(path, system_prompt.encode())
-            args += ["--append-system-prompt", path]
         if env.mcp:
             # ACP servers need discovery guidance; importing the SDK shadows the REPL helper.
             args += [
@@ -285,71 +240,29 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 ),
             ]
 
-        process_env = {
-            **self.config.resolved_env,
-            KEY_VAR: env.secret,
-            ENV_AGENT_DIR: f"{root}/agent",
-            "TMPDIR": f"{root}/tmp",
-            "PRIME_AGENT_TELEMETRY": "0",
-        }
-        cwd = env.workspace.info.workdir
-        # The supervisor launches its interpreter with the session cwd.
-        # Keep only the directory in A; all task content lives in B.
-        created = await env.harness.run(["mkdir", "-p", cwd], {})
-        if created.exit_code:
-            raise RuntimeError("could not prepare Prime Agent supervisor cwd")
         command = await worker_command(
             env,
             "prime_agent",
             protocol="prime",
+            # The supervisor only needs the CLI's bundled MCP client.
+            module_dir=f"{bindir}/prime-agent-runtime/src",
             mcp_configs=self.config.mcp_servers(
                 env.mcp, type="http", credentialSource="acp"
             ),
-            python=f"{self._kernel_venv()}/bin/python",
         )
-        # The pinned supervisor uses this interpreter for trusted import
-        # probes and starts every user cell with `-m rlm.repl`.
-        # Only probes use A's installed Python; the persistent kernel is B.
-        wrapper = f"{root}/kernel-python"
-        source = (
-            "#!/bin/sh\nset -eu\n"
-            'prev=""\n'
-            'for arg in "$@"; do\n'
-            '  if [ "$prev" = "-m" ] && [ "$arg" = "rlm.repl" ]; then\n'
-            f"    exec {shlex.join(command)}\n"
-            "  fi\n"
-            '  prev="$arg"\n'
-            "done\n"
-            f'exec {shlex.quote(self._kernel_venv() + "/bin/python")} "$@"\n'
-        )
-        await env.harness.write(wrapper, source.encode())
-        result = await env.harness.run(["chmod", "700", wrapper], {})
-        if result.exit_code:
-            raise RuntimeError("could not install Prime Agent execution bridge")
-        process_env["PRIME_AGENT_KERNEL_PYTHON"] = wrapper
+        process_env = {
+            **self.config.resolved_env,
+            KEY_VAR: env.secret,
+            ENV_AGENT_DIR: env.agent_dir,
+            "TMPDIR": env.agent_dir,
+            "PRIME_AGENT_TELEMETRY": "0",
+            "PRIME_AGENT_KERNEL_PYTHON": await install_wrapper(
+                env, "kernel-python", command
+            ),
+        }
         return ACPConfig(
             env=process_env,
-            cwd=cwd,
-            # Expand the sandbox's PATH while keeping every agent argument literal.
-            command=[
-                "/bin/sh",
-                "-eu",
-                "-c",
-                'export PATH="$HOME/.local/bin:$PATH"; exec "$@"',
-                "prime-agent",
-                *args,
-            ],
+            command=args,
             prompt=prompt,
             mcp={},
         )
-
-    def _bin(self) -> str:
-        return f"{PRIME_AGENT_DIR}/{self.config.commit}/bin/prime-agent"
-
-    def _kernel_venv(self) -> str:
-        return f"{PRIME_AGENT_DIR}/{self.config.commit}/kernel-venv"
-
-    @staticmethod
-    def _root(trace: Trace) -> str:
-        digest = hashlib.sha256(trace.id.encode()).hexdigest()[:16]
-        return f"{STATE_ROOT}/{digest}"

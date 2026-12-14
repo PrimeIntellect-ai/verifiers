@@ -5,6 +5,7 @@ import sys
 import uuid
 from abc import abstractmethod
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal, TypeVar
 
 from pydantic import PositiveInt
@@ -83,13 +84,32 @@ async def stage_tool_program(
     )
 
 
+async def stage_node_gate(
+    env: ExecutionEnv, root: str, plugin: Path, *, shell: str | None = None
+) -> None:
+    """Install a native plugin and its private connection settings in the harness."""
+    settings = {
+        "url": env.gate_url,
+        "secret": env.secret,
+        "native": sorted(shell_tool_names(shell)) if shell else [],
+        # OpenClaw loads a private copy of the plugin in a different directory.
+        "readyFile": f"{root}/ready",
+    }
+    client = Path(__file__).with_name("gate_client.mjs")
+    await asyncio.gather(
+        env.harness.write(f"{root}/index{plugin.suffix}", plugin.read_bytes()),
+        env.harness.write(f"{root}/{client.name}", client.read_bytes()),
+        env.harness.write(f"{root}/gate.json", json.dumps(settings).encode()),
+    )
+
+
 async def worker_command(
     env: ExecutionEnv,
     worker: str,
     *,
     protocol: Literal["raw", "rlm", "prime", "codex"],
     mcp_configs: dict[str, dict] | None = None,
-    python: str | None = None,
+    module_dir: str | None = None,
 ) -> list[str]:
     """Connect the agent's stdio to a registered worker in the workspace."""
     return await _stage_program(
@@ -101,8 +121,8 @@ async def worker_command(
             "worker": worker,
             "protocol": protocol,
             "mcp_configs": mcp_configs or {},
+            "module_dir": module_dir,
         },
-        python=python,
     )
 
 

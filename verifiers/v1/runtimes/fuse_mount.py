@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -106,8 +106,6 @@ def _to_fuse_stat(values: list[int]) -> dict[str, int]:
 # Workspace POSIX filesystem worker
 # ---------------------------------------------------------------------------
 
-_FS_WORKER_NAME = "vf_workspace_fs"
-_FS_WORKER_PID = "vf-workspace-fs-0"
 _FS_WORKER_SCRIPT = r"""
 import base64, errno, itertools, json, os, posixpath, stat, sys, time
 
@@ -310,7 +308,8 @@ class WorkspaceFSClient:
         self._slots = asyncio.Semaphore(_FS_CONCURRENCY)
         self._sending = asyncio.Lock()
         self._batch: dict[bytes, bytes] = {}
-        self._stream_seq: int = 0
+        self._worker_id = uuid.uuid4().hex
+        self._ready = False
         self._next_fh = itertools.count(1)
         self._releases: set[int] = set()
 
@@ -332,7 +331,7 @@ class WorkspaceFSClient:
                 return
             if self._opening is None:
                 self.bridge.register(
-                    _FS_WORKER_NAME,
+                    self._worker_id,
                     [
                         self.python,
                         "-I",
@@ -346,18 +345,20 @@ class WorkspaceFSClient:
                     ],
                     {},
                 )
-                self._opening = self.bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME)
+                self._opening = self.bridge.open_worker(
+                    self._worker_id, self._worker_id
+                )
             await asyncio.shield(self._opening)
-            if not self._stream_seq:
-                stream = self.bridge.iter_stream(_FS_WORKER_PID, "stdout", replay=False)
-                async with contextlib.aclosing(stream):
-                    seq, ready = await anext(stream, (0, b""))
-                if ready != b"1":
+            # This reader lives in the same VM as the session. Read directly,
+            # without the replay window used by remote HTTP clients.
+            stream = self.bridge.workers[self._worker_id].process.stdout
+            if not self._ready:
+                if await anext(stream, b"") != b"1":
                     raise OSError(
                         errno.EIO, "workspace filesystem worker failed to start"
                     )
-                self._stream_seq = seq
-            self._reader_task = asyncio.create_task(self._pump_worker_stdout())
+                self._ready = True
+            self._reader_task = asyncio.create_task(self._pump_worker_stdout(stream))
 
     def _deliver(self, frame: bytearray, *, oversized: bool = False) -> None:
         # The prefix is the 32-byte request UUID and a space. Leave the JSON
@@ -382,14 +383,11 @@ class WorkspaceFSClient:
             if future is not None and not future.done():
                 future.set_result(_fs_error(errno.EIO, reason))
 
-    async def _pump_worker_stdout(self) -> None:
+    async def _pump_worker_stdout(self, stream: AsyncIterator[bytes]) -> None:
         frame: bytearray | None = bytearray()
         reason = "workspace fs worker stream closed"
         try:
-            async for seq, chunk in self.bridge.iter_stream(
-                _FS_WORKER_PID, "stdout", after_seq=self._stream_seq, replay=False
-            ):
-                self._stream_seq = seq
+            async for chunk in stream:
                 # Scan each chunk once. Discard an oversized frame up to its
                 # newline so it cannot consume the harness heap or break later I/O.
                 for index, part in enumerate(chunk.split(b"\n")):
@@ -415,7 +413,7 @@ class WorkspaceFSClient:
         if releasing:
             close = json.dumps({"op": "release", "handles": releasing}).encode()
             payload = b"- " + close + b"\n" + payload
-        await self.bridge.write_worker(_FS_WORKER_PID, payload, req_id)
+        await self.bridge.write_worker(self._worker_id, payload, req_id)
         self._releases.difference_update(releasing)
 
     async def _call_worker(
@@ -646,20 +644,6 @@ def _make_fuse_ops(
             self._dir_cache.clear()
             self._peers.clear()
 
-        def _invalidate(self, rel_path: str, *, subtree: bool = False) -> None:
-            with self._cache_lock:
-                self._cache_epoch += 1
-                rel = rel_path.lstrip("/")
-                parent = posixpath.dirname(rel) if rel else ""
-                for key in (rel, parent):
-                    self._stat_cache.pop(key, None)
-                    self._dir_cache.pop(key, None)
-                if subtree and rel:
-                    prefix = f"{rel}/"
-                    for cache in (self._stat_cache, self._dir_cache):
-                        for k in [k for k in cache if k.startswith(prefix)]:
-                            cache.pop(k, None)
-
         def _rpc(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
             # Retrying an open descriptor can bypass path lookups after a
             # workspace command signals recovery.
@@ -679,8 +663,6 @@ def _make_fuse_ops(
                 code = (
                     exc.errno if isinstance(exc, OSError) and exc.errno else errno.EIO
                 )
-                if code == errno.ENOENT and op == "open":
-                    self._invalidate(path)
                 raise FuseOSError(code) from exc
             finally:
                 with self._cache_lock:
@@ -700,6 +682,16 @@ def _make_fuse_ops(
                         self._consecutive_failures = 0
                         if probe:
                             self._circuit_open_until = 0.0
+                        # A descriptor may outlive a rename or have multiple hard
+                        # links. A mutation invalidates more than its supplied path.
+                        if op == "open":
+                            if code or kwargs["flags"] & (os.O_CREAT | os.O_TRUNC):
+                                self._clear_cache()
+                        elif op not in _RETRYABLE_READS and op not in (
+                            "fsync",
+                            "release",
+                        ):
+                            self._clear_cache()
 
         def _cached_stat(self, path: str) -> dict[str, int]:
             self._check_invalidation()
@@ -783,8 +775,6 @@ def _make_fuse_ops(
 
         def open(self, path: str, fi: Any) -> int:
             fi.fh = self._rpc("open", path, flags=fi.flags, mode=0o666)["fh"]
-            if fi.flags & (os.O_TRUNC | os.O_CREAT):
-                self._invalidate(path)
             return 0
 
         def create(self, path: str, mode: int, fi: Any) -> int:
@@ -792,7 +782,6 @@ def _make_fuse_ops(
             fi.fh = self._rpc("open", path, flags=fi.flags | os.O_CREAT, mode=mode)[
                 "fh"
             ]
-            self._invalidate(path)
             return 0
 
         def read(self, path: str, size: int, offset: int, fi: Any) -> bytes:
@@ -801,7 +790,6 @@ def _make_fuse_ops(
 
         def write(self, path: str, data: bytes, offset: int, fi: Any) -> int:
             res = self._rpc("write", fh=fi.fh, offset=offset, data=_b64e(data))
-            self._invalidate(path)
             return res["written"]
 
         def release(self, path: str, fi: Any) -> int:
@@ -813,12 +801,10 @@ def _make_fuse_ops(
                 self._rpc("truncate", path, size=length)
             else:
                 self._rpc("ftruncate", fh=fi.fh, size=length)
-            self._invalidate(path)
             return 0
 
         def chmod(self, path: str, mode: int) -> int:
             self._rpc("chmod", path, mode=mode)
-            self._invalidate(path)
             return 0
 
         def fsync(self, path: str, datasync: int, fi: Any) -> int:
@@ -827,28 +813,22 @@ def _make_fuse_ops(
 
         def chown(self, path: str, uid: int, gid: int) -> int:
             self._rpc("chown", path, uid=uid, gid=gid)
-            self._invalidate(path)
             return 0
 
         def mkdir(self, path: str, mode: int) -> int:
             self._rpc("mkdir", path, mode=mode)
-            self._invalidate(path)
             return 0
 
         def unlink(self, path: str) -> int:
             self._rpc("unlink", path)
-            self._invalidate(path)
             return 0
 
         def rmdir(self, path: str) -> int:
             self._rpc("rmdir", path)
-            self._invalidate(path, subtree=True)
             return 0
 
         def rename(self, old: str, new: str) -> int:
             self._rpc("rename", old, dst=new.lstrip("/"))
-            self._invalidate(old, subtree=True)
-            self._invalidate(new, subtree=True)
             return 0
 
         def _confine_symlink_target(self, link_path: str, raw_target: str) -> str:
@@ -871,12 +851,10 @@ def _make_fuse_ops(
         def symlink(self, target: str, source: str) -> int:
             self._confine_symlink_target(target, source)
             self._rpc("symlink", target, target=source)
-            self._invalidate(target)
             return 0
 
         def utimens(self, path: str, times: Any = None) -> int:
             self._rpc("utimens", path, times=times)
-            self._invalidate(path)
             return 0
 
         def getxattr(self, path: str, name: str, position: int = 0) -> bytes:

@@ -7,7 +7,7 @@ on:
     paths:
       - images/harness/Dockerfile
       - .github/workflows/harness-image.yml
-      - verifiers/**
+      - pyproject.toml
 
 permissions:
   contents: read

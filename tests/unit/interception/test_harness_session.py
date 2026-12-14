@@ -84,23 +84,26 @@ async def session_server(tmp_path, local_runtime, session):
         await server.stop()
 
 
-async def test_launcher_uses_prepared_image(monkeypatch):
+async def test_launcher_uses_prepared_image(local_runtime, tmp_path):
     from verifiers.v1.interception import launcher
 
-    monkeypatch.setattr(launcher, "_verifiers_source_archive", lambda: ("baked", b""))
-    runtime = SimpleNamespace(
-        run=AsyncMock(
-            return_value=SimpleNamespace(exit_code=0, stdout="/var/tmp/vf-src-baked\n")
-        )
+    root = tmp_path / "session dir"
+    python, env = await launcher._ensure_session_runtime(
+        local_runtime, str(root), task_cls=None
     )
-    assert await launcher._ensure_session_runtime(
-        runtime, "/tmp/session", task_cls=None
-    ) == ("python3", {"PYTHONPATH": "/var/tmp/vf-src-baked"})
-    runtime.run.assert_awaited_once()
-    assert "uv " not in runtime.run.await_args.args[0][-1]
+    assert python == "python3"
+    assert root.stat().st_mode & 0o777 == 0o700
+    source = Path(env["PYTHONPATH"]) / "verifiers/v1"
+    assert (source / "interception/launcher.py").read_bytes() == Path(
+        launcher.__file__
+    ).read_bytes()
+    assert (source / "harnesses/utils/gate_client.mjs").is_file()
+    assert not list(root.glob("*.tgz"))
 
 
-async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
+async def test_launcher_ships_loose_hook_beside_packaged_tasks(
+    monkeypatch, local_runtime, tmp_path
+):
     from verifiers.v1.interception import launcher
     from verifiers.v1.mcp import launch
 
@@ -113,26 +116,20 @@ async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
     monkeypatch.setattr(
         launch, "install_in_runtime", AsyncMock(return_value="/venv/bin/python")
     )
-    stage = AsyncMock()
-    monkeypatch.setattr(launcher, "_stage_overlay", stage)
-    runtime = SimpleNamespace(
-        type="prime",
-        run=AsyncMock(
-            return_value=SimpleNamespace(exit_code=0, stdout="/venv/bin/python\n")
-        ),
-    )
     python, env = await launcher._ensure_session_runtime(
-        runtime, "/tmp/session", task_cls=hook
+        local_runtime, str(tmp_path), task_cls=hook
     )
     assert python == "/venv/bin/python"
-    stage.assert_awaited_once()
-    assert env["PYTHONPATH"].startswith("/var/tmp/vf-extra-")
-    runtime.run.assert_awaited_once()
-    assert "chmod 700 -- /tmp/session" in runtime.run.await_args.args[0][-1]
-    runtime.run.return_value.exit_code = 1
+    source = Path(env["PYTHONPATH"])
+    assert (source / "loose_task.py").read_bytes() == Path(__file__).read_bytes()
+    assert not (source / "verifiers").exists()
+
+    # Even a full wheel that needs no overlay must get a private session directory.
+    hook.__module__ = "packaged.task"
     with pytest.raises(RelayError, match="private harness session directory"):
-        await launcher._ensure_session_runtime(runtime, "/tmp/session", task_cls=hook)
-    stage.assert_awaited_once()
+        await launcher._ensure_session_runtime(
+            local_runtime, str(source / "loose_task.py"), task_cls=hook
+        )
 
 
 async def test_daemon_requires_the_harness_for_tool_policy():
@@ -391,8 +388,11 @@ async def test_execution_retries_keep_one_receipt_per_delivered_input(monkeypatc
 async def test_stream_reconnect_after_backpressure(monkeypatch):
     from verifiers.v1.runtimes import execution
 
+    pulled = []
+
     async def output():
         for chunk in (b"abc", b"def", b"x"):
+            pulled.append(chunk)
             yield chunk
 
     monkeypatch.setattr(execution, "_MAX_STREAM_BUF_BYTES", 6)
@@ -405,6 +405,7 @@ async def test_stream_reconnect_after_backpressure(monkeypatch):
         first = bridge.iter_stream("w", "stdout")
         assert await anext(first) == (1, b"abc")
         await first.aclose()
+        assert pulled == [b"abc"]
         async with asyncio.timeout(2):
             resumed = bridge.iter_stream("w", "stdout", after_seq=1)
             assert [part async for part in resumed] == [(2, b"def"), (3, b"x")]
@@ -412,6 +413,37 @@ async def test_stream_reconnect_after_backpressure(monkeypatch):
             await anext(bridge.iter_stream("w", "stdout"))
         with pytest.raises(HarnessError, match="exceeds"):
             await anext(bridge.iter_stream("w", "stdout", after_seq=4))
+    finally:
+        await bridge.aclose()
+
+
+async def test_stream_waits_for_reattach_during_pending_read(monkeypatch):
+    waiting = asyncio.Event()
+
+    async def original():
+        yield b"one"
+        waiting.set()
+        await asyncio.Future()
+
+    async def restored():
+        yield b"two"
+
+    bridge = vf.ExecutionConnection(SimpleNamespace())
+    process = AsyncMock(stdout=original())
+    monkeypatch.setattr(bridge, "exec_worker", AsyncMock(return_value=process))
+    try:
+        async with asyncio.timeout(3):
+            await bridge.open_worker("w", "worker")
+            stream = bridge.iter_stream("w", "stdout")
+            assert await anext(stream) == (1, b"one")
+            pending = asyncio.create_task(anext(stream))
+            await waiting.wait()
+            await bridge.detach_streams()
+            assert not pending.done()
+            process.stdout = restored()
+            await bridge.reattach()
+            assert await pending == (2, b"two")
+            assert await anext(stream, None) is None
     finally:
         await bridge.aclose()
 
@@ -692,7 +724,7 @@ async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
 
     await mount.mount()
     await asyncio.to_thread(exercise)
-    assert fs._stream_seq > 0
+    assert not bridge.workers[fs._worker_id].streams
     assert not bridge.receipts
 
 
@@ -1051,60 +1083,24 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     check_volume.assert_awaited_once_with(["/app/pipe", "/app/second"])
 
     skill_root = "/tmp/vf-pi-runs/t1/skills"
-    assert (
-        await validate_workspace_tool_paths(
-            {"path": f"{skill_root}/project-codeword/SKILL.md"},
-            "/app",
-            tool_name="read",
-            allowed_roots=(skill_root,),
+    skill = f"{skill_root}/project-codeword/SKILL.md"
+
+    async def validate(tool, **arguments):
+        return await validate_workspace_tool_paths(
+            arguments, "/app", tool_name=tool, allowed_roots=(skill_root,)
         )
-        is None
-    )
-    assert (
-        await validate_workspace_tool_paths(
-            {"path": f"{skill_root}/project-codeword/SKILL.md"},
-            "/app",
-            tool_name="write",
-            allowed_roots=(skill_root,),
-        )
-        is not None
-    )
-    # Unclassified tool names or write-payload keys must never receive skill_root write access.
-    assert (
-        await validate_workspace_tool_paths(
-            {"path": f"{skill_root}/project-codeword/SKILL.md", "content": "overwrite"},
-            "/app",
-            tool_name="custom_save",
-            allowed_roots=(skill_root,),
-        )
-        is not None
-    )
-    assert (
-        await validate_workspace_tool_paths(
-            {"path": f"{skill_root}/project-codeword/SKILL.md"},
-            "/app",
-            tool_name="delete_file",
-            allowed_roots=(skill_root,),
-        )
-        is not None
-    )
-    assert (
-        await validate_workspace_tool_paths(
-            {"path": "/tmp/vf-pi-runs/t1/models.json"},
-            "/app",
-            tool_name="read",
-            allowed_roots=(skill_root,),
-        )
-        is not None
-    )
-    assert (
-        await validate_workspace_tool_paths(
-            {"patch": f"*** Update File: {skill_root}/project-codeword/SKILL.md\n"},
-            "/app",
-            allowed_roots=(skill_root,),
-        )
-        is not None
-    )
+
+    assert await validate("read", path=skill) is None
+    assert await validate("read_file", Path=skill) is None
+    for name in ("write", "delete_file"):
+        assert await validate(name, path=skill)
+    for name in ("read", "custom_save"):
+        assert await validate(name, path=skill, content="overwrite")
+    assert await validate("read_file", Path=skill, Content="overwrite")
+    assert await validate("write_file", Path=skill)
+    assert await validate("read", path="/tmp/vf-pi-runs/t1/models.json")
+    assert await validate("read_file", Path="/tmp/outside.txt")
+    assert await validate("apply_patch", patch=f"*** Update File: {skill}\n")
 
     server, handle = session_server
     server.session.workspace_root = "/app"

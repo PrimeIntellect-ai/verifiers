@@ -151,6 +151,11 @@ class ExecutionEnv:
         return self.bridge.runtime
 
     @property
+    def agent_dir(self) -> str:
+        """Private state for this rollout, including any mirrored skill paths."""
+        return self.harness.temp_path(f"vf-agent-{self.trace.id}")
+
+    @property
     def endpoint(self) -> str:
         return f"{self.base_url}/v1"
 

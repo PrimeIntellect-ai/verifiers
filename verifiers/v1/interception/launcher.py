@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import io
 import json
 import shlex
+import sys
 import tarfile
-import uuid
 from dataclasses import asdict
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,60 +33,33 @@ RELEASE_ATTEMPTS = 5
 """Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
 
 
-def _pack_tar_gz(files: dict[str, bytes]) -> tuple[str, bytes]:
-    buf = io.BytesIO()
-    hasher = hashlib.sha256()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
-        for rel, data in sorted(files.items()):
-            hasher.update(rel.encode())
-            hasher.update(data)
-            info = tarfile.TarInfo(rel)
-            info.size = len(data)
-            info.mode = 0o644
-            tf.addfile(info, io.BytesIO(data))
-    return hasher.hexdigest()[:16], buf.getvalue()
-
-
-@cache
-def _verifiers_source_archive() -> tuple[str, bytes]:
-    """Pack the local `verifiers/` Python package (~550 KB tar.gz) once per process."""
-    import verifiers
-
-    pkg_root = Path(verifiers.__file__).resolve().parent
-    files = {
-        path.relative_to(pkg_root.parent).as_posix(): path.read_bytes()
-        for path in pkg_root.rglob("*")
-        if path.is_file()
-        and "__pycache__" not in path.parts
-        and path.suffix not in {".pyc", ".pyo"}
-    }
-    return _pack_tar_gz(files)
-
-
-def _extra_module_archive(classes: tuple[type, ...]) -> tuple[str, bytes] | None:
-    """Pack loose non-`verifiers` Python modules (e.g. test fixtures or standalone
-    scripts without their own `pyproject.toml`) into a small overlay tarball."""
-    import sys
-
-    files: dict[str, bytes] = {}
-    for cls in classes:
-        mod_name = cls.__module__
-        if mod_name in {"builtins", "verifiers"} or mod_name.startswith("verifiers."):
-            continue
-        mod_file = getattr(sys.modules.get(mod_name), "__file__", None)
-        if not mod_file or not (p := Path(mod_file).resolve()).is_file():
-            continue
-        top_file = getattr(sys.modules.get(mod_name.split(".")[0]), "__file__", None)
-        if top_file and Path(top_file).name == "__init__.py":
-            pkg_dir = Path(top_file).resolve().parent
-            files.update(
-                (item.relative_to(pkg_dir.parent).as_posix(), item.read_bytes())
-                for item in pkg_dir.rglob("*.py")
-                if "__pycache__" not in item.parts
-            )
-        else:
-            files[f"{mod_name.replace('.', '/')}.py"] = p.read_bytes()
-    return _pack_tar_gz(files) if files else None
+@lru_cache(maxsize=8)
+def _session_sources(modules: tuple[str, ...]) -> bytes:
+    """Ship local verifiers (including native plugins) and loose Python hooks together."""
+    files: dict[str, Path] = {}
+    for name in modules:
+        root = getattr(sys.modules.get(name.partition(".")[0]), "__file__", None)
+        if root and Path(root).name == "__init__.py":
+            package = Path(root).resolve().parent
+            for path in package.rglob("*" if name == "verifiers" else "*.py"):
+                if (
+                    path.is_file()
+                    and "__pycache__" not in path.parts
+                    and path.suffix not in {".pyc", ".pyo"}
+                ):
+                    files[path.relative_to(package.parent).as_posix()] = path
+        elif source := getattr(sys.modules.get(name), "__file__", None):
+            if Path(source).is_file():
+                files[f"{name.replace('.', '/')}.py"] = Path(source)
+    if not files:
+        return b""
+    data = io.BytesIO()
+    with tarfile.open(
+        fileobj=data, mode="w:gz", compresslevel=1, dereference=True
+    ) as tar:
+        for rel, path in files.items():
+            tar.add(path, arcname=rel, recursive=False)
+    return data.getvalue()
 
 
 async def _ensure_session_runtime(
@@ -117,58 +89,41 @@ async def _ensure_session_runtime(
             if "." in task_cls.__module__:
                 task_cls = None
 
-    overlays = {}
+    modules = {
+        cls.__module__
+        for cls in (task_cls, harness_cls)
+        if cls is not None and not cls.__module__.startswith("verifiers.")
+    }
     if task_python is None:
-        digest, archive = _verifiers_source_archive()
-        overlays[f"/var/tmp/vf-src-{digest}"] = archive
-    classes = tuple(cls for cls in (task_cls, harness_cls) if cls is not None)
-    if extra := _extra_module_archive(classes):
-        digest, archive = extra
-        overlays[f"/var/tmp/vf-extra-{digest}"] = archive
-
-    markers = "".join(f"test -f {path}/.ready && echo {path}; " for path in overlays)
-    directory = shlex.quote(session_dir)
-    probe = await runtime.run(
+        modules.add("verifiers")
+    archive = await asyncio.to_thread(_session_sources, tuple(sorted(modules)))
+    # Each fresh harness hosts one daemon. A restored VM resumes that daemon,
+    # so no remote cache, digest probes or second installation are needed.
+    if archive:
+        await runtime.write(f"{session_dir}/src.tgz", archive)
+    result = await runtime.run(
         [
             "sh",
-            "-c",
-            (
-                f"mkdir -p -m 700 -- {directory} && chmod 700 -- {directory} || exit 1; "
-                f"{markers}:"
-            ),
+            "-ec",
+            """
+            install -d -m 700 -- "$1"
+            if [ -f "$1/src.tgz" ]; then
+                mkdir -p "$1/src"
+                tar -xzf "$1/src.tgz" -C "$1/src"
+                rm "$1/src.tgz"
+            fi
+            """,
+            "vf-session",
+            session_dir,
         ],
         {},
     )
-    if probe.exit_code:
-        raise RelayError("failed to prepare private harness session directory")
-    ready = set(probe.stdout.splitlines())
-    for path, archive in overlays.items():
-        if path not in ready:
-            await _stage_overlay(runtime, path, archive)
-    env = {"PYTHONPATH": ":".join(overlays)} if overlays else {}
-    return task_python or "python3", env
-
-
-async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> None:
-    marker = f"{target_dir}/.ready"
-    archive_path = f"/tmp/vf-ovl-{uuid.uuid4().hex[:12]}.tar.gz"
-    await runtime.write(archive_path, archive)
-    extract = await runtime.run(
-        [
-            "sh",
-            "-c",
-            (
-                f"set -e; mkdir -p {shlex.quote(target_dir)}; "
-                f"tar -xzf {shlex.quote(archive_path)} -C {shlex.quote(target_dir)}; "
-                f"rm -f {shlex.quote(archive_path)}; touch {shlex.quote(marker)}"
-            ),
-        ],
-        {},
-    )
-    if extract.exit_code != 0:
+    if result.exit_code:
         raise RelayError(
-            f"failed to stage overlay {target_dir}: {clip(extract.stderr or extract.stdout)}"
+            f"failed to prepare private harness session directory: {clip(result.stderr or result.stdout)}"
         )
+    env = {"PYTHONPATH": f"{session_dir}/src"} if archive else {}
+    return task_python or "python3", env
 
 
 def _symbol_ref(cls: type) -> str:
@@ -227,12 +182,11 @@ class HarnessSessionHandle:
         """Launch the daemon in the prepared image and return its loopback URL."""
         workspace = bridge.runtime
         needs_task_pkg = _task_needs_packaging(session)
-        harness_is_custom = not type(harness).__module__.startswith("verifiers.")
         python, extra_env = await _ensure_session_runtime(
             self.runtime,
             self.dir,
             task_cls=type(task) if needs_task_pkg else None,
-            harness_cls=type(harness) if harness_is_custom else None,
+            harness_cls=type(harness),
         )
 
         boot: dict[str, Any] = {

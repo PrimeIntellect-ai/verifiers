@@ -314,8 +314,14 @@ class Bridge:
             await asyncio.to_thread(sys.stderr.buffer.write, data)
 
     async def run(self, worker: str) -> int:
-        await self.rpc("open", worker=worker)
+        probe = self.protocol == "prime" and sys.argv[2:5] == ["-P", "-s", "-c"]
+        await self.rpc("open", worker="prime_probe" if probe else worker)
         try:
+            if probe:
+                # The supervisor closes stdin for probes. Run its one-line import
+                # check in the same workspace interpreter as the real kernel.
+                await self.write(sys.argv[5].encode() + b"\n")
+                return (await self.rpc("wait"))["exit_code"]
             async with asyncio.TaskGroup() as tasks:
                 outputs = [
                     tasks.create_task(self.stdout()),
@@ -332,7 +338,11 @@ class Bridge:
                 await asyncio.wait_for(self.rpc("kill"), 5)
 
 
-async def main(secret: str, worker: str, **config) -> int:
+async def main(
+    secret: str, worker: str, module_dir: str | None = None, **config
+) -> int:
+    if module_dir:
+        sys.path.insert(0, module_dir)
     async with httpx.AsyncClient(
         headers={"Authorization": f"Bearer {secret}"},
         timeout=httpx.Timeout(3600, connect=10),

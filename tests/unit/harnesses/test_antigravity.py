@@ -54,56 +54,33 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     assert acp_gemini.env["AGY_LLM_GATEWAY_MODELS"] == "google/gemini-3.8-flash"
 
 
-async def test_antigravity_web_search_default_on_and_toggle() -> None:
-    runtime = RecordingRuntime()
-    env = make_exec_env(runtime, model="google/gemini-3.8-flash")
-
-    default_harness = AntigravityHarness(AntigravityHarnessConfig())
-    await default_harness.prepare_acp(env)
-    state_dir = default_harness.state_dir(env.trace)
-    hooks = json.loads(runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode())
-    assert "vf-disabled-tools" not in hooks
-
-    disabled_harness = AntigravityHarness(AntigravityHarnessConfig(web_search=False))
-    await disabled_harness.prepare_acp(env)
-    hooks_disabled = json.loads(
-        runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode()
-    )
-    assert (
-        hooks_disabled["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
-        == "^(search_web)$"
-    )
-
-
-async def test_antigravity_disabled_tools_and_tool_gate_hooks() -> None:
-    harness = AntigravityHarness(
-        AntigravityHarnessConfig(disabled_tools=["run_command"])
-    )
+@pytest.mark.parametrize(
+    "options,disabled",
+    [
+        ({}, ["run_workflow"]),
+        ({"web_search": False}, ["run_workflow", "search_web"]),
+        ({"disabled_tools": ["run_command"]}, ["run_command", "run_workflow"]),
+        (
+            {"disabled_tools": ["run_command"], "web_search": False},
+            ["run_command", "run_workflow", "search_web"],
+        ),
+    ],
+)
+async def test_antigravity_tool_gate(options, disabled) -> None:
+    harness = AntigravityHarness(AntigravityHarnessConfig(**options))
     runtime = RecordingRuntime()
     env = make_exec_env(runtime, model="google/gemini-3.8-flash")
     await harness.prepare_acp(env)
-
-    state_dir = harness.state_dir(env.trace)
-    hooks = json.loads(runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode())
-    assert hooks["vf-disabled-tools"]["PreToolUse"][0]["matcher"] == "^(run_command)$"
-    assert hooks["vf-tool-gate"]["PreToolUse"][0]["matcher"] == "*"
-    command = hooks["vf-tool-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+    root = env.agent_dir
+    hooks = json.loads(runtime.files[f"{root}/gemini/config/hooks.json"])
+    (hook,) = hooks["vf-tool-gate"]["PreToolUse"]
+    assert hook["matcher"] == "*"
+    command = hook["hooks"][0]["command"]
     config = json.loads(runtime.files[shlex.split(command)[-1]])
     assert config["gate_url"] == env.gate_url and config["api_key"] == env.secret
     assert config["native_tools"] == ["run_command"]
+    assert config["disabled"] == disabled
     assert env.secret not in command
-
-    both_harness = AntigravityHarness(
-        AntigravityHarnessConfig(disabled_tools=["run_command"], web_search=False)
-    )
-    await both_harness.prepare_acp(env)
-    hooks_both = json.loads(
-        runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode()
-    )
-    assert (
-        hooks_both["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
-        == "^(run_command|search_web)$"
-    )
 
 
 def test_antigravity_acp_turn_result_surfaces_model_and_transport_errors() -> None:

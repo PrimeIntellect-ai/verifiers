@@ -64,7 +64,7 @@ Path("worker.pid").write_text(str(os.getpid()))
 server = MCPServer("workspace")
 @server.tool()
 def copy_input() -> str:
-    assert not {"VF_HARNESS_ONLY", "TOOL_SERVICE_MCP_SECRET", "VF_STATE_SECRET"} & os.environ.keys()
+    assert not {"VF_HARNESS_ONLY", "TOOL_SERVICE_MCP_SECRET", "VF_STATE_SECRET", "MCP_READY_FD"} & os.environ.keys()
     text = Path("input.txt").read_text()
     Path("output.txt").write_text(text)
     return text
