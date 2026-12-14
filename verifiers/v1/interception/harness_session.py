@@ -13,7 +13,6 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator
 from pathlib import Path
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING, Any
@@ -32,17 +31,16 @@ from verifiers.v1.interception.server import (
     SERVER_HEADER,
     _begin_harness_request,
     _error_response,
-    _mcp_headers,
-    _rewrite_response,
-    _serve_completion,
+    _forward_headers,
     _stream_mcp_response,
     _while_connected,
     register_session_routes,
 )
+from verifiers.v1.judge import JudgeRequest, JudgeResult, _judge_gateway_proxy
 from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Response
-from verifiers.v1.utils.aio import run_concurrently, run_shielded
+from verifiers.v1.utils.aio import run_concurrently
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -88,7 +86,7 @@ class GatewayClient:
     Implements Prime Tunnel resilience:
     - Retries connection errors and tunnel-edge 404/502/503/504 responses (missing
       `x-vf-interception`) for up to five minutes.
-    - Supports live reconfiguration (`configure`) when the host replaces a lost tunnel
+    - Supports live reconfiguration when the host replaces a lost tunnel
       or restores from a memory snapshot, aborting in-flight requests so they retry with
       the same `Idempotency-Key` against the new gateway URL.
     """
@@ -104,12 +102,11 @@ class GatewayClient:
         self._reconfigured = asyncio.Event()
         self._inflight: set[asyncio.Task[Any]] = set()
 
-    async def configure(
+    def reconnect(
         self,
         *,
         gateway_url: str | None = None,
         gateway_token: str | None = None,
-        abort_inflight: bool = False,
     ) -> None:
         if gateway_url:
             self.gateway_url = gateway_url.rstrip("/")
@@ -117,9 +114,8 @@ class GatewayClient:
             self.gateway_token = gateway_token
         self._reconfigured.set()
         self._reconfigured = asyncio.Event()
-        if abort_inflight:
-            for task in list(self._inflight):
-                task.cancel()
+        for task in self._inflight:
+            task.cancel()
 
     async def close(self) -> None:
         for task in list(self._inflight):
@@ -132,7 +128,6 @@ class GatewayClient:
         payload: dict[str, Any],
         *,
         idempotency_key: str | None = None,
-        timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """POST JSON to the Host Gateway with edge-error retry and NDJSON keepalives."""
         caller = asyncio.current_task()
@@ -142,9 +137,7 @@ class GatewayClient:
         while True:
             reconfig = self._reconfigured
             cancels_before = caller.cancelling()
-            task = asyncio.create_task(
-                self._post(path, payload, idempotency_key, timeout)
-            )
+            task = asyncio.create_task(self._post(path, payload, idempotency_key))
             self._inflight.add(task)
             try:
                 status, data = await task
@@ -198,7 +191,6 @@ class GatewayClient:
         path: str,
         payload: dict[str, Any],
         idempotency_key: str | None,
-        timeout: float | None,
     ) -> tuple[int, dict[str, Any] | None]:
         """Return None for the body only on a retryable tunnel-edge response."""
         headers = {"Authorization": f"Bearer {self.gateway_token}"}
@@ -209,7 +201,6 @@ class GatewayClient:
             self.gateway_url + path,
             json=payload,
             headers=headers,
-            timeout=timeout,
         ) as resp:
             if (
                 resp.headers.get(SERVER_HEADER) != "1"
@@ -225,6 +216,18 @@ class GatewayClient:
                 )
             raw = await resp.aread()
             return resp.status_code, json.loads(raw) if raw else {}
+
+    async def judge(self, call: JudgeRequest) -> JudgeResult:
+        status, data = await self.post_json(
+            "/gateway/judge",
+            call.model_dump(mode="json"),
+            idempotency_key=uuid.uuid4().hex,
+        )
+        if status >= 400:
+            raise RuntimeError(
+                data.get("error") or f"gateway judge failed (HTTP {status})"
+            )
+        return JudgeResult.model_validate(data)
 
     async def workspace_auth(self) -> dict[str, Any]:
         """Refresh only the workspace capability through the current gateway."""
@@ -244,20 +247,9 @@ class GatewayClient:
         self, request: web.Request, _session: RolloutSession, _dialect: Dialect
     ) -> web.Response:
         """Forward the resolved model path and replace all local SDK credentials."""
-        headers = {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower()
-            not in {
-                "host",
-                "content-length",
-                "authorization",
-                "x-api-key",
-                "x-goog-api-key",
-                "transfer-encoding",
-                "content-encoding",
-            }
-        }
+        headers = _forward_headers(request)
+        headers.pop("x-api-key", None)
+        headers.pop("x-goog-api-key", None)
         headers["Authorization"] = f"Bearer {self.gateway_token}"
         response = await self._client.request(
             request.method,
@@ -313,14 +305,8 @@ class HarnessSessionServer:
         self._checkpoint_lock = asyncio.Lock()
         self._judge_token: Any = None
         self._tool_upstreams = upstreams
-        self._tools_flowing = asyncio.Event()
-        self._tools_flowing.set()
-        self._open_tool_calls = 0
-        self._tools_drained = asyncio.Event()
-        self._tools_drained.set()
         self._tools_reconfigured = asyncio.Event()
         self._tool_client: httpx.AsyncClient | None = None
-        self._tool_client_uses: dict[httpx.AsyncClient, int] = {}
 
     async def start(self, port: int = SESSION_PORT) -> None:
         app = web.Application(client_max_size=MAX_REQUEST_BODY)
@@ -334,32 +320,7 @@ class HarnessSessionServer:
         app.router.add_route("*", "/tool-vm/{name}", self.handle_tool_vm)
         app.router.add_route("*", "/tool-vm/{name}/{tail:.*}", self.handle_tool_vm)
 
-        with contextlib.suppress(ImportError):
-            from verifiers.v1.judge import _judge_gateway_proxy
-
-            async def _proxy_judge(
-                judge_cfg: Any, kwargs: dict[str, Any], name: str
-            ) -> dict[str, Any]:
-                payload: dict[str, Any] = {
-                    "judge_config": judge_cfg.model_dump(mode="json"),
-                    "name": name,
-                }
-                if kwargs.get("kind") == "decision":
-                    payload["kind"] = "decision"
-                    payload["body"] = kwargs["body"]
-                else:
-                    payload["kwargs"] = kwargs
-                status, data = await self.gateway.post_json("/gateway/judge", payload)
-                if status >= 400:
-                    raise RuntimeError(
-                        str(
-                            data.get("error") or f"gateway judge failed (HTTP {status})"
-                        )
-                    )
-                return data
-
-            self._judge_token = _judge_gateway_proxy.set(_proxy_judge)
-
+        self._judge_token = _judge_gateway_proxy.set(self.gateway.judge)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, "127.0.0.1", port).start()
@@ -369,8 +330,6 @@ class HarnessSessionServer:
         path.unlink(missing_ok=True)
         ctrl = web.Application(client_max_size=MAX_REQUEST_BODY)
         ctrl.router.add_post("/configure", self.control_configure)
-        ctrl.router.add_post("/hold_tools", self.control_hold_tools)
-        ctrl.router.add_post("/release_tools", self.control_release_tools)
         ctrl.router.add_post("/prepare_users", self.control_prepare_users)
         ctrl.router.add_post("/quiesce", self.control_quiesce)
         ctrl.router.add_post("/resume", self.control_resume)
@@ -412,8 +371,6 @@ class HarnessSessionServer:
     async def stop(self) -> None:
         await self._release_workspace()
         if self._judge_token is not None:
-            from verifiers.v1.judge import _judge_gateway_proxy
-
             with contextlib.suppress(ValueError):
                 _judge_gateway_proxy.reset(self._judge_token)
             self._judge_token = None
@@ -424,11 +381,8 @@ class HarnessSessionServer:
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
-        await asyncio.gather(
-            *(c.aclose() for c in self._tool_client_uses), return_exceptions=True
-        )
-        self._tool_client_uses.clear()
-        self._tool_client = None
+        if self._tool_client is not None:
+            await self._tool_client.aclose()
         await self.gateway.close()
 
     async def handle_model(
@@ -444,13 +398,12 @@ class HarnessSessionServer:
     async def _model_turn(
         self, request: web.Request, session: RolloutSession, dialect: Dialect
     ) -> web.StreamResponse:
-        start = await _begin_harness_request(
+        prepared = await _begin_harness_request(
             request, session, dialect, report_stop=self._report_stop
         )
-        if isinstance(start, web.StreamResponse):
-            return start
-        exchange, prepared = start
-        attempt = exchange.attempt
+        if isinstance(prepared, web.StreamResponse):
+            return prepared
+        exchange = prepared.exchange
 
         # Piggyback prior outcomes on the next turn to save a gateway round trip.
         prev_outcomes, self._pending_outcomes = self._pending_outcomes, []
@@ -466,18 +419,19 @@ class HarnessSessionServer:
         if exchange.acp is not None:
             gw_payload["acp"] = exchange.acp.model_dump(mode="json")
 
+        status = 502
         try:
             status, gw_resp = await self.gateway.post_json(
                 "/gateway/turn", gw_payload, idempotency_key=uuid.uuid4().hex
             )
         except Exception as error:  # noqa: BLE001
-            prepared.turn.abandon()
-            self._pending_outcomes = prev_outcomes + self._pending_outcomes
-            return _error_response(dialect, str(error), status=502)
-
+            gw_resp = {"error": str(error)}
+        finally:
+            if status >= 400:
+                # An interrupted request must not lose earlier committed hook results.
+                prepared.turn.abandon()
+                self._pending_outcomes[:0] = prev_outcomes
         if status >= 400:
-            prepared.turn.abandon()
-            self._pending_outcomes = prev_outcomes + self._pending_outcomes
             return _error_response(
                 dialect,
                 str(gw_resp.get("error") or f"gateway HTTP {status}"),
@@ -494,69 +448,42 @@ class HarnessSessionServer:
             else None
         )
         metrics_before = dict(session.trace.metrics)
-        (
-            call_response,
-            events,
-            response_rewrites,
-            resp_stopped,
-        ) = await _rewrite_response(session, dialect, call_response, events)
+        outcome: dict[str, Any] = {}
 
-        with session.committing():
-            resp_stopped = await prepared.commit(
-                request,
-                call_response,
-                response_rewrites,
-                resp_stopped,
-                call,
-            )
+        def record(response, response_rewrites, stopped):
             new_metrics = {
                 k: v
                 for k, v in session.trace.metrics.items()
                 if v is not None and metrics_before.get(k) != v
             }
-            outcome: dict[str, Any] = {
-                "node": host_node,
-                "outcome_id": uuid.uuid4().hex,
-            }
             if response_rewrites:
                 outcome["response_rewrites"] = [
                     r.model_dump(mode="json") for r in response_rewrites
                 ]
-                outcome["rewritten_message"] = call_response.message.model_dump(
-                    mode="json"
-                )
+                outcome["rewritten_message"] = response.message.model_dump(mode="json")
             if rewrites := self._take_request_rewrites():
                 assert call.node is not None
                 outcome["request_rewrites"] = rewrites
                 outcome["path"] = graph.path_node_ids(session.trace, call.node)
             if new_metrics:
                 outcome["metrics"] = new_metrics
-            if resp_stopped is not None:
-                stop_name, stop_info = resp_stopped
-                outcome["stop"] = {"condition": stop_name, "info": stop_info}
-            if len(outcome) > 2:
+            if stopped is not None:
+                outcome["stop"] = {"condition": stopped[0], "info": stopped[1]}
+            if outcome:
+                outcome.update(node=host_node, outcome_id=uuid.uuid4().hex)
                 self._pending_outcomes.append(outcome)
-            if resp_stopped is None:
-                reply = attempt.remember(
-                    _serve_completion(
-                        dialect, call_response, exchange.streaming, events
-                    )
-                )
 
-        # Do not hold the commit open across a gateway wait. A snapshot holds the
-        # gateway while waiting for local commits and collects the same outcome.
-        if resp_stopped is not None:
+        reply = await prepared.commit(
+            call_response, events, call=call, on_commit=record
+        )
+        # The checkpoint can collect this outcome while its gateway POST is pending.
+        if "stop" in outcome:
             status, _ = await self.gateway.post_json(
                 f"/gateway/turn/{host_node}/outcome", outcome
             )
             if status < 400 and outcome in self._pending_outcomes:
                 self._pending_outcomes.remove(outcome)
-            await session.flowing.wait()
-            return _error_response(
-                dialect, f"rollout stopped: {resp_stopped[0]}", status=400
-            )
-
-        return await attempt.deliver(reply)
+        return await exchange.attempt.deliver(reply)
 
     def _take_request_rewrites(self) -> list[dict]:
         # Prepared users, tool gates and model hooks commit at different times.
@@ -576,79 +503,52 @@ class HarnessSessionServer:
         """Proxy MCP traffic to a tool server VM on the private LAN, holding new
         requests and draining `tools/call` RPCs across memory snapshots."""
         name = request.match_info["name"]
-        tail = request.match_info.get("tail", "")
-        path = f"/{tail}" if tail else ""
-        query = (
-            f"?{request.rel_url.raw_query_string}"
-            if request.rel_url.raw_query_string
-            else ""
-        )
+        if name not in self._tool_upstreams:
+            return web.json_response({"error": "unknown tool VM"}, status=404)
+        # Keep the encoded path and query intact across the loopback proxy.
+        _, slash, tail = request.rel_url.raw_path.split("/", 2)[2].partition("/")
+        path = slash + tail
+        if query := request.rel_url.raw_query_string:
+            path += f"?{query}"
         try:
             body = await request.read()
         except ConnectionError:
             return web.json_response({"error": "incomplete request"}, status=400)
-        return await _while_connected(
-            request, self._forward_tool_vm(request, name, f"{path}{query}", body)
-        )
-
-    @contextlib.asynccontextmanager
-    async def _tool_request(self, is_call: bool) -> AsyncIterator[httpx.AsyncClient]:
-        """Keep the selected pool alive through the last byte of a stream."""
-        if self._tool_client is None:
-            self._tool_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(None, connect=10.0),
-                limits=httpx.Limits(max_connections=None, max_keepalive_connections=16),
-                trust_env=False,
-            )
-            self._tool_client_uses[self._tool_client] = 0
-        client = self._tool_client
-        self._tool_client_uses[client] += 1
-        if is_call:
-            self._open_tool_calls += 1
-            self._tools_drained.clear()
-        try:
-            yield client
-        finally:
-            if is_call:
-                self._open_tool_calls -= 1
-                if not self._open_tool_calls:
-                    self._tools_drained.set()
-            self._tool_client_uses[client] -= 1
-            if client is not self._tool_client and not self._tool_client_uses[client]:
-                del self._tool_client_uses[client]
-                await run_shielded(client.aclose())
-
-    async def _rotate_tool_client(self) -> None:
-        client, self._tool_client = self._tool_client, None
-        if client is not None and not self._tool_client_uses[client]:
-            del self._tool_client_uses[client]
-            await client.aclose()
+        is_call = _is_mcp_tool_call(request.method, body)
+        forward = self._forward_tool_vm(request, name, path, body, is_call)
+        # A disconnected subscriber can be cancelled. A tool already sent
+        # to another VM can still be changing state after its caller leaves.
+        return await forward if is_call else await _while_connected(request, forward)
 
     async def _forward_tool_vm(
-        self, request: web.Request, name: str, suffix: str, body: bytes
+        self, request: web.Request, name: str, suffix: str, body: bytes, is_call: bool
     ) -> web.StreamResponse:
-        headers = _mcp_headers(request)
-        is_call = _is_mcp_tool_call(request.method, body)
+        if self._tool_client is None:
+            # Never reuse an idle socket across a VM restore. Active SSE streams
+            # keep their own LAN connections until the caller closes them.
+            self._tool_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(None, connect=10.0),
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=0),
+                trust_env=False,
+            )
+        headers = _forward_headers(request)
         delay = 0.25
         deadline: float | None = None
-        stale_retried = False
         while True:
-            while not self._tools_flowing.is_set():
-                await self._tools_flowing.wait()
+            await self.session.flowing.wait()
+            if request.transport is None or request.transport.is_closing():
+                raise asyncio.CancelledError
             reconfig = self._tools_reconfigured
-            if name not in self._tool_upstreams:
-                await reconfig.wait()
-                continue
-            # Use only this request's headers, never cookies stored for another VM.
+            # Forward only this request's headers, never cookies from another VM.
             req = httpx.Request(
                 request.method,
                 self._tool_upstreams[name] + suffix,
                 headers=headers,
                 content=body,
             )
-            async with self._tool_request(is_call) as client:
+            with self.session.committing() if is_call else contextlib.nullcontext():
                 try:
-                    response = await client.send(req, stream=True)
+                    response = await self._tool_client.send(req, stream=True)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                     now = time.monotonic()
                     if deadline is None:
@@ -659,21 +559,7 @@ class HarnessSessionServer:
                             status=502,
                         )
                 except httpx.TransportError as error:
-                    # Once sent, a tools/call could have side effects. Never replay it.
-                    if (
-                        not is_call
-                        and not stale_retried
-                        and isinstance(
-                            error,
-                            (
-                                httpx.RemoteProtocolError,
-                                httpx.ReadError,
-                                httpx.WriteError,
-                            ),
-                        )
-                    ):
-                        stale_retried = True
-                        continue
+                    # Only a failed connection can safely be retried (no request sent).
                     return web.json_response(
                         {"error": f"tool VM {name!r} error: {error}"},
                         status=504
@@ -681,7 +567,7 @@ class HarnessSessionServer:
                         else 502,
                     )
                 else:
-                    return await _stream_mcp_response(request, response)
+                    return await _stream_mcp_response(request, response, drain=is_call)
             await _wait_for_event(reconfig, delay)
             delay = min(delay * 2, GATEWAY_BACKOFF_CAP)
 
@@ -689,40 +575,10 @@ class HarnessSessionServer:
 
     async def control_configure(self, request: web.Request) -> web.Response:
         body = await request.json()
-        if (
-            body.get("gateway_url")
-            or body.get("gateway_token")
-            or body.get("abort_inflight")
-        ):
-            await self.gateway.configure(
-                gateway_url=body.get("gateway_url"),
-                gateway_token=body.get("gateway_token"),
-                abort_inflight=bool(body.get("abort_inflight")),
-            )
-        if upstreams := body.get("upstreams"):
-            self._tool_upstreams.update(
-                {name: url.rstrip("/") for name, url in upstreams.items()}
-            )
-            await self._rotate_tool_client()
-            self._tools_reconfigured.set()
-            self._tools_reconfigured = asyncio.Event()
-        if (ws_auth := body.get("workspace_auth")) and self.workspace is not None:
-            self.workspace.restore_auth(ws_auth)
+        if url := body.get("gateway_url"):
+            self.gateway.reconnect(gateway_url=url)
         if (roots := body.get("allowed_tool_roots")) is not None:
             self.session.allowed_tool_roots = tuple(str(r) for r in roots)
-        return web.json_response({"ok": True})
-
-    async def control_hold_tools(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        self._tools_flowing.clear()
-        drained = await _wait_for_event(
-            self._tools_drained, float(body.get("timeout", 0))
-        )
-        return web.json_response({"drained": drained})
-
-    async def control_release_tools(self, request: web.Request) -> web.Response:
-        del request
-        self._tools_flowing.set()
         return web.json_response({"ok": True})
 
     async def control_shutdown(self, request: web.Request) -> web.Response:
@@ -774,12 +630,23 @@ class HarnessSessionServer:
             return web.json_response({"settled": True, **self._snapshot_state()})
 
     async def control_resume(self, request: web.Request) -> web.Response:
-        del request
+        body = await request.json()
+        session = self.session
         async with self._checkpoint_lock:
-            session = self.session
+            # A pause breaks in-flight connections even when the VMs stay put.
+            # Reissue them with the same idempotency keys on the current routes.
+            self.gateway.reconnect(
+                gateway_url=body.get("gateway_url"),
+                gateway_token=body.get("gateway_token"),
+            )
+            if (upstreams := body.get("upstreams")) is not None:
+                self._tool_upstreams = upstreams
+                self._tools_reconfigured.set()
+                self._tools_reconfigured = asyncio.Event()
             if self.workspace is not None:
+                if auth := body.get("workspace_auth"):
+                    self.workspace.restore_auth(auth)
                 self.workspace.resume()
-            await self._rotate_tool_client()
             if session.execution_bridge is not None:
                 try:
                     await session.execution_bridge.reattach()

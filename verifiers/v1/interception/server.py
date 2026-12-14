@@ -66,6 +66,11 @@ from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.mcp.auth import authorized
+from verifiers.v1.runtimes.session_client import (
+    STREAM_ERROR,
+    STREAM_HEADER,
+    STREAM_READY,
+)
 from verifiers.v1.semantic import ACPInfo, extract_acp_info, routing_session_id
 from verifiers.v1.session import (
     IdempotentRequest,
@@ -155,9 +160,9 @@ def _hop_headers(headers: httpx.Headers) -> set[str]:
     }
 
 
-def _mcp_headers(request: web.Request) -> httpx.Headers:
+def _forward_headers(request: web.Request) -> httpx.Headers:
     # aiohttp decodes the body. HTTPX supplies the upstream host and framing.
-    headers = httpx.Headers(request.headers.items())
+    headers = httpx.Headers(request.raw_headers)
     for name in _hop_headers(headers) | {
         "host",
         "content-length",
@@ -169,18 +174,24 @@ def _mcp_headers(request: web.Request) -> httpx.Headers:
 
 
 async def _stream_mcp_response(
-    request: web.Request, response: httpx.Response
+    request: web.Request, response: httpx.Response, *, drain: bool = False
 ) -> web.StreamResponse:
     stream = web.StreamResponse(status=response.status_code)
+    chunks = response.aiter_raw()
     try:
         blocked = _hop_headers(response.headers)
         for name, value in response.headers.multi_items():
             if name.lower() not in blocked:
                 stream.headers.add(name, value)
         await stream.prepare(request)
-        async for chunk in response.aiter_raw():
+        async for chunk in chunks:
             await stream.write(chunk)
         await stream.write_eof()
+    except ConnectionError:
+        if not drain:
+            raise
+        async for _ in chunks:
+            pass
     except httpx.TransportError:
         # Never deliver a truncated MCP stream as a successful response.
         if request.transport is not None:
@@ -281,7 +292,7 @@ class _IdempotentAttempt:
 
 @dataclass
 class _PreparedTurn:
-    attempt: _IdempotentAttempt
+    exchange: "ModelExchange"
     turn: graph.PendingTurn
     body: dict
     policy_paths: list[str]
@@ -290,48 +301,75 @@ class _PreparedTurn:
 
     async def commit(
         self,
-        request: web.Request,
         response: Response,
-        rewrites: list[InterceptRecord],
-        stopped: StopVerdict | None,
+        events: bytes | None,
+        *,
         call: ModelCall | None = None,
-    ) -> StopVerdict | None:
-        """Commit the graph and apply tool policy in the same checkpoint barrier."""
-        session = self.attempt.session
-        node = self.attempt.request.node = self.turn.commit(response)
-        session.commit_rewrites(
-            self.turn,
-            session.trace.nodes[node].parent,
-            rewrites,
-            node,
-            pre_request=self.original,
-            replay_key=self.attempt.keys[0],
-        )
-        if call is not None:
-            call.node = node
-            session.record_call(call)
-        if stopped is None:
-            stopped = await session.gate_tool_calls(
-                node,
-                self.turn.dialect,
-                self.history,
-                codex_thread_id=request.headers.get("thread-id")
-                or request.headers.get("thread_id"),
+        on_commit: Callable[[Response, list[InterceptRecord], StopVerdict | None], None]
+        | None = None,
+    ) -> web.Response:
+        """Run response hooks and commit the graph, tool gates and replay as one unit."""
+        exchange = self.exchange
+        attempt, dialect = exchange.attempt, exchange.dialect
+        session = attempt.session
+        rewrites, stopped = [], None
+        if session.response_interceptors or session.response_stops:
+            response, rewrites, stopped = await session.rewrite_response(response)
+            if rewrites:
+                # Discard the original provider stream after editing the message.
+                raw = response.raw
+                assert raw is not None
+                dialect.rewrite_response(raw, response.message.content or "")
+                response = dialect.parse_response(dialect.validate_response(raw))
+                response.raw = raw
+                events = None
+        # A gateway call has already committed on the evaluator.
+        if call is None and session.stopped:
+            return _error_response(
+                dialect, f"rollout stopped: {session.trace.stop_condition}", status=400
             )
-        if stopped is not None:
-            session.trace.stop(stopped[0], info=stopped[1])
-        return stopped
+        with session.committing():
+            node = attempt.request.node = self.turn.commit(response)
+            session.commit_rewrites(
+                self.turn,
+                session.trace.nodes[node].parent,
+                rewrites,
+                node,
+                pre_request=self.original,
+                replay_key=attempt.keys[0],
+            )
+            if call is not None:
+                call.node = node
+                session.record_call(call)
+            if stopped is None:
+                stopped = await session.gate_tool_calls(
+                    node,
+                    self.turn.dialect,
+                    self.history,
+                    codex_thread_id=exchange.request.headers.get("thread-id")
+                    or exchange.request.headers.get("thread_id"),
+                )
+            if on_commit is not None:
+                on_commit(response, rewrites, stopped)
+            if stopped is not None:
+                session.trace.stop(stopped[0], info=stopped[1])
+                return _error_response(
+                    dialect, f"rollout stopped: {stopped[0]}", status=400
+                )
+            return attempt.remember(
+                _serve_completion(dialect, response, exchange.streaming, events)
+            )
 
 
 async def _prepare_request(
-    attempt: _IdempotentAttempt,
-    dialect: Dialect,
+    exchange: "ModelExchange",
     body: dict,
     original: Request,
     *,
     report_stop: Callable[..., Awaitable[None]] | None = None,
 ) -> _PreparedTurn | web.Response:
     """Run the same limits and hooks on both providers before calling the model."""
+    attempt, dialect = exchange.attempt, exchange.dialect
     session, replay_key = attempt.session, attempt.keys[0]
     try:
         if refused := await session.refused():
@@ -375,7 +413,7 @@ async def _prepare_request(
         except ValueError as error:
             await session.flowing.wait()
             return _error_response(dialect, str(error), status=400)
-        return _PreparedTurn(attempt, turn, body, paths, request, history)
+        return _PreparedTurn(exchange, turn, body, paths, request, history)
 
     # Never commit a stop partway through a checkpoint.
     await session.flowing.wait()
@@ -394,23 +432,6 @@ async def _prepare_request(
             dialect=dialect.name,
         )
     return _error_response(dialect, f"rollout stopped: {condition}", status=400)
-
-
-async def _rewrite_response(
-    session: RolloutSession, dialect: Dialect, response: Response, events: bytes | None
-):
-    """When a hook rewrites the reply, discard the original SSE and reparse the wire response."""
-    if not (session.response_interceptors or session.response_stops):
-        return response, events, [], None
-    response, records, stopped = await session.rewrite_response(response)
-    if records:
-        assert response.raw is not None
-        raw = response.raw
-        dialect.rewrite_response(raw, response.message.content or "")
-        response = dialect.parse_response(dialect.validate_response(raw))
-        response.raw = raw
-        events = None
-    return response, events, records, stopped
 
 
 SessionHandler = Callable[
@@ -452,7 +473,7 @@ def register_session_routes(
             return await metadata(request, session, wire)
         if session.workspace_auth_provider is not None:
             return _error_response(dialect, "unauthorized", status=401)
-        return await _serve_attempt(request, session, turn(request, session, wire))
+        return await _serve_attempt(request, turn(request, session, wire))
 
     for dialect in DIALECTS:
         for route in dialect.routes:
@@ -511,49 +532,48 @@ async def _handle_tool_request(
     on_result: Callable[[], None] | None = None,
 ) -> web.Response:
     """Shared `/tool` handler for both host `InterceptionServer` and VM `HarnessSessionServer`."""
-    with session.waits():
-        await session.flowing.wait()
-        try:
-            # A verdict's request hooks can write to the trace while a snapshot
-            # begins: it records the trace only once they are done, and the box
-            # gets the verdict only once it runs again.
-            with session.committing():
-                verdict = await session.decide_tool(
-                    str(body.get("tool_call_id", "")),
-                    body.get("name"),
-                    body.get("arguments"),
-                    codex_thread_id=body.get("codex_thread_id"),
-                )
-        except RolloutError as error:
-            session.error = error
-            await session.flowing.wait()
-            return web.json_response({"error": str(error)}, status=400)
-        if verdict.get("action") == "allow" and session.workspace_root:
-            from verifiers.v1.harnesses.utils.remote_shell import (
-                validate_workspace_tool_paths,
-            )
-
-            deny_reason = await validate_workspace_tool_paths(
+    await session.flowing.wait()
+    try:
+        # A verdict's request hooks can write to the trace while a snapshot
+        # begins: it records the trace only once they are done, and the box
+        # gets the verdict only once it runs again.
+        with session.committing():
+            verdict = await session.decide_tool(
+                str(body.get("tool_call_id", "")),
+                body.get("name"),
                 body.get("arguments"),
-                session.workspace_root,
-                tool_name=str(body["name"]) if body.get("name") is not None else None,
-                allowed_roots=session.allowed_tool_roots,
-                check_volume=session.check_volume_paths,
+                codex_thread_id=body.get("codex_thread_id"),
             )
-            if deny_reason is not None:
-                verdict = {
-                    "action": "deny",
-                    "message": {
-                        "role": "tool",
-                        "tool_call_id": str(body.get("tool_call_id", "")),
-                        "name": body.get("name"),
-                        "content": f"error: {deny_reason}",
-                    },
-                }
-        if on_result is not None and verdict.get("action") == "result":
-            on_result()
+    except RolloutError as error:
+        session.error = error
         await session.flowing.wait()
-        return web.json_response(verdict)
+        return web.json_response({"error": str(error)}, status=400)
+    if verdict.get("action") == "allow" and session.workspace_root:
+        from verifiers.v1.harnesses.utils.remote_shell import (
+            validate_workspace_tool_paths,
+        )
+
+        deny_reason = await validate_workspace_tool_paths(
+            body.get("arguments"),
+            session.workspace_root,
+            tool_name=str(body["name"]) if body.get("name") is not None else None,
+            allowed_roots=session.allowed_tool_roots,
+            check_volume=session.check_volume_paths,
+        )
+        if deny_reason is not None:
+            verdict = {
+                "action": "deny",
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": str(body.get("tool_call_id", "")),
+                    "name": body.get("name"),
+                    "content": f"error: {deny_reason}",
+                },
+            }
+    if on_result is not None and verdict.get("action") == "result":
+        on_result()
+    await session.flowing.wait()
+    return web.json_response(verdict)
 
 
 async def _handle_execution_request(
@@ -601,13 +621,13 @@ async def _stream_execution_response(
         await session.flowing.wait()
         await response.prepare(request)
         # Flush headers through intermediaries even before the first worker output.
-        await response.write((1 << 63).to_bytes(8, "big") + bytes(4))
+        await response.write(STREAM_HEADER.pack(STREAM_READY, 0))
         async with contextlib.aclosing(chunks):
             async for seq, chunk in chunks:
                 await session.flowing.wait()
-                header = seq.to_bytes(8, "big") + len(chunk).to_bytes(4, "big")
+                header = STREAM_HEADER.pack(seq, len(chunk))
                 await response.write(header + chunk)
-        await response.write(bytes(12))
+        await response.write(STREAM_HEADER.pack(0, 0))
         await response.write_eof()
         return response
 
@@ -623,9 +643,7 @@ async def _stream_execution_response(
         )
         msg = b"execution stream failed"
         with contextlib.suppress(ConnectionResetError, RuntimeError):
-            await response.write(
-                ((1 << 64) - 1).to_bytes(8, "big") + len(msg).to_bytes(4, "big") + msg
-            )
+            await response.write(STREAM_HEADER.pack(STREAM_ERROR, len(msg)) + msg)
             await response.write_eof()
     except ConnectionResetError:
         pass
@@ -744,7 +762,7 @@ async def _begin_harness_request(
     *,
     evaluator: "InterceptionServer | None" = None,
     report_stop: Callable[..., Awaitable[None]] | None = None,
-) -> "tuple[ModelExchange, _PreparedTurn] | web.StreamResponse":
+) -> _PreparedTurn | web.StreamResponse:
     """Parse the agent's wire format and run policy once, wherever the agent connects."""
     try:
         raw = await request.read()
@@ -804,12 +822,7 @@ async def _begin_harness_request(
     except ValueError as error:
         await session.flowing.wait()
         return _error_response(dialect, str(error), status=400)
-    prepared = await _prepare_request(
-        attempt, dialect, body, parsed, report_stop=report_stop
-    )
-    if isinstance(prepared, web.Response):
-        return prepared
-    return exchange, prepared
+    return await _prepare_request(exchange, body, parsed, report_stop=report_stop)
 
 
 def _finish_idempotent_attempt(
@@ -1056,28 +1069,7 @@ class ModelExchange:
                 if session.released:
                     return _error_response(dialect, "rollout concluded", status=409)
                 if hooks is not None:
-                    response, events, rewrites, stopped = await _rewrite_response(
-                        session, self.dialect, response, events
-                    )
-                    if session.stopped:
-                        return _error_response(
-                            dialect,
-                            f"rollout stopped: {session.trace.stop_condition}",
-                            status=400,
-                        )
-                    with session.committing():
-                        stopped = await hooks.commit(
-                            self.request, response, rewrites, stopped
-                        )
-                        if stopped is not None:
-                            return _error_response(
-                                dialect, f"rollout stopped: {stopped[0]}", status=400
-                            )
-                        return self.attempt.remember(
-                            _serve_completion(
-                                self.dialect, response, self.streaming, events
-                            )
-                        )
+                    return await hooks.commit(response, events)
                 with session.committing():
                     self.attempt.request.node = turn.commit(response)
             except Exception as exc:  # noqa: BLE001 - relay model failures to the SDK
@@ -1131,14 +1123,12 @@ def _serve_completion(
 
 async def _serve_attempt(
     request: web.Request,
-    session: RolloutSession | None,
     pending: Awaitable[web.StreamResponse],
 ) -> web.StreamResponse:
     """Resolve all coalesced retries on completion, cancellation or failure."""
     replay = None
     try:
-        with session.waits() if session else contextlib.nullcontext():
-            response = await pending
+        response = await pending
         if isinstance(response, web.Response):
             replay = _capture_response(response)
         return response
@@ -1456,7 +1446,7 @@ class InterceptionServer(Interception):
     async def _forward_mcp(
         self, request: web.Request, route: _MCPRoute
     ) -> web.StreamResponse:
-        headers = _mcp_headers(request)
+        headers = _forward_headers(request)
         headers["Authorization"] = f"Bearer {route.secret}"
         upstream = httpx.Request(
             request.method,
@@ -1511,7 +1501,7 @@ class InterceptionServer(Interception):
             self.host, bind_port = self.tunnel.bind_host, self.tunnel.bind_port
         site = web.TCPSite(self.runner, self.host, bind_port)
         await site.start()
-        self.port = site._server.sockets[0].getsockname()[1]  # actual bound port
+        self.port = self.runner.addresses[0][1]
         logger.info(
             "Started interception server url=http://%s:%d", self.host, self.port
         )
@@ -1557,15 +1547,14 @@ class InterceptionServer(Interception):
         self, request: web.Request, session: RolloutSession, dialect: Dialect
     ) -> web.StreamResponse:
         try:
-            start = await _begin_harness_request(
+            prepared = await _begin_harness_request(
                 request, session, dialect, evaluator=self
             )
         except RolloutError as error:
             return await self._abort(session, error)
-        if isinstance(start, web.StreamResponse):
-            return start
-        exchange, prepared = start
-        return await exchange.sample(
+        if isinstance(prepared, web.StreamResponse):
+            return prepared
+        return await prepared.exchange.sample(
             prepared.body, prepared.turn, prepared.policy_paths, hooks=prepared
         )
 

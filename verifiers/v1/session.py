@@ -524,15 +524,8 @@ class RolloutSession:
     stops has seen exactly what the trace held when the hold began."""
 
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-    """Cleared while a turn is between its commit and its reply being ready to send
-    again (`committing`). A snapshot records the trace only when it is set: every
-    reply on the trace can then be replayed to a box that did not get it."""
+    """Set when committed replies can be replayed and tool VM calls have drained."""
     _committing: int = 0
-    asking: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-    """Set while the box waits for a model turn or a tool gate verdict (`waits`): a
-    harness that runs one tool at a time then runs none, so the box's tool servers are
-    at rest too."""
-    _asking: int = 0
 
     def __post_init__(self) -> None:
         self.flowing.set()
@@ -566,20 +559,8 @@ class RolloutSession:
         return skip_scoring
 
     @contextlib.contextmanager
-    def waits(self) -> Iterator[None]:
-        """The box waits for the answer to a request that comes before any tool runs."""
-        self._asking += 1
-        self.asking.set()
-        try:
-            yield
-        finally:
-            self._asking -= 1
-            if not self._asking:
-                self.asking.clear()
-
-    @contextlib.contextmanager
     def committing(self) -> Iterator[None]:
-        """A turn commits its reply to the trace and then stores it for replay."""
+        """Exclude a model commit or an in-flight tool call from a checkpoint."""
         self._committing += 1
         self.settled.clear()
         try:

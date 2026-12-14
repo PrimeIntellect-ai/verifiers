@@ -3,7 +3,7 @@ cell is skipped.
 
 Each behavior module fixes one task and fans it over `grid(...)`: every bundled harness
 on Prime, the production runtime. The basic single- and multi-turn behaviors also run
-on the host (`DEBUG_RUNTIMES`), which needs no container. Docker cells run on the CI
+on the host (`subprocess`), which needs no container. Docker cells run on the CI
 runner itself and make the jobs too slow, so the Docker runtime is covered by
 `tests/unit/test_runtimes.py` instead. Every reason a cell cannot run derives
 from a capability the code declares, never from a list of names, so the grid follows
@@ -36,29 +36,15 @@ from pydantic import TypeAdapter
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harness import Harness
 from verifiers.v1.runtimes import PrimeBackend, RuntimeConfig, backend_cls
-from verifiers.v1.utils.loaders import harness_class, harness_config_type
+from verifiers.v1.utils.loaders import (
+    builtin_harness_ids,
+    harness_class,
+    harness_config_type,
+)
 
-HARNESSES: list[str | dict] = [
-    "null",
-    "bash",
-    "rlm",
-    "antigravity",
-    "codex",
-    "claude-code",
-    "hermes-agent",
-    "stirrup",
-    "deepseek",
-    "kimi-code",
-    "pi",
-    "openclaw",
-    "opencode",
-    "mini-swe-agent",
-    "prime-agent",
-]
-DEBUG_RUNTIMES = ("subprocess",)
-RUNTIMES = (*DEBUG_RUNTIMES, "prime")
+HARNESSES = [name for name in builtin_harness_ids() if name != "browser-use"]
+RUNTIMES = ("subprocess", "prime")
 
 # The runtime features a behavior can need, as `needs` names them.
 RUNTIME_FEATURES = {
@@ -156,25 +142,17 @@ def mark(name: str) -> pytest.MarkDecorator:
     return getattr(pytest.mark, name.replace("-", "_"))
 
 
-def runtime_config(runtime: str, harness: str | dict | None = None) -> dict:
-    _ = harness
-    return {"type": runtime}
-
-
-def runtime_cls(runtime: str) -> type:
-    return backend_cls(
-        TypeAdapter(RuntimeConfig).validate_python(runtime_config(runtime))
-    )
+_RUNTIME = TypeAdapter(RuntimeConfig)
 
 
 def supports(runtime: str, feature: str) -> bool:
     """Whether the runtime declares `feature`: a backend flag, or, for a network policy,
     a config that inherits `NetworkPolicyConfig`."""
+    config = _RUNTIME.validate_python({"type": runtime})
     if feature == "network":
-        config = TypeAdapter(RuntimeConfig).validate_python(runtime_config(runtime))
         return isinstance(config, NetworkPolicyConfig)
     if feature == "services":
-        return issubclass(runtime_cls(runtime), PrimeBackend)
+        return issubclass(backend_cls(config), PrimeBackend)
     flag = {
         "container": "SUPPORTS_TASK_IMAGES",
         "user": "SUPPORTS_USER_SWITCHING",
@@ -182,17 +160,7 @@ def supports(runtime: str, feature: str) -> bool:
         "compose": "SUPPORTS_COMPOSE",
         "memory": "SUPPORTS_MEMORY_SNAPSHOTS",
     }[feature]
-    return getattr(runtime_cls(runtime), flag)
-
-
-def resumes(cls: type[Harness]) -> bool:
-    """The same rule as `Agent.interaction`: transcript replay, a native resume, or a
-    rollout-scoped session."""
-    return (
-        cls.SUPPORTS_RESUME
-        or cls.session is not Harness.session
-        or cls.resume is not Harness.resume
-    )
+    return getattr(backend_cls(config), flag)
 
 
 def unsupported(
@@ -208,7 +176,7 @@ def unsupported(
         return f"{name} does not support MCP tools"
     if "skills" in needs and not cls.SUPPORTS_SKILLS:
         return f"{name} has no native skill support"
-    if "resume" in needs and not resumes(cls):
+    if "resume" in needs and not cls.supports_interaction():
         return f"{name} cannot resume an exchange"
     if "memory" in needs and not cls.SUPPORTS_MEMORY_RESTORE:
         return f"{name} cannot continue from a memory snapshot"
@@ -216,10 +184,7 @@ def unsupported(
     for feature in runtime_needs:
         if feature in RUNTIME_FEATURES and not supports(runtime, feature):
             return f"{runtime} does not support {RUNTIME_FEATURES[feature]}"
-    dialect = harness_config_type(name).model_fields["dialect"].default
-    if isinstance(harness, dict):
-        dialect = harness.get("dialect", dialect)
-    return CI_MODEL_GAPS.get((name, dialect))
+    return None
 
 
 def cell_marks(
@@ -260,7 +225,7 @@ def grid(
             cells.append(
                 pytest.param(
                     harness,
-                    runtime_config(runtime, harness),
+                    runtime,
                     marks=marks,
                     id=f"{harness_id(harness)}-in-{runtime}",
                 )

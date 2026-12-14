@@ -6,7 +6,6 @@ import os
 import sys
 import traceback
 from contextlib import AsyncExitStack, suppress
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,16 +30,8 @@ from acp.schema import (
 )
 from aiohttp import web
 
-if __package__:
-    from verifiers.v1.runtimes.session_client import SessionClient
-
-
-@dataclass
-class ACPTurn:
-    reply: str = ""
-    stop_reason: str | None = None
-    response_metadata: dict[str, Any] = field(default_factory=dict)
-    update_metadata: list[dict[str, Any]] = field(default_factory=list)
+from verifiers.v1.acp.protocol import ACPTurn
+from verifiers.v1.runtimes.session_client import SessionClient
 
 
 class ACPSession(Client):
@@ -55,7 +46,7 @@ class ACPSession(Client):
         self.prompt_task: asyncio.Task | None = None
         self.message_id: str | None = None
         self.tool_inputs: dict[tuple[str, str], Any] = {}
-        self.turn = ACPTurn()
+        self.turn = ACPTurn(reply="")
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         tool_call_id = getattr(update, "tool_call_id", None)
@@ -217,7 +208,7 @@ class ACPSession(Client):
         return []
 
     async def run(self, config: dict) -> ACPTurn:
-        self.turn = ACPTurn()
+        self.turn = ACPTurn(reply="")
         self.message_id = None
         self.tool_inputs.clear()
         blocks = await self.start(config) if self.session_id is None else []
@@ -276,10 +267,10 @@ def user_content_blocks(contents: list, supports_images: bool) -> list:
         if index:
             blocks.append(TextContentBlock(text="\n\n"))
         content = content or ""
-        parts = (
-            [{"type": "text", "text": content}] if isinstance(content, str) else content
-        )
-        for part in parts:
+        if isinstance(content, str):
+            blocks.append(TextContentBlock(text=content))
+            continue
+        for part in content:
             if part["type"] == "text":
                 blocks.append(TextContentBlock(text=part["text"]))
                 continue
@@ -331,13 +322,13 @@ def serve(socket: str) -> None:
         body = await request.json()
         try:
             if operation == "prompt":
-                result = asdict(await session.run(body))
+                result = (await session.run(body)).model_dump(mode="json")
             elif operation == "check_paths":
                 result = await asyncio.to_thread(_safe_volume_paths, body["paths"])
             elif operation == "steer":
                 result = await session.steer(body["message"], body.get("message_id"))
             elif operation == "shutdown":
-                result = {"response_metadata": await session.close()}
+                result = await session.close()
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
             return web.json_response({"ok": True, "result": result})
@@ -352,7 +343,7 @@ def serve(socket: str) -> None:
                 response["error"] = error.data.get("details") or str(error)
                 response["error_data"] = error.data
             if operation == "prompt":
-                response["result"] = asdict(session.turn)
+                response["result"] = session.turn.model_dump(mode="json")
             return web.json_response(response)
 
     async def cleanup(app: web.Application) -> None:

@@ -12,7 +12,7 @@ from openai import AsyncOpenAI
 
 from verifiers.v1.harnesses.utils.compaction import Compactor
 from verifiers.v1.harnesses.utils.core import chat, run_chat_loop
-from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM_SOURCE
+from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM
 from verifiers.v1.runtimes.session_client import SessionClient
 
 
@@ -155,9 +155,10 @@ def test_chat_requires_a_session(tmp_path):
             }
         )
     )
+    program = tmp_path / "chat.pyz"
+    program.write_bytes(CHAT_PROGRAM)
     result = subprocess.run(
-        [sys.executable, "-", str(request)],
-        input=CHAT_PROGRAM_SOURCE,
+        [sys.executable, "-I", str(program), str(request)],
         check=False,
         text=True,
         capture_output=True,

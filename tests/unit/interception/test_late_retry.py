@@ -157,7 +157,7 @@ async def test_split_session_distinguishes_repeated_prompts_from_retries(gateway
 
 
 @pytest.mark.parametrize("stop", [False, True])
-async def test_prepared_user_rewrite_follows_its_node_once(gateway, stop):
+async def test_prepared_user_rewrite_follows_its_node_once(gateway, stop, monkeypatch):
     evaluator, harness, send, ctrl = gateway
 
     def edit(request: vf.Request):
@@ -181,8 +181,15 @@ async def test_prepared_user_rewrite_follows_its_node_once(gateway, stop):
         assert evaluator.trace.stop_condition == "done", evaluator.aborted
     else:
         assert (await send(prompt, **headers)).status == 200
-        # The next turn carries the prior outcome, even after a replay.
-        assert (await send([*prompt, *_messages(1)[1:]])).status == 200
+        # The next turn carries the prior outcome, even across a disconnect.
+        messages = [*prompt, *_messages(1)[1:]]
+        with monkeypatch.context() as patch:
+            post = AsyncMock(side_effect=asyncio.CancelledError)
+            patch.setattr(GatewayClient, "post_json", post)
+            with pytest.raises(aiohttp.ServerDisconnectedError):
+                await send(messages)
+            assert post.await_args.args[1]["prev_outcomes"]
+        assert (await send(messages)).status == 200
     (record,) = evaluator.trace.request_rewrites
     assert record.handler == "edit" and record.node == 0
     assert evaluator.trace.nodes[record.node].message.content == "u1 edited"
@@ -251,7 +258,7 @@ async def test_split_stop_can_quiesce_while_the_gateway_is_held(gateway):
         assert len(evaluator.trace.nodes) == len(harness.trace.nodes) == 4
         assert evaluator.trace.num_branches == 1
         evaluator.resume()
-        await ctrl.post("http://localhost/resume")
+        await ctrl.post("http://localhost/resume", json={})
         assert (await pending).status == 400
         assert evaluator.trace.stop_condition == "stop"
 

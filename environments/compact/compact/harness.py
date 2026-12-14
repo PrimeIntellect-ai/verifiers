@@ -5,7 +5,6 @@ the model's saved notes — so every compaction is its own branch. See `program.
 the turn protocol.
 """
 
-import inspect
 from pathlib import Path
 
 from verifiers.v1.configs.harness import HarnessConfig
@@ -13,10 +12,7 @@ from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import mcp
 from verifiers.v1.harnesses.utils.launch import run_python_program
 from verifiers.v1.runtimes import ProgramResult
-
-PROGRAM_SOURCE = (
-    inspect.getsource(mcp) + "\n" + Path(__file__).with_name("program.py").read_text()
-)
+from verifiers.v1.runtimes.runtime import python_program
 
 
 class CompactingHarnessConfig(HarnessConfig):
@@ -41,7 +37,7 @@ class CompactingHarness(Harness[CompactingHarnessConfig]):
         return await run_python_program(
             env,
             process_env,
-            PROGRAM_SOURCE,
+            python_program(Path(__file__).with_name("program.py"), mcp),
             {
                 "prompt": prompt,
                 "servers": self.config.mcp_servers(

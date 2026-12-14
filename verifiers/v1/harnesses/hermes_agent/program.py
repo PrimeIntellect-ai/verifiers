@@ -6,11 +6,13 @@ import os
 from hermes_cli.models import detect_provider_for_model
 from hermes_cli.providers import determine_api_mode
 
+from verifiers.v1.harnesses.utils.gate_client import ToolGate
+
 model = os.environ["HERMES_INFERENCE_MODEL"].rsplit("/", 1)[-1]
 provider, _ = detect_provider_for_model(model, "auto") or ("auto", model)
 os.environ.setdefault("HERMES_INTERCEPT_TRANSPORT", determine_api_mode(provider))
 
-gate = ToolGate()  # noqa: F821 - bundled with this program
+gate = ToolGate()
 
 # Hermes' plugin pre-tool hooks intentionally fail open. Wrap its common native
 # dispatcher instead: both sequential and concurrent execution pass this point,

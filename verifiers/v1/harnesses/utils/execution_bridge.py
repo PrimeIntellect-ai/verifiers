@@ -14,10 +14,13 @@ from pathlib import Path
 
 import httpx
 
-if __package__:
-    from verifiers.v1.runtimes.session_client import SessionClient
+from verifiers.v1.runtimes.session_client import (
+    STREAM_ERROR,
+    STREAM_HEADER,
+    STREAM_READY,
+    SessionClient,
+)
 
-_HEADER = struct.Struct("!QI")
 _LIMIT = 16 * 1024 * 1024
 _REFUSED = "Supervisor callbacks are unavailable in split execution"
 _DISPLAY_TYPES = {
@@ -100,18 +103,18 @@ class Bridge:
                     reply.raise_for_status()
                     async for chunk in reply.aiter_bytes():
                         pending.extend(chunk)
-                        while len(pending) >= _HEADER.size:
-                            seq, size = _HEADER.unpack_from(pending)
-                            end = _HEADER.size + size
+                        while len(pending) >= STREAM_HEADER.size:
+                            seq, size = STREAM_HEADER.unpack_from(pending)
+                            end = STREAM_HEADER.size + size
                             if len(pending) < end:
                                 break
-                            data = bytes(pending[_HEADER.size : end])
+                            data = bytes(pending[STREAM_HEADER.size : end])
                             del pending[:end]
                             if seq == 0:
                                 return
-                            if seq == (1 << 64) - 1:
+                            if seq == STREAM_ERROR:
                                 raise RuntimeError(data.decode(errors="replace"))
-                            if not size:
+                            if seq == STREAM_READY:
                                 ready = True
                                 continue
                             params["after_seq"] = str(seq)
@@ -226,7 +229,8 @@ class Bridge:
         if kind not in ("mcp.tools", "mcp.call", "mcp.describe", "mcp.search"):
             return await lookup(kind, data)
         mcp = importlib.import_module("rlm.mcp")
-        importlib.import_module("rlm").host_request = mcp.host_request = lookup
+        for module in (importlib.import_module("rlm"), mcp):
+            vars(module)["host_request"] = lookup
         if kind == "mcp.tools":
             return await mcp.list_tools(data["server"])
         if kind == "mcp.call":

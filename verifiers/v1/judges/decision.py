@@ -11,7 +11,9 @@ from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import (
     Judge,
+    JudgeRequest,
     JudgeResponse,
+    JudgeResult,
     JudgeView,
     judge_question,
     judge_response,
@@ -45,6 +47,27 @@ class DecisionJudgeConfig(JudgeConfig):
     images_field: str = ""
     """Optional task field containing an ordered list of image data URLs."""
     view: JudgeView = "last_reply"
+
+
+async def _post_evaluation(request: JudgeRequest) -> JudgeResult:
+    async with build_async_openai(request.config) as client:
+        raw = await client.post(
+            request.config.base_url, cast_to=dict[str, Any], body=request.body
+        )
+    result = raw.get("result", raw)  # Workers AI wraps the response.
+    answers = result.get("answers") if isinstance(result, dict) else None
+    # Some providers echo the input state and image data in the response.
+    compact = bool(request.body.get("images")) or request.trace_state is not None
+    response = JudgeResponse(text=json.dumps(answers if compact else raw))
+    if isinstance(result, dict) and (usage := result.get("usage")):
+        response.usage = Usage(
+            prompt_tokens=usage.get("inputTokens", usage.get("input_tokens", 0)),
+            completion_tokens=usage.get("outputTokens", usage.get("output_tokens", 0)),
+            cost=usage.get("cost"),
+        )
+    return JudgeResult(
+        response=response, answers=answers if isinstance(answers, dict) else None
+    )
 
 
 class DecisionJudge(Judge[float, DecisionJudgeConfig]):
@@ -107,7 +130,7 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         trace_state: dict[str, Any] | None,
         parse: Callable[[list[float]], _Result],
     ) -> JudgeResponse[_Result]:
-        request = {
+        body = {
             **self.config.sampling.model_dump(exclude_none=True),
             "model": self.config.model,
             "state": fields,
@@ -121,44 +144,21 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
             },
         }
         if images:
-            request["images"] = images
-        from verifiers.v1.judge import _judge_gateway_proxy
-
-        proxy = _judge_gateway_proxy.get()
-        if proxy is not None:
-            proxied = await proxy(
-                self.config,
-                {"kind": "decision", "body": request},
-                self.reward_name,
-            )
-            raw = proxied["raw"]
-        else:
-            async with build_async_openai(self.config) as client:
-                raw = await client.post(
-                    self.config.base_url, cast_to=dict[str, Any], body=request
-                )
-        result = raw.get("result", raw)  # Workers AI wraps its response in `result`.
-        # Some providers echo the input state and image data in the response.
-        compact = bool(images) or trace_state is not None
-        answers = result.get("answers") if isinstance(result, dict) else None
-        response: JudgeResponse[_Result] = JudgeResponse(
-            text=json.dumps(answers if compact else raw)
+            body["images"] = images
+        request = JudgeRequest(
+            config=self.config,
+            name=self.reward_name,
+            body=body,
+            decision=True,
+            trace_state=trace_state,
         )
+        result = await request.run()
+        response = result.response
         try:
-            if isinstance(result, dict) and (usage := result.get("usage")):
-                response.usage = Usage(
-                    prompt_tokens=usage.get(
-                        "inputTokens", usage.get("input_tokens", 0)
-                    ),
-                    completion_tokens=usage.get(
-                        "outputTokens", usage.get("output_tokens", 0)
-                    ),
-                    cost=usage.get("cost"),
-                )
             maximum = len(self.config.levels) - 1
             scores = []
             for key in questions:
-                grade = answers.get(key) if isinstance(answers, dict) else None
+                grade = result.answers.get(key) if result.answers else None
                 score = grade.get("score") if isinstance(grade, dict) else None
                 if type(score) not in (int, float) or not 0 <= score <= maximum:
                     raise DecisionScoreError(
@@ -170,15 +170,7 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         finally:
             # The call was billed even if the score could not be parsed.
             if trace is not None:
-                logged = request.copy()
-                if images:
-                    del logged["images"]
-                    logged["image_count"] = len(images)
-                if trace_state is not None:
-                    logged["state"] = trace_state
-                trace.record_judge_call(
-                    name=self.reward_name, request=logged, response=response
-                )
+                request.record(trace, response)
 
     async def score(self, task: TaskData, trace: Trace) -> float:
         response = judge_response(trace, self.config.view)

@@ -13,7 +13,7 @@ import tarfile
 from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from verifiers.v1.errors import RelayError, ToolsetError
 from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
@@ -29,8 +29,6 @@ if TYPE_CHECKING:
 
 # Each Prime harness owns its VM, including this loopback listener.
 SESSION_PORT = 17321
-RELEASE_ATTEMPTS = 5
-"""Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
 
 
 @lru_cache(maxsize=8)
@@ -142,13 +140,13 @@ def _task_needs_packaging(session: RolloutSession) -> bool:
     )
 
 
-class _SessionUpdate(TypedDict, total=False):
+class SessionRoutes(TypedDict):
+    """Connections that change when a checkpoint moves to new VMs."""
+
     gateway_url: str
     gateway_token: str
-    workspace_auth: dict[str, Any] | None
-    allowed_tool_roots: tuple[str, ...]
+    workspace_auth: dict[str, Any]
     upstreams: dict[str, str]
-    abort_inflight: bool
 
 
 class HarnessSessionHandle:
@@ -165,16 +163,12 @@ class HarnessSessionHandle:
         self.log_path = f"{self.dir}/session.log"
         self._closed = False
         self._connected = asyncio.Event()
-        self._configuring = asyncio.Lock()
 
     async def start(
         self,
         *,
-        gateway_url: str,
-        gateway_token: str,
+        routes: SessionRoutes,
         bridge: ExecutionConnection,
-        upstreams: dict[str, str],
-        workspace_auth: dict[str, Any],
         harness: Harness,
         task: Task,
         session: RolloutSession,
@@ -190,9 +184,8 @@ class HarnessSessionHandle:
         )
 
         boot: dict[str, Any] = {
+            **routes,
             "trace_id": session.trace.id,
-            "gateway_url": gateway_url.rstrip("/"),
-            "gateway_token": gateway_token,
             "box_secret": self.secret,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
@@ -205,9 +198,7 @@ class HarnessSessionHandle:
                 # Borrowed workspaces can't join a freshly provisioned harness LAN.
                 "direct_lan": getattr(self.runtime.backend, "lan", None) is not None,
             },
-            "workspace_auth": workspace_auth,
             "workers": bridge.commands,
-            "upstreams": upstreams,
             "harness_cls": _symbol_ref(harness),
             "harness_config_cls": _symbol_ref(harness.config),
             "harness_config": harness.config.model_dump(mode="json"),
@@ -259,28 +250,16 @@ class HarnessSessionHandle:
             )
         return json.loads(result.stdout) if result.stdout.strip() else {}
 
-    async def configure(self, **changes: Unpack[_SessionUpdate]) -> None:
-        async with self._configuring:
-            await self._call("/configure", changes)
-            self._connected.set()
-
-    async def hold_tools(self, timeout: float) -> bool:
-        resp = await self._call("/hold_tools", {"timeout": timeout})
-        return bool(resp.get("drained", False))
-
-    async def release_tools(self, *, attempts: int = RELEASE_ATTEMPTS) -> None:
-        delay = 1.0
-        error = ""
-        for attempt in range(attempts):
-            try:
-                await self._call("/release_tools", {})
-                return
-            except Exception as exc:  # noqa: BLE001 - raised after the last attempt
-                error = str(exc) if isinstance(exc, RelayError) else repr(exc)
-            if attempt + 1 < attempts:
-                await asyncio.sleep(delay)
-                delay *= 2
-        raise RelayError(f"the tool proxy did not release: {error}")
+    async def configure(
+        self,
+        *,
+        gateway_url: str | None = None,
+        allowed_tool_roots: tuple[str, ...] | None = None,
+    ) -> None:
+        await self._call(
+            "/configure",
+            {"gateway_url": gateway_url, "allowed_tool_roots": allowed_tool_roots},
+        )
 
     async def prepare_users(self, messages: list[Any]) -> dict[str, Any]:
         return await self._call(
@@ -291,8 +270,9 @@ class HarnessSessionHandle:
     async def quiesce(self) -> dict[str, Any]:
         return await self._call("/quiesce", {})
 
-    async def resume(self) -> None:
-        await self._call("/resume", {})
+    async def resume(self, routes: SessionRoutes | None = None) -> None:
+        await self._call("/resume", dict(routes) if routes else {})
+        self._connected.set()
 
     async def finalize(self) -> dict[str, Any]:
         return await self._call("/finalize", {})
@@ -339,4 +319,4 @@ class HarnessSessionHandle:
             )
 
 
-__all__ = ["RELEASE_ATTEMPTS", "HarnessSessionHandle"]
+__all__ = ["HarnessSessionHandle", "SessionRoutes"]

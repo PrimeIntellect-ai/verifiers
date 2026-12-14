@@ -78,54 +78,46 @@ def test_a_memory_restore_waits_for_a_durable_snapshot(monkeypatch):
     assert client.created == []
 
 
-def test_attach_waits_until_sandbox_is_awake(monkeypatch):
-    class FakeProcess:
-        session_uuid = "sess-1"
+@pytest.mark.parametrize("restored", [False, True])
+async def test_program_waits_for_resume_and_stays_checkpointable(monkeypatch, restored):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    backend = PrimeBackend(PrimeConfig())
+    backend.info.id = "sb1"
+    runtime = backend.bind()
+    backend._awake.clear()
+    program = prime.Program()
+    job = {"session": "sess-1"}
 
-        async def _empty(self):
-            if False:
-                yield b""
+    async def stream():
+        yield b"output"
 
-        @property
-        def stdout(self):
-            return self._empty()
+    async def wait():
+        assert program.job == job
+        return 3
 
-        @property
-        def stderr(self):
-            return self._empty()
-
-        async def wait(self):
-            return 0
-
-        async def aclose(self):
-            return None
-
-    events: list[str] = []
-
-    class AttachClient:
-        async def attach_process(self, sandbox_id, session_uuid):
-            events.append(f"attach:{sandbox_id}:{session_uuid}")
-            return FakeProcess()
-
-    async def scenario():
-        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-        backend = PrimeBackend(PrimeConfig())
-        backend._client = AttachClient()
-        backend.info.id = "sb1"
-        backend._awake.clear()
-
-        task = asyncio.create_task(
-            backend.attach(backend.bind(), {"session": "sess-1"})
-        )
-        await asyncio.sleep(0)
-        assert events == []
-        events.append("awake")
-        backend._awake.set()
-        result = await task
-        assert result.exit_code == 0
-        assert events == ["awake", "attach:sb1:sess-1"]
-
-    asyncio.run(scenario())
+    process = SimpleNamespace(
+        session_uuid="sess-1",
+        stdout=stream(),
+        stderr=stream(),
+        wait=wait,
+        aclose=AsyncMock(),
+    )
+    start = AsyncMock(return_value=process)
+    backend._client = SimpleNamespace(attach_process=start, open_process=start)
+    task = asyncio.create_task(
+        runtime.attach(job, program=program)
+        if restored
+        else runtime.run(["cat"], {}, program=program)
+    )
+    await asyncio.sleep(0)
+    start.assert_not_called()
+    assert program.job is None
+    backend._awake.set()
+    assert await task == prime.ProgramResult(3, "output", "output")
+    if restored:
+        start.assert_awaited_once_with("sb1", "sess-1")
+    process.aclose.assert_awaited_once()
+    assert program.job is None
 
 
 @pytest.mark.parametrize(

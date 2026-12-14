@@ -1,7 +1,5 @@
 """Stirrup discovers skills and checks outputs on the mounted workspace."""
 
-import ast
-import asyncio
 import json
 from contextlib import aclosing
 from pathlib import Path
@@ -9,7 +7,7 @@ from pathlib import Path
 import verifiers.v1 as vf
 from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.harnesses import StirrupHarness, StirrupHarnessConfig
-from verifiers.v1.harnesses.stirrup.harness import PROGRAM_SOURCE
+from verifiers.v1.harnesses.utils.gate_client import workspace_file
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
 
 
@@ -72,17 +70,7 @@ async def test_skills_staged_once_in_workspace(tmp_path: Path) -> None:
         assert result.content == "worker\n"
 
 
-async def test_finish_only_accepts_files_in_mount(tmp_path: Path, monkeypatch) -> None:
-    # The provider's dependencies live in the Stirrup image.
-    tree = ast.parse(PROGRAM_SOURCE)
-    tree.body = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "RuntimeCodeExecToolProvider"
-    ]
-    ns = {"LocalCodeExecToolProvider": object, "Path": Path, "asyncio": asyncio}
-    exec(compile(tree, "<stirrup-program>", "exec"), ns)  # noqa: S102
-    provider = ns["RuntimeCodeExecToolProvider"]()
+def test_finish_only_accepts_files_in_mount(tmp_path: Path, monkeypatch) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
     monkeypatch.chdir(root)
@@ -93,8 +81,8 @@ async def test_finish_only_accepts_files_in_mount(tmp_path: Path, monkeypatch) -
     private.touch()
     (root / "escape").symlink_to(private)
     for file in (str(output), output.name, "link"):
-        assert await provider.file_exists(file)
+        assert workspace_file(file)
     for file in (".", "missing", "nul\x00byte", str(private), "../private", "escape"):
-        assert not await provider.file_exists(file)
+        assert not workspace_file(file)
     output.unlink()
-    assert not await provider.file_exists("link")
+    assert not workspace_file("link")

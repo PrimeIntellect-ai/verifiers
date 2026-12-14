@@ -1,5 +1,4 @@
 from math import ceil
-from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
@@ -11,7 +10,6 @@ from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
 
 REPEATED_FORMAT_ERROR_EXIT_CODE = 98
-PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 
 
 class MiniSWEAgentHarnessConfig(HarnessConfig):
@@ -49,7 +47,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         program = await stage_tool_program(
             env,
             self.HARNESS_TARGET,
-            PROGRAM_SOURCE,
             prompt=prompt,
             model=env.ctx.model,
             base_url=env.endpoint,

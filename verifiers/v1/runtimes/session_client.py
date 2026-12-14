@@ -1,8 +1,14 @@
 """Authenticated tool and worker requests from programs in the harness image."""
 
 import asyncio
+import struct
 
 import httpx
+
+# Stream frames carry a sequence number and byte count in network order.
+STREAM_HEADER = struct.Struct("!QI")
+STREAM_READY = 1 << 63
+STREAM_ERROR = (1 << 64) - 1
 
 
 class SessionClient(httpx.AsyncClient):

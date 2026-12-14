@@ -1,17 +1,16 @@
 """Run Hermes Agent against interception through its native ACP server."""
 
 import json
-from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
+from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.types import Message
 
-PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 
 
@@ -59,7 +58,7 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
         }
         if self.config.dialect != "auto":
             provider["transport"] = self.config.dialect
-        elif env.ctx.client.type == "eval":
+        elif isinstance(env.ctx.client, EvalClientConfig):
             provider["transport"] = "${HERMES_INTERCEPT_TRANSPORT}"
         config = {
             "model": model,
@@ -97,7 +96,6 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
             command=await stage_tool_program(
                 env,
                 self.HARNESS_TARGET,
-                PROGRAM_SOURCE,
                 python=f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
             ),
             prompt=prompt,

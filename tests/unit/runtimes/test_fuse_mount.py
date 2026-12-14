@@ -11,6 +11,7 @@ import stat
 import sys
 import types
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -29,6 +30,7 @@ from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.fuse_mount import (
     _MAX_STAT_CACHE_ENTRIES,
     WorkspaceFSClient,
+    WorkspaceFuseMount,
     _FuseClient,
     _make_fuse_ops,
 )
@@ -150,37 +152,32 @@ def fuse_stub(monkeypatch):
 
 
 @pytest.fixture
-async def workspace():
+async def fs_worker():
     async with provision_runtime(SubprocessConfig()) as runtime:
-        yield runtime, runtime.backend.workdir
+        root = runtime.backend.workdir
+        bridge = ExecutionConnection(runtime)
+        fs = WorkspaceFSClient(bridge, str(root))
+        try:
+            yield root, fs, bridge
+        finally:
+            await fs.close_reader()
+            await bridge.aclose()
+
+
+async def _call(fs, op, *args, **kwargs):
+    return fuse_mount._fs_result(op, json.loads(await fs.request(op, *args, **kwargs)))
 
 
 @pytest.fixture
 async def mounted_workspace(fs_worker):
     root, fs, _ = fs_worker
-    rpc = _LoopRPC(fs, asyncio.get_running_loop())
-    return root, fs, _make_fuse_ops(rpc, mountpoint=str(root))
-
-
-class _LoopRPC:
-    """Test bridge calling async `WorkspaceFSClient.call` from synchronous FUSE test threads."""
-
-    def __init__(
-        self, fs_client: Any, loop: asyncio.AbstractEventLoop, *, timeout: float = 5.0
-    ) -> None:
-        self._fs = fs_client
-        self._loop = loop
-        self._timeout = timeout
-
-    def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
-        fut = asyncio.run_coroutine_threadsafe(
-            self._fs.call(op, path, **kwargs), self._loop
-        )
-        try:
-            return fut.result(timeout=self._timeout)
-        except TimeoutError as exc:
-            self._loop.call_soon_threadsafe(fut.cancel)
-            raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
+    mount = WorkspaceFuseMount(MagicMock(), fs, mountpoint=str(root))
+    client = _FuseClient(await mount.listen())
+    try:
+        yield root, fs, _make_fuse_ops(client, mountpoint=str(root))
+    finally:
+        client.close()
+        await mount.unmount()
 
 
 async def test_lost_workspace_reply_retries_reads_but_never_appends_twice(tmp_path):
@@ -211,7 +208,7 @@ async def test_lost_workspace_reply_retries_reads_but_never_appends_twice(tmp_pa
         with pytest.raises(OSError) as exc:
             await asyncio.to_thread(client.call, "write", fh=1, offset=0, data="WA==")
         assert exc.value.errno == errno.EIO
-        assert await asyncio.to_thread(client.call, "stat", "file") == {"ok": True}
+        assert await asyncio.to_thread(client.call, "stat", "file") == {}
         # ctypes callbacks may arrive on a fresh Python thread on each syscall.
         with ThreadPoolExecutor(1) as pool:
             await asyncio.get_running_loop().run_in_executor(pool, client.call, "stat")
@@ -290,64 +287,33 @@ def test_fuse_limits_individual_stats_and_rechecks_after_invalidation(
     assert ops.getattr("/sub/c")["st_size"] == 9
 
 
-async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() -> None:
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_worker_failure_trips_circuit(mounted_workspace, monkeypatch, timeout):
+    _, fs, ops = mounted_workspace
+    await fs.start_worker()
+    monkeypatch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.2)
+    started = cancelled = 0
 
-    loop = asyncio.get_running_loop()
-
-    class HangingFS:
-        def __init__(self) -> None:
-            self.started = 0
-            self.cancelled = 0
-
-        async def call(self, op: str, path: str, **kwargs: Any) -> Any:
-            self.started += 1
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                self.cancelled += 1
-                raise
-
-    hung = HangingFS()
-    rpc_hung = _LoopRPC(hung, loop, timeout=0.1)
-    ops_hung = _make_fuse_ops(rpc_hung)
-
-    def probe_hung() -> int:
-        with pytest.raises(FuseOSError) as exc_info:
-            ops_hung.getattr("/top_level.txt")
-        return exc_info.value.errno
-
-    err = await asyncio.to_thread(probe_hung)
-    await asyncio.sleep(0.05)
-    leaked = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-    assert err == errno.ETIMEDOUT
-    # A single timeout trips the circuit without a second hung request.
-    assert await asyncio.to_thread(probe_hung) == errno.EIO
-    assert hung.started == 1
-    assert hung.cancelled == 1
-    assert leaked == []
-
-    class DeadFS:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def call(self, op: str, path: str, **kwargs: Any) -> Any:
-            self.calls += 1
+    async def fail(*args, **kwargs):
+        nonlocal started, cancelled
+        started += 1
+        if not timeout:
             raise SandboxError("workspace sandbox terminated (OOM)")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
 
-    dead = DeadFS()
-    rpc_dead = _LoopRPC(dead, loop, timeout=1.0)
-    ops_dead = _make_fuse_ops(rpc_dead)
-
-    def probe_circuit() -> None:
-        # 3 consecutive SandboxErrors map cleanly to FuseOSError(EIO) and trip the circuit breaker
-        for i in range(5):
-            with pytest.raises(FuseOSError) as exc_info:
-                ops_dead.getattr(f"/sub/file_{i}.txt")
-            assert exc_info.value.errno == errno.EIO
-
-    await asyncio.to_thread(probe_circuit)
-    # Calls 4 and 5 were short-circuited without hitting DeadFS
-    assert dead.calls == 3
+    monkeypatch.setattr(fs, "_call_worker", fail)
+    for i in range(5):
+        with pytest.raises(FuseOSError) as error:
+            await asyncio.to_thread(ops.getattr, f"/file{i}")
+        assert error.value.errno == (
+            errno.ETIMEDOUT if timeout and i == 0 else errno.EIO
+        )
+    assert started == (1 if timeout else 3)
+    assert cancelled == int(timeout)
 
 
 def test_circuit_allows_one_recovery_probe_and_still_closes_files(monkeypatch):
@@ -453,17 +419,17 @@ async def test_fuse_confines_symlinks(tmp_path, mounted_workspace) -> None:
 
     # 4. WorkspaceFSClient blocks reading through workspace-side symlinks that escape root or hit /dev/zero
     with pytest.raises(OSError) as e4:
-        await fs.call("open", "escape_abs", flags=os.O_RDONLY, mode=0)
+        await _call(fs, "open", "escape_abs", flags=os.O_RDONLY, mode=0)
     assert e4.value.errno == errno.EACCES
 
     with pytest.raises(OSError) as e5:
-        await fs.call("open", "dev_zero", flags=os.O_RDONLY, mode=0)
+        await _call(fs, "open", "dev_zero", flags=os.O_RDONLY, mode=0)
     assert e5.value.errno in (errno.EACCES, errno.EINVAL)
 
-    handle = await fs.call("open", "safe_rel", flags=os.O_RDONLY, mode=0)
-    ok = await fs.call("read", **handle, size=32, offset=0)
+    handle = await _call(fs, "open", "safe_rel", flags=os.O_RDONLY, mode=0)
+    ok = await _call(fs, "read", **handle, size=32, offset=0)
     assert base64.b64decode(ok["data"]) == b"hello safe"
-    await fs.call("release", **handle)
+    await _call(fs, "release", **handle)
 
 
 async def test_daemon_unlinks_boot_config_before_loading_hooks(tmp_path, monkeypatch):
@@ -548,35 +514,26 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
     await asyncio.to_thread(exercise_posix)
 
 
-@pytest.fixture
-async def fs_worker(workspace):
-    runtime, root = workspace
-    bridge = ExecutionConnection(runtime)
-    fs = WorkspaceFSClient(bridge, str(root))
-    try:
-        yield root, fs, bridge
-    finally:
-        await fs.close_reader()
-        await bridge.aclose()
-
-
 @pytest.mark.parametrize("limit", [3, 100])
 async def test_stat_read_ahead_is_bounded_positive_and_short_lived(
-    fs_worker, monkeypatch, limit
+    mounted_workspace, monkeypatch, limit
 ):
-    root, fs, _ = fs_worker
+    root, fs, ops = mounted_workspace
     monkeypatch.setattr(fuse_mount, "_MAX_CACHED_CHILDREN", limit)
     for name in "abcdef":
         (root / name).touch()
     for name in "aabc":
-        assert "peers" not in await fs.call("stat", name)
+        assert "peers" not in await _call(fs, "stat", name)
     now = 10.0
     monkeypatch.setattr(
         fuse_mount,
         "time",
-        types.SimpleNamespace(monotonic=lambda: now, time=fuse_mount.time.time),
+        types.SimpleNamespace(
+            monotonic=lambda: now,
+            time=fuse_mount.time.time,
+            perf_counter=fuse_mount.time.perf_counter,
+        ),
     )
-    ops = _make_fuse_ops(_LoopRPC(fs, asyncio.get_running_loop()))
 
     def lookup():
         nonlocal now
@@ -598,9 +555,9 @@ async def test_stat_read_ahead_is_bounded_positive_and_short_lived(
 
 @pytest.mark.parametrize("mode", ["worker", "wide"])
 async def test_large_directory_keeps_all_names_without_caching_stats(
-    fs_worker, monkeypatch, mode
+    mounted_workspace, monkeypatch, mode
 ):
-    root, fs, _ = fs_worker
+    root, _, ops = mounted_workspace
     if mode == "wide":
         monkeypatch.setattr(fuse_mount, "_MAX_FS_REPLY_BYTES", 160)
     else:
@@ -608,7 +565,6 @@ async def test_large_directory_keeps_all_names_without_caching_stats(
     names = {"a", "b", "c", "tab\tline\n"}
     for name in names:
         (root / name).write_text("hello")
-    ops = _make_fuse_ops(_LoopRPC(fs, asyncio.get_running_loop()))
     assert set(await asyncio.to_thread(ops.readdir, "/", 0)) == names | {".", ".."}
     assert not ops._dir_cache
     assert (await asyncio.to_thread(ops.getattr, "/b"))["st_size"] == 5
@@ -617,7 +573,7 @@ async def test_large_directory_keeps_all_names_without_caching_stats(
 async def test_request_delayed_at_loopback_cannot_get_a_fresh_timeout(fs_worker):
     root, fs, _ = fs_worker
     with pytest.raises(OSError) as expired:
-        await fs.call("mkdir", "late", mode=0o755, expires=1.0)
+        await _call(fs, "mkdir", "late", mode=0o755, expires=1.0)
     assert expired.value.errno == errno.ETIMEDOUT
     assert fs._opening is None and not (root / "late").exists()
 
@@ -626,7 +582,7 @@ async def test_worker_start_failure_prevents_workspace_mutation(fs_worker):
     root, fs, _ = fs_worker
     fs.python = "/bin/false"
     with pytest.raises(OSError, match="worker failed to start"):
-        await fs.call("mkdir", "unexpected", mode=0o755)
+        await _call(fs, "mkdir", "unexpected", mode=0o755)
     assert not (root / "unexpected").exists()
 
 
@@ -638,10 +594,10 @@ async def test_repeated_timeouts_share_one_worker_start(fs_worker, monkeypatch):
             patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.1)
             for _ in range(3):
                 with pytest.raises(OSError) as exc:
-                    await fs.call("stat", "ready")
+                    await _call(fs, "stat", "ready")
                 assert exc.value.errno == errno.ETIMEDOUT
             assert len(bridge._active_mutations) == 1
-    await fs.call("stat", "ready")
+    await _call(fs, "stat", "ready")
     assert len(bridge.workers) == 1
 
 
@@ -650,16 +606,16 @@ async def test_timed_out_write_does_not_run_when_worker_input_unblocks(
 ):
     root, fs, bridge = fs_worker
     (root / "ready").touch()
-    await fs.call("stat", "ready")
+    await _call(fs, "stat", "ready")
     async with fs._sending:
         with monkeypatch.context() as patch:
             patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.05)
             with pytest.raises(OSError) as exc:
-                await fs.call("mkdir", "late", mode=0o755)
+                await _call(fs, "mkdir", "late", mode=0o755)
         assert exc.value.errno == errno.ETIMEDOUT
         assert not fs._pending
         assert not bridge._active_mutations
-    await fs.call("stat", "ready")
+    await _call(fs, "stat", "ready")
     assert not (root / "late").exists()
 
 
@@ -667,7 +623,9 @@ async def test_worker_rejects_a_write_delivered_after_timeout(fs_worker, monkeyp
     root, fs, bridge = fs_worker
     target = root / "data"
     target.write_bytes(b"abc")
-    handle = await fs.call("open", target.name, flags=os.O_WRONLY | os.O_APPEND, mode=0)
+    handle = await _call(
+        fs, "open", target.name, flags=os.O_WRONLY | os.O_APPEND, mode=0
+    )
     (worker,) = bridge.workers.values()
     sent = []
 
@@ -678,13 +636,13 @@ async def test_worker_rejects_a_write_delivered_after_timeout(fs_worker, monkeyp
         patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.05)
         patch.setattr(worker.process, "write", delay)
         with pytest.raises(OSError) as exc:
-            await fs.call("write", **handle, offset=0, data="WA==")
+            await _call(fs, "write", **handle, offset=0, data="WA==")
     assert exc.value.errno == errno.ETIMEDOUT
     # Transport accepted the input, but the workspace worker was suspended.
     [(data, kwargs)] = sent
     await worker.process.write(data, **kwargs)
-    await fs.call("write", **handle, offset=0, data="WQ==")
-    await fs.call("release", **handle)
+    await _call(fs, "write", **handle, offset=0, data="WQ==")
+    await _call(fs, "release", **handle)
     assert target.read_bytes() == b"abcY"
 
 
@@ -694,7 +652,7 @@ async def test_open_reply_before_lost_send_acknowledgement(
 ):
     root, fs, bridge = fs_worker
     (root / "ready").touch()
-    await fs.call("stat", "ready")
+    await _call(fs, "stat", "ready")
     (worker,) = bridge.workers.values()
     send = worker.process.write
 
@@ -712,7 +670,7 @@ async def test_open_reply_before_lost_send_acknowledgement(
     with monkeypatch.context() as patch:
         patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.25)
         patch.setattr(worker.process, "write", lose_ack)
-        opened = fs.call("open", "ready", mode=0, flags=os.O_RDONLY)
+        opened = _call(fs, "open", "ready", mode=0, flags=os.O_RDONLY)
         if failure != "cancel":
             handle = await opened
         else:
@@ -720,29 +678,29 @@ async def test_open_reply_before_lost_send_acknowledgement(
                 await opened
     if failure == "cancel":
         with pytest.raises(OSError) as closed:
-            await fs.call("fstat", fh=1)
+            await _call(fs, "fstat", fh=1)
         assert closed.value.errno == errno.EBADF
     else:
-        await fs.call("fstat", **handle)
-        await fs.call("release", **handle)
+        await _call(fs, "fstat", **handle)
+        await _call(fs, "release", **handle)
 
 
 async def test_lost_opens_and_closes_are_reaped_on_next_request(fs_worker, monkeypatch):
     root, fs, _ = fs_worker
     (root / "held").touch()
-    keep = await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
-    closing = await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
+    keep = await _call(fs, "open", "held", flags=os.O_RDONLY, mode=0)
+    closing = await _call(fs, "open", "held", flags=os.O_RDONLY, mode=0)
     with monkeypatch.context() as patch:
         patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.1)
         async with fs._sending:
             with pytest.raises(OSError, match="timed out"):
-                await fs.call("release", **closing)
+                await _call(fs, "release", **closing)
     # Lose the reply after the open succeeds, even on a busy test runner.
     with monkeypatch.context() as patch:
         frame = asyncio.get_running_loop().create_future()
         patch.setattr(fs, "_deliver", frame.set_result)
         opening = asyncio.create_task(
-            fs.call("open", "held", flags=os.O_RDONLY, mode=0)
+            _call(fs, "open", "held", flags=os.O_RDONLY, mode=0)
         )
         late = await asyncio.wait_for(frame, 5)
         opening.cancel()
@@ -751,17 +709,17 @@ async def test_lost_opens_and_closes_are_reaped_on_next_request(fs_worker, monke
     fs._deliver(late)
     for fh in (closing["fh"], json.loads(late.partition(b" ")[2])["fh"]):
         with pytest.raises(OSError) as closed:
-            await fs.call("fstat", fh=fh)
+            await _call(fs, "fstat", fh=fh)
         assert closed.value.errno == errno.EBADF
-    await fs.call("fstat", **keep)
-    await fs.call("release", **keep)
+    await _call(fs, "fstat", **keep)
+    await _call(fs, "release", **keep)
     assert not fs._releases
 
 
 async def test_release_does_not_wait_for_the_worker_to_run(fs_worker, monkeypatch):
     root, fs, bridge = fs_worker
     (root / "held").touch()
-    handle = await fs.call("open", "held", flags=os.O_RDONLY, mode=0)
+    handle = await _call(fs, "open", "held", flags=os.O_RDONLY, mode=0)
     (worker,) = bridge.workers.values()
     queued = []
 
@@ -771,12 +729,12 @@ async def test_release_does_not_wait_for_the_worker_to_run(fs_worker, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(fuse_mount, "FUSE_OP_TIMEOUT", 0.1)
         patch.setattr(worker.process, "write", accept)
-        assert await fs.call("release", **handle) == {}
+        assert await _call(fs, "release", **handle) == {}
     assert not fs._pending
     [(data, options)] = queued
     await worker.process.write(data, **options)
     with pytest.raises(OSError) as closed:
-        await fs.call("fstat", **handle)
+        await _call(fs, "fstat", **handle)
     assert closed.value.errno == errno.EBADF
 
 
@@ -785,7 +743,7 @@ async def test_worker_batches_queued_reads_in_order_around_a_write(
 ):
     root, fs, bridge = fs_worker
     (root / "file").write_bytes(b"A")
-    handle = await fs.call("open", "file", flags=os.O_RDWR, mode=0)
+    handle = await _call(fs, "open", "file", flags=os.O_RDWR, mode=0)
     (worker,) = bridge.workers.values()
     send = worker.process.write
     sizes = []
@@ -797,7 +755,7 @@ async def test_worker_batches_queued_reads_in_order_around_a_write(
         await send(data, **kwargs)
 
     async def read():
-        result = await fs.call("read", **handle, offset=0, size=1)
+        result = await _call(fs, "read", **handle, offset=0, size=1)
         return base64.b64decode(result["data"])
 
     monkeypatch.setattr(worker.process, "write", delayed)
@@ -806,7 +764,7 @@ async def test_worker_batches_queued_reads_in_order_around_a_write(
             read(),
             read(),
             read(),
-            fs.call("write", **handle, offset=0, data="Qg=="),
+            _call(fs, "write", **handle, offset=0, data="Qg=="),
             read(),
             read(),
         )
@@ -815,20 +773,20 @@ async def test_worker_batches_queued_reads_in_order_around_a_write(
         gate.set()
         assert await calls == [b"A", b"A", b"A", {"written": 1}, b"B", b"B"]
     assert sizes == [1, 2, 1, 2]
-    await fs.call("release", **handle)
+    await _call(fs, "release", **handle)
 
 
 async def test_oversized_reply_resynchronizes_before_next_read(fs_worker, monkeypatch):
     root, fs, _ = fs_worker
     (root / "large").write_bytes(b"x" * 262144)
-    handle = await fs.call("open", "large", flags=os.O_RDONLY, mode=0)
+    handle = await _call(fs, "open", "large", flags=os.O_RDONLY, mode=0)
     monkeypatch.setattr(fuse_mount, "_MAX_FS_REPLY_BYTES", 512)
     with pytest.raises(OSError) as exc:
-        await fs.call("read", **handle, offset=0, size=262144)
+        await _call(fs, "read", **handle, offset=0, size=262144)
     assert exc.value.errno == errno.EOVERFLOW
-    small = await fs.call("read", **handle, offset=0, size=3)
+    small = await _call(fs, "read", **handle, offset=0, size=3)
     assert base64.b64decode(small["data"]) == b"xxx"
-    await fs.call("release", **handle)
+    await _call(fs, "release", **handle)
     assert not fs._pending
 
 
@@ -837,20 +795,23 @@ async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -
     (ws_dir / "hello.txt").write_text("from worker")
 
     # Multiple calls execute over one persistent stdio worker (0 per-op process spawns)
-    st = await fs.call("stat", "hello.txt")
+    st = await _call(fs, "stat", "hello.txt")
     assert fuse_mount._to_fuse_stat(st["st"])["st_size"] == 11
-    entries = await fs.call("readdir", "")
+    entries = await _call(fs, "readdir", "")
     assert entries["entries"]["hello.txt"] == st["st"]
-    handle = await fs.call("open", "out.bin", flags=os.O_CREAT | os.O_RDWR, mode=0o600)
-    await fs.call(
+    handle = await _call(
+        fs, "open", "out.bin", flags=os.O_CREAT | os.O_RDWR, mode=0o600
+    )
+    await _call(
+        fs,
         "write",
         **handle,
         offset=0,
         data=base64.b64encode(b"0123456789").decode("ascii"),
     )
-    ranged = await fs.call("read", **handle, offset=3, size=4)
+    ranged = await _call(fs, "read", **handle, offset=3, size=4)
     assert base64.b64decode(ranged["data"]) == b"3456"
-    await fs.call("release", **handle)
+    await _call(fs, "release", **handle)
     (worker,) = bridge.workers.values()
     assert not worker.streams  # No HTTP replay queues for the local FUSE reader.
 
@@ -866,18 +827,18 @@ async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -
         ("rename", "hello.txt", {"dst": "escape_link/pwned.txt"}),
     ):
         with pytest.raises(OSError) as exc_info:
-            await fs.call(op, path, **options)
+            await _call(fs, op, path, **options)
         assert exc_info.value.errno == errno.EACCES
     assert (outside_dir / "secret.txt").read_text() == "do-not-delete"
 
 
-async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> None:
-    ws_dir, fs, _ = fs_worker
+async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(
+    mounted_workspace,
+) -> None:
+    ws_dir, _, ops = mounted_workspace
     (ws_dir / "present.txt").write_text("abc")
     os.mkfifo(ws_dir / "fifo")
     (ws_dir / "broken").symlink_to("missing")
-    rpc = _LoopRPC(fs, asyncio.get_running_loop())
-    ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
 
     def check_ops() -> None:
         assert ops.getattr("/")["st_mode"] == ws_dir.stat().st_mode

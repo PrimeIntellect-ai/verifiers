@@ -3,6 +3,8 @@
 import json
 import sys
 
+from verifiers.v1.harnesses.utils.gate_client import ToolGate
+
 
 def deny(reason: str) -> None:
     print(json.dumps({"decision": "deny", "reason": reason}))
@@ -10,7 +12,7 @@ def deny(reason: str) -> None:
 
 def main() -> None:
     try:
-        gate = ToolGate()  # noqa: F821 - bundled with this program
+        gate = ToolGate()
         call = json.load(sys.stdin)["toolCall"]
         decision = gate(call["name"], call.get("args"), call.get("id"))
     except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run

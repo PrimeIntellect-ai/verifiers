@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import sys
 import uuid
@@ -11,6 +10,7 @@ from typing import Literal, TypeVar
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
 
+from verifiers.v1 import errors
 from verifiers.v1.acp import ACPHarness
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects import chat_stream
@@ -29,14 +29,13 @@ from verifiers.v1.harnesses.utils.remote_shell import (
 )
 from verifiers.v1.runtimes import ProgramResult, Runtime, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.runtime import python_program
 from verifiers.v1.types import Messages
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
-# The program runs in the prepared image, isolated from imports in the workspace.
-CHAT_PROGRAM_SOURCE = "\n".join(
-    inspect.getsource(module)
-    for module in (session_client, chat_stream, mcp, compaction, core)
+CHAT_PROGRAM = python_program(
+    core, session_client, chat_stream, mcp, compaction, errors
 )
 
 
@@ -54,31 +53,33 @@ class CompactionConfig(BaseConfig):
 
 
 async def _stage_program(
-    runtime: Runtime, source: str, request: dict, *, python: str | None = None
+    runtime: Runtime, program: bytes, request: dict, *, python: str | None = None
 ) -> list[str]:
     """The prepared interpreter gets a private request file, keeping prompts and keys off argv."""
     if python is None:
         python = sys.executable if runtime.type == "subprocess" else "python3"
     prefix = runtime.temp_path(f"vf-{uuid.uuid4().hex}")
-    script, config = f"{prefix}.py", f"{prefix}.json"
+    script, config = f"{prefix}.pyz", f"{prefix}.json"
     await asyncio.gather(
-        runtime.write(script, source.encode()),
+        runtime.write(script, program),
         runtime.write(config, json.dumps(request).encode()),
     )
     return [python, "-I", "-u", script, config]
 
 
 async def stage_tool_program(
-    env: ExecutionEnv, target: str, source: str, *, python: str | None = None, **options
+    env: ExecutionEnv, target: str, *, python: str | None = None, **options
 ) -> list[str]:
     """Package a Python agent or hook with the same fail-closed workspace gate."""
+    name = target.replace("-", "_")
+    main = Path(__file__).parents[1] / name / "program.py"
     return await _stage_program(
         env.harness,
-        inspect.getsource(gate_client) + "\n" + source,
+        python_program(main, gate_client),
         {
             "api_key": env.secret,
             "gate_url": env.gate_url,
-            "native_tools": sorted(shell_tool_names(target.replace("-", "_"))),
+            "native_tools": sorted(shell_tool_names(name)),
             **options,
         },
         python=python,
@@ -115,7 +116,7 @@ async def worker_command(
     """Connect the agent's stdio to a registered worker in the workspace."""
     return await _stage_program(
         env.harness,
-        inspect.getsource(session_client) + "\n" + inspect.getsource(execution_bridge),
+        python_program(execution_bridge, session_client),
         {
             "base_url": env.base_url,
             "secret": env.secret,
@@ -203,13 +204,13 @@ async def launch_chat_program(
         servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),
     )
     return await run_python_program(
-        env, config.resolved_env, CHAT_PROGRAM_SOURCE, vars(request)
+        env, config.resolved_env, CHAT_PROGRAM, vars(request)
     )
 
 
 async def run_python_program(
-    env: ExecutionEnv, process_env: dict[str, str], source: str, request: dict
+    env: ExecutionEnv, process_env: dict[str, str], program: bytes, request: dict
 ) -> ProgramResult:
     """Pass a program its private JSON request file as the only argument."""
-    command = await _stage_program(env.harness, source, request)
+    command = await _stage_program(env.harness, program, request)
     return await env.harness.run(command, process_env, program=env.program)

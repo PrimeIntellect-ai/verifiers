@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
+import io
 import json
 import uuid
+import zipfile
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import PurePosixPath
-from types import MappingProxyType
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType, ModuleType
 from typing import Any, Self
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -21,6 +25,26 @@ from verifiers.v1.runtimes.base import (
     RuntimeBackend,
     RuntimeProcess,
 )
+
+
+@lru_cache
+def python_program(main: Path | ModuleType, *modules: ModuleType) -> bytes:
+    """Build an isolated zipapp from a harness entry point and its VF imports."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as app:
+        app.writestr(
+            "__main__.py",
+            main.read_bytes() if isinstance(main, Path) else inspect.getsource(main),
+        )
+        packages = set()
+        for module in modules:
+            path = PurePosixPath(*module.__name__.split(".")).with_suffix(".py")
+            app.writestr(str(path), inspect.getsource(module))
+            packages.update(parent for parent in path.parents if parent.parts)
+        # Never import a local installation of verifiers or its package initializers.
+        for package in packages:
+            app.writestr(f"{package}/__init__.py", b"")
+    return data.getvalue()
 
 
 async def run_control(runtime: Runtime, argv: list[str]) -> ProgramResult:

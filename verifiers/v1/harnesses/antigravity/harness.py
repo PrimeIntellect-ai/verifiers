@@ -2,7 +2,6 @@
 
 import json
 import shlex
-from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
@@ -32,9 +31,6 @@ GATEWAY_FAMILY_FALLBACK_MODEL = "gemini-4-neon"
 # and rewrites the wire model to `ctx.model`.
 DISABLED_UTILITY_MODEL = "gemini-api://127.0.0.1:1/models/disabled"
 TRANSPORT_ERROR_MARKER = "⚠ There was a network issue connecting to the server"
-
-HERE = Path(__file__).resolve().parent
-GATE_HOOK = (HERE / "gate.py").read_text()
 
 
 class AntigravityHarnessConfig(HarnessConfig):
@@ -105,7 +101,9 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
         if not self.config.web_search:
             disabled.add("search_web")
         gate_program = await stage_tool_program(
-            env, self.HARNESS_TARGET, GATE_HOOK, disabled=sorted(disabled)
+            env,
+            self.HARNESS_TARGET,
+            disabled=sorted(disabled),
         )
         hook = {"type": "command", "command": shlex.join(gate_program), "timeout": 120}
         hooks = {

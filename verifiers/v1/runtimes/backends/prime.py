@@ -7,23 +7,24 @@ import contextlib
 import io
 import logging
 import math
+import posixpath
 import shlex
 import tempfile
 import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar
+from pathlib import Path
+from typing import Any, ClassVar, TypeVar
 from urllib.parse import urlsplit
 
 from prime_sandboxes.models import validate_egress_lists
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
-from verifiers.v1.errors import SandboxError
+from verifiers.v1.errors import SandboxError, boundary
 from verifiers.v1.runtimes.base import (
     SERVICE_PORT,
     BaseRuntimeInfo,
@@ -47,6 +48,7 @@ from verifiers.v1.utils.retries import retrying
 from verifiers.v1.utils.scope import run_scope
 
 logger = get_logger(__name__)
+_T = TypeVar("_T")
 
 _CHECKPOINT_DURABLE_SECONDS = 600
 """How long a snapshot may take to become restorable. With 1,000 boxes paused together
@@ -94,26 +96,6 @@ class _SharedClient:
 # batch calls. Keyed by loop (not plain process-global) so a client's tasks stay on the
 # loop that created it.
 _shared_clients: dict[asyncio.AbstractEventLoop, _SharedClient] = {}
-
-
-async def _guard_uncancelled(coro: Any, label: str) -> Any:
-    """Convert an uncancelled inner `CancelledError` into `SandboxError(unavailable)`.
-
-    When a pooled command stream or Rust future aborts without the calling asyncio
-    `Task` itself having been cancelled (`task.cancelling()` unchanged), surfacing a
-    bare `CancelledError` escapes `except Exception:` boundaries and aborts the test
-    or eval runner instead of triggering rollout/episode `SandboxError` retries.
-    """
-    task = asyncio.current_task()
-    cancels_before = task.cancelling() if task is not None else 0
-    try:
-        return await coro
-    except asyncio.CancelledError as err:
-        if task is not None and task.cancelling() > cancels_before:
-            raise
-        raise SandboxError(
-            f"{label}: command stream cancelled unexpectedly (unavailable)"
-        ) from err
 
 
 def _lease_client() -> Any:
@@ -300,6 +282,7 @@ class PrimeProcess(RuntimeProcess):
             return
         if self._exit_code is None:
             await self._backend._awake.wait()
+            assert self._backend.info.id is not None
             self._process = await _attach_process_at(
                 self._backend._client,
                 self._backend.info.id,
@@ -421,6 +404,7 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
 
 
 class PrimeBackend(RuntimeBackend):
+    info: PrimeRuntimeInfo
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
     SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True
@@ -437,7 +421,7 @@ class PrimeBackend(RuntimeBackend):
         self._workdir_override = config.workdir
         self.config = config.model_copy(update={"workdir": config.workdir or "/app"})
         self.info = PrimeRuntimeInfo(**self.config.model_dump())
-        self._client = None
+        self._client: Any = None
         # A LAN network (id, tags) to join as the sandbox boots: prime-sandboxes joins it
         # once it is running, within `wait_for_creation` on the creating client.
         self.lan: tuple[str, list[str]] | None = None
@@ -475,42 +459,32 @@ class PrimeBackend(RuntimeBackend):
     def _create_request(self, scope: str) -> Any:
         from prime_sandboxes import CreateSandboxRequest
 
-        # Map the resources onto prime's API (minutes, split GPU; memory/disk are already
-        # GB). gpu_type/region are only sent when set (else provider-chosen).
-        gpu_type, gpu_count = parse_gpu(self.config.gpu)
-        idle_minutes = (
-            max(1, math.ceil(self.config.idle_timeout / 60))
-            if self.config.idle_timeout is not None
-            else None
-        )
-        options: dict[str, Any] = {
-            "cpu_cores": self.config.cpu,
-            "memory_gb": self.config.memory,
-            "gpu_count": gpu_count,
-            "timeout_minutes": -1,
-            "idle_timeout_minutes": idle_minutes,
-            "gpu_type": gpu_type,
-            "region": self.config.region,
-        }
-        if self.config.mounts:
-            options["volumes"] = [
-                {"mount_path": target, **mount.model_dump()}
-                for target, mount in self.config.mounts.items()
-            ]
-        memory = bool(self.config.checkpoint and self.config.restore_memory)
-        if memory:
-            source: dict[str, Any] = {
-                "checkpoint_id": self.config.checkpoint,
-                "restore_memory": True,
-            }
-            options = {"timeout_minutes": -1, "idle_timeout_minutes": idle_minutes}
-        elif self.config.checkpoint:
-            source = {"checkpoint_id": self.config.checkpoint}
+        cfg = self.config
+        options: dict[str, Any] = {"timeout_minutes": -1}
+        if cfg.idle_timeout is not None:
+            options["idle_timeout_minutes"] = max(1, math.ceil(cfg.idle_timeout / 60))
+        if cfg.checkpoint:
+            options["checkpoint_id"] = cfg.checkpoint
         else:
-            source = {
-                "docker_image": self.config.image,
-                "disk_size_gb": self.config.disk,
-            }
+            options.update(docker_image=cfg.image, disk_size_gb=cfg.disk)
+        if cfg.checkpoint and cfg.restore_memory:
+            # Restored processes already own their resources and environment.
+            options["restore_memory"] = True
+        else:
+            gpu, count = parse_gpu(cfg.gpu)
+            options.update(
+                cpu_cores=cfg.cpu,
+                memory_gb=cfg.memory,
+                gpu_type=gpu,
+                gpu_count=count,
+                region=cfg.region,
+                environment_vars=self.env,
+            )
+            if cfg.mounts:
+                options["volumes"] = [
+                    {"mount_path": target, **mount.model_dump()}
+                    for target, mount in cfg.mounts.items()
+                ]
         if self.lan is not None:
             options["lan_network_id"], options["lan_tags"] = self.lan
         if self.boot_offline:
@@ -519,8 +493,6 @@ class PrimeBackend(RuntimeBackend):
         return CreateSandboxRequest(
             name=self.name,
             labels=list(dict.fromkeys(labels)),
-            **({} if memory else {"environment_vars": self.env}),
-            **source,
             **{k: v for k, v in options.items() if v is not None},
         )
 
@@ -543,6 +515,7 @@ class PrimeBackend(RuntimeBackend):
         # Check `/etc/hosts` directly rather than `getent hosts`: offline VMs
         # (`boot_offline=True`) block DNS to `8.8.8.8`, so an NSS fallback to DNS
         # stalls for 5–20 s on glibc's resolver timeout.
+        assert self.config.workdir is not None
         init_cmd = (
             f"mkdir -p {shlex.quote(self.config.workdir)} && "
             '({ h="$(cat /proc/sys/kernel/hostname)" && '
@@ -564,16 +537,15 @@ class PrimeBackend(RuntimeBackend):
 
         started = time.perf_counter()
         self._client = _lease_client()
-        memory = bool(self.config.checkpoint and self.config.restore_memory)
         scope = run_scope()
         try:
             request = self._create_request(scope)
-            if memory:
+            if request.restore_memory:
                 # A save returns before its snapshot is uploaded: a box on another
                 # node restores only a durable one. One that never gets there fails
                 # this boot, and the rollout starts over.
-                await self._wait_durable(self.config.checkpoint)
-            attempts = _FORK_ATTEMPTS if memory else 1
+                await self._wait_durable(request.checkpoint_id)
+            attempts = _FORK_ATTEMPTS if request.restore_memory else 1
             for attempt in range(attempts):
                 async with (
                     creation_limiter(
@@ -624,10 +596,8 @@ class PrimeBackend(RuntimeBackend):
                 if self.config.checkpoint
                 else "",
             )
-            if memory:
-                # The paused box was already prepared; its processes run again.
-                return
-            await self._prepare_booted()
+            if not request.restore_memory:
+                await self._prepare_booted()
         except (
             Exception
         ) as e:  # provisioning failure is one rollout's problem, not the eval's
@@ -1170,78 +1140,60 @@ class PrimeBackend(RuntimeBackend):
         ):
             return
         config = network or self.config
-        try:
+        async with boundary(SandboxError, "prime egress policy failed"):
             if routes is None:
                 policy = {"allow": ["*"]}
-            else:
-                hosts = list(
-                    dict.fromkeys(
-                        h for h in (urlsplit(route).hostname for route in routes) if h
-                    )
+            elif config.allow == ["*"]:
+                policy = (
+                    {"deny": list(config.block)} if config.block else {"allow": ["*"]}
                 )
-                if config.allow == ["*"]:
-                    policy = (
-                        {"deny": list(config.block)}
-                        if config.block
-                        else {"allow": ["*"]}
-                    )
-                else:
-                    entries = list(dict.fromkeys([*hosts, *config.allow]))
-                    validate_egress_lists(entries, None)
-                    policy = {"allow": entries} if entries else {"deny": ["*"]}
+            else:
+                hosts = [host for route in routes if (host := urlsplit(route).hostname)]
+                entries = list(dict.fromkeys([*hosts, *config.allow]))
+                validate_egress_lists(entries, None)
+                policy = {"allow": entries} if entries else {"deny": ["*"]}
+
             async with self._egress_lock:
                 if policy == self._applied_egress:
                     return
-                was_initial = self._applied_egress is None
+                offline = (
+                    self.boot_offline
+                    and self._applied_egress is None
+                    and policy == {"deny": ["*"]}
+                )
                 self._applied_egress = None
-                if policy == {"deny": ["*"]} and self.boot_offline and was_initial:
-                    # Booted with `network_allowlist=[]` (deny-all); confirm the platform has
-                    # finished applying that initial policy instead of bumping its generation.
-                    status = await self._client.get_network(self.info.id)
-                    current = status.policy
+                status = None
+                if offline:
+                    # Keep the boot policy's generation if it already denies all egress.
+                    initial = await self._client.get_network(self.info.id)
+                    current = initial.policy
                     if (
-                        current.allowlist != []
-                        or current.denylist is not None
-                        or current.rules
+                        current.allowlist == []
+                        and current.denylist is None
+                        and not current.rules
                     ):
+                        status = initial
+
+                attempts, seconds = (1, 60) if offline else (2, 45)
+                for attempt in range(attempts):
+                    if status is None:
                         status = await self._client.set_network(self.info.id, **policy)
                     try:
-                        async with asyncio.timeout(60):
+                        async with asyncio.timeout(seconds):
                             delay = 0.1
                             while not status.applied:
                                 await asyncio.sleep(delay)
                                 delay = min(delay * 1.5, 0.75)
                                 status = await self._client.get_network(self.info.id)
-                    except TimeoutError as e:
-                        raise SandboxError(
-                            "prime egress policy was not applied within 60s on sandbox "
-                            f"{self.info.id}; refusing to start the agent unrestricted"
-                        ) from e
-                else:
-                    for attempt in range(2):
-                        status = await self._client.set_network(self.info.id, **policy)
-                        try:
-                            async with asyncio.timeout(45):
-                                delay = 0.1
-                                while not status.applied:
-                                    await asyncio.sleep(delay)
-                                    delay = min(delay * 1.5, 0.75)
-                                    status = await self._client.get_network(
-                                        self.info.id
-                                    )
-                            break
-                        except TimeoutError as e:
-                            if attempt == 0:
-                                continue
+                        break
+                    except TimeoutError as exc:
+                        if attempt + 1 == attempts:
                             raise SandboxError(
-                                "prime egress policy was not applied within 90s on sandbox "
+                                f"prime egress policy was not applied within {attempts * seconds}s on sandbox "
                                 f"{self.info.id}; refusing to start the agent unrestricted"
-                            ) from e
+                            ) from exc
+                        status = None
                 self._applied_egress = policy
-        except SandboxError:
-            raise
-        except Exception as e:
-            raise SandboxError(f"prime egress policy failed: {e}") from e
         self._egress_enforced = routes is not None
         logger.debug(
             "Applied egress policy to prime runtime %s allow=%s block=%s",
@@ -1249,6 +1201,47 @@ class PrimeBackend(RuntimeBackend):
             policy.get("allow"),
             policy.get("deny"),
         )
+
+    async def _open_process(
+        self,
+        runtime: Runtime,
+        command: str,
+        env: dict[str, str],
+        working_dir: str | None = None,
+    ) -> Any:
+        assert self.info.id is not None
+        await self._awake.wait()
+        task = asyncio.current_task()
+        cancels = task.cancelling() if task else 0
+        try:
+            return await self._client.open_process(
+                self.info.id,
+                command,
+                working_dir=working_dir or self.config.workdir,
+                env=runtime.process_env(env),
+                user=runtime.user,
+            )
+        except asyncio.CancelledError as exc:
+            # A cancelled SDK stream is a retryable failure of this sandbox.
+            # Only cancellation of our caller should stop the whole rollout.
+            if task and task.cancelling() > cancels:
+                raise
+            raise SandboxError(
+                "prime command stream cancelled unexpectedly (unavailable)"
+            ) from exc
+        except Exception as exc:
+            raise SandboxError(f"prime exec failed: {exc}") from exc
+
+    async def exec(
+        self,
+        runtime: Runtime,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        working_dir: str | None = None,
+    ) -> RuntimeProcess:
+        process = await self._open_process(runtime, shlex.join(argv), env, working_dir)
+        return PrimeProcess(process, self)
 
     async def run(
         self,
@@ -1259,33 +1252,11 @@ class PrimeBackend(RuntimeBackend):
         program: Program | None = None,
         working_dir: str | None = None,
     ) -> ProgramResult:
-        assert self.info.id is not None
-        await self._awake.wait()
-        try:
-            # Command sessions survive task cleanup of shared scratch directories.
-            # Close stdin explicitly: the live-process API keeps it open by default.
-            process = await _guard_uncancelled(
-                self._client.open_process(
-                    self.info.id,
-                    "exec "
-                    + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
-                    working_dir=working_dir or self.config.workdir,
-                    env=runtime.process_env(env),
-                    user=runtime.user,
-                ),
-                "prime exec failed",
-            )
-        except SandboxError:
-            raise
-        except Exception as e:
-            raise SandboxError(f"prime exec failed: {e}") from e
-        if program is not None:
-            program.job = {"session": process.session_uuid}
-        try:
-            return await self._collect(process)
-        finally:
-            if program is not None:
-                program.job = None
+        # Unlike a streaming worker, a command must see EOF on stdin.
+        process = await self._open_process(
+            runtime, f"exec {shlex.join(argv)} < /dev/null", env, working_dir
+        )
+        return await self._collect(process, program)
 
     async def attach(
         self,
@@ -1309,18 +1280,12 @@ class PrimeBackend(RuntimeBackend):
                 # new snapshot is waited out: a box that stays paused fails here.
                 if snapshots == self._snapshots:
                     raise SandboxError(f"prime attach failed: {e}") from e
-        if program is not None:
-            program.job = dict(job)
-        try:
-            return await self._collect(process)
-        finally:
-            if program is not None:
-                program.job = None
+        return await self._collect(process, program)
 
-    async def _collect(self, process: Any) -> ProgramResult:
-        """Wait for `process` and keep the tail of each output stream. A memory
-        snapshot stops the box, which ends the stream but not the process: attach to
-        it again when the box runs."""
+    async def _collect(self, process: Any, program: Program | None) -> ProgramResult:
+        """Track the same job across VM pauses and keep the tail of both pipes."""
+        if program is not None:
+            program.job = {"session": process.session_uuid}
         try:
             while True:
                 snapshots = self._snapshots
@@ -1346,6 +1311,8 @@ class PrimeBackend(RuntimeBackend):
         ) as e:  # a sandbox/API failure is one rollout's problem, not the eval's
             raise SandboxError(f"prime exec failed: {e}") from e
         finally:
+            if program is not None:
+                program.job = None
             # Closing signals and reaps a running process, then releases its stream.
             await run_shielded(process.aclose())
         return ProgramResult(
@@ -1353,33 +1320,6 @@ class PrimeBackend(RuntimeBackend):
             stdout=stdout.decode(errors="replace"),
             stderr=stderr.decode(errors="replace"),
         )
-
-    async def exec(
-        self,
-        runtime: Runtime,
-        argv: list[str],
-        env: dict[str, str],
-        *,
-        working_dir: str | None = None,
-    ) -> RuntimeProcess:
-        assert self.info.id is not None
-        await self._awake.wait()
-        try:
-            process = await _guard_uncancelled(
-                self._client.open_process(
-                    self.info.id,
-                    shlex.join(argv),
-                    working_dir=working_dir or self.config.workdir,
-                    env=runtime.process_env(env),
-                    user=runtime.user,
-                ),
-                "prime streaming process failed to start",
-            )
-        except SandboxError:
-            raise
-        except Exception as e:
-            raise SandboxError(f"prime streaming process failed to start: {e}") from e
-        return PrimeProcess(process, self)
 
     async def expose(self, port: int) -> str:
         """Publish `port` through a LAN network whose `internet` rule exposes it on this
@@ -1435,22 +1375,53 @@ class PrimeBackend(RuntimeBackend):
         except Exception as e:
             raise SandboxError(f"prime background launch failed: {e}") from e
 
+    async def _transfer(
+        self, verb: str, path: str, transfer: Callable[[str], Awaitable[_T]]
+    ) -> _T:
+        """The file gateway expects absolute paths and can retry transient failures."""
+        from prime_sandboxes import (
+            SandboxDiskFullError,
+            SandboxFileNotFoundError,
+            SandboxNotRunningError,
+            UnauthorizedError,
+        )
+
+        await self._awake.wait()
+        target = posixpath.join(self.config.workdir or "/app", path)
+        label = f"{verb} {path!r}"
+
+        async def attempt() -> _T:
+            try:
+                return await transfer(target)
+            except Exception as exc:
+                if "HTTP 400" in str(exc) or "HTTP 404" in str(exc):
+                    raise SandboxError(f"{label}: {exc}") from exc
+                raise
+
+        async with boundary(SandboxError, label):
+            return await retrying(
+                retries=2,
+                label=f"prime {label}",
+                give_up=(
+                    SandboxError,
+                    SandboxDiskFullError,
+                    SandboxFileNotFoundError,
+                    SandboxNotRunningError,
+                    UnauthorizedError,
+                ),
+            )(attempt)
+
     async def read(
         self, runtime: Runtime, path: str, max_bytes: int | None = None
     ) -> bytes:
         assert self.info.id is not None
-        await self._awake.wait()
         # The file API acts as the default user; a user view reads through exec.
         if max_bytes is not None or runtime.user is not None:
             reader = "cat" if max_bytes is None else f"head -c {max_bytes}"
             try:
                 # Stream binary output and bound the source read and host buffer independently.
-                process = await self._client.open_process(
-                    self.info.id,
-                    f"{reader} -- {shlex.quote(path)}",
-                    working_dir=self.config.workdir,
-                    env=runtime.process_env({}),
-                    user=runtime.user,
+                process = await self._open_process(
+                    runtime, f"{reader} -- {shlex.quote(path)}", {}
                 )
                 async with contextlib.aclosing(process):
                     with io.BytesIO() as data:
@@ -1471,100 +1442,34 @@ class PrimeBackend(RuntimeBackend):
                         return data.getvalue()
             except Exception as exc:
                 raise SandboxError(f"read {path!r}: {exc}") from exc
-        # The temporary file is removed on every exit, and its byte read stays off the event loop.
-        target = (
-            path
-            if path.startswith("/")
-            else f"{self.config.workdir.rstrip('/')}/{path}"
-        )
-        from prime_sandboxes import (
-            SandboxFileNotFoundError,
-            SandboxNotRunningError,
-            UnauthorizedError,
-        )
 
-        permanent = (
-            SandboxError,
-            SandboxFileNotFoundError,
-            SandboxNotRunningError,
-            UnauthorizedError,
-        )
-        try:
-            async for attempt in retrying(
-                on=Exception,
-                give_up=permanent,
-                retries=2,
-                label=f"prime read {path!r}",
-            ):
-                with attempt:
-                    try:
-                        with tempfile.TemporaryDirectory() as directory:
-                            download = Path(directory) / "download"
-                            await self._client.download_file(
-                                self.info.id, target, str(download)
-                            )
-                            return await asyncio.to_thread(download.read_bytes)
-                    except Exception as e:
-                        if "HTTP 404" in str(e) or "HTTP 400" in str(e):
-                            raise SandboxError(f"read {path!r}: {e}") from e
-                        raise
-        except SandboxError:
-            raise
-        except Exception as e:
-            raise SandboxError(f"read {path!r}: {e}") from e
+        async def download(target: str) -> bytes:
+            with tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "download"
+                await self._client.download_file(self.info.id, target, str(file))
+                return await asyncio.to_thread(file.read_bytes)
+
+        return await self._transfer("read", path, download)
 
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
         assert self.info.id is not None
-        await self._awake.wait()
-        # The gateway creates missing parents and uploads binary data without command-line
-        # limits. Resolve relative paths here because uploads do not use this runtime's workdir.
-        workdir = self.config.workdir
-        target = path if path.startswith("/") else f"{workdir.rstrip('/')}/{path}"
         if runtime.user is None:
-            from prime_sandboxes import (
-                SandboxDiskFullError,
-                SandboxNotRunningError,
-                UnauthorizedError,
-            )
 
-            permanent = (
-                SandboxError,
-                SandboxDiskFullError,
-                SandboxNotRunningError,
-                UnauthorizedError,
-            )
-            try:
-                async for attempt in retrying(
-                    on=Exception,
-                    give_up=permanent,
-                    retries=2,
-                    label=f"prime write {path!r}",
-                ):
-                    with attempt:
-                        try:
-                            await self._client.upload_bytes(
-                                self.info.id,
-                                target,
-                                data,
-                                filename=PurePosixPath(target).name,
-                            )
-                        except Exception as e:
-                            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
-                                raise SandboxError(f"write {path!r}: {e}") from e
-                            raise
-            except SandboxError:
-                raise
-            except Exception as e:
-                raise SandboxError(f"write {path!r}: {e}") from e
-            return
+            async def upload(target: str) -> None:
+                await self._client.upload_bytes(
+                    self.info.id, target, data, filename=posixpath.basename(target)
+                )
+
+            return await self._transfer("write", path, upload)
+
         # Uploads act as the default user: stage the bytes, then copy them in as the user.
         root = runtime.with_user(None)
         staged = f"/tmp/runtime-write-{uuid.uuid4().hex}"
         try:
             await root.write(staged, data)
             await root.run(["chmod", "644", staged], {})
-            copy = 'mkdir -p "$(dirname "$1")" && cat -- "$2" > "$1"'
-            result = await runtime.run(["sh", "-c", copy, "sh", target, staged], {})
+            copy = 'mkdir -p -- "$(dirname -- "$1")" && cat -- "$2" > "$1"'
+            result = await runtime.run(["sh", "-c", copy, "sh", path, staged], {})
         finally:
             await root.run(["rm", "-f", staged], {})
         if result.exit_code != 0:

@@ -1,4 +1,4 @@
-"""Host-owned worker-sandbox process registration, stdio relay, and checkpointing."""
+"""Registered workspace processes and their resumable streams."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ class _Worker:
 
 
 class ExecutionConnection:
-    """Host-owned registration, stdio relay, and lifecycle for worker-sandbox processes.
+    """Serve registered workers in the Prime harness VM or on the local evaluator.
 
     Harnesses can open only registered workers; neither model nor MCP credentials
     enter the worker sandbox. Writes are ordered per process, including retries.

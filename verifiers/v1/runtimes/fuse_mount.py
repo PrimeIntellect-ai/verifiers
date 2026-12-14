@@ -493,14 +493,11 @@ class WorkspaceFSClient:
                 raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
             raise
 
-    async def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
-        """Decode a reply for in-process users."""
-        result = json.loads(await self.request(op, path, **kwargs))
-        if not result.pop("ok"):
-            raise OSError(
-                int(result.get("errno") or errno.EIO), str(result.get("error") or op)
-            )
-        return result
+
+def _fs_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
+    if not data.pop("ok", False):
+        raise OSError(int(data.get("errno") or errno.EIO), str(data.get("error") or op))
+    return data
 
 
 @dataclass
@@ -576,11 +573,7 @@ class _FuseClient:
                 except queue.Full:
                     stream.close()
                 break
-        if not data.get("ok"):
-            raise OSError(
-                int(data.get("errno") or errno.EIO), str(data.get("error") or op)
-            )
-        return data
+        return _fs_result(op, data)
 
 
 def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> None:

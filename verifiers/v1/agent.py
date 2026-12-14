@@ -35,7 +35,6 @@ from verifiers.v1.configs.agent import (
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects import parse_message
 from verifiers.v1.errors import RolloutError, TaskError, boundary
-from verifiers.v1.harness import Harness
 from verifiers.v1.interception import Interception, InterceptionServer
 from verifiers.v1.mcp import SharedToolServer
 from verifiers.v1.restore import CallKey, EpisodeCalls, open_restore, unsaveable
@@ -752,23 +751,6 @@ class Agent:
             )
         return None
 
-    def _check_resume_support(self) -> None:
-        # Multi-turn capability is derived: a harness needs transcript replay, a
-        # native resume implementation, or a rollout-scoped session implementation.
-        harness = self.harness
-        if (
-            type(harness).session is Harness.session
-            and type(harness).resume is Harness.resume
-            and not harness.SUPPORTS_RESUME
-        ):
-            raise ValueError(
-                f"Harness {harness.config.id!r} cannot host a user: resuming an "
-                "exchange takes transcript-backed resume (SUPPORTS_RESUME) for the "
-                "default relaunch-on-the-conversation, a native resume() override, "
-                "or a rollout-scoped session() override. Use a harness that has "
-                "one (e.g. bash or null)."
-            )
-
     async def run(
         self,
         task: Task,
@@ -1187,7 +1169,11 @@ class Agent:
         apply here. `route` is where its model turns go, as for `run()`."""
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
-        self._check_resume_support()
+        if not self.harness.supports_interaction():
+            raise ValueError(
+                f"Harness {self.harness.config.id!r} cannot host a user. Set "
+                "SUPPORTS_RESUME to replay the conversation or implement resume() or session()."
+            )
         trace_id = uuid.uuid4().hex
         with scope(trace=short_id(trace_id), agent=self._log_name):
             params = self._rollout_params(

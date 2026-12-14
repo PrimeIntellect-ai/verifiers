@@ -112,7 +112,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
-        config = {
+        config: dict = {
             "gateway": {
                 "mode": "local",
                 "bind": "loopback",

@@ -9,8 +9,8 @@ import sys
 import traceback
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import httpx
 from openai import (
@@ -28,31 +28,21 @@ from tenacity import (
     wait_random_exponential,
 )
 
-if __package__:
-    # The isolated script bundles the same stream assembler before this module.
-    from verifiers.v1.dialects.chat_stream import ChatStream
-    from verifiers.v1.runtimes.session_client import SessionClient
-
-if TYPE_CHECKING:
-    # The harness bundles this module into the generated script before execution.
-    from verifiers.v1.harnesses.utils.compaction import (  # noqa: TC004
-        COMPACTION_ATTEMPTS,
-        CompactionFailed,
-        CompactionFormatViolation,
-        Compactor,
-        bound_tool_message,
-        compactable,
-        discover_threshold,
-        estimated_tokens,
-        is_context_overflow,
-    )
-    from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
-
-# Mirrors of verifiers.v1.errors' reserved exit codes;
-# this bundled script cannot import verifiers.
-MODEL_TRANSPORT_ERROR_EXIT_CODE = 97
-COMPACTION_FAILED_EXIT_CODE = 98
-COMPACTION_FORMAT_VIOLATION_EXIT_CODE = 99
+from verifiers.v1 import errors
+from verifiers.v1.dialects.chat_stream import ChatStream
+from verifiers.v1.harnesses.utils.compaction import (
+    COMPACTION_ATTEMPTS,
+    CompactionFailed,
+    CompactionFormatViolation,
+    Compactor,
+    bound_tool_message,
+    compactable,
+    discover_threshold,
+    estimated_tokens,
+    is_context_overflow,
+)
+from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp
+from verifiers.v1.runtimes.session_client import SessionClient
 
 BASH_TOOL = {
     "type": "function",
@@ -156,7 +146,7 @@ async def chat(
     except (APIConnectionError, httpx.TransportError) as error:
         # Preserve the original transport error in stderr for the host's diagnostic.
         traceback.print_exc()
-        raise SystemExit(MODEL_TRANSPORT_ERROR_EXIT_CODE) from error
+        raise SystemExit(errors.MODEL_TRANSPORT_ERROR_EXIT_CODE) from error
 
 
 async def _read_chat_completion(raw_stream) -> ChatCompletion:
@@ -276,7 +266,7 @@ async def execute_tool(
 
 async def run_chat_loop(
     args: ChatRequest,
-    compactor: "Compactor",
+    compactor: Compactor,
     messages: list[dict],
     dispatch: dict,
     servers: dict,
@@ -330,9 +320,7 @@ async def main(args: ChatRequest) -> None:
         messages = args.messages
         policy = args.compaction or {}
         compactor = Compactor(
-            client,
-            args.model,
-            tools,
+            partial(chat, client, args.model, tools=tools),
             args.compaction is not None,
             policy.get("summarize_at_tokens"),
             policy.get("max_attempts", COMPACTION_ATTEMPTS),
@@ -348,13 +336,12 @@ async def main(args: ChatRequest) -> None:
             )
         except CompactionFormatViolation as error:
             traceback.print_exc()
-            raise SystemExit(COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
+            raise SystemExit(errors.COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
         except CompactionFailed as error:
             traceback.print_exc()
-            raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
+            raise SystemExit(errors.COMPACTION_FAILED_EXIT_CODE) from error
 
 
-# Inert on package import; the entry point once this module ends the bundled script.
 if __name__ == "__main__":
     with open(sys.argv[1]) as source:
         os.unlink(source.name)

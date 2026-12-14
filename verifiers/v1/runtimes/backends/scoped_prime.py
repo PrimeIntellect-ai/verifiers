@@ -104,7 +104,7 @@ class ScopedPrimeBackend(PrimeBackend):
     def _new_client(self) -> Any:
         from prime_sandboxes import AsyncSandboxClient
 
-        client = AsyncSandboxClient(
+        client: Any = AsyncSandboxClient(
             api_key="scoped-unused",
             max_connections=128,
             max_keepalive_connections=32,
@@ -115,7 +115,7 @@ class ScopedPrimeBackend(PrimeBackend):
             client._plaintext_client = client._new_command_http_client()
         asyncio.create_task(client.client.aclose())
         access = _WorkspaceAccess(self._fetcher, self._initial_auth)
-        client.client = client._auth_cache = access  # type: ignore[assignment]
+        client.client = client._auth_cache = access
         return client
 
     def pause(self) -> None:

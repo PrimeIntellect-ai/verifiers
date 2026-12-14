@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -34,8 +34,11 @@ from verifiers.v1.grading import (
 )
 from verifiers.v1.harness import ExecutionEnv, Harness, HarnessSession
 from verifiers.v1.interception import Interception, serve_interception
-from verifiers.v1.interception.launcher import RELEASE_ATTEMPTS, HarnessSessionHandle
-from verifiers.v1.mcp import MCPEndpoint, SharedToolServer, serve_tools
+from verifiers.v1.interception.launcher import (
+    HarnessSessionHandle,
+    SessionRoutes,
+)
+from verifiers.v1.mcp import MCPEndpoint, SharedToolServer, Toolset, serve_tools
 from verifiers.v1.restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1.runtimes import (
     Runtime,
@@ -74,7 +77,7 @@ from verifiers.v1.utils.logging import clip, get_logger
 logger = get_logger(__name__)
 
 
-def _group(name: str, fields: list[tuple[str, object]]) -> str:
+def _group(name: str, fields: Sequence[tuple[str, object]]) -> str:
     """`name=(k=v k=v)`, or nothing when there are no fields."""
     if not fields:
         return ""
@@ -106,9 +109,6 @@ class LiveState(BaseModel):
 
 HOLD_SECONDS = 120
 """How long a saved rollout waits for its owner's `release` before it goes on by itself."""
-TOOLS_REST_SECONDS = 60
-"""How long a snapshot of a box with tool server VMs waits for the box to ask for a
-model turn or a tool verdict, when no tool call is under way between them."""
 REATTACH_BACKOFFS = (0.25, 0.5, 1.0, 2.0, 4.0)
 """Delays between retries when reattaching detached components after a snapshot."""
 
@@ -308,9 +308,6 @@ class Rollout:
             limits=limits,
         )
         self._skip_scoring_stops = self._session.bind_hooks(task, harness)
-        self._memory = False
-        """Whether this run can take memory snapshots: decided at `open`, once the box,
-        its relay and the task's tool servers are known."""
         self.unsaveable: str | None = "it has not booted its box yet"
         """Why this run takes no memory snapshots, so `save` returns nothing; None when
         it takes them."""
@@ -334,18 +331,11 @@ class Rollout:
         self._held_time = 0.0
         """Seconds the running segment spent held: the owner's time, not the agent's."""
         self._capturing = asyncio.Lock()
-        self._live_state: LiveState | None = None
-        if self._restore is not None and not self.resumes_scoring:
-            saved = self._restore.session
-            if saved and "live" in saved:
-                self._live_state = LiveState.model_validate(saved["live"])
-                self._session.restore(saved)
         self._stack = AsyncExitStack()
         self._failed = False
         self._failure: Exception | None = None
         self._opened = False
         self._closed = False
-        self._closing = asyncio.Event()
         self._remote_session: HarnessSessionHandle | None = None
         """Harness-side split `InterceptionServer` daemon running inside a Prime harness VM."""
         self._harness_routes: list[str] = []
@@ -423,6 +413,33 @@ class Rollout:
         self.trace.stop("workspace_lost", override=True)
         self._session.release()
 
+    def _checkpoint_blocker(self, toolsets: list[Toolset]) -> str | None:
+        """All running services must survive a network checkpoint together."""
+        assert self.trace.agent is not None and self.deployment is not None
+        if reason := unsaveable(self.trace.agent.config, self.harness):
+            return reason
+        if self._has_user:
+            return "it is an interaction, which no checkpoint can continue"
+        if self._checkpointing is None:
+            return "its agent takes no checkpoints"
+        if self._remote_session is None:
+            return "its box has no session server"
+        # Pausing just the borrowed workspace loses its routes to service VMs.
+        if self._borrowed_runtime and getattr(
+            self._borrowed_runtime.backend, "_lan_has_peers", False
+        ):
+            return "it borrows a box on a private network"
+        if (
+            self._shared_tools
+            or self.deployment.spec is not None
+            or any(
+                not t.CHECKPOINTABLE and t.server_name not in self.deployment.tool_vms
+                for t in toolsets
+            )
+        ):
+            return "its task has services, shared tools or tool servers off VMs of their own"
+        return None
+
     async def open(self) -> bool:
         """Boot the rollout's world up to the point where segments can run: start
         (or borrow) the runtime, run task + harness setup, bring up the
@@ -432,7 +449,8 @@ class Rollout:
         LIVE.add(self)
         self.trace.timing.boot.start = time.time()
         self.trace.notify()
-        if self._borrowed_runtime is None:
+        runtime = self._borrowed_runtime
+        if runtime is None:
             config = self.runtime_config
             name = self.trace.id
             if self._restore is not None:
@@ -445,18 +463,18 @@ class Rollout:
                     config = backend_cls(config).restore_config(
                         config, self._restore.workspace
                     )
-            self.runtime = make_backend(config, name=name).bind()
-        elif self._borrowed_runtime.backend.stopped:
+            runtime = self.runtime = make_backend(config, name=name).bind()
+        elif runtime.backend.stopped:
             # A lifetime bug in the borrowing program: raise to the caller instead
             # of capturing onto the trace.
             raise ValueError(
-                f"borrowed runtime {self.runtime.name!r} was already torn "
+                f"borrowed runtime {runtime.name!r} was already torn "
                 "down by its owner; keep the provisioning context open for every run "
                 "placed into the box"
             )
-        runtime = self.runtime
-        assert self.trace.agent is not None  # minted with the trace
-        self.trace.agent.runtime = runtime.info.model_copy()
+        agent = self.trace.agent
+        assert agent is not None  # minted with the trace
+        agent.runtime = runtime.info.model_copy()
         if self._restore is None:
             logger.debug(
                 "Starting rollout harness=%s runtime=%s",
@@ -491,18 +509,17 @@ class Rollout:
                 async with boundary(ToolsetError, "building tool servers"):
                     toolsets = self.task.toolsets(self.task.config)
                 spec = self.task.deployment_spec()
-                harness_restore = (
-                    self._restore.harness if self._restore is not None else None
-                )
-                live = self._live_state
-                if (
-                    restored
-                    and not self.resumes_scoring
-                    and (harness_restore is None or live is None)
-                ):
-                    raise SandboxError(
-                        "split rollout restore requires a paired harness snapshot and live session"
-                    )
+                live = None
+                harness_restore = None
+                if self._restore is not None and not self.resumes_scoring:
+                    harness_restore = self._restore.harness
+                    saved_session = self._restore.session or {}
+                    if harness_restore is None or "live" not in saved_session:
+                        raise SandboxError(
+                            "agent restore requires a paired harness snapshot and live session"
+                        )
+                    live = LiveState.model_validate(saved_session["live"])
+                    self._session.restore(saved_session)
                 # Tool servers on Prime VMs of their own boot with the workspace.
                 vms = tool_vms(
                     toolsets,
@@ -522,7 +539,7 @@ class Rollout:
                         name: backend_cls(config).restore_config(config, saved[name])
                         for name, config in vms.items()
                     }
-                self.deployment = runtime.backend.deploy(
+                deployment = self.deployment = runtime.backend.deploy(
                     spec=spec,
                     tool_vms=vms,
                     tool_services={
@@ -536,9 +553,9 @@ class Rollout:
                 )
                 try:
                     if self.resumes_scoring:
-                        await self.deployment._start_task()
+                        await deployment._start_task()
                     else:
-                        await self.deployment.start(
+                        await deployment.start(
                             HarnessSpec(
                                 image=self.harness.harness_image,
                                 restore=harness_restore,
@@ -546,14 +563,14 @@ class Rollout:
                             )
                         )
                     deployed = True
-                    runtime = self.runtime = self.deployment.workspace
-                    if self.deployment.harness_backend is not None:
-                        self.trace.agent.harness_runtime = (
-                            self.deployment.harness_backend.info.model_copy()
+                    runtime = self.runtime = deployment.workspace
+                    if deployment.harness_backend is not None:
+                        agent.harness_runtime = (
+                            deployment.harness_backend.info.model_copy()
                         )
                 finally:
                     # Providers may assign an ID before startup fails; retain it for diagnostics.
-                    self.trace.agent.runtime = runtime.info.model_copy()
+                    agent.runtime = runtime.info.model_copy()
                 if not self.task.scoring_deferred:
                     isolated = self._scoring_policy.mode == "isolated"
                     self._scoring_task = self.task.grading_task(
@@ -565,7 +582,7 @@ class Rollout:
                             self._grader,
                             runtime,
                             # Solver task requirements must not override the verifier's.
-                            self.trace.agent.config.runtime,
+                            agent.config.runtime,
                             self._scoring_policy,
                         )
                     elif self._scoring_policy.runtime is not None:
@@ -583,6 +600,7 @@ class Rollout:
                     if self._grading_box is not None:
                         # Grading restores this box under the scoring budget, which a
                         # snapshot still uploading must not use up.
+                        assert self._grading_config is not None
                         await backend_cls(self._grading_config).wait_restorable(
                             self._grading_box
                         )
@@ -597,7 +615,7 @@ class Rollout:
                             {
                                 "trace": self.trace,
                                 "runtime": runtime,
-                                "deployment": self.deployment,
+                                "deployment": deployment,
                             },
                         )
                     logger.debug(
@@ -608,45 +626,14 @@ class Rollout:
                     workspace = await resolve_agent_runtime(
                         runtime, self.task.data.agent_user, self.task.data.agent_home
                     )
-                    self._harness_runtime = await self.deployment.bind_harness(
-                        workspace
-                    )
+                    harness_runtime = await deployment.bind_harness(workspace)
+                    self._harness_runtime = harness_runtime
                     bridge = await self._setup_harness(workspace, live)
                 remote = self._remote_session
-                self.unsaveable = unsaveable(self.trace.agent.config, self.harness) or (
-                    # Only `Agent.run` continues a rollout from a checkpoint.
-                    "it is an interaction, which no checkpoint can continue"
-                    if self._has_user
-                    else "its agent takes no checkpoints"
-                    if self._checkpointing is None
-                    # A pause of one LAN member drops its routes: only the owner's
-                    # network pause stops a box that its tool server VMs reach.
-                    # A 2-VM split rollout with no tool/service peers has no peer LAN
-                    # routes to lose, so a borrowed judge can still snapshot it.
-                    else "it borrows a box on a private network"
-                    if self._borrowed_runtime is not None
-                    and getattr(self._borrowed_runtime.backend, "_lan_has_peers", False)
-                    # Everything the box reaches must follow it to a new box: the
-                    # session daemon and checkpointable toolsets do, and so do tool
-                    # servers on VMs of their own, which stop and restore with the box.
-                    # Other tool servers and services do not.
-                    else "its task has services, shared tools or tool servers off VMs "
-                    "of their own"
-                    if self._shared_tools
-                    or self.deployment.spec is not None
-                    or any(
-                        not toolset.CHECKPOINTABLE
-                        and toolset.server_name not in self.deployment.tool_vms
-                        for toolset in toolsets
-                    )
-                    else None
-                )
-                self._memory = (
-                    self.unsaveable is None and self._remote_session is not None
-                )
-                if restored and not self._memory:
+                self.unsaveable = self._checkpoint_blocker(toolsets)
+                if restored and self.unsaveable:
                     raise SandboxError(
-                        "the rollout cannot continue from its memory snapshot"
+                        f"the rollout cannot continue from its memory snapshot: {self.unsaveable}"
                     )
                 logger.debug(
                     "Set up %s harness in %s",
@@ -662,10 +649,10 @@ class Rollout:
                 # servers or services reach the server too. Set before the server
                 # registers the session: a tunnel lost while the daemon starts waits.
                 if (
-                    self._remote_session is not None
+                    remote is not None
                     and all(toolset.CHECKPOINTABLE for toolset in toolsets)
                     and not self._shared_tools
-                    and self.deployment.spec is None
+                    and deployment.spec is None
                 ):
                     self._session.reroute = self._reroute
                 (
@@ -675,7 +662,7 @@ class Rollout:
                 ) = await self._stack.enter_async_context(
                     serve_interception(
                         self._interception,
-                        self._harness_runtime,
+                        harness_runtime,
                         self._session,
                         toolsets,
                         self._shared_tools,
@@ -685,14 +672,14 @@ class Rollout:
                 # token and the workspace credentials change across restores.
                 self._gateway_url = base_url.rstrip("/")
                 env = ExecutionEnv(
-                    harness=self._harness_runtime,
+                    harness=harness_runtime,
                     bridge=bridge,
                     ctx=self.route.ctx,
                     trace=self.trace,
                     data=self.trace.task.data,
                     base_url=remote.url
                     if remote
-                    else self._harness_runtime.host_url(self._gateway_url).rstrip("/"),
+                    else harness_runtime.host_url(self._gateway_url).rstrip("/"),
                     secret=remote.secret if remote else model_secret,
                 )
                 # Toolsets register their workers before the daemon gets the complete
@@ -701,7 +688,7 @@ class Rollout:
                     serve_tools(
                         toolsets,
                         env,
-                        deployment=self.deployment,
+                        deployment=deployment,
                         shared=self._shared_tools,
                         state_secret=state_secret,
                         state_base=base_url,
@@ -710,11 +697,11 @@ class Rollout:
                     )
                 )
                 tool_upstreams: dict[str, str] = {}
-                if self._memory:
+                if self.unsaveable is None:
                     self._tool_endpoints = endpoints.copy()
                     # The harness keeps its loopback URLs. On restore only their
                     # upstreams move to the new LAN addresses.
-                    for name in self.deployment.tool_vms.keys() & endpoints.keys():
+                    for name in deployment.tool_vms.keys() & endpoints.keys():
                         endpoint = endpoints[name]
                         origin = _origin(endpoint.url)
                         tool_upstreams[name] = origin
@@ -722,20 +709,22 @@ class Rollout:
                         endpoints[name] = endpoint.with_url(
                             f"{env.base_url}/tool-vm/{name}{path}"
                         )
-                workspace_auth = None
+                routes = None
                 if remote is not None:
                     assert self._session.workspace_auth_provider is not None
-                    workspace_auth = await self._session.workspace_auth_provider()
+                    routes = SessionRoutes(
+                        gateway_url=self._gateway_url,
+                        gateway_token=model_secret,
+                        workspace_auth=await self._session.workspace_auth_provider(),
+                        upstreams=tool_upstreams,
+                    )
                     if not restored:
                         async with boundary(
                             RelayError, "starting the harness session server"
                         ):
                             await remote.start(
-                                gateway_url=self._gateway_url,
-                                gateway_token=model_secret,
+                                routes=routes,
                                 bridge=bridge,
-                                upstreams=tool_upstreams,
-                                workspace_auth=workspace_auth,
                                 harness=self.harness,
                                 task=self.task,
                                 session=self._session,
@@ -748,9 +737,7 @@ class Rollout:
                 # execution policy while preserving the framework routes the agent uses.
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
-                internal = self.deployment.service_names.union(
-                    self.deployment.hosts.values()
-                )
+                internal = deployment.service_names.union(deployment.hosts.values())
                 remote_tools = [
                     endpoint.url
                     for endpoint in endpoints.values()
@@ -763,9 +750,9 @@ class Rollout:
                 ]
                 # Only a co-scheduled harness can skip workspace gateway egress.
                 if (
-                    workspace_auth
+                    routes
                     and not getattr(env.harness.backend, "_gang_scheduled", False)
-                    and (gateway := workspace_auth.get("gateway_url"))
+                    and (gateway := routes["workspace_auth"].get("gateway_url"))
                 ):
                     framework_routes.append(gateway)
                 control_routes = [base_url, env.endpoint, *remote_tools]
@@ -803,7 +790,7 @@ class Rollout:
                     # Serialize initial policy installation with tunnel replacements.
                     async with self._routing:
                         self._harness_routes = framework_routes
-                        await self.deployment.prepare_execution(
+                        await deployment.prepare_execution(
                             self._execution_routes(),
                             state_route=f"{self._gateway_url}/state",
                             control_routes=control_routes,
@@ -816,21 +803,12 @@ class Rollout:
                     async with boundary(
                         RelayError, "reconnecting the harness session server"
                     ):
-                        await remote.configure(
-                            gateway_url=self._gateway_url,
-                            gateway_token=model_secret,
-                            workspace_auth=workspace_auth,
-                            upstreams=tool_upstreams,
-                            abort_inflight=True,
-                        )
-                        await self._resume_remote_session()
-                        if self.deployment.tool_vms:
-                            await remote.release_tools()
+                        await self._resume_remote_session(routes)
 
                 await run_concurrently(prepare_and_reconnect(), open_session())
-                self.trace.agent.runtime = runtime.info.model_copy()
+                agent.runtime = runtime.info.model_copy()
                 if self._borrowed_runtime is not None:
-                    self.trace.agent.runtime.borrowed = True
+                    agent.runtime.borrowed = True
         except TimeoutError as e:
             # Only our expired setup budget owns the timeout; a provider can
             # raise its own TimeoutError before the overall deadline.
@@ -860,13 +838,13 @@ class Rollout:
         logger.debug("Starting agent")
         return not self._session.stopped
 
-    async def _resume_remote_session(self) -> None:
+    async def _resume_remote_session(self, routes: SessionRoutes | None = None) -> None:
         """Wait out a delayed VM resume and reattach the worker streams."""
         assert self._remote_session is not None
         ensured = False
         for delay in (*REATTACH_BACKOFFS, 0):
             try:
-                await self._remote_session.resume()
+                await self._remote_session.resume(routes)
                 return
             except Exception as error:
                 if not delay or self._closed:
@@ -920,9 +898,9 @@ class Rollout:
             or not self._session.request_interceptors
         ):
             return data
-        text_prompt = isinstance(prompt, str)
         if isinstance(prompt, str):
             system, text = self.harness.resolve_text_prompt(data)
+            assert text is not None
             messages: Messages = [UserMessage(content=text)]
         else:
             messages = list(prompt)
@@ -932,7 +910,7 @@ class Rollout:
         if system is not None:
             messages = messages[1:]
         if (
-            text_prompt
+            isinstance(prompt, str)
             and len(messages) == 1
             and isinstance(messages[0], UserMessage)
             and isinstance(messages[0].content, str)
@@ -965,9 +943,7 @@ class Rollout:
             self._gateway_url = base_url.rstrip("/")
             if self._harness_routes:
                 await self.deployment.update_harness_routes(self._execution_routes())
-            await self._remote_session.configure(
-                gateway_url=self._gateway_url, abort_inflight=True
-            )
+            await self._remote_session.configure(gateway_url=self._gateway_url)
 
     async def _setup_harness(
         self, workspace: Runtime, live: LiveState | None
@@ -1028,7 +1004,11 @@ class Rollout:
         trace.root_reply = None
         loop = asyncio.get_running_loop()
         segment_start = self._segment_start = loop.time()
-        if self._memory and self._checkpointing and self._checkpointing.interval:
+        if (
+            self.unsaveable is None
+            and self._checkpointing
+            and self._checkpointing.interval
+        ):
             self._last_capture = self._last_capture or segment_start
             self._schedule_snapshot()
         self.deadline_at = (
@@ -1270,22 +1250,13 @@ class Rollout:
         self.save_skipped = None
         if self._closed:
             self.save_skipped = "it is finishing"
-        elif not self._memory:
-            self.save_skipped = self.unsaveable or "its box has no session server"
+        elif self.unsaveable is not None:
+            self.save_skipped = self.unsaveable
         elif self._harness_session is None or (
             self._harness_session.memory_state() is None
         ):
             self.save_skipped = "its harness program is not running (setup or scoring)"
         if self.save_skipped is not None:
-            return None
-        # Before the hold, which stops the agent deadline: the tool call runs on it.
-        loop = asyncio.get_running_loop()
-        if not await self._tools_rest(loop.time() + TOOLS_REST_SECONDS):
-            self.save_skipped = (
-                "it is finishing"
-                if self._closed
-                else "a tool call was under way throughout the save"
-            )
             return None
         task = asyncio.current_task()
         if task is not None:
@@ -1407,6 +1378,33 @@ class Rollout:
             return capture.result()
         return taken.result()
 
+    @contextlib.asynccontextmanager
+    async def _quiesce(self):
+        """Drain tool VM calls while the gateway can still accept their state writes."""
+        assert self._remote_session is not None
+        session = self._session
+        # A lost control reply can leave a detached worker. Only a confirmed
+        # busy response means the daemon has already released its hold.
+        resume = True
+        try:
+            summary = await self._remote_session.quiesce()
+            resume = summary["settled"]
+            if resume:
+                session.hold()
+                self._apply_remote_state(summary)
+            yield resume and await session.wait_settled()
+        finally:
+            try:
+                if resume:
+                    await run_shielded(self._resume_remote_session())
+            except SandboxError as error:
+                if not self._closed:
+                    session.abort(error)
+            finally:
+                if self._hold_id is None:
+                    self._end_hold()
+                    session.resume()
+
     async def _capture(
         self, taken: asyncio.Future[Checkpoint], pinned: bool
     ) -> Checkpoint | None:
@@ -1415,171 +1413,85 @@ class Rollout:
         out is dropped (`_drop_capture`). So is a snapshot that no owner holds and
         whose program ended while the box stopped."""
         assert self.runtime is not None and self._remote_session is not None
-        assert self._harness_session is not None
-        remote_session = self._remote_session
-        session = self._session
         loop = asyncio.get_running_loop()
         checkpoint: Checkpoint | None = None
         self._tools_busy = False
-        deadline = loop.time() + TOOLS_REST_SECONDS
-        # The pace is waited for before the box is held, not while, and so is the rest
-        # of its tool calls: a busy box keeps no snapshot slot. The tool proxy drain
-        # below makes the stop safe if a call started meanwhile.
-        if not await self._tools_rest(deadline):
-            self._tools_busy = not self._closed
-            return None
         assert self.deployment is not None
         vm_count = len(self.deployment.snapshot_backends)
-        held = AsyncExitStack()
-        try:
-            await held.enter_async_context(self.runtime.backend.snapshot_pace(vm_count))
-            await held.enter_async_context(self._capturing)
-        except BaseException:
-            await held.aclose()
-            raise
-        async with held:
-            if self._closed:
+        async with self.runtime.backend.snapshot_pace(vm_count), self._capturing:
+            if self._closed or self._harness_session is None:
                 return None
-            if self.deployment.tool_vms:
-                # `asking` does not rule out a call that a harness runs beside its
-                # model call or another tool's verdict. `hold_tools` sends no new call,
-                # and the snapshot waits for the open ones. Before the box is held: a
-                # call may need the host to end (`/state`).
-                async def release() -> None:
-                    closing = self._closed
-                    attempts = 1 if closing else RELEASE_ATTEMPTS
-                    try:
-                        await run_shielded(
-                            remote_session.release_tools(attempts=attempts)
-                        )
-                    except BaseException as error:  # noqa: BLE001
-                        if not closing:
-                            logger.error(
-                                "tool proxy held after a memory snapshot "
-                                "(rollout %s): %s",
-                                self.trace.id,
-                                error,
-                            )
-
-                held.push_async_callback(release)
-                left = max(deadline - loop.time(), 1.0)
-                try:
-                    drained = await remote_session.hold_tools(left)
-                except RelayError as error:
-                    logger.warning(
-                        "rollout %s took no memory snapshot: %s",
-                        self.trace.id,
-                        error,
-                    )
-                    return None
-                if not drained:
+            async with self._quiesce() as settled:
+                if not settled:
                     self._tools_busy = not self._closed
                     return None
-            session.hold()
-            try:
-                if not await session.wait_settled():
-                    self._tools_busy = not self._closed
+                program = self._harness_session.memory_state()
+                if program is None:
                     return None
-                quiesced_remote = False
+                node = self._last_node()
                 try:
-                    program = self._harness_session.memory_state()
-                    if program is None:
-                        return None
-                    quiesced_remote = True
-                    quiesce_info = await remote_session.quiesce()
-                    if not quiesce_info["settled"]:
-                        quiesced_remote = False
-                        self._tools_busy = not self._closed
-                        return None
-                    self._apply_remote_state(quiesce_info)
-                    node = self._last_node()
-                    try:
-                        data = session.checkpoint()
-                        self._state_unsaved = None
-                    except Exception as e:  # noqa: BLE001 - the state's values decide it
-                        # The task state lives on the host, not in the box: a restore
-                        # needs it, so a state that does not serialize rules the
-                        # snapshot out. Before the pause, so the box never stops for it.
-                        if self._state_unsaved is None:
-                            logger.warning(
-                                "rollout %s took no memory snapshot: its task state "
-                                "cannot be serialized - %s: %s",
-                                self.trace.id,
-                                type(e).__name__,
-                                e,
-                            )
-                        self._state_unsaved = "its task state cannot be serialized"
-                        return None
-                    live = LiveState(
-                        program=program,
-                        secret=remote_session.secret,
-                        tools=self._tool_endpoints,
-                    )
-                    data["live"] = live.model_dump(exclude_defaults=True)
-                    started = time.time()
-
-                    def on_taken(snapshots: dict[str, Snapshot]) -> None:
-                        nonlocal checkpoint
-                        self._last_capture = loop.time()
-                        checkpoint = Checkpoint(
-                            id=snapshots[WORKSPACE].id,
-                            node=node,
-                            session=data,
-                            agent_time=self._agent_time_spent
-                            + self._segment_agent_time(),
-                            snapshots=snapshots,
-                            time=TimeSpan(start=started),
-                            captured=time.time(),
-                            pinned=pinned,
-                        )
-                        self.trace.checkpoints.append(checkpoint)
-                        if not taken.done():
-                            taken.set_result(checkpoint)
-
-                    try:
-                        snapshots = await self.deployment.snapshot(on_taken)
-                    except Exception:
+                    data = self._session.checkpoint()
+                    self._state_unsaved = None
+                except Exception as e:  # noqa: BLE001 - the state's values decide it
+                    # Check serializability before stopping the VMs.
+                    if self._state_unsaved is None:
                         logger.warning(
-                            "memory snapshot failed (rollout %s)",
+                            "rollout %s took no memory snapshot: its task state "
+                            "cannot be serialized - %s: %s",
                             self.trace.id,
-                            exc_info=True,
+                            type(e).__name__,
+                            e,
                         )
-                        self._drop_capture(checkpoint)
-                        return None
-                    if checkpoint is None:
-                        on_taken(snapshots)
-                    assert checkpoint is not None
-                finally:
-                    if quiesced_remote:
-                        try:
-                            await run_shielded(self._resume_remote_session())
-                        except SandboxError as error:
-                            if not self._closed:
-                                session.abort(error)
-                if not checkpoint.pinned and (
-                    self._harness_session is None
-                    or self._harness_session.memory_state() is None
-                ):
-                    # The program left while the box was being stopped: the snapshot
-                    # may hold a box with nothing to continue. An owner's snapshot
-                    # stays the owner's, since the owner may have ended the rollout
-                    # itself. A restore that leads nowhere starts over.
-                    self._drop_capture(checkpoint)
+                    self._state_unsaved = "its task state cannot be serialized"
                     return None
-                # The box's connections to the server did not survive the stop: its
-                # session daemon opens new ones and repeats the requests that wait.
+                live = LiveState(
+                    program=program,
+                    secret=self._remote_session.secret,
+                    tools=self._tool_endpoints,
+                )
+                data["live"] = live.model_dump(exclude_defaults=True)
+                started = time.time()
+
+                def on_taken(snapshots: dict[str, Snapshot]) -> None:
+                    nonlocal checkpoint
+                    self._last_capture = loop.time()
+                    checkpoint = Checkpoint(
+                        id=snapshots[WORKSPACE].id,
+                        node=node,
+                        session=data,
+                        agent_time=self._agent_time_spent + self._segment_agent_time(),
+                        snapshots=snapshots,
+                        time=TimeSpan(start=started),
+                        captured=time.time(),
+                        pinned=pinned,
+                    )
+                    self.trace.checkpoints.append(checkpoint)
+                    if not taken.done():
+                        taken.set_result(checkpoint)
+
                 try:
-                    await remote_session.configure(abort_inflight=True)
+                    snapshots = await self.deployment.snapshot(on_taken)
                 except Exception:
                     logger.warning(
-                        "harness session server did not reconnect after a memory snapshot (rollout %s)",
+                        "memory snapshot failed (rollout %s)",
                         self.trace.id,
                         exc_info=True,
                     )
-            finally:
-                if self._hold_id is None:
-                    self._end_hold()
-                    session.resume()
+                    self._drop_capture(checkpoint)
+                    return None
+                if checkpoint is None:
+                    on_taken(snapshots)
+                assert checkpoint is not None
+            if not checkpoint.pinned and (
+                self._harness_session is None
+                or self._harness_session.memory_state() is None
+            ):
+                # The program left while the box was being stopped: the snapshot
+                # may hold a box with nothing to continue. An owner's snapshot
+                # stays the owner's, since the owner may have ended the rollout
+                # itself. A restore that leads nowhere starts over.
+                self._drop_capture(checkpoint)
+                return None
         checkpoint.held = time.time() - started
         self._durable[checkpoint.id] = asyncio.create_task(
             self._make_durable(checkpoint)
@@ -1592,33 +1504,6 @@ class Rollout:
             node,
         )
         return checkpoint
-
-    async def _tools_rest(self, deadline: float) -> bool:
-        """Wait, without holding the box, until it asks for its model or a tool verdict:
-        the tool server VMs stop beside the box, and a call between them does not
-        survive the stop. A harness that runs one tool at a time then runs none. False
-        when a call still runs at `deadline`, or the rollout closes; True at once
-        without tool server VMs."""
-        if not self.deployment.tool_vms:
-            return True
-        session = self._session
-        loop = asyncio.get_running_loop()
-        while not session.asking.is_set():
-            left = deadline - loop.time()
-            if self._closed or left <= 0:
-                return False
-            waits = {
-                asyncio.ensure_future(session.asking.wait()),
-                asyncio.ensure_future(self._closing.wait()),
-            }
-            try:
-                await asyncio.wait(
-                    waits, timeout=left, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                for wait in waits:
-                    wait.cancel()
-        return True
 
     def _drop_capture(self, checkpoint: Checkpoint | None) -> None:
         """Drop a snapshot that failed after `_take_snapshot` handed it out. No retry
@@ -1651,7 +1536,8 @@ class Rollout:
                     p for p in parts if p not in backend.stray_snapshots
                 )
                 raise failed[0]
-            checkpoint.bytes = None if None in sizes else sum(sizes)
+            known = [size for size in sizes if isinstance(size, int)]
+            checkpoint.bytes = sum(known) if len(known) == len(sizes) else None
         except Exception:
             # Not restorable: no retry may pick it. The backend still holds it as
             # stray and frees it with the box, unless an owner holds it: the owner
@@ -1736,7 +1622,6 @@ class Rollout:
         (a cancellation mid-setup, a lifetime bug raised to the caller) means the
         driver will never reach `close()`. Safe after a partial `close()`."""
         self._closed = True
-        self._closing.set()
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
         await self._close_harness(teardown=True)
@@ -1880,7 +1765,6 @@ class Rollout:
         if self._closed:
             return self.trace
         self._closed = True
-        self._closing.set()
         LIVE.discard(self)
         trace = self.trace
         runtime = self.runtime
@@ -2020,6 +1904,7 @@ class Rollout:
                             await self._settle_checkpoints(wait=False)
                             try:
                                 grading_config = self._grading_config
+                                assert grading_config is not None
                                 if self._grading_box is not None:
                                     grading_config = backend_cls(
                                         grading_config

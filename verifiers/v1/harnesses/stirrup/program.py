@@ -5,7 +5,6 @@ import json
 import sys
 from contextlib import redirect_stdout
 from contextvars import ContextVar
-from pathlib import Path
 from typing import Annotated
 
 from acp import (
@@ -32,7 +31,9 @@ from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
-gate = ToolGate()  # noqa: F821 - bundled with this program
+from verifiers.v1.harnesses.utils.gate_client import ToolGate, workspace_file
+
+gate = ToolGate()
 
 
 class RuntimeCodeExecutionParams(BaseModel):
@@ -57,16 +58,7 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def file_exists(self, path: str) -> bool:
-        # Finish paths refer to the mounted task directory. Never probe private
-        # harness files, including through symlinks in Docker's shared volume.
-        def exists() -> bool:
-            try:
-                target = Path(path).resolve(strict=True)
-                return target.is_relative_to(Path.cwd()) and target.is_file()
-            except (OSError, ValueError, RuntimeError):
-                return False
-
-        return await asyncio.to_thread(exists)
+        return await asyncio.to_thread(workspace_file, path)
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(

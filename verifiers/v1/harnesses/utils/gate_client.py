@@ -10,6 +10,15 @@ from types import SimpleNamespace
 import httpx
 
 
+def workspace_file(path: str) -> bool:
+    """Check a finish path inside the mount, including links on a Docker volume."""
+    try:
+        target = Path(path).resolve(strict=True)
+        return target.is_relative_to(Path.cwd()) and target.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 class ToolGate:
     def __init__(self):
         self.config = SimpleNamespace(**json.loads(Path(sys.argv.pop(1)).read_bytes()))

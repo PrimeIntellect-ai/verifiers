@@ -338,6 +338,8 @@ class Deployment:
         roles = self.snapshot_backends
         if HARNESS not in roles:
             raise ValueError("a live checkpoint requires both workspace and harness")
+        if len(roles) != 2 + len(self.tool_vms):
+            raise ValueError("a live checkpoint requires every tool server VM")
         workspace = roles[WORKSPACE]
         if self.borrowed_runtime is None:
             # The workspace leads one atomic network pause of all the owned VMs.

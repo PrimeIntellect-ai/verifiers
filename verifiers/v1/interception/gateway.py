@@ -5,7 +5,6 @@ The harness VM runs hooks and reports their outcomes against host trace nodes.
 from __future__ import annotations
 
 import base64
-import json
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -13,17 +12,21 @@ from aiohttp import web
 from pydantic import TypeAdapter, ValidationError
 
 from verifiers.v1 import graph
-from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.errors import TaskError
+from verifiers.v1.judge import JudgeRequest
 from verifiers.v1.semantic import ACPInfo
 from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
 from verifiers.v1.trace import InterceptRecord, ModelCall
-from verifiers.v1.types import AssistantMessage, Response, Tool, Usage
+from verifiers.v1.types import AssistantMessage, Response, Tool
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
-    from verifiers.v1.interception.server import InterceptionServer, SessionHandler
+    from verifiers.v1.interception.server import (
+        InterceptionServer,
+        SessionHandler,
+        _IdempotentAttempt,
+    )
 
 logger = get_logger(__name__)
 
@@ -32,13 +35,26 @@ _TOOLS_ADAPTER = TypeAdapter(list[Tool])
 _REWRITES_ADAPTER = TypeAdapter(list[InterceptRecord])
 
 
+def _billable(handler) -> SessionHandler:
+    """Retry a lost reply without paying for the same model or judge call twice."""
+    from verifiers.v1.interception.server import _claim_turn, _serve_attempt
+
+    async def serve(request, session, payload):
+        attempt = await _claim_turn(request, session)
+        if isinstance(attempt, web.StreamResponse):
+            return attempt
+        return await _serve_attempt(request, handler(request, attempt, payload))
+
+    return serve
+
+
 def gateway_routes(server: InterceptionServer) -> dict[str, SessionHandler]:
     return {
-        "/gateway/turn": partial(handle_gateway_turn, server),
+        "/gateway/turn": _billable(partial(handle_gateway_turn, server)),
         "/gateway/turn/{node}/outcome": handle_gateway_outcome,
         "/gateway/stop": handle_gateway_stop,
         "/gateway/workspace-auth": handle_gateway_workspace_auth,
-        "/gateway/judge": handle_gateway_judge,
+        "/gateway/judge": _billable(handle_gateway_judge),
     }
 
 
@@ -99,7 +115,7 @@ def _apply_outcome_to_trace(
 async def handle_gateway_turn(
     server: InterceptionServer,
     request: web.Request,
-    session: RolloutSession,
+    attempt: _IdempotentAttempt,
     payload: dict,
 ) -> web.StreamResponse:
     """`POST /gateway/turn`: run one policy-approved model call on the host."""
@@ -114,25 +130,9 @@ async def handle_gateway_turn(
     if not isinstance(body, dict):
         return web.json_response({"error": "body must be an object"}, status=400)
 
-    from verifiers.v1.interception.server import _serve_attempt
+    from verifiers.v1.interception.server import ModelExchange
 
-    return await _serve_attempt(
-        request,
-        session,
-        _handle_gateway_turn_inner(server, request, session, dialect, payload, body),
-    )
-
-
-async def _handle_gateway_turn_inner(
-    server: InterceptionServer,
-    request: web.Request,
-    session: RolloutSession,
-    dialect: Dialect,
-    payload: dict[str, Any],
-    body: dict[str, Any],
-) -> web.StreamResponse:
-    from verifiers.v1.interception.server import ModelExchange, _claim_turn
-
+    session = attempt.session
     # Apply any piggybacked post-response outcomes from previous turns before sampling.
     for prev in payload.get("prev_outcomes") or ():
         try:
@@ -142,9 +142,6 @@ async def _handle_gateway_turn_inner(
                 {"error": f"invalid prev_outcome: {err}"}, status=400
             )
 
-    attempt = await _claim_turn(request, session)
-    if isinstance(attempt, web.StreamResponse):
-        return attempt
     if session.stopped:
         await session.flowing.wait()
         return web.json_response(
@@ -276,117 +273,29 @@ async def handle_gateway_workspace_auth(
 
 
 async def handle_gateway_judge(
-    _request: web.Request, session: RolloutSession, body: dict
-) -> web.Response:
+    request: web.Request, attempt: _IdempotentAttempt, body: dict
+) -> web.StreamResponse:
     """`POST /gateway/judge`: run a `vf.Judge` or `vf.DecisionJudge` call on the host."""
-    from verifiers.v1.clients.base import build_async_openai
-
     try:
-        raw_cfg = body.get("judge_config") or {}
-        kind = str(body.get("kind") or "chat")
-        name = str(body.get("name") or "judge")
-        if kind == "decision":
-            from verifiers.v1.judges.decision import DecisionJudgeConfig
+        call = JudgeRequest.model_validate(body)
+    except ValidationError as error:
+        return web.json_response({"error": str(error)}, status=400)
+    from verifiers.v1.interception.server import _buffered_stream
 
-            judge_cfg: JudgeConfig = DecisionJudgeConfig.model_validate(raw_cfg)
-        else:
-            judge_cfg = JudgeConfig.model_validate(
-                {k: v for k, v in raw_cfg.items() if k in JudgeConfig.model_fields}
-            )
-    except ValidationError as err:
-        return web.json_response({"error": str(err)}, status=400)
-    if kind == "decision":
-        eval_body = body.get("body")
-        if not isinstance(eval_body, dict):
-            return web.json_response({"error": "body must be an object"}, status=400)
+    async def judge() -> web.Response:
         try:
-            async with build_async_openai(judge_cfg) as client:
-                raw = await client.post(
-                    judge_cfg.base_url, cast_to=dict[str, Any], body=eval_body
-                )
-        except Exception as error:  # noqa: BLE001
+            result = await call.fetch()
+        except Exception as error:  # noqa: BLE001 - surface provider errors to the hook
             logger.warning(
-                "Gateway decision judge call failed - %s: %s",
+                "Gateway judge call failed - %s: %s",
                 type(error).__name__,
                 clip(str(error)),
             )
             return web.json_response({"error": str(error)}, status=502)
-        result_obj = raw.get("result", raw) if isinstance(raw, dict) else raw
-        has_images = bool(eval_body.get("images"))
-        has_state = "state" in eval_body
-        answers = result_obj.get("answers") if isinstance(result_obj, dict) else None
-        logged_req = dict(eval_body)
-        if has_images:
-            imgs = logged_req.pop("images", None)
-            if isinstance(imgs, list):
-                logged_req["image_count"] = len(imgs)
-        judge_usage: Usage | None = None
-        if isinstance(result_obj, dict) and isinstance(
-            raw_usage := result_obj.get("usage"), dict
-        ):
-            judge_usage = Usage(
-                prompt_tokens=int(
-                    raw_usage.get("inputTokens", raw_usage.get("input_tokens", 0)) or 0
-                ),
-                completion_tokens=int(
-                    raw_usage.get("outputTokens", raw_usage.get("output_tokens", 0))
-                    or 0
-                ),
-                cost=raw_usage.get("cost"),
-            )
-        from verifiers.v1.judge import JudgeResponse
+        trace = attempt.session.trace
+        call.record(trace, result.response)
+        trace.notify()
+        reply = attempt.remember(web.json_response(result.model_dump(mode="json")))
+        return await attempt.deliver(reply)
 
-        session.trace.record_judge_call(
-            name=name,
-            request=logged_req,
-            response=JudgeResponse(
-                text=json.dumps(answers if (has_images or has_state) else raw),
-                usage=judge_usage,
-            ),
-        )
-        session.trace.notify()
-        return web.json_response({"raw": raw})
-    kwargs = body.get("kwargs")
-    if not isinstance(kwargs, dict):
-        return web.json_response({"error": "kwargs must be an object"}, status=400)
-    call_kwargs = dict(kwargs)
-    try:
-        async with build_async_openai(judge_cfg) as client:
-            completion = await client.chat.completions.create(**call_kwargs)
-        choice = completion.choices[0]
-        usage = Usage.from_openai(completion.usage)
-        text = choice.message.content or ""
-        refusal = getattr(choice.message, "refusal", None)
-        finish_reason = choice.finish_reason
-        session.trace.record_judge_call(
-            name=name,
-            request={
-                "model": call_kwargs.get("model", judge_cfg.model),
-                "messages": call_kwargs.get("messages", []),
-            },
-            response=Response(
-                id=completion.id,
-                created=completion.created,
-                model=completion.model,
-                message=AssistantMessage(content=text),
-                finish_reason=finish_reason
-                if finish_reason in ("stop", "length", "tool_calls", "content_filter")
-                else "stop",
-                usage=usage,
-            ),
-        )
-    except Exception as error:  # noqa: BLE001
-        logger.warning(
-            "Gateway judge call failed - %s: %s",
-            type(error).__name__,
-            clip(str(error)),
-        )
-        return web.json_response({"error": str(error)}, status=502)
-    return web.json_response(
-        {
-            "text": text,
-            "refusal": refusal,
-            "finish_reason": finish_reason,
-            "usage": usage.model_dump(mode="json") if usage else None,
-        }
-    )
+    return await _buffered_stream(request, None, judge())

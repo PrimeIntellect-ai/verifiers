@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import inspect
 import json
 import shlex
 from abc import abstractmethod
@@ -11,13 +10,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, TypeVar, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import JsonValue
 
+from verifiers.v1.acp import protocol
+from verifiers.v1.acp.protocol import ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv, Harness, HarnessSession
 from verifiers.v1.runtimes import ProgramResult, session_client
-from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
+from verifiers.v1.runtimes.runtime import (
+    post_control,
+    python_program,
+    run_control,
+    start_control,
+)
 from verifiers.v1.semantic import (
     ACP_SEMANTIC_EDGES_METADATA_KEY,
     SemanticEdgeSet,
@@ -29,11 +35,9 @@ from verifiers.v1.utils.aio import run_shielded
 if TYPE_CHECKING:
     from verifiers.v1.mcp.auth import MCPEndpoint
 
-ACP_SOURCE = (
-    inspect.getsource(session_client)
-    + "\n"
-    + Path(__file__).with_name("runner.py").read_text()
-).encode()
+ACP_PROGRAM = python_program(
+    Path(__file__).with_name("runner.py"), session_client, protocol
+)
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
     "max_turn_requests": "max_turns",
@@ -44,21 +48,7 @@ _STOP_CONDITIONS = {
 __all__ = ["ACPConfig", "ACPHarness", "ACPTurn"]
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
-JsonValue: TypeAlias = (
-    str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
-)
 JsonObject: TypeAlias = dict[str, JsonValue]
-
-
-class ACPTurn(BaseModel):
-    """One completed ACP prompt and its extension metadata."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    reply: str
-    stop_reason: str | None = None
-    response_metadata: dict[str, Any] = Field(default_factory=dict)
-    update_metadata: list[dict[str, Any]] = Field(default_factory=list)
 
 
 @dataclass
@@ -139,8 +129,8 @@ class ACPHarnessSession(HarnessSession):
 
     async def _start(self) -> None:
         assert self.config is not None
-        runner = f"{self._dir}/runner.py"
-        await self.env.harness.write(runner, ACP_SOURCE)
+        runner = f"{self._dir}/runner.pyz"
+        await self.env.harness.write(runner, ACP_PROGRAM)
         await start_control(
             self.env.harness,
             ["python3", "-I", runner, self._socket],
@@ -319,8 +309,10 @@ class ACPHarnessSession(HarnessSession):
                 with contextlib.suppress(Exception):
                     async with asyncio.timeout(30):
                         response = await self._request("shutdown")
-                        if response.get("ok"):
-                            return response["result"]["response_metadata"]
+                        if response.get("ok") and isinstance(
+                            result := response.get("result"), dict
+                        ):
+                            return result
         finally:
             # Best effort on cancellation or if the harness VM is already gone.
             pid = shlex.quote(f"{self._socket}.pid")

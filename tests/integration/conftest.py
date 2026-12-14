@@ -9,13 +9,16 @@ runner. The placement fixtures below are indirect-only: they translate a paramet
 value, and using one without `indirect=True` fails loudly.
 """
 
+import asyncio
 import json
 import os
+from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from grid import agent_seats, runtime_config
+from aiohttp import test_utils, web
+from grid import CI_MODEL_GAPS, agent_seats
 
 from verifiers.v1.cli.run import run_episodes
 from verifiers.v1.clients import EvalClientConfig, ModelContext
@@ -67,10 +70,7 @@ LIVE_FIXTURES = {"run", "live_ctx"}
 
 @pytest.fixture
 def harness_runtime(request) -> dict:
-    """The runtime config placing the harness: a config built by the grid, or a
-    runtime type from a runtime-only grid."""
-    param = request.param
-    return dict(param) if isinstance(param, dict) else runtime_config(param)
+    return {"type": request.param}
 
 
 @pytest.fixture
@@ -79,17 +79,18 @@ def tool_runtime(request) -> dict:
     `tools` service VM (`service`), or its own runtime, by type."""
     if request.param == "service":
         return {"service": "tools"}
-    return {"runtime": runtime_config(request.param)}
+    return {"runtime": {"type": request.param}}
 
 
-# Built-in harnesses are bundled in the `harnesses` package; the agent CLIs (`rlm` /
-# `kimi-code` / `openclaw` / `codex` / `claude-code` / `hermes-agent`) install their
-# dependencies at rollout.
-# `compact` (an example harness) stays outside the grid.
 @pytest.fixture
 def harness(request) -> HarnessConfig:
     config = {"id": request.param} if isinstance(request.param, str) else request.param
-    return harness_config_type(config["id"]).model_validate(config)
+    harness = harness_config_type(config["id"]).model_validate(config)
+    if "scripted_model" not in request.fixturenames and (
+        reason := CI_MODEL_GAPS.get((harness.id, harness.dialect))
+    ):
+        pytest.skip(reason)
+    return harness
 
 
 def pytest_configure(config) -> None:
@@ -376,17 +377,16 @@ async def serve_scripted_model(build_reply):
     """Serve deterministic upstream responses using each dialect's stream encoding."""
     import inspect
 
-    from aiohttp import web
-
     takes_request = len(inspect.signature(build_reply).parameters) >= 3
 
     async def answer(request: web.Request) -> web.StreamResponse:
         body = await request.json()
-        dialect, raw = (
+        result = (
             build_reply(request.path, body, request)
             if takes_request
             else build_reply(request.path, body)
         )
+        dialect, raw = await result if inspect.isawaitable(result) else result
         if not dialect.streaming(body, request.path):
             return web.json_response(raw)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -398,15 +398,76 @@ async def serve_scripted_model(build_reply):
 
     app = web.Application()
     app.router.add_post("/{tail:.*}", answer)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        yield {"base_url": f"http://127.0.0.1:{port}/v1"}
-    finally:
-        await runner.cleanup()
+    async with test_utils.TestServer(app) as site:
+        yield {"base_url": str(site.make_url("/v1"))}
+
+
+class ScriptedModels:
+    """Play each seat's script by turn, including retries after a held reply."""
+
+    def __init__(self) -> None:
+        self.scripts: dict[str, list[tuple[str, object]]] = {}
+        self.calls: Counter[tuple[str, int]] = Counter()
+        self.arrived: defaultdict[tuple[str, int], asyncio.Event] = defaultdict(
+            asyncio.Event
+        )
+        self.gates: dict[tuple[str, int], asyncio.Event] = {}
+        self.client: dict[str, str] = {}
+
+    def hold(self, model: str, turn: int) -> None:
+        self.gates[(model, turn)] = asyncio.Event()
+
+    async def held(self, model: str, turn: int) -> None:
+        await self.arrived[(model, turn)].wait()
+
+    def release(self) -> None:
+        for gate in self.gates.values():
+            gate.set()
+
+    def reset(self) -> None:
+        self.release()
+        self.calls.clear()
+        self.arrived.clear()
+        self.gates.clear()
+
+    def turns(self, model: str) -> list[int]:
+        """The turns the model was asked for, with repeats."""
+        return sorted(
+            turn
+            for (name, turn), n in self.calls.items()
+            if name == model
+            for _ in range(n)
+        )
+
+    async def answer(self, path, body):
+        from verifiers.v1.dialects.chat import ChatDialect
+
+        model = body["model"]
+        turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
+        key = model, turn
+        self.calls[key] += 1
+        self.arrived[key].set()
+        if gate := self.gates.get(key):
+            await gate.wait()
+        script = self.scripts[model]
+        tool, value = script[turn - 1] if turn <= len(script) else ("say", "done")
+        reply = (
+            {"content": value} if tool == "say" else {"tool": tool, "arguments": value}
+        )
+        return ChatDialect(), scripted_chat_reply(
+            model, call_id=f"call_{turn}", **reply
+        )
+
+
+@pytest.fixture
+async def models():
+    server = ScriptedModels()
+    async with serve_scripted_model(server.answer) as client:
+        server.client = client
+        try:
+            yield server
+        finally:
+            server.release()
 
 
 # The scripted engine's tokenizer and MoE shape; routing row `i` holds `i % 251`.
@@ -424,7 +485,6 @@ async def scripted_engine():
     import json
 
     import numpy as np
-    from aiohttp import web
     from transformers import AutoTokenizer
 
     reply = AutoTokenizer.from_pretrained(ENGINE_MODEL).encode(
@@ -468,16 +528,50 @@ async def scripted_engine():
 
     app = web.Application()
     app.router.add_post("/inference/v1/generate", generate)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
+    async with test_utils.TestServer(app) as site:
         yield {
             "type": "train",
-            "base_url": f"http://127.0.0.1:{port}/v1",
+            "base_url": str(site.make_url("/v1")),
             "renderer_model_name": ENGINE_MODEL,
         }
+
+
+@pytest.fixture
+async def taken(monkeypatch):
+    """Check cleanup of every VM snapshot and remove leftovers from failed runs."""
+    from prime_sandboxes import APIError, AsyncSandboxClient
+
+    from verifiers.v1.runtimes import PrimeBackend, Snapshot
+
+    snapshots: list[str] = []
+    snapshot_network = PrimeBackend.snapshot_network
+
+    async def recording(self, peers, named=None):
+        def record(results):
+            snapshots.extend(result.id for result in results)
+            if named is not None:
+                named(results)
+
+        return await snapshot_network(self, peers, record)
+
+    monkeypatch.setattr(PrimeBackend, "snapshot_network", recording)
+    yield snapshots
+    if not snapshots:
+        return
+    pending = set(snapshots)
+    try:
+        async with AsyncSandboxClient() as client:
+            for key in snapshots:
+                try:
+                    state = (await client.get_checkpoint(key)).state
+                except APIError as exc:
+                    if not str(exc).startswith("HTTP 404"):
+                        raise
+                else:
+                    assert state == "DELETING", (
+                        f"snapshot {key} leaked in state {state}"
+                    )
+                pending.discard(key)
     finally:
-        await runner.cleanup()
+        if pending:
+            await PrimeBackend.discard([Snapshot(id=key) for key in pending])

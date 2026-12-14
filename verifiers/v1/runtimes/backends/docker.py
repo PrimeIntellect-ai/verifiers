@@ -184,6 +184,7 @@ class ContainerProcess(RuntimeProcess):
 class DockerBackend(RuntimeBackend):
     """A container reached through the docker CLI: every operation is an `exec`."""
 
+    info: DockerRuntimeInfo
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
     SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True

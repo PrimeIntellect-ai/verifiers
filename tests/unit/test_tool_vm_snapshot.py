@@ -352,13 +352,17 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
             return snapshots
 
     named: list = []
-    snapshots = await make_deployment(Box(), {"t": "s-tool"}).snapshot(named.append)
+    deployment = make_deployment(Box(), {"t": "s-tool"})
+    snapshots = await deployment.snapshot(named.append)
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
         "harness": Snapshot(id="s-harness"),
         "tool:t": Snapshot(id="s-tool"),
     }
     assert named == [snapshots]
+    deployment.target_backends.clear()
+    with pytest.raises(ValueError, match="every tool server VM"):
+        await deployment.snapshot()
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -428,30 +432,3 @@ def test_a_checkpoint_missing_any_snapshot_restores_no_more():
     run.deleted_snapshots = set()
     run.record_deleted(["s-box"])
     assert checkpoint.deleted and checkpoint.session is None
-
-
-async def test_a_tool_proxy_release_is_retried(monkeypatch):
-    from verifiers.v1.interception import launcher as launcher_module
-
-    attempts: list[int] = []
-
-    class Runtime:
-        type = "prime"
-
-        def temp_path(self, name):
-            return f"/tmp/{name}"
-
-        async def run(self, argv, env):
-            attempts.append(1)
-            failed = len(attempts) < 3
-            return SimpleNamespace(
-                exit_code=int(failed), stderr="busy", stdout="{}" if not failed else ""
-            )
-
-    async def sleep(seconds):
-        return None
-
-    monkeypatch.setattr(launcher_module.asyncio, "sleep", sleep)
-    handle = launcher_module.HarnessSessionHandle(Runtime())  # type: ignore[arg-type]
-    await handle.release_tools()
-    assert len(attempts) == 3

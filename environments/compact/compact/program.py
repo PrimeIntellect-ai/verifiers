@@ -13,12 +13,10 @@ import json
 import os
 import sys
 from contextlib import AsyncExitStack
-from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
 
-if TYPE_CHECKING:
-    from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
+from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp
 
 SYSTEM = (
     "You work in turns, and your context is wiped between turns: the next turn shows "

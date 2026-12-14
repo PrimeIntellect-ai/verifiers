@@ -10,7 +10,7 @@ import shlex
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -275,7 +275,7 @@ _READ_ONLY_TOOL_NAMES = {
 
 
 async def validate_workspace_tool_paths(
-    arguments: object,
+    arguments: str | dict[str, Any] | None,
     workspace_root: str,
     *,
     tool_name: str | None = None,
@@ -292,7 +292,7 @@ async def validate_workspace_tool_paths(
         return None
 
     read_only = (tool_name or "").lower() in _READ_ONLY_TOOL_NAMES
-    paths = []
+    paths: list[str] = []
     for name, value in arguments.items():
         key = name.replace("_", "").lower()
         if key in _WRITE_KEYS:
@@ -322,8 +322,8 @@ async def validate_workspace_tool_paths(
         if check_volume:
             volume_paths[path] = root
         elif ".." in raw.split("/"):
-            resolved = await asyncio.to_thread(posixpath.realpath, path)
-            if not PurePosixPath(resolved).is_relative_to(root):
+            resolved = await asyncio.to_thread(Path(path).resolve)
+            if not resolved.is_relative_to(root):
                 return f"access denied: path {raw!r} leaves {root!r}"
     if check_volume and volume_paths:
         try:

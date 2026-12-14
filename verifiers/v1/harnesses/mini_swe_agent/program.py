@@ -5,6 +5,8 @@ from minisweagent.environments.local import LocalEnvironment
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.run.mini import app
 
+from verifiers.v1.harnesses.utils.gate_client import ToolGate
+
 # LiteLLM nests OpenRouter `reasoning` and `reasoning_details` under
 # `provider_specific_fields` and sends them nested on replay; promote them back
 # to top-level wire keys without altering `reasoning_content`-only turns.
@@ -38,7 +40,7 @@ def _prepare_with_reasoning_details(self, messages):
 
 LitellmModel._prepare_messages_for_api = _prepare_with_reasoning_details
 
-gate = ToolGate()  # noqa: F821 - bundled with this program
+gate = ToolGate()
 
 
 def execute(self, action, cwd="", *, timeout=None):

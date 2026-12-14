@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Literal
 
 from pydantic import PositiveInt, model_validator
@@ -8,7 +7,6 @@ from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
 
-PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
 STIRRUP_DIR = "/var/tmp/vf-stirrup"
 STIRRUP_PYTHON = f"{STIRRUP_DIR}/venv/bin/python"
 
@@ -35,7 +33,6 @@ class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
         program = await stage_tool_program(
             env,
             self.HARNESS_TARGET,
-            PROGRAM_SOURCE,
             python=STIRRUP_PYTHON,
             base_url=env.endpoint,
             model=env.ctx.model,

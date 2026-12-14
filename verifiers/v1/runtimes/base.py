@@ -28,6 +28,8 @@ from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from verifiers.v1.runtimes import RuntimeInfo
+    from verifiers.v1.runtimes.deployment import Deployment
     from verifiers.v1.runtimes.runtime import Runtime
 
 logger = get_logger(__name__)
@@ -332,7 +334,7 @@ class RuntimeBackend(ABC):
     """Whether `snapshot` captures the box's memory with its files, so a new box
     continues the processes of the old one (`restore_config`, `attach`)."""
 
-    info: BaseRuntimeInfo
+    info: RuntimeInfo
 
     def __init__(self, name: str | None = None) -> None:
         self.name = name or f"vf-{uuid.uuid4().hex[:12]}"
@@ -361,7 +363,7 @@ class RuntimeBackend(ABC):
 
         return Runtime(self, env=self.env if env is None else env)
 
-    def deploy(self, **kwargs):
+    def deploy(self, **kwargs) -> Deployment:
         from verifiers.v1.runtimes.deployment import Deployment
 
         return Deployment(self, **kwargs)
@@ -632,7 +634,9 @@ class RuntimeBackend(ABC):
         self.config = self.config.model_copy(
             update={"allow": policy.allow, "block": policy.block}
         )
-        self.info.allow, self.info.block = effective.allow, effective.block
+        self.info = self.info.model_copy(
+            update={"allow": effective.allow, "block": effective.block}
+        )
 
     async def lost(self) -> RuntimeLoss | None:
         """The provider's report that this runtime is gone; None while it runs, and

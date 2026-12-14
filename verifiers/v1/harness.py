@@ -40,9 +40,7 @@ from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import (
     discover_decorated,
-    invoke_all,
-    seed,
-    unseed,
+    score_metrics,
 )
 from verifiers.v1.utils.logging import get_logger
 
@@ -358,21 +356,21 @@ class Harness(ABC, Generic[ConfigT]):
         """Run this harness's `@metric` methods over the finished trace, recording
         each into `trace.metrics`. Metrics declare what they need (`task`, `trace`,
         `runtime`) and can read what the harness left behind in the runtime."""
-        available = {
-            "task": trace.task.data,
-            "trace": trace,
-            "runtime": runtime,
-        }
         fns = discover_decorated(self, "metric")
-        seed(trace.metrics, (fn.__name__ for fn in fns))
-        async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
-            results = await invoke_all(fns, available)
-        for fn, result in zip(fns, results):
-            if isinstance(result, Mapping):
-                unseed(trace.metrics, fn.__name__)
-                trace.record_metrics(result)
-            else:
-                trace.record_metric(fn.__name__, result)
+        if fns:
+            async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
+                await score_metrics(
+                    fns, {"task": trace.task.data, "trace": trace, "runtime": runtime}
+                )
+
+    @classmethod
+    def supports_interaction(cls) -> bool:
+        """A user can continue a live session or replay the conversation."""
+        return (
+            cls.SUPPORTS_RESUME
+            or cls.resume is not Harness.resume
+            or cls.session is not Harness.session
+        )
 
     async def resume(self, env: ExecutionEnv, messages: Messages) -> ProgramResult:
         """Relaunch a stateless harness with the conversation so far."""

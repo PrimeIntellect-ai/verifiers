@@ -80,7 +80,7 @@ class RLMHarnessConfig(HarnessConfig):
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
-    builtin_skills: list[BuiltinSkill] = Field(default_factory=lambda: ["edit"])
+    builtin_skills: list[BuiltinSkill] = Field(default=["edit"])
     """Built-in rlm skills to enable (the contract's `skills`); `["edit"]` by default,
     `[]` enables none. The base `skills` field takes SKILL.md paths."""
     builtin_tools: list[BuiltinTool] | None = None

@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -25,6 +26,7 @@ from verifiers.v1.interception.harness_session import (
 )
 from verifiers.v1.interception.launcher import (
     HarnessSessionHandle,
+    SessionRoutes,
 )
 from verifiers.v1.mcp.auth import read_route, route_config, write_route
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
@@ -36,6 +38,15 @@ from verifiers.v1.runtimes.fuse_mount import (
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
 from verifiers.v1.state import State
 from verifiers.v1.types import Request
+
+
+def routes(**upstreams) -> SessionRoutes:
+    return SessionRoutes(
+        gateway_url="http://127.0.0.1:9",
+        gateway_token="gw-token",
+        workspace_auth={},
+        upstreams=upstreams,
+    )
 
 
 class _CustomState(State):
@@ -91,11 +102,8 @@ async def test_launcher_stages_sources_but_no_task_state_without_hooks(
     handle = HarnessSessionHandle(local_runtime.with_env({"TMPDIR": str(tmp_path)}))
     session.trace.state.artifacts["binary"] = b"\xff"
     await handle.start(
-        gateway_url="https://gateway",
-        gateway_token="token",
+        routes=routes(),
         bridge=vf.ExecutionConnection(local_runtime),
-        upstreams={},
-        workspace_auth={},
         harness=NullHarness(NullHarnessConfig(id="null")),
         task=vf.Task(session.trace.task.data),
         session=session,
@@ -185,7 +193,7 @@ async def test_daemon_relays_token_counts_with_the_resolved_model(
         gateway.acquire(host) as (url, token, _),
         aiohttp.ClientSession(headers={"x-goog-api-key": "box-secret"}) as http,
     ):
-        await server.gateway.configure(gateway_url=url, gateway_token=token)
+        server.gateway.reconnect(gateway_url=url, gateway_token=token)
         relay = AsyncMock(return_value={"totalTokens": 12})
         monkeypatch.setattr(gateway._client(ctx.client), "relay_aux", relay)
         async with http.post(handle.url + path, json={"contents": []}) as reply:
@@ -193,6 +201,49 @@ async def test_daemon_relays_token_counts_with_the_resolved_model(
         assert relay.await_args.args[1] == path
         assert "x-goog-api-key" not in relay.await_args.kwargs["headers"]
         assert not host.trace.calls
+
+
+async def test_judge_replay_keeps_evidence_out_of_the_trace(
+    session_server, monkeypatch
+):
+    server, _ = session_server
+    vm = server.session
+    trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
+    host = RolloutSession(vm.route, trace, workspace_auth_provider=AsyncMock())
+    client = AsyncMock()
+    monkeypatch.setattr(
+        "verifiers.v1.judges.decision.build_async_openai", lambda _: client
+    )
+    post = client.__aenter__.return_value.post
+    post.return_value = {
+        "answers": {"grade": {"score": 1}},
+        "usage": {"inputTokens": 7},
+        "state": {"artifact": "private"},
+    }
+
+    send = server.gateway._post
+
+    async def replay(*args):
+        first, retry = await asyncio.gather(send(*args), send(*args))
+        assert first == retry and "private" not in str(first)
+        return retry
+
+    monkeypatch.setattr(server.gateway, "_post", replay)
+    async with (
+        InterceptionServer() as gateway,
+        gateway.acquire(host) as (url, token, _),
+    ):
+        server.gateway.reconnect(gateway_url=url, gateway_token=token)
+        result = await vf.DecisionJudge().evaluate(
+            trace=vm.trace, images=["private"], trace_state={}, artifact="private"
+        )
+    assert result.parsed == 1
+    post.assert_awaited_once()
+    for t in (trace, vm.trace):
+        (record,) = t.info["judge_calls"]
+        assert "private" not in str(record)
+        assert record["request"]["image_count"] == 1
+        assert [u.prompt_tokens for u in t.extra_usage] == [7]
 
 
 async def test_only_the_daemon_can_call_the_host_gateway(session):
@@ -233,7 +284,7 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
         gateway.acquire(host) as (url, token, _),
         aiohttp.ClientSession() as http,
     ):
-        await server.gateway.configure(gateway_url=url, gateway_token=token)
+        server.gateway.reconnect(gateway_url=url, gateway_token=token)
         async with http.post(
             handle.url + "/v1/chat/completions",
             headers={"Authorization": "Bearer box-secret"},
@@ -289,7 +340,7 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
     headers = {"Authorization": "Bearer box-secret"}
     name = os.fsdecode(b"raw-\xff.txt")
     data = await asyncio.to_thread(client.call, "stat", name)
-    assert data["ok"] is True and data["path"] == name
+    assert data["path"] == name
     async with aiohttp.ClientSession(headers=headers) as http:
         async with http.post(f"{handle.url}/workspace-fs") as resp:
             assert resp.status == 404
@@ -483,7 +534,7 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(
     client = await attach_fs(BlockingFS())
 
     async def write(path):
-        assert (await asyncio.to_thread(client.call, "write", path))["ok"]
+        assert await asyncio.to_thread(client.call, "write", path) == {}
 
     try:
         async with asyncio.timeout(10):
@@ -537,7 +588,8 @@ async def test_resume_cannot_overtake_a_delayed_detach(session_server):
         pause = asyncio.create_task(server.control_quiesce(None))
         await started.wait()
         # The host always resumes after a lost quiesce reply.
-        resume = asyncio.create_task(server.control_resume(None))
+        request = SimpleNamespace(json=AsyncMock(return_value={}))
+        resume = asyncio.create_task(server.control_resume(request))
         await asyncio.sleep(0)
         finish.set()
         await asyncio.gather(pause, resume)
@@ -616,7 +668,9 @@ async def test_close_during_snapshot_reclaims_descriptor(
     server.session.execution_bridge = bridge
     fs = WorkspaceFSClient(bridge, str(root))
     client = await attach_fs(fs)
-    opened = await fs.call("open", "open", flags=os.O_RDONLY, mode=0)
+    opened = await asyncio.to_thread(
+        client.call, "open", "open", flags=os.O_RDONLY, mode=0
+    )
     with monkeypatch.context() as patch:
         patch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
         server.session.hold()
@@ -624,9 +678,9 @@ async def test_close_during_snapshot_reclaims_descriptor(
         server.session.resume()
     # Linux sends release once. Losing it leaks a descriptor on every checkpoint.
     with pytest.raises(OSError) as closed:
-        await fs.call("fstat", **opened)
+        await asyncio.to_thread(client.call, "fstat", **opened)
     assert closed.value.errno == errno.EBADF
-    assert result["ok"]
+    assert result == {}
 
 
 async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
@@ -787,182 +841,183 @@ async def test_shutdown_reaps_workers_even_when_workspace_tool_cleanup_hangs(
         stalled.set()
 
 
-async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
-    session_server,
-) -> None:
-    """`/tool-vm/{name}/*` streams SSE notifications, drains in-flight `tools/call`
-    RPCs on `hold_tools` without waiting on open SSE `GET` or `subscriptions/listen`
-    streams, holds new requests until `release_tools`, and reroutes on `configure`."""
-    sse_release = asyncio.Event()
-    listen_release = asyncio.Event()
-    call_entered = asyncio.Event()
-    call_release = asyncio.Event()
-    seen_a: list[tuple[str, str, str]] = []
+@asynccontextmanager
+async def upstream(handler):
+    async with test_utils.RawTestServer(handler) as site:
+        yield str(site.make_url("/")).rstrip("/")
 
-    app_a = web.Application()
 
-    async def handle_a(request: web.Request) -> web.StreamResponse:
-        seen_a.append(
-            (
-                request.method,
-                request.path_qs,
-                request.headers.get("Authorization", ""),
-            )
+async def test_resume_replays_interrupted_turn_once(session_server):
+    started, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def turn(request):
+        seen.append(
+            (request.headers["Authorization"], request.headers["Idempotency-Key"])
         )
-        if request.method == "GET":
-            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await resp.prepare(request)
-            await resp.write(b"data: first\n\n")
-            await sse_release.wait()
-            await resp.write(b"data: second\n\n")
-            await resp.write_eof()
-            return resp
-        payload = await request.json()
-        method = (
-            payload[0]["method"] if isinstance(payload, list) else payload["method"]
-        )
-        if method == "subscriptions/listen":
-            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await resp.prepare(request)
-            await resp.write(b": listening\n\n")
-            await listen_release.wait()
-            await resp.write_eof()
-            return resp
-        if method == "tools/call":
-            call_entered.set()
-            await call_release.wait()
-        return web.json_response({"upstream": "a", "method": method})
-
-    app_a.router.add_route("*", "/{tail:.*}", handle_a)
-
-    app_b = web.Application()
-
-    async def handle_b(request: web.Request) -> web.Response:
-        payload = await request.json()
-        return web.json_response(
-            {
-                "upstream": "b",
-                "path": request.path_qs,
-                "id": payload.get("id"),
-            }
-        )
-
-    app_b.router.add_route("*", "/{tail:.*}", handle_b)
-
-    _, handle = session_server
-    base_url = handle.url
-    async with (
-        test_utils.TestServer(app_a) as site_a,
-        test_utils.TestServer(app_b) as site_b,
-    ):
-        url_a = str(site_a.make_url("/")).rstrip("/")
-        url_b = str(site_b.make_url("/")).rstrip("/")
-        try:
-            await handle.configure(upstreams={"ticker": url_a})
-            async with aiohttp.ClientSession() as http:
-                # Open long-lived SSE GET and subscriptions/listen streams
-                sse_resp = await http.get(
-                    f"{base_url}/tool-vm/ticker/mcp?chan=1",
-                    headers={"Authorization": "Bearer mcp-tok"},
-                )
-                first_chunk = await sse_resp.content.readline()
-                assert first_chunk == b"data: first\n"
-
-                listen_resp = await http.post(
-                    f"{base_url}/tool-vm/ticker/mcp",
-                    json={"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"},
-                    headers={"Authorization": "Bearer mcp-tok"},
-                )
-                assert await listen_resp.content.readline() == b": listening\n"
-
-                # Start an in-flight tools/call batch request
-                first_call = asyncio.create_task(
-                    http.post(
-                        f"{base_url}/tool-vm/ticker/mcp",
-                        json=[{"jsonrpc": "2.0", "id": 1, "method": "tools/call"}],
-                        headers={"Authorization": "Bearer mcp-tok"},
-                    )
-                )
-                await call_entered.wait()
-
-                # hold_tools times out while tools/call is still open
-                assert await handle.hold_tools(0.05) is False
-
-                # Queue a second call while held; it must wait until release_tools
-                second_call = asyncio.create_task(
-                    http.post(
-                        f"{base_url}/tool-vm/ticker/mcp?next=1",
-                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
-                        headers={"Authorization": "Bearer mcp-tok"},
-                    )
-                )
-                await asyncio.sleep(0.05)
-                assert not second_call.done()
-
-                # Finish the first call: hold_tools drains immediately even though SSE GET
-                # and subscriptions/listen are still open!
-                holding = asyncio.create_task(handle.hold_tools(5.0))
-                await asyncio.sleep(0.02)
-                call_release.set()
-                resp1 = await first_call
-                assert (await resp1.json())["upstream"] == "a"
-                resp1.release()
-                assert await holding is True
-                assert len(seen_a) == 3
-
-                # Reroute ticker to upstream B while held, then release_tools
-                await handle.configure(upstreams={"ticker": url_b})
-                assert not second_call.done()
-                await handle.release_tools()
-
-                resp2 = await second_call
-                body2 = await resp2.json()
-                resp2.release()
-                assert body2 == {"upstream": "b", "path": "/mcp?next=1", "id": 2}
-
-                sse_release.set()
-                rest = await sse_resp.read()
-                assert b"data: second" in rest
-                sse_resp.release()
-
-                listen_release.set()
-                await listen_resp.read()
-                listen_resp.release()
-        finally:
-            sse_release.set()
-            listen_release.set()
-            call_release.set()
-
-
-async def test_tool_vm_proxy_retries_connect_until_reconfigured(session_server) -> None:
-    """When a tool VM is temporarily unreachable on connect (e.g. still coming up on
-    restore), `/tool-vm/{name}/*` retries connect errors and succeeds once reconfigured."""
-    app = web.Application()
-
-    async def handle(request: web.Request) -> web.Response:
-        del request
+        if len(seen) == 1:
+            started.set()
+            await release.wait()
         return web.json_response({"ok": True})
 
-    app.router.add_post("/mcp", handle)
-    _, handle = session_server
-    base_url = handle.url
-    async with test_utils.TestServer(app) as site:
-        live_url = str(site.make_url("/")).rstrip("/")
-        # Point at closed port 9 initially; request waits and retries
-        await handle.configure(upstreams={"vm": "http://127.0.0.1:9"})
-        async with aiohttp.ClientSession() as http:
-            req_task = asyncio.create_task(
-                http.post(
-                    f"{base_url}/tool-vm/vm/mcp",
-                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                )
+    server, handle = session_server
+    async with upstream(turn) as url, asyncio.timeout(5):
+        server.gateway.reconnect(gateway_url=url)
+        try:
+            pending = asyncio.create_task(
+                server.gateway.post_json("/gateway/turn", {}, idempotency_key="turn-7")
             )
-            await asyncio.sleep(0.05)
-            await handle.configure(upstreams={"vm": live_url})
-            resp = await req_task
-            assert resp.status == 200
-            assert await resp.json() == {"ok": True}
-            resp.release()
+            await started.wait()
+            updated = routes()
+            updated.update(gateway_url=url, gateway_token="fresh")
+            await handle.resume(updated)
+            assert await pending == (200, {"ok": True})
+            assert seen == [("Bearer gw-token", "turn-7"), ("Bearer fresh", "turn-7")]
+        finally:
+            release.set()
+
+
+async def test_tool_vm_proxy_streams_sse_holds_tool_calls_and_reroutes(
+    session_server, monkeypatch
+):
+    """A checkpoint waits for tools/call, never the GET or subscriptions/listen streams."""
+    release_streams, entered, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def first(request):
+        seen.append((request.raw_path, request.headers.get("Authorization")))
+        method = request.method
+        if method == "POST":
+            payload = await request.json()
+            method = (payload[0] if isinstance(payload, list) else payload)["method"]
+        if method == "tools/call":
+            entered.set()
+            await finish.wait()
+            return web.json_response({"upstream": "a"})
+        stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await stream.prepare(request)
+        await stream.write(f"data: {method}\n\n".encode())
+        await release_streams.wait()
+        await stream.write(b"data: second\n\n")
+        return stream
+
+    async def second(request):
+        body = await request.json()
+        return web.json_response({"path": request.raw_path, "id": body["id"]})
+
+    server, handle = session_server
+    url = f"{handle.url}/tool-vm/ticker/mcp"
+    auth = "Bearer mcp-tok"
+    async with (
+        upstream(first) as url_a,
+        upstream(second) as url_b,
+        aiohttp.ClientSession(headers={"Authorization": auth}) as http,
+        asyncio.timeout(10),
+    ):
+        await handle.resume(routes(ticker=url_a))
+        try:
+            events = await http.get(f"{url}?chan=1")
+            listen = await http.post(
+                url, json={"jsonrpc": "2.0", "id": 0, "method": "subscriptions/listen"}
+            )
+            assert await events.content.readline() == b"data: GET\n"
+            assert await listen.content.readline() == b"data: subscriptions/listen\n"
+
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            active = asyncio.create_task(http.post(url, json=[rpc]))
+            await entered.wait()
+            with monkeypatch.context() as busy:
+                busy.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.05)
+                assert not (await handle.quiesce())["settled"]
+            assert server.session.flowing.is_set()
+            holding = asyncio.create_task(handle.quiesce())
+            while server.session.flowing.is_set():
+                await asyncio.sleep(0.001)
+            queued = asyncio.create_task(
+                http.post(f"{url}/a%2Fb?next=1", json={**rpc, "id": 2})
+            )
+            assert not (await asyncio.wait({queued, holding}, timeout=0.05))[0]
+            finish.set()
+            assert await (await active).json() == {"upstream": "a"}
+            assert (await holding)["settled"]
+            assert seen == [("/mcp?chan=1", auth), ("/mcp", auth), ("/mcp", auth)]
+
+            assert not queued.done()
+            await handle.resume(routes(ticker=url_b))
+            assert await (await queued).json() == {"path": "/mcp/a%2Fb?next=1", "id": 2}
+            release_streams.set()
+            for stream in (events, listen):
+                assert b"data: second" in await stream.read()
+        finally:
+            release_streams.set()
+            finish.set()
+
+
+async def test_caller_disconnect_does_not_hide_an_active_mcp_call(
+    session_server, monkeypatch
+):
+    server, handle = session_server
+    monkeypatch.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.5)
+    finish = asyncio.Event()
+
+    async def tool(request):
+        reply = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await reply.prepare(request)
+        await reply.write(b": working\n\n")
+        await asyncio.sleep(0.05)
+        await reply.write(b": still working\n\n")
+        await finish.wait()
+        return reply
+
+    async with (
+        upstream(tool) as live,
+        aiohttp.ClientSession() as http,
+        asyncio.timeout(5),
+    ):
+        await handle.resume(routes(vm=live))
+        try:
+            async with http.post(
+                f"{handle.url}/tool-vm/vm/mcp", json={"method": "tools/call"}
+            ) as reply:
+                assert await reply.content.readline() == b": working\n"
+            assert not (await handle.quiesce())["settled"]
+        finally:
+            finish.set()
+        await server.session.settled.wait()
+        assert (await handle.quiesce())["settled"]
+        await handle.resume()
+
+
+async def test_tool_vm_proxy_retries_only_before_sending_and_drops_idle_sockets(
+    session_server,
+):
+    peers = []
+
+    async def tool(request):
+        peers.append(request.transport)
+        if len(peers) == 3:
+            request.transport.close()
+        return web.json_response({"ok": True})
+
+    _, handle = session_server
+    url = f"{handle.url}/tool-vm/vm/mcp"
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+    async with (
+        upstream(tool) as live,
+        aiohttp.ClientSession() as http,
+        asyncio.timeout(5),
+    ):
+        assert (await http.get(url)).status == 404
+        await handle.resume(routes(vm="http://127.0.0.1:9"))
+        pending = asyncio.create_task(http.post(url, json=rpc))
+        await asyncio.wait({pending}, timeout=0.05)
+        assert not pending.done()
+        await handle.resume(routes(vm=live))
+        assert await (await pending).json() == {"ok": True}
+        assert (await http.post(url, json=rpc)).status == 200
+        assert peers[0] is not peers[1]
+        assert (await http.post(url, json=rpc)).status == 502
+        assert len(peers) == 3  # Dropping an accepted call must not run it again.
 
 
 async def test_harness_session_handle_failure_detects_dead_daemon(
@@ -1122,13 +1177,6 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
     server.session.workspace_root = "/app"
     await handle.configure(allowed_tool_roots=(skill_root,))
     assert server.session.allowed_tool_roots == (skill_root,)
-    # Rotating tool clients without active streams closes idle clients immediately.
-    await handle.configure(upstreams={"vm": "http://127.0.0.1:9"})
-    async with server._tool_request(False) as client:
-        assert not client.is_closed
-    await handle.configure(upstreams={"vm": "http://127.0.0.1:10"})
-    assert client.is_closed
-    assert not server._tool_client_uses
 
 
 async def test_runtime_skill_install_confines_paths_and_newlines(
@@ -1160,68 +1208,41 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         assert (dest_dir / "weird\nname.txt").read_text() == "newline ok\n"
 
 
-async def test_gateway_client_retries_401_until_reconfigured(monkeypatch) -> None:
-    from aiohttp import web
-
+async def test_gateway_client_retries_401_until_reconfigured(
+    session_server, monkeypatch
+):
     from verifiers.v1.interception import harness_session
     from verifiers.v1.interception.server import SERVER_HEADER
 
-    current_token = "new-token"
-    seen_tokens: list[str] = []
+    seen, arrived = [], asyncio.Event()
 
-    async def handle_turn(request: web.Request) -> web.Response:
-        auth = request.headers.get("Authorization", "")
-        seen_tokens.append(auth)
-        if auth != f"Bearer {current_token}":
-            return web.json_response(
-                {"error": "unauthorized"},
-                status=401,
-                headers={SERVER_HEADER: "1"},
-            )
+    async def turn(request):
+        seen.append(request.headers["Authorization"])
+        arrived.set()
+        ok = seen[-1] == "Bearer new"
         return web.json_response(
-            {"ok": True},
-            status=200,
-            headers={SERVER_HEADER: "1"},
+            {"ok": ok}, status=200 if ok else 401, headers={SERVER_HEADER: "1"}
         )
 
-    app = web.Application()
-    app.router.add_post("/gateway/turn", handle_turn)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-    url = f"http://127.0.0.1:{port}"
-    gw = GatewayClient(url, "stale-token")
-    try:
-        call_task = asyncio.create_task(gw.post_json("/gateway/turn", {"x": 1}))
-        while not seen_tokens:
-            await asyncio.sleep(0.01)
-        await gw.configure(gateway_token=current_token, abort_inflight=True)
-        status, body = await call_task
-        assert status == 200
-        assert body == {"ok": True}
-        assert seen_tokens == ["Bearer stale-token", f"Bearer {current_token}"]
+    server, _ = session_server
+    gateway = server.gateway
+    async with upstream(turn) as url, asyncio.timeout(5):
+        gateway.reconnect(gateway_url=url, gateway_token="stale")
+        call = asyncio.create_task(gateway.post_json("/gateway/turn", {}))
+        await arrived.wait()
+        gateway.reconnect(gateway_token="new")
+        assert await call == (200, {"ok": True})
+        assert seen == ["Bearer stale", "Bearer new"]
 
-        # A permanent 401 returns the response once the token rotation window expires.
+        # Expire permanent failures and propagate caller cancellation during rotation.
         monkeypatch.setattr(harness_session, "GATEWAY_AUTH_RETRY_SECONDS", 0.05)
         monkeypatch.setattr(harness_session, "GATEWAY_BACKOFF_INITIAL", 0.02)
-        bad_gw = GatewayClient(url, "permanently-invalid")
-        try:
-            bad_status, bad_body = await bad_gw.post_json("/gateway/turn", {"x": 2})
-            assert bad_status == 401
-            assert bad_body == {"error": "unauthorized"}
-
-            # Caller cancellation during 401 token-rotation wait propagates even if
-            # `configure()` concurrently sets `reconfig`.
-            waiting = asyncio.create_task(bad_gw.post_json("/gateway/turn", {"x": 3}))
-            await asyncio.sleep(0.01)
-            await bad_gw.configure(gateway_token="still-invalid")
-            waiting.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiting
-        finally:
-            await bad_gw.close()
-    finally:
-        await gw.close()
-        await runner.cleanup()
+        gateway.reconnect(gateway_token="invalid")
+        assert await gateway.post_json("/gateway/turn", {}) == (401, {"ok": False})
+        arrived.clear()
+        waiting = asyncio.create_task(gateway.post_json("/gateway/turn", {}))
+        await arrived.wait()
+        gateway.reconnect(gateway_token="still-invalid")
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
