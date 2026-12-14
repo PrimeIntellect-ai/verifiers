@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from verifiers.v1.configs.deployment import DeploymentConfig, harness_image
+from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
     DockerBackend,
     PrimeBackend,
@@ -18,7 +19,7 @@ from verifiers.v1.runtimes import (
     RuntimeConfig,
     provision_backend,
 )
-from verifiers.v1.runtimes.base import Snapshot, register
+from verifiers.v1.runtimes.base import Snapshot, register, require_separate_harness
 from verifiers.v1.runtimes.compose import ComposeSpec
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
@@ -187,6 +188,7 @@ class Deployment:
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
         self.harness = harness
+        self.workspace_root: str | None = None
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
         self._strategy = _deployment_strategy(self)
@@ -212,13 +214,8 @@ class Deployment:
     async def start(self) -> None:
         try:
             await self._strategy.start(self)
-            if self.harness is not None and (
-                self.harness_backend is None
-                or self.harness_backend is self.execution_backend
-            ):
-                raise ValueError(
-                    "the harness requires its own runtime apart from the workspace"
-                )
+            if self.harness is not None:
+                require_separate_harness(self.harness_backend, self.execution_backend)
         except BaseException:
             await self.close()
             raise
@@ -230,11 +227,24 @@ class Deployment:
             return self.borrowed_runtime.with_env(self.env)
         return self.execution_backend.bind(env=self.env)
 
-    @property
-    def harness_runtime(self) -> Runtime:
-        """The trusted harness view, separate from the task workspace."""
+    async def bind_harness(self, workspace: Runtime) -> Runtime:
+        """Run native file tools with the same access as workspace commands."""
         assert self.harness_backend is not None
-        return self.harness_backend.bind(env={})
+        runtime = self.harness_backend.bind(env={})
+        # FUSE uses the workspace view for each request. A Docker volume
+        # checks the harness process's numeric identity instead.
+        if (
+            isinstance(self.harness_backend, DockerBackend)
+            and self.harness_backend._workspace_volume
+        ):
+            uid, gid = await workspace.user_ids()
+            if uid or gid:
+                user = runtime.with_user(f"{uid}:{gid}")
+                home = await user.run(["mktemp", "-d", "/tmp/vf-home-XXXXXXXX"], {})
+                if home.exit_code:
+                    raise SandboxError(f"creating harness home: {home.stderr.strip()}")
+                return user.with_user(user.user, home=home.stdout.strip())
+        return runtime
 
     def target(self, name: str) -> Runtime:
         """Access a named service or workspace through an execution view."""

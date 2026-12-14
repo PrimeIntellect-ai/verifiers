@@ -365,7 +365,14 @@ async def compose_services(
                         "Compose workspace volume requires a non-root workdir without another mount"
                     )
                 main.update(
-                    working_dir=workdir, volumes=[f"{workspace_volume}:{workdir}"]
+                    working_dir=workdir,
+                    volumes=[
+                        {
+                            "type": "volume",
+                            "source": workspace_volume,
+                            "target": workdir,
+                        }
+                    ],
                 )
                 overlay["volumes"] = {workspace_volume: {"name": workspace_volume}}
             # Port publication belongs to the service that owns main's network.

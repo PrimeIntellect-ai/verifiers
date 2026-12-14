@@ -6,7 +6,6 @@ import asyncio
 import errno
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +24,6 @@ from verifiers.v1.interception.harness_session import (
     HarnessSessionServer,
 )
 from verifiers.v1.interception.launcher import (
-    _SESSION_IMPORT_CHECK,
     HarnessSessionHandle,
 )
 from verifiers.v1.mcp.auth import read_route, route_config, write_route
@@ -77,21 +75,25 @@ async def session_server(tmp_path, local_runtime, session):
                 "control_socket": socket,
             },
         )
-        handle._python = sys.executable
         yield server, handle
     finally:
         await server.stop()
 
 
-def test_launcher_probe_uses_find_spec_without_importing_heavy_packages() -> None:
-    """Probing a prepared image must not initialize the model libraries."""
-    check = f"""
-import sys
-{_SESSION_IMPORT_CHECK}
-for module in ("anthropic", "numpy", "openai", "prime_sandboxes", "renderers"):
-    assert module not in sys.modules, module
-"""
-    subprocess.run([sys.executable, "-c", check], check=True)
+async def test_launcher_uses_prepared_image(monkeypatch):
+    from verifiers.v1.interception import launcher
+
+    monkeypatch.setattr(launcher, "_verifiers_source_archive", lambda: ("baked", b""))
+    runtime = SimpleNamespace(
+        run=AsyncMock(
+            return_value=SimpleNamespace(exit_code=0, stdout="/var/tmp/vf-src-baked\n")
+        )
+    )
+    assert await launcher._ensure_session_runtime(
+        runtime, "/tmp/session", task_cls=None
+    ) == ("python3", {"PYTHONPATH": "/var/tmp/vf-src-baked"})
+    runtime.run.assert_awaited_once()
+    assert "uv " not in runtime.run.await_args.args[0][-1]
 
 
 async def test_launcher_ships_loose_hook_beside_packaged_tasks(monkeypatch):
@@ -443,9 +445,8 @@ async def test_stalled_worker_skips_checkpoint_without_cancelling_command(
         await handle.resume()
 
 
-@pytest.mark.parametrize("worker", [True, False])
 async def test_close_during_snapshot_reclaims_descriptor(
-    local_runtime, session_server, monkeypatch, worker
+    local_runtime, session_server, monkeypatch
 ):
     from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
@@ -453,11 +454,9 @@ async def test_close_during_snapshot_reclaims_descriptor(
     server, handle = session_server
     root = local_runtime.backend.workdir
     (root / "open").touch()
-    bridge = ExecutionConnection(local_runtime) if worker else None
+    bridge = ExecutionConnection(local_runtime)
     server.session.execution_bridge = bridge
-    fs = server.workspace_fs = WorkspaceFSClient(
-        local_runtime, str(root), bridge=bridge
-    )
+    fs = server.workspace_fs = WorkspaceFSClient(bridge, str(root))
     opened = await fs.call("open", "open", flags=os.O_RDONLY, mode=0)
     with monkeypatch.context() as patch:
         patch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
@@ -501,8 +500,7 @@ async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
 @pytest.mark.skipif(
     not os.environ.get("VF_TEST_FUSE"), reason="requires a Linux FUSE mount"
 )
-@pytest.mark.parametrize("worker", [True, False], ids=["worker", "sh"])
-async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_server):
+async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
     """Exercise fusepy's real create/open callbacks and their file flags."""
     from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
@@ -511,7 +509,7 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
     workspace = runtime.backend.workdir
     bridge = ExecutionConnection(runtime)
     server, handle = session_server
-    fs = WorkspaceFSClient(runtime, str(workspace), bridge=bridge if worker else None)
+    fs = WorkspaceFSClient(bridge, str(workspace))
     server.session.execution_bridge = bridge
     server.workspace_fs = fs
     base = handle.url
@@ -535,13 +533,12 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
             (view / "job").read_bytes()
         assert not (view / "job").exists()
         assert "job" not in os.listdir(view)
-        if worker:
-            # One non-UTF-8 name must not make the whole directory unreadable.
-            name = os.fsdecode(b"raw-\xff.txt")
-            (workspace / name).write_bytes(b"raw")
-            assert (view / name).exists()
-            assert name in os.listdir(view)
-            assert (view / name).read_bytes() == b"raw"
+        # One non-UTF-8 name must not make the whole directory unreadable.
+        name = os.fsdecode(b"raw-\xff.txt")
+        (workspace / name).write_bytes(b"raw")
+        assert (view / name).exists()
+        assert name in os.listdir(view)
+        assert (view / name).read_bytes() == b"raw"
         os.mkfifo(workspace / "pipe")
         # O_NONBLOCK makes a regression fail rather than hang the test.
         with pytest.raises(OSError) as pipe:
@@ -583,13 +580,8 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
             assert data.read_bytes() == b"1Z34"
             (workspace / "new").write_bytes(b"new!")
             (workspace / "new").replace(data)
-            if worker:
-                os.pwrite(b.fileno(), b"K", 2)
-                assert os.pread(a.fileno(), 4, 0) == b"1ZK4"
-            else:
-                with pytest.raises(OSError) as stale:
-                    os.pwrite(b.fileno(), b"K", 2)
-                assert stale.value.errno == errno.ESTALE
+            os.pwrite(b.fileno(), b"K", 2)
+            assert os.pread(a.fileno(), 4, 0) == b"1ZK4"
         assert data.read_bytes() == b"new!"
 
         protected = workspace / "protected"
@@ -606,7 +598,7 @@ async def test_kernel_workspace_mount(tmp_path, worker, local_runtime, session_s
 
     await mount.mount()
     await asyncio.to_thread(exercise)
-    assert bool(fs._stream_seq) == worker
+    assert fs._stream_seq > 0
     assert not bridge.receipts
 
 
@@ -1054,8 +1046,8 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         cfg = NullHarnessConfig(skills=[{"runtime": str(src_skill)}])
         assert isinstance(cfg, HarnessConfig)
         harness = NullHarness(cfg)
-        await harness._install_skills_between(
-            local_runtime, workspace, str(dest_dir), mirror=False
+        await harness.install_skills(
+            SimpleNamespace(harness=local_runtime, workspace=workspace), str(dest_dir)
         )
         installed = dest_dir / "SKILL.md"
         assert installed.read_text() == "# Valid skill\n"
@@ -1128,125 +1120,3 @@ async def test_gateway_client_retries_401_until_reconfigured(monkeypatch) -> Non
     finally:
         await gw.close()
         await runner.cleanup()
-
-
-async def test_stirrup_check_worker_rotates_pid_and_ignores_stale_lines(
-    tmp_path: Path,
-    session_server,
-) -> None:
-    from verifiers.v1.harnesses.stirrup.harness import (
-        StirrupHarness,
-        StirrupHarnessConfig,
-    )
-    from verifiers.v1.runtimes.execution import ExecutionConnection
-
-    server, handle = session_server
-    url = handle.url
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "sh").symlink_to("/bin/sh")
-    async with provision_runtime(
-        SubprocessConfig(), env={"PATH": str(bin_dir)}
-    ) as workspace:
-        bridge = server.session.execution_bridge = ExecutionConnection(workspace)
-        harness = StirrupHarness(StirrupHarnessConfig())
-        await harness.setup_execution(workspace, bridge)
-        target = tmp_path / "verdict.json"
-        target.write_text('{"verdicts": []}\n')
-        tab_target = tmp_path / "\tleading\t\ttabs\t"
-        tab_target.write_text("tabs\n")
-        missing = tmp_path / "missing.json"
-
-        # Compile and load `RuntimeCodeExecToolProvider` from the rendered Stirrup program
-        # without requiring Stirrup's external runtime dependencies in the host venv.
-        import ast
-        import base64
-        from contextlib import suppress
-        from uuid import uuid4
-
-        src = harness._source()
-        tree = ast.parse(src)
-        keep_nodes = [
-            node
-            for node in tree.body
-            if (isinstance(node, ast.FunctionDef) and node.name == "_vf_post_json")
-            or (
-                isinstance(node, ast.ClassDef)
-                and node.name == "RuntimeCodeExecToolProvider"
-            )
-        ]
-
-        class _FakeLocalProvider:
-            def __init__(self) -> None:
-                self._temp_dir: Path | None = None
-
-        ns: dict = {
-            "LocalCodeExecToolProvider": _FakeLocalProvider,
-            "Path": Path,
-            "asyncio": asyncio,
-            "suppress": suppress,
-            "uuid4": uuid4,
-        }
-        mod = ast.Module(body=keep_nodes, type_ignores=[])
-        exec(compile(mod, "<stirrup-program>", "exec"), ns)  # noqa: S102
-        provider_cls = ns["RuntimeCodeExecToolProvider"]
-        post_json = ns["_vf_post_json"]
-
-        provider = provider_cls(
-            exec_url=f"{url}/execution",
-            exec_secret="box-secret",
-        )
-        provider._temp_dir = tmp_path / "harness"
-        provider._temp_dir.mkdir()
-        (provider._temp_dir / "local-only").touch()
-        assert workspace.backend.workdir is not None
-        output = workspace.backend.workdir / "output.txt"
-        output.write_text("workspace result")
-        (workspace.backend.workdir / "link").symlink_to(output.name)
-
-        assert await provider.file_exists("output.txt") is True
-        assert await provider.file_exists(str(output)) is True
-        assert await provider.file_exists("link") is True
-        assert await provider.file_exists(".") is False
-        assert await provider.file_exists("local-only") is False
-        assert await provider.file_exists("output.\x00txt") is False
-        assert await provider.file_exists("output.txt\nmissing") is False
-        assert await provider.file_exists(str(target)) is True
-        assert await provider.file_exists(str(tab_target)) is True
-        assert await provider.file_exists(str(tmp_path / "leading\ttabs")) is False
-        assert await provider.file_exists(str(missing)) is False
-        first_pid = provider._check_pid
-        assert list(bridge.workers) == [first_pid]
-
-        # Inject a stale unread output line into the worker stream: nonce framing must skip it.
-        await asyncio.to_thread(
-            post_json,
-            f"{url}/execution",
-            "box-secret",
-            {
-                "operation": "write",
-                "process_id": first_pid,
-                "request_id": uuid4().hex,
-                "data": base64.b64encode(f"stale-nonce\t{target}\n".encode()).decode(),
-            },
-        )
-        assert await provider.file_exists(str(missing)) is False
-        assert await provider.file_exists(str(target)) is True
-
-        # Kill the worker out-of-band: `file_exists` must rotate `_check_pid` and recover cleanly.
-        await asyncio.to_thread(
-            post_json,
-            f"{url}/execution",
-            "box-secret",
-            {
-                "operation": "kill",
-                "process_id": first_pid,
-                "request_id": uuid4().hex,
-            },
-        )
-        assert await provider.file_exists(str(target)) is True
-        assert provider._check_pid != first_pid
-        output.unlink()
-        assert await provider.file_exists("output.txt") is False
-        await provider._close_check_worker()
-        await bridge.aclose()

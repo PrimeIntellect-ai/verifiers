@@ -1,18 +1,10 @@
-# /// script
-# requires-python = ">=3.12,<3.14"
-# dependencies = [
-#     "stirrup[mcp] @ https://github.com/ArtificialAnalysis/Stirrup/archive/{version}.tar.gz",
-#     "mcp==1.30.0",
-#     "agent-client-protocol==1.1.0",
-# ]
-# ///
 """Expose Stirrup's agent loop as a rollout-scoped ACP agent over stdio."""
 
 import argparse
 import asyncio
 import json
 import sys
-from contextlib import redirect_stdout, suppress
+from contextlib import redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated
@@ -63,15 +55,6 @@ class RuntimeCodeExecutionParams(BaseModel):
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
 
-    def __init__(self, *, exec_url: str, exec_secret: str):
-        super().__init__()
-        self.exec_url = exec_url
-        self.exec_secret = exec_secret
-        self._check_lock = asyncio.Lock()
-        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
-        self._check_opened = False
-        self._check_seq = 0
-
     async def __aenter__(self):
         # Stirrup uploads skills to the provider on entry. Keep that copy in
         # its own scratch directory, separate from the discovery source.
@@ -81,163 +64,17 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         tool = self.get_code_exec_tool()
         return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        try:
-            await self._close_check_worker()
-        finally:
-            await super().__aexit__(exc_type, exc_val, exc_tb)
-
-    async def _close_check_worker(self) -> None:
-        if not self._check_opened or not self.exec_url:
-            return
-        old_pid = self._check_pid
-        self._check_opened = False
-        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
-        self._check_seq = 0
-        with suppress(Exception):
-            await asyncio.to_thread(
-                _vf_post_json,  # noqa: F821 - injected shared client
-                self.exec_url,
-                self.exec_secret,
-                {
-                    "operation": "kill",
-                    "process_id": old_pid,
-                    "request_id": uuid4().hex,
-                },
-                retries=1,
-                timeout=10,
-            )
-
-    def _reset_check_worker_sync(self) -> None:
-        old_pid = self._check_pid
-        was_opened = self._check_opened
-        self._check_opened = False
-        self._check_pid = f"vf-stirrup-check-{uuid4().hex}"
-        self._check_seq = 0
-        if was_opened and self.exec_url:
-            with suppress(Exception):
-                _vf_post_json(  # noqa: F821
-                    self.exec_url,
-                    self.exec_secret,
-                    {
-                        "operation": "kill",
-                        "process_id": old_pid,
-                        "request_id": uuid4().hex,
-                    },
-                    retries=1,
-                    timeout=5,
-                )
-
-    def _query_check_worker_sync(self, path_str: str) -> bool:
-        import base64
-        import http.client
-        import struct
-        import urllib.parse
-
-        def _read_exact_stream(resp, n: int) -> bytes | None:
-            out = bytearray()
-            while len(out) < n:
-                part = resp.read1(n - len(out))
-                if not part:
-                    return None
-                out.extend(part)
-            return bytes(out)
-
-        if "\n" in path_str or "\r" in path_str or "\x00" in path_str:
-            return False
-        if not self._check_opened:
-            _vf_post_json(  # noqa: F821
-                self.exec_url,
-                self.exec_secret,
-                {
-                    "operation": "open",
-                    "process_id": self._check_pid,
-                    "request_id": uuid4().hex,
-                    "worker": "vf_stirrup_check",
-                },
-                retries=2,
-                timeout=30,
-            )
-            self._check_opened = True
-            self._check_seq = 0
-        nonce = uuid4().hex
-        _vf_post_json(  # noqa: F821
-            self.exec_url,
-            self.exec_secret,
-            {
-                "operation": "write",
-                "process_id": self._check_pid,
-                "request_id": uuid4().hex,
-                "data": base64.b64encode(f"{nonce}\t{path_str}\n".encode()).decode(),
-            },
-            retries=2,
-            timeout=30,
-        )
-        parts = urllib.parse.urlsplit(self.exec_url)
-        stream_path = (parts.path or "/execution").rstrip("/") + "/stream"
-        query = urllib.parse.urlencode(
-            {
-                "process_id": self._check_pid,
-                "stream": "stdout",
-                "after_seq": self._check_seq,
-            }
-        )
-        cls = (
-            http.client.HTTPSConnection
-            if parts.scheme == "https"
-            else http.client.HTTPConnection
-        )
-        conn = cls(parts.hostname, parts.port, timeout=30)
-        buf = bytearray()
-        prefix = f"{nonce}\t".encode()
-        try:
-            conn.request(
-                "GET",
-                f"{stream_path}?{query}",
-                headers={"Authorization": f"Bearer {self.exec_secret}"},
-            )
-            resp = conn.getresponse()
-            if resp.status != 200:
-                raise RuntimeError(
-                    f"vf_stirrup_check stream returned HTTP {resp.status}"
-                )
-            while True:
-                while b"\n" in buf:
-                    idx = buf.index(b"\n")
-                    line = bytes(buf[:idx]).rstrip(b"\r")
-                    del buf[: idx + 1]
-                    if line.startswith(prefix):
-                        return line[len(prefix) :].strip() == b"1"
-                hdr = _read_exact_stream(resp, 12)
-                if hdr is None:
-                    raise EOFError("vf_stirrup_check stream ended before reply")
-                seq, size = struct.unpack("!QI", hdr)
-                if (seq == 0 and size == 0) or seq == (1 << 64) - 1:
-                    raise EOFError("vf_stirrup_check worker exited")
-                if size == 0:
-                    continue
-                chunk = _read_exact_stream(resp, size)
-                if chunk is None:
-                    raise EOFError("vf_stirrup_check frame truncated")
-                self._check_seq = seq
-                buf.extend(chunk)
-        finally:
-            conn.close()
-
     async def file_exists(self, path: str) -> bool:
-        if self._temp_dir is None:
-            raise RuntimeError("ExecutionEnvironment not started.")
-        # finish.paths belongs to the workspace, including relative paths and
-        # symlinks. The check worker starts in the same cwd as remote code_exec.
-        async with self._check_lock:
-            for attempt in range(2):
-                try:
-                    return await asyncio.to_thread(self._query_check_worker_sync, path)
-                except Exception:  # noqa: BLE001
-                    await asyncio.to_thread(self._reset_check_worker_sync)
-                    if attempt == 1:
-                        return False
-        return False
+        # Finish paths refer to the mounted task directory. Never probe private
+        # harness files, including through symlinks in Docker's shared volume.
+        def exists() -> bool:
+            try:
+                target = Path(path).resolve(strict=True)
+                return target.is_relative_to(Path.cwd()) and target.is_file()
+            except (OSError, ValueError, RuntimeError):
+                return False
+
+        return await asyncio.to_thread(exists)
 
     async def run_command(self, cmd, *, timeout=None):
         raise RuntimeError(
@@ -385,13 +222,7 @@ class Session:
                 context_window_tokens=args.context_window_tokens,
                 max_retries=0,  # Verifiers owns request recovery.
             )
-            tools = [
-                RuntimeCodeExecToolProvider(
-                    exec_url=args.execution_url,
-                    exec_secret=args.api_key,
-                ),
-                WebToolProvider(),
-            ]
+            tools = [RuntimeCodeExecToolProvider(), WebToolProvider()]
             if self.servers:
                 tools.append(
                     MCPToolProvider(
@@ -595,7 +426,6 @@ async def main() -> None:
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
     parser.add_argument("--tool-interception-url", required=True)
-    parser.add_argument("--execution-url", required=True)
     args = parser.parse_args()
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()

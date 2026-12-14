@@ -2,8 +2,6 @@
 
 import json
 
-from verifiers.v1.runtimes import Runtime
-
 # Shared HTTP(S) JSON POST helper embedded in both Python harness tool clients
 # (`REMOTE_TOOL_CLIENT_SOURCE`) and the stdio execution bridge (`prepare_remote_bridge`).
 _HTTP_POST_SOURCE = r"""
@@ -461,8 +459,7 @@ def _bridge_source(protocol: str) -> str:
     return _BRIDGE_CORE_HEAD + _PROTOCOL_SOURCES[protocol] + _BRIDGE_CORE_TAIL
 
 
-async def prepare_remote_bridge(
-    runtime: Runtime,
+def prepare_remote_bridge(
     url: str,
     secret: str,
     worker: str,
@@ -470,11 +467,11 @@ async def prepare_remote_bridge(
     protocol: str = "raw",
     tool_url: str = "",
     mcp_configs: dict[str, dict] | None = None,
-    python: str | None = None,
+    python: str = "python3",
 ) -> list[str]:
     """Connect the harness to a workspace process registered by the evaluator."""
     args = [
-        python or await runtime.resolve_python(),
+        python,
         "-P",
         "-s",
         "-u",

@@ -3,7 +3,7 @@
 Mounts the workspace VM's `workdir` (e.g. `/workspace` or `/app`) inside the Harness VM
 at the same path using `fusepy` (`libfuse2` + `/dev/fuse`):
 1. `WorkspaceFSClient` executes POSIX workspace FS ops on a `Runtime` via a persistent
-   `vf_workspace_fs` stdio worker over `ExecutionConnection`, falling back to POSIX `sh`.
+   `vf_workspace_fs` stdio worker over `ExecutionConnection`.
 2. `WorkspaceFuseMount` runs `fuse_mount.py` in an isolated child process (`RLIMIT_DATA`),
    forwarding FUSE ops over loopback HTTP to `HarnessSessionServer` `/workspace-fs`.
 """
@@ -20,7 +20,6 @@ import json
 import os
 import posixpath
 import select
-import shlex
 import shutil
 import stat as stat_mod
 import sys
@@ -30,14 +29,13 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from verifiers.v1.runtimes.execution import ExecutionConnection
-    from verifiers.v1.runtimes.runtime import Runtime
 
 _CACHE_TTL = 15.0
 _MAX_STAT_CACHE_ENTRIES = 8192
@@ -49,7 +47,6 @@ FUSE_OP_TIMEOUT = 5.0
 _RETRYABLE_READS = {"stat", "fstat", "readdir", "readlink", "read"}
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
-_STAT_FMT = "%f %s %h %u %g %X %Y %Z"
 _ROOT_SYNTHETIC_ST = {
     "st_mode": stat_mod.S_IFDIR | 0o755,
     "st_size": 4096,
@@ -87,13 +84,7 @@ def _prepare_mountpoint(mountpoint: str) -> None:
     os.makedirs(mountpoint, exist_ok=True)
 
 
-def _parse_stat_line(line: str) -> list[int]:
-    mode, *fields = line.split()
-    return [int(mode, 16), *map(int, fields)]
-
-
 def _to_fuse_stat(values: list[int]) -> dict[str, int]:
-    # Both executors send one compact record per file in _STAT_FMT order.
     mode, size, nlink, uid, gid, atime, mtime, ctime = values
     # Linux opens a FIFO inside the harness without ever calling FUSE.open.
     # Keep the name visible but route opens through the workspace's regular-file
@@ -114,7 +105,7 @@ def _to_fuse_stat(values: list[int]) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
-# Workspace POSIX FS executor (`vf_workspace_fs` worker + POSIX `sh` fallback)
+# Workspace POSIX filesystem worker
 # ---------------------------------------------------------------------------
 
 _FS_WORKER_NAME = "vf_workspace_fs"
@@ -301,46 +292,19 @@ for raw in sys.stdin.buffer:
 """
 
 
-@dataclass
-class _ShellFile:
-    path: str
-    identity: str
-    flags: int
-
-    def pin(self, *, write: bool) -> str:
-        # Each shell invocation must reopen the file. Pin it for this command
-        # and fail stale rather than operate on a replacement at the same path.
-        q = shlex.quote(self.path)
-        redirect = ">>" if write else "<"
-        return (
-            f"[ -f {q} ] && exec 3{redirect}{q} || exit {errno.ESTALE}; "
-            f"[ \"$(stat -Lc '%d:%i' /proc/self/fd/3)\" = {shlex.quote(self.identity)} ] || exit {errno.ESTALE}; "
-        )
-
-
 def _fs_error(code: int, message: str) -> bytes:
     return json.dumps({"ok": False, "errno": code, "error": message}).encode()
 
 
 class WorkspaceFSClient:
-    """Async POSIX executor on a workspace `Runtime`.
-
-    Uses a persistent stdio Python worker registered on `ExecutionConnection` when
-    Python 3 is available in the workspace (0 process spawns per FUSE RPC, checkpoint/restore
-    safe via `ExecutionConnection`), falling back to portable POSIX `sh` otherwise.
-    """
+    """Multiplex FUSE operations over one persistent workspace process."""
 
     def __init__(
-        self,
-        runtime: Runtime,
-        root: str,
-        *,
-        bridge: ExecutionConnection | None = None,
+        self, bridge: ExecutionConnection, root: str, *, python: str = "python3"
     ) -> None:
-        self.runtime = runtime
-        self.root = posixpath.normpath(root or "/app")
         self.bridge = bridge
-        self._worker_state: str = "unprobed" if bridge is not None else "disabled"
+        self.root = root
+        self.python = python
         self._worker_init_lock = asyncio.Lock()
         self._opening: asyncio.Task[dict] | None = None
         self._pending: dict[bytes, asyncio.Future[bytes]] = {}
@@ -349,109 +313,8 @@ class WorkspaceFSClient:
         self._sending = asyncio.Lock()
         self._batch: dict[bytes, bytes] = {}
         self._stream_seq: int = 0
-        self._shell_files: dict[int, _ShellFile] = {}
-        # Unique across worker and fallback, even if a reply gets lost.
         self._next_fh = itertools.count(1)
         self._releases: set[int] = set()
-
-    def _abs_path(self, rel: str) -> str:
-        rel = (rel or "").lstrip("/")
-        full = posixpath.normpath(posixpath.join(self.root, rel)) if rel else self.root
-        if not _within_root(full, self.root):
-            raise OSError(errno.EACCES, "path escapes workspace root")
-        return full
-
-    async def _guard_resolved(
-        self, full: str, *, must_exist: bool, require_regular: bool = False
-    ) -> str:
-        """Ensure symlinks inside the workspace cannot escape `self.root` or target special files."""
-        q, root_q = shlex.quote(full), shlex.quote(self.root)
-        # readlink -f handles a missing final component on both GNU and BusyBox.
-        # Mark the end so shell substitution preserves trailing newlines.
-        script = (
-            f"r=$(readlink -fn -- {q} 2>/dev/null && printf .) || exit 2; "
-            "r=${r%.}; "
-            f'case "$r" in {root_q}|{root_q}/*) ;; *) exit 3;; esac; '
-        )
-        if must_exist:
-            script += '[ -e "$r" ] || exit 2; '
-        if require_regular:
-            script += '[ ! -e "$r" ] || [ -f "$r" ] || exit 4; '
-        res = await self.runtime.run(["sh", "-c", script + 'printf %s "$r"'], {})
-        if res.exit_code == 2:
-            raise OSError(errno.ENOENT, full)
-        if res.exit_code == 3:
-            raise OSError(errno.EACCES, f"resolved path escapes workspace root: {full}")
-        if res.exit_code == 4:
-            raise OSError(errno.EINVAL, f"not a regular file: {full}")
-        if res.exit_code != 0:
-            raise OSError(errno.EIO, res.stderr)
-        return res.stdout
-
-    async def _guard_parent(self, full: str) -> str:
-        """Confine `dirname(full)` within `self.root` without following a leaf symlink."""
-        parent, base = posixpath.split(full)
-        return posixpath.join(await self._guard_resolved(parent, must_exist=True), base)
-
-    async def _sh(self, argv: list[str], err_no: int = errno.EIO) -> str:
-        res = await self.runtime.run(argv, {})
-        if res.exit_code == errno.ESTALE:
-            raise OSError(errno.ESTALE, "workspace file was replaced")
-        if res.exit_code != 0:
-            raise OSError(err_no, res.stderr)
-        return res.stdout
-
-    async def _transfer(
-        self, file: _ShellFile, offset: int, *, size: int = 0, data: str | None = None
-    ) -> dict[str, Any]:
-        from verifiers.v1.runtimes.base import collect_process
-
-        stdin = b""
-        script = file.pin(write=data is not None)
-        if data is None:
-            if size <= 0:
-                return {"data": ""}
-            script += (
-                "dd if=/proc/self/fd/3 bs=65536 iflag=skip_bytes,count_bytes "
-                f"skip={offset} count={size} status=none || "
-                f"tail -c +{offset + 1} -- /proc/self/fd/3 | head -c {size}"
-            )
-        else:
-            stdin = base64.b64decode(data)
-            if not stdin:
-                return {"written": 0}
-            # Live sessions have no stdin EOF. Probe the dd flags before
-            # consuming input, then read exactly one block without a temp file.
-            target = (
-                ">&3"
-                if file.flags & os.O_APPEND
-                else f"of=/proc/self/fd/3 seek={offset} conv=notrunc"
-            )
-            # Drain rejected input too, so a broken pipe cannot hide ESTALE.
-            script = f"trap 'head -c {len(stdin)} >/dev/null' EXIT; " + script
-            script += (
-                "trap - EXIT; "
-                "if dd if=/dev/null iflag=fullblock oflag=seek_bytes; then "
-                f"set -- bs={len(stdin)} count=1 iflag=fullblock oflag=seek_bytes; "
-                f"else set -- bs=1 count={len(stdin)}; fi; "
-                f'dd "$@" {target}'
-            )
-
-        async def encode(stream: AsyncIterator[bytes]) -> bytes:
-            buf = bytearray()
-            async for chunk in stream:
-                if len(buf) + len(chunk) > size:
-                    raise OSError(errno.EOVERFLOW, file.path)
-                buf.extend(chunk)
-            return base64.b64encode(buf)
-
-        proc = await self.runtime.exec(["sh", "-c", "exec 2>/dev/null; " + script], {})
-        res = await collect_process(proc, collect=encode, stdin=stdin)
-        if res.exit_code:
-            raise OSError(
-                errno.ESTALE if res.exit_code == errno.ESTALE else errno.EIO, file.path
-            )
-        return {"written": len(stdin)} if data is not None else {"data": res.stdout}
 
     async def close_reader(self) -> None:
         task, self._reader_task = self._reader_task, None
@@ -460,63 +323,43 @@ class WorkspaceFSClient:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
-    async def _ensure_worker(self) -> bool:
-        if self._worker_state == "disabled" or self.bridge is None:
-            return False
-        if self._worker_state == "unprobed":
-            async with self._worker_init_lock:
-                if self._worker_state == "unprobed":
-                    await self._open_worker(self.bridge)
-            if self._worker_state == "disabled":
-                return False
-        if self._reader_task is None or self._reader_task.done():
-            self._reader_task = asyncio.create_task(self._pump_worker_stdout())
-        return True
-
-    def start_worker(self) -> None:
-        if self.bridge is None or self._opening is not None:
+    async def start_worker(self) -> None:
+        """Start once and reattach the reader after a checkpoint."""
+        if self._reader_task is not None:
+            if self._reader_task.done():
+                raise OSError(errno.EIO, "workspace filesystem worker exited")
             return
-        # Resolve the interpreter and start the worker in one workspace exec.
-        self.bridge.register(
-            _FS_WORKER_NAME,
-            [
-                "sh",
-                "-c",
-                (
-                    # Keep sitecustomize out of the protocol and diagnostics
-                    # out of the SDK's unconsumed stderr queue.
-                    "exec 2>/dev/null; "
-                    "py=$(command -v python3 || command -v /usr/bin/python3 || "
-                    "command -v /usr/local/bin/python3) || exit 1; "
-                    'exec "$py" -I -S -u -c "$@"'
-                ),
-                _FS_WORKER_NAME,
-                _FS_WORKER_SCRIPT,
-                self.root,
-                str(_MAX_CACHED_CHILDREN),
-                str(_MAX_FS_REPLY_BYTES - 33),  # Request UUID and separator.
-            ],
-            {},
-        )
-        self._opening = self.bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME)
-        # A harness may never touch the mount. Observe even an unused start.
-        self._opening.add_done_callback(
-            lambda task: task.exception() if not task.cancelled() else None
-        )
-
-    async def _open_worker(self, bridge: ExecutionConnection) -> None:
-        self.start_worker()
-        assert self._opening is not None
-        try:
+        async with self._worker_init_lock:
+            if self._reader_task is not None:
+                return
+            if self._opening is None:
+                self.bridge.register(
+                    _FS_WORKER_NAME,
+                    [
+                        self.python,
+                        "-I",
+                        "-S",
+                        "-u",
+                        "-c",
+                        _FS_WORKER_SCRIPT,
+                        self.root,
+                        str(_MAX_CACHED_CHILDREN),
+                        str(_MAX_FS_REPLY_BYTES - 33),  # UUID and separator
+                    ],
+                    {},
+                )
+                self._opening = self.bridge.open_worker(_FS_WORKER_PID, _FS_WORKER_NAME)
             await asyncio.shield(self._opening)
-            # A single byte distinguishes a live worker from a shell without
-            # Python before we send anything that could modify the workspace.
-            stream = bridge.iter_stream(_FS_WORKER_PID, "stdout", replay=False)
-            async with contextlib.aclosing(stream):
-                self._stream_seq, ready = await anext(stream, (0, b""))
-            self._worker_state = "ready" if ready == b"1" else "disabled"
-        except Exception:  # noqa: BLE001 - minimal images use the POSIX fallback
-            self._worker_state = "disabled"
+            if not self._stream_seq:
+                stream = self.bridge.iter_stream(_FS_WORKER_PID, "stdout", replay=False)
+                async with contextlib.aclosing(stream):
+                    seq, ready = await anext(stream, (0, b""))
+                if ready != b"1":
+                    raise OSError(
+                        errno.EIO, "workspace filesystem worker failed to start"
+                    )
+                self._stream_seq = seq
+            self._reader_task = asyncio.create_task(self._pump_worker_stdout())
 
     def _deliver(self, frame: bytearray, *, oversized: bool = False) -> None:
         # The prefix is the 32-byte request UUID and a space. Leave the JSON
@@ -542,7 +385,6 @@ class WorkspaceFSClient:
                 future.set_result(_fs_error(errno.EIO, reason))
 
     async def _pump_worker_stdout(self) -> None:
-        assert self.bridge is not None
         frame: bytearray | None = bytearray()
         reason = "workspace fs worker stream closed"
         try:
@@ -562,16 +404,13 @@ class WorkspaceFSClient:
                         if len(frame) > _MAX_FS_REPLY_BYTES:
                             self._deliver(frame, oversized=True)
                             frame = None
-        except Exception as exc:  # noqa: BLE001 - only future calls may use the fallback
+        except Exception as exc:  # noqa: BLE001 - fail outstanding filesystem requests
             reason = f"workspace fs worker stream failed: {type(exc).__name__}"
         finally:
             self._fail_pending(self._pending, reason)
             self._pending.clear()
-        # A checkpoint cancels just the reader and leaves the worker live.
-        self._worker_state = "disabled"
 
     async def _send(self, payload: bytes, req_id: str) -> None:
-        assert self.bridge is not None
         # Keep idempotent closes until accepted. The next request also
         # collects abandoned opens even if their reply was lost.
         releasing = list(self._releases)
@@ -629,10 +468,7 @@ class WorkspaceFSClient:
 
     def defer_release(self, fh: int) -> None:
         """Remember a kernel close even when a checkpoint has detached the worker."""
-        if self._worker_state == "ready":
-            self._releases.add(fh)
-        else:
-            self._shell_files.pop(fh, None)
+        self._releases.add(fh)
 
     async def request(self, op: str, path: str = "", **kwargs: Any) -> bytes:
         """Return the JSON reply ready for the loopback HTTP response."""
@@ -641,8 +477,6 @@ class WorkspaceFSClient:
             kwargs["fh"] = next(self._next_fh)
         elif op == "release":
             self.defer_release(kwargs["fh"])
-            if self._worker_state != "ready":
-                return b'{"ok":true}'
         try:
             timeout = fs_time_left(kwargs.pop("expires", None))
             if timeout <= 0:
@@ -650,12 +484,10 @@ class WorkspaceFSClient:
             # The two VMs have different monotonic clock origins.
             expires = time.time() + timeout
             async with asyncio.timeout(timeout), self._slots:
-                if await self._ensure_worker():
-                    return await self._call_worker(
-                        op, path, reply, expires=expires, **kwargs
-                    )
-                result = await self._call_inner(op, path, **kwargs)
-                return json.dumps({"ok": True, **result}).encode()
+                await self.start_worker()
+                return await self._call_worker(
+                    op, path, reply, expires=expires, **kwargs
+                )
         except asyncio.CancelledError:
             # A cancelled caller cannot use even an already delivered handle.
             if op == "open":
@@ -678,196 +510,6 @@ class WorkspaceFSClient:
                 int(result.get("errno") or errno.EIO), str(result.get("error") or op)
             )
         return result
-
-    async def _call_inner(
-        self, op: str, path: str = "", **kwargs: Any
-    ) -> dict[str, Any]:
-        full = self._abs_path(path)
-        if op == "open":
-            flags = int(kwargs["flags"])
-            create = bool(flags & os.O_CREAT)
-            exclusive = create and bool(flags & os.O_EXCL)
-            if exclusive:
-                safe = await self._guard_parent(full)
-            else:
-                safe = await self._guard_resolved(
-                    full, must_exist=not create, require_regular=True
-                )
-            q = shlex.quote(safe)
-            script = ""
-            if create:
-                mode = int(kwargs["mode"]) & 0o7777
-                # Shell noclobber only protects regular files. Never redirect
-                # into an existing FIFO or follow a dangling symlink.
-                script = (
-                    f"if [ ! -e {q} ] && [ ! -L {q} ] && "
-                    f"(umask 077; set -C; : > {q}) 2>/dev/null; then "
-                    f"chmod {mode:o} -- {q} || exit 1; "
-                )
-                if exclusive:
-                    script += (
-                        f"elif [ -e {q} ] || [ -L {q} ]; then exit {errno.EEXIST}; "
-                    )
-                script += "fi; "
-            else:
-                script += f"[ -e {q} ] || exit {errno.ENOENT}; "
-            if flags & os.O_ACCMODE != os.O_WRONLY:
-                script += f"[ -r {q} ] || exit 1; "
-            if flags & os.O_ACCMODE != os.O_RDONLY:
-                script += f"[ -w {q} ] || exit 1; "
-            if flags & os.O_TRUNC:
-                script += f"truncate -c -s 0 -- {q} || exit 1; "
-            res = await self.runtime.run(
-                ["sh", "-c", script + f"stat -Lc '%d:%i' -- {q}"], {}
-            )
-            if res.exit_code in (errno.EEXIST, errno.ENOENT):
-                raise OSError(res.exit_code, full)
-            if res.exit_code:
-                raise OSError(errno.EACCES, full)
-            fh = kwargs["fh"]
-            self._shell_files[fh] = _ShellFile(safe, res.stdout.strip(), flags)
-            return {"fh": fh}
-        if op in ("read", "write", "fstat", "ftruncate", "fsync"):
-            fh = kwargs["fh"]
-            file = self._shell_files.get(fh)
-            if file is None:
-                raise OSError(errno.EBADF, "unknown workspace file handle")
-            access = file.flags & os.O_ACCMODE
-            if op == "read":
-                if access == os.O_WRONLY:
-                    raise OSError(errno.EBADF, file.path)
-                return await self._transfer(
-                    file, int(kwargs["offset"]), size=int(kwargs["size"])
-                )
-            if op in ("write", "ftruncate") and access == os.O_RDONLY:
-                raise OSError(errno.EBADF, file.path)
-            if op == "write":
-                return await self._transfer(
-                    file, int(kwargs["offset"]), data=kwargs["data"]
-                )
-            script = file.pin(write=access != os.O_RDONLY)
-            if op == "fstat":
-                out = await self._sh(
-                    ["sh", "-c", script + f"stat -Lc '{_STAT_FMT}' /proc/self/fd/3"]
-                )
-                return {"st": _parse_stat_line(out)}
-            if op == "fsync":
-                script += "sync /proc/self/fd/3"
-            else:
-                script += f"truncate -s {int(kwargs['size'])} /proc/self/fd/3"
-            await self._sh(["sh", "-c", script])
-            return {}
-        if op == "stat":
-            safe = await self._guard_parent(full)
-            sq = shlex.quote(safe)
-            res = await self.runtime.run(
-                ["sh", "-c", f"stat -c '{_STAT_FMT}' -- {sq} 2>/dev/null"], {}
-            )
-            if res.exit_code != 0 or not res.stdout.strip():
-                raise OSError(errno.ENOENT, full)
-            return {"st": _parse_stat_line(res.stdout.strip())}
-        if op == "readdir":
-            from verifiers.v1.runtimes.base import OUTPUT_TAIL_BYTES
-
-            resolved = await self._guard_resolved(full, must_exist=True)
-            rq = shlex.quote(resolved)
-            script = (
-                f"cd -- {rq} 2>/dev/null || exit 2; "
-                f"find . -maxdepth 1 -mindepth 1 -exec stat --printf='{_STAT_FMT}\\t%n\\0' -- {{}} + 2>/dev/null || "
-                "for e in * .*; do "
-                '[ "$e" = "." ] || [ "$e" = ".." ] || [ ! -e "$e" -a ! -L "$e" ] && continue; '
-                f"s=$(stat -c '{_STAT_FMT}' -- \"$e\" 2>/dev/null) || continue; "
-                'printf "%s\\t%s\\0" "$s" "$e"; done'
-            )
-            res = await self.runtime.run(["sh", "-c", script], {})
-            if res.exit_code == 2:
-                raise OSError(errno.ENOENT, full)
-            if res.exit_code:
-                raise OSError(errno.EIO, res.stderr)
-            # Prime keeps the tail of run() output. A partial listing could
-            # silently hide files. Retry without metadata before failing closed.
-            if len(res.stdout.encode()) >= OUTPUT_TAIL_BYTES:
-                names = await self._sh(
-                    [
-                        "sh",
-                        "-c",
-                        f"cd -- {rq} && find . -maxdepth 1 -mindepth 1 -print0",
-                    ]
-                )
-                if len(names.encode()) >= OUTPUT_TAIL_BYTES:
-                    raise OSError(errno.EOVERFLOW, full)
-                return {"names": [n.removeprefix("./") for n in names.split("\0") if n]}
-            records = res.stdout.split("\0")
-            pairs = (r.split("\t", 1) for r in records if "\t" in r)
-            if len(records) > _MAX_CACHED_CHILDREN + 1:
-                return {"names": [n.removeprefix("./") for _, n in pairs]}
-            return {
-                "entries": {
-                    name.removeprefix("./"): _parse_stat_line(meta)
-                    for meta, name in pairs
-                }
-            }
-        if op == "truncate":
-            resolved = await self._guard_resolved(
-                full, must_exist=True, require_regular=True
-            )
-            await self._sh(["truncate", "-s", str(int(kwargs["size"])), "--", resolved])
-            return {}
-        if op == "readlink":
-            safe = await self._guard_parent(full)
-            out = await self._sh(["readlink", "--", safe], errno.EINVAL)
-            return {"target": out.removesuffix("\n")}
-        if op == "chmod":
-            resolved = await self._guard_resolved(full, must_exist=True)
-            await self._sh(
-                ["chmod", f"{int(kwargs['mode']) & 0o7777:o}", "--", resolved]
-            )
-            return {}
-        if op == "chown":
-            safe = await self._guard_parent(full)
-            uid, gid = int(kwargs["uid"]), int(kwargs["gid"])
-            owner = f"{uid if uid != -1 else ''}:{gid if gid != -1 else ''}"
-            await self._sh(["chown", "-h", owner, "--", safe], errno.EPERM)
-            return {}
-        if op == "utimens":
-            safe = await self._guard_parent(full)
-            if times := kwargs["times"]:
-                for flag, t in zip(("-a", "-m"), times, strict=True):
-                    await self._sh(["touch", "-ch", flag, "-d", f"@{t}", "--", safe])
-            else:
-                await self._sh(["touch", "-ch", "--", safe])
-            return {}
-        if op == "mkdir":
-            safe = await self._guard_parent(full)
-            mode = int(kwargs["mode"]) & 0o7777
-            await self._sh(["mkdir", "-m", f"{mode:o}", "--", safe], errno.EEXIST)
-            return {}
-        if op == "symlink":
-            safe = await self._guard_parent(full)
-            await self._sh(["ln", "-s", "--", kwargs["target"], safe])
-            return {}
-        if op == "unlink":
-            safe = await self._guard_parent(full)
-            try:
-                await self._sh(["unlink", "--", safe], errno.EACCES)
-            except PermissionError:
-                # Check only on failure. stat without -L includes dangling symlinks.
-                await self._sh(["stat", "--", safe], errno.ENOENT)
-                raise
-            return {}
-        if op == "rmdir":
-            safe = await self._guard_parent(full)
-            await self._sh(["rmdir", "--", safe], errno.ENOTEMPTY)
-            return {}
-        if op == "rename":
-            safe_src = await self._guard_parent(full)
-            safe_dst = await self._guard_parent(self._abs_path(kwargs["dst"]))
-            await self._sh(["mv", "-fT", "--", safe_src, safe_dst])
-            for file in self._shell_files.values():
-                if _within_root(file.path, safe_src):
-                    file.path = safe_dst + file.path[len(safe_src) :]
-            return {}
-        raise OSError(errno.ENOSYS, op)
 
 
 # ---------------------------------------------------------------------------
@@ -1295,7 +937,8 @@ class WorkspaceFuseMount:
         ready_path = tmp_dir / "ready"
         with (tmp_dir / "fuse.log").open("wb") as log:
             self._proc = await asyncio.create_subprocess_exec(
-                sys.executable,
+                # fusepy belongs to the harness image, independent of the task venv.
+                "python3",
                 "-I",
                 str(Path(__file__).resolve()),
                 self.mountpoint,
@@ -1400,7 +1043,6 @@ def _main() -> None:
         foreground=True,
         nothreads=False,
         allow_other=True,
-        nonempty=True,
         direct_io=True,
         entry_timeout=0,
         attr_timeout=0,

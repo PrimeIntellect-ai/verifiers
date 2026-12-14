@@ -1,7 +1,8 @@
-"""Bash's edit is a gated workspace operation, never a harness filesystem edit."""
+"""Bash executes in the workspace and edits only through its gated mount."""
 
 import asyncio
 import json
+import os
 import shutil
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from verifiers.v1.harnesses.utils.compaction import (
     TOOL_OUTPUT_MAX_BYTES,
     bound_tool_message,
 )
-from verifiers.v1.harnesses.utils.core import gate_tool_call
+from verifiers.v1.harnesses.utils.core import edit_file, execute_tool
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, run_shell
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
@@ -28,8 +29,7 @@ async def workspace(tmp_path):
     # No Python (or even Bash) in the workspace PATH.
     tools = tmp_path / "bin"
     tools.mkdir()
-    for name in ("sh", "readlink", "base64"):
-        (tools / name).symlink_to(shutil.which(name))
+    (tools / "sh").symlink_to(shutil.which("sh"))
     async with provision_runtime(SubprocessConfig(), env={"PATH": str(tools)}) as rt:
         # Docker and Prime publish their working directory on the runtime info.
         rt.backend.info = rt.info.model_copy(update={"workdir": rt.info.id})
@@ -116,7 +116,7 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
     harness = BashHarness(BashHarnessConfig())
     data = vf.TaskData(prompt="go")
     handler = await harness.remote_tools(workspace, data)
-    assert handler.native_tools == {"bash", "edit"}
+    assert handler.native_tools == {"bash"}
 
     def policy(request: vf.Request):
         probe = request.messages[-1]
@@ -134,6 +134,7 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
         gates_tools=True,
         request_interceptors=[policy],
         remote_tool_handler=handler,
+        workspace_root=workspace.info.workdir,
     )
     blocked, allowed = edit(call_id="blocked"), edit()
     turn = graph.prepare_turn(
@@ -154,94 +155,96 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
         server.acquire(session) as (base, key, _),
         httpx.AsyncClient() as client,
     ):
+        args = SimpleNamespace(
+            tool_interception_url=f"{base}/tool",
+            api_key=key,
+            edit_root=workspace.info.workdir,
+        )
 
-        async def gate(call):
-            return await gate_tool_call(
-                client, f"{base}/tool", key, SimpleNamespace(id=call.id, function=call)
+        async def run(call):
+            return await execute_tool(
+                client, args, SimpleNamespace(id=call.id, function=call), {}, {}
             )
 
-        denied = await gate(blocked)
-        assert denied["action"] == "deny"
-        assert denied["message"]["content"] == "Blocked by policy"
+        assert (await run(blocked))["content"] == "Blocked by policy"
         assert await workspace.read("note") == b"before\n"
-        result = await gate(allowed)
-        assert result["action"] == "result"
-        assert result["message"]["content"] == "Edited note"
-        assert await gate(allowed) == result
+        assert (await run(allowed))["content"] == "Edited note"
     assert await workspace.read("note") == b"after\n"
     assert local.read_text() == "before"
 
 
-async def test_edit_confines_paths_and_follows_in_workspace_symlinks(
-    workspace, tmp_path
-):
-    handler = await BashHarness(BashHarnessConfig()).remote_tools(
-        workspace, vf.TaskData()
-    )
-    root = workspace.backend.workdir
+def apply_edit(root, path="note", old="before", new="after"):
+    return edit_file(str(root), {"path": path, "old_str": old, "new_str": new})
+
+
+def test_edit_confines_paths_and_follows_in_workspace_symlinks(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
     outside = tmp_path / "other"
     outside.write_text("before")
     (root / "escape").symlink_to(outside)
     (root / "dir").symlink_to(tmp_path)
-    for path in [str(outside), "../other", "escape", "dir/other", "."]:
-        assert "access denied" in (await handler(edit(path))).content
+    os.mkfifo(root / "pipe")
+    for path in [str(outside), "../other", "escape", "dir/other", ".", "pipe"]:
+        assert "access denied" in apply_edit(root, path)
     assert outside.read_text() == "before"
 
     name = "it's a $(bad) file"
     (root / name).symlink_to("note")
-    await workspace.write("note", b"a\r\nb\r\n")
+    (root / "note").write_bytes(b"a\r\nb\r\n")
     replacement = "'$(bad)'\nλ" * 10000
-    result = await handler(edit(str(root / name), "a\nb", replacement))
-    assert result.content == f"Edited {root / name}"
+    assert (
+        apply_edit(root, str(root / name), "a\nb", replacement)
+        == f"Edited {root / name}"
+    )
     assert (root / name).is_symlink()
-    assert await workspace.read("note") == (replacement + "\n").encode()
+    assert (root / "note").read_bytes() == (replacement + "\n").encode()
 
 
-async def test_edit_refuses_to_clobber_a_replacement(workspace, monkeypatch):
-    handler = await BashHarness(BashHarnessConfig()).remote_tools(
-        workspace, vf.TaskData()
-    )
-    await workspace.write("note", b"before\n")
-    await workspace.write("replacement", b"before\r\n")
-    root = workspace.backend.workdir
-    run = workspace.backend.run
+@pytest.mark.parametrize("replace", [False, True])
+def test_edit_rechecks_contents_and_identity(tmp_path, monkeypatch, replace):
+    note = tmp_path / "note"
+    note.write_bytes(b"before\n")
+    other = tmp_path / "replacement"
+    other.write_bytes(b"before\r\n")
+    samefile = os.path.samefile
 
-    async def replace_before_write(*args, **kwargs):
-        (root / "replacement").replace(root / "note")
-        return await run(*args, **kwargs)
+    def change_before_write(fd, target):
+        if replace:
+            other.replace(note)
+        else:
+            note.write_bytes(other.read_bytes())
+        return samefile(fd, target)
 
-    monkeypatch.setattr(workspace.backend, "run", replace_before_write)
-    assert "changed since it was read" in (await handler(edit())).content
-    assert await workspace.read("note") == b"before\r\n"
+    monkeypatch.setattr(os.path, "samefile", change_before_write)
+    assert "changed since it was read" in apply_edit(tmp_path)
+    assert note.read_bytes() == b"before\r\n"
 
 
-async def test_edit_rejects_a_truncated_base64_tail(workspace, monkeypatch):
-    handler = await BashHarness(BashHarnessConfig()).remote_tools(
-        workspace, vf.TaskData()
-    )
-    monkeypatch.setattr("verifiers.v1.runtimes.base.OUTPUT_TAIL_BYTES", 16)
+def test_edit_limits_input(tmp_path, monkeypatch):
+    monkeypatch.setattr("verifiers.v1.harnesses.utils.core.EDIT_LIMIT", 6)
+    target = tmp_path / "note"
     data = b"prefix-to-preserve before"
-    await workspace.write("note", data)
-    assert "too large" in (await handler(edit())).content
-    assert await workspace.read("note") == data
-    await workspace.write("note", b"before")
-    assert (await handler(edit())).content == "Edited note"
+    target.write_bytes(data)
+    assert "too large" in apply_edit(tmp_path)
+    assert target.read_bytes() == data
+    target.write_bytes(b"before")
+    assert apply_edit(tmp_path) == "Edited note"
+    assert target.read_bytes() == b"after"
 
 
-async def test_edit_failures_leave_file_untouched(workspace):
-    handler = await BashHarness(BashHarnessConfig()).remote_tools(
-        workspace, vf.TaskData()
-    )
-    await workspace.write("note", b"before before")
-    for call, error in [
-        (edit("missing"), "not found"),
-        (edit(old=""), "non-empty string"),
-        (edit(old="absent"), "found 0"),
-        (edit(), "found 2"),
-        (edit(new=42), "invalid arguments"),
+def test_edit_failures_leave_file_untouched(tmp_path):
+    target = tmp_path / "note"
+    target.write_text("before before")
+    for kwargs, error in [
+        ({"path": "missing"}, "not found"),
+        ({"old": ""}, "non-empty string"),
+        ({"old": "absent"}, "found 0"),
+        ({}, "found 2"),
+        ({"new": 42}, "invalid arguments"),
     ]:
-        assert error in (await handler(call)).content
-    assert await workspace.read("note") == b"before before"
+        assert error in apply_edit(tmp_path, **kwargs)
+    assert target.read_text() == "before before"
 
 
 @pytest.mark.parametrize(
@@ -249,8 +252,10 @@ async def test_edit_failures_leave_file_untouched(workspace):
 )
 async def test_disabled_edit_cannot_write(workspace, config):
     await workspace.write("note", b"before")
-    handler = await BashHarness(config).remote_tools(workspace, vf.TaskData())
-    if not config.edit:
-        assert handler.native_tools == {"bash"}
+    harness = BashHarness(config)
+    handler = await harness.remote_tools(workspace, vf.TaskData())
+    assert not harness.needs_workspace_fs
+    assert "edit" not in harness._chat_options()[1]
+    assert handler.native_tools == {"bash"}
     assert (await handler(edit())).content.startswith("error:")
     assert await workspace.read("note") == b"before"

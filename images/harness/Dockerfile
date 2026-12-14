@@ -30,42 +30,18 @@ RUN ln -sf /usr/local/bin/node /usr/local/bin/nodejs \
       "anthropic>=1.0.0" \
       "renderers>=0.2.1.dev17"
 
-# Bake the `verifiers/` source tree + matching content digest (`/var/tmp/vf-src-<digest>/.ready`)
-# and precompile bytecode so `HarnessSessionHandle` skips uploading the source overlay when the
-# host's `verifiers/` matches the baked image (falls back to uploading the overlay on any mismatch).
-COPY verifiers /tmp/vf-baked-verifiers/verifiers
-RUN python3 - <<'PY' \
- && rm -rf /tmp/vf-baked-verifiers
-import compileall, hashlib, os, shutil
+# Use the launcher's archive so its digest and the baked source always agree.
+RUN --mount=type=bind,source=verifiers,target=/src/verifiers PYTHONPATH=/src python3 - <<'PY'
+import compileall, io, tarfile
 from pathlib import Path
+from verifiers.v1.interception.launcher import _verifiers_source_archive
 
-src_root = Path("/tmp/vf-baked-verifiers")
-pkg_root = src_root / "verifiers"
-files = {
-    path.relative_to(src_root).as_posix(): path.read_bytes()
-    for path in pkg_root.rglob("*")
-    if path.is_file()
-    and "__pycache__" not in path.parts
-    and path.suffix not in {".pyc", ".pyo"}
-}
-hasher = hashlib.sha256()
-for rel, data in sorted(files.items()):
-    hasher.update(rel.encode())
-    hasher.update(data)
-digest = hasher.hexdigest()[:16]
+digest, data = _verifiers_source_archive()
 dest = Path(f"/var/tmp/vf-src-{digest}")
-shutil.copytree(
-    pkg_root,
-    dest / "verifiers",
-    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-)
-compileall.compile_dir(dest / "verifiers", quiet=1)
+with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+    archive.extractall(dest, filter="data")
+compileall.compile_dir(dest, quiet=1)
 (dest / ".ready").touch()
-for root, dirs, fnames in os.walk(dest):
-    os.chmod(root, 0o755)
-    for fname in fnames:
-        os.chmod(os.path.join(root, fname), 0o644)
-print(f"Baked verifiers source into {dest} ({len(files)} files)")
 PY
 
 FROM base AS antigravity
@@ -83,12 +59,7 @@ RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && mv "$dir/bin/antigravity" "$dir/bin/agy" \
  && chmod +x "$dir/bin/agy" \
  && rm -f /tmp/agy.tar.gz \
- && touch "$dir/.ready" \
  && chmod -R a+rX "/var/tmp/vf-antigravity"
-
-FROM base AS browser-use
-ARG VERSION=0.1.13
-RUN uv pip install --system --no-cache "browser-harness==${VERSION}"
 
 FROM base AS claude-code
 ARG VERSION=2.1.327
@@ -97,7 +68,7 @@ RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
  && npm install --prefix "$dir/packages" --no-audit --no-fund --omit=dev \
       "@anthropic-ai/claude-code@${VERSION}" \
       "@agentclientprotocol/claude-agent-acp@${ACP_VERSION}" \
- && touch "$dir/.ready" \
+ && test -x "$dir/packages/node_modules/.bin/claude" && test -x "$dir/packages/node_modules/.bin/claude-agent-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -111,7 +82,7 @@ RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
  && npm install --ignore-scripts --no-audit --no-fund --omit=dev \
       "@agentclientprotocol/codex-acp@${ACP_VERSION}" \
       "@openai/codex@${VERSION}" \
- && touch "$dir/.ready" \
+ && test -x node_modules/.bin/codex && test -x node_modules/.bin/codex-acp \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -120,7 +91,6 @@ ARG VERSION=0.2.2-rc.1
 RUN dir="/var/tmp/vf-deepseek-${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund \
       "@deepseek-ai/dsh@${VERSION}" \
- && touch "$dir/.ready" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -150,7 +120,7 @@ RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && grep -qF 'return tool_id or "tool_0"' "$dir/agent/anthropic_message_convert.py" \
  && UV_CACHE_DIR=/tmp/uv-cache uv sync --project "$dir" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic \
  && rm -rf /tmp/uv-cache \
- && touch "$dir/.ready" \
+ && test -x "$dir/.venv/bin/python" \
  && chmod -R a+rX "$dir"
 
 FROM base AS kimi-code
@@ -158,7 +128,7 @@ ARG VERSION=2.6.3
 RUN dir="/var/tmp/vf-kimi-code" \
  && npm install --prefix "$dir" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@moonshot-ai/kimi-code@${VERSION}" \
- && printf '%s' "$VERSION" > "$dir/.version" \
+ && test -x "$dir/node_modules/.bin/kimi" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -194,7 +164,7 @@ if (!patches.every(([, after]) => patched.includes(after))) {
 }
 fs.writeFileSync(file, patched);
 NODE
-touch "$dir/.ready"
+test -x "$dir/node_modules/.bin/openclaw"
 npm cache clean --force
 chmod -R a+rX "$dir"
 SH
@@ -203,6 +173,7 @@ FROM base AS opencode
 ARG VERSION=2.3.2
 RUN dir="/var/tmp/vf-opencode/${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund --omit=dev "@opencode/cli@${VERSION}" \
+ && test -x "$dir/node_modules/.bin/opencode" \
  && npm cache clean --force \
  && chmod -R a+rX "/var/tmp/vf-opencode"
 
@@ -213,7 +184,7 @@ RUN packages="/var/tmp/vf-pi/mcp" \
  && npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@earendil-works/pi-coding-agent@${VERSION}" \
       "pi-acp@${ACP_VERSION}" \
- && printf '%s:%s' "$VERSION" "$ACP_VERSION" > "$packages/.versions" \
+ && test -x "$packages/node_modules/.bin/pi" && test -x "$packages/node_modules/.bin/pi-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "/var/tmp/vf-pi"
 
@@ -235,7 +206,7 @@ RUN dir="/var/tmp/vf-prime-agent" \
  && HOME="$dir/home" PRIME_AGENT_KERNEL_VENV="$prefix/kernel-venv" "$prefix/bin/prime-agent" --prime-agent-bootstrap \
  && set -- && for p in "$prefix/bin/skills/"*/pyproject.toml; do set -- "$@" --editable "${p%/pyproject.toml}"; done \
  && uv pip install --python "$prefix/kernel-venv/bin/python" --no-cache "$@" \
- && touch "$prefix/.ready" \
+ && test -x "$prefix/kernel-venv/bin/python" \
  && chmod -R a+rX "$dir"
 
 FROM base AS rlm
@@ -248,7 +219,7 @@ RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && UV_CACHE_DIR=/tmp/uv-cache UV_TOOL_BIN_DIR="$dir/bin" UV_TOOL_DIR="$dir/tools" \
       uv tool install --python /usr/local/bin/python3 --editable "$dir/checkout" --with "mcp~=1.28" \
  && rm -rf /tmp/uv-cache \
- && touch "$dir/.ready" \
+ && test -x "$dir/bin/rlm" \
  && chmod -R a+rX "$dir"
 
 FROM base AS stirrup
@@ -260,5 +231,5 @@ RUN UV_PYTHON_INSTALL_DIR=/var/tmp/vf-stirrup/python UV_CACHE_DIR=/tmp/uv-cache 
       "mcp==1.30.0" \
       "agent-client-protocol==1.1.0" \
  && rm -rf /tmp/uv-cache \
- && printf '%s' "$VERSION" > /var/tmp/vf-stirrup/.version \
+ && test -x /var/tmp/vf-stirrup/venv/bin/python \
  && chmod -R a+rX /var/tmp/vf-stirrup

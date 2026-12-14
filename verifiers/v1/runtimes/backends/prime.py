@@ -627,9 +627,7 @@ class PrimeBackend(RuntimeBackend):
             '({ h="$(cat /proc/sys/kernel/hostname)" && '
             '(awk -v h="$h" \'{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) '
             "if ($i == h) { ok = 1; exit } } END { exit !ok }' /etc/hosts 2>/dev/null || "
-            'printf "127.0.1.1 %s\\n" "$h" >> /etc/hosts); } 2>/dev/null || true) && '
-            'printf "VF_ARCH=%s\\nVF_PYTHON=%s\\n" '
-            '"$(uname -m)" "$(command -v python3 || command -v python || true)"'
+            'printf "127.0.1.1 %s\\n" "$h" >> /etc/hosts); } 2>/dev/null || true)'
         )
         init_response = await self._client.execute_command(
             self.info.id, init_cmd, timeout=30
@@ -638,13 +636,6 @@ class PrimeBackend(RuntimeBackend):
             raise SandboxError(
                 f"could not initialize workspace {self.config.workdir!r} - {clip(init_response.stderr)}"
             )
-        for line in init_response.stdout.splitlines():
-            if line.startswith("VF_ARCH="):
-                self.cache.arch = line.removeprefix("VF_ARCH=").strip() or None
-            elif line.startswith("VF_PYTHON="):
-                self.cache.system_python = (
-                    line.removeprefix("VF_PYTHON=").strip() or None
-                )
         await validate_runtime_mounts(self.bind(), [])
 
     async def start(self) -> None:

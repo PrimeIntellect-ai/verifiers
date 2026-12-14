@@ -115,22 +115,32 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     ]
 
 
-def test_chat_requires_a_tool_gate():
+def test_chat_requires_a_tool_gate(tmp_path):
+    request = tmp_path / "chat.json"
+    request.write_text(
+        json.dumps(
+            {
+                "base_url": "http://host/v1",
+                "api_key": "k",
+                "model": "test",
+                "messages": [],
+                "tools": [],
+                "servers": {},
+                "edit_root": None,
+                "compaction": None,
+            }
+        )
+    )
     result = subprocess.run(
-        [
-            sys.executable,
-            "-",
-            "--base-url=http://host/v1",
-            "--api-key=k",
-            "--model=test",
-        ],
+        [sys.executable, "-", str(request)],
         input=CHAT_PROGRAM_SOURCE,
         check=False,
         text=True,
         capture_output=True,
         timeout=15,
     )
-    assert result.returncode == 2 and "--tool-interception-url" in result.stderr
+    assert result.returncode and "tool_interception_url" in result.stderr
+    assert not request.exists()
 
 
 async def test_run_chat_loop_refuses_local_edit(tmp_path):
@@ -159,7 +169,9 @@ async def test_run_chat_loop_refuses_local_edit(tmp_path):
         async def complete(self, messages):
             return completion, messages
 
-    args = SimpleNamespace(tool_interception_url="https://gate.test/tool", api_key="k")
+    args = SimpleNamespace(
+        tool_interception_url="https://gate.test/tool", api_key="k", edit_root=None
+    )
     transport = httpx.MockTransport(
         lambda _: httpx.Response(200, json={"action": "allow"})
     )

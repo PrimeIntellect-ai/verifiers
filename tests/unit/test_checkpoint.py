@@ -1144,7 +1144,7 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
         def __init__(self):
             super().__init__()
             self.config = vf.PrimeConfig()
-            self.info = PrimeRuntimeInfo(id="sb-restored")
+            self.info = PrimeRuntimeInfo(id=f"sb-restored-{self.name}")
 
         @property
         def is_local(self) -> bool:

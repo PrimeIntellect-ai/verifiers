@@ -4,7 +4,6 @@ from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harnesses.utils.launch import (
     ChatHarness,
     CompactionConfig,
-    compaction_args,
 )
 
 
@@ -20,5 +19,5 @@ class NullHarness(ChatHarness[NullHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
     EXECUTES_CODE = False
 
-    def _chat_options(self) -> tuple[str | None, list[str]]:
-        return None, compaction_args(self.config.compaction)
+    def _chat_options(self):
+        return None, [], self.config.compaction

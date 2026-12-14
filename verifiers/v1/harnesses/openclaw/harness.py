@@ -6,14 +6,11 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 
 HERE = Path(__file__).resolve().parent
 GATE_CLIENT = (HERE.parent / "utils" / "gate_client.mjs").read_bytes()
@@ -98,19 +95,14 @@ wait "$acp_pid"
 
 class OpenClawHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2026.11.5"
-    """OpenClaw release to install, pinned for reproducibility."""
+    """OpenClaw release used by the harness image."""
     dialect: Literal["auto"] = "auto"
     use_bundled_skill: bool = True
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 
 
-class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
+class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
     HARNESS_TARGET = "openclaw"
-    IMAGE_LABEL = "OpenClaw"
-    READY_DIR = OPENCLAW_DIR
-    EXECUTABLES = (OPENCLAW_BIN,)
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
@@ -131,31 +123,22 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
             cataloged[model] = result.exit_code == 0
         return cataloged[model]
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(data)
-        provider, _, model_id = ctx.model.partition("/")
-        state_dir = f"/tmp/vf-openclaw/{trace.id}"
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        provider, _, model_id = env.ctx.model.partition("/")
+        state_dir = f"/tmp/vf-openclaw/{env.trace.id}"
         config_path = f"{state_dir}/openclaw.json"
         skills_dir = f"{state_dir}/skills"
         provider_config = {
-            "baseUrl": endpoint,
+            "baseUrl": env.endpoint,
             "apiKey": "${OPENCLAW_INTERCEPT_KEY}",
             "request": {"allowPrivateNetwork": True},
         }
-        if not await self._in_catalog(env.harness, ctx.model, state_dir):
+        if not await self._in_catalog(env.harness, env.ctx.model, state_dir):
             # Catalog models keep OpenClaw's defaults. Others need a declared model, and
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
-        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config = {
             "gateway": {
                 "mode": "local",
@@ -171,8 +154,8 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
                     "workspace": ".",
                     "skipBootstrap": True,
                     "sandbox": {"mode": "off"},
-                    "model": {"primary": ctx.model},
-                    "models": {ctx.model: {"codeMode": False}},
+                    "model": {"primary": env.ctx.model},
+                    "models": {env.ctx.model: {"codeMode": False}},
                     "utilityModel": "",  # Disable background recap model calls.
                 }
             },
@@ -200,16 +183,12 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
                 "providers": {provider: provider_config},
             },
             "mcp": {
-                "servers": {
-                    name: {
-                        "url": ep.url,
-                        "headers": mcp_headers.get(name, {}),
-                        "transport": "streamable-http",
-                        "connectionTimeoutMs": 60_000,
-                        "requestTimeoutMs": int(self.config.tool_timeout * 1000),
-                    }
-                    for name, ep in env.mcp.items()
-                }
+                "servers": self.config.mcp_servers(
+                    env.mcp,
+                    transport="streamable-http",
+                    connectionTimeoutMs=60_000,
+                    requestTimeoutMs=int(self.config.tool_timeout * 1000),
+                )
             },
         }
         if self.config.skills:
@@ -225,7 +204,7 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
             env.harness.write(
                 f"{gate_dir}/index.mjs",
                 GATE_SOURCE.replace("__URL__", json.dumps(env.gate_url))
-                .replace("__SECRET__", json.dumps(secret))
+                .replace("__SECRET__", json.dumps(env.secret))
                 .replace("__NATIVE_TOOLS__", json.dumps(native))
                 .replace("__READY__", json.dumps(gate_ready))
                 .encode(),
@@ -265,8 +244,8 @@ class OpenClawHarness(PrebakedACPHarness[OpenClawHarnessConfig]):
             **self.config.resolved_env,
             "OPENCLAW_CONFIG_PATH": config_path,
             "OPENCLAW_STATE_DIR": state_dir,
-            "OPENCLAW_GATEWAY_TOKEN": trace.id,
-            "OPENCLAW_INTERCEPT_KEY": secret,
+            "OPENCLAW_GATEWAY_TOKEN": env.trace.id,
+            "OPENCLAW_INTERCEPT_KEY": env.secret,
             "OPENCLAW_HIDE_BANNER": "1",
             "OPENCLAW_SUPPRESS_NOTES": "1",
             "NO_COLOR": "1",

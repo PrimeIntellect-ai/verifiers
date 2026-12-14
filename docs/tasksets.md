@@ -104,7 +104,7 @@ These values can be overridden on the CLI with `--env.taskset.num-tasks` and `--
 Each single-agent rollout runs through five stages:
 
 1. **Task `setup`** prepares files, repositories, or background services in the sandbox.
-2. **Harness setup** prepares the agent program inside the runtime.
+2. **Harness setup** connects the agent to the workspace and prepares any native workers there.
 3. **Agent execution** runs the model and its tools until completion or a stop condition.
 4. **Task `finalize`** captures any outputs or state needed for scoring and inspection before tests mutate the workspace.
 5. **Scoring** runs metrics, rewards, and judges, after which the runtime is torn down.

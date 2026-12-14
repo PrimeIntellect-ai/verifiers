@@ -6,12 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 
 DEEPSEEK_DIR = "/var/tmp/vf-deepseek-{version}"
 USAGE_COMPAT = (Path(__file__).parent / "usage.mjs").read_bytes()
@@ -26,26 +23,16 @@ class DeepSeekHarnessConfig(HarnessConfig):
     """DeepSeek CLI release, pinned to its shipped sdk-minimal composition."""
 
 
-class DeepSeekHarness(PrebakedACPHarness[DeepSeekHarnessConfig]):
+class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
     HARNESS_TARGET = "deepseek"
-    IMAGE_LABEL = "DeepSeek Harness"
-    READY_DIR = DEEPSEEK_DIR
-    NEEDS_WORKSPACE_FS = True
+    SUPPORTS_SKILLS = False
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError("DeepSeek minimal ACP does not support disabling tools")
 
-        home = f"/tmp/vf-deepseek/{trace.id}"
-        system_prompt, prompt = self.resolve_prompt(data)
+        home = f"/tmp/vf-deepseek/{env.trace.id}"
+        system_prompt, prompt = self.resolve_prompt(env.data)
         # Keep the upstream minimal tree; replace only its SDK stdio front door.
         # https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/bundle/sdk-minimal
         patches: list[dict] = [
@@ -64,7 +51,10 @@ class DeepSeekHarness(PrebakedACPHarness[DeepSeekHarnessConfig]):
                         "id": "acp",
                         "name": "@deepseek-ai/dsh-acp",
                         "inject": ["acpAppStartup"],
-                        "config": {"provider": "deepseek-official", "model": ctx.model},
+                        "config": {
+                            "provider": "deepseek-official",
+                            "model": env.ctx.model,
+                        },
                     },
                 ]
             },
@@ -113,8 +103,8 @@ class DeepSeekHarness(PrebakedACPHarness[DeepSeekHarnessConfig]):
             env={
                 **self.config.resolved_env,
                 "DSH_HOME": home,
-                "DEEPSEEK_BASE_URL": endpoint,
-                "DEEPSEEK_API_KEY": secret,
+                "DEEPSEEK_BASE_URL": env.endpoint,
+                "DEEPSEEK_API_KEY": env.secret,
             },
             prompt=prompt,
         )

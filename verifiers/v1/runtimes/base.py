@@ -24,7 +24,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
+from verifiers.v1.utils.aio import loop_lock, run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 
@@ -252,36 +252,46 @@ launch that runs the segment's main program."""
 
 
 @dataclass
-class RuntimeCache:
-    """Framework state for one provisioned resource, kept off the backend contract:
-    prepared uv scripts and the tool-server sources installed into it."""
+class ScriptCache:
+    """PEP 723 environments on one filesystem, keyed by script path."""
 
-    uv_interpreters: dict[str, str] = field(default_factory=dict)
-    uv_locks: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = field(
+    interpreters: dict[str, str] = field(default_factory=dict)
+    locks: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = field(
         default_factory=dict
     )
-    uv_ready: set[str] = field(default_factory=set)
-    """Users (`""` for the runtime's own) whose uv bootstrap succeeded."""
-    uv_bootstrap_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
-        default_factory=dict
-    )
-    """Held by a script preparation that may bootstrap uv: two bootstraps at once race
-    (concurrent `pip install --user`, downloads to one path, apt's lock)."""
-    curl_ready: bool = False
+    ready: set[str] = field(default_factory=set)
+
+    def lock(self, path: str) -> asyncio.Lock:
+        return loop_lock(self.locks, path)
+
+
+@dataclass
+class RuntimeCache:
+    """Framework state for one provisioned resource."""
+
+    scripts: ScriptCache = field(default_factory=ScriptCache)
     mcp_workdir: str | None = None
     mcp_sources: set[str] = field(default_factory=set)
     mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    setup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    system_python: str | None = None
-    arch: str | None = None
-    installed: set[str] = field(default_factory=set)
 
-    def uv_lock(self, path: str) -> asyncio.Lock:
-        return loop_lock(self.uv_locks, path)
 
-    def uv_bootstrap_lock(self) -> asyncio.Lock:
-        return loop_resource(self.uv_bootstrap_locks, asyncio.Lock)
+def require_separate_harness(
+    harness: RuntimeBackend | None, workspace: RuntimeBackend
+) -> None:
+    """Two views of one resource cannot isolate the harness from task code."""
+    if (
+        harness is None
+        or harness is workspace
+        or (
+            harness.info.id
+            and harness.type == workspace.type
+            and harness.info.id == workspace.info.id
+        )
+    ):
+        raise ValueError(
+            "the harness requires its own runtime apart from the workspace"
+        )
 
 
 class RuntimeBackend(ABC):

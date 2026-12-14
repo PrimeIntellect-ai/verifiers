@@ -15,18 +15,16 @@ from typing import Any
 import pytest
 
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.configs.runtime import DockerConfig, PrimeConfig
+from verifiers.v1.configs.runtime import DockerConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.harness import Harness
 from verifiers.v1.harnesses import (
     BashHarness,
     BashHarnessConfig,
-    ClaudeCodeHarness,
-    ClaudeCodeHarnessConfig,
 )
 from verifiers.v1.runtimes import SubprocessConfig, fuse_mount, provision_runtime
 from verifiers.v1.runtimes.backends.docker import DockerBackend
-from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec
+from verifiers.v1.runtimes.deployment import HarnessSpec
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.fuse_mount import (
     _MAX_STAT_CACHE_ENTRIES,
@@ -45,12 +43,12 @@ def test_harness_needs_workspace_fs_classification() -> None:
     """Only harnesses that execute local file tools in the harness sandbox mount workspace FS."""
 
     class BareHarness(Harness[HarnessConfig]):
-        async def launch(self, ctx, trace, env, endpoint, secret, data):
+        async def launch(self, env):
             raise NotImplementedError
 
     assert not BareHarness(HarnessConfig()).needs_workspace_fs
     assert not BashHarness(BashHarnessConfig(edit=False)).needs_workspace_fs
-    assert not BashHarness(BashHarnessConfig(edit=True)).needs_workspace_fs
+    assert BashHarness(BashHarnessConfig()).needs_workspace_fs
     mounted = {
         name
         for name in builtin_harness_ids()
@@ -58,6 +56,7 @@ def test_harness_needs_workspace_fs_classification() -> None:
     }
     assert mounted == {
         "antigravity",
+        "bash",
         "claude-code",
         "deepseek",
         "hermes-agent",
@@ -65,6 +64,7 @@ def test_harness_needs_workspace_fs_classification() -> None:
         "openclaw",
         "opencode",
         "pi",
+        "stirrup",
     }
 
 
@@ -108,35 +108,32 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
         assert stopped == [harness, ws]
 
 
-async def test_root_workdir_rejected_for_workspace_fs_harness() -> None:
-    from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
-    from verifiers.v1.configs.agent import AgentConfig
-    from verifiers.v1.rollout import Rollout, RolloutTimeouts
-    from verifiers.v1.session import RolloutLimits
-    from verifiers.v1.task import Task, TaskData
+@pytest.mark.parametrize(
+    "workdir",
+    [
+        "/",
+        "//",
+        "/app/..",
+        "app",
+        "/tmp",
+        "/var",
+        "/var/tmp/vf",
+        "/root",
+        "/usr/local/bin",
+        "/proc/self",
+    ],
+)
+async def test_workspace_cannot_cover_private_harness_files(monkeypatch, workdir):
+    workspace = DockerBackend(DockerConfig(workdir=workdir))
 
-    harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig())
-    cfg = PrimeConfig(workdir="/")
-    rollout = Rollout(
-        task=Task(TaskData(prompt="hi")),
-        agent_config=AgentConfig(model="test", runtime=cfg),
-        harness=harness,
-        route=ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
-        runtime_config=cfg,
-        timeouts=RolloutTimeouts(),
-        limits=RolloutLimits(),
-    )
-    ws_backend = DockerBackend(DockerConfig(image="python:3.13-slim", workdir="/"))
-    harness_backend = DockerBackend(DockerConfig(image="python:3.13-slim", workdir="/"))
-    rollout.deployment = Deployment(
-        ws_backend,
-        harness=HarnessSpec(needs_workspace_fs=True),
-    )
-    rollout.deployment.harness_backend = harness_backend
-    rollout._harness_runtime = harness_backend.bind()
+    async def start(backend):
+        assert backend is workspace  # Fail before starting the trusted container.
 
-    with pytest.raises(SandboxError, match="non-root workspace workdir"):
-        await rollout._setup_harness(ws_backend.bind())
+    monkeypatch.setattr(DockerBackend, "start", start)
+    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
+    deployment = workspace.deploy(harness=HarnessSpec(needs_workspace_fs=True))
+    with pytest.raises(SandboxError, match="workspace mount"):
+        await deployment.start()
 
 
 class FuseOSError(OSError):
@@ -161,9 +158,8 @@ async def workspace():
 
 
 @pytest.fixture
-async def mounted_workspace(workspace):
-    runtime, root = workspace
-    fs = WorkspaceFSClient(runtime, str(root))
+async def mounted_workspace(fs_worker):
+    root, fs, _ = fs_worker
     rpc = _LoopRPC(fs, asyncio.get_running_loop())
     return root, fs, _make_fuse_ops(rpc, mountpoint=str(root))
 
@@ -233,7 +229,7 @@ async def test_lost_workspace_reply_retries_reads_but_never_appends_twice():
 
 
 def _file_stat(size=0):
-    # Compact stat fields follow _STAT_FMT.
+    # Compact stat fields follow the worker metadata order.
     return [0o100644, size, 1, 0, 0, 0, 0, 0]
 
 
@@ -300,12 +296,12 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
 
     loop = asyncio.get_running_loop()
 
-    class HangingRuntime:
+    class HangingFS:
         def __init__(self) -> None:
             self.started = 0
             self.cancelled = 0
 
-        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
+        async def call(self, op: str, path: str, **kwargs: Any) -> Any:
             self.started += 1
             try:
                 await asyncio.sleep(60)
@@ -313,9 +309,8 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
                 self.cancelled += 1
                 raise
 
-    hung = HangingRuntime()
-    fs_hung = WorkspaceFSClient(hung, "/workspace")  # type: ignore[arg-type]
-    rpc_hung = _LoopRPC(fs_hung, loop, timeout=0.1)
+    hung = HangingFS()
+    rpc_hung = _LoopRPC(hung, loop, timeout=0.1)
     ops_hung = _make_fuse_ops(rpc_hung)
 
     def probe_hung() -> int:
@@ -333,17 +328,16 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
     assert hung.cancelled == 1
     assert leaked == []
 
-    class DeadRuntime:
+    class DeadFS:
         def __init__(self) -> None:
             self.calls = 0
 
-        async def run(self, argv: list[str], env: dict[str, str]) -> Any:
+        async def call(self, op: str, path: str, **kwargs: Any) -> Any:
             self.calls += 1
             raise SandboxError("workspace sandbox terminated (OOM)")
 
-    dead = DeadRuntime()
-    fs_dead = WorkspaceFSClient(dead, "/workspace")  # type: ignore[arg-type]
-    rpc_dead = _LoopRPC(fs_dead, loop, timeout=1.0)
+    dead = DeadFS()
+    rpc_dead = _LoopRPC(dead, loop, timeout=1.0)
     ops_dead = _make_fuse_ops(rpc_dead)
 
     def probe_circuit() -> None:
@@ -354,7 +348,7 @@ async def test_fuse_cancels_hung_tasks_maps_sandbox_error_and_opens_circuit() ->
             assert exc_info.value.errno == errno.EIO
 
     await asyncio.to_thread(probe_circuit)
-    # Calls 4 and 5 were short-circuited without hitting DeadRuntime
+    # Calls 4 and 5 were short-circuited without hitting DeadFS
     assert dead.calls == 3
 
 
@@ -562,7 +556,7 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
 async def fs_worker(workspace):
     runtime, root = workspace
     bridge = ExecutionConnection(runtime)
-    fs = WorkspaceFSClient(runtime, str(root), bridge=bridge)
+    fs = WorkspaceFSClient(bridge, str(root))
     try:
         yield root, fs, bridge
     finally:
@@ -606,18 +600,13 @@ async def test_stat_read_ahead_is_bounded_positive_and_short_lived(
     await asyncio.to_thread(lookup)
 
 
-@pytest.mark.parametrize("mode", ["worker", "wide", "shell", "clipped"])
+@pytest.mark.parametrize("mode", ["worker", "wide"])
 async def test_large_directory_keeps_all_names_without_caching_stats(
     fs_worker, monkeypatch, mode
 ):
     root, fs, _ = fs_worker
-    if mode in ("shell", "clipped"):
-        fs = WorkspaceFSClient(fs.runtime, str(root))
     if mode == "wide":
         monkeypatch.setattr(fuse_mount, "_MAX_FS_REPLY_BYTES", 160)
-    elif mode == "clipped":
-        # Only the filenames fit in a single Prime process output tail.
-        monkeypatch.setattr("verifiers.v1.runtimes.base.OUTPUT_TAIL_BYTES", 64)
     else:
         monkeypatch.setattr(fuse_mount, "_MAX_CACHED_CHILDREN", 2)
     names = {"a", "b", "c", "tab\tline\n"}
@@ -627,11 +616,6 @@ async def test_large_directory_keeps_all_names_without_caching_stats(
     assert set(await asyncio.to_thread(ops.readdir, "/", 0)) == names | {".", ".."}
     assert not ops._dir_cache
     assert (await asyncio.to_thread(ops.getattr, "/b"))["st_size"] == 5
-    if mode == "clipped":
-        monkeypatch.setattr("verifiers.v1.runtimes.base.OUTPUT_TAIL_BYTES", 8)
-        with pytest.raises(OSError) as clipped:
-            await fs.call("readdir")
-        assert clipped.value.errno == errno.EOVERFLOW
 
 
 async def test_request_delayed_at_loopback_cannot_get_a_fresh_timeout(fs_worker):
@@ -640,6 +624,14 @@ async def test_request_delayed_at_loopback_cannot_get_a_fresh_timeout(fs_worker)
         await fs.call("mkdir", "late", mode=0o755, expires=1.0)
     assert expired.value.errno == errno.ETIMEDOUT
     assert fs._opening is None and not (root / "late").exists()
+
+
+async def test_worker_start_failure_prevents_workspace_mutation(fs_worker):
+    root, fs, _ = fs_worker
+    fs.python = "/bin/false"
+    with pytest.raises(OSError, match="worker failed to start"):
+        await fs.call("mkdir", "unexpected", mode=0o755)
+    assert not (root / "unexpected").exists()
 
 
 async def test_repeated_timeouts_share_one_worker_start(fs_worker, monkeypatch):
@@ -837,169 +829,121 @@ async def test_oversized_reply_resynchronizes_before_next_read(fs_worker, monkey
     small = await fs.call("read", **handle, offset=0, size=3)
     assert base64.b64decode(small["data"]) == b"xxx"
     await fs.call("release", **handle)
-    assert fs._worker_state == "ready" and not fs._pending
+    assert not fs._pending
 
 
-async def test_persistent_fs_worker_over_execution_bridge_and_fallback(
-    workspace, tmp_path
-) -> None:
+async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -> None:
     with pytest.raises(ValueError, match="loopback /workspace-fs url"):
         await WorkspaceFuseMount(mountpoint="/tmp/unused", url="", secret="").mount()
 
-    rt, ws_dir = workspace
+    ws_dir, fs, bridge = fs_worker
     (ws_dir / "hello.txt").write_text("from worker")
 
-    bridge = ExecutionConnection(rt)
-    try:
-        fs = WorkspaceFSClient(rt, str(ws_dir), bridge=bridge)
-        # Multiple calls execute over one persistent stdio worker (0 per-op process spawns)
-        st = await fs.call("stat", "hello.txt")
-        assert fuse_mount._to_fuse_stat(st["st"])["st_size"] == 11
-        entries = await fs.call("readdir", "")
-        assert entries["entries"]["hello.txt"] == st["st"]
-        handle = await fs.call(
-            "open", "out.bin", flags=os.O_CREAT | os.O_RDWR, mode=0o600
-        )
-        await fs.call(
-            "write",
-            **handle,
-            offset=0,
-            data=base64.b64encode(b"0123456789").decode("ascii"),
-        )
-        ranged = await fs.call("read", **handle, offset=3, size=4)
-        assert base64.b64decode(ranged["data"]) == b"3456"
-        await fs.call("release", **handle)
-        assert fs._worker_state == "ready"
-        assert not bridge.receipts
-        (worker,) = bridge.workers.values()
-        assert not worker.streams["stdout"].chunks
+    # Multiple calls execute over one persistent stdio worker (0 per-op process spawns)
+    st = await fs.call("stat", "hello.txt")
+    assert fuse_mount._to_fuse_stat(st["st"])["st_size"] == 11
+    entries = await fs.call("readdir", "")
+    assert entries["entries"]["hello.txt"] == st["st"]
+    handle = await fs.call("open", "out.bin", flags=os.O_CREAT | os.O_RDWR, mode=0o600)
+    await fs.call(
+        "write",
+        **handle,
+        offset=0,
+        data=base64.b64encode(b"0123456789").decode("ascii"),
+    )
+    ranged = await fs.call("read", **handle, offset=3, size=4)
+    assert base64.b64decode(ranged["data"]) == b"3456"
+    await fs.call("release", **handle)
+    assert not bridge.receipts
+    (worker,) = bridge.workers.values()
+    assert not worker.streams["stdout"].chunks
 
-        # When persistent worker is unavailable, POSIX sh fallback handles the same ops
-        fs_sh = WorkspaceFSClient(rt, str(ws_dir), bridge=None)
-        handle = await fs_sh.call("open", "out.bin", flags=os.O_RDWR, mode=0)
-        await fs_sh.call(
-            "write",
-            **handle,
-            offset=5,
-            data=base64.b64encode(b"XYZ").decode("ascii"),
-        )
-        sh_ranged = await fs_sh.call("read", **handle, offset=3, size=6)
-        assert base64.b64decode(sh_ranged["data"]) == b"34XYZ8"
-        # A large write to a replaced file must report ESTALE even if
-        # the child detects the mismatch before all input has arrived.
-        (ws_dir / "other").write_bytes(b"unmodified")
-        (ws_dir / "other").replace(ws_dir / "out.bin")
-        with pytest.raises(OSError) as stale:
-            await fs_sh.call(
-                "write",
-                **handle,
-                offset=0,
-                data=base64.b64encode(bytes(1 << 20)).decode(),
-            )
-        assert stale.value.errno == errno.ESTALE
-        assert (ws_dir / "out.bin").read_bytes() == b"unmodified"
-        await fs_sh.call("release", **handle)
-        assert not fs_sh._shell_files
-
-        # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
-        outside_dir = tmp_path / "outside"
-        outside_dir.mkdir(exist_ok=True)
-        (outside_dir / "secret.txt").write_text("do-not-delete")
-        os.symlink(outside_dir, ws_dir / "escape_link")
-        for client in (fs, fs_sh):
-            for op, path, options in (
-                ("readdir", "escape_link", {}),
-                ("mkdir", "escape_link/newdir", {}),
-                ("unlink", "escape_link/secret.txt", {}),
-                ("rename", "hello.txt", {"dst": "escape_link/pwned.txt"}),
-            ):
-                with pytest.raises(OSError) as exc_info:
-                    await client.call(op, path, **options)
-                assert exc_info.value.errno == errno.EACCES
-        assert (outside_dir / "secret.txt").read_text() == "do-not-delete"
-    finally:
-        await fs.close_reader()
-        await bridge.aclose()
+    # Symlinks escaping the workspace root must be blocked on readdir/mkdir/unlink/rename
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(exist_ok=True)
+    (outside_dir / "secret.txt").write_text("do-not-delete")
+    os.symlink(outside_dir, ws_dir / "escape_link")
+    for op, path, options in (
+        ("readdir", "escape_link", {}),
+        ("mkdir", "escape_link/newdir", {}),
+        ("unlink", "escape_link/secret.txt", {}),
+        ("rename", "hello.txt", {"dst": "escape_link/pwned.txt"}),
+    ):
+        with pytest.raises(OSError) as exc_info:
+            await fs.call(op, path, **options)
+        assert exc_info.value.errno == errno.EACCES
+    assert (outside_dir / "secret.txt").read_text() == "do-not-delete"
 
 
-@pytest.mark.parametrize("worker", [True, False], ids=["worker", "sh"])
-async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(
-    worker, workspace
-) -> None:
-    runtime, ws_dir = workspace
-    bridge = ExecutionConnection(runtime)
-    fs = WorkspaceFSClient(runtime, str(ws_dir), bridge=bridge if worker else None)
-    try:
-        (ws_dir / "present.txt").write_text("abc")
-        os.mkfifo(ws_dir / "fifo")
-        (ws_dir / "broken").symlink_to("missing")
-        rpc = _LoopRPC(fs, asyncio.get_running_loop())
-        ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
+async def test_fuse_ops_dir_cache_eviction_rename_and_sparse_io(fs_worker) -> None:
+    ws_dir, fs, _ = fs_worker
+    (ws_dir / "present.txt").write_text("abc")
+    os.mkfifo(ws_dir / "fifo")
+    (ws_dir / "broken").symlink_to("missing")
+    rpc = _LoopRPC(fs, asyncio.get_running_loop())
+    ops = _make_fuse_ops(rpc, mountpoint=str(ws_dir))
 
-        def check_ops() -> None:
-            # 1. Evicting _stat_cache while _dir_cache is warm still finds existing child
-            assert "present.txt" in ops.readdir("/", 0)
-            ops._stat_cache.clear()
-            assert ops.getattr("/present.txt")["st_size"] == 3
+    def check_ops() -> None:
+        # 1. Evicting _stat_cache while _dir_cache is warm still finds existing child
+        assert "present.txt" in ops.readdir("/", 0)
+        ops._stat_cache.clear()
+        assert ops.getattr("/present.txt")["st_size"] == 3
 
-            # Linux bypasses FUSE.open entirely for a FIFO inode.
-            assert not stat.S_ISFIFO(ops.getattr("/fifo")["st_mode"])
+        # Linux bypasses FUSE.open entirely for a FIFO inode.
+        assert not stat.S_ISFIFO(ops.getattr("/fifo")["st_mode"])
+        with pytest.raises(OSError) as exc:
+            ops.open("/fifo", types.SimpleNamespace(flags=os.O_RDONLY))
+        assert exc.value.errno == errno.EINVAL
+        for path in ("/fifo", "/broken"):
             with pytest.raises(OSError) as exc:
-                ops.open("/fifo", types.SimpleNamespace(flags=os.O_RDONLY))
-            assert exc.value.errno == errno.EINVAL
-            for path in ("/fifo", "/broken"):
-                with pytest.raises(OSError) as exc:
-                    ops.create(
-                        path,
-                        0o600,
-                        types.SimpleNamespace(flags=os.O_EXCL | os.O_WRONLY),
-                    )
-                assert exc.value.errno == errno.EEXIST
+                ops.create(
+                    path,
+                    0o600,
+                    types.SimpleNamespace(flags=os.O_EXCL | os.O_WRONLY),
+                )
+            assert exc.value.errno == errno.EEXIST
+        with pytest.raises(OSError) as exc:
+            ops.unlink("/missing")
+        assert exc.value.errno == errno.ENOENT
+
+        if os.geteuid() != 0:
+            target = ws_dir / "present.txt"
+            target.chmod(0o200)
             with pytest.raises(OSError) as exc:
-                ops.unlink("/missing")
-            assert exc.value.errno == errno.ENOENT
+                ops.open(
+                    "/present.txt",
+                    types.SimpleNamespace(flags=os.O_RDWR | os.O_TRUNC),
+                )
+            target.chmod(0o600)
+            assert exc.value.errno == errno.EACCES and target.read_bytes() == b"abc"
 
-            if os.geteuid() != 0:
-                target = ws_dir / "present.txt"
-                target.chmod(0o200)
-                with pytest.raises(OSError) as exc:
-                    ops.open(
-                        "/present.txt",
-                        types.SimpleNamespace(flags=os.O_RDWR | os.O_TRUNC),
-                    )
-                target.chmod(0o600)
-                assert exc.value.errno == errno.EACCES and target.read_bytes() == b"abc"
+        # 2. Writes after a rename still reach the original file.
+        fh = types.SimpleNamespace(flags=os.O_RDWR)
+        ops.create("/old.txt", 0o600, fh)
+        ops.write("/old.txt", b"first", 0, fh)
+        ops.fsync("/old.txt", 0, fh)
+        ops.rename("/old.txt", "/new.txt")
+        ops.write("/old.txt", b"-second", 5, fh)
+        ops.release("/new.txt", fh)
+        assert not (ws_dir / "old.txt").exists()
+        assert (ws_dir / "new.txt").read_bytes() == b"first-second"
+        assert (ws_dir / "new.txt").stat().st_mode & 0o777 == 0o600
 
-            # 2. Writes after a rename still reach the original file.
-            fh = types.SimpleNamespace(flags=os.O_RDWR)
-            ops.create("/old.txt", 0o600, fh)
-            ops.write("/old.txt", b"first", 0, fh)
-            ops.fsync("/old.txt", 0, fh)
-            ops.rename("/old.txt", "/new.txt")
-            ops.write("/old.txt", b"-second", 5, fh)
-            ops.release("/new.txt", fh)
-            assert not (ws_dir / "old.txt").exists()
-            assert (ws_dir / "new.txt").read_bytes() == b"first-second"
-            assert (ws_dir / "new.txt").stat().st_mode & 0o777 == 0o600
+        # 3. A stale cached size must not limit a read or cause whole-file I/O.
+        offset = 10 * 1024 * 1024
+        ops.open("/present.txt", fh)
+        with (ws_dir / "present.txt").open("r+b") as f:
+            f.seek(offset)
+            f.write(b"xyz")
+        assert ops.read("/present.txt", 3, offset, fh) == b"xyz"
+        ops.write("/present.txt", b"Z", offset + 1, fh)
+        assert ops.getattr("/present.txt", fh)["st_size"] == offset + 3
+        # One write spanning multiple stdin frames, including arbitrary bytes.
+        payload = bytes(range(256)) * 257
+        assert ops.write("/present.txt", payload, offset, fh) == len(payload)
+        assert ops.read("/present.txt", len(payload), offset, fh) == payload
+        ops.truncate("/present.txt", 3, fh)
+        ops.release("/present.txt", fh)
+        assert (ws_dir / "present.txt").read_bytes() == b"abc"
 
-            # 3. A stale cached size must not limit a read or cause whole-file I/O.
-            offset = 10 * 1024 * 1024
-            ops.open("/present.txt", fh)
-            with (ws_dir / "present.txt").open("r+b") as f:
-                f.seek(offset)
-                f.write(b"xyz")
-            assert ops.read("/present.txt", 3, offset, fh) == b"xyz"
-            ops.write("/present.txt", b"Z", offset + 1, fh)
-            assert ops.getattr("/present.txt", fh)["st_size"] == offset + 3
-            # One write spanning multiple stdin frames, including arbitrary bytes.
-            payload = bytes(range(256)) * 257
-            assert ops.write("/present.txt", payload, offset, fh) == len(payload)
-            assert ops.read("/present.txt", len(payload), offset, fh) == payload
-            ops.truncate("/present.txt", 3, fh)
-            ops.release("/present.txt", fh)
-            assert (ws_dir / "present.txt").read_bytes() == b"abc"
-
-        await asyncio.to_thread(check_ops)
-    finally:
-        await fs.close_reader()
-        await bridge.aclose()
+    await asyncio.to_thread(check_ops)

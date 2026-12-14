@@ -86,7 +86,12 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
             worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
         name = f"harbor-{uuid.uuid4().hex}"
         connection.register(name, worker, {})
-        command = await prepare_remote_bridge(harness, endpoint, secret, name)
+        command = prepare_remote_bridge(
+            endpoint,
+            secret,
+            name,
+            python=sys.executable if harness.type == "subprocess" else "python3",
+        )
         # Only this trusted relay command is launched in the harness. The task receives
         # its workspace environment and never sees the evaluator or MCP credential.
         frontend = type(self)(

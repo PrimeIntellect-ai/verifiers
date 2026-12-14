@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.10,<3.15"
-# dependencies = []
-# ///
 """PreToolUse hook for Antigravity CLI tool interception."""
 
 import json

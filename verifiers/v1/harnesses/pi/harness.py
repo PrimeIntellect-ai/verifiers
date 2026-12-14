@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import (
     DialectName,
     HarnessConfig,
@@ -15,10 +14,8 @@ from verifiers.v1.configs.harness import (
 )
 from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
 KEY_VAR = "PI_INTERCEPT_KEY"
@@ -27,7 +24,6 @@ PI_DIR = "/var/tmp/vf-pi"
 STATE_ROOT = "/tmp/vf-pi-runs"
 PACKAGES_DIR = f"{PI_DIR}/mcp"
 PI_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi"
-ACP_VERSION = "0.0.34"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi-acp"
 ACP_COMMAND = ["node", ACP_BIN]
 
@@ -36,7 +32,7 @@ GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 
 class PiHarnessConfig(HarnessConfig):
     version: PinnedVersion = "1.5.2"
-    """Pi release to install, pinned for reproducibility."""
+    """Pi release used by the harness image."""
     dialect: Literal[
         "chat_completions",
         "responses",
@@ -47,14 +43,8 @@ class PiHarnessConfig(HarnessConfig):
     """Override Pi's chat-completions role detection for custom model endpoints."""
 
 
-class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
+class PiHarness(MountedACPHarness[PiHarnessConfig]):
     HARNESS_TARGET = "pi"
-    IMAGE_LABEL = "Pi"
-    EXECUTABLES = (PI_BIN, ACP_BIN)
-    VERSION_FILE = f"{PACKAGES_DIR}/.versions"
-    ADAPTER_VERSION = ACP_VERSION
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
     # Anthropic messages, not over Responses. Recheck on version bumps:
@@ -65,27 +55,19 @@ class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
             return drop_blank_text(message)
         return message
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(data)
-        agent_dir = f"{STATE_ROOT}/{trace.id}"
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        agent_dir = f"{STATE_ROOT}/{env.trace.id}"
         skills_dir = f"{agent_dir}/skills"
         # Pi puts skill file paths in its system prompt for the model to `read` in B.
         await self.install_skills(env, skills_dir, mirror=True)
-        reasoning = ctx.sampling.reasoning_effort not in (
+        reasoning = env.ctx.sampling.reasoning_effort not in (
             None,
             "none",
-        ) or ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
-        provider, separator, model = ctx.model.partition("/")
+        ) or env.ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
+        provider, separator, model = env.ctx.model.partition("/")
         if not separator:
-            provider, model = "openai", ctx.model
+            provider, model = "openai", env.ctx.model
         api = {
             "chat_completions": "openai-completions",
             "responses": "openai-responses",
@@ -93,9 +75,9 @@ class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
             "gemini_generate_content": "google-generative-ai",
         }[self.config.dialect]
         base_url = (
-            endpoint.removesuffix("/v1")
+            env.base_url
             if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
-            else endpoint
+            else env.endpoint
         )
         model_config = {
             "id": model,
@@ -116,7 +98,7 @@ class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
             }
         elif (
             self.config.dialect == "anthropic_messages"
-            and "claude" not in ctx.model.lower()
+            and "claude" not in env.ctx.model.lower()
         ):
             model_config["compat"] = {"allowEmptySignature": True}
         models = {
@@ -132,22 +114,12 @@ class PiHarness(PrebakedACPHarness[PiHarnessConfig]):
         await env.harness.write(f"{agent_dir}/models.json", json.dumps(models).encode())
 
         if env.mcp:
-            mcp_headers = self.config.resolve_mcp_headers(env.mcp)
-            mcp = {
-                "mcpServers": {
-                    name: {
-                        "url": ep.url,
-                        "headers": mcp_headers.get(name, {}),
-                        "exposure": "direct",
-                    }
-                    for name, ep in env.mcp.items()
-                }
-            }
+            mcp = {"mcpServers": self.config.mcp_servers(env.mcp, exposure="direct")}
             await env.harness.write(f"{agent_dir}/mcp.json", json.dumps(mcp).encode())
 
         process_env = {
             **self.config.resolved_env,
-            KEY_VAR: secret,
+            KEY_VAR: env.secret,
             "PI_CODING_AGENT_DIR": agent_dir,
             "PI_OFFLINE": "1",
             "PI_TELEMETRY": "0",

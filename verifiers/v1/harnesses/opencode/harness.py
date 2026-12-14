@@ -5,15 +5,12 @@ import json
 from pathlib import Path
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message, ToolCall
 
 OPENCODE_DIR = "/var/tmp/vf-opencode"
@@ -28,18 +25,14 @@ UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
 class OpenCodeHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2.3.2"
-    """OpenCode 2 release to install, pinned for reproducibility."""
+    """OpenCode 2 release used by the harness image."""
     dialect: DialectName = "chat_completions"
     disabled_tools: list[str] | None = None
     """OpenCode permission actions to deny, such as shell, read, or edit."""
 
 
-class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
+class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
     HARNESS_TARGET = "opencode"
-    IMAGE_LABEL = "OpenCode"
-    EXECUTABLES = (f"{OPENCODE_DIR}/{{version}}/node_modules/.bin/opencode",)
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     def can_gate_tool(self, call: ToolCall) -> bool:
         # OpenCode builds its Code Mode wrapper after registry transforms.
@@ -59,19 +52,11 @@ class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
             return drop_blank_text(message)
         return message
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        root = f"{STATE_ROOT}/{trace.id}"
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        root = f"{STATE_ROOT}/{env.trace.id}"
         config_dir = f"{root}/config/opencode"
         await self.install_skills(env, f"{config_dir}/skills")
-        system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(env.data)
 
         package = {
             "chat_completions": "openai-compatible",
@@ -81,9 +66,9 @@ class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
             "gemini_generate_content": "google",
         }[self.config.dialect]
         base_url = (
-            endpoint.removesuffix("/v1")
+            env.base_url
             if self.config.dialect in ("gemini_interactions", "gemini_generate_content")
-            else endpoint
+            else env.endpoint
         )
         permissions = [
             {"action": "*", "resource": "*", "effect": "allow"},
@@ -134,7 +119,7 @@ class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
                 "package": gate_dir,
                 "options": {
                     "url": env.gate_url,
-                    "secret": secret,
+                    "secret": env.secret,
                     "nativeTools": sorted(shell_tool_names("opencode")),
                     "readyFile": ready_file,
                 },
@@ -147,7 +132,7 @@ class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
                     "env": [KEY_VAR],
                     "package": f"@opencode/ai/providers/{package}",
                     "settings": {"baseURL": base_url},
-                    "models": {"model": {"modelID": ctx.model}},
+                    "models": {"model": {"modelID": env.ctx.model}},
                 }
             },
             "default_agent": "build",
@@ -166,7 +151,7 @@ class OpenCodeHarness(PrebakedACPHarness[OpenCodeHarnessConfig]):
             ],
             env={
                 **self.config.resolved_env,
-                KEY_VAR: secret,
+                KEY_VAR: env.secret,
                 "XDG_CONFIG_HOME": f"{root}/config",
                 "XDG_DATA_HOME": f"{root}/data",
                 "XDG_CACHE_HOME": f"{root}/cache",

@@ -1,13 +1,8 @@
-# /// script
-# requires-python = ">=3.10,<3.15"
-# dependencies = ["agent-client-protocol==1.1.0", "httpx"]
-# ///
 """Run harness segments through an ACP agent."""
 
 import asyncio
 import json
 import os
-import signal
 import sys
 import traceback
 from contextlib import AsyncExitStack, suppress
@@ -35,8 +30,7 @@ from acp.schema import (
     SystemPrompt,
     TextContentBlock,
 )
-
-MAX_PACKET_BYTES = 128 * 1024 * 1024
+from aiohttp import web
 
 
 @dataclass(frozen=True)
@@ -409,63 +403,29 @@ class ACPSession:
         return response_metadata
 
 
-async def read_packet(stream: asyncio.StreamReader) -> dict | None:
-    try:
-        header = await stream.readexactly(8)
-    except asyncio.IncompleteReadError as error:
-        if not error.partial:
-            return None
-        raise EOFError("ACP session packet ended early") from error
-    size = int.from_bytes(header, "big")
-    if size > MAX_PACKET_BYTES:
-        raise ValueError(f"ACP session packet is too large: {size} bytes")
-    try:
-        return json.loads((await stream.readexactly(size)).decode())
-    except asyncio.IncompleteReadError as error:
-        raise EOFError("ACP session packet ended early") from error
+def serve(socket: str) -> None:
+    """One detached session per harness, including during memory snapshots."""
+    session = ACPSession()
 
-
-def write_packet(stream: Any, value: dict) -> None:
-    data = json.dumps(value, ensure_ascii=False).encode()
-    if len(data) > MAX_PACKET_BYTES:
-        raise ValueError(f"ACP session packet is too large: {len(data)} bytes")
-    stream.write(len(data).to_bytes(8, "big"))
-    stream.write(data)
-    stream.flush()
-
-
-class Server:
-    """Serves the host's session requests, over whichever transport carries them."""
-
-    def __init__(self) -> None:
-        self.session = ACPSession()
-        self.tasks: set[asyncio.Task] = set()
-        self.prompt_lock = asyncio.Lock()
-
-    async def handle(self, request: dict) -> dict:
-        session = self.session
-        operation = request.get("operation")
+    async def handle(request: web.Request) -> web.Response:
+        operation = request.match_info["operation"]
+        body = await request.json()
         try:
             if operation == "prompt":
-                async with self.prompt_lock:
-                    result = asdict(await session.run(request["config"]))
+                result = asdict(await session.run(body["config"]))
             elif operation == "check_paths":
-                # In a Docker volume a native open of a FIFO can block
-                # indefinitely. Stat in the harness's own mount namespace.
+                # Check in the Docker harness's mount namespace before a native
+                # open of a named pipe can block the agent.
                 result = await asyncio.to_thread(
-                    lambda: not any(Path(p).is_fifo() for p in request["paths"])
+                    lambda: not any(Path(p).is_fifo() for p in body["paths"])
                 )
             elif operation == "steer":
-                result = await session.steer(
-                    request["message"], request.get("message_id")
-                )
+                result = await session.steer(body["message"], body.get("message_id"))
             elif operation == "shutdown":
-                if self.tasks:
-                    await asyncio.gather(*self.tasks, return_exceptions=True)
                 result = {"response_metadata": await session.close()}
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
-            response = {"ok": True, "result": result}
+            return web.json_response({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001 - serialize protocol failures
             traceback.print_exc()
             response = {
@@ -478,128 +438,17 @@ class Server:
                 response["error_data"] = error.data
             if operation == "prompt":
                 response["result"] = asdict(session.client.turn_result())
-        response["id"] = request.get("id")
-        return response
+            return web.json_response(response)
 
-    def spawn(self, request: dict, reply) -> asyncio.Task:
-        """Handle `request` in a task of its own and hand its response to `reply`."""
+    async def cleanup(app: web.Application) -> None:
+        await session.close()
 
-        async def run() -> None:
-            reply(await self.handle(request))
-
-        task = asyncio.create_task(run())
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        return task
-
-    async def close(self) -> None:
-        for task in self.tasks:
-            task.cancel()
-        if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
-        await self.session.close()
-
-
-async def serve_stream() -> None:
-    server = Server()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    await asyncio.get_running_loop().connect_read_pipe(
-        lambda: protocol, sys.stdin.buffer
-    )
-
-    def reply(response: dict) -> None:
-        write_packet(sys.stdout.buffer, response)
-
-    try:
-        while request := await read_packet(reader):
-            if request.get("operation") == "shutdown":
-                reply(await server.handle(request))
-                break
-            server.spawn(request, reply)
-    finally:
-        await server.close()
-
-
-async def serve_socket(path: str) -> None:
-    """Serve session requests on a Unix socket, one per connection, until a shutdown
-    request: the host's memory snapshots stop the box, which no connection from the
-    host survives, so each request comes from a job of the box (`call`) instead."""
-    server = Server()
-    stopped = asyncio.Event()
-
-    async def connected(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        try:
-            request = await read_packet(reader)
-            if request is None:
-                return
-            response = await server.handle(request)
-            data = json.dumps(response, ensure_ascii=False).encode()
-            writer.write(len(data).to_bytes(8, "big") + data)
-            await writer.drain()
-            if request.get("operation") == "shutdown":
-                stopped.set()
-        finally:
-            writer.close()
-
-    with suppress(FileNotFoundError):
-        os.unlink(path)
-    listener = await asyncio.start_unix_server(connected, path, limit=MAX_PACKET_BYTES)
-    # A few bytes, once, before any request is served.
-    with open(f"{path}.pid", "w") as file:  # noqa: ASYNC230
-        file.write(f"{os.getpid()}\n")
-    try:
-        async with listener:
-            await stopped.wait()
-    finally:
-        await server.close()
-
-
-def call(path: str, request_path: str, reply_path: str) -> None:
-    """Send the request in `request_path` to the server on the socket at `path` and
-    write its response to `reply_path`."""
-    import socket
-
-    with open(request_path, "rb") as file:
-        data = file.read()
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(path)
-        connection.sendall(len(data).to_bytes(8, "big") + data)
-        stream = connection.makefile("rb")
-        header = stream.read(8)
-        if len(header) != 8:
-            raise EOFError(
-                "ACP runner closed the connection before its response header"
-            )
-        size = int.from_bytes(header, "big")
-        response = stream.read(size)
-    if len(response) != size:
-        raise EOFError("ACP runner closed the connection before its response")
-    staged = f"{reply_path}.tmp"
-    with open(staged, "wb") as file:
-        file.write(response)
-    os.replace(staged, reply_path)
-
-
-async def main(socket_path: str | None) -> None:
-    task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
-    if task is not None:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with suppress(NotImplementedError):
-                loop.add_signal_handler(sig, task.cancel)
-    with suppress(asyncio.CancelledError):
-        if socket_path is None:
-            await serve_stream()
-        else:
-            await serve_socket(socket_path)
+    app = web.Application(client_max_size=128 * 1024 * 1024)
+    app.router.add_post("/{operation}", handle)
+    app.on_cleanup.append(cleanup)
+    Path(f"{socket}.pid").write_text(f"{os.getpid()}\n")
+    web.run_app(app, path=socket, print=None, access_log=None, shutdown_timeout=1)
 
 
 if __name__ == "__main__":
-    arguments = sys.argv[1:]
-    if arguments[:1] == ["--call"]:
-        call(*arguments[1:4])
-    else:
-        asyncio.run(main(arguments[1] if arguments[:1] == ["--socket"] else None))
+    serve(sys.argv[1])

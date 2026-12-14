@@ -8,14 +8,12 @@ import asyncio
 from pydantic import PositiveInt
 
 import verifiers.v1 as vf
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
     launch_chat_program,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes import ProgramResult
 
 __all__ = ["ParallelHarness", "ParallelTaskset"]
 
@@ -29,19 +27,8 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     EXECUTES_CODE = False
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
-
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: vf.Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: vf.TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
+        system_prompt, prompt = self.resolve_prompt(env.data)
 
         def copy_prompt(i: int) -> str:
             return prompt if self.config.same_prompt else f"{prompt} ({i})"
@@ -50,11 +37,7 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
             *(
                 launch_chat_program(
                     self.config,
-                    ctx,
-                    trace,
                     env,
-                    endpoint,
-                    secret,
                     system_prompt,
                     copy_prompt(i),
                 )

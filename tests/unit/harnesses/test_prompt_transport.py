@@ -10,63 +10,15 @@ import pytest
 import verifiers.v1 as vf
 from verifiers.v1.acp import ACPHarness, ACPHarnessSession
 from verifiers.v1.clients import EvalClientConfig, ModelContext
-from verifiers.v1.harnesses import (
-    AntigravityHarness,
-    AntigravityHarnessConfig,
-    BashHarness,
-    BashHarnessConfig,
-    BrowserUseHarness,
-    BrowserUseHarnessConfig,
-    ClaudeCodeHarness,
-    ClaudeCodeHarnessConfig,
-    CodexHarness,
-    CodexHarnessConfig,
-    DeepSeekHarness,
-    DeepSeekHarnessConfig,
-    HermesAgentHarness,
-    HermesAgentHarnessConfig,
-    KimiCodeHarness,
-    KimiCodeHarnessConfig,
-    MiniSWEAgentHarness,
-    MiniSWEAgentHarnessConfig,
-    NullHarness,
-    NullHarnessConfig,
-    OpenClawHarness,
-    OpenClawHarnessConfig,
-    OpenCodeHarness,
-    OpenCodeHarnessConfig,
-    PiHarness,
-    PiHarnessConfig,
-    PrimeAgentHarness,
-    PrimeAgentHarnessConfig,
-    RLMHarness,
-    RLMHarnessConfig,
-    StirrupHarness,
-    StirrupHarnessConfig,
-)
 from verifiers.v1.runtimes import ProgramResult
+from verifiers.v1.utils.loaders import (
+    builtin_harness_ids,
+    harness_config_type,
+    load_harness,
+)
 
 TASK = "VF_SENTINEL_TASK_7f3a"
 SYSTEM = "VF_SENTINEL_SYS_7f3a"
-
-HARNESSES = {
-    "antigravity": (AntigravityHarness, AntigravityHarnessConfig),
-    "null": (NullHarness, NullHarnessConfig),
-    "bash": (BashHarness, BashHarnessConfig),
-    "browser_use": (BrowserUseHarness, BrowserUseHarnessConfig),
-    "mini_swe_agent": (MiniSWEAgentHarness, MiniSWEAgentHarnessConfig),
-    "stirrup": (StirrupHarness, StirrupHarnessConfig),
-    "pi": (PiHarness, PiHarnessConfig),
-    "prime_agent": (PrimeAgentHarness, PrimeAgentHarnessConfig),
-    "claude_code": (ClaudeCodeHarness, ClaudeCodeHarnessConfig),
-    "codex": (CodexHarness, CodexHarnessConfig),
-    "deepseek": (DeepSeekHarness, DeepSeekHarnessConfig),
-    "hermes_agent": (HermesAgentHarness, HermesAgentHarnessConfig),
-    "kimi_code": (KimiCodeHarness, KimiCodeHarnessConfig),
-    "openclaw": (OpenClawHarness, OpenClawHarnessConfig),
-    "opencode": (OpenCodeHarness, OpenCodeHarnessConfig),
-    "rlm": (RLMHarness, RLMHarnessConfig),
-}
 
 
 class RecordingRuntime:
@@ -74,7 +26,9 @@ class RecordingRuntime:
 
     def __init__(self) -> None:
         self.config = SimpleNamespace(type="docker", workdir="/app")
-        self.info = SimpleNamespace(type="docker", workdir="/app", id="rec-1")
+        self.info = SimpleNamespace(type="docker", workdir="/app", id=str(id(self)))
+        self.backend = self
+        self.type = "docker"
         self.env: dict[str, str] = {}
         self.user = None
         self.argvs: list[list[str]] = []
@@ -84,12 +38,6 @@ class RecordingRuntime:
 
     def host_url(self, url: str) -> str:
         return url
-
-    async def resolve_python(self) -> str:
-        return "python3"
-
-    async def prepare_uv_script(self, script, env=None, *, activate=True):
-        return ["python", "/scripts/program.py"]
 
     async def run(self, argv, env, *, program=None):
         self.argvs.append(list(argv))
@@ -106,44 +54,39 @@ class RecordingRuntime:
 
 
 def make_exec_env(
-    runtime: RecordingRuntime | None = None,
+    runtime: RecordingRuntime,
     *,
-    gate_url: str = "http://127.0.0.1:1/tool",
+    model: str = "openai/test-model",
+    data: vf.TaskData | None = None,
+    workspace: RecordingRuntime | None = None,
 ) -> vf.ExecutionEnv:
-    harness = runtime or RecordingRuntime()
-    workspace = RecordingRuntime()
-    bridge = SimpleNamespace(
-        runtime=workspace,
-        commands={},
-        register=lambda *args, **kwargs: None,
-    )
+    data = data or vf.TaskData(idx=0, prompt="task")
     return vf.ExecutionEnv(
-        harness=harness,  # type: ignore[arg-type]
-        workspace=workspace,  # type: ignore[arg-type]
-        bridge=bridge,  # type: ignore[arg-type]
-        gate_url=gate_url,
+        harness=runtime,  # type: ignore[arg-type]
+        bridge=vf.ExecutionConnection(workspace or RecordingRuntime()),  # type: ignore[arg-type]
+        base_url="http://127.0.0.1:9999",
+        secret="secret",
+        ctx=ModelContext(model=model, client=EvalClientConfig()),
+        trace=vf.Trace(
+            agent=vf.AgentInfo(config=vf.AgentConfig()),
+            task=vf.TraceTask(type="Task", data=data),
+        ),
+        data=data,
     )
 
 
-@pytest.mark.parametrize("name", HARNESSES)
+def test_launch_refuses_the_workspace_as_the_harness():
+    runtime = RecordingRuntime()
+    with pytest.raises(ValueError, match="requires its own runtime"):
+        make_exec_env(runtime, workspace=runtime)
+
+
+@pytest.mark.parametrize("name", builtin_harness_ids())
 async def test_prompt_text_stays_off_argv(name):
-    harness_cls, config_cls = HARNESSES[name]
-    harness = harness_cls(config_cls())
+    harness = load_harness(harness_config_type(name)(id=name))
     runtime = RecordingRuntime()
     data = vf.TaskData(idx=0, prompt=TASK, system_prompt=SYSTEM)
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
-    session = await harness.session(
-        ctx,
-        trace,
-        make_exec_env(runtime),
-        "http://127.0.0.1:1/v1",
-        "secret",
-        data,
-    )
+    session = await harness.session(make_exec_env(runtime, data=data))
     protocol = ""
     if isinstance(harness, ACPHarness):
         assert isinstance(session, ACPHarnessSession)

@@ -1,11 +1,8 @@
+import fnmatch
 from typing import Literal
 
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harnesses.utils.launch import (
-    ChatHarness,
-    CompactionConfig,
-    compaction_args,
-)
+from verifiers.v1.harnesses.utils.launch import ChatHarness, CompactionConfig
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -34,18 +31,25 @@ class BashHarnessConfig(HarnessConfig):
 class BashHarness(ChatHarness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
 
+    @property
+    def needs_workspace_fs(self) -> bool:
+        return self.config.edit and not any(
+            fnmatch.fnmatchcase("edit", pattern)
+            for pattern in self.config.disabled_tools or ()
+        )
+
     async def remote_tools(
         self, runtime: Runtime, data: TaskData
     ) -> WorkspaceShellTools:
-        tools = WorkspaceShellTools(
+        return WorkspaceShellTools(
             runtime, "bash", tuple(self.config.disabled_tools or ())
         )
-        if self.config.edit:
-            tools.native_tools |= {"edit"}
-        return tools
 
-    def _chat_options(self) -> tuple[str | None, list[str]]:
-        args = ["--bash", *compaction_args(self.config.compaction)]
-        if self.config.edit:
-            return f"{BASH_SYSTEM_PROMPT} {EDIT_SYSTEM_PROMPT}", [*args, "--edit"]
-        return BASH_SYSTEM_PROMPT, args
+    def _chat_options(self):
+        if self.needs_workspace_fs:
+            return (
+                f"{BASH_SYSTEM_PROMPT} {EDIT_SYSTEM_PROMPT}",
+                ["bash", "edit"],
+                self.config.compaction,
+            )
+        return BASH_SYSTEM_PROMPT, ["bash"], self.config.compaction

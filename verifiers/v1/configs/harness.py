@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field, FiniteFloat
 from pydantic_config import BaseConfig
@@ -75,6 +75,16 @@ class HarnessConfig(BaseConfig):
                         del headers[key]
                 headers["Authorization"] = f"Bearer {endpoint.secret}"
         return resolved
+
+    def mcp_servers(
+        self, servers: Mapping[str, MCPEndpoint], **options: Any
+    ) -> dict[str, dict[str, Any]]:
+        """HTTP server entries with per-rollout credentials and client options."""
+        headers = self.resolve_mcp_headers(servers)
+        return {
+            name: {**options, "url": ep.url, "headers": headers.get(name, {})}
+            for name, ep in servers.items()
+        }
 
     tool_timeout: FiniteFloat = Field(600.0, gt=0)
     """Seconds a single MCP tool call may take; raise it for tools that boot a VM."""

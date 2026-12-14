@@ -100,8 +100,6 @@ class BrowserUseHarnessConfig(HarnessConfig):
 
 
 class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
-    HARNESS_TARGET = "browser-use"
-
     def _source(self) -> str:
         return PROGRAM_SOURCE.replace("{version}", self.config.version)
 
@@ -149,5 +147,5 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
             args.append(f"--cdp-url={cdp_url}")
         return args
 
-    def _chat_options(self) -> tuple[str | None, list[str]]:
-        return BROWSER_SYSTEM_PROMPT, ["--browser"]
+    def _chat_options(self):
+        return BROWSER_SYSTEM_PROMPT, ["browser"], None

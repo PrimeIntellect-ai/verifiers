@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import platform
 import shutil
 import signal
 import stat
-import sys
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -22,6 +20,7 @@ from verifiers.v1.runtimes.base import (
     ProgramResult,
     RuntimeBackend,
     RuntimeProcess,
+    ScriptCache,
 )
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.paths import CACHE_DIR
@@ -83,10 +82,7 @@ class SubprocessProcess(RuntimeProcess):
 
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.
-_UV_INTERPRETERS: dict[str, str] = {}
-_UV_LOCKS: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = {}
-_UV_READY: set[str] = set()
-_UV_BOOTSTRAP_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+_SCRIPTS = ScriptCache()
 
 
 class SubprocessBackend(RuntimeBackend):
@@ -97,12 +93,7 @@ class SubprocessBackend(RuntimeBackend):
 
     def __init__(self, config: SubprocessConfig, name: str | None = None) -> None:
         super().__init__(name)
-        self.cache.uv_interpreters = _UV_INTERPRETERS
-        self.cache.uv_locks = _UV_LOCKS
-        self.cache.uv_ready = _UV_READY
-        self.cache.uv_bootstrap_locks = _UV_BOOTSTRAP_LOCKS
-        self.cache.system_python = sys.executable
-        self.cache.arch = platform.machine()
+        self.cache.scripts = _SCRIPTS
         self.config = config
         self.info = SubprocessRuntimeInfo(**config.model_dump())
         self.workdir: Path | None = None

@@ -61,7 +61,7 @@ from verifiers.v1.interception.server import (
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Message, Response
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -1098,10 +1098,10 @@ async def _build_daemon_session(
     trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
 
     workspace_fs = None
-    if harness.needs_workspace_fs:
+    if fs_python := ws_info["fs_python"]:
         from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
 
-        workspace_fs = WorkspaceFSClient(ws_runtime, ws_info["workdir"], bridge=bridge)
+        workspace_fs = WorkspaceFSClient(bridge, ws_info["workdir"], python=fs_python)
     session = RolloutSession(
         route=model_route,
         trace=trace,
@@ -1146,9 +1146,9 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
                 url=f"{server.base_url}/workspace-fs",
                 secret=server.box_secret,
             )
-            # Let the bridge start the workspace worker during mount and CLI startup.
-            workspace_fs.start_worker()
-            await server.fuse_mount.mount()
+            await run_concurrently(
+                workspace_fs.start_worker(), server.fuse_mount.mount()
+            )
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError):

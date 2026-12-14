@@ -8,24 +8,19 @@ from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPTurn
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import install_archive_binaries
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.deployment import ExecutionConnection
-from verifiers.v1.task import TaskData
+from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import ToolCall
 
 CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
 PACKAGES_DIR = f"{CODEX_DIR}/acp"
 ACP_VERSION = "2.7.0"
-CODEX_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex-acp"
 EXECUTOR_DIR = "/var/tmp/agent-tools/codex-executor-{version}"
 NATIVE_EXECUTOR_BIN = f"{EXECUTOR_DIR}/bin/codex"
@@ -52,7 +47,7 @@ class CodexHarnessConfig(HarnessConfig):
     # https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/model-provider-info/src/lib.rs#L119
     dialect: Literal["responses"] = "responses"
     version: PinnedVersion = "0.170.0"
-    """Codex release to install, pinned for reproducibility."""
+    """Codex release used by the harness image."""
     code_mode: bool = False
     """Enable Code Mode when the model's metadata does not select its tool mode."""
     multi_agent: bool = False
@@ -64,12 +59,11 @@ class CodexHarnessConfig(HarnessConfig):
     carries it."""
 
 
-class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
+class CodexHarness(ACPHarness[CodexHarnessConfig]):
     HARNESS_TARGET = "codex"
-    IMAGE_LABEL = "Codex"
-    READY_DIR = CODEX_DIR
-    EXECUTABLES = (CODEX_BIN, ACP_BIN)
-    ADAPTER_VERSION = ACP_VERSION
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
+    SUPPORTS_TOOL_INTERCEPTION = True
     SUPPORTS_SKILLS = True
 
     def can_gate_tool(self, call: ToolCall) -> bool:
@@ -95,14 +89,10 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
-    async def setup_execution(
-        self, runtime: Runtime, connection: ExecutionConnection
-    ) -> None:
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Install the static musl Codex binary in the worker sandbox without Node or npm."""
         target_root = connection.runtime.with_user(None)
-        arch = target_root.backend.cache.arch
-        if not arch:
-            arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
+        arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
         b_vendor = _LINUX_VENDOR.get(arch)
         if b_vendor is None:
             raise HarnessError(
@@ -111,13 +101,12 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
         tarball_suffix, triple = b_vendor
         directory = EXECUTOR_DIR.format(version=self.config.version)
         native_bin = NATIVE_EXECUTOR_BIN.format(version=self.config.version)
-        await install_archive_binaries(
+        await install_worker(
             target_root,
             directory=directory,
             url=f"https://registry.npmjs.org/@openai/codex/-/codex-{self.config.version}-{tarball_suffix}.tgz",
             prefix=f"package/vendor/{triple}/",
             files=_EXECUTOR_FILES,
-            label="Codex executor",
         )
         connection.register(
             "codex",
@@ -128,23 +117,9 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             },
         )
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(data)
-        process_env = await self.build_env(
-            ctx,
-            trace,
-            env,
-            endpoint,
-            secret,
-        )
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        process_env = await self.build_env(env)
         return ACPConfig(
             env=process_env,
             command=[
@@ -157,7 +132,7 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             mcp={},
             system_prompt=system_prompt,
             # An untitled session starts a separate model turn to generate a UI title.
-            session_title=f"Verifiers rollout {trace.id}",
+            session_title=f"Verifiers rollout {env.trace.id}",
             client_capabilities={
                 "_meta": {
                     "jetbrains": {
@@ -174,20 +149,12 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
     def trace_home(trace: Trace) -> str:
         return f"/tmp/vf-codex-home-{trace.id}"
 
-    async def build_env(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-    ) -> dict[str, str]:
-        home = self.trace_home(trace)
+    async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
+        home = self.trace_home(env.trace)
         await self.install_skills(env, f"{home}/skills", mirror=True)
-        command = await prepare_remote_bridge(
-            env.harness,
-            f"{endpoint.removesuffix('/v1')}/execution",
-            secret,
+        command = prepare_remote_bridge(
+            env.execution_url,
+            env.secret,
             "codex",
             protocol="codex",
         )
@@ -214,7 +181,7 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             "model_providers": {
                 "custom-gateway": {
                     "name": "Verifiers",
-                    "base_url": endpoint,
+                    "base_url": env.endpoint,
                     "wire_api": "responses",
                     "env_key": "CODEX_INTERCEPT_KEY",
                     "http_headers": {"X-Client-Feature-ID": "codex"},
@@ -250,7 +217,7 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             env.harness.write(
                 f"{home}/tool-gate.mjs",
                 GATE_HOOK.replace("__URL__", json.dumps(env.gate_url))
-                .replace("__SECRET__", json.dumps(secret))
+                .replace("__SECRET__", json.dumps(env.secret))
                 .encode(),
             )
         )
@@ -266,7 +233,7 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             **{tool: False for tool in disabled - {"web_search"}},
         }
         config: dict[str, object] = {
-            "model": ctx.model,
+            "model": env.ctx.model,
             "features": features,
             **({"web_search": "disabled"} if "web_search" in disabled else {}),
         }
@@ -276,7 +243,7 @@ class CodexHarness(PrebakedACPHarness[CodexHarnessConfig]):
             "CODEX_ACP_PROMPT_SUGGESTIONS": "false",
             "CODEX_CONFIG": json.dumps(config),
             "CODEX_HOME": home,
-            "CODEX_INTERCEPT_KEY": secret,
+            "CODEX_INTERCEPT_KEY": env.secret,
             "INITIAL_AGENT_MODE": "agent-full-access",
             "NO_BROWSER": "1",
         }

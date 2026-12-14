@@ -568,10 +568,9 @@ class Rollout:
                     await self.deployment.start()
                     self._deployment_started = True
                     runtime = self.runtime = self.deployment.workspace
-                    if not self.resumes_scoring:
-                        self._harness_runtime = self.deployment.harness_runtime
+                    if self.deployment.harness_backend is not None:
                         self.trace.agent.harness_runtime = (
-                            self._harness_runtime.info.model_copy()
+                            self.deployment.harness_backend.info.model_copy()
                         )
                 finally:
                     # Providers may assign an ID before startup fails; retain it for diagnostics.
@@ -626,10 +625,12 @@ class Rollout:
                         "Set up task in %s", format_time(time.perf_counter() - started)
                     )
                 started = time.perf_counter()
-                assert self._harness_runtime is not None
                 async with boundary(HarnessError, "harness setup"):
                     workspace = await resolve_agent_runtime(
                         runtime, self.task.data.agent_user, self.task.data.agent_home
+                    )
+                    self._harness_runtime = await self.deployment.bind_harness(
+                        workspace
                     )
                     await self._setup_harness(workspace, restore=restored)
                 bridge = self._session.execution_bridge
@@ -916,9 +917,12 @@ class Rollout:
                     async with boundary(HarnessError, "opening harness session"):
                         exec_env = ExecutionEnv(
                             harness=self._harness_runtime,
-                            workspace=workspace,
                             bridge=bridge,
-                            gate_url=f"{harness_base}/tool",
+                            ctx=self.route.ctx,
+                            trace=self.trace,
+                            data=harness_data,
+                            base_url=harness_base,
+                            secret=self._secret,
                             mcp=self._urls,
                         )
                         launch = (
@@ -926,16 +930,8 @@ class Rollout:
                             if restored
                             else self.harness.session
                         )
-                        self._harness_session = await launch(
-                            self.route.ctx,
-                            self.trace,
-                            exec_env,
-                            self._endpoint,
-                            self._secret,
-                            harness_data,
-                        )
+                        self._harness_session = await launch(exec_env)
                         self._stack.push_async_callback(self._harness_session.close)
-                        self._harness_session.memory = self._memory
                         if (
                             self._session.workspace_root
                             and self._harness_runtime.type == "docker"
@@ -1084,20 +1080,11 @@ class Rollout:
         self, workspace: Runtime, *, restore: bool = False
     ) -> None:
         """Bind workspace workers and select where their requests are served."""
-        from verifiers.v1.runtimes import DockerBackend, PrimeBackend
+        from verifiers.v1.runtimes import PrimeBackend
 
         assert self.deployment is not None
         assert self._harness_runtime is not None
-        if self.harness.needs_workspace_fs and isinstance(
-            workspace.backend, (DockerBackend, PrimeBackend)
-        ):
-            workdir = workspace.info.workdir or "/app"
-            if workdir == "/":
-                raise SandboxError(
-                    f"Harness {self.harness.config.id!r} requires a non-root workspace "
-                    "workdir (got '/') to mount the workspace filesystem"
-                )
-            self._session.workspace_root = workdir
+        self._session.workspace_root = self.deployment.workspace_root
         bridge = self._session.execution_bridge = ExecutionConnection(workspace)
         self._components = [("execution", bridge)]
         if isinstance(backend := workspace.backend, PrimeBackend):
@@ -1116,10 +1103,7 @@ class Rollout:
                 self._session.remote_tool_handler = handler
                 self._components.append(("remote_tools", handler))
         if not restore:
-            await run_concurrently(
-                self.harness.setup(self._harness_runtime),
-                self.harness.setup_execution(self._harness_runtime, bridge),
-            )
+            await self.harness.setup_worker(bridge)
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         if self._closed or not self.ok:

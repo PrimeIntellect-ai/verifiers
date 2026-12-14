@@ -5,15 +5,12 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import strip_text
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
 PROGRAM_SOURCE = (
@@ -35,13 +32,8 @@ class HermesAgentHarnessConfig(HarnessConfig):
     chat completions on others."""
 
 
-class HermesAgentHarness(PrebakedACPHarness[HermesAgentHarnessConfig]):
+class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
     HARNESS_TARGET = "hermes-agent"
-    IMAGE_LABEL = "Hermes Agent"
-    READY_DIR = HERMES_DIR
-    EXECUTABLES = (f"{HERMES_DIR}/.venv/bin/python",)
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     # Hermes strips stored assistant text and pads missing reasoning with " " on
     # routes requiring reasoning replay. Recheck on version bumps:
@@ -50,40 +42,31 @@ class HermesAgentHarness(PrebakedACPHarness[HermesAgentHarnessConfig]):
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return strip_text(message)
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError("Hermes Agent ACP does not support disabling tools")
 
-        home = f"/tmp/vf-hermes/{trace.id}"
+        home = f"/tmp/vf-hermes/{env.trace.id}"
         # Keep interception routing separate from vendor names that Hermes may resolve
         # to built-in cloud providers instead of the configured endpoint.
         model = {
             "provider": "openai",
-            "default": ctx.model,
+            "default": env.ctx.model,
             **(
-                {"max_tokens": ctx.sampling.max_tokens}
-                if ctx.sampling.max_tokens is not None
+                {"max_tokens": env.ctx.sampling.max_tokens}
+                if env.ctx.sampling.max_tokens is not None
                 else {}
             ),
         }
         provider = {
-            "api": endpoint,
-            "api_key": secret,
+            "api": env.endpoint,
+            "api_key": env.secret,
             "discover_models": False,
         }
         if self.config.dialect != "auto":
             provider["transport"] = self.config.dialect
-        elif ctx.client.type == "eval":
+        elif env.ctx.client.type == "eval":
             provider["transport"] = "${HERMES_INTERCEPT_TRANSPORT}"
-        mcp_headers = self.config.resolve_mcp_headers(env.mcp)
         config = {
             "model": model,
             # The ACP client already approves tool requests. Avoid routing Hermes'
@@ -97,14 +80,9 @@ class HermesAgentHarness(PrebakedACPHarness[HermesAgentHarnessConfig]):
             "providers": {"openai": provider},
             # The gateway owns MCP connections and snapshots tools before the first turn.
             "mcp_discovery_timeout": self.config.tool_timeout,
-            "mcp_servers": {
-                name: {
-                    "url": ep.url,
-                    "headers": mcp_headers.get(name, {}),
-                    "timeout": self.config.tool_timeout,
-                }
-                for name, ep in env.mcp.items()
-            },
+            "mcp_servers": self.config.mcp_servers(
+                env.mcp, timeout=self.config.tool_timeout
+            ),
         }
         await env.harness.write(f"{home}/config.yaml", json.dumps(config).encode())
         if not self.config.use_bundled_skill:
@@ -114,12 +92,12 @@ class HermesAgentHarness(PrebakedACPHarness[HermesAgentHarnessConfig]):
         process_env = {
             **self.config.resolved_env,
             "HERMES_HOME": home,
-            "HERMES_INFERENCE_MODEL": ctx.model,
+            "HERMES_INFERENCE_MODEL": env.ctx.model,
             "VF_TOOL_GATE_URL": env.gate_url,
-            "VF_TOOL_GATE_SECRET": secret,
+            "VF_TOOL_GATE_SECRET": env.secret,
             "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("hermes_agent"))),
         }
-        system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(env.data)
         return ACPConfig(
             env=process_env,
             command=[

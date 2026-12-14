@@ -1,26 +1,23 @@
 """Prime Agent over its native ACP mode."""
 
 import hashlib
+import io
 import json
 import shlex
+import tarfile
 from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import (
-    download_and_extract_tar_gz,
-    install_python_worker_bundle,
-    require_prebaked,
-)
+from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
 from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.deployment import ExecutionConnection
-from verifiers.v1.task import TaskData
+from verifiers.v1.runtimes.worker_install import download
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
@@ -57,19 +54,12 @@ _KERNEL_EXTRA_PACKAGES = (
     "pillow",
 )
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
-_PRIME_AGENT_PRECOMPILE_MODULES = ("rlm", "dill", "tyro", "edit")
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
 KEY_VAR = "PRIME_AGENT_INTERCEPT_KEY"
 ENV_AGENT_DIR = "PRIME_AGENT_CODING_AGENT_DIR"
 
 _SPLIT_KERNEL_SHIM = r"""
-import os, sys, rlm, rlm.mcp as _mcp, rlm.repl as _repl
-
-_venv_bin = os.path.dirname(os.path.abspath(sys.executable))
-_path = os.environ.get("PATH", "")
-if _venv_bin not in _path.split(os.pathsep):
-    os.environ["PATH"] = f"{_path}{os.pathsep}{_venv_bin}" if _path else _venv_bin
-os.environ.setdefault("VIRTUAL_ENV", os.path.dirname(_venv_bin))
+import rlm, rlm.mcp as _mcp, rlm.repl as _repl
 
 _mcp.list_tools = lambda server: rlm.host_request("mcp.tools", {"server": server})
 _mcp.call_tool = lambda server, tool, arguments=None: rlm.host_request(
@@ -87,7 +77,7 @@ _repl.main()
 
 class PrimeAgentHarnessConfig(HarnessConfig):
     commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
-    """Prime Agent release commit to install."""
+    """Prime Agent release commit used by the harness image."""
 
     autonomous: bool = False
     """Enable Prime Agent's autonomous continuation loop."""
@@ -161,9 +151,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             statuses = lifecycle[LIFECYCLE_META_NAMESPACE] = []
         statuses.append(status)
 
-    async def setup_execution(
-        self, runtime: Runtime, connection: ExecutionConnection
-    ) -> None:
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Stage a host-built relocatable kernel bundle in the worker sandbox without uv or Python."""
         target_root = connection.runtime.with_user(None)
         directory = EXECUTOR_DIR.format(commit=self.config.commit)
@@ -173,12 +161,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
 
         def prepare_requirements(sources_dir: Path) -> list[str]:
             extract_dir = sources_dir / "prime-agent"
-            download_and_extract_tar_gz(
-                release_url,
-                extract_dir,
-                expected_sha256=_RELEASE_SOURCE_SHA256,
-                label="prime-agent worker",
-            )
+            release = download(release_url)
+            if hashlib.sha256(release).hexdigest() != _RELEASE_SOURCE_SHA256:
+                raise HarnessError("Prime Agent worker release checksum mismatch")
+            with tarfile.open(fileobj=io.BytesIO(release), mode="r:gz") as tar:
+                tar.extractall(extract_dir, filter="data")
             skills = [
                 str(pyproject.parent)
                 for pyproject in sorted(
@@ -194,55 +181,19 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         python = await install_python_worker_bundle(
             target_root,
             directory=directory,
-            cache_id=f"prime-agent:{self.config.commit}:{PRIME_AGENT_VERSION}",
             python_version=WORKER_PYTHON_VERSION,
-            prepare_requirements=prepare_requirements,
-            precompile=_PRIME_AGENT_PRECOMPILE_MODULES,
-            label="prime-agent",
+            requirements=prepare_requirements,
         )
-        connection.register(
-            "prime_agent",
-            [
-                python,
-                "-P",
-                "-s",
-                "-u",
-                "-c",
-                _SPLIT_KERNEL_SHIM,
-            ],
-            {"VIRTUAL_ENV": f"{directory}/venv"},
-        )
+        connection.register("prime_agent", [*python, "-c", _SPLIT_KERNEL_SHIM], {})
 
-    async def setup(self, runtime: Runtime) -> None:
-        ready = f"{PRIME_AGENT_DIR}/{self.config.commit}/.ready"
-        await require_prebaked(
-            runtime,
-            check=(
-                f"[ -f {shlex.quote(ready)} ] && "
-                f"[ -x {shlex.quote(self._bin())} ] && "
-                f"[ -x {shlex.quote(f'{self._kernel_venv()}/bin/python')} ]"
-            ),
-            label="Prime Agent",
-            version=self.config.commit,
-        )
-        await super().setup(runtime)
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError(
                 "prime-agent has no per-tool disable flag; its model-facing tool "
                 "surface is ipython"
             )
 
-        root = self._root(trace)
+        root = self._root(env.trace)
         agent_dir = f"{root}/agent"
         skills_dir = f"{agent_dir}/skills"
         created = await env.harness.run(
@@ -263,20 +214,20 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             )
         # Prime Agent puts skill file paths in its system prompt for the kernel to read.
         await self.install_skills(env, skills_dir, mirror=True)
-        reasoning = ctx.sampling.reasoning_effort not in (
+        reasoning = env.ctx.sampling.reasoning_effort not in (
             None,
             "none",
-        ) or ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
-        provider, separator, model = ctx.model.partition("/")
+        ) or env.ctx.model.rsplit("/", 1)[-1].startswith(OPENAI_REASONING_PREFIXES)
+        provider, separator, model = env.ctx.model.partition("/")
         if not separator:
-            provider, model = "openai", ctx.model
+            provider, model = "openai", env.ctx.model
         elif provider in ("internal", "dev"):
-            provider, model = "prime-inference", ctx.model
+            provider, model = "prime-inference", env.ctx.model
         models = {
             "providers": {
                 provider: {
                     # The native provider owns its API path, including any version prefix.
-                    "baseUrl": endpoint.removesuffix("/v1"),
+                    "baseUrl": env.base_url,
                     "apiKey": KEY_VAR,
                     **({"api": self.config.api} if self.config.api else {}),
                     "models": [
@@ -297,7 +248,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
             )
 
-        system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(env.data)
         args = [
             self._bin(),
             "--mode",
@@ -336,7 +287,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
 
         process_env = {
             **self.config.resolved_env,
-            KEY_VAR: secret,
+            KEY_VAR: env.secret,
             ENV_AGENT_DIR: f"{root}/agent",
             "TMPDIR": f"{root}/tmp",
             "PRIME_AGENT_TELEMETRY": "0",
@@ -347,25 +298,14 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         created = await env.harness.run(["mkdir", "-p", cwd], {})
         if created.exit_code:
             raise RuntimeError("could not prepare Prime Agent supervisor cwd")
-        mcp_configs = None
-        if env.mcp:
-            mcp_headers = self.config.resolve_mcp_headers(env.mcp)
-            mcp_configs = {
-                name: {
-                    "type": "http",
-                    "url": ep.url,
-                    "headers": mcp_headers.get(name, {}),
-                    "credentialSource": "acp",
-                }
-                for name, ep in env.mcp.items()
-            }
-        command = await prepare_remote_bridge(
-            env.harness,
-            f"{endpoint.removesuffix('/v1')}/execution",
-            secret,
+        command = prepare_remote_bridge(
+            env.execution_url,
+            env.secret,
             "prime_agent",
             protocol="prime",
-            mcp_configs=mcp_configs,
+            mcp_configs=self.config.mcp_servers(
+                env.mcp, type="http", credentialSource="acp"
+            ),
             python=f"{self._kernel_venv()}/bin/python",
         )
         # The pinned supervisor uses this interpreter for trusted import

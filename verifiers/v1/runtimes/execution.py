@@ -463,16 +463,10 @@ class ExecutionConnection:
         self.receipts[request_id] = _Receipt(fingerprint, task)
         return await asyncio.shield(task)
 
-    async def start_background(
-        self,
-        runtime: Runtime,
-        argv: list[str],
-        env: dict[str, str],
-        *,
-        keep_detached: bool = False,
-    ) -> str:
-        """Start `argv` in the worker sandbox in the background and return its log path."""
-        marker = self._workers.mark(runtime, keep_detached=keep_detached)
+    async def start_background(self, argv: list[str], env: dict[str, str]) -> str:
+        """Start a listener in the workspace. Its detached jobs live through grading."""
+        runtime = self.runtime
+        marker = self._workers.mark(runtime, keep_detached=True)
         log = runtime.temp_path(f"vf-exec-{marker[_MARK]}.log")
         await runtime.run_background(
             ["sh", "-c", _WRAPPER, "sh", *argv],

@@ -491,8 +491,7 @@ async def install_in_runtime(
             # Mark unshared before mutating the venv so a failed partial install
             # still forces a re-chmod on the next non-root server launch.
             runtime_cache.mcp_shared = False
-            async with runtime_cache.setup_lock:
-                result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
+            result = await run_shielded(runtime.run(["sh", "-c", setup], {}))
             if result.exit_code != 0:
                 raise ToolsetError(
                     f"{label} install failed in runtime: "

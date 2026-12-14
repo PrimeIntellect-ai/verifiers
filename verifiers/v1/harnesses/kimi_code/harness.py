@@ -5,13 +5,10 @@ from typing import Literal
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
 KIMI_DIR = "/var/tmp/vf-kimi-code"
@@ -22,7 +19,7 @@ ACP_COMMAND = ["node", KIMI_BIN, "acp"]
 
 class KimiCodeHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2.6.3"
-    """Kimi Code release to install, pinned for reproducibility."""
+    """Kimi Code release used by the harness image."""
     dialect: Literal[
         "chat_completions",
         "responses",
@@ -31,13 +28,8 @@ class KimiCodeHarnessConfig(HarnessConfig):
     ] = "chat_completions"
 
 
-class KimiCodeHarness(PrebakedACPHarness[KimiCodeHarnessConfig]):
+class KimiCodeHarness(MountedACPHarness[KimiCodeHarnessConfig]):
     HARNESS_TARGET = "kimi-code"
-    IMAGE_LABEL = "Kimi Code"
-    EXECUTABLES = (KIMI_BIN,)
-    VERSION_FILE = f"{KIMI_DIR}/.version"
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     # Kimi Code drops whitespace-only assistant text when it stores a step, so every
     # transport replays it without. Recheck on version bumps:
@@ -46,16 +38,8 @@ class KimiCodeHarness(PrebakedACPHarness[KimiCodeHarnessConfig]):
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        kimi_home = f"{KIMI_HOME}/{trace.id}"
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        kimi_home = f"{KIMI_HOME}/{env.trace.id}"
         skills_dir = f"{kimi_home}/skills"
         await self.install_skills(env, skills_dir)
         provider_type = {
@@ -65,9 +49,9 @@ class KimiCodeHarness(PrebakedACPHarness[KimiCodeHarnessConfig]):
             "gemini_generate_content": "google-genai",
         }[self.config.dialect]
         base_url = (
-            endpoint.removesuffix("/v1")
+            env.base_url
             if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
-            else endpoint
+            else env.endpoint
         )
         rules = [
             {
@@ -87,13 +71,13 @@ class KimiCodeHarness(PrebakedACPHarness[KimiCodeHarnessConfig]):
             f"{kimi_home}/config.toml", tomli_w.dumps(config).encode()
         )
 
-        system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(env.data)
         return ACPConfig(
             env={
                 **self.config.resolved_env,
                 "KIMI_CODE_HOME": kimi_home,
-                "KIMI_MODEL_NAME": ctx.model,
-                "KIMI_MODEL_API_KEY": secret,
+                "KIMI_MODEL_NAME": env.ctx.model,
+                "KIMI_MODEL_API_KEY": env.secret,
                 "KIMI_MODEL_BASE_URL": base_url,
                 "KIMI_MODEL_PROVIDER_TYPE": provider_type,
                 "KIMI_DISABLE_TELEMETRY": "1",

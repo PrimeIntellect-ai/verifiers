@@ -1,9 +1,8 @@
-"""Workspace shell/process execution and Bash's optional edit tool for split harnesses."""
+"""Execute shell commands and manage background jobs in the workspace."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import fnmatch
 import json
 import posixpath
@@ -147,26 +146,6 @@ class _Shell(_Arguments):
     )
 
 
-class _Edit(_Arguments):
-    path: str
-    old_str: str
-    new_str: str
-
-
-# Check the opened file in the workspace, not a path on the harness. Both reads
-# and writes use that descriptor so a symlink swap can't redirect a checked path.
-_OPEN_EDIT_FILE = """
-[ -e "$path" ] || exit 10
-[ -f "$path" ] || exit 11
-exec 3<"$path"
-file=/proc/self/fd/3
-root=$(pwd -P) || exit 11
-target=$(readlink "$file") || exit 11
-case "$target" in "${root%/}"/*) ;; *) exit 11 ;; esac
-[ -f "$file" ] || exit 11
-"""
-
-
 class _Directory(_Arguments):
     cd: str | None = None
 
@@ -237,7 +216,6 @@ _SHELL_ARGS: dict[str, type[_Arguments]] = {
     **dict.fromkeys(
         ("bash", "shell", "terminal", "code_exec", "exec", "run_command"), _Shell
     ),
-    "edit": _Edit,
     "working_directory": _Directory,
     "taskoutput": _Task,
     "taskstop": _Task,
@@ -539,66 +517,6 @@ class WorkspaceShellTools:
         except TimeoutError:
             return f"error: command timed out after {timeout:g} seconds"
 
-    async def _exec_edit(self, args: _Edit) -> str:
-        path = args.path
-        if not path or "\x00" in path:
-            return "error: 'path' is required"
-        if not args.old_str:
-            return "error: 'old_str' must be a non-empty string"
-        root = getattr(self.runtime.info, "workdir", None)
-        if (
-            root
-            and root != "/"
-            and (reason := await validate_workspace_tool_paths({"path": path}, root))
-        ):
-            return f"error: {reason}"
-
-        # Bound the encoded input before it leaves the workspace. Never
-        # interpret a truncated base64 tail as the entire file.
-        guard = f"path={shlex.quote(path)}\n{_OPEN_EDIT_FILE}"
-        read_cmd = (
-            "if command -v head >/dev/null; then "
-            f"base64 <&3 | head -c {base.OUTPUT_TAIL_BYTES}; else base64 <&3; fi"
-        )
-        process = await self.runtime.exec(["sh", "-c", guard + read_cmd], {})
-        read = await base.collect_process(process, collect=base.collect_tail)
-        if len(read.stdout) >= base.OUTPUT_TAIL_BYTES:
-            return "error: file too large for edit. Use a workspace shell command."
-        if read.exit_code == 10:
-            return f"error: {path} not found"
-        if read.exit_code == 11:
-            return f"error: access denied: {path} is outside workspace or not a regular file"
-        if read.exit_code:
-            return f"error: could not read {path}: {read.stderr.strip()}"
-        try:
-            content = base64.b64decode(read.stdout).decode()
-        except ValueError as error:
-            return f"error: could not read {path}: {error}"
-        # Match Path.read_text's universal newline handling.
-        content = content.replace("\r\n", "\n").replace("\r", "\n")
-        count = content.count(args.old_str)
-        if count != 1:
-            return f"error: old_str must appear exactly once in {path} (found {count})"
-        edited = content.replace(args.old_str, args.new_str, 1)
-        data = base64.b64encode(edited.encode()).decode()
-        # A background job can replace the file between the two commands. Compare
-        # its exact bytes on the checked write descriptor before truncating it.
-        original = shlex.quote(read.stdout.rstrip("\n"))
-        write = await run_shell(
-            self.runtime,
-            f"original={original}\ndata={data}\n{guard}"
-            "current=$(base64 <&3) || exit 1\n"
-            '[ "$current" = "$original" ] || exit 12\n'
-            'printf %s "$data" | base64 -d > "$file"',
-            {},
-            shell="sh",
-        )
-        if write.exit_code == 12:
-            return f"error: {path} changed since it was read; edit not applied"
-        if write.exit_code:
-            return f"error: could not write {path}: {write.stderr.strip()}"
-        return f"Edited {path}"
-
     async def _exec_mini_swe_bash(self, raw_args: dict[str, Any]) -> str:
         command = raw_args.get("command")
         if not isinstance(command, str):
@@ -724,8 +642,6 @@ class WorkspaceShellTools:
         args = schema.model_validate_json(call.arguments or "{}")
         if isinstance(args, _Shell):
             return await self._exec_bash(args)
-        if isinstance(args, _Edit):
-            return await self._exec_edit(args)
         if isinstance(args, _Directory):
             return await self._exec_directory(args)
         if isinstance(args, _ProcessManage):

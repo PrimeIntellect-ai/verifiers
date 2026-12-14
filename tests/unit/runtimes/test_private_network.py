@@ -72,6 +72,16 @@ def test_deploy_defaults_to_a_prime_pair_on_one_lan_or_a_docker_pair(monkeypatch
     )
 
 
+async def test_pair_rejects_two_backends_for_the_same_container(monkeypatch):
+    async def start(backend):
+        backend.info.id = "shared"
+
+    monkeypatch.setattr(DockerBackend, "start", start)
+    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
+    with pytest.raises(ValueError, match="requires its own runtime"):
+        await DockerBackend(DockerConfig()).deploy().start()
+
+
 async def test_pair_start_failures_keep_a_retryable_sandbox_error(monkeypatch):
     async def fail(backend):
         raise SandboxError(backend.name)
@@ -442,7 +452,7 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
     deployment = workspace.deploy(env={"TASK_ONLY": "yes"})
     try:
         await deployment.start()
-        harness = deployment.harness_runtime
+        harness = await deployment.bind_harness(deployment.workspace)
         assert harness.info.id != deployment.workspace.info.id
         cfg = harness.config
         assert cfg.image == "prime/primeintellect/verifiers-harness-base:v1"
@@ -452,89 +462,3 @@ async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
     finally:
         await deployment.close()
     assert peak_active == expected
-
-
-@pytest.mark.parametrize("mode", ["tar", "gzip", "raw"])
-async def test_worker_archive_install(monkeypatch, tmp_path, mode):
-    """Direct tar downloads and both offline paths work without guest Python."""
-    import io
-    import shutil
-    import tarfile
-
-    from verifiers.v1.harnesses.utils import install
-    from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
-
-    files = {"bin/worker": b"A" * 1024 + b"B" * 2048, "res/helper": b"echo ok\n"}
-    prefix = "package/vendor/x86_64/"
-    archive = tmp_path / "package.tgz"
-    with tarfile.open(archive, "w:gz") as tar:
-        for name, content in files.items():
-            info = tarfile.TarInfo(prefix + name)
-            info.size = len(content)
-            tar.addfile(info, io.BytesIO(content))
-
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    for tool in (
-        "sh",
-        "mkdir",
-        "rm",
-        "mv",
-        "chmod",
-        "cat",
-        "dirname",
-        "gzip",
-        "tar",
-    ):
-        if tool == "gzip" and mode == "raw" or tool == "tar" and mode != "tar":
-            continue
-        (tools / tool).symlink_to(shutil.which(tool))
-    if mode == "tar":
-        curl = tools / "curl"
-        curl.write_text('#!/bin/sh\ncat "$ARCHIVE"\n')
-        curl.chmod(0o755)
-
-    downloads = []
-
-    def fetch(url, **kwargs):
-        downloads.append(url)
-        return archive.read_bytes()
-
-    monkeypatch.setattr(install, "_download_tar_gz_bytes", fetch)
-    monkeypatch.setattr(install, "_ARCHIVE_DISK_CACHE", tmp_path / "cache")
-    monkeypatch.setattr(install, "_BUNDLE_MIN_CHUNK_BYTES", 8)
-    writes = []
-    upload = install._upload_file
-
-    async def record(runtime, path, data):
-        writes.append(path)
-        await upload(runtime, path, data)
-
-    monkeypatch.setattr(install, "_upload_file", record)
-    url = archive.as_uri()
-    async with provision_runtime(
-        SubprocessConfig(), env={"PATH": str(tools), "ARCHIVE": str(archive)}
-    ) as rt:
-        # One executable alone must not make a partial install look complete.
-        partial = tmp_path / "second/bin/worker"
-        partial.parent.mkdir(parents=True)
-        partial.touch(mode=0o755)
-        for target in (tmp_path / "first", tmp_path / "second"):
-            await install.install_archive_binaries(
-                rt,
-                directory=str(target),
-                url=url,
-                prefix=prefix,
-                files=tuple(files),
-                label="test worker",
-            )
-            for name, content in files.items():
-                assert (target / name).read_bytes() == content
-                assert (target / name).stat().st_mode & 0o111
-            install._fetch_archive_files.cache_clear()  # force a disk cache hit
-    if mode == "tar":
-        assert not downloads and not writes
-    else:
-        assert downloads == [url]
-        assert len(writes) > 2 * len(files)
-    assert not list(tmp_path.rglob("part-*"))

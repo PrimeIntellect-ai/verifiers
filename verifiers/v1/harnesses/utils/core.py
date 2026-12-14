@@ -1,21 +1,22 @@
 """Chat loop and interception hook for bundled chat programs."""
 
-import argparse
 import asyncio
 import json
 import logging
+import os
+import stat
+import sys
 import traceback
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import certifi
 import httpx
 from openai import (
     APIConnectionError,
     APIStatusError,
     AsyncOpenAI,
-    DefaultAsyncHttpxClient,
     omit,
 )
 from openai.lib.streaming.chat import AsyncChatCompletionStream
@@ -239,33 +240,116 @@ async def _read_chat_completion(raw_stream):
         return completion
 
 
-async def gate_tool_call(
-    client: httpx.AsyncClient, url: str, api_key: str, call
+@dataclass
+class ChatRequest:
+    base_url: str
+    api_key: str
+    tool_interception_url: str
+    model: str
+    messages: list[dict]
+    tools: list[str]
+    servers: dict
+    compaction: dict | None
+    edit_root: str | None
+
+
+EDIT_LIMIT = 10 * 1024 * 1024
+
+
+def edit_file(workspace: str, arguments: dict) -> str:
+    """Replace one match through a checked descriptor on the workspace mount."""
+    path, old, new = (arguments.get(k) for k in ("path", "old_str", "new_str"))
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return "error: 'path' is required"
+    if not isinstance(old, str) or not old:
+        return "error: 'old_str' must be a non-empty string"
+    if not isinstance(new, str):
+        return "error: invalid arguments: 'new_str' must be a string"
+
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+    denied = f"error: access denied: {path} is outside workspace or not a regular file"
+    try:
+        root = Path(workspace).resolve(strict=True)
+        target = (root / path).resolve()
+        if (
+            root == Path("/")
+            or not target.is_relative_to(root)
+            or not stat.S_ISREG(target.stat().st_mode)
+        ):
+            return denied
+        with open(target, "r+b", opener=opener) as file:
+            # Check the actual open file, even if a workspace process swapped a
+            # symlink. O_NONBLOCK keeps a named pipe from hanging the agent.
+            fd = file.fileno()
+            opened = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if not opened.is_relative_to(root) or not stat.S_ISREG(
+                os.fstat(fd).st_mode
+            ):
+                return denied
+            original = file.read(EDIT_LIMIT + 1)
+            if len(original) > EDIT_LIMIT:
+                return "error: file too large for edit. Use a workspace shell command."
+            content = original.decode().replace("\r\n", "\n").replace("\r", "\n")
+            if (count := content.count(old)) != 1:
+                return (
+                    f"error: old_str must appear exactly once in {path} (found {count})"
+                )
+            edited = content.replace(old, new, 1).encode()
+            file.seek(0)
+            if (
+                not os.path.samefile(fd, target)
+                or file.read(EDIT_LIMIT + 1) != original
+            ):
+                return f"error: {path} changed since it was read; edit not applied"
+            file.seek(0)
+            file.write(edited)
+            file.truncate()
+        return f"Edited {path}"
+    except FileNotFoundError:
+        return f"error: {path} not found"
+    except (IsADirectoryError, PermissionError):
+        return denied
+    except (OSError, ValueError, RuntimeError) as error:
+        return f"error: could not edit {path}: {error}"
+
+
+async def execute_tool(
+    client: httpx.AsyncClient, args: ChatRequest, call, dispatch: dict, servers: dict
 ) -> dict:
-    """Ask the rollout's gate before running `call`. A denial carries the result to record
-    in place of executing; a stopped rollout ends the program."""
+    """Every call needs a verdict, including edits on the mounted directory."""
+    name = call.function.name
     try:
         arguments = json.loads(call.function.arguments or "{}")
     except json.JSONDecodeError:
         arguments = call.function.arguments
     response = await client.post(
-        url,
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "tool_call_id": call.id,
-            "name": call.function.name,
-            "arguments": arguments,
-        },
+        args.tool_interception_url,
+        headers={"Authorization": f"Bearer {args.api_key}"},
+        json={"tool_call_id": call.id, "name": name, "arguments": arguments},
     )
     response.raise_for_status()
     decision = response.json()
-    if decision["action"] == "stop":
+    action = decision["action"]
+    if action == "stop":
         raise RuntimeError(decision["reason"])
-    return decision
+    if action in ("deny", "result"):
+        return decision["message"]
+    edit = name == "edit" and args.edit_root
+    if action != "allow" or not (edit or name in dispatch):
+        raise RuntimeError("remote tool gate allowed local execution")
+    if not isinstance(arguments, dict):
+        content = "error: tool arguments must be a JSON object; resend with valid JSON"
+    elif edit:
+        content = await asyncio.to_thread(edit_file, edit, arguments)
+    else:
+        content = await call_mcp(servers, dispatch, name, arguments)
+    return {"role": "tool", "tool_call_id": call.id, "content": content, "name": name}
 
 
 async def run_chat_loop(
-    args: argparse.Namespace,
+    args: ChatRequest,
     compactor: "Compactor",
     messages: list[dict],
     dispatch: dict,
@@ -291,108 +375,41 @@ async def run_chat_loop(
             return
         tool_result_tokens = 0
         for call in message.tool_calls:
-            name = call.function.name
-            decision = await gate_tool_call(
-                tool_client, args.tool_interception_url, args.api_key, call
-            )
-            if decision["action"] in ("deny", "result"):
-                tool_message = decision["message"]
-            elif decision["action"] == "allow" and name in dispatch:
-                try:
-                    tool_args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError as e:
-                    content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
-                else:
-                    if not isinstance(tool_args, dict):
-                        content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
-                    else:
-                        content = await call_mcp(servers, dispatch, name, tool_args)
-                tool_message = {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": content,
-                    "name": name,
-                }
-            else:
-                raise RuntimeError("remote tool gate allowed local execution")
-            tool_message = bound_tool_message(tool_message)
+            result = await execute_tool(tool_client, args, call, dispatch, servers)
+            tool_message = bound_tool_message(result)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message.get("content", "")))
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
 
-def read_staged(path: str) -> bytes:
-    """Read and delete a file the harness staged for this launch; empty without one."""
-    if not path:
-        return b""
-    file = Path(path)
-    data = file.read_bytes()
-    file.unlink()
-    return data
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--system-prompt-file", default="")
-    parser.add_argument("--initial-messages-file", default="")
-    parser.add_argument("--mcp-config", default="")
-    parser.add_argument("--tool-interception-url", required=True)
-    parser.add_argument("--bash", action="store_true")
-    parser.add_argument("--compaction", action="store_true")
-    parser.add_argument("--summarize-at-tokens", type=int)
-    parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
-    parser.add_argument("--edit", action="store_true")
-    parser.add_argument("--browser", action="store_true")
-    return parser.parse_args()
-
-
-async def main() -> None:
-    args = parse_args()
-    system_prompt = read_staged(args.system_prompt_file).decode()
-    initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
-    # Minimal task images may lack a system CA bundle.
+async def main(args: ChatRequest) -> None:
+    bash = "bash" in args.tools
     client = AsyncOpenAI(
         base_url=args.base_url,
         api_key=args.api_key,
-        timeout=httpx.Timeout(600.0 if args.bash else None, connect=5.0),
-        http_client=DefaultAsyncHttpxClient(verify=certifi.where()),
+        timeout=httpx.Timeout(600.0 if bash else None, connect=5.0),
     )
-    config = json.loads(args.mcp_config or "{}")
-    tools = [BASH_TOOL] if args.bash else []
-    reserved = {"bash"} if args.bash else set()
-    if args.edit:
-        tools.append(EDIT_TOOL)
-        reserved.add("edit")
-    if args.browser:
-        tools.append(BROWSER_TOOL)
-        reserved.add("browser")
+    native = {"bash": BASH_TOOL, "edit": EDIT_TOOL, "browser": BROWSER_TOOL}
+    tools = [native[name] for name in args.tools]
     async with (
         httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0)) as tool_client,
         AsyncExitStack() as mcp_stack,
     ):
-        if config.get("mcpServers"):
-            mcp_tools, dispatch, servers = await asyncio.wait_for(
-                connect_mcp(config, mcp_stack, reserved),
-                timeout=None if args.bash else 60,
-            )
-        else:
-            mcp_tools, dispatch, servers = [], {}, {}
-        tools += mcp_tools
-        messages = (
-            [{"role": "system", "content": system_prompt}] if system_prompt else []
+        mcp_tools, dispatch, servers = await asyncio.wait_for(
+            connect_mcp(args.servers, mcp_stack, set(args.tools)),
+            timeout=None if bash else 60,
         )
-        messages.extend(initial)
+        tools += mcp_tools
+        messages = args.messages
+        policy = args.compaction or {}
         compactor = Compactor(
             client,
             args.model,
             tools,
-            args.compaction,
-            args.summarize_at_tokens,
-            args.compaction_attempts,
+            args.compaction is not None,
+            policy.get("summarize_at_tokens"),
+            policy.get("max_attempts", COMPACTION_ATTEMPTS),
         )
         if compactor.enabled and compactor.threshold is None:
             compactor.threshold = await discover_threshold(client, args.model)
@@ -413,4 +430,7 @@ async def main() -> None:
 
 # Inert on package import; the entry point once this module ends the bundled script.
 if __name__ == "__main__":
-    asyncio.run(main())
+    with open(sys.argv[1]) as source:
+        os.unlink(source.name)
+        request = ChatRequest(**json.load(source))
+    asyncio.run(main(request))

@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 
-from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
+from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig, mount_target
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
     DockerBackend,
@@ -27,6 +27,10 @@ from verifiers.v1.runtimes.private_network import (
 )
 from verifiers.v1.utils.aio import run_concurrently
 
+_SYSTEM_DIRS = frozenset(
+    ["bin", "dev", "etc", "lib", "lib64", "proc", "run", "sbin", "sys", "usr"]
+)
+
 
 def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
     """Give the harness the workspace's placement and policy, never its task image,
@@ -36,15 +40,26 @@ def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
         return None
     workspace = config = d.execution_backend.config
     if isinstance(workspace, (DockerConfig, PrimeConfig)):
+        if spec.needs_workspace_fs:
+            try:
+                path = mount_target(workspace.workdir or "/app")
+            except ValueError as exc:
+                raise SandboxError(f"invalid workspace mount: {exc}") from exc
+            # Task files must not replace harness executables, system files or HOME.
+            if path.parts[1] in _SYSTEM_DIRS or str(path) == "/root":
+                raise SandboxError(
+                    f"workspace mount {path} covers private harness files"
+                )
+            d.workspace_root = str(path)
         # Copy only placement and network fields. Docker ignores Prime-only keys.
         config = type(workspace)(
             image=spec.image(workspace.type),
+            workdir=d.workspace_root or workspace.workdir,
             cpu=1,
             memory=4,
             disk=4,
             **workspace.model_dump(
                 include={
-                    "workdir",
                     "allow",
                     "block",
                     "region",

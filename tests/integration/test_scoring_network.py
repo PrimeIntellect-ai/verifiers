@@ -38,7 +38,7 @@ print(json.dumps(reachable))
 
 
 class IdleHarness(vf.Harness):
-    async def launch(self, ctx, trace, env, endpoint, secret, data):
+    async def launch(self, env):
         return await env.harness.run(["true"], {})
 
 

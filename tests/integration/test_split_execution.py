@@ -182,22 +182,11 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     marker = f"/tmp/vf-harness-{secrets.token_hex(12)}"
     control_bases, rollout_secrets, backends, harness_ns = [], [], [], []
     harness_probe_results: list[tuple[int, int]] = []
-    orig_start, orig_setup, orig_serve = (
-        Deployment.start,
-        BashHarness.setup,
-        rollout_module.serve_interception,
-    )
+    orig_start, orig_serve = Deployment.start, rollout_module.serve_interception
 
     async def capture_start(self):
         await orig_start(self)
         backends.extend([self.harness_backend, self.execution_backend])
-
-    async def setup_marker(self, runtime):
-        await orig_setup(self, runtime)
-        await runtime.write(marker, b"harness marker")
-        ns = await runtime.run(["sh", "-ec", _NAMESPACE], {})
-        assert ns.exit_code == 0
-        harness_ns.append(ns.stdout.strip())
 
     harness_probe = (
         "import json, sys, urllib.error, urllib.request\n"
@@ -217,6 +206,10 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     async def capture_serve(*args, **kwargs):
         async with orig_serve(*args, **kwargs) as slot:
             harness_rt = args[1]
+            await harness_rt.write(marker, b"harness marker")
+            ns = await harness_rt.run(["sh", "-ec", _NAMESPACE], {})
+            assert ns.exit_code == 0
+            harness_ns.append(ns.stdout.strip())
             base_url = harness_rt.host_url(slot[0]).rstrip("/")
             control_bases.append(base_url)
             rollout_secrets.extend([s for s in slot[1:] if s])
@@ -231,7 +224,6 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
             yield slot
 
     monkeypatch.setattr(Deployment, "start", capture_start)
-    monkeypatch.setattr(BashHarness, "setup", setup_marker)
     monkeypatch.setattr(rollout_module, "serve_interception", capture_serve)
 
     probe = (
@@ -266,6 +258,7 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
         ("bash", {"command": "touch blocked.txt"}),
         ("bash", {"command": "printf 'before\\n' > work.txt"}),
         ("edit", {"path": "work.txt", "old_str": "before", "new_str": "after"}),
+        ("edit", {"path": "private.txt", "old_str": "before", "new_str": "after"}),
     ]
 
     def answer(path, body):
@@ -318,8 +311,10 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     assert harness_probe_results == [(200, 401)]
     assert rollout_secrets
     results = [m for m in trace.messages if isinstance(m, ToolMessage)]
-    assert [m.tool_call_id for m in results] == [f"split-{i}" for i in range(4)]
+    assert [m.tool_call_id for m in results] == [f"split-{i}" for i in range(5)]
     assert results[0].content == "POLICY_BLOCKED"
+    assert "Edited work.txt" in results[2].content
+    assert "error:" in results[3].content
     ws_ns = results[-1].content.split("WORKSPACE_NAMESPACE", 1)[1].strip()
     assert len(ws_ns.splitlines()) == 2 and ws_ns != harness_ns[-1]
     assert sentinel not in str(results)

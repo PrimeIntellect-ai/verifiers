@@ -144,7 +144,7 @@ async def connect_mcp(
     dispatch: dict[str, tuple[str, str]] = {}
     servers: dict[str, MCPConnection] = {}
     reserved = reserved or set()
-    for name, spec in config.get("mcpServers", {}).items():
+    for name, spec in config.items():
         server = servers[name] = MCPConnection(spec)
         stack.push_async_callback(server.aclose)
         result = await server.run(lambda client: client.list_tools())

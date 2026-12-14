@@ -7,15 +7,12 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import PrebakedACPHarness
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_program
 from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message, ToolCall
 
@@ -53,13 +50,8 @@ class AntigravityHarnessConfig(HarnessConfig):
     search or rollouts that should not make auxiliary search model calls)."""
 
 
-class AntigravityHarness(PrebakedACPHarness[AntigravityHarnessConfig]):
+class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
     HARNESS_TARGET = "antigravity"
-    IMAGE_LABEL = "Antigravity CLI"
-    READY_DIR = f"{ANTIGRAVITY_DIR}/{{version}}"
-    EXECUTABLES = (ANTIGRAVITY_BIN,)
-    NEEDS_WORKSPACE_FS = True
-    SUPPORTS_SKILLS = True
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         message = drop_blank_text(message)
@@ -88,25 +80,9 @@ class AntigravityHarness(PrebakedACPHarness[AntigravityHarnessConfig]):
         if TRANSPORT_ERROR_MARKER in result.reply:
             raise InterceptionError(result.reply.strip())
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(
-            GATE_HOOK,
-            {**self.config.resolved_env, "UV_FROZEN": "false"},
-            activate=False,
-        )
-        await super().setup(runtime)
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(data)
-        state_dir = self.state_dir(trace)
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        state_dir = self.state_dir(env.trace)
         gemini_dir = f"{state_dir}/gemini"
         app_data_dir = f"{gemini_dir}/antigravity-cli"
         config_dir = f"{gemini_dir}/config"
@@ -154,11 +130,7 @@ class AntigravityHarness(PrebakedACPHarness[AntigravityHarnessConfig]):
                     }
                 ]
             }
-        gate_program = await env.harness.prepare_uv_script(
-            GATE_HOOK,
-            {**self.config.resolved_env, "UV_FROZEN": "false"},
-            activate=False,
-        )
+        gate_program = await stage_program(env.harness, GATE_HOOK)
         hooks["vf-tool-gate"] = {
             "PreToolUse": [
                 {
@@ -180,22 +152,22 @@ class AntigravityHarness(PrebakedACPHarness[AntigravityHarnessConfig]):
             "chat_completions": "openai",
         }[self.config.dialect]
         gateway_model = (
-            ctx.model
-            if "gemini" in ctx.model.lower()
+            env.ctx.model
+            if "gemini" in env.ctx.model.lower()
             else GATEWAY_FAMILY_FALLBACK_MODEL
         )
         process_env = {
             **self.config.resolved_env,
             "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
-            "AGY_LLM_GATEWAY_URL": endpoint.removesuffix("/v1"),
-            "AGY_LLM_GATEWAY_API_KEY": secret,
+            "AGY_LLM_GATEWAY_URL": env.base_url,
+            "AGY_LLM_GATEWAY_API_KEY": env.secret,
             "AGY_LLM_GATEWAY_WIRE_PROTOCOL": wire_protocol,
             "AGY_LLM_GATEWAY_MODELS": gateway_model,
             "AGY_LLM_GATEWAY_TIER_FLASH_LITE": DISABLED_UTILITY_MODEL,
             "GEMINI_API_KEY": "",
             "GOOGLE_API_KEY": "",
             "VF_AGY_GATE_URL": env.gate_url,
-            "VF_AGY_GATE_SECRET": secret,
+            "VF_AGY_GATE_SECRET": env.secret,
             "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("antigravity"))),
         }
         session_meta: JsonObject | None = (

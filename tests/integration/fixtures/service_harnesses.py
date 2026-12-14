@@ -6,7 +6,7 @@ import verifiers.v1 as vf
 class _WorkspaceScript(vf.Harness):
     script: str
 
-    async def launch(self, ctx, trace, env, endpoint, secret, data):
+    async def launch(self, env):
         return await env.workspace.run(["python", "-c", self.script], {})
 
 
@@ -56,8 +56,8 @@ json.dump(
 class ProbeHarness(vf.Harness):
     SUPPORTS_MCP = True
 
-    async def launch(self, ctx, trace, env, endpoint, secret, data):
-        trace.info["url"] = env.mcp["fetch"].url
+    async def launch(self, env):
+        env.trace.info["url"] = env.mcp["fetch"].url
         return await env.workspace.run(
             ["python", "-c", PROBE, env.mcp["fetch"].url], {}
         )

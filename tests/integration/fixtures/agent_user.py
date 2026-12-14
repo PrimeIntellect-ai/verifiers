@@ -9,7 +9,6 @@ runtime file I/O act as the user. The reward is 1 only if every check holds. Nee
 import json
 
 import verifiers.v1 as vf
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.harness import ExecutionEnv, Harness
@@ -41,15 +40,7 @@ printf '{{"user":"%s","secret_exists":"%s","read_secret":"%s","write_etc":"%s","
 
 
 class ScriptedAgentUserHarness(Harness[HarnessConfig]):
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: vf.Trace,
-        env: ExecutionEnv,
-        endpoint: str,
-        secret: str,
-        data: vf.TaskData,
-    ) -> ProgramResult:
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
         workspace = env.workspace
         script = await workspace.prepare_uv_script(UV_SCRIPT)
         uv_user, uv_python = (await workspace.run(script, {})).stdout.split()
@@ -59,7 +50,7 @@ class ScriptedAgentUserHarness(Harness[HarnessConfig]):
             read_api = "ok"
         except SandboxError:
             read_api = "denied"
-        trace.info["agent_user_harness"] = {
+        env.trace.info["agent_user_harness"] = {
             "uv_user": uv_user,
             "uv_python": uv_python,
             "uv_script": script[-1],

@@ -9,7 +9,6 @@ import io
 import json
 import shlex
 import tarfile
-import time
 import uuid
 from dataclasses import asdict
 from functools import cache
@@ -17,7 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from verifiers.v1.errors import RelayError, ToolsetError
-from verifiers.v1.runtimes.runtime import run_control
+from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
+from verifiers.v1.runtimes.worker_install import workspace_python
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
@@ -29,33 +29,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SESSION_ROOT = "/tmp/vf-session"
-SESSION_START_SECONDS = 90.0
 RELEASE_ATTEMPTS = 5
 """Attempts to end a tool hold, 1 s apart and doubling: about 15 s in all."""
-_SESSION_DEPS = (
-    "aiohttp>=3.14.1",
-    "httpx>=0.27.0",
-    "openai>=2.54.0,<3",
-    "pydantic>=2.12.3",
-    "prime-pydantic-config[toml]>=0.4.3",
-    "prime-sandboxes>=0.5.25",
-    "loguru>=0.7.0",
-    "tomli-w>=1.0.0",
-    "numpy>=2.1.0",
-    "anthropic>=1.0.0",
-    "renderers>=0.2.1.dev17",
-)
-_SESSION_IMPORT_CHECK = """
-from importlib.metadata import version
-from importlib.util import find_spec
-from packaging.version import Version
-
-assert Version(version("prime-sandboxes")) >= Version("0.5.25")
-assert all(find_spec(name) for name in (
-    "aiohttp", "anthropic", "httpx", "loguru", "numpy", "openai",
-    "prime_sandboxes", "pydantic", "pydantic_config", "renderers", "tomli_w",
-))
-"""
 
 
 def _pack_tar_gz(files: dict[str, bytes]) -> tuple[str, bytes]:
@@ -119,10 +94,9 @@ async def _ensure_session_runtime(
     session_dir: str,
     *,
     task_cls: type | None,
-    fuse_workspace: bool = False,
     harness_cls: type | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Prepare the private boot directory and probe the image and overlays in one call."""
+    """Stage code overlays on top of the dependencies shipped in the harness image."""
     task_python = None
     if task_cls is not None and not task_cls.__module__.startswith("verifiers."):
         from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
@@ -151,13 +125,6 @@ async def _ensure_session_runtime(
         digest, archive = extra
         overlays[f"/var/tmp/vf-extra-{digest}"] = archive
 
-    venv = "/var/tmp/vf-session-venv"
-    candidates = [task_python] if task_python else ["python3", f"{venv}/bin/python"]
-    check = _SESSION_IMPORT_CHECK
-    deps = _SESSION_DEPS
-    if fuse_workspace:
-        check += "assert find_spec('fuse')"
-        deps += ("fusepy==3.0.1",)
     markers = "".join(f"test -f {path}/.ready && echo {path}; " for path in overlays)
     directory = shlex.quote(session_dir)
     probe = await runtime.run(
@@ -166,9 +133,7 @@ async def _ensure_session_runtime(
             "-c",
             (
                 f"mkdir -p -m 700 -- {directory} && chmod 700 -- {directory} || exit 1; "
-                f"{markers}for py in {shlex.join(candidates)}; do "
-                f'if "$py" -I -c {shlex.quote(check)} 2>/dev/null; '
-                'then echo "$py"; break; fi; done'
+                f"{markers}:"
             ),
         ],
         {},
@@ -176,33 +141,11 @@ async def _ensure_session_runtime(
     if probe.exit_code:
         raise RelayError("failed to prepare private harness session directory")
     ready = set(probe.stdout.splitlines())
-    python = next((py for py in candidates if py in ready), None)
-    if python is None:
-        # Custom images may lack the session dependencies. Keep any installs isolated.
-        python = task_python or f"{venv}/bin/python"
-        create = (
-            ""
-            if task_python
-            else f"uv venv --system-site-packages --allow-existing {venv} && "
-        )
-        result = await runtime.run(
-            [
-                "sh",
-                "-c",
-                create
-                + f"uv pip install --python {shlex.quote(python)} --no-cache {shlex.join(deps)}",
-            ],
-            {},
-        )
-        if result.exit_code:
-            raise RelayError(
-                f"failed to install harness session deps: {clip((result.stderr or result.stdout)[-1000:])}"
-            )
-
     for path, archive in overlays.items():
         if path not in ready:
             await _stage_overlay(runtime, path, archive)
-    return python, {"PYTHONPATH": ":".join(overlays)} if overlays else {}
+    env = {"PYTHONPATH": ":".join(overlays)} if overlays else {}
+    return task_python or "python3", env
 
 
 async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> None:
@@ -225,33 +168,6 @@ async def _stage_overlay(runtime: Runtime, target_dir: str, archive: bytes) -> N
         raise RelayError(
             f"failed to stage overlay {target_dir}: {clip(extract.stderr or extract.stdout)}"
         )
-
-
-# Tiny stdlib helper run inside the harness VM to speak JSON over the Unix control socket.
-# Reads the JSON payload from a file when `payload_arg` starts with `@`, avoiding Linux
-# `MAX_ARG_STRLEN` (128 KiB) limits on multimodal `/prepare_users` payloads.
-_CTL_SCRIPT = r"""
-import http.client, os, socket, sys
-sock_path, route, arg = sys.argv[1], sys.argv[2], sys.argv[3]
-if arg.startswith("@"):
-    with open(arg[1:], "rb") as f: data = f.read()
-    try: os.unlink(arg[1:])
-    except OSError: pass
-else:
-    data = arg.encode()
-class U(http.client.HTTPConnection):
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(120)
-        self.sock.connect(sock_path)
-c = U("localhost")
-c.request("POST", route, body=data, headers={"Content-Type": "application/json"})
-r = c.getresponse()
-body = r.read().decode(errors="replace")
-if r.status >= 400:
-    sys.stderr.write(f"HTTP {r.status}: {body}\n"); sys.exit(1)
-sys.stdout.write(body)
-"""
 
 
 def _symbol_ref(cls: type) -> str:
@@ -288,7 +204,6 @@ class HarnessSessionHandle:
         self.pid_path = f"{self.dir}/pid"
         self.config_path = f"{self.dir}/boot.json"
         self.log_path = f"{self.dir}/session.log"
-        self._python: str = "python3"
         self._started = running is not None
         self._connected = asyncio.Event()
         self._configuring = asyncio.Lock()
@@ -315,14 +230,13 @@ class HarnessSessionHandle:
         session: RolloutSession,
         workers: dict[str, tuple[list[str], dict[str, str]]],
     ) -> str:
-        """Install runtime deps if needed, launch the daemon, and return its 127.0.0.1 URL."""
+        """Launch the daemon in the prepared image and return its loopback URL."""
         needs_task_pkg = _task_needs_packaging(session)
         harness_is_custom = not type(harness).__module__.startswith("verifiers.")
-        self._python, extra_env = await _ensure_session_runtime(
+        python, extra_env = await _ensure_session_runtime(
             self.runtime,
             self.dir,
             task_cls=type(task) if needs_task_pkg else None,
-            fuse_workspace=harness.needs_workspace_fs,
             harness_cls=type(harness) if harness_is_custom else None,
         )
 
@@ -334,6 +248,9 @@ class HarnessSessionHandle:
             "control_socket": self.control_socket,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
+                "fs_python": await workspace_python(workspace)
+                if harness.needs_workspace_fs
+                else None,
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),
@@ -366,88 +283,42 @@ class HarnessSessionHandle:
             boot["task_config_cls"] = _symbol_ref(type(task.config))
             boot["task_config"] = task.config.model_dump(mode="json")
 
-        ready = f"{self.dir}/port-{uuid.uuid4().hex}"
-        q_cfg = shlex.quote(self.config_path)
+        ready = f"{self.dir}/port"
         await self.runtime.write(self.config_path, json.dumps(boot).encode())
-        await self.runtime.run_background(
-            [
-                "sh",
-                "-c",
-                (
-                    f"chmod 600 -- {q_cfg} && "
-                    f"{shlex.quote(self._python)} -m verifiers.v1.interception.harness_session "
-                    f"--config {q_cfg} "
-                    f"--ready {shlex.quote(ready)} "
-                    f"--pid {shlex.quote(self.pid_path)} "
-                    f'|| printf "ERR:%s\\n" "$?" > {shlex.quote(ready)}'
-                ),
-            ],
-            extra_env,
-            log=self.log_path,
-        )
-        deadline = time.monotonic() + SESSION_START_SECONDS
-        while True:
-            wait_s = max(0.2, min(10.0, deadline - time.monotonic()))
-            res = await run_control(
+        try:
+            port = await start_control(
                 self.runtime,
                 [
-                    "sh",
-                    "-c",
-                    (
-                        'f="$1"; end="$2"; '
-                        "while :; do "
-                        '  if [ -s "$f" ]; then cat "$f"; exit 0; fi; '
-                        '  [ $(date +%s) -ge "$end" ] && exit 1; '
-                        "  sleep 0.05; "
-                        "done"
-                    ),
-                    "sh",
+                    python,
+                    "-P",
+                    "-m",
+                    "verifiers.v1.interception.harness_session",
+                    "--config",
+                    self.config_path,
+                    "--ready",
                     ready,
-                    str(int(time.time() + wait_s) + 1),
+                    "--pid",
+                    self.pid_path,
                 ],
+                extra_env,
+                log=self.log_path,
+                ready=ready,
             )
-            raw_ready = res.stdout.strip()
-            if raw_ready.isdecimal():
-                self.url = f"http://127.0.0.1:{raw_ready}"
-                self._started = True
-                self._connected.set()
-                return self.url
-            if raw_ready.startswith("ERR:") or time.monotonic() > deadline:
-                log = (
-                    await run_control(
-                        self.runtime,
-                        ["tail", "-n", "60", self.log_path],
-                    )
-                ).stdout
-                raise RelayError(
-                    f"harness session server failed to start ({raw_ready or 'timeout'}): "
-                    f"{log.strip()[-1500:]}"
-                )
+        except RuntimeError as error:
+            raise RelayError(str(error)) from error
+        if not port.isdecimal():
+            raise RelayError(f"harness session server returned invalid port {port!r}")
+        self.url = f"http://127.0.0.1:{port}"
+        self._started = True
+        self._connected.set()
+        return self.url
 
     async def _call(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(payload)
-        if len(encoded) > 32768:
-            payload_path = f"{self.dir}/ctl-{uuid.uuid4().hex[:12]}.json"
-            await self.runtime.write(payload_path, encoded.encode())
-            payload_arg = f"@{payload_path}"
-        else:
-            payload_arg = encoded
-        result = await run_control(
-            self.runtime,
-            [
-                self._python if self.runtime.type == "subprocess" else "python3",
-                "-I",
-                "-c",
-                _CTL_SCRIPT,
-                self.control_socket,
-                route,
-                payload_arg,
-            ],
-        )
+        result = await post_control(self.runtime, self.control_socket, route, payload)
         if result.exit_code != 0:
             raise RelayError(
                 f"harness session control {route} failed: "
-                f"{clip((result.stderr or result.stdout).strip())}"
+                f"{clip((result.stdout or result.stderr).strip())}"
             )
         return json.loads(result.stdout) if result.stdout.strip() else {}
 

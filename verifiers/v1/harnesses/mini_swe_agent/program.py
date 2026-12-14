@@ -1,8 +1,3 @@
-# /// script
-# requires-python = ">=3.10,<3.15"
-# dependencies = ["mini-swe-agent=={version}", "litellm[proxy]==1.110.0"]
-# ///
-
 import os
 import sys
 from pathlib import Path

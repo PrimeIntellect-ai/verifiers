@@ -17,7 +17,9 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
 
     async def setup(self, runtime: vf.Runtime) -> None:
         if self.data.scenario == "boundary":
-            await runtime.write("work.txt", b"before\n")
+            setup = "useradd -m vf-agent; chown vf-agent .; umask 077; echo before > private.txt"
+            result = await runtime.run(["sh", "-ec", setup], {})
+            assert result.exit_code == 0, result.stderr
             return
         await runtime.write("input.txt", b"workspace-only-input\n")
         if self.data.scenario == "loss":
@@ -51,7 +53,12 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
         if self.data.scenario == "boundary":
             content = await runtime.read("work.txt")
             blocked = await runtime.run(["sh", "-c", "test ! -e blocked.txt"], {})
-            return float(content == b"after\n" and blocked.exit_code == 0)
+            private = await runtime.read("private.txt")
+            return float(
+                content == b"after\n"
+                and private == b"before\n"
+                and blocked.exit_code == 0
+            )
         report = json.loads((await runtime.read("answer.json")).decode())
         patched = (await runtime.read("patched.txt")).decode().strip()
         trace.info["workspace_report"] = report
@@ -89,7 +96,10 @@ class SplitExecutionTaskset(vf.Taskset[SplitExecutionTask, SplitExecutionConfig]
             "boundary": "Complete the sandbox probe.",
         }
         data = SplitExecutionData(
-            idx=0, prompt=prompts[self.config.scenario], scenario=self.config.scenario
+            idx=0,
+            prompt=prompts[self.config.scenario],
+            scenario=self.config.scenario,
+            agent_user="vf-agent" if self.config.scenario == "boundary" else None,
         )
         return [SplitExecutionTask(data, self.config.task)]
 

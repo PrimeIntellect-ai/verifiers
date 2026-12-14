@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from test_prompt_transport import RecordingRuntime, make_exec_env
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
@@ -58,23 +59,34 @@ def test_rlm_stop_reason_survives_completion_and_serialization(reason, condition
 
 
 def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
-    runtime = SimpleNamespace(config=runtime_config)
-    workspace = SimpleNamespace(env={}, info=SimpleNamespace(workdir="/workspace"))
-    metadata = RLMHarness(config)._runtime_metadata(
-        SimpleNamespace(model="m"),
-        _trace(),
-        runtime,
-        "http://endpoint",
-        "s",
-        None,
-        ["worker"],
-        workspace,
-    )
+    workspace = RecordingRuntime()
+    workspace.config = runtime_config
+    env = make_exec_env(RecordingRuntime(), workspace=workspace)
+    metadata = RLMHarness(config)._runtime_metadata(env, None)
     return metadata[RLM_RUNTIME_METADATA_KEY]
 
 
 def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
     return _sent_contract(config, runtime_config)["policy"]
+
+
+async def test_rlm_skills_use_the_baked_agent(tmp_path):
+    skill = tmp_path / "sample"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("Use sample()")
+    (skill / "pyproject.toml").write_text('[project]\nname = "rlm-skill-sample"')
+    runtime, workspace = RecordingRuntime(), RecordingRuntime()
+    env = make_exec_env(runtime, workspace=workspace)
+    harness = RLMHarness(RLMHarnessConfig(id="rlm", skills=[skill]))
+
+    config = await harness.prepare_acp(env)
+    path = f"{config.env['RLM_HOME']}/skills/sample/SKILL.md"
+    assert runtime.files[path] == workspace.files[path] == b"Use sample()"
+    assert (
+        config.command
+        == (await RLMHarness(RLMHarnessConfig()).prepare_acp(env)).command
+    )
+    assert not runtime.argvs  # No builds or package discovery in the harness.
 
 
 @pytest.mark.parametrize("max_retries", [0, 30])

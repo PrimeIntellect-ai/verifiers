@@ -355,7 +355,8 @@ class DockerBackend(RuntimeBackend):
             for key, value in self.env.items()
             for arg in ("--env", f"{key}={value}")
         ]
-        for target, mount in getattr(self.config, "mounts", {}).items():
+        mounts = []
+        for target, mount in self.config.mounts.items():
             bind_options = ["type=bind", f"source={mount.source}", f"target={target}"]
             if mount.read_only:
                 # Refuse kernels that would leave nested mounts writable.
@@ -364,19 +365,26 @@ class DockerBackend(RuntimeBackend):
                     "bind-recursive=readonly",
                     "bind-propagation=rprivate",
                 ]
-            value = io.StringIO()
-            csv.writer(value).writerow(bind_options)
-            options += ["--mount", value.getvalue().removesuffix("\r\n")]
+            mounts.append(bind_options)
         if self._workspace_volume is not None:
             vol_target = self.config.workdir or await image_workdir(self.config.image)
-            if vol_target == "/" or vol_target in getattr(self.config, "mounts", {}):
+            if vol_target == "/" or vol_target in self.config.mounts:
                 self._workspace_volume = None
                 self._owns_workspace_volume = False
             else:
-                options += [
-                    "--mount",
-                    f"type=volume,source={self._workspace_volume},target={vol_target}",
+                volume = [
+                    "type=volume",
+                    f"source={self._workspace_volume}",
+                    f"target={vol_target}",
                 ]
+                if not self._owns_workspace_volume:
+                    # Only the workspace image can seed an empty volume.
+                    volume.append("volume-nocopy")
+                mounts.append(volume)
+        for mount_options in mounts:
+            value = io.StringIO()
+            csv.writer(value).writerow(mount_options)
+            options += ["--mount", value.getvalue().removesuffix("\r\n")]
         run = await cli(
             "docker",
             "run",
