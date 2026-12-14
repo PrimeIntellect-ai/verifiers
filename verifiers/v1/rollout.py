@@ -734,6 +734,11 @@ class Rollout:
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
                 internal = {*services, *self.deployment.hosts.values()}
+                internal.update(
+                    urlsplit(server.url).hostname
+                    for server in self._shared_tools.values()
+                    if server.network_id is not None
+                )
                 await self.deployment.prepare_execution(
                     [
                         url

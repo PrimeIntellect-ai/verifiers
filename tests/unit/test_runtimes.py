@@ -57,7 +57,6 @@ RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
 SUPPORTED = {
     "task_images": {"docker", "prime"},
     "user_switching": {"docker", "prime"},
-    "port_exposure": {"subprocess", "docker", "prime"},
     "compose": {"docker", "prime"},
     "network_policies": {"docker", "prime"},
 }
@@ -164,7 +163,6 @@ def test_built_in_runtime_declares_its_features(name) -> None:
     declared = {
         "task_images": cls.SUPPORTS_TASK_IMAGES,
         "user_switching": cls.SUPPORTS_USER_SWITCHING,
-        "port_exposure": cls.SUPPORTS_PORT_EXPOSURE,
         "compose": cls.SUPPORTS_COMPOSE,
         "network_policies": isinstance(config, NetworkPolicyConfig),
     }
@@ -267,17 +265,17 @@ async def test_user_switching(runtime) -> None:
         assert result.stdout.strip() == "nobody", result
 
 
-async def test_port_exposure(runtime, monkeypatch) -> None:
-    if not backend_cls(runtime).SUPPORTS_PORT_EXPOSURE:
+async def test_local_service_url(runtime, monkeypatch) -> None:
+    if not backend_cls(runtime).is_local:
 
         def provision(*args, **kwargs):
-            raise AssertionError("an undeclared feature must be refused first")
+            raise AssertionError("an unsupported runtime must be refused first")
 
         monkeypatch.setattr(launch, "provision_backend", provision)
         server = SimpleNamespace(
             config=ToolsetConfig(runtime=runtime), server_name="tools"
         )
-        with refused(runtime, ToolsetError, "cannot expose a port"):
+        with refused(runtime, ToolsetError, "has no host-local service URL"):
             async with launch.serve(server):
                 pass
         return
@@ -291,7 +289,7 @@ async def test_port_exposure(runtime, monkeypatch) -> None:
         await view.run_background(
             [*PYTHON, "-m", "http.server", str(port), "-d", "vf-www"], {}, "http.log"
         )
-        url = await view.expose(port)
+        url = view.local_service_url(port)
 
         async def serving() -> bool:
             with contextlib.suppress(aiohttp.ClientError):

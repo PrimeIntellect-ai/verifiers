@@ -29,7 +29,6 @@ from verifiers.v1.runtimes import (
     make_backend,
 )
 from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
-from verifiers.v1.runtimes.base import register
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
@@ -40,9 +39,8 @@ WORKSPACE_TAG = "vf-workspace"
 
 def tool_vms(toolsets, workspace, *, borrowed: bool) -> dict[str, PrimeConfig]:
     """The task's tool servers that join the workspace over the rollout's private
-    network, by server name: those on Prime runtimes of their own beside a Prime
-    workspace of the rollout's own. Any other server keeps its runtime's published
-    port, which takes no network policy."""
+    network, by server name: those on Prime runtimes of their own beside an owned
+    Prime workspace."""
     from verifiers.v1.mcp.toolset import ToolsetConfig
 
     if borrowed or not isinstance(workspace, PrimeConfig):
@@ -75,6 +73,70 @@ async def _keepalive(runtime, every: float) -> None:
         await asyncio.sleep(every)
         with contextlib.suppress(Exception):
             await runtime.run(["true"], {})
+
+
+def _register_keepalive(stack: AsyncExitStack, backend: PrimeBackend) -> None:
+    # LAN traffic is not activity to the platform, and a server's VM sees no
+    # commands of its own: keep it inside its idle timeout until it is released.
+    if backend.config.idle_timeout is None:
+        return
+
+    async def stop(task: asyncio.Task) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    every = max(10.0, backend.config.idle_timeout / 3)
+    stack.push_async_callback(
+        stop, asyncio.create_task(_keepalive(backend.bind(), every))
+    )
+
+
+@asynccontextmanager
+async def _lan_network(rules):
+    """Own a LAN network until every member VM has been released."""
+    async with leased_client() as client:
+        network = await client.create_lan_network(
+            f"vf-{uuid.uuid4().hex[:16]}", rules=rules
+        )
+
+        async def delete_network() -> None:
+            try:
+                await client.delete_lan_network(network.id)
+            except Exception:
+                logger.warning(
+                    "LAN network %s deletion failed", network.id, exc_info=True
+                )
+
+        try:
+            yield client, network.id
+        finally:
+            await run_shielded(delete_network())
+
+
+@asynccontextmanager
+async def shared_tool_network(
+    config: PrimeConfig,
+) -> AsyncIterator[tuple[RuntimeBackend, str]]:
+    """Run one eval-wide tool VM on a private LAN that Prime workspaces join."""
+    from prime_sandboxes import LanRule
+
+    rules = [LanRule(from_="tag:consumer", to="tag:tool")]
+    async with _lan_network(rules) as (_, network_id), AsyncExitStack() as stack:
+        backend = make_backend(config)
+        assert isinstance(backend, PrimeBackend)
+        backend.lan = (network_id, ["tool"])
+        stack.push_async_callback(backend.stop)
+        await backend.start()
+        _register_keepalive(stack, backend)
+        yield backend, network_id
+
+
+async def join_shared_tool_network(network_id: str, consumer: RuntimeBackend) -> None:
+    """Give a Prime workspace private access to an eval-wide tool VM."""
+    if not isinstance(consumer, PrimeBackend):
+        raise TypeError("a shared Prime tool server requires a Prime consumer")
+    async with leased_client() as client:
+        await client._join_lan(network_id, consumer.info.id, ["consumer"])
 
 
 @asynccontextmanager
@@ -141,55 +203,25 @@ async def private_network(
             LanRule(from_=f"tag:{WORKSPACE_TAG}", to=f"tag:{tag}")
             for tag in tags.values()
         ]
-    async with AsyncExitStack() as stack:
-        client = await stack.enter_async_context(leased_client())
-        # Install connectivity before boot: Compose peers must share a network;
-        # independent tool servers accept only workspace connections.
-        network = await client.create_lan_network(
-            f"vf-{uuid.uuid4().hex[:16]}",
-            rules=rules,
-        )
-
-        async def delete_network() -> None:
-            try:
-                await client.delete_lan_network(network.id)
-            except Exception:
-                logger.warning(
-                    "LAN network %s deletion failed", network.id, exc_info=True
-                )
-
-        stack.push_async_callback(lambda: run_shielded(delete_network()))
+    # Install connectivity before boot: Compose peers must share a network;
+    # independent tool servers accept only workspace connections.
+    async with _lan_network(rules) as (_, network_id), AsyncExitStack() as stack:
         # Failed startup unwinds this stack before the deployment's workspace owner.
         stack.push_async_callback(workspace.stop)
 
         backends: dict[str, RuntimeBackend] = {}
-
-        async def stop(task: asyncio.Task) -> None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-        def register_keepalive(backend: PrimeBackend, config: PrimeConfig) -> None:
-            # LAN traffic is not activity to the platform, and a server's VM sees no
-            # commands of its own: keep it inside its idle timeout until it is released.
-            if config.idle_timeout is not None:
-                every = max(10.0, config.idle_timeout / 3)
-                stack.push_async_callback(
-                    stop, asyncio.create_task(_keepalive(backend.bind(), every))
-                )
-
         offline = set(boot_offline)
 
         def make_member(name: str, config: PrimeConfig) -> PrimeBackend:
             backend = make_backend(config, f"{workspace.name}-{tags[name]}")
             assert isinstance(backend, PrimeBackend)
-            backend.lan = (network.id, memberships[name])
+            backend.lan = (network_id, memberships[name])
             backend.boot_offline = name in offline
-            register(backend)
             # Pushed before `start()`: a failed start may already hold a paid sandbox.
             stack.push_async_callback(backend.stop)
             return backend
 
-        workspace.lan = (network.id, memberships["main"])
+        workspace.lan = (network_id, memberships["main"])
         member_backends = {
             name: make_member(name, config) for name, config in members.items()
         }
@@ -203,7 +235,7 @@ async def private_network(
                 name = member_names.get(id(backend))
                 if name is not None:
                     backends[name] = backend
-                    register_keepalive(backend, members[name])
+                    _register_keepalive(stack, backend)
 
             await PrimeBackend.start_gang(all_backends, on_ready=on_ready)
         else:
@@ -216,7 +248,7 @@ async def private_network(
             async def provision(name: str, backend: PrimeBackend) -> None:
                 await backend.start()  # running, and joined to the network
                 backends[name] = backend
-                register_keepalive(backend, members[name])
+                _register_keepalive(stack, backend)
 
             try:
                 async with asyncio.TaskGroup() as group:
@@ -227,7 +259,7 @@ async def private_network(
                 raise failed.exceptions[0]  # one VM's failure, typed for retries
         logger.debug(
             "Joined LAN network %s from %s to %s",
-            network.id,
+            network_id,
             workspace.info.id,
             {name: backend.info.id for name, backend in backends.items()},
         )
