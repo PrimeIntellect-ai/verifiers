@@ -70,7 +70,8 @@ LIVE_FIXTURES = {"run", "live_ctx"}
 
 @pytest.fixture
 def harness_runtime(request) -> dict:
-    return {"type": request.param}
+    param = request.param
+    return {"type": param} if isinstance(param, str) else dict(param)
 
 
 @pytest.fixture
