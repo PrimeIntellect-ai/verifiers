@@ -17,6 +17,7 @@ from verifiers.v1.runtimes import (
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import (
     Deployment,
+    HarnessSpec,
     ServicesSpec,
     _DeploymentStrategy,
 )
@@ -32,10 +33,11 @@ _SYSTEM_DIRS = frozenset(
 )
 
 
-def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
+def _prepare_harness_backend(
+    d: Deployment, spec: HarnessSpec | None
+) -> RuntimeBackend | None:
     """Give the harness the workspace's placement and policy, never its task image,
     checkpoint, GPU, mounts or environment."""
-    spec = d.harness
     if spec is None:
         return None
     workspace = config = d.execution_backend.config
@@ -88,15 +90,15 @@ def _prepare_harness_backend(d: Deployment) -> RuntimeBackend | None:
 class _DirectDeployment(_DeploymentStrategy):
     """Local, borrowed, or standalone deployment without a Prime LAN."""
 
-    async def start(self, d):
+    async def start(self, d, harness):
         workspace = d.execution_backend
-        docker = d.harness is not None and isinstance(workspace, DockerBackend)
+        docker = harness is not None and isinstance(workspace, DockerBackend)
         pending = []
         if d.borrowed_runtime is None:
             workspace.env = d.env
             if docker:
                 workspace.filter_workspace = True
-            if docker and d.harness.needs_workspace_fs:
+            if docker and harness.needs_workspace_fs:
                 # Seed from the task image first. Its resolved WORKDIR also
                 # determines where the harness mounts the shared volume.
                 workspace.ensure_workspace_volume()
@@ -108,13 +110,12 @@ class _DirectDeployment(_DeploymentStrategy):
                 "borrowed Docker workspace cannot enforce the agent network policy; provision it with agent.provision() or provision_runtime()"
             )
 
-        harness = d.harness_backend = _prepare_harness_backend(d)
-        if harness is not None:
-            pending.append(harness)
+        d.harness_backend = _prepare_harness_backend(d, harness)
+        if d.harness_backend is not None:
+            pending.append(d.harness_backend)
         await run_concurrently(*(d.own(backend) for backend in pending))
-        if isinstance(harness, PrimeBackend):
-            await d.resources.enter_async_context(keepalive(harness))
-        d.target_backends = {"main": workspace}
+        if isinstance(d.harness_backend, PrimeBackend):
+            await d.resources.enter_async_context(keepalive(d.harness_backend))
 
     async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
         await super().prepare_execution(d, routes)
@@ -133,8 +134,8 @@ async def _prepare_split_workspace(d, control_routes: list[str]):
 
 
 class _ContainerDeployment(_DeploymentStrategy):
-    async def start(self, d):
-        needs_fs = d.harness is not None and d.harness.needs_workspace_fs
+    async def start(self, d, harness):
+        needs_fs = harness is not None and harness.needs_workspace_fs
         ws_volume = f"vf-ws-{uuid.uuid4().hex[:16]}" if needs_fs else None
         services, self._stop_main = await d.resources.enter_async_context(
             compose_services(
@@ -147,7 +148,7 @@ class _ContainerDeployment(_DeploymentStrategy):
         )
         d.target_backends = dict(services)
         d.execution_backend = services[d.spec.workspace]
-        d.harness_backend = _prepare_harness_backend(d)
+        d.harness_backend = _prepare_harness_backend(d, harness)
         if d.harness_backend is not None:
             await d.own(d.harness_backend)
 
@@ -160,7 +161,9 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
     _internal: frozenset[str] = frozenset()
     _apply_internal_at_start: bool = True
 
-    async def start(self, d):
+    async def start(self, d, harness):
+        if harness is None and not d.tool_vms and d.spec is None:
+            return await _DirectDeployment().start(d, harness)
         native = isinstance(d.spec, ServicesSpec)
         services = d.spec.services if native else {}
         if native:
@@ -171,7 +174,7 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             raise ValueError(f"tool server VM name collides with task service: {names}")
         members = {**services, **d.tool_vms}
         d.execution_backend.env = d.env
-        d.harness_backend = _prepare_harness_backend(d)
+        d.harness_backend = _prepare_harness_backend(d, harness)
         assert d.harness_backend is None or isinstance(d.harness_backend, PrimeBackend)
         vms = await d.resources.enter_async_context(
             private_network(
@@ -227,7 +230,7 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         async with super().verifier(deployment, config, env) as backend:
             yield backend
 
-    async def start(self, d):
+    async def start(self, d, harness):
         from verifiers.v1.runtimes.native_compose import NativeProcesses, prepare_native
 
         services = await prepare_native(
@@ -264,7 +267,7 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
             networks=networks_by_name,
             internal=internal,
         )
-        await super().start(d)
+        await super().start(d, harness)
         processes = self._processes = NativeProcesses(services)
 
         async def stop_processes():
@@ -297,6 +300,6 @@ def _deployment_strategy(d: Deployment) -> _DeploymentStrategy:
                 "cannot run Compose services; use ServicesSpec on Prime or local Docker"
             )
         return _ContainerDeployment()
-    if isinstance(backend, PrimeBackend) and (d.harness or d.tool_vms):
+    if isinstance(backend, PrimeBackend):
         return _PrivateNetworkDeployment()
     return _DirectDeployment()

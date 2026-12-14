@@ -12,8 +12,8 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
-from verifiers.v1.runtimes.deployment import ExecutionConnection
+from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import ToolCall
@@ -152,9 +152,8 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
     async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
         home = self.trace_home(env.trace)
         await self.install_skills(env, f"{home}/skills", mirror=True)
-        command = prepare_remote_bridge(
-            env.execution_url,
-            env.secret,
+        command = await worker_command(
+            env,
             "codex",
             protocol="codex",
         )

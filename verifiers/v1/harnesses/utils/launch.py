@@ -5,7 +5,7 @@ import sys
 import uuid
 from abc import abstractmethod
 from collections.abc import Sequence
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
@@ -14,11 +14,20 @@ from verifiers.v1.acp import ACPHarness
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harness import ExecutionEnv, Harness
-from verifiers.v1.harnesses.utils import compaction, core, mcp
-from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
+from verifiers.v1.harnesses.utils import (
+    compaction,
+    core,
+    execution_bridge,
+    gate_client,
+    mcp,
+)
+from verifiers.v1.harnesses.utils.remote_shell import (
+    WorkspaceShellTools,
+    shell_tool_names,
+)
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
-from verifiers.v1.task import TaskData
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.types import Messages
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -42,21 +51,59 @@ class CompactionConfig(BaseConfig):
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
-async def stage_text(runtime: Runtime, text: str, suffix: str) -> str:
-    """Use a private, per-launch file to keep prompts and secrets off argv."""
-    path = runtime.temp_path(f"vf-{uuid.uuid4().hex}.{suffix}")
-    await runtime.write(path, text.encode())
-    return path
-
-
-async def stage_program(
-    runtime: Runtime, source: str, *, python: str | None = None
+async def _stage_program(
+    runtime: Runtime, source: str, request: dict, *, python: str | None = None
 ) -> list[str]:
-    """The dedicated harness image already contains the program's dependencies."""
-    path = await stage_text(runtime, source, "py")
+    """The prepared interpreter gets a private request file, keeping prompts and keys off argv."""
     if python is None:
-        python = sys.executable if runtime.config.type == "subprocess" else "python3"
-    return [python, "-I", "-u", path]
+        python = sys.executable if runtime.type == "subprocess" else "python3"
+    prefix = runtime.temp_path(f"vf-{uuid.uuid4().hex}")
+    script, config = f"{prefix}.py", f"{prefix}.json"
+    await asyncio.gather(
+        runtime.write(script, source.encode()),
+        runtime.write(config, json.dumps(request).encode()),
+    )
+    return [python, "-I", "-u", script, config]
+
+
+async def stage_tool_program(
+    env: ExecutionEnv, target: str, source: str, *, python: str | None = None, **options
+) -> list[str]:
+    """Package a Python agent or hook with the same fail-closed workspace gate."""
+    return await _stage_program(
+        env.harness,
+        inspect.getsource(gate_client) + "\n" + source,
+        {
+            "api_key": env.secret,
+            "gate_url": env.gate_url,
+            "native_tools": sorted(shell_tool_names(target.replace("-", "_"))),
+            **options,
+        },
+        python=python,
+    )
+
+
+async def worker_command(
+    env: ExecutionEnv,
+    worker: str,
+    *,
+    protocol: Literal["raw", "rlm", "prime", "codex"],
+    mcp_configs: dict[str, dict] | None = None,
+    python: str | None = None,
+) -> list[str]:
+    """Connect the agent's stdio to a registered worker in the workspace."""
+    return await _stage_program(
+        env.harness,
+        inspect.getsource(execution_bridge),
+        {
+            "base_url": env.base_url,
+            "secret": env.secret,
+            "worker": worker,
+            "protocol": protocol,
+            "mcp_configs": mcp_configs or {},
+        },
+        python=python,
+    )
 
 
 class MountedACPHarness(ACPHarness[ConfigT]):
@@ -68,11 +115,9 @@ class MountedACPHarness(ACPHarness[ConfigT]):
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
-    async def remote_tools(
-        self, runtime: Runtime, data: TaskData
-    ) -> WorkspaceShellTools:
+    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
         return WorkspaceShellTools(
-            runtime,
+            connection.runtime,
             self.HARNESS_TARGET.replace("-", "_"),
             tuple(self.config.disabled_tools or ()),
         )
@@ -147,8 +192,5 @@ async def run_python_program(
     runtime: Runtime, env: dict[str, str], source: str, request: dict
 ) -> ProgramResult:
     """Pass a program its private JSON request file as the only argument."""
-    program, path = await asyncio.gather(
-        stage_program(runtime, source),
-        stage_text(runtime, json.dumps(request), "json"),
-    )
-    return await runtime.run([*program, path], env, program=current_program.get())
+    command = await _stage_program(runtime, source, request)
+    return await runtime.run(command, env, program=current_program.get())

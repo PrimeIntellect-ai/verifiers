@@ -4,8 +4,7 @@ from typing import Literal
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harnesses.utils.launch import ChatHarness, CompactionConfig
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
+from verifiers.v1.runtimes.execution import ExecutionConnection
 
 # Frames the model as a coding agent and names its tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when enabled.
@@ -38,11 +37,9 @@ class BashHarness(ChatHarness[BashHarnessConfig]):
             for pattern in self.config.disabled_tools or ()
         )
 
-    async def remote_tools(
-        self, runtime: Runtime, data: TaskData
-    ) -> WorkspaceShellTools:
+    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
         return WorkspaceShellTools(
-            runtime, "bash", tuple(self.config.disabled_tools or ())
+            connection.runtime, "bash", tuple(self.config.disabled_tools or ())
         )
 
     def _chat_options(self):

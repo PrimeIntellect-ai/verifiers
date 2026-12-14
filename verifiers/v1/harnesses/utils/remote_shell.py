@@ -383,12 +383,11 @@ class WorkspaceShellTools:
     def __post_init__(self) -> None:
         self.native_tools = shell_tool_names(self.harness)
 
-    async def aclose(self, *, abandon: bool = False) -> None:
-        if not abandon:
-            await asyncio.gather(
-                *(self._kill_job(job) for job in self._jobs.values()),
-                return_exceptions=True,
-            )
+    async def aclose(self) -> None:
+        await asyncio.gather(
+            *(self._kill_job(job) for job in self._jobs.values()),
+            return_exceptions=True,
+        )
 
     async def _job_command(self, script: str, *args: str) -> str:
         async with asyncio.timeout(5):
@@ -538,15 +537,13 @@ class WorkspaceShellTools:
                     cwd=raw_args.get("cwd") or None,
                 )
             output = {
-                "stdout": result.stdout,
-                "stderr": result.stderr,
+                "output": result.stdout + result.stderr,
                 "returncode": result.exit_code,
                 "exception_info": "",
             }
         except TimeoutError:
             output = {
-                "stdout": "",
-                "stderr": "",
+                "output": "",
                 "returncode": -1,
                 "exception_info": "Command timed out",
             }

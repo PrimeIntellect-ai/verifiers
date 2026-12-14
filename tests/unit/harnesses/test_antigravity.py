@@ -1,6 +1,7 @@
 """Contract tests for the Antigravity harness configuration and setup."""
 
 import json
+import shlex
 
 import pytest
 from test_prompt_transport import RecordingRuntime, make_exec_env
@@ -80,14 +81,17 @@ async def test_antigravity_disabled_tools_and_tool_gate_hooks() -> None:
     )
     runtime = RecordingRuntime()
     env = make_exec_env(runtime, model="google/gemini-3.8-flash")
-    acp = await harness.prepare_acp(env)
+    await harness.prepare_acp(env)
 
     state_dir = harness.state_dir(env.trace)
     hooks = json.loads(runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode())
     assert hooks["vf-disabled-tools"]["PreToolUse"][0]["matcher"] == "^(run_command)$"
     assert hooks["vf-tool-gate"]["PreToolUse"][0]["matcher"] == "*"
-    assert acp.env["VF_AGY_GATE_URL"] == "http://127.0.0.1:9999/tool"
-    assert acp.env["VF_AGY_GATE_SECRET"] == "secret"
+    command = hooks["vf-tool-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+    config = json.loads(runtime.files[shlex.split(command)[-1]])
+    assert config["gate_url"] == env.gate_url and config["api_key"] == env.secret
+    assert config["native_tools"] == ["run_command"]
+    assert env.secret not in command
 
     both_harness = AntigravityHarness(
         AntigravityHarnessConfig(disabled_tools=["run_command"], web_search=False)

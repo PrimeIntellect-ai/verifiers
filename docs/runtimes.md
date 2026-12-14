@@ -1,14 +1,16 @@
 # Runtimes
 
-A `Runtime` provides command and file access inside a sandbox with immutable user, `HOME`, and environment bindings. Task and harness hooks receive it as `runtime: vf.Runtime`, while configuration fields such as `agent.runtime` (and `--env.agent.runtime.type`, which defaults to `prime`) describe the runtime policy used to provision the sandbox. Because Python task hooks like `setup`, `finalize`, and `@vf.reward` always execute in the evaluator process, use their `runtime` parameter whenever you want to read files or run commands inside the sandbox; calling `Path(...).read_text()` directly reads from the evaluator host instead.
+By default, Prime runs the harness and task workspace in separate VMs on a private LAN. Harnesses with file tools use FUSE to mount the workspace's working directory at the same path. Docker runs the pair locally and shares that directory through a named volume.
+
+Task hooks receive the workspace as `runtime: vf.Runtime`, with fixed user, `HOME` and environment bindings. They run in the evaluator, so use `runtime` to access sandbox files and commands. A direct `Path(...).read_text()` reads from the evaluator host. Harnesses receive both runtimes through [`ExecutionEnv`](harnesses.md). Set `agent.runtime` or `--env.agent.runtime.type` to choose the provider.
 
 ## Capabilities
 
 Every runtime runs commands, reads and writes files, and starts background services. The runtimes differ in where they run and which features they support:
 
-- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
-- **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
 - **`prime`** runs the harness and workspace in separate Prime VMs. It uses your Prime Intellect credentials, supports high-concurrency evaluation and training, and enforces hard `disk` limits.
+- **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
+- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
 - **`custom`** loads a runtime from your own package. See [runtime plugins](#runtime-plugins).
 
 Each runtime declares its features through its backend's class attributes, and network policy support through its config. Before it provisions anything, the framework refuses a run that needs a feature the runtime does not declare. The error names the runtime and the missing feature.

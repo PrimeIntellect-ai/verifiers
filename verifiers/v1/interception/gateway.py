@@ -1,29 +1,12 @@
-"""Host Gateway routes for split harness-side session servers.
-
-Runs on the existing multiplexed `InterceptionServer` listener on the cluster/evaluator
-host so training's ZMQ, `TrainClient`, `ElasticRendererPool`, cluster-local vLLM HTTP,
-and numpy `TurnTokens`/`routed_experts` never leave the cluster worker process.
-
-Endpoints mounted under `/gateway/*` (authenticated by the rollout's `model_secret`):
-- `POST /gateway/turn`: Execute one policy-approved model turn, commit token-bearing
-  `MessageNode`s on the host `Trace`, and return provider bytes + semantic metadata
-  (never sending numpy arrays across the tunnel).
-- `POST /gateway/turn/{node}/outcome`: Record post-response `@intercept`/`@stop`
-  outcomes from the harness-side session server onto the host `Trace` while preserving
-  sampled training tokens and MoE routing.
-- `POST /gateway/stop`: Record a pre-turn stop or framework limit (`RolloutLimits`,
-  `@vf.stop(Trace)`, `@vf.stop(Request)`).
-- `POST /gateway/workspace-auth`: Mint/refresh a per-sandbox scoped gateway auth blob
-  for the rollout's workspace VM (`POST /sandbox/{workspace_id}/auth`).
-- `POST /gateway/judge`: Execute a `vf.Judge` completion on the host using host
-  credentials for `@intercept`/`@stop` hooks running in the harness sandbox.
+"""The evaluator keeps provider credentials, training tokens and routing data.
+The harness VM runs hooks and reports their outcomes against host trace nodes.
 """
 
 from __future__ import annotations
 
 import base64
 import json
-import time
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -32,37 +15,31 @@ from pydantic import TypeAdapter, ValidationError
 from verifiers.v1 import graph
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.errors import RolloutError, TaskError
-from verifiers.v1.semantic import ACPInfo, routing_session_id
-from verifiers.v1.session import RolloutSession
-from verifiers.v1.trace import InterceptRecord
-from verifiers.v1.types import AssistantMessage, Message, Response, Tool, Usage
+from verifiers.v1.errors import TaskError
+from verifiers.v1.semantic import ACPInfo
+from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
+from verifiers.v1.trace import InterceptRecord, ModelCall
+from verifiers.v1.types import AssistantMessage, Response, Tool, Usage
 from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
-    from verifiers.v1.interception.server import InterceptionServer
+    from verifiers.v1.interception.server import InterceptionServer, SessionHandler
 
 logger = get_logger(__name__)
 
 _DIALECTS_BY_NAME: dict[str, Dialect] = {d.name: d for d in DIALECTS}
-_MESSAGES_ADAPTER = TypeAdapter(list[Message])
 _TOOLS_ADAPTER = TypeAdapter(list[Tool])
 _REWRITES_ADAPTER = TypeAdapter(list[InterceptRecord])
 
 
-def register_gateway_routes(server: InterceptionServer, app: web.Application) -> None:
-    """Attach the split Host Gateway endpoints onto `InterceptionServer`'s aiohttp app."""
-    app.router.add_post("/gateway/turn", lambda req: handle_gateway_turn(server, req))
-    app.router.add_post(
-        "/gateway/turn/{node}/outcome",
-        lambda req: handle_gateway_outcome(server, req),
-    )
-    app.router.add_post("/gateway/stop", lambda req: handle_gateway_stop(server, req))
-    app.router.add_post(
-        "/gateway/workspace-auth",
-        lambda req: handle_gateway_workspace_auth(server, req),
-    )
-    app.router.add_post("/gateway/judge", lambda req: handle_gateway_judge(server, req))
+def gateway_routes(server: InterceptionServer) -> dict[str, SessionHandler]:
+    return {
+        "/gateway/turn": partial(handle_gateway_turn, server),
+        "/gateway/turn/{node}/outcome": handle_gateway_outcome,
+        "/gateway/stop": handle_gateway_stop,
+        "/gateway/workspace-auth": handle_gateway_workspace_auth,
+        "/gateway/judge": handle_gateway_judge,
+    }
 
 
 def _apply_outcome_to_trace(
@@ -88,6 +65,13 @@ def _apply_outcome_to_trace(
     req_rewrites = _REWRITES_ADAPTER.validate_python(
         payload.get("request_rewrites") or []
     )
+    if req_rewrites:
+        nodes = dict(
+            zip(payload["path"], graph.path_node_ids(session.trace, node), strict=True)
+        )
+        for rewrite in req_rewrites:
+            if rewrite.node in nodes:
+                rewrite.node = nodes[rewrite.node]
     metrics = [(str(k), float(v)) for k, v in (payload.get("metrics") or {}).items()]
     stop = payload.get("stop")
     stop_tuple = (
@@ -98,6 +82,9 @@ def _apply_outcome_to_trace(
         session.trace.nodes[node].message = msg
         # A replay of the rewritten prompt must resolve to this same sampled node.
         session.trace._head_index.clear()
+    # Concurrent replies can commit in a different order on the two VMs.
+    for rewrite in resp_rewrites:
+        rewrite.node = node
     session.trace.response_rewrites.extend(resp_rewrites)
     session.trace.request_rewrites.extend(req_rewrites)
     for name, value in metrics:
@@ -110,13 +97,12 @@ def _apply_outcome_to_trace(
 
 
 async def handle_gateway_turn(
-    server: InterceptionServer, request: web.Request
+    server: InterceptionServer,
+    request: web.Request,
+    session: RolloutSession,
+    payload: dict,
 ) -> web.StreamResponse:
     """`POST /gateway/turn`: run one policy-approved model call on the host."""
-    parsed = await server._read_authorized_json(request)
-    if isinstance(parsed, web.Response):
-        return parsed
-    session, payload = parsed
     dialect_name = payload.get("dialect")
     dialect = _DIALECTS_BY_NAME.get(str(dialect_name))
     if dialect is None:
@@ -145,13 +131,7 @@ async def _handle_gateway_turn_inner(
     payload: dict[str, Any],
     body: dict[str, Any],
 ) -> web.StreamResponse:
-    from verifiers.v1.interception.server import (
-        _buffered_stream,
-        _call_upstream,
-        _capture_response,
-        _claim_turn,
-        _completion_response,
-    )
+    from verifiers.v1.interception.server import ModelExchange, _claim_turn
 
     # Apply any piggybacked post-response outcomes from previous turns before sampling.
     for prev in payload.get("prev_outcomes") or ():
@@ -165,7 +145,6 @@ async def _handle_gateway_turn_inner(
     attempt = await _claim_turn(request, session)
     if isinstance(attempt, web.StreamResponse):
         return attempt
-    existing = attempt.request
     if session.stopped:
         await session.flowing.wait()
         return web.json_response(
@@ -187,9 +166,6 @@ async def _handle_gateway_turn_inner(
         parsed_req = dialect.parse_request(body)
         acp_raw = payload.get("acp")
         acp = ACPInfo.model_validate(acp_raw) if acp_raw is not None else None
-        req_rewrites = _REWRITES_ADAPTER.validate_python(
-            payload.get("request_rewrites") or []
-        )
     except (ValueError, ValidationError) as err:
         return web.json_response({"error": str(err)}, status=400)
     prompt_messages = parsed_req.messages
@@ -199,120 +175,40 @@ async def _handle_gateway_turn_inner(
         str(k): str(v) for k, v in (payload.get("upstream_headers") or {}).items()
     }
     policy_paths = [str(p) for p in (payload.get("policy_paths") or ())]
-    upstream_session_id = routing_session_id(
-        session.trace.id, acp.agent_session_id if acp is not None else None
+    turn = graph.prepare_turn(session.trace, prompt_messages, tools, dialect.name)
+    exchange = ModelExchange(
+        request, attempt, client, ctx, dialect, streaming, upstream_headers, acp
+    )
+    return await exchange.sample(
+        body, turn, policy_paths, needs_raw=bool(payload.get("needs_raw"))
     )
 
-    turn = graph.prepare_turn(session.trace, prompt_messages, tools, dialect.name)
-    session.trace.preview(turn, turn.tail)
-    if session.on_turn_input is not None:
-        on_input, session.on_turn_input = session.on_turn_input, None
-        on_input()
 
-    async def execute_turn() -> web.Response:
-        session.error = None
-        call_response: Response | None = None
-        events: bytes | None = None
-        node: int | None = None
-        error: BaseException | None = None
-        started = time.time()
-        try:
-            try:
-                call_response, events = await _call_upstream(
-                    client,
-                    ctx,
-                    dialect,
-                    streaming,
-                    upstream_headers,
-                    upstream_session_id,
-                    body,
-                    turn,
-                )
-                if session.released:
-                    return web.json_response({"error": "rollout concluded"}, status=409)
-                with session.committing():
-                    node = turn.commit(call_response)
-                    if req_rewrites:
-                        session.trace.request_rewrites.extend(req_rewrites)
-                    existing.node = node
-            except Exception as e:  # noqa: BLE001
-                error = e
-                if isinstance(e, RolloutError):
-                    session.error = e
-                status_code = (
-                    getattr(e, "status_code", 502)
-                    if isinstance(e, RolloutError)
-                    else 502
-                )
-                logger.warning(
-                    "Gateway model call failed - %s: %s", type(e).__name__, clip(str(e))
-                )
-                return web.json_response(
-                    {
-                        "error": str(e),
-                        "error_type": type(e).__name__,
-                        "status_code": status_code,
-                    },
-                    status=status_code,
-                )
-            except BaseException as e:
-                error = e
-                raise
-        finally:
-            if node is None:
-                turn.abandon()
-            server.record_call(
-                session,
-                dialect,
-                body,
-                started,
-                node=node,
-                streaming=streaming,
-                finish_reason=call_response.finish_reason if call_response else None,
-                usage=call_response.usage if call_response else None,
-                error=error,
-                policy_paths=policy_paths,
-                acp=acp,
-            )
+def gateway_reply(
+    response: Response, events: bytes | None, call: ModelCall, needs_raw: bool
+) -> web.Response:
+    from verifiers.v1.interception.server import _completion_response
 
-        assert node is not None and call_response is not None
-        # Training tokens stay on the host. The harness frames generated streams.
-        # Relayed SSE needs a second, parsed copy only for response hooks.
-        response = call_response.model_dump(mode="json", exclude={"tokens"})
-        if events is None or payload.get("needs_raw"):
-            response["raw"] = call_response.raw
-        resp = _completion_response(
-            {
-                "node": node,
-                "response": response,
-                "events": base64.b64encode(events).decode("ascii")
-                if events is not None
-                else None,
-                "call": session.trace.calls[-1].model_dump(mode="json"),
-            }
-        )
-        existing.response = _capture_response(resp)
-        existing.completed_at = time.monotonic()
-        return resp
-
-    async def answer() -> web.Response:
-        reply = await execute_turn()
-        await session.flowing.wait()
-        existing.sent = True
-        existing.completed_at = time.monotonic()
-        return reply
-
-    return await _buffered_stream(request, None, answer())
+    # Keep training tokens on the evaluator. Forward a second, parsed copy
+    # of relayed SSE only when the harness needs to run response hooks.
+    data = response.model_dump(mode="json", exclude={"tokens"})
+    if events is None or needs_raw:
+        data["raw"] = response.raw
+    return _completion_response(
+        {
+            "response": data,
+            "events": base64.b64encode(events).decode("ascii")
+            if events is not None
+            else None,
+            "call": call.model_dump(mode="json"),
+        }
+    )
 
 
 async def handle_gateway_outcome(
-    server: InterceptionServer, request: web.Request
+    request: web.Request, session: RolloutSession, body: dict
 ) -> web.Response:
     """`POST /gateway/turn/{node}/outcome`: record post-response hook outcomes."""
-    parsed = await server._read_authorized_json(request)
-    if isinstance(parsed, web.Response):
-        return parsed
-    session, body = parsed
     try:
         node = int(request.match_info["node"])
     except ValueError:
@@ -327,13 +223,9 @@ async def handle_gateway_outcome(
 
 
 async def handle_gateway_stop(
-    server: InterceptionServer, request: web.Request
+    _request: web.Request, session: RolloutSession, body: dict
 ) -> web.Response:
     """`POST /gateway/stop`: record a limit, stop verdict or hook failure."""
-    parsed = await server._read_authorized_json(request)
-    if isinstance(parsed, web.Response):
-        return parsed
-    session, body = parsed
     if isinstance(error := body.get("error"), str):
         # Hooks run inside the harness VM. Wake the host rollout with the
         # original failure before the harness can retry or mask it.
@@ -346,7 +238,7 @@ async def handle_gateway_stop(
     try:
         with session.committing():
             if "prompt" in body and body["prompt"] is not None:
-                prompt_messages = _MESSAGES_ADAPTER.validate_python(body["prompt"])
+                prompt_messages = MESSAGES_ADAPTER.validate_python(body["prompt"])
                 tools = _TOOLS_ADAPTER.validate_python(body.get("tools") or [])
                 dialect_name = body.get("dialect")
                 turn = graph.prepare_turn(
@@ -365,14 +257,9 @@ async def handle_gateway_stop(
 
 
 async def handle_gateway_workspace_auth(
-    server: InterceptionServer, request: web.Request
+    _request: web.Request, session: RolloutSession, _body: dict
 ) -> web.Response:
     """`POST /gateway/workspace-auth`: mint/refresh scoped workspace gateway auth."""
-    session = server._authorized_tool_session(request)
-    if session is None:
-        return web.json_response({"error": "unauthorized"}, status=401)
-    if session.released:
-        return web.json_response({"error": "rollout concluded"}, status=409)
     provider = session.workspace_auth_provider
     if provider is None:
         return web.json_response({"error": "workspace auth unavailable"}, status=409)
@@ -389,15 +276,11 @@ async def handle_gateway_workspace_auth(
 
 
 async def handle_gateway_judge(
-    server: InterceptionServer, request: web.Request
+    _request: web.Request, session: RolloutSession, body: dict
 ) -> web.Response:
     """`POST /gateway/judge`: run a `vf.Judge` or `vf.DecisionJudge` call on the host."""
     from verifiers.v1.clients.base import build_async_openai
 
-    parsed = await server._read_authorized_json(request)
-    if isinstance(parsed, web.Response):
-        return parsed
-    session, body = parsed
     try:
         raw_cfg = body.get("judge_config") or {}
         kind = str(body.get("kind") or "chat")

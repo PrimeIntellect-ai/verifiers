@@ -12,7 +12,6 @@ from verifiers.v1 import grading
 from verifiers.v1.configs.scoring import resolve_scoring
 from verifiers.v1.errors import SandboxError, TaskError
 from verifiers.v1.grading import grade_submission, scoring_network
-from verifiers.v1.runtimes import deployment
 from verifiers.v1.runtimes.base import RuntimeBackend
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.compile import resolve_runtime_config
@@ -82,18 +81,7 @@ async def test_grade_submission_widens_from_the_agents_runtime(monkeypatch):
     async def grade_task(task, trace, config, *args, **kwargs):
         graded.append(config)
 
-    class Deployment:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def start(self):
-            pass
-
-        async def close(self):
-            pass
-
     monkeypatch.setattr(grading, "grade_task", grade_task)
-    monkeypatch.setattr(deployment, "Deployment", Deployment)
     task = vf.Task(
         vf.TaskData(
             prompt="",

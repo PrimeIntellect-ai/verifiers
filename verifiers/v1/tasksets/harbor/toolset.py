@@ -5,7 +5,7 @@ import os
 import secrets
 import sys
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
@@ -19,13 +19,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, Tool
 from pydantic_config import BaseConfig
 
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.launch import worker_command
 from verifiers.v1.harnesses.utils.mcp import MCPConnection
-from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
 from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.launch import install_in_runtime, serve_in_runtime
-from verifiers.v1.mcp.toolset import WorkspaceToolset
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.deployment import ExecutionConnection
+from verifiers.v1.mcp.toolset import Toolset
+from verifiers.v1.runtimes.deployment import Deployment
 
 
 class HarborMCPConfig(BaseConfig):
@@ -33,22 +33,19 @@ class HarborMCPConfig(BaseConfig):
     """One declaration already validated by Harbor's task parser."""
 
 
-class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
+class HarborMCPAdapter(Toolset[HarborMCPConfig]):
+    CHECKPOINTABLE = True
+
     @property
     def server_name(self) -> str:
         return self.config.server["name"]
 
     @asynccontextmanager
-    async def serve_workspace(
-        self,
-        harness: Runtime,
-        connection: ExecutionConnection,
-        endpoint: str,
-        secret: str,
-        *,
-        hosts: Mapping[str, str] | None = None,
+    async def serve(
+        self, env: ExecutionEnv, *, deployment: Deployment, **options
     ) -> AsyncIterator[MCPEndpoint]:
-        workspace = connection.runtime
+        workspace, harness = env.workspace, env.harness
+        hosts = deployment.hosts
         config = self.config
         spec = config.server
         if spec["transport"] == "stdio":
@@ -78,20 +75,11 @@ class HarborMCPAdapter(WorkspaceToolset[HarborMCPConfig]):
                         }
                     )
             # Task-local HTTP and SSE URLs must resolve inside the workspace.
-            python = (
-                sys.executable
-                if workspace.type == "subprocess"
-                else await install_in_runtime(type(self), workspace, label="Harbor MCP")
-            )
+            python = await install_in_runtime(type(self), workspace, label="Harbor MCP")
             worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
         name = f"harbor-{uuid.uuid4().hex}"
-        connection.register(name, worker, {})
-        command = prepare_remote_bridge(
-            endpoint,
-            secret,
-            name,
-            python=sys.executable if harness.type == "subprocess" else "python3",
-        )
+        env.bridge.register(name, worker, {})
+        command = await worker_command(env, name, protocol="raw")
         # Only this trusted relay command is launched in the harness. The task receives
         # its workspace environment and never sees the evaluator or MCP credential.
         frontend = type(self)(

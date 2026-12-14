@@ -27,7 +27,7 @@ Routing traffic through the interception server enables several things beyond fo
 
 ## Harness session server
 
-On Prime, `HarnessSessionServer` listens on the harness VM’s loopback interface. It gates tools, manages any FUSE mount, and connects to the workspace using credentials scoped to that VM. Model turns cross the tunnel via `POST /gateway/turn`. The evaluator handles a dropped tunnel as follows.
+On Prime, `HarnessSessionServer` listens on the harness VM’s loopback interface. It gates tools and connects to the workspace using credentials scoped to that VM. For harnesses that edit files, FUSE sends operations to the session server over a private Unix socket. The server forwards them to a persistent worker in the workspace over the local network. Model turns cross the tunnel via `POST /gateway/turn`. The evaluator handles a dropped tunnel as follows.
 
 - While the tunnel cannot be reached, `HarnessSessionServer` retries the model call for up to 5 minutes, so the harness does not see a tunnel that reconnects.
 - When a tunnel is lost for good, its interception server opens a new tunnel and reconfigures each session server with the new URL. A model call that was in flight retries with the same idempotency key; the host joins it to the call it already serves, so the trace gets no second turn.

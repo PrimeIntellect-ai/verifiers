@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     # Annotation-only: `Trace`, `MCPEndpoint`, and `ExecutionConnection` appear in
     # signatures only, keeping this module free of interception/mcp import cycles.
     from verifiers.v1.mcp.auth import MCPEndpoint
-    from verifiers.v1.runtimes.deployment import ExecutionConnection
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.trace import Trace
 
 logger = get_logger(__name__)
@@ -123,7 +123,7 @@ class RemoteToolHandler(Protocol):
 
     async def __call__(self, call: ToolCall) -> ToolMessage: ...
 
-    async def aclose(self, *, abandon: bool = False) -> None: ...
+    async def aclose(self) -> None: ...
 
 
 @dataclass(frozen=True, repr=False)
@@ -157,10 +157,6 @@ class ExecutionEnv:
     @property
     def gate_url(self) -> str:
         return f"{self.base_url}/tool"
-
-    @property
-    def execution_url(self) -> str:
-        return f"{self.base_url}/execution"
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -270,10 +266,8 @@ class Harness(ABC, Generic[ConfigT]):
     async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Provision and register native processes in the workspace before launch."""
 
-    async def remote_tools(
-        self, runtime: Runtime, data: TaskData
-    ) -> RemoteToolHandler | None:
-        """Bind workspace tools. Use setup_worker() for native processes."""
+    def remote_tools(self, connection: ExecutionConnection) -> RemoteToolHandler | None:
+        """Bind workspace tools to the connection prepared by setup_worker()."""
         return None
 
     def can_gate_tool(self, call: ToolCall) -> bool:

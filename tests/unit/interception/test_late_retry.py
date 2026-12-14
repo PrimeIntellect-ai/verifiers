@@ -7,6 +7,7 @@ a second turn under the same parent, and the lost reply would end its own branch
 
 import asyncio
 from typing import Self
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -107,6 +108,7 @@ async def gateway(tmp_path):
         aiohttp.ClientSession() as http,
     ):
         evaluator, harness = _session(model.url), _session("http://127.0.0.1:9/v1")
+        evaluator.workspace_auth_provider = AsyncMock()
         secret, state = host.register(evaluator)
         sock = str(tmp_path / "control.sock")
         server = HarnessSessionServer(
@@ -153,6 +155,75 @@ async def test_split_session_distinguishes_repeated_prompts_from_retries(gateway
     assert len(evaluator.trace.calls) == len(harness.trace.calls) == 3
 
 
+@pytest.mark.parametrize("stop", [False, True])
+async def test_prepared_user_rewrite_follows_its_node_once(gateway, stop):
+    evaluator, harness, send, ctrl = gateway
+
+    def edit(request: vf.Request):
+        request.messages[-1].content += " edited"
+        return request
+
+    def done(request: vf.Request):
+        return True
+
+    harness.request_interceptors.append(edit)
+    if stop:
+        harness.request_stops.append(done)
+    response = await ctrl.post(
+        "http://localhost/prepare_users", json={"messages": _messages(0)}
+    )
+    prompt = (await response.json())["messages"]
+    assert prompt[0]["content"] == "u1 edited"
+    headers = {"Idempotency-Key": "turn"}
+    assert (await send(prompt, **headers)).status == (400 if stop else 200)
+    if stop:
+        assert evaluator.trace.stop_condition == "done", evaluator.aborted
+    else:
+        assert (await send(prompt, **headers)).status == 200
+        # The next turn carries the prior outcome, even after a replay.
+        assert (await send([*prompt, *_messages(1)[1:]])).status == 200
+    (record,) = evaluator.trace.request_rewrites
+    assert record.handler == "edit" and record.node == 0
+    assert evaluator.trace.nodes[record.node].message.content == "u1 edited"
+
+
+async def test_concurrent_hooks_keep_their_trace_nodes(gateway):
+    evaluator, harness, send, _ = gateway
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    def edit(request: vf.Request):
+        message = request.messages[-1]
+        message.content += " edited"
+        return request, {"text": message.content}
+
+    async def rewrite(response: Response):
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+            response.message.content = "first reply"
+        else:
+            response.message.content = "second reply"
+        return response, {"text": response.message.content}
+
+    harness.request_interceptors.append(edit)
+    harness.response_interceptors.append(rewrite)
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(send([{"role": "user", "content": "first"}]))
+        await started.wait()
+        try:
+            assert (await send([{"role": "user", "content": "second"}])).status == 200
+        finally:
+            finish.set()
+        assert (await first).status == 200
+        # The evaluator committed first then second. The daemon did the reverse.
+        assert (await send(_messages(0))).status == 200
+
+    trace = evaluator.trace
+    assert len(trace.request_rewrites) == len(trace.response_rewrites) == 2
+    for record in [*trace.request_rewrites, *trace.response_rewrites]:
+        assert trace.nodes[record.node].message.content == record.info["text"]
+
+
 async def test_split_stop_can_quiesce_while_the_gateway_is_held(gateway):
     evaluator, harness, send, ctrl = gateway
     waiting = asyncio.Event()
@@ -182,6 +253,33 @@ async def test_split_stop_can_quiesce_while_the_gateway_is_held(gateway):
         await ctrl.post("http://localhost/resume")
         assert (await pending).status == 400
         assert evaluator.trace.stop_condition == "stop"
+
+
+async def test_retried_score_leaves_the_agent_trace_closed():
+    async with ScriptedModel() as model, InterceptionServer() as server:
+        session = _session(model.url)
+        session.judge_only = True
+        trace = session.trace
+        trace.stop("finished")
+        async with (
+            server.acquire(session) as (url, token, _),
+            aiohttp.ClientSession(
+                headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "grade"}
+            ) as http,
+        ):
+            for _ in range(2):
+                async with http.post(
+                    f"{url}/v1/chat/completions",
+                    json={"model": "scripted", "messages": _messages(0)},
+                ) as reply:
+                    assert reply.status == 200
+            async with http.post(f"{url}/tool", json={}) as reply:
+                assert reply.status == 401
+        assert model.requests == {1: 1}
+        assert (
+            trace.stop_condition == "finished" and not trace.nodes and not trace.calls
+        )
+        assert len(trace.info["judge_calls"]) == len(trace.extra_usage) == 1
 
 
 async def _rollout(retry_turn_2: bool, *, continue_after: bool):

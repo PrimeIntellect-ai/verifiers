@@ -79,15 +79,13 @@ async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspa
 
 
 @pytest.mark.parametrize(
-    ("harness", "name", "status", "output"),
+    ("harness", "name", "status"),
     [
-        ("mini_swe_agent", "bash", "returncode", "stdout"),
-        ("openclaw", "exec", "exitCode", "output"),
+        ("mini_swe_agent", "bash", "returncode"),
+        ("openclaw", "exec", "exitCode"),
     ],
 )
-async def test_noisy_shell_preserves_structured_exit_code(
-    harness, name, status, output
-):
+async def test_noisy_shell_preserves_structured_exit_code(harness, name, status):
     async with provision_runtime(SubprocessConfig()) as rt:
         handler = WorkspaceShellTools(rt, harness)
         script = "printf 'head%080000dtail' 1; exit 7"
@@ -97,7 +95,7 @@ async def test_noisy_shell_preserves_structured_exit_code(
         message = bound_tool_message((await handler(call)).model_dump())
     result = json.loads(message["content"])
     assert result[status] == 7
-    assert result[output].startswith("head") and result[output].endswith("tail")
+    assert result["output"].startswith("head") and result["output"].endswith("tail")
 
 
 def edit(path="note", old="before", new="after", call_id="edit-1"):
@@ -115,7 +113,7 @@ async def test_edit_uses_workspace_and_respects_gate(workspace, tmp_path, monkey
     await workspace.write("note", b"before\n")
     harness = BashHarness(BashHarnessConfig())
     data = vf.TaskData(prompt="go")
-    handler = await harness.remote_tools(workspace, data)
+    handler = harness.remote_tools(vf.ExecutionConnection(workspace))
     assert handler.native_tools == {"bash"}
 
     def policy(request: vf.Request):
@@ -253,7 +251,7 @@ def test_edit_failures_leave_file_untouched(tmp_path):
 async def test_disabled_edit_cannot_write(workspace, config):
     await workspace.write("note", b"before")
     harness = BashHarness(config)
-    handler = await harness.remote_tools(workspace, vf.TaskData())
+    handler = harness.remote_tools(vf.ExecutionConnection(workspace))
     assert not harness.needs_workspace_fs
     assert "edit" not in harness._chat_options()[1]
     assert handler.native_tools == {"bash"}

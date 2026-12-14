@@ -29,7 +29,7 @@ from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.fuse_mount import (
     _MAX_STAT_CACHE_ENTRIES,
     WorkspaceFSClient,
-    WorkspaceFuseMount,
+    _FuseClient,
     _make_fuse_ops,
 )
 from verifiers.v1.utils.loaders import (
@@ -86,13 +86,9 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
     monkeypatch.setattr(DockerBackend, "start", start)
     stopped = []
     monkeypatch.setattr(DockerBackend, "cleanup", lambda self: stopped.append(self))
-    d = (
-        ws.deploy(harness=HarnessSpec(needs_workspace_fs=True))
-        if needs_fs
-        else ws.deploy()
-    )
+    d = ws.deploy()
     try:
-        await d.start()
+        await d.start(HarnessSpec(needs_workspace_fs=needs_fs))
         harness = d.harness_backend
         assert isinstance(harness, DockerBackend) and harness is not ws
         assert set(started) == {ws, harness}
@@ -131,9 +127,9 @@ async def test_workspace_cannot_cover_private_harness_files(monkeypatch, workdir
 
     monkeypatch.setattr(DockerBackend, "start", start)
     monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
-    deployment = workspace.deploy(harness=HarnessSpec(needs_workspace_fs=True))
+    deployment = workspace.deploy()
     with pytest.raises(SandboxError, match="workspace mount"):
-        await deployment.start()
+        await deployment.start(HarnessSpec(needs_workspace_fs=True))
 
 
 class FuseOSError(OSError):
@@ -185,32 +181,31 @@ class _LoopRPC:
             raise OSError(errno.ETIMEDOUT, f"workspace-fs {op} timed out") from exc
 
 
-async def test_lost_workspace_reply_retries_reads_but_never_appends_twice():
+async def test_lost_workspace_reply_retries_reads_but_never_appends_twice(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-
-    from aiohttp import web
-    from aiohttp.test_utils import TestServer
-
-    from verifiers.v1.runtimes.fuse_mount import _HttpFSClient
 
     calls = []
     deadlines = []
     transports = []
 
-    async def handle(request):
-        transports.append(request.transport)
-        body = await request.json()
-        op = body["op"]
-        calls.append(op)
-        deadlines.append(body["expires"])
-        if calls.count(op) == 1:
-            request.transport.close()
-        return web.json_response({"ok": True})
+    async def handle(reader, writer):
+        try:
+            while line := await reader.readline():
+                transports.append(writer)
+                body = json.loads(line)
+                op = body["op"]
+                calls.append(op)
+                deadlines.append(body["expires"])
+                if calls.count(op) == 1:
+                    return
+                writer.write(b'{"ok":true}\n')
+                await writer.drain()
+        finally:
+            writer.close()
 
-    app = web.Application()
-    app.router.add_post("/workspace-fs", handle)
-    async with TestServer(app) as server:
-        client = _HttpFSClient(str(server.make_url("/workspace-fs")), "test")
+    path = str(tmp_path / "fs.sock")
+    async with await asyncio.start_unix_server(handle, path):
+        client = _FuseClient(path)
         with pytest.raises(OSError) as exc:
             await asyncio.to_thread(client.call, "write", fh=1, offset=0, data="WA==")
         assert exc.value.errno == errno.EIO
@@ -224,6 +219,7 @@ async def test_lost_workspace_reply_retries_reads_but_never_appends_twice():
         transports[-1].close()
         await asyncio.sleep(0)
         await asyncio.to_thread(client.call, "write", fh=1, offset=0, data="WA==")
+        client.close()
     assert calls == ["write", "stat", "stat", "stat", "write"]
     assert deadlines[1] == deadlines[2]
 
@@ -833,9 +829,6 @@ async def test_oversized_reply_resynchronizes_before_next_read(fs_worker, monkey
 
 
 async def test_persistent_fs_worker_over_execution_bridge(fs_worker, tmp_path) -> None:
-    with pytest.raises(ValueError, match="loopback /workspace-fs url"):
-        await WorkspaceFuseMount(mountpoint="/tmp/unused", url="", secret="").mount()
-
     ws_dir, fs, bridge = fs_worker
     (ws_dir / "hello.txt").write_text("from worker")
 

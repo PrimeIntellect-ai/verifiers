@@ -12,11 +12,6 @@ from verifiers.v1.configs.interception import (
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.interception.base import Interception, Slot
-from verifiers.v1.interception.gateway import register_gateway_routes
-from verifiers.v1.interception.harness_session import (
-    GatewayClient,
-    HarnessSessionServer,
-)
 from verifiers.v1.interception.launcher import HarnessSessionHandle
 from verifiers.v1.interception.pool import (
     ElasticInterceptionPool,
@@ -35,18 +30,12 @@ def requires_tunnel(
     server_configs: Iterable[BaseConfig] = (),
     shared: "Iterable[SharedToolServer]" = (),
 ) -> bool:
-    """Whether the interception must be exposed via a tunnel — some consumer is off the
-    host network: the harness itself, a live `shared` server in a remote runtime, or a
-    tool server config placing one there (each reaches the `/state` channel from
-    its own runtime). Task-format adapters share the harness's locality. Skipped as
-    non-consumers: a config-`url` server (external —
-    it connects out), and an `external` shared server (outside the state machinery
-    entirely). False means every consumer reaches the server at localhost."""
+    """Remote harnesses and managed remote tools must reach the evaluator."""
     from verifiers.v1.mcp.toolset import BaseToolsetConfig
 
     if not harness_is_local:
         return True
-    if any(not s.external and not s.local for s in shared):
+    if any(s.runtime is not None and not s.runtime.is_local for s in shared):
         return True
     return any(
         isinstance(config, BaseToolsetConfig)
@@ -107,9 +96,7 @@ __all__ = [
     "BaseInterceptionConfig",
     "ElasticInterceptionPool",
     "ElasticInterceptionPoolConfig",
-    "GatewayClient",
     "HarnessSessionHandle",
-    "HarnessSessionServer",
     "Interception",
     "InterceptionConfig",
     "InterceptionServer",
@@ -118,7 +105,6 @@ __all__ = [
     "StaticInterceptionPool",
     "StaticInterceptionPoolConfig",
     "make_interception",
-    "register_gateway_routes",
     "requires_tunnel",
     "serve_interception",
 ]

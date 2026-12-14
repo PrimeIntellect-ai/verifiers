@@ -16,14 +16,14 @@ from pydantic import (
 )
 from pydantic_config import BaseConfig
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
+from verifiers.v1.harnesses.utils.launch import worker_command
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.runtimes.deployment import ExecutionConnection
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
 from verifiers.v1.utils.logging import clip
 
@@ -37,65 +37,6 @@ WORKER_PYTHON_VERSION = "3.14"
 RLM_STATE_DIR = "/tmp/vf-rlm-state"
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
-
-_WORKER_CONNECTION = r"""
-import contextlib
-import os
-import re
-import socket
-import sys
-import threading
-import time
-
-from rlm.config import TcpExecutionConfig
-from rlm.execution_transport import TcpTransport
-
-def _read_port(arg):
-    if arg.isdigit():
-        return int(arg)
-    deadline = time.monotonic() + 60.0
-    pattern = re.compile(r"^listening on \S+:(\d+)$", re.MULTILINE)
-    while time.monotonic() < deadline:
-        try:
-            with open(arg, "r", errors="replace") as fh:
-                output = fh.read()
-        except OSError:
-            output = ""
-        if "vf-exec: worker exited" in output:
-            raise RuntimeError(f"rlm execution listener exited: {output[-2000:]}")
-        match = pattern.search(output)
-        if match:
-            return int(match.group(1))
-        time.sleep(0.05)
-    raise TimeoutError(f"rlm execution listener did not start: {output[-2000:]}")
-
-transport = TcpTransport(TcpExecutionConfig(
-    host="127.0.0.1", port=_read_port(sys.argv[1]),
-    token=os.environ.pop("RLM_EXECUTION_TOKEN"),
-))
-transport.connect()
-connection = transport.connection
-
-def forward_input():
-    try:
-        while data := os.read(sys.stdin.fileno(), 65536):
-            connection.sendall(data)
-    except OSError:
-        pass  # the execution session has closed
-    finally:
-        with contextlib.suppress(OSError):
-            connection.shutdown(socket.SHUT_WR)
-
-threading.Thread(target=forward_input, daemon=True).start()
-try:
-    while data := connection.recv(65536):
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
-finally:
-    transport.close()
-"""
-"""Workspace-side stdio for one native execution session. The loopback listener
-serves execution sessions while detached jobs remain available for grading."""
 
 
 class _SessionSnapshot(BaseModel):
@@ -285,21 +226,25 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                     + ", ".join(names)
                     + ". Use help(tool) for its signature."
                 )
-        # The listener outlives the stream so detached jobs survive until grading.
-        token = secrets.token_urlsafe(32)
-        log = await connection.start_background(
-            [*python, "-m", "rlm.execution", "--listen", "127.0.0.1", "--port", "0"],
-            {"RLM_EXECUTION_TOKEN": token, "RLM_HOME": self._home},
-        )
         connection.register(
             "rlm",
-            [*python, "-c", _WORKER_CONNECTION, log],
-            {"RLM_EXECUTION_TOKEN": token},
+            [*python, "-m", "rlm.execution"],
+            {"RLM_HOME": self._home},
+            keep_detached=True,
         )
 
-    def _runtime_metadata(
-        self, env: ExecutionEnv, system_prompt: str | None
-    ) -> JsonObject:
+    def _network_guidance(self, runtime: Runtime) -> bool | None:
+        if self.config.network_guidance is not None:
+            return self.config.network_guidance
+        # The rollout's runtime config already carries the task's network policy.
+        policy = runtime.config
+        if isinstance(policy, NetworkPolicyConfig) and not policy.allow:
+            return False
+        return None
+
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        await self.install_skills(env, f"{self._home}/skills", mirror=True)
         compaction = self.config.compaction
         policy_knobs: dict[str, Any] = {
             "max_depth": self.config.max_depth,
@@ -362,13 +307,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "leaf_append_to_system_prompt": self.config.leaf_append_to_system_prompt,
             "skills": list(self.config.builtin_skills),
             "kernel_env": dict(env.workspace.env),
-            "execution_command": prepare_remote_bridge(
-                env.execution_url,
-                env.secret,
-                "rlm",
-                protocol="rlm",
-                tool_url=env.gate_url,
-            ),
+            "execution_command": await worker_command(env, "rlm", protocol="rlm"),
             "execution_cwd": env.workspace.info.workdir,
             "search_api_key": self.config.resolved_env.get("SERPER_API_KEY"),
         }
@@ -380,27 +319,13 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             payload["network_block"] = env.workspace.config.block
         if self.config.builtin_tools is not None:
             payload["builtin_tools"] = list(self.config.builtin_tools)
-        return {RLM_RUNTIME_METADATA_KEY: payload}
-
-    def _network_guidance(self, runtime: Runtime) -> bool | None:
-        if self.config.network_guidance is not None:
-            return self.config.network_guidance
-        # The rollout's runtime config already carries the task's network policy.
-        policy = runtime.config
-        if isinstance(policy, NetworkPolicyConfig) and not policy.allow:
-            return False
-        return None
-
-    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(env.data)
-        await self.install_skills(env, f"{self._home}/skills", mirror=True)
         version = hashlib.sha256(self.config.version.encode()).hexdigest()
         return ACPConfig(
             env={**self.config.resolved_env, "RLM_HOME": self._home},
             command=[f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
             prompt=prompt,
             required_agent_metadata="ai.prime.rlm/execution-v1",
-            session_meta=self._runtime_metadata(env, system_prompt),
+            session_meta={RLM_RUNTIME_METADATA_KEY: payload},
         )
 
     def _consume_snapshot(self, trace: Trace, metadata: dict[str, Any]) -> None:

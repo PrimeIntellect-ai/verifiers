@@ -1,4 +1,4 @@
-import contextlib
+import asyncio
 import json
 import secrets
 from dataclasses import dataclass
@@ -10,58 +10,44 @@ import httpx
 from pydantic import model_validator
 
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.launch import (
-    ChatHarness,
-)
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
+from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
+from verifiers.v1.harnesses.utils.launch import ChatHarness
+from verifiers.v1.runtimes.base import collect_process
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.types import ToolCall, ToolMessage
 
 
 @dataclass
 class _BrowserRemoteTools:
-    runtime: Runtime
-    program: list[str]
-    env: dict[str, str]
-    native_tools: frozenset[str] = frozenset({"browser"})
+    connection: ExecutionConnection
+    native_tools = frozenset({"browser"})
 
-    async def aclose(self, *, abandon: bool = False) -> None:
-        return None
+    async def aclose(self) -> None:
+        pass
 
     async def __call__(self, call: ToolCall) -> ToolMessage:
-        if call.name != "browser":
-            return ToolMessage(
-                tool_call_id=call.id,
-                name=call.name,
-                content=f"error: browser-use has no built-in tool {call.name!r}",
-            )
         try:
-            arguments = json.loads(call.arguments or "{}")
-            if not isinstance(arguments, dict) or not isinstance(
-                arguments.get("code"), str
-            ):
-                raise TypeError("browser code must be a string")
-        except (json.JSONDecodeError, TypeError) as error:
-            content = f"error: {error}"
+            code = json.loads(call.arguments)["code"]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            code = None
+        if call.name != "browser" or not isinstance(code, str):
+            content = "error: expected a browser call with a string code argument"
         else:
-            code = arguments["code"]
-            if len(code.encode()) <= 65536 and "\x00" not in code:
-                result = await self.runtime.run(
-                    [*self.program, f"--execute-code={code}"], self.env
-                )
-            else:
-                script_file = self.runtime.temp_path(
-                    f"vf-browser-code-{call.id}.py", env=self.env
-                )
-                await self.runtime.write(script_file, code.encode())
-                result = await self.runtime.run(
-                    [*self.program, f"--execute-file={script_file}"], self.env
-                )
-            content = result.stdout + result.stderr
+            # One JSON line works for multiline code of any length without putting
+            # model input in a command line or a worker-controlled file path.
+            try:
+                async with asyncio.timeout(3600):
+                    process = await self.connection.exec_worker("browser")
+                    result = await collect_process(
+                        process, stdin=json.dumps(code).encode() + b"\n"
+                    )
+                content = result.stdout + result.stderr or "(no output)"
+            except TimeoutError:
+                content = "error: browser command timed out"
         return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
 
 
-PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
+PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 
 # The helper names and persistence rules the model needs to use the local tool.
 BROWSER_SYSTEM_PROMPT = """You are a browser automation agent. Your `browser` tool executes Python code that controls a real Chromium over CDP through browser-harness; its helpers are pre-imported.
@@ -100,52 +86,30 @@ class BrowserUseHarnessConfig(HarnessConfig):
 
 
 class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
-    def _source(self) -> str:
-        return PROGRAM_SOURCE.replace("{version}", self.config.version)
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        workspace = connection.runtime
+        python = await install_python_worker_bundle(
+            workspace.with_user(None),
+            directory=f"/var/tmp/agent-tools/browser-{self.config.version}",
+            python_version="3.14",
+            requirements=lambda _: [f"browser-harness=={self.config.version}"],
+        )
+        state = workspace.temp_path(f"vf-browser-{secrets.token_hex(16)}")
+        url = self.config.cdp_url
+        endpoint = workspace.host_url(url) if url else ""
+        if url and endpoint != url and urlsplit(url).scheme in ("http", "https"):
+            # A Docker loopback callback must also route the advertised WebSocket.
+            async with httpx.AsyncClient(trust_env=False) as client:
+                version = await client.get(f"{url.rstrip('/')}/json/version")
+                endpoint = workspace.host_url(
+                    version.raise_for_status().json()["webSocketDebuggerUrl"]
+                )
+        connection.register(
+            "browser", [*python, "-c", PROGRAM_SOURCE, state, endpoint], {}
+        )
 
-    async def remote_tools(self, runtime: Runtime, data: TaskData):
-        # Keep harness-only credentials out of the untrusted workspace browser process.
-        program = await runtime.prepare_uv_script(self._source(), {})
-        state = runtime.temp_path(f"vf-browser-{secrets.token_hex(16)}")
-        args = await self._browser_args(runtime, state)
-        return _BrowserRemoteTools(runtime, [*program, *args], {})
-
-    async def _browser_args(self, runtime: Runtime, state: str) -> list[str]:
-        args = [f"--browser={self.config.browser}", f"--state-dir={state}"]
-        if self.config.cdp_url:
-            cdp_url = runtime.host_url(self.config.cdp_url)
-            if cdp_url != self.config.cdp_url and urlsplit(
-                self.config.cdp_url
-            ).scheme in ("http", "https"):
-                ws_url = ""
-                with contextlib.suppress(Exception):
-                    async with httpx.AsyncClient() as client:
-                        response = await client.get(
-                            f"{self.config.cdp_url.rstrip('/')}/json/version"
-                        )
-                        response.raise_for_status()
-                    ws_url = response.json()["webSocketDebuggerUrl"]
-                if not ws_url:
-                    probe = await runtime.run(
-                        [
-                            "python3",
-                            "-I",
-                            "-c",
-                            (
-                                "import json, sys, urllib.request\n"
-                                "with urllib.request.urlopen(sys.argv[1], timeout=10) as r:\n"
-                                "    print(json.load(r)['webSocketDebuggerUrl'])\n"
-                            ),
-                            f"{cdp_url.rstrip('/')}/json/version",
-                        ],
-                        {},
-                    )
-                    if probe.exit_code == 0 and probe.stdout.strip():
-                        ws_url = probe.stdout.strip()
-                if ws_url:
-                    cdp_url = runtime.host_url(ws_url)
-            args.append(f"--cdp-url={cdp_url}")
-        return args
+    def remote_tools(self, connection: ExecutionConnection) -> _BrowserRemoteTools:
+        return _BrowserRemoteTools(connection)
 
     def _chat_options(self):
         return BROWSER_SYSTEM_PROMPT, ["browser"], None

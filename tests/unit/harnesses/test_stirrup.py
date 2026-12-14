@@ -52,16 +52,14 @@ async def test_skills_staged_once_in_workspace(tmp_path: Path) -> None:
 
         assert not bridge.commands
         assert not (Path(supervisor.info.id) / "skills").exists()
-        discovery = next(
-            a.split("=", 1)[1] for a in acp.command if a.startswith("--skills-dir=")
-        )
+        discovery = json.loads(await supervisor.read(acp.command[-1]))["skills_dir"]
         for name in ("lookup", "extra"):
             assert (
                 f"name: {name}"
                 in (await workspace.read(f"{discovery}/{name}/SKILL.md")).decode()
             )
 
-        tools = await harness.remote_tools(workspace, data)
+        tools = harness.remote_tools(bridge)
         assert tools is not None
         async with aclosing(tools):
             result = await tools(

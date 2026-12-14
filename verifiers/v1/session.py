@@ -40,7 +40,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
 from verifiers.v1.errors import HarnessError, RolloutError, TaskError
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
-from verifiers.v1.runtimes.deployment import ExecutionConnection
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import InterceptRecord, ModelCall, Trace
 from verifiers.v1.types import (
     AssistantMessage,
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+MESSAGES_ADAPTER = TypeAdapter(Messages)
 MCPProxy = Callable[[str, str], AbstractAsyncContextManager[str]]
 ToolResultKey = tuple[int | str, str]
 # These Codex releases give brokered calls an exec-prefixed v4 UUID.
@@ -1133,19 +1134,14 @@ class RolloutSession:
         self,
         turn: graph.PendingTurn,
         last_prompt_node: int | None,
-        request_rewrites: Iterable[PendingRewrite] = (),
         response_rewrites: Iterable[InterceptRecord] = (),
         assistant_node: int | None = None,
         *,
         pre_request: Request | None = None,
-        replay_key: str | None = None,
+        replay_key: str,
     ) -> None:
         """Consume prepared user turns and attach committed node ids in execution order."""
-        pending_in_turn = list(
-            self.inflight_rewrites.pop(replay_key, ())
-            if replay_key is not None
-            else request_rewrites
-        )
+        pending_in_turn = self.inflight_rewrites.pop(replay_key, [])
         for message in turn.tail:
             if isinstance(message, UserMessage) and self.prepared_users:
                 key = graph.message_hash(message)
@@ -1248,9 +1244,7 @@ class RolloutSession:
         self.pinned_rewrites.clear()
         self.inflight_rewrites.clear()
 
-    async def prepare_users(
-        self, request: Request
-    ) -> tuple[Request, list[InterceptRecord]]:
+    async def prepare_users(self, messages: Messages) -> Messages:
         """Intercept caller-owned user turns before the harness stores them."""
         known_path = (
             graph.path_node_ids(self.trace, len(self.trace.nodes) - 1)
@@ -1259,7 +1253,7 @@ class RolloutSession:
         )
         branch = [self.trace.nodes[i].message for i in known_path]
         rewritten, pending, _ = await self.rewrite_request(
-            Request(messages=[*branch, *request.messages]),
+            Request(messages=[*branch, *messages]),
             run_stops=False,
             known_path=known_path,
         )
@@ -1270,12 +1264,10 @@ class RolloutSession:
                 self.prepared_users[graph.message_hash(message)] += 1
                 user_slots[len(branch) + offset] = self._prepared_user_count
                 self._prepared_user_count += 1
-        records: list[InterceptRecord] = []
-        for pos, rec in pending:
-            records.append(rec)
-            if pos in user_slots:
-                self.prepared_rewrites.append((user_slots[pos], rec))
-        return Request(messages=tail), records
+        self.prepared_rewrites.extend(
+            (user_slots[pos], record) for pos, record in pending if pos in user_slots
+        )
+        return tail
 
     async def rewrite_response(
         self, response: Response
@@ -1719,6 +1711,14 @@ class RolloutSession:
             task.cancel()
         self.flush_rewrites()
         self.idempotent_requests.clear()
+
+    def record_call(self, call: ModelCall) -> None:
+        if self.released:
+            return
+        self.trace.calls.append(call)
+        if self.limits.turn_capped(call):
+            self.trace.stop("max_turn_tokens")
+        self.trace.notify()
 
     async def refused(self) -> str | None:
         """The framework's limits (turns / token budget) and `@stop` checks, run before each

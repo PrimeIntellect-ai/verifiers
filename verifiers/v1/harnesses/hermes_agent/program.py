@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.14,<3.15"
-# dependencies = []
-# ///
 """Start Hermes Agent's native ACP server in its installed project environment."""
 
 import json
@@ -14,23 +10,18 @@ model = os.environ["HERMES_INFERENCE_MODEL"].rsplit("/", 1)[-1]
 provider, _ = detect_provider_for_model(model, "auto") or ("auto", model)
 os.environ.setdefault("HERMES_INTERCEPT_TRANSPORT", determine_api_mode(provider))
 
-# REMOTE_TOOL_CLIENT
+gate = ToolGate()  # noqa: F821 - bundled with this program
 
 # Hermes' plugin pre-tool hooks intentionally fail open. Wrap its common native
 # dispatcher instead: both sequential and concurrent execution pass this point,
 # and a failed gate can never fall back to the local callable.
-gate_url = os.environ["VF_TOOL_GATE_URL"]
 from agent import tool_executor
 
 original_dispatch = tool_executor._dispatch_authorized_once
-gate_secret = os.environ.pop("VF_TOOL_GATE_SECRET")
-native_tools = set(json.loads(os.environ.get("VF_NATIVE_TOOLS", "[]")))
 
 
 def gated_dispatch(agent, state, ref, **kwargs):
-    verdict = remote_tool_decision(  # noqa: F821 - injected shared client
-        gate_url, gate_secret, ref.name, ref.args, ref.call_id
-    )
+    verdict = gate(ref.name, ref.args, ref.call_id)
     if verdict["action"] in ("result", "deny"):
         if kwargs.get("begin_execution") is not None:
             kwargs["begin_execution"]()
@@ -38,8 +29,6 @@ def gated_dispatch(agent, state, ref, **kwargs):
         state.dispatched = True
         content = verdict["message"]["content"]
         return content if isinstance(content, str) else json.dumps(content)
-    if verdict["action"] != "allow" or ref.name in native_tools:
-        raise RuntimeError("Tool gate did not return a remote result")
     return original_dispatch(agent, state, ref, **kwargs)
 
 

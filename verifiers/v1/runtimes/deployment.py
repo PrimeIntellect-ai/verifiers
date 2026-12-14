@@ -21,14 +21,12 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.base import Snapshot, register, require_separate_harness
 from verifiers.v1.runtimes.compose import ComposeSpec
-from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 __all__ = [
     "Deployment",
-    "ExecutionConnection",
     "HarnessSpec",
     "ServicesSpec",
 ]
@@ -38,7 +36,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True)
 class HarnessSpec:
-    """Split-execution harness specification passed to `Deployment`."""
+    """Image, file access and restore settings for the dedicated harness."""
 
     image: Callable[[str], str] = harness_image
     restore: Snapshot | None = None
@@ -128,7 +126,9 @@ class ServicesSpec:
 class _DeploymentStrategy:
     """Placement, connectivity and lifecycle hooks for one deployment attempt."""
 
-    async def start(self, deployment: Deployment, /) -> None:
+    async def start(
+        self, deployment: Deployment, harness: HarnessSpec | None, /
+    ) -> None:
         raise NotImplementedError
 
     async def prepare_execution(
@@ -159,8 +159,7 @@ class Deployment:
 
     Provisions and connects the harness, task workspace, and supporting services,
     and cleans up resources it acquires, including fresh verification environments.
-    A dedicated harness is the default. Validation and grading can pass
-    `harness=None` when there is no agent to run.
+    Every agent deployment starts a dedicated harness.
     """
 
     def __init__(
@@ -173,7 +172,6 @@ class Deployment:
         env: dict[str, str] | None = None,
         config: DeploymentConfig | None = None,
         borrowed_runtime: Runtime | None = None,
-        harness: HarnessSpec | None = _DEFAULT_HARNESS,
     ):
         self.execution_backend = (
             backend if borrowed_runtime is None else borrowed_runtime.backend
@@ -187,12 +185,13 @@ class Deployment:
         self.env = dict(env or {})
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
-        self.harness = harness
         self.workspace_root: str | None = None
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
         self._strategy = _deployment_strategy(self)
-        self.target_backends: dict[str, RuntimeBackend] = {}
+        self.target_backends: dict[str, RuntimeBackend] = {
+            "main": self.execution_backend
+        }
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
         self.harness_backend: RuntimeBackend | None = None
@@ -211,10 +210,17 @@ class Deployment:
         self.resources.push_async_callback(backend.stop)
         await backend.start()
 
-    async def start(self) -> None:
+    async def start(self, harness: HarnessSpec = _DEFAULT_HARNESS) -> None:
+        """Start the task and its dedicated harness."""
+        if not isinstance(harness, HarnessSpec):
+            raise TypeError("agent deployment requires a dedicated harness")
+        await self._start_task(harness)
+
+    async def _start_task(self, harness: HarnessSpec | None = None) -> None:
+        """Validation and grading only need task resources."""
         try:
-            await self._strategy.start(self)
-            if self.harness is not None:
+            await self._strategy.start(self, harness)
+            if harness is not None:
                 require_separate_harness(self.harness_backend, self.execution_backend)
         except BaseException:
             await self.close()
@@ -246,6 +252,15 @@ class Deployment:
                 return user.with_user(user.user, home=home.stdout.strip())
         return runtime
 
+    @property
+    def service_names(self) -> set[str]:
+        """Task services exclude independent tools and standalone workspaces."""
+        return (
+            self.target_backends.keys() - self.tool_vms.keys()
+            if self.spec is not None
+            else set()
+        )
+
     def target(self, name: str) -> Runtime:
         """Access a named service or workspace through an execution view."""
         return (
@@ -259,9 +274,8 @@ class Deployment:
         self, config: RuntimeConfig, env: dict[str, str]
     ) -> AsyncIterator[Runtime]:
         # Parent ownership is registered before acquisition, including cancellation.
-        stack = AsyncExitStack()
-        self.resources.push_async_callback(stack.aclose)
-        async with stack:
+        async with AsyncExitStack() as stack:
+            self.resources.push_async_callback(stack.aclose)
             backend = await stack.enter_async_context(
                 self._strategy.verifier(self, config, env)
             )

@@ -22,6 +22,7 @@ from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.harness import Harness
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.runtimes.runtime import Runtime
     from verifiers.v1.session import RolloutSession
     from verifiers.v1.task import Task
@@ -198,9 +199,7 @@ class HarnessSessionHandle:
         self.runtime = harness_runtime
         self.dir = f"{SESSION_ROOT}/{trace_id}" if running is None else running["dir"]
         self.url = "" if running is None else running["url"]
-        self.control_socket = (
-            f"{self.dir}/control.sock" if running is None else running["control_socket"]
-        )
+        self.control_socket = f"{self.dir}/control.sock"
         self.pid_path = f"{self.dir}/pid"
         self.config_path = f"{self.dir}/boot.json"
         self.log_path = f"{self.dir}/session.log"
@@ -211,11 +210,7 @@ class HarnessSessionHandle:
     @property
     def state(self) -> dict[str, Any]:
         """Plain state persisted on `Checkpoint.session['live']['harness_session']`."""
-        return {
-            "dir": self.dir,
-            "url": self.url,
-            "control_socket": self.control_socket,
-        }
+        return {"dir": self.dir, "url": self.url}
 
     async def start(
         self,
@@ -223,14 +218,14 @@ class HarnessSessionHandle:
         gateway_url: str,
         gateway_token: str,
         box_secret: str,
-        workspace: Runtime,
+        bridge: ExecutionConnection,
         workspace_auth: dict[str, Any],
         harness: Harness,
         task: Task,
         session: RolloutSession,
-        workers: dict[str, tuple[list[str], dict[str, str]]],
     ) -> str:
         """Launch the daemon in the prepared image and return its loopback URL."""
+        workspace = bridge.runtime
         needs_task_pkg = _task_needs_packaging(session)
         harness_is_custom = not type(harness).__module__.startswith("verifiers.")
         python, extra_env = await _ensure_session_runtime(
@@ -258,7 +253,7 @@ class HarnessSessionHandle:
                 "direct_lan": getattr(self.runtime.backend, "lan", None) is not None,
             },
             "workspace_auth": workspace_auth,
-            "workers": workers,
+            "workers": bridge.commands,
             "harness_cls": _symbol_ref(type(harness)),
             "harness_config_cls": _symbol_ref(type(harness.config)),
             "harness_config": harness.config.model_dump(mode="json"),

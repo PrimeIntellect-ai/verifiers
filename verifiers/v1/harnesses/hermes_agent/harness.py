@@ -7,17 +7,11 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
-from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
-from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.types import Message
 
-PROGRAM_SOURCE = (
-    (Path(__file__).resolve().parent / "program.py")
-    .read_text()
-    .replace("# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE)
-)
+PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 
 
@@ -93,19 +87,16 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
             **self.config.resolved_env,
             "HERMES_HOME": home,
             "HERMES_INFERENCE_MODEL": env.ctx.model,
-            "VF_TOOL_GATE_URL": env.gate_url,
-            "VF_TOOL_GATE_SECRET": env.secret,
-            "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("hermes_agent"))),
         }
         system_prompt, prompt = self.resolve_prompt(env.data)
         return ACPConfig(
             env=process_env,
-            command=[
-                f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
-                "-P",  # Keep task files from shadowing installed Hermes modules.
-                "-c",
+            command=await stage_tool_program(
+                env,
+                self.HARNESS_TARGET,
                 PROGRAM_SOURCE,
-            ],
+                python=f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
+            ),
             prompt=prompt,
             system_prompt=system_prompt,
             mcp={},

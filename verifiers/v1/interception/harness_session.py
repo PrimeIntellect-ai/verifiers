@@ -19,12 +19,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import errno
 import json
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,39 +33,30 @@ from pydantic import TypeAdapter
 from pydantic_core import from_json
 
 from verifiers.v1 import graph
-from verifiers.v1.dialects import DIALECTS, Dialect
+from verifiers.v1.dialects import Dialect
 from verifiers.v1.errors import RolloutError, SandboxError
 from verifiers.v1.interception.server import (
     IDEMPOTENCY_KEY_HEADER,
     MAX_REQUEST_BODY,
     SERVER_HEADER,
-    _bearer_token,
     _begin_harness_request,
-    _capture_response,
     _error_response,
-    _handle_execution_request,
-    _handle_tool_request,
-    _mark_response,
     _mcp_headers,
-    _mediate_session_capabilities,
-    _prepare_request,
-    _read_json_object,
     _rewrite_response,
-    _serve_attempt,
     _serve_completion,
-    _stream_execution_response,
     _stream_mcp_response,
     _while_connected,
+    register_session_routes,
 )
-from verifiers.v1.session import RolloutSession
+from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
 from verifiers.v1.trace import ModelCall
-from verifiers.v1.types import Message, Response
+from verifiers.v1.types import Response
 from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
-    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
+    from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
 
 logger = get_logger(__name__)
 
@@ -99,9 +89,6 @@ def _is_mcp_tool_call(method: str, body: bytes) -> bool:
         isinstance(message, dict) and message.get("method") == "tools/call"
         for message in messages
     )
-
-
-_MESSAGES_ADAPTER = TypeAdapter(list[Message])
 
 
 class GatewayClient:
@@ -262,16 +249,38 @@ class GatewayClient:
             raise SandboxError("workspace auth refresh returned an invalid payload")
         return auth
 
-    async def get_bytes(
-        self, path: str, *, timeout: float = 30.0
-    ) -> tuple[int, bytes, str]:
-        url = f"{self.gateway_url}{path}"
-        headers = {"Authorization": f"Bearer {self.gateway_token}"}
-        resp = await self._client.get(url, headers=headers, timeout=timeout)
-        return (
-            resp.status_code,
-            resp.content,
-            resp.headers.get("content-type", "application/json"),
+    async def metadata(
+        self, request: web.Request, _session: RolloutSession, _dialect: Dialect
+    ) -> web.Response:
+        """Forward the resolved model path and replace all local SDK credentials."""
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower()
+            not in {
+                "host",
+                "content-length",
+                "authorization",
+                "x-api-key",
+                "x-goog-api-key",
+                "transfer-encoding",
+                "content-encoding",
+            }
+        }
+        headers["Authorization"] = f"Bearer {self.gateway_token}"
+        response = await self._client.request(
+            request.method,
+            self.gateway_url + request.rel_url.raw_path,
+            content=await request.read(),
+            headers=headers,
+            timeout=30.0,
+        )
+        return web.Response(
+            body=response.content,
+            status=response.status_code,
+            headers={
+                "Content-Type": response.headers.get("content-type", "application/json")
+            },
         )
 
 
@@ -291,21 +300,21 @@ class HarnessSessionServer:
         gateway: GatewayClient,
         workspace: ScopedPrimeBackend | None = None,
         control_socket_path: str | None = None,
-        workspace_fs: WorkspaceFSClient | None = None,
+        fuse_mount: WorkspaceFuseMount | None = None,
     ) -> None:
         self.session = session
         self.box_secret = box_secret
         self.gateway = gateway
         self.workspace = workspace
         self.control_socket_path = control_socket_path
-        self.workspace_fs = workspace_fs
-        self.fuse_mount: WorkspaceFuseMount | None = None
+        self.fuse_mount = fuse_mount
         self.host = "127.0.0.1"
         self.port = 0
         self.base_url = ""
         self._runner: web.AppRunner | None = None
         self._control_runner: web.AppRunner | None = None
         self._pending_outcomes: list[dict[str, Any]] = []
+        self._sent_rewrites = 0
         self._initial_state_json = session.state_adapter.dump_python(
             session.trace.state, mode="json"
         )
@@ -326,17 +335,13 @@ class HarnessSessionServer:
 
     async def start(self) -> str:
         app = web.Application(client_max_size=MAX_REQUEST_BODY)
-        app.on_response_prepare.append(_mark_response)
-        for dialect in DIALECTS:
-            for route in dialect.routes:
-                app.router.add_post(route, self._model_handler(dialect))
-            for aux in dialect.aux_routes:
-                app.router.add_post(aux, self._aux_handler(dialect, aux))
-        app.router.add_get("/v1/models", self.handle_models)
-        app.router.add_post("/tool", self.handle_tool)
-        app.router.add_post("/workspace-fs", self.handle_workspace_fs)
-        app.router.add_post("/execution", self.handle_execution)
-        app.router.add_get("/execution/stream", self.handle_execution_stream)
+        register_session_routes(
+            app,
+            {self.box_secret: self.session},
+            turn=self.handle_model,
+            metadata=self.gateway.metadata,
+            on_result=self.fuse_mount.invalidate_cache if self.fuse_mount else None,
+        )
         app.router.add_route("*", "/tool-vm/{name}", self.handle_tool_vm)
         app.router.add_route("*", "/tool-vm/{name}/{tail:.*}", self.handle_tool_vm)
 
@@ -406,9 +411,6 @@ class HarnessSessionServer:
         if self.fuse_mount is not None:
             with contextlib.suppress(Exception):
                 await self.fuse_mount.unmount()
-        if self.workspace_fs is not None:
-            with contextlib.suppress(Exception):
-                await self.workspace_fs.close_reader()
         # Give worker cleanup its own chance even if the workspace stops
         # answering shell calls. A shielded process start can outlive cancellation.
         cleanup = [
@@ -453,146 +455,52 @@ class HarnessSessionServer:
         self._tool_client = None
         await self.gateway.close()
 
-    def _authorized_bearer(self, request: web.Request) -> bool:
-        token = _bearer_token(request)
-        return bool(token) and token == self.box_secret
-
-    async def _read_authorized_json(
-        self, request: web.Request, *, loads: Callable[[bytes], Any] = from_json
-    ) -> dict | web.Response:
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        if self.session.released:
-            return web.json_response({"error": "rollout concluded"}, status=409)
-        self.session.adopt(asyncio.current_task())
-        return await _read_json_object(request, loads=loads)
-
-    def _model_handler(self, dialect: Dialect):
-        async def handler(request: web.Request) -> web.StreamResponse:
-            try:
-                return await _serve_attempt(
-                    request, self.session, self.handle_model(request, dialect)
-                )
-            except RolloutError as error:
-                self.session.abort(error)
-                await self._report_stop(error=str(error))
-                return _error_response(dialect, str(error), status=400)
-
-        return handler
-
-    def _aux_handler(self, dialect: Dialect, route: str):
-        async def handler(request: web.Request) -> web.Response:
-            if dialect.secret(request.headers) != self.box_secret:
-                return _error_response(dialect, "unauthorized", status=401)
-            raw = await request.read()
-            status, body_bytes, ct = await self._forward_aux(
-                route, raw, dict(request.headers)
-            )
-            return web.Response(
-                body=body_bytes, status=status, headers={"Content-Type": ct}
-            )
-
-        return handler
-
-    async def _forward_aux(
-        self, route: str, raw: bytes, headers: dict[str, str]
-    ) -> tuple[int, bytes, str]:
-        url = f"{self.gateway.gateway_url}{route}"
-        fwd = {
-            k: v
-            for k, v in headers.items()
-            if k.lower() not in {"host", "content-length", "authorization", "x-api-key"}
-        }
-        fwd["Authorization"] = f"Bearer {self.gateway.gateway_token}"
-        fwd["x-api-key"] = self.gateway.gateway_token
-        resp = await self.gateway._client.post(url, content=raw, headers=fwd)
-        return (
-            resp.status_code,
-            resp.content,
-            resp.headers.get("content-type", "application/json"),
-        )
-
-    async def handle_models(self, request: web.Request) -> web.Response:
-        if not any(d.secret(request.headers) == self.box_secret for d in DIALECTS):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        status, body_bytes, ct = await self.gateway.get_bytes("/v1/models")
-        return web.Response(
-            body=body_bytes, status=status, headers={"Content-Type": ct}
-        )
-
     async def handle_model(
-        self, request: web.Request, dialect: Dialect
+        self, request: web.Request, session: RolloutSession, dialect: Dialect
     ) -> web.StreamResponse:
-        if dialect.secret(request.headers) != self.box_secret:
-            return _error_response(dialect, "unauthorized", status=401)
-        session = self.session
-        session.adopt(asyncio.current_task())
         try:
-            body = from_json(await request.read())
-        except (ConnectionError, ValueError):
-            return _error_response(dialect, "incomplete or invalid request", status=400)
+            return await self._model_turn(request, session, dialect)
+        except RolloutError as error:
+            session.abort(error)
+            await self._report_stop(error=str(error))
+            return _error_response(dialect, str(error), status=400)
 
-        ctx = session.ctx
-        model = ctx.model or dialect.request_model(request, body)
-        if not isinstance(model, str) or not model:
-            return _error_response(dialect, "model is required", status=400)
-        body = dialect.apply_overrides(body, model, ctx.sampling, authoritative=True)
-        streaming = dialect.streaming(body, request.path)
-        started_turn = await _begin_harness_request(
-            request, session, dialect, body, streaming
+    async def _model_turn(
+        self, request: web.Request, session: RolloutSession, dialect: Dialect
+    ) -> web.StreamResponse:
+        start = await _begin_harness_request(
+            request, session, dialect, report_stop=self._report_stop
         )
-        if isinstance(started_turn, web.StreamResponse):
-            return started_turn
-        attempt, model_request, acp, upstream_headers = started_turn
-        assert model_request is not None
-
-        prepared = await _prepare_request(
-            session, dialect, body, model_request, report_stop=self._report_stop
-        )
-        if isinstance(prepared, web.Response):
-            return prepared
-        model_request, request_rewrites, harness_history = prepared
-        pre_mediation_request = model_request
-        body, policy_paths = _mediate_session_capabilities(session, dialect, body)
-        if (
-            request_rewrites
-            or policy_paths
-            or session.network_policy.network_restricted
-        ):
-            model_request = dialect.parse_request(body)
-
-        local_turn = graph.prepare_turn(
-            session.trace, model_request.messages, model_request.tools, dialect.name
-        )
+        if isinstance(start, web.StreamResponse):
+            return start
+        exchange, prepared = start
+        attempt = exchange.attempt
 
         # Piggyback prior outcomes on the next turn to save a gateway round trip.
         prev_outcomes, self._pending_outcomes = self._pending_outcomes, []
         gw_payload: dict[str, Any] = {
             "dialect": dialect.name,
-            "streaming": streaming,
-            "body": body,
-            "policy_paths": policy_paths,
-            "upstream_headers": upstream_headers,
-            "request_rewrites": [
-                rec.model_dump(mode="json") for _, rec in request_rewrites
-            ],
+            "streaming": exchange.streaming,
+            "body": prepared.body,
+            "policy_paths": prepared.policy_paths,
+            "upstream_headers": exchange.headers,
             "prev_outcomes": prev_outcomes,
             "needs_raw": bool(session.response_interceptors or session.response_stops),
         }
-        if acp is not None:
-            gw_payload["acp"] = acp.model_dump(mode="json")
+        if exchange.acp is not None:
+            gw_payload["acp"] = exchange.acp.model_dump(mode="json")
 
         try:
             status, gw_resp = await self.gateway.post_json(
                 "/gateway/turn", gw_payload, idempotency_key=uuid.uuid4().hex
             )
         except Exception as error:  # noqa: BLE001
-            local_turn.abandon()
+            prepared.turn.abandon()
             self._pending_outcomes = prev_outcomes + self._pending_outcomes
             return _error_response(dialect, str(error), status=502)
 
         if status >= 400:
-            local_turn.abandon()
+            prepared.turn.abandon()
             self._pending_outcomes = prev_outcomes + self._pending_outcomes
             return _error_response(
                 dialect,
@@ -600,6 +508,9 @@ class HarnessSessionServer:
                 status=status,
             )
 
+        call = ModelCall.model_validate(gw_resp["call"])
+        host_node = call.node
+        assert host_node is not None
         call_response = Response.model_validate(gw_resp["response"])
         events = (
             base64.b64decode(gw_resp["events"])
@@ -615,39 +526,18 @@ class HarnessSessionServer:
         ) = await _rewrite_response(session, dialect, call_response, events)
 
         with session.committing():
-            node = local_turn.commit(call_response)
-            session.commit_rewrites(
-                local_turn,
-                session.trace.nodes[node].parent,
-                request_rewrites,
+            resp_stopped = await prepared.commit(
+                request,
+                call_response,
                 response_rewrites,
-                node,
-                pre_request=pre_mediation_request,
+                resp_stopped,
+                call,
             )
-            if gw_resp.get("call"):
-                call_obj = ModelCall.model_validate(gw_resp["call"])
-                session.trace.calls.append(call_obj)
-                if session.limits.turn_capped(call_obj):
-                    session.trace.stop("max_turn_tokens")
-            req_rewrites_before_gate = len(session.trace.request_rewrites)
-            if resp_stopped is None:
-                resp_stopped = await session.gate_tool_calls(
-                    node,
-                    dialect.name,
-                    harness_history,
-                    codex_thread_id=(
-                        request.headers.get("thread-id")
-                        or request.headers.get("thread_id")
-                    ),
-                )
-
-            gate_rewrites = session.trace.request_rewrites[req_rewrites_before_gate:]
             new_metrics = {
                 k: v
                 for k, v in session.trace.metrics.items()
                 if v is not None and metrics_before.get(k) != v
             }
-            host_node = int(gw_resp["node"])
             outcome: dict[str, Any] = {
                 "node": host_node,
                 "outcome_id": uuid.uuid4().hex,
@@ -659,23 +549,23 @@ class HarnessSessionServer:
                 outcome["rewritten_message"] = call_response.message.model_dump(
                     mode="json"
                 )
-            if gate_rewrites:
-                outcome["request_rewrites"] = [
-                    r.model_dump(mode="json") for r in gate_rewrites
-                ]
+            if rewrites := self._take_request_rewrites():
+                assert call.node is not None
+                outcome["request_rewrites"] = rewrites
+                outcome["path"] = graph.path_node_ids(session.trace, call.node)
             if new_metrics:
                 outcome["metrics"] = new_metrics
             if resp_stopped is not None:
                 stop_name, stop_info = resp_stopped
-                session.trace.stop(stop_name, info=stop_info)
                 outcome["stop"] = {"condition": stop_name, "info": stop_info}
             if len(outcome) > 2:
                 self._pending_outcomes.append(outcome)
             if resp_stopped is None:
-                reply = _serve_completion(dialect, call_response, streaming, events)
-                attempt.request.node = node
-                attempt.request.response = _capture_response(reply)
-                attempt.request.completed_at = time.monotonic()
+                reply = attempt.remember(
+                    _serve_completion(
+                        dialect, call_response, exchange.streaming, events
+                    )
+                )
 
         # Do not hold the commit open across a gateway wait. A snapshot holds the
         # gateway while waiting for local commits and collects the same outcome.
@@ -690,84 +580,21 @@ class HarnessSessionServer:
                 dialect, f"rollout stopped: {resp_stopped[0]}", status=400
             )
 
-        await session.flowing.wait()
-        attempt.request.sent = True
-        attempt.request.completed_at = time.monotonic()
-        return reply
+        return await attempt.deliver(reply)
+
+    def _take_request_rewrites(self) -> list[dict]:
+        # Prepared users, tool gates and model hooks commit at different times.
+        # Only the committed records carry the corresponding trace node.
+        records = self.session.trace.request_rewrites
+        start, self._sent_rewrites = self._sent_rewrites, len(records)
+        return [record.model_dump(mode="json") for record in records[start:]]
 
     async def _report_stop(self, **payload: Any) -> None:
         with contextlib.suppress(Exception):
-            await self.gateway.post_json("/gateway/stop", payload)
-
-    async def handle_tool(self, request: web.Request) -> web.Response:
-        """Local `/tool`: policy gate + direct workspace execution (0 tunnel hops)."""
-        body = await self._read_authorized_json(request)
-        if isinstance(body, web.Response):
-            return body
-        return await _handle_tool_request(
-            self.session,
-            body,
-            on_result=self.fuse_mount.invalidate_cache if self.fuse_mount else None,
-        )
-
-    async def handle_workspace_fs(self, request: web.Request) -> web.Response:
-        """Local `/workspace-fs`: serve POSIX workspace FS ops for the FUSE subprocess (0 host hops)."""
-        # POSIX names can contain raw bytes carried as escaped surrogates.
-        # pydantic_core rejects these, but the stdlib round-trips them.
-        body = await self._read_authorized_json(request, loads=json.loads)
-        if isinstance(body, web.Response):
-            return body
-        fs = self.workspace_fs
-        if fs is None:
-            return web.json_response(
-                {"ok": False, "error": "workspace_fs unavailable"}, status=409
+            await self.gateway.post_json(
+                "/gateway/stop",
+                {**payload, "request_rewrites": self._take_request_rewrites()},
             )
-        op = str(body.get("op", ""))
-        path = str(body.get("path", ""))
-        kwargs = {k: v for k, v in body.items() if k not in ("op", "path")}
-        # Enter the same barrier as tool calls. Quiesce must drain replies from
-        # the workspace worker before it can detach the stdout reader.
-        t0 = time.perf_counter()
-        try:
-            if not self.session.flowing.is_set():
-                from verifiers.v1.runtimes.fuse_mount import fs_time_left
-
-                if op == "release":
-                    fs.defer_release(kwargs["fh"])
-                    return web.json_response({"ok": True})
-                budget = fs_time_left(kwargs.get("expires"))
-                if not await _wait_for_event(self.session.flowing, budget):
-                    raise OSError(errno.ETIMEDOUT, "workspace-fs held for snapshot")
-            if op != "release" and (
-                request.transport is None or request.transport.is_closing()
-            ):
-                raise asyncio.CancelledError
-            with self.session.committing():
-                data = await fs.request(op, path, **kwargs)
-            return web.Response(body=data, content_type="application/json")
-        except OSError as exc:
-            return web.json_response(
-                {"ok": False, "errno": exc.errno or 5, "error": str(exc)}
-            )
-        except Exception as exc:  # noqa: BLE001
-            return web.json_response({"ok": False, "errno": 5, "error": str(exc)})
-        finally:
-            if self.fuse_mount is not None:
-                self.fuse_mount.record_op(op, time.perf_counter() - t0)
-
-    async def handle_execution(self, request: web.Request) -> web.Response:
-        """Local `/execution`: registered workspace worker control (0 tunnel hops)."""
-        body = await self._read_authorized_json(request)
-        if isinstance(body, web.Response):
-            return body
-        return await _handle_execution_request(request, self.session, body)
-
-    async def handle_execution_stream(self, request: web.Request) -> web.StreamResponse:
-        """Local `/execution/stream`: binary-framed workspace stdout/stderr (0 tunnel hops)."""
-        if not self._authorized_bearer(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        self.session.adopt(asyncio.current_task())
-        return await _stream_execution_response(request, self.session)
 
     async def handle_tool_vm(self, request: web.Request) -> web.StreamResponse:
         """Proxy MCP traffic to a tool server VM on the private LAN, holding new
@@ -935,15 +762,12 @@ class HarnessSessionServer:
         return web.json_response({"ok": True})
 
     async def control_prepare_users(self, request: web.Request) -> web.Response:
-        from verifiers.v1.types import Request
-
         body = await request.json()
-        msgs = _MESSAGES_ADAPTER.validate_python(body.get("messages") or [])
-        prepared, records = await self.session.prepare_users(Request(messages=msgs))
+        messages = MESSAGES_ADAPTER.validate_python(body["messages"])
+        prepared = await self.session.prepare_users(messages)
         return web.json_response(
             {
-                "messages": [m.model_dump(mode="json") for m in prepared.messages],
-                "rewrites": [r.model_dump(mode="json") for r in records],
+                "messages": MESSAGES_ADAPTER.dump_python(prepared, mode="json"),
                 "stopped": self.session.trace.stop_condition,
             }
         )
@@ -955,7 +779,12 @@ class HarnessSessionServer:
         dirty = state_json != self._initial_state_json
         self._initial_state_json = state_json
         outcomes, self._pending_outcomes = self._pending_outcomes, []
-        return {"state": state_json, "state_dirty": dirty, "pending_outcomes": outcomes}
+        return {
+            "state": state_json,
+            "state_dirty": dirty,
+            "pending_outcomes": outcomes,
+            "request_rewrites": self._take_request_rewrites(),
+        }
 
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request
@@ -965,8 +794,8 @@ class HarnessSessionServer:
             if not await session.wait_settled():
                 session.resume()
                 return web.json_response({"settled": False})
-            if self.workspace_fs is not None:
-                await self.workspace_fs.close_reader()
+            if self.fuse_mount is not None:
+                await self.fuse_mount.fs.close_reader()
             if session.execution_bridge is not None:
                 await session.execution_bridge.detach_streams()
             if self.fuse_mount is not None:
@@ -998,6 +827,7 @@ class HarnessSessionServer:
     async def control_finalize(self, request: web.Request) -> web.Response:
         del request
         session = self.session
+        session.flush_rewrites()
         info = dict(session.trace.info)
         if self.fuse_mount is not None:
             info["fuse_stats"] = self.fuse_mount.snapshot_stats()
@@ -1027,7 +857,7 @@ def _import_symbol(ref: str) -> Any:
 
 async def _build_daemon_session(
     boot: dict[str, Any], gateway: GatewayClient
-) -> tuple[RolloutSession, ScopedPrimeBackend, WorkspaceFSClient | None]:
+) -> tuple[RolloutSession, ScopedPrimeBackend, WorkspaceFuseMount | None]:
     """Reconstruct `RolloutSession` + `ScopedPrimeBackend` inside the harness VM."""
     from verifiers.v1.clients import ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
@@ -1097,23 +927,28 @@ async def _build_daemon_session(
     trace._replay_view = harness.replay_view
     trace.state = TypeAdapter(type(trace.state)).validate_python(boot["state"])
 
-    workspace_fs = None
-    if fs_python := ws_info["fs_python"]:
-        from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
-
-        workspace_fs = WorkspaceFSClient(bridge, ws_info["workdir"], python=fs_python)
+    fs_python = ws_info["fs_python"]
     session = RolloutSession(
         route=model_route,
         trace=trace,
         network_policy=network_policy,
         limits=limits,
         codex_version=boot.get("codex_version"),
-        remote_tool_handler=await harness.remote_tools(ws_runtime, task.data),
+        remote_tool_handler=harness.remote_tools(bridge),
         execution_bridge=bridge,
-        workspace_root=ws_info["workdir"] if workspace_fs else None,
+        workspace_root=ws_info["workdir"] if fs_python else None,
     )
     session.bind_hooks(task, harness)
-    return session, ws_backend, workspace_fs
+    mount = None
+    if session.workspace_root:
+        from verifiers.v1.runtimes.fuse_mount import (
+            WorkspaceFSClient,
+            WorkspaceFuseMount,
+        )
+
+        fs = WorkspaceFSClient(bridge, session.workspace_root, python=fs_python)
+        mount = WorkspaceFuseMount(session, fs, mountpoint=session.workspace_root)
+    return session, ws_backend, mount
 
 
 async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
@@ -1124,7 +959,7 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
     with contextlib.suppress(OSError):
         cfg_file.unlink()
     gateway = GatewayClient(boot["gateway_url"], boot["gateway_token"])
-    session, ws_backend, workspace_fs = await _build_daemon_session(boot, gateway)
+    session, ws_backend, mount = await _build_daemon_session(boot, gateway)
 
     server = HarnessSessionServer(
         session,
@@ -1132,23 +967,14 @@ async def _run_daemon(config_path: str, ready_path: str, pid_path: str) -> None:
         gateway=gateway,
         workspace=ws_backend,
         control_socket_path=str(boot["control_socket"]),
-        workspace_fs=workspace_fs,
+        fuse_mount=mount,
     )
     async with contextlib.AsyncExitStack() as stack:
         stack.push_async_callback(ws_backend.teardown)
         stack.push_async_callback(server.stop)
         await server.start()
-        if workspace_fs is not None and session.workspace_root:
-            from verifiers.v1.runtimes.fuse_mount import WorkspaceFuseMount
-
-            server.fuse_mount = WorkspaceFuseMount(
-                mountpoint=session.workspace_root,
-                url=f"{server.base_url}/workspace-fs",
-                secret=server.box_secret,
-            )
-            await run_concurrently(
-                workspace_fs.start_worker(), server.fuse_mount.mount()
-            )
+        if mount is not None:
+            await run_concurrently(mount.fs.start_worker(), mount.mount())
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError):

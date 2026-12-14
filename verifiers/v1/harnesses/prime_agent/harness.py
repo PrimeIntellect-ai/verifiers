@@ -14,9 +14,9 @@ from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.remote_runtime import prepare_remote_bridge
+from verifiers.v1.harnesses.utils.launch import worker_command
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes.deployment import ExecutionConnection
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import download
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
@@ -298,9 +298,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         created = await env.harness.run(["mkdir", "-p", cwd], {})
         if created.exit_code:
             raise RuntimeError("could not prepare Prime Agent supervisor cwd")
-        command = prepare_remote_bridge(
-            env.execution_url,
-            env.secret,
+        command = await worker_command(
+            env,
             "prime_agent",
             protocol="prime",
             mcp_configs=self.config.mcp_servers(

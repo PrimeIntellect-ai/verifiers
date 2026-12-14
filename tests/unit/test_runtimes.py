@@ -402,11 +402,11 @@ async def test_compose(runtime, tmp_path) -> None:
     )
     spec = ComposeSpec(directory=str(tmp_path), file="docker-compose.yaml")
     deployment = make_backend(runtime).deploy(
-        spec=spec, harness=None, config=vf.DeploymentConfig(trust_compose=True)
+        spec=spec, config=vf.DeploymentConfig(trust_compose=True)
     )
     try:
         async with asyncio.timeout(TIMEOUT):
-            await deployment.start()
+            await deployment._start_task()
         services = deployment.target_backends
         assert set(services) == {"main", "sidecar"}
         resolved = await services["main"].bind().run(["getent", "hosts", "sidecar"], {})

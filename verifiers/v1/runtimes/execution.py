@@ -28,110 +28,34 @@ _RETAIN_UNACKED_BYTES = 2 * 1024 * 1024
 _MAX_STREAM_BUF_BYTES = 16 * 1024 * 1024
 _EXEC_INPUT_NAMESPACE = uuid.UUID("c4b7f87d-8f59-4e64-9a4a-40e026e27041")
 
-_MARK = "VF_EXEC_ID"
-"""Environment variable that marks a worker and every process its tools start, which
-inherit it through detaching and reparenting."""
-_EXITED = "vf-exec: worker exited"
-_WRAPPER = f'"$@"; echo "{_EXITED} ($?)"'
-"""The script a worker runs under, which reports the worker's exit."""
+# Some tasks leave a service running for the grader. Record the worker's
+# original group so cleanup can distinguish these jobs from attached children.
+_KEEP_DETACHED = """
+read -r pid name state parent group rest </proc/self/stat
+export VF_EXEC_ID="$VF_EXEC_ID:$group"
+exec "$@"
+"""
 _STOP = """
+marker=$1
 for proc in /proc/[0-9]*; do
+    marked= group=
     while IFS= read -r -d '' entry; do
-        if [ "$entry" = "$1" ]; then kill -9 "${proc#/proc/}" 2>/dev/null; break; fi
+        case "$entry" in
+            "$marker") marked=1; break;;
+            "$marker":*) marked=1; group=${entry##*:}; break;;
+        esac
     done 2>/dev/null < "$proc/environ"
-done
-exit 0
-"""
-"""Kill every process whose environment holds the marker `$1`, as the worker's user,
-so it reaches nothing that user could not signal itself."""
-_STOP_GROUP = """
-marker=$1 wrapper=$2 group=
-marked() {
-    while IFS= read -r -d '' entry; do
-        [ "$entry" = "$marker" ] && return 0
-    done 2>/dev/null < "$1/environ"
-    return 1
-}
-group_of() {
-    local stat
-    read -r stat 2>/dev/null < "$1/stat" || return
-    stat=${stat##*) }
-    set -- $stat
-    echo "$3"
-}
-for proc in /proc/[0-9]*; do
-    marked "$proc" || continue
-    while IFS= read -r -d '' arg; do
-        if [ "$arg" = "$wrapper" ]; then group=$(group_of "$proc"); break; fi
-    done 2>/dev/null < "$proc/cmdline"
-    [ -n "$group" ] && break
-done
-[ -n "$group" ] || exit 0
-for proc in /proc/[0-9]*; do
-    if marked "$proc" && [ "$(group_of "$proc")" = "$group" ]; then
-        kill -9 "${proc#/proc/}" 2>/dev/null
+    [ -n "$marked" ] || continue
+    if [ -n "$group" ]; then
+        read -r stat 2>/dev/null < "$proc/stat" || continue
+        stat=${stat##*) }
+        set -- $stat
+        [ "$3" = "$group" ] || continue
     fi
+    kill -9 "${proc#/proc/}" 2>/dev/null
 done
 exit 0
 """
-"""Kill the worker whose wrapper runs the script `$2`, with what runs in its process
-group: the processes there whose environment holds the marker `$1`, as the worker's
-user."""
-
-
-class WorkerGroup:
-    """Reap marked workers and their descendants, including detached children."""
-
-    def __init__(self) -> None:
-        self._listeners: list[tuple[Runtime, str, bool]] = []
-
-    def mark(self, runtime: Runtime, *, keep_detached: bool = False) -> dict[str, str]:
-        worker = uuid.uuid4().hex
-        self._listeners.append((runtime, f"{_MARK}={worker}", keep_detached))
-        return {_MARK: worker}
-
-    async def close(self) -> None:
-        workers, self._listeners = self._listeners, []
-
-        async def reap_one(runtime: Runtime, marker: str, keep_detached: bool) -> None:
-            # Cleanup is trusted control code. Do not source task BASH_ENV or use
-            # task PATH while reaping the worker under its original Unix user.
-            runtime = runtime.with_env({})
-            argv = [
-                "/usr/bin/env",
-                "-i",
-                "PATH=/usr/bin:/bin",
-                "/bin/bash",
-                "--noprofile",
-                "--norc",
-                "-c",
-                _STOP_GROUP if keep_detached else _STOP,
-                "worker-cleanup",
-                marker,
-                *([_WRAPPER] if keep_detached else []),
-            ]
-            try:
-                result = await run_control(runtime, argv)
-                if result.exit_code:
-                    logger.warning(
-                        "Failed to stop execution worker - %s",
-                        clip(result.stderr or result.stdout),
-                    )
-            except Exception as error:
-                logger.warning(
-                    "Failed to stop execution worker - %s: %s",
-                    type(error).__name__,
-                    clip(str(error)),
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-
-        if workers:
-            await asyncio.gather(
-                *(
-                    reap_one(runtime, marker, keep_detached)
-                    for runtime, marker, keep_detached in workers
-                )
-            )
 
 
 @dataclass
@@ -195,8 +119,7 @@ class ExecutionConnection:
         self._delivered: deque[tuple[float, str]] = deque()
         self._open_lock = asyncio.Lock()
         self.closed = False
-        self._workers = WorkerGroup()
-        self._stdio_marker: dict[str, str] | None = None
+        self._marker: str | None = None
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
     def _evict_receipts(self) -> None:
@@ -206,15 +129,28 @@ class ExecutionConnection:
             _, request_id = self._delivered.popleft()
             del self.receipts[request_id]
 
-    def register(self, name: str, argv: list[str], env: dict[str, str]) -> None:
+    def register(
+        self,
+        name: str,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        keep_detached: bool = False,
+    ) -> None:
         if self.closed or name in self.commands or not argv:
-            raise HarnessError(f"invalid split worker registration {name!r}")
+            raise HarnessError(f"invalid worker registration {name!r}")
+        if keep_detached:
+            argv = ["sh", "-ec", _KEEP_DETACHED, "sh", *argv]
         self.commands[name] = (list(argv), dict(env))
 
-    async def _exec(self, argv: list[str], env: dict[str, str]) -> RuntimeProcess:
-        if self._stdio_marker is None:
-            self._stdio_marker = self._workers.mark(self.runtime)
-        return await self.runtime.exec(argv, {**env, **self._stdio_marker})
+    async def exec_worker(self, name: str) -> RuntimeProcess:
+        """Start a registered process in the workspace and mark it for teardown."""
+        if self.closed or not isinstance(name, str) or name not in self.commands:
+            raise HarnessError("split execution requested an unregistered worker")
+        argv, env = self.commands[name]
+        if self._marker is None:
+            self._marker = uuid.uuid4().hex
+        return await self.runtime.exec(argv, {**env, "VF_EXEC_ID": self._marker})
 
     def mark_sent(self, request_id: str) -> None:
         receipt = self.receipts.get(request_id)
@@ -383,14 +319,11 @@ class ExecutionConnection:
             raise first_error
 
     def open_worker(self, process_id: str, name: str) -> asyncio.Task[dict]:
-        if self.closed or not isinstance(name, str) or name not in self.commands:
-            raise HarnessError("split execution requested an unregistered worker")
-
         async def start() -> dict:
             async with self._open_lock:
                 existing = self.workers.get(process_id)
                 if existing is None:
-                    process = await self._exec(*self.commands[name])
+                    process = await self.exec_worker(name)
                     self.workers[process_id] = _Worker(name, process)
                 elif existing.name != name:
                     raise HarnessError("split process_id was reused")
@@ -463,19 +396,36 @@ class ExecutionConnection:
         self.receipts[request_id] = _Receipt(fingerprint, task)
         return await asyncio.shield(task)
 
-    async def start_background(self, argv: list[str], env: dict[str, str]) -> str:
-        """Start a listener in the workspace. Its detached jobs live through grading."""
-        runtime = self.runtime
-        marker = self._workers.mark(runtime, keep_detached=True)
-        log = runtime.temp_path(f"vf-exec-{marker[_MARK]}.log")
-        await runtime.run_background(
-            ["sh", "-c", _WRAPPER, "sh", *argv],
-            {**env, **marker},
-            log,
-        )
-        return log
+    async def _reap(self) -> None:
+        if self._marker is None:
+            return
+        # Run as the worker's user, without sourcing task BASH_ENV or task PATH.
+        argv = [
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            _STOP,
+            "worker-cleanup",
+            f"VF_EXEC_ID={self._marker}",
+        ]
+        try:
+            result = await run_control(self.runtime.with_env({}), argv)
+            if result.exit_code:
+                logger.warning(
+                    "Worker cleanup failed: %s", clip(result.stderr or result.stdout)
+                )
+        except Exception as error:
+            logger.warning(
+                "Worker cleanup failed: %s",
+                clip(str(error)),
+                exc_info=logger.isEnabledFor(logging.DEBUG),
+            )
 
-    async def aclose(self, *, abandon: bool = False) -> None:
+    async def aclose(self) -> None:
         if self.closed:
             return
         self.closed = True
@@ -491,21 +441,15 @@ class ExecutionConnection:
             if not task.done():
                 task.cancel()
         try:
-            async with asyncio.timeout(None if abandon else 10):
+            async with asyncio.timeout(10):
                 await asyncio.gather(*tasks, return_exceptions=True)
                 processes = [worker.process for worker in self.workers.values()]
-                if abandon:
-                    await asyncio.gather(
-                        *(proc.abandon() for proc in processes), return_exceptions=True
-                    )
-                    self._workers._listeners.clear()
-                else:
-                    await asyncio.gather(
-                        *(proc.kill() for proc in processes), return_exceptions=True
-                    )
-                    await asyncio.gather(
-                        *(proc.wait() for proc in processes), return_exceptions=True
-                    )
+                await asyncio.gather(
+                    *(proc.kill() for proc in processes), return_exceptions=True
+                )
+                await asyncio.gather(
+                    *(proc.wait() for proc in processes), return_exceptions=True
+                )
         except TimeoutError:
             logger.warning(
                 "Timed out waiting for split workers to exit",
@@ -514,5 +458,4 @@ class ExecutionConnection:
         self.receipts.clear()
         self._delivered.clear()
         self.workers.clear()
-        if not abandon:
-            await self._workers.close()
+        await self._reap()

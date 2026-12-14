@@ -120,10 +120,10 @@ if TYPE_CHECKING:
     from verifiers.v1.runtimes.compose import ComposeSpec
     from verifiers.v1.runtimes.deployment import (
         Deployment,
-        ExecutionConnection,
         HarnessSpec,
         ServicesSpec,
     )
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.semantic import (
         ACP_SEMANTIC_EDGES_METADATA_KEY,
         ACPInfo,
@@ -260,7 +260,7 @@ _NAME_TO_MODULE = {
     "EvalClientConfig": "verifiers.v1.configs.client",
     "EvalRunInfo": "verifiers.v1.trace",
     "EvalWorkInfo": "verifiers.v1.trace",
-    "ExecutionConnection": "verifiers.v1.runtimes.deployment",
+    "ExecutionConnection": "verifiers.v1.runtimes.execution",
     "ExecutionEnv": "verifiers.v1.harness",
     "GroupInfo": "verifiers.v1.episode",
     "Harness": "verifiers.v1.harness",

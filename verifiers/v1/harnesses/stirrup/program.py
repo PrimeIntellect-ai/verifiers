@@ -1,6 +1,5 @@
 """Expose Stirrup's agent loop as a rollout-scoped ACP agent over stdio."""
 
-import argparse
 import asyncio
 import json
 import sys
@@ -40,7 +39,7 @@ from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
-# REMOTE_TOOL_CLIENT
+gate = ToolGate()  # noqa: F821 - bundled with this program
 
 
 class RuntimeCodeExecutionParams(BaseModel):
@@ -159,9 +158,7 @@ class RuntimeSessionAgent(SessionAgent):
         except json.JSONDecodeError:
             arguments = tool_call.arguments
         decision = await asyncio.to_thread(
-            remote_tool_decision,  # noqa: F821 - injected shared client
-            self.gate_url,
-            self.gate_secret,
+            gate,
             tool_call.name,
             arguments,
             tool_call.tool_call_id,
@@ -174,8 +171,6 @@ class RuntimeSessionAgent(SessionAgent):
                 name=tool_call.name,
                 success=decision["action"] == "result",
             )
-        if decision["action"] != "allow" or tool_call.name == "code_exec":
-            raise RuntimeError("Tool gate did not return a remote result for code_exec")
         return await super().run_tool(tool_call, run_metadata)
 
     async def step(self, messages, *args, **kwargs):
@@ -248,9 +243,7 @@ class Session:
                 session = RuntimeSessionAgent.from_agent(
                     active_session, active_session._output_state
                 )
-                session.gate_url = args.tool_interception_url
-                session.gate_secret = args.api_key
-                for name in json.loads(args.disabled_tools):
+                for name in args.disabled_tools:
                     session.tools.pop(name, None)
                 self.ready.set_result(None)
                 history = []
@@ -416,18 +409,7 @@ class StirrupACPAgent:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--context-window-tokens", type=int, required=True)
-    parser.add_argument("--max-tokens", type=int, required=True)
-    parser.add_argument("--skills-dir")
-    parser.add_argument("--tool-timeout", type=float, required=True)
-    parser.add_argument("--disabled-tools", default="[]")
-    parser.add_argument("--tool-interception-url", required=True)
-    args = parser.parse_args()
-    agent = StirrupACPAgent(args)
+    agent = StirrupACPAgent(gate.config)
     reader, writer = await stdio_streams()
     # Reserve stdout for ACP packets; Stirrup's logger prints rich console output.
     with redirect_stdout(sys.stderr):

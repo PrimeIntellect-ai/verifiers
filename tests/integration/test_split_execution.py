@@ -184,8 +184,8 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider):
     harness_probe_results: list[tuple[int, int]] = []
     orig_start, orig_serve = Deployment.start, rollout_module.serve_interception
 
-    async def capture_start(self):
-        await orig_start(self)
+    async def capture_start(self, harness):
+        await orig_start(self, harness)
         backends.extend([self.harness_backend, self.execution_backend])
 
     harness_probe = (

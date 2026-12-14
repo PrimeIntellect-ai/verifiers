@@ -271,7 +271,7 @@ class RuntimeCache:
 
     scripts: ScriptCache = field(default_factory=ScriptCache)
     mcp_workdir: str | None = None
-    mcp_sources: set[str] = field(default_factory=set)
+    mcp_sources: dict[str, str] = field(default_factory=dict)
     mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 

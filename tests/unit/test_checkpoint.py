@@ -217,7 +217,6 @@ class FakeSessionHandle:
         self.state = {
             "dir": "/tmp/vf-session/t",
             "url": "http://127.0.0.1:4000",
-            "control_socket": "/tmp/vf-session/t/control.sock",
         }
         self.rerouted: list[str] = []
 
@@ -309,8 +308,6 @@ def make_rollout(
     deployment.tool_vms = {}
     deployment.target_backends = {"main": backend}  # type: ignore[assignment]
     run.deployment = deployment
-    run._components = []
-    run._urls = {}
     run._tool_endpoints = {}
     run._remote_session_finalized = False
     run._harness_runtime = None
@@ -1258,7 +1255,6 @@ async def test_restore_applies_egress_before_reconnecting_harness_session(monkey
                 "harness_session": {
                     "dir": "/tmp/vf-session/t",
                     "url": "http://127.0.0.1:4000",
-                    "control_socket": "/tmp/vf-session/t/control.sock",
                 },
                 "secret": "old-secret",
             },

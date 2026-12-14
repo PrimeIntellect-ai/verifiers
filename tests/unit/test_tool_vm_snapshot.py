@@ -452,7 +452,7 @@ async def test_a_tool_proxy_release_is_retried(monkeypatch):
     handle = launcher_module.HarnessSessionHandle(
         Runtime(),  # type: ignore[arg-type]
         "t",
-        running={"dir": "/r", "url": "", "control_socket": "/r/control.sock"},
+        running={"dir": "/r", "url": ""},
     )
     await handle.release_tools()
     assert len(attempts) == 3

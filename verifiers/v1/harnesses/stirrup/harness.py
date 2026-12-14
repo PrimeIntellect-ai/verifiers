@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 from typing import Literal
 
@@ -7,8 +6,7 @@ from pydantic import PositiveInt, model_validator
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_program
-from verifiers.v1.harnesses.utils.remote_runtime import REMOTE_TOOL_CLIENT_SOURCE
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
 
 PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
 STIRRUP_DIR = "/var/tmp/vf-stirrup"
@@ -34,26 +32,23 @@ class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_text_prompt(env.data)
-        program = await stage_program(
-            env.harness,
-            PROGRAM_SOURCE.replace("# REMOTE_TOOL_CLIENT", REMOTE_TOOL_CLIENT_SOURCE),
+        program = await stage_tool_program(
+            env,
+            self.HARNESS_TARGET,
+            PROGRAM_SOURCE,
             python=STIRRUP_PYTHON,
+            base_url=env.endpoint,
+            model=env.ctx.model,
+            context_window_tokens=self.config.context_window_tokens,
+            max_tokens=env.ctx.sampling.max_tokens or 8192,
+            skills_dir="skills" if self.config.skills else None,
+            tool_timeout=self.config.tool_timeout,
+            disabled_tools=self.config.disabled_tools or [],
         )
         await self.install_skills(env, "skills")
         return ACPConfig(
             env=self.config.resolved_env,
-            command=[
-                *program,
-                f"--base-url={env.endpoint}",
-                f"--api-key={env.secret}",
-                f"--model={env.ctx.model}",
-                f"--context-window-tokens={self.config.context_window_tokens}",
-                f"--max-tokens={env.ctx.sampling.max_tokens or 8192}",
-                *(["--skills-dir=skills"] if self.config.skills else []),
-                f"--tool-timeout={self.config.tool_timeout}",
-                "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-                f"--tool-interception-url={env.gate_url}",
-            ],
+            command=program,
             prompt=prompt,
             system_prompt=system_prompt,
         )

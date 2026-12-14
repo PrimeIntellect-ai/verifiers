@@ -28,6 +28,11 @@ from verifiers.v1.interception.launcher import (
 )
 from verifiers.v1.mcp.auth import read_route, route_config, write_route
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.runtimes.fuse_mount import (
+    WorkspaceFSClient,
+    WorkspaceFuseMount,
+    _FuseClient,
+)
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
 from verifiers.v1.state import State
 from verifiers.v1.types import Request
@@ -72,7 +77,6 @@ async def session_server(tmp_path, local_runtime, session):
             running={
                 "dir": str(tmp_path),
                 "url": await server.start(),
-                "control_socket": socket,
             },
         )
         yield server, handle
@@ -155,6 +159,48 @@ async def test_host_interception_has_no_workspace_fs(session) -> None:
         assert resp.status == 404
 
 
+async def test_daemon_relays_token_counts_with_the_resolved_model(
+    session_server, monkeypatch
+):
+    server, handle = session_server
+    ctx = ModelContext(model="", client=server.session.ctx.client)
+    host = RolloutSession(
+        ModelRoute(ctx), server.session.trace, workspace_auth_provider=AsyncMock()
+    )
+    path = "/v1beta/models/scripted:countTokens"
+    async with (
+        InterceptionServer() as gateway,
+        gateway.acquire(host) as (url, token, _),
+        aiohttp.ClientSession(headers={"x-goog-api-key": "box-secret"}) as http,
+    ):
+        await server.gateway.configure(gateway_url=url, gateway_token=token)
+        relay = AsyncMock(return_value={"totalTokens": 12})
+        monkeypatch.setattr(gateway._client(ctx.client), "relay_aux", relay)
+        async with http.post(handle.url + path, json={"contents": []}) as reply:
+            assert await reply.json() == {"totalTokens": 12}
+        assert relay.await_args.args[1] == path
+        assert "x-goog-api-key" not in relay.await_args.kwargs["headers"]
+        assert not host.trace.calls
+
+
+async def test_only_the_daemon_can_call_the_host_gateway(session):
+    async with (
+        InterceptionServer() as server,
+        server.acquire(session) as (base, secret, _),
+        aiohttp.ClientSession(headers={"Authorization": f"Bearer {secret}"}) as http,
+    ):
+        async with http.post(
+            f"{base}/gateway/stop", json={"condition": "unexpected"}
+        ) as response:
+            assert response.status == 401
+            assert not session.trace.stop_condition
+        session.workspace_auth_provider = AsyncMock(return_value={"id": "workspace"})
+        async with http.post(f"{base}/gateway/workspace-auth", json={}) as response:
+            assert await response.json() == {"id": "workspace"}
+        async with http.get(f"{base}/execution/stream") as response:
+            assert response.status == 401
+
+
 @pytest.mark.parametrize("fail", [False, True])
 async def test_remote_request_hook_reaches_host_before_sampling(session_server, fail):
     from verifiers.v1.errors import TaskError
@@ -162,7 +208,7 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
     server, handle = session_server
     vm = server.session
     trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
-    host = RolloutSession(vm.route, trace)
+    host = RolloutSession(vm.route, trace, workspace_auth_provider=AsyncMock())
 
     def stop(request: Request):
         if fail:
@@ -192,8 +238,26 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
             assert trace.messages == vm.trace.messages
 
 
+@pytest.fixture
+def attach_fs(session_server, request):
+    server, _ = session_server
+
+    async def connect(fs):
+        mount = server.fuse_mount = WorkspaceFuseMount(
+            server.session, fs, mountpoint="/workspace"
+        )
+        path = await mount.listen()
+        assert not path.parent.stat().st_mode & 0o077
+        client = _FuseClient(path)
+        request.addfinalizer(client.close)
+        return client
+
+    return connect
+
+
 async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
     session_server,
+    attach_fs,
 ) -> None:
     class FakeFS:
         def __init__(self) -> None:
@@ -208,17 +272,15 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
             self.closed += 1
 
     server, handle = session_server
-    fs = server.workspace_fs = FakeFS()
+    fs = FakeFS()
+    client = await attach_fs(fs)
     headers = {"Authorization": "Bearer box-secret"}
     name = os.fsdecode(b"raw-\xff.txt")
+    data = await asyncio.to_thread(client.call, "stat", name)
+    assert data["ok"] is True and data["path"] == name
     async with aiohttp.ClientSession(headers=headers) as http:
-        async with http.post(
-            f"{handle.url}/workspace-fs",
-            json={"op": "stat", "path": name},
-        ) as resp:
-            assert resp.status == 200
-            data = await resp.json()
-            assert data["ok"] is True and data["path"] == name
+        async with http.post(f"{handle.url}/workspace-fs") as resp:
+            assert resp.status == 404
         async with http.get(f"{handle.url}/state") as resp:
             assert resp.status == 404
 
@@ -236,13 +298,68 @@ async def test_harness_session_owns_workspace_fs_and_tracks_hook_state(
     assert final["state_dirty"] is False and final["state"]["count"] == 42
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker process groups")
+@pytest.mark.parametrize("keep_detached", [True, False])
+async def test_worker_cleanup_respects_detached_grading_jobs(
+    local_runtime, keep_detached
+):
+    bridge = vf.ExecutionConnection(local_runtime)
+    bridge.register(
+        "tool", ["sh", "-c", 'printf %s "$VF_EXEC_ID"'], {}, keep_detached=keep_detached
+    )
+    await bridge.open_worker("1", "tool")
+    marker = b"".join([data async for _, data in bridge.iter_stream("1", "stdout")])
+    # Start the detached job here so the test can reap it even on failure.
+    job = await asyncio.create_subprocess_exec(
+        "sleep", "30", env={"VF_EXEC_ID": marker.decode()}, start_new_session=True
+    )
+    try:
+        await bridge.aclose()
+        if keep_detached:
+            assert job.returncode is None
+        else:
+            assert await asyncio.wait_for(job.wait(), 2) < 0
+    finally:
+        if job.returncode is None:
+            job.kill()
+        await job.wait()
+
+
+async def test_worker_command_relays_output_and_exit(session_server, local_runtime):
+    from verifiers.v1.harnesses.utils.launch import worker_command
+
+    server, handle = session_server
+    env = SimpleNamespace(
+        harness=local_runtime, base_url=handle.url, secret="box-secret"
+    )
+    async with provision_runtime(SubprocessConfig()) as workspace:
+        bridge = server.session.execution_bridge = vf.ExecutionConnection(workspace)
+        bridge.register("example", ["sh", "-c", "printf hello; exit 7"], {})
+        command = await worker_command(env, "example", protocol="raw")
+        assert "box-secret" not in " ".join(command)
+        pipe = asyncio.subprocess.PIPE
+        process = await asyncio.create_subprocess_exec(
+            *command, stdin=pipe, stdout=pipe, stderr=pipe
+        )
+        try:
+            async with asyncio.timeout(15):
+                assert await process.wait() == 7
+                assert await process.stdout.read() == b"hello"
+                assert not await process.stderr.read()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            await bridge.aclose()
+
+
 async def test_execution_retries_keep_one_receipt_per_delivered_input(monkeypatch):
     from verifiers.v1.runtimes import execution
 
     process = AsyncMock()
     bridge = execution.ExecutionConnection(SimpleNamespace())
     bridge.register("worker", ["worker"], {})
-    monkeypatch.setattr(bridge, "_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(bridge, "exec_worker", AsyncMock(return_value=process))
     try:
         await bridge.handle(
             {
@@ -282,7 +399,7 @@ async def test_stream_reconnect_after_backpressure(monkeypatch):
     bridge = execution.ExecutionConnection(SimpleNamespace())
     bridge.register("worker", ["worker"], {})
     process = AsyncMock(stdout=output())
-    monkeypatch.setattr(bridge, "_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(bridge, "exec_worker", AsyncMock(return_value=process))
     try:
         await bridge.open_worker("w", "worker")
         first = bridge.iter_stream("w", "stdout")
@@ -299,13 +416,15 @@ async def test_stream_reconnect_after_backpressure(monkeypatch):
         await bridge.aclose()
 
 
-async def test_workspace_fs_drains_before_detach_and_holds_until_resume(session_server):
+async def test_workspace_fs_drains_before_detach_and_holds_until_resume(
+    session_server, attach_fs
+):
     entered = asyncio.Event()
     finish = asyncio.Event()
     calls = []
 
     class BlockingFS:
-        async def request(self, op, path):
+        async def request(self, op, path, **kwargs):
             calls.append(path)
             entered.set()
             await finish.wait()
@@ -315,35 +434,28 @@ async def test_workspace_fs_drains_before_detach_and_holds_until_resume(session_
             calls.append("detach")
 
     server, handle = session_server
-    server.workspace_fs = BlockingFS()
-    url = handle.url
+    client = await attach_fs(BlockingFS())
+
+    async def write(path):
+        assert (await asyncio.to_thread(client.call, "write", path))["ok"]
+
     try:
-        async with aiohttp.ClientSession(
-            headers={"Authorization": "Bearer box-secret"}
-        ) as client:
-
-            async def write(path):
-                async with client.post(
-                    f"{url}/workspace-fs", json={"op": "write", "path": path}
-                ) as response:
-                    assert (await response.json())["ok"]
-
-            async with asyncio.timeout(10):
-                first = asyncio.create_task(write("first"))
-                await entered.wait()
-                pause = asyncio.create_task(handle.quiesce())
-                while server.session.flowing.is_set():
-                    await asyncio.sleep(0.01)
-                assert calls == ["first"]
-                finish.set()
-                await first
-                await pause
-                late = asyncio.create_task(write("late"))
-                await asyncio.wait({late}, timeout=0.1)
-                assert calls == ["first", "detach"]
-                await handle.resume()
-                await late
-                assert calls == ["first", "detach", "late"]
+        async with asyncio.timeout(10):
+            first = asyncio.create_task(write("first"))
+            await entered.wait()
+            pause = asyncio.create_task(handle.quiesce())
+            while server.session.flowing.is_set():
+                await asyncio.sleep(0.01)
+            assert calls == ["first"]
+            finish.set()
+            await first
+            await pause
+            late = asyncio.create_task(write("late"))
+            await asyncio.wait({late}, timeout=0.1)
+            assert calls == ["first", "detach"]
+            await handle.resume()
+            await late
+            assert calls == ["first", "detach", "late"]
     finally:
         finish.set()
         server.session.resume()
@@ -418,13 +530,14 @@ async def test_disconnected_tool_cannot_be_snapshotted_mid_command(session):
 
 
 async def test_stalled_worker_skips_checkpoint_without_cancelling_command(
-    session_server, monkeypatch
+    session_server, monkeypatch, attach_fs
 ):
     from verifiers.v1.runtimes.execution import ExecutionConnection
 
     server, handle = session_server
     bridge = server.session.execution_bridge = ExecutionConnection(SimpleNamespace())
-    fs = server.workspace_fs = AsyncMock()
+    fs = AsyncMock()
+    await attach_fs(fs)
     resume = asyncio.Event()
 
     async def write():
@@ -446,30 +559,22 @@ async def test_stalled_worker_skips_checkpoint_without_cancelling_command(
 
 
 async def test_close_during_snapshot_reclaims_descriptor(
-    local_runtime, session_server, monkeypatch
+    local_runtime, session_server, monkeypatch, attach_fs
 ):
     from verifiers.v1.runtimes.execution import ExecutionConnection
-    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient
 
-    server, handle = session_server
+    server, _ = session_server
     root = local_runtime.backend.workdir
     (root / "open").touch()
     bridge = ExecutionConnection(local_runtime)
     server.session.execution_bridge = bridge
-    fs = server.workspace_fs = WorkspaceFSClient(bridge, str(root))
+    fs = WorkspaceFSClient(bridge, str(root))
+    client = await attach_fs(fs)
     opened = await fs.call("open", "open", flags=os.O_RDONLY, mode=0)
     with monkeypatch.context() as patch:
         patch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
         server.session.hold()
-        async with (
-            aiohttp.ClientSession(
-                headers={"Authorization": "Bearer box-secret"}
-            ) as client,
-            client.post(
-                f"{handle.url}/workspace-fs", json={"op": "release", **opened}
-            ) as response,
-        ):
-            result = await response.json()
+        result = await asyncio.to_thread(client.call, "release", **opened)
         server.session.resume()
     # Linux sends release once. Losing it leaks a descriptor on every checkpoint.
     with pytest.raises(OSError) as closed:
@@ -479,20 +584,16 @@ async def test_close_during_snapshot_reclaims_descriptor(
 
 
 async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
-    session_server, monkeypatch
+    session_server, monkeypatch, attach_fs
 ):
-    server, handle = session_server
-    fs = server.workspace_fs = AsyncMock()
+    _, handle = session_server
+    fs = AsyncMock()
+    client = await attach_fs(fs)
     monkeypatch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
     await handle.quiesce()
-    async with (
-        asyncio.timeout(3),
-        aiohttp.ClientSession(headers={"Authorization": "Bearer box-secret"}) as client,
-        client.post(
-            f"{handle.url}/workspace-fs", json={"op": "unlink", "path": "file"}
-        ) as response,
-    ):
-        assert (await response.json())["errno"] == errno.ETIMEDOUT
+    with pytest.raises(OSError) as exc:
+        await asyncio.to_thread(client.call, "unlink", "file")
+    assert exc.value.errno == errno.ETIMEDOUT
     await handle.resume()
     fs.request.assert_not_awaited()
 
@@ -503,22 +604,15 @@ async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
 async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
     """Exercise fusepy's real create/open callbacks and their file flags."""
     from verifiers.v1.runtimes.execution import ExecutionConnection
-    from verifiers.v1.runtimes.fuse_mount import WorkspaceFSClient, WorkspaceFuseMount
 
     runtime = local_runtime
     workspace = runtime.backend.workdir
     bridge = ExecutionConnection(runtime)
-    server, handle = session_server
+    server, _ = session_server
     fs = WorkspaceFSClient(bridge, str(workspace))
     server.session.execution_bridge = bridge
-    server.workspace_fs = fs
-    base = handle.url
     view = tmp_path / "mnt"
-    mount = WorkspaceFuseMount(
-        mountpoint=str(view),
-        url=f"{base}/workspace-fs",
-        secret="box-secret",
-    )
+    mount = WorkspaceFuseMount(server.session, fs, mountpoint=str(view))
     server.fuse_mount = mount
 
     def exercise():
@@ -841,7 +935,6 @@ async def test_harness_session_handle_failure_detects_dead_daemon(
             running={
                 "dir": str(directory),
                 "url": "http://127.0.0.1:9",
-                "control_socket": str(directory / "control.sock"),
             },
         )
 

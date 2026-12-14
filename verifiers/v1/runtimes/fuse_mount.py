@@ -1,11 +1,7 @@
-"""FUSE workspace mount backed by `WorkspaceFSClient` and `fusepy`.
+"""Mount the workspace working directory at the same path in the Prime harness.
 
-Mounts the workspace VM's `workdir` (e.g. `/workspace` or `/app`) inside the Harness VM
-at the same path using `fusepy` (`libfuse2` + `/dev/fuse`):
-1. `WorkspaceFSClient` executes POSIX workspace FS ops on a `Runtime` via a persistent
-   `vf_workspace_fs` stdio worker over `ExecutionConnection`.
-2. `WorkspaceFuseMount` runs `fuse_mount.py` in an isolated child process (`RLIMIT_DATA`),
-   forwarding FUSE ops over loopback HTTP to `HarnessSessionServer` `/workspace-fs`.
+The isolated fusepy process uses private Unix sockets to the session daemon.
+The daemon batches requests over one persistent LAN worker in the workspace.
 """
 
 from __future__ import annotations
@@ -14,21 +10,21 @@ import asyncio
 import base64
 import contextlib
 import errno
-import http.client
 import itertools
 import json
 import os
 import posixpath
+import queue
 import select
 import shutil
+import socket
 import stat as stat_mod
 import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,11 +32,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from verifiers.v1.runtimes.execution import ExecutionConnection
+    from verifiers.v1.session import RolloutSession
 
 _CACHE_TTL = 15.0
 _MAX_STAT_CACHE_ENTRIES = 8192
 _MAX_DIR_CACHE_ENTRIES = 512
 _MAX_FS_REPLY_BYTES = 16 * 1024 * 1024
+_FS_CONCURRENCY = 16
 _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 FUSE_OP_TIMEOUT = 5.0
@@ -61,8 +59,8 @@ _ROOT_SYNTHETIC_ST = {
 FUSE_START_SECONDS = 30
 
 
-def fs_time_left(expires: float | None) -> float:
-    """Share a single request budget across loopback retries and snapshot holds."""
+def _time_left(expires: float | None) -> float:
+    """Share a single request budget across local retries and snapshot holds."""
     if expires is None:
         return FUSE_OP_TIMEOUT
     return min(FUSE_OP_TIMEOUT, expires - time.time())
@@ -309,7 +307,7 @@ class WorkspaceFSClient:
         self._opening: asyncio.Task[dict] | None = None
         self._pending: dict[bytes, asyncio.Future[bytes]] = {}
         self._reader_task: asyncio.Task[None] | None = None
-        self._slots = asyncio.Semaphore(16)
+        self._slots = asyncio.Semaphore(_FS_CONCURRENCY)
         self._sending = asyncio.Lock()
         self._batch: dict[bytes, bytes] = {}
         self._stream_seq: int = 0
@@ -471,14 +469,14 @@ class WorkspaceFSClient:
         self._releases.add(fh)
 
     async def request(self, op: str, path: str = "", **kwargs: Any) -> bytes:
-        """Return the JSON reply ready for the loopback HTTP response."""
+        """Leave decoding large directory listings to the isolated FUSE process."""
         reply = asyncio.get_running_loop().create_future()
         if op == "open":
             kwargs["fh"] = next(self._next_fh)
         elif op == "release":
             self.defer_release(kwargs["fh"])
         try:
-            timeout = fs_time_left(kwargs.pop("expires", None))
+            timeout = _time_left(kwargs.pop("expires", None))
             if timeout <= 0:
                 raise TimeoutError
             # The two VMs have different monotonic clock origins.
@@ -512,73 +510,82 @@ class WorkspaceFSClient:
         return result
 
 
-# ---------------------------------------------------------------------------
-# Subprocess FUSE daemon (`WorkspaceFuseMount` -> loopback `/workspace-fs`)
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class _CacheEntry:
     value: Any
     expires_at: float
 
 
-class _HttpFSClient:
-    """Thread-safe keep-alive HTTP client posting FUSE ops to local `/workspace-fs`."""
+class _FuseClient:
+    """Reuse private streams across the short-lived threads created by libfuse."""
 
-    def __init__(self, url: str, secret: str) -> None:
-        parts = urllib.parse.urlsplit(url)
-        self._host = parts.hostname or "127.0.0.1"
-        self._port = parts.port or 80
-        self._path = parts.path or "/workspace-fs"
-        self._headers = {
-            "Authorization": f"Bearer {secret}",
-            "Content-Type": "application/json",
-        }
-        # libfuse threads enter Python via ctypes. Thread-local values can
-        # disappear at every callback, opening a new socket for each syscall.
-        self._idle: list[http.client.HTTPConnection] = []
-        self._lock = threading.Lock()
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self._idle: queue.LifoQueue[socket.socket] = queue.LifoQueue(_FS_CONCURRENCY)
+
+    def close(self) -> None:
+        while not self._idle.empty():
+            self._idle.get_nowait().close()
+
+    def _connect(self) -> socket.socket:
+        try:
+            conn = self._idle.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            # No pending replies. Readability means the peer already closed.
+            if not select.select([conn], [], [], 0)[0]:
+                return conn
+            conn.close()
+        conn = socket.socket(socket.AF_UNIX)
+        conn.settimeout(FUSE_OP_TIMEOUT + 1)
+        try:
+            conn.connect(self.path)
+        except OSError:
+            conn.close()
+            raise
+        return conn
 
     def call(self, op: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
-        body = json.dumps(
-            {"op": op, "path": path, "expires": time.time() + FUSE_OP_TIMEOUT, **kwargs}
-        ).encode()
-        with self._lock:
-            conn = self._idle.pop() if self._idle else None
-        if conn is None:
-            conn = http.client.HTTPConnection(
-                self._host, self._port, timeout=FUSE_OP_TIMEOUT + 5
-            )
-        elif conn.sock is not None and select.select([conn.sock], [], [], 0)[0]:
-            # No reply is pending. Readability means the peer closed it.
-            conn.close()
+        # ensure_ascii carries arbitrary filesystem bytes as escaped surrogates.
+        packet = (
+            json.dumps(
+                {
+                    "op": op,
+                    "path": path,
+                    "expires": time.time() + FUSE_OP_TIMEOUT,
+                    **kwargs,
+                }
+            ).encode()
+            + b"\n"
+        )
         for attempt in range(2):
+            stream = self._connect()
             try:
-                conn.request("POST", self._path, body=body, headers=self._headers)
-                resp = conn.getresponse()
-                data = json.loads(resp.read())
-                with self._lock:
-                    if len(self._idle) < 16:
-                        self._idle.append(conn)
-                    else:
-                        conn.close()
-                break
-            except (OSError, http.client.HTTPException, ValueError) as exc:
-                # close() resets HTTPConnection. The next request reconnects.
-                with contextlib.suppress(OSError):
-                    conn.close()
+                stream.sendall(packet)
+                with stream.makefile("rb") as reply:
+                    raw = reply.readline(_MAX_FS_REPLY_BYTES + 1)
+                if not raw.endswith(b"\n"):
+                    raise OSError(errno.EIO, "incomplete filesystem reply")
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise OSError(errno.EIO, "invalid filesystem reply")
+            except (OSError, ValueError) as exc:
+                stream.close()
                 if isinstance(exc, TimeoutError):
-                    raise OSError(
-                        errno.ETIMEDOUT, str(exc) or "workspace-fs timeout"
-                    ) from exc
-                # A lost reply can mean a mutation already ran. Even open can truncate.
+                    raise OSError(errno.ETIMEDOUT, "workspace-fs timeout") from exc
+                # A mutation, including a truncating open, may already have run.
                 if attempt or op not in _RETRYABLE_READS:
                     raise OSError(errno.EIO, str(exc)) from exc
-        if resp.status >= 400 or not data.get("ok"):
+            else:
+                try:
+                    self._idle.put_nowait(stream)
+                except queue.Full:
+                    stream.close()
+                break
+        if not data.get("ok"):
             raise OSError(
-                int(data.get("errno") or errno.EIO),
-                str(data.get("error") or f"HTTP {resp.status}"),
+                int(data.get("errno") or errno.EIO), str(data.get("error") or op)
             )
         return data
 
@@ -895,28 +902,71 @@ def _make_fuse_ops(
 
 
 class WorkspaceFuseMount:
-    """Isolated subprocess `fusepy` mount managed by `HarnessSessionServer` inside the Harness VM."""
+    """The FUSE subprocess and its private connection to the workspace worker."""
 
-    def __init__(self, *, mountpoint: str, url: str, secret: str) -> None:
+    def __init__(
+        self, session: RolloutSession, fs: WorkspaceFSClient, *, mountpoint: str
+    ) -> None:
+        self.session = session
+        self.fs = fs
         self.mountpoint = posixpath.normpath(mountpoint)
-        self.url = url
-        self.secret = secret
+        self._server: asyncio.Server | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._tmp_dir: Path | None = None
         self._mounted = False
-        self._calls: int = 0
-        self._total_s: float = 0.0
-        self._ops_count: dict[str, int] = {}
+        self._total_s = 0.0
+        self._ops_count: Counter[str] = Counter()
 
-    def record_op(self, op: str, dt: float) -> None:
-        # Only the session server event loop updates these counters.
-        self._calls += 1
-        self._total_s += dt
-        self._ops_count[op] = self._ops_count.get(op, 0) + 1
+    async def _request(
+        self, reader: asyncio.StreamReader, op: str, **kwargs: Any
+    ) -> bytes:
+        started = time.perf_counter()
+        try:
+            if not self.session.flowing.is_set():
+                # Linux sends release only once, including while a snapshot holds I/O.
+                if op == "release":
+                    self.fs.defer_release(kwargs["fh"])
+                    return b'{"ok":true}'
+                async with asyncio.timeout(_time_left(kwargs.get("expires"))):
+                    await self.session.flowing.wait()
+            if op != "release" and reader.at_eof():
+                raise ConnectionResetError
+            # A snapshot must drain replies before detaching the workspace reader.
+            with self.session.committing():
+                return await self.fs.request(op, **kwargs)
+        except TimeoutError:
+            return _fs_error(errno.ETIMEDOUT, "workspace-fs held for snapshot")
+        except Exception as exc:  # noqa: BLE001 - return a POSIX error to the kernel
+            return _fs_error(getattr(exc, "errno", None) or errno.EIO, str(exc))
+        finally:
+            self._total_s += time.perf_counter() - started
+            self._ops_count[op] += 1
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.session.adopt(asyncio.current_task())
+        try:
+            while raw := await reader.readline():
+                reply = await self._request(reader, **json.loads(raw))
+                writer.writelines((reply, b"\n"))
+                await writer.drain()
+        except (ConnectionError, ValueError, TypeError):
+            pass  # The client disconnected or sent an invalid frame.
+        finally:
+            writer.close()
+
+    async def listen(self) -> Path:
+        self._tmp_dir = Path(tempfile.mkdtemp(prefix="vf-fuse-"))
+        path = self._tmp_dir / "fs.sock"
+        self._server = await asyncio.start_unix_server(
+            self._serve, path, limit=_MAX_FS_REPLY_BYTES
+        )
+        return path
 
     def snapshot_stats(self) -> dict[str, Any]:
         return {
-            "calls": self._calls,
+            "calls": sum(self._ops_count.values()),
             "total_s": round(self._total_s, 3),
             "ops": dict(self._ops_count),
         }
@@ -929,11 +979,9 @@ class WorkspaceFuseMount:
     async def mount(self) -> None:
         if self._mounted:
             return
-        if not self.url:
-            raise ValueError("WorkspaceFuseMount requires a loopback /workspace-fs url")
         _prepare_mountpoint(self.mountpoint)
-
-        tmp_dir = self._tmp_dir = Path(tempfile.mkdtemp(prefix="vf-fuse-subproc-"))
+        path = await self.listen()
+        tmp_dir = path.parent
         ready_path = tmp_dir / "ready"
         with (tmp_dir / "fuse.log").open("wb") as log:
             self._proc = await asyncio.create_subprocess_exec(
@@ -942,11 +990,9 @@ class WorkspaceFuseMount:
                 "-I",
                 str(Path(__file__).resolve()),
                 self.mountpoint,
-                self.url,
-                str(tmp_dir),
+                str(path),
                 stdout=log,
                 stderr=log,
-                env={**os.environ, "VF_FUSE_SECRET": self.secret},
                 cwd="/",
                 start_new_session=True,
             )
@@ -996,6 +1042,10 @@ class WorkspaceFuseMount:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(self._proc.wait(), timeout=2)
         self._proc = None
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+        await self.fs.close_reader()
         if self._tmp_dir:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = None
@@ -1015,7 +1065,8 @@ def _main() -> None:
     )
     codecs.register(lambda name: paths if name == paths.name else None)
 
-    mountpoint, url, tmp_dir = sys.argv[1:]
+    mountpoint, path = sys.argv[1:]
+    tmp_dir = Path(path).parent
     with contextlib.suppress(OSError, ValueError):
         import resource
 
@@ -1028,26 +1079,26 @@ def _main() -> None:
             cap = min(cap, hard)
         resource.setrlimit(resource.RLIMIT_DATA, (cap, hard))
 
-    _prepare_mountpoint(mountpoint)
-    ops = _make_fuse_ops(
-        _HttpFSClient(url, os.environ.pop("VF_FUSE_SECRET")),
-        ready_path=f"{tmp_dir}/ready",
-        mountpoint=mountpoint,
-        invalidate_file=f"{tmp_dir}/invalidate",
-    )
-    FUSE(
-        ops,
-        mountpoint,
-        encoding=paths.name,
-        raw_fi=True,
-        foreground=True,
-        nothreads=False,
-        allow_other=True,
-        direct_io=True,
-        entry_timeout=0,
-        attr_timeout=0,
-        negative_timeout=0,
-    )
+    with contextlib.closing(_FuseClient(path)) as client:
+        ops = _make_fuse_ops(
+            client,
+            ready_path=f"{tmp_dir}/ready",
+            mountpoint=mountpoint,
+            invalidate_file=f"{tmp_dir}/invalidate",
+        )
+        FUSE(
+            ops,
+            mountpoint,
+            encoding=paths.name,
+            raw_fi=True,
+            foreground=True,
+            nothreads=False,
+            allow_other=True,
+            direct_io=True,
+            entry_timeout=0,
+            attr_timeout=0,
+            negative_timeout=0,
+        )
 
 
 if __name__ == "__main__":

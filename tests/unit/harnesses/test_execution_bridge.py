@@ -1,0 +1,64 @@
+"""The stdio relay must preserve packets across a freeze and restrict callbacks."""
+
+import json
+import struct
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from verifiers.v1.harnesses.utils.execution_bridge import Bridge, _pack
+
+
+async def test_reconnect_after_partial_packet():
+    cursors = []
+    reply = _pack({"id": 1, "result": "ok"})
+
+    def stream(request):
+        cursors.append(request.url.params["after_seq"])
+        second = struct.pack("!QI", 2, len(reply) - 5) + reply[5:]
+        if len(cursors) == 1:
+            data = struct.pack("!QI", 1, 5) + reply[:5] + second[:-1]
+        else:
+            data = second + bytes(12)
+        return httpx.Response(200, content=data)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream)) as client:
+        bridge = Bridge(client, "http://session", "codex", {})
+        bridge.emit = AsyncMock()
+        await bridge.stdout()
+        assert cursors == ["0", "1"]
+        bridge.emit.assert_awaited_once_with(reply)
+
+
+async def test_denied_rlm_tool_only_advances_history():
+    bridge = Bridge(AsyncMock(), "http://session", "rlm", {})
+    bridge.post = AsyncMock(
+        return_value={"action": "deny", "message": {"content": "blocked"}}
+    )
+    bridge.emit = AsyncMock()
+    params = {"name": "ipython", "args": {"code": "print(1)"}, "history": ["prev"]}
+    call = {"id": 7, "method": "tool", "params": params}
+
+    async def worker(packet):
+        message = json.loads(packet[4:])
+        assert message["method"] == "history" and message["params"] == ["prev"]
+        bridge.history[message["id"]].set_result(None)
+
+    bridge.write = worker
+    await bridge.rlm_input(_pack(call, True), call)
+    assert not bridge.history
+    reply = json.loads(bridge.emit.await_args.args[0][4:])
+    assert reply["id"] == 7 and reply["result"]["output"] == "blocked"
+
+
+@pytest.mark.parametrize("kind", ["mcp.config", "agent.message"])
+async def test_prime_kernel_cannot_call_supervisor(kind):
+    bridge = Bridge(
+        AsyncMock(), "http://session", "prime", {"tools": {"secret": "token"}}
+    )
+    bridge.write = AsyncMock()
+    await bridge.prime_reply({"id": 1, "data": {"type": kind, "server": "tools"}})
+    packet = bridge.write.await_args.args[0]
+    assert json.loads(packet)["data"]["status"] == "error"
+    assert b"callbacks are unavailable" in packet and b"token" not in packet

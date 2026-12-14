@@ -10,8 +10,7 @@ from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_program
-from verifiers.v1.harnesses.utils.remote_shell import shell_tool_names
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message, ToolCall
@@ -130,7 +129,7 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
                     }
                 ]
             }
-        gate_program = await stage_program(env.harness, GATE_HOOK)
+        gate_program = await stage_tool_program(env, self.HARNESS_TARGET, GATE_HOOK)
         hooks["vf-tool-gate"] = {
             "PreToolUse": [
                 {
@@ -166,9 +165,6 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             "AGY_LLM_GATEWAY_TIER_FLASH_LITE": DISABLED_UTILITY_MODEL,
             "GEMINI_API_KEY": "",
             "GOOGLE_API_KEY": "",
-            "VF_AGY_GATE_URL": env.gate_url,
-            "VF_AGY_GATE_SECRET": env.secret,
-            "VF_NATIVE_TOOLS": json.dumps(sorted(shell_tool_names("antigravity"))),
         }
         session_meta: JsonObject | None = (
             {"antigravity": {"systemPrompt": {"append": system_prompt}}}
