@@ -39,7 +39,9 @@ Harbor is a task-format adapter: its tasks work directly under `SingleAgentEnv`,
 
 ## Task images
 
-For standard single-container tasks, verifiers requires a pullable container image rather than building Dockerfiles on the fly. To prepare images for your tasks, build each Dockerfile, push it to a registry, and set the resulting image reference on the task data. Compose tasks can build service images on the evaluator's Docker host. Harbor's Compose template variables are set as Harbor sets them: `CPUS` and `MEMORY` from the task's resources, `TEST_DIR`, and the log mount paths, whose mounts become project volumes shared by every service that mounts them. Local Docker runs the containers; Prime imports their filesystems and starts native service processes for the supported Compose subset (see [Deployment and services](runtimes.md#deployment-and-services)). Task subclasses can also declare prepared native VM services with `ServicesSpec` and start their processes during setup.
+Single-container tasks need a pullable image. Build and push the image ahead of time and set its reference on the task.
+
+Native Prime Compose runs prebuilt services without Docker on the evaluator. Local builds need Docker Compose v2 and a daemon. Verifiers supplies Harbor's `CPUS`, `MEMORY`, `TEST_DIR` and log path variables. Local Docker can share log volumes between services. Each Prime VM has its own disk. See [Deployment and services](runtimes.md#deployment-and-services) for supported settings. Task subclasses can also declare prepared VMs with `ServicesSpec` and start processes during setup.
 
 When a Compose task's `main` service has no `image` or `build`, verifiers builds `environment/Dockerfile`. Setting `ignore_dockerfile = true` uses the runtime image instead; an explicit task image also takes precedence over the implicit build.
 
@@ -82,6 +84,30 @@ class OpenThoughtsTBLiteTaskset(
 Set `ignore_dockerfile = true` when loading tasks that only ship a Dockerfile so `super().load()` accepts them before you swap in your pre-built image references. These overrides only update the in-memory `TaskData` and leave `task.toml` untouched.
 
 `verifier_image` applies to tasks that declare a separate verifier and must contain the complete `/tests` suite, including `/tests/test.sh`.
+
+### Inspect task images without Docker
+
+`read_environment` returns the Compose document and the parsed Dockerfile for each local build in an exported `environment/` or `tests/` directory. This example inspects a Coworker-Bench task.
+
+```python
+from pathlib import Path
+
+from verifiers.v1.tasksets.harbor import read_environment
+
+task = Path("coworker-bench/analyst-manager-feedback-apology")
+config, builds = read_environment(task / "environment", env={"CB_WORLD_GOLD": "1"})
+_, grader = read_environment(task / "tests")
+
+print(config["services"]["main"]["depends_on"])
+print(builds["main"].base_image, builds["world"].entrypoint)
+print(grader["main"].copies)
+```
+
+A service with only an `image` stays in `config["services"]`. A local build uses its context, Dockerfile, arguments and target. Harbor's implicit `main` build uses the directory's `Dockerfile` when `main` has neither an image nor a build. File references must resolve inside the supplied directory.
+
+For in-memory inputs, use `verifiers.v1.utils.dockerfile.parse_dockerfile(text)` and `verifiers.v1.utils.compose.parse_compose(text, env=...)`. The Dockerfile result keeps all stages and their source lines. Its `chain` follows the selected stage's `FROM` parents. Settings describe what those stages declare. You can supply known `base_env` and `base_workdir` values. No registry lookups, builds or commands run.
+
+Compose interpolation uses only the supplied mapping, which defaults to empty. Use `load_compose(text)` from the same module to keep templates and short forms intact. Static inspection reads one document and leaves `env_file`, `include` and `extends` references in place. Native Prime deployment resolves task-local environment files and reads public image defaults from registry metadata. Local Docker deployment uses Docker Compose.
 
 ## Timeouts and resources
 

@@ -29,3 +29,47 @@ def resolve_env(values: Mapping[str, str]) -> dict[str, str]:
                 f"Environment variable '{name}' not found in host environment"
             )
     return resolved
+
+
+_REFERENCE = re.compile(
+    r"\$(?:\$|([a-zA-Z_]\w*)|\{([a-zA-Z_]\w*)(:?[-+?]|\})|\{)", re.ASCII
+)
+
+
+def expand(text: str, env: Mapping[str, str], *, keep_unset: bool = False) -> str:
+    """Expand Docker and Compose variable references without re-parsing inserted values."""
+    if "$" not in text:
+        return text
+    parts = []
+    pos = 0
+    while match := _REFERENCE.search(text, pos):
+        parts.append(text[pos : match.start()])
+        pos = match.end()
+        plain, braced, op = match.groups()
+        key = plain or braced
+        if key is None:
+            if match[0] == "${":
+                raise ValueError("Invalid variable reference")
+            parts.append("$")
+            continue
+        value = env.get(key)
+        if op and op != "}":
+            # A default can itself contain substitutions. Evaluate only the chosen branch.
+            start, depth = pos, 1
+            while depth and pos < len(text):
+                depth += (text[pos] == "{") - (text[pos] == "}")
+                pos += 1
+            if depth:
+                raise ValueError(f"Unclosed variable reference for {key}")
+            word = text[start : pos - 1]
+            missing = value is None or (op.startswith(":") and not value)
+            if op.endswith("+"):
+                value = "" if missing else expand(word, env, keep_unset=keep_unset)
+            elif missing:
+                if op.endswith("?"):
+                    raise ValueError(f"{key}: {word or 'required variable is missing'}")
+                value = expand(word, env, keep_unset=keep_unset)
+        if value is None:
+            value = match[0] if keep_unset else ""
+        parts.append(value)
+    return "".join(parts) + text[pos:]
