@@ -442,7 +442,12 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             )
             # The archive holds the hidden tests: left in /tmp, it stays readable by
             # whatever `test.sh` runs as another user, however /tests is protected.
-            stage = "tar -xzf /tmp/tests.tgz -C /tests && rm -f /tmp/tests.tgz"
+            # Its members carry the host's owners, which a rootless box may not map,
+            # so root's default of restoring them would fail ("Cannot change ownership").
+            stage = (
+                "tar --no-same-owner -xzf /tmp/tests.tgz -C /tests"
+                " && rm -f /tmp/tests.tgz"
+            )
         # Verifier subprocesses can use different users; opening their log directory
         # requires its owner or root, even when it is already writable. A grading box
         # of its own starts with an empty log directory: anything already there came
