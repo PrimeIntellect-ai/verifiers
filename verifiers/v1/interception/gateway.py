@@ -12,6 +12,8 @@ from aiohttp import web
 from pydantic import TypeAdapter, ValidationError
 
 from verifiers.v1 import graph
+from verifiers.v1.configs.client import BaseClientConfig, same_endpoint
+from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.errors import TaskError
 from verifiers.v1.judge import JudgeRequest
@@ -272,6 +274,14 @@ async def handle_gateway_workspace_auth(
     return web.json_response(auth)
 
 
+def _known_judge_endpoint(session: RolloutSession, config: BaseClientConfig) -> bool:
+    from verifiers.v1.judges.decision import DecisionJudgeConfig
+
+    # Judges built without a config use these code-defined defaults.
+    known = (*session.judge_clients, JudgeConfig(), DecisionJudgeConfig())
+    return any(same_endpoint(config, client) for client in known)
+
+
 async def handle_gateway_judge(
     request: web.Request, attempt: _IdempotentAttempt, body: dict
 ) -> web.StreamResponse:
@@ -280,6 +290,9 @@ async def handle_gateway_judge(
         call = JudgeRequest.model_validate(body)
     except ValidationError as error:
         return web.json_response({"error": str(error)}, status=400)
+    if not _known_judge_endpoint(attempt.session, call.config):
+        error = f"judge {call.name!r} endpoint is not in the task config"
+        return web.json_response({"error": error}, status=403)
     from verifiers.v1.interception.server import _buffered_stream
 
     async def judge() -> web.Response:

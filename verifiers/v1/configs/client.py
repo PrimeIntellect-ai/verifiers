@@ -10,11 +10,12 @@ judge reward) build clients from these. `ClientConfig` is the CLI-selectable dis
 """
 
 import os
+from collections.abc import Iterator
 from itertools import chain
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic_config import BaseConfig
 from renderers import RendererConfig
 
@@ -100,6 +101,31 @@ class TrainClientConfig(BaseClientConfig):
     demand, so N concurrent rollouts hold ~N/multiplex tokenizers. A renderer is only busy
     for the render itself (ms against a multi-second turn), so one absorbs many rollouts;
     lower this when rendering is the slow part (very long prompts, frequent bridge misses)."""
+
+
+ENDPOINT_FIELDS = frozenset({"base_url", "api_key_var", "headers", "headers_from_env"})
+"""The fields that decide where a client sends which credentials."""
+
+
+def same_endpoint(a: BaseClientConfig, b: BaseClientConfig) -> bool:
+    return a.model_dump(include=ENDPOINT_FIELDS) == b.model_dump(
+        include=ENDPOINT_FIELDS
+    )
+
+
+def client_configs(value: object) -> Iterator[BaseClientConfig]:
+    """Every client config nested in `value`, through models, sequences and dicts."""
+    if isinstance(value, BaseClientConfig):
+        yield value
+    if isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            yield from client_configs(getattr(value, name))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from client_configs(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from client_configs(item)
 
 
 # Discriminated union for a CLI-selectable client (`--client.type eval|train`).
