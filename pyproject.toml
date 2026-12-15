@@ -93,6 +93,7 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0"]
 # gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
 override-dependencies = ["pillow>=13.0.0"]
