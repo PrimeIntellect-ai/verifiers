@@ -16,6 +16,20 @@ compaction = { summarize_at_tokens = 100000 }
 
 Web search is disabled by default; setting `search = true` enables it and requires `SERPER_API_KEY` on the evaluator host.
 
+## RLM system prompt
+
+By default, `rlm` combines `TaskData.system_prompt`, any `append_to_system_prompt` text and nano-rlm’s runtime guide. To supply the entire root system message, enable replacement and set `TaskData.system_prompt` to nonblank text.
+
+```toml
+[env.agent.harness]
+id = "rlm"
+system_prompt_mode = "replace"
+```
+
+A taskset can read a trusted `SYSTEM.md` alongside its code and pass the contents as `system_prompt`. For example, use `Path(__file__).with_name("SYSTEM.md").read_text(encoding="utf-8")`. The harness sends the text directly, so the file need not exist in the execution environment.
+
+Replacement skips the generated runtime guide, skill list and policy reminders. Include the instructions the model needs in your prompt. Tools, execution policies and the user task still work as configured. Omit `append_to_system_prompt` in this mode. Subagents keep their generated guides and their own append settings. If you pin a custom nano-rlm version, it must support `system_prompt_override`.
+
 ## A minimal harness implementation
 
 If you want to integrate a custom agent loop or another third-party CLI harness, subclass `Harness` and `HarnessConfig`:
