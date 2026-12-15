@@ -18,7 +18,7 @@ __all__ = ["NetworkPolicyTaskset"]
 
 BLOCKED = "example.com"
 ALLOWED = "pypi.org"
-PROBE_PATH = "/tmp/network-probe.py"
+PROBE_PATH = "network-probe.py"
 REPORT = "/tmp/network-probe.json"
 
 # What each task's policy lets through, keyed by task name.
