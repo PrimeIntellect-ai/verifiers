@@ -71,7 +71,7 @@ class CompactionConfig(BaseConfig):
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="b0e934c3262c84682667293c31f4978d7bc4d51e", min_length=1
+        default="8cb1339cfcc64c50a49bb522840210d1f1c90020", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
@@ -126,6 +126,9 @@ class RLMHarnessConfig(HarnessConfig):
     max_tool_output_bytes: PositiveInt | None = None
     """Byte budget for a single tool result entering the conversation (middle truncation);
     overrides rlm's built-in 20KB default in either direction."""
+    system_prompt_mode: Literal["append", "replace"] = "append"
+    """By default, add the task system prompt to nano-rlm's guide. Use `replace`
+    to send the task's nonblank system prompt as the entire root message."""
     append_to_system_prompt: str | None = None
     """Appended to the root engine's system prompt, after the taskset's system prompt."""
     subagent_append_to_system_prompt: str | None = None
@@ -133,6 +136,17 @@ class RLMHarnessConfig(HarnessConfig):
     `max_depth`); unset falls back to `append_to_system_prompt`."""
     leaf_append_to_system_prompt: str | None = None
     """Append for depth-capped leaf engines; unset falls back to the sub-agent append."""
+
+    @model_validator(mode="after")
+    def validate_system_prompt(self) -> "RLMHarnessConfig":
+        if (
+            self.system_prompt_mode == "replace"
+            and self.append_to_system_prompt is not None
+        ):
+            raise ValueError(
+                "append_to_system_prompt conflicts with system_prompt_mode='replace'"
+            )
+        return self
 
     @model_validator(mode="after")
     def reject_disabled_tools(self) -> "RLMHarnessConfig":
@@ -228,11 +242,20 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
-        appends = [
-            text
-            for text in (system_prompt, self.config.append_to_system_prompt)
-            if text
-        ]
+        prompt_fields: dict[str, str | None] = {"append_to_system_prompt": None}
+        if self.config.system_prompt_mode == "replace":
+            if not system_prompt or not system_prompt.strip():
+                raise ValueError(
+                    "system_prompt_mode='replace' requires a nonblank TaskData.system_prompt"
+                )
+            prompt_fields["system_prompt_override"] = system_prompt
+        else:
+            appends = [
+                text
+                for text in (system_prompt, self.config.append_to_system_prompt)
+                if text
+            ]
+            prompt_fields["append_to_system_prompt"] = "\n\n".join(appends) or None
         payload = {
             "session_id": trace.id,
             "model": ctx.model,
@@ -257,7 +280,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                 ),
             },
             "system_prompt_path": None,
-            "append_to_system_prompt": "\n\n".join(appends) or None,
+            **prompt_fields,
             "subagent_append_to_system_prompt": (
                 self.config.subagent_append_to_system_prompt
             ),
