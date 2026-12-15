@@ -813,9 +813,13 @@ class PrimeBackend(RuntimeBackend):
         lost_deadline = time.monotonic() + _LOST_PAUSE_SECONDS
         delay = 1.0
         already_resumed: set[str] = set()
+        # Per-VM resume is asynchronous. Keep the LAN join pending across
+        # retries, including a lost response after a VM reached RUNNING.
+        rejoin = set() if peers else {self}
         while True:
             try:
                 cp = None
+                frozen_ids: set[str] = set()
                 if peers:
                     assert self.lan is not None
                     network = self.lan[0]
@@ -860,76 +864,61 @@ class PrimeBackend(RuntimeBackend):
                         if getattr(m, "state", None) in ("FROZEN", "DURABLE")
                         and m.sandbox_id not in already_resumed
                     }
-                    if frozen_ids:
-                        status_deadline = min(deadline, time.monotonic() + 10.0)
-                        while True:
-                            statuses = await self._statuses(members)
-                            if "UNKNOWN" in statuses:
-                                raise SandboxError("a member's status lookup failed")
-                            lagging = [
-                                member
-                                for member, status in zip(members, statuses)
-                                if member.info.id in frozen_ids and status == "RUNNING"
-                            ]
-                            if not lagging or time.monotonic() >= status_deadline:
-                                break
-                            await asyncio.sleep(0.5)
-                    else:
-                        statuses = await self._statuses(members)
-                        if "UNKNOWN" in statuses:
-                            raise SandboxError("a member's status lookup failed")
-                else:
-                    # An earlier request may have taken effect after it was given up on.
-                    # A member that died or is gone is left as it is.
+                status_deadline = min(deadline, time.monotonic() + 10.0)
+                while True:
                     statuses = await self._statuses(members)
                     if "UNKNOWN" in statuses:
                         raise SandboxError("a member's status lookup failed")
+                    lagging = any(
+                        member.info.id in frozen_ids and status == "RUNNING"
+                        for member, status in zip(members, statuses)
+                    )
+                    if not lagging or time.monotonic() >= status_deadline:
+                        break
+                    await asyncio.sleep(0.5)
+
+                paused = []
                 for member, status in zip(members, statuses):
-                    if member.info.id is not None and status in _NOT_PAUSED:
+                    if status not in _NOT_PAUSED:
+                        paused.append(member)
+                    elif status == "RUNNING" and member.info.id is not None:
                         already_resumed.add(member.info.id)
-                paused = [
-                    member
-                    for member, status in zip(members, statuses)
-                    if status not in _NOT_PAUSED
-                ]
-                if not paused:
-                    return
-                if not peers:
+                    else:
+                        rejoin.discard(member)  # Gone or dead.
+
+                if paused and not peers:
                     await self._client.resume(self.info.id)
-                else:
+                elif paused:
                     assert network_checkpoint is not None
                     try:
                         await self._client.resume_lan_network(
                             network, network_checkpoint
                         )
                     except Exception:
-                        # Only fall back to per-VM resume + LAN rejoin when the network
-                        # checkpoint itself terminal-FAILED (e.g. a peer died before
-                        # queueing). Transient capacity refusals must re-enter the outer
-                        # retry loop so `resume_lan_network` restores LAN routes cleanly.
+                        # Capacity refusals must retry the network resume. Only a
+                        # terminal failure needs individual resumes and LAN joins.
                         if getattr(cp, "status", None) != "FAILED":
                             raise
-                        await asyncio.gather(
+                        rejoin.update(paused)
+                        await run_concurrently(
                             *(self._client.resume(member.info.id) for member in paused)
                         )
-                        join_lan = getattr(self._client, "_join_lan", None)
-                        if callable(join_lan):
-                            await asyncio.gather(
-                                *(
-                                    join_lan(
-                                        member.lan[0], member.info.id, member.lan[1]
-                                    )
-                                    for member in paused
-                                    if member.lan is not None
-                                    and member.info.id is not None
-                                )
-                            )
-                await asyncio.gather(
+                await run_concurrently(
                     *(
                         self._client.wait_for_resume(
                             member.info.id, timeout_seconds=_PAUSE_SETTLE_SECONDS
                         )
                         for member in paused
+                    )
+                )
+                already_resumed.update(
+                    m.info.id for m in paused if m.info.id is not None
+                )
+                await run_concurrently(
+                    *(
+                        self._client._join_lan(m.lan[0], m.info.id, m.lan[1])
+                        for m in rejoin
+                        if m.lan is not None and m.info.id is not None
                     )
                 )
                 return
@@ -949,14 +938,10 @@ class PrimeBackend(RuntimeBackend):
             delay = min(delay * 2, 15)
 
     async def ensure_running(self) -> None:
-        """Resume a VM whose pause landed after a failed network checkpoint."""
+        """Recover a late pause, including LAN routes even if the VM is running."""
         if self._client is None or self.info.id is None:
-            return
-        if (await self._statuses([self]))[0] not in _NOT_PAUSED:
-            await self._resume([], None)
-            join_lan = getattr(self._client, "_join_lan", None)
-            if self.lan is not None and callable(join_lan):
-                await join_lan(self.lan[0], self.info.id, self.lan[1])
+            raise SandboxError("cannot recover a missing Prime VM")
+        await self._resume([], None)
 
     def _stopped_by_snapshot(self, error: Exception) -> bool:
         """Whether a call failed because a memory snapshot had stopped the box: the

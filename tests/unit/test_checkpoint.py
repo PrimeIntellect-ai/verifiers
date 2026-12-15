@@ -1296,26 +1296,40 @@ async def test_save_all_and_release_all_filter_by_trace_ids(monkeypatch):
     assert first_session.flowing.is_set()
 
 
-async def test_late_pause_recovery_has_one_deadline(monkeypatch):
+async def test_late_pause_recovery_cannot_skip_a_stalled_lan_join(monkeypatch):
     run, _, _ = make_rollout()
-    backend = AsyncMock(spec=PrimeBackend)
-    run._harness_runtime = vf.Runtime(backend)
+    monkeypatch.setattr(
+        "verifiers.v1.runtimes.backends.prime.ensure_prime_auth", lambda: None
+    )
+    backend = PrimeBackend(vf.PrimeConfig())
+    backend.info.id = "harness"
+    backend.lan = ("lan", ["agent"])
+    run._harness_runtime = backend.bind()
+    client = backend._client = AsyncMock()
     paused = vf.SandboxError("sandbox is paused")
-    resume = AsyncMock(side_effect=[paused, paused, paused, None])
+    resume = AsyncMock(side_effect=[paused, paused, None])
     monkeypatch.setattr(run._remote_session, "resume", resume)
-    monkeypatch.setattr("verifiers.v1.rollout.REATTACH_BACKOFFS", (0.001,) * 3)
+    monkeypatch.setattr("verifiers.v1.rollout.REATTACH_BACKOFFS", (0.001,) * 2)
     monkeypatch.setattr("verifiers.v1.rollout.PAUSE_RECOVERY_SECONDS", 0.1)
 
-    async def recover(**kwargs):
-        # The first status still says RUNNING. The next provider call stalls.
-        if backend.ensure_running.await_count > 1:
+    async def status(_):
+        # The pause becomes visible only on the second reattachment attempt.
+        return SimpleNamespace(
+            status="RUNNING" if resume.await_count == 1 else "PAUSED"
+        )
+
+    async def join(*args):
+        if client.resume.await_count:
             await asyncio.Event().wait()
 
-    backend.ensure_running.side_effect = recover
+    client.get.side_effect = status
+    client._join_lan.side_effect = join
     async with asyncio.timeout(2):
-        await run._resume_remote_session()
-    assert backend.ensure_running.await_count == 2
-    assert resume.await_count == 4
+        with pytest.raises(vf.SandboxError, match="paused harness timed out"):
+            await run._resume_remote_session()
+    client.resume.assert_awaited_once_with("harness")
+    assert client._join_lan.await_count == 2
+    assert resume.await_count == 2
 
 
 async def test_tool_vm_drains_before_gateway_hold_and_resume_is_retried(monkeypatch):

@@ -59,6 +59,9 @@ class Network:
     async def wait_for_resume(self, sandbox_id, timeout_seconds):
         return None
 
+    async def _join_lan(self, network, sandbox_id, tags):
+        self.calls.append(f"join:{network}:{sandbox_id}:{tags[0]}")
+
 
 def members(monkeypatch, client: Network) -> tuple[PrimeBackend, PrimeBackend]:
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
@@ -162,27 +165,35 @@ async def test_a_failed_network_pause_waits_for_pending_member_and_falls_back_to
 
     client = LaggingFailedNetwork()
     box, vm = members(monkeypatch, client)
+    vm.lan = ("net", ["tool"])
     with pytest.raises(SandboxError, match="platform_interrupted"):
         await box.snapshot_network([vm])
     assert "resume_lan:n1" in client.calls
-    assert "resume_vm:b" in client.calls
+    assert client.calls[-2:] == ["resume_vm:b", "join:net:b:tool"]
     assert client.running == {"a": True, "b": True}
 
 
-async def test_ensure_running_resumes_paused_sandbox(monkeypatch):
+async def test_ensure_running_retries_the_lan_join_after_resume(monkeypatch):
     class Single(Network):
-        def __init__(self):
-            super().__init__()
-            self.running = {"a": False, "b": True}
-
         async def resume(self, sandbox_id):
             self.calls.append(f"resume_vm:{sandbox_id}")
             self.running[sandbox_id] = True
 
+        async def wait_for_resume(self, sandbox_id, timeout_seconds):
+            self.calls.append("running")
+
+        async def _join_lan(self, network, sandbox_id, tags):
+            first = joined not in self.calls
+            await super()._join_lan(network, sandbox_id, tags)
+            if first:
+                raise ConnectionError("first join failed")
+
+    joined = "join:net:a:tag"
     client = Single()
+    client.running["a"] = False
     box, _ = members(monkeypatch, client)
     await box.ensure_running()
-    assert client.calls == ["resume_vm:a"]
+    assert client.calls == ["resume_vm:a", "running", joined, joined]
     assert client.running["a"] is True
 
 

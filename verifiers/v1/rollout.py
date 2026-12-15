@@ -851,13 +851,19 @@ class Rollout:
                 if "sandbox is paused" in str(error).lower():
                     assert self._harness_runtime is not None
                     backend = self._harness_runtime.backend
-                    now = asyncio.get_running_loop().time()
-                    if recover_by is None:
-                        recover_by = now + PAUSE_RECOVERY_SECONDS
-                    if isinstance(backend, PrimeBackend) and now < recover_by:
-                        with contextlib.suppress(Exception):
-                            async with asyncio.timeout_at(recover_by):
-                                await backend.ensure_running()
+                    if isinstance(backend, PrimeBackend):
+                        now = asyncio.get_running_loop().time()
+                        if recover_by is None:
+                            recover_by = now + PAUSE_RECOVERY_SECONDS
+                        # Reaching the control socket does not prove the harness
+                        # can reach the workspace. Require a confirmed LAN join.
+                        async with (
+                            boundary(SandboxError, "recovering the paused harness"),
+                            asyncio.timeout_at(recover_by),
+                        ):
+                            if now >= recover_by:
+                                raise TimeoutError
+                            await backend.ensure_running()
                 await asyncio.sleep(delay)
 
     async def _harness_data(self) -> TaskData:
