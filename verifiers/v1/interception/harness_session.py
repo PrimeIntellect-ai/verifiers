@@ -215,7 +215,14 @@ class GatewayClient:
                     "gateway NDJSON stream ended without result"
                 )
             raw = await resp.aread()
-            return resp.status_code, json.loads(raw) if raw else {}
+            try:
+                return resp.status_code, json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                # A cut-off reply is retried. An error page, such as aiohttp's
+                # plain-text 500, is the gateway's final answer.
+                if resp.status_code < 400:
+                    raise
+                return resp.status_code, {"error": raw.decode(errors="replace")}
 
     async def judge(self, call: JudgeRequest) -> JudgeResult:
         status, data = await self.post_json(

@@ -250,6 +250,33 @@ async def test_judge_replay_keeps_evidence_out_of_the_trace(
         assert [u.prompt_tokens for u in t.extra_usage] == [7]
 
 
+async def test_gateway_server_error_is_not_retried(session, monkeypatch):
+    from verifiers.v1.interception import gateway
+
+    turns = 0
+
+    async def broken_turn(*_):
+        nonlocal turns
+        turns += 1
+        raise RuntimeError("deterministic host bug")
+
+    monkeypatch.setattr(gateway, "handle_gateway_turn", broken_turn)
+    monkeypatch.setattr(
+        "verifiers.v1.interception.harness_session.GATEWAY_RETRY_SECONDS", 1.0
+    )
+    session.workspace_auth_provider = AsyncMock()
+    async with InterceptionServer() as server, server.acquire(session) as slot:
+        client = GatewayClient(server.base_url, slot.model_secret)
+        try:
+            status, data = await client.post_json(
+                "/gateway/turn", {}, idempotency_key="turn"
+            )
+        finally:
+            await client.close()
+    assert status == 500 and "Internal Server Error" in data["error"]
+    assert turns == 1
+
+
 async def test_only_the_daemon_can_call_the_host_gateway(session):
     async with (
         InterceptionServer() as server,
