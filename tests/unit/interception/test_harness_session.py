@@ -1178,6 +1178,37 @@ async def test_early_stop_survives_disconnect(local_runtime, tmp_path, monkeypat
         os.kill(int(Path(job.pid_file).read_text()), 0)
 
 
+async def test_background_job_has_a_watchdog_only_with_an_explicit_timeout(
+    local_runtime, tmp_path
+):
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
+    from verifiers.v1.types import ToolCall
+
+    tools = WorkspaceShellTools(
+        local_runtime.with_env({"TMPDIR": str(tmp_path)}), "claude_code", timeout=0.2
+    )
+
+    async def start(**options):
+        call = ToolCall(
+            id="bg",
+            name="Bash",
+            arguments=json.dumps(
+                {"command": "sleep 1", "run_in_background": True, **options}
+            ),
+        )
+        task_id = (await tools(call)).content.split("\n")[0].removeprefix("task_id: ")
+        return tools._jobs[task_id]
+
+    try:
+        default, bounded = await start(), await start(timeout=200)
+        await tools._wait_jobs([bounded], timeout=3)
+        assert bounded.status == 143 and default.status is None
+        await tools._wait_jobs([default], timeout=3)
+        assert default.status == 0
+    finally:
+        await tools.aclose()
+
+
 async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
     local_runtime, tmp_path
 ):
