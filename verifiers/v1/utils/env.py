@@ -31,18 +31,18 @@ def resolve_env(values: Mapping[str, str]) -> dict[str, str]:
     return resolved
 
 
-REFERENCE = re.compile(
+_REFERENCE = re.compile(
     r"\$(?:\$|([a-zA-Z_]\w*)|\{([a-zA-Z_]\w*)(:?[-+?]|\})|\{)", re.ASCII
 )
 
 
 def expand(text: str, env: Mapping[str, str], *, keep_unset: bool = False) -> str:
-    """Expand Docker and Compose variable references without re-parsing inserted values."""
+    """Expand Compose variable references without re-parsing inserted values."""
     if "$" not in text:
         return text
     parts = []
     pos = 0
-    while match := REFERENCE.search(text, pos):
+    while match := _REFERENCE.search(text, pos):
         parts.append(text[pos : match.start()])
         pos = match.end()
         plain, braced, op = match.groups()

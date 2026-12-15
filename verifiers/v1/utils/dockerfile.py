@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import NamedTuple
 
-from verifiers.v1.utils.env import REFERENCE, expand
-
 
 class Directive(NamedTuple):
     line: int
@@ -59,6 +57,10 @@ class Dockerfile:
 
 _HEADER = re.compile(r"#\s*(syntax|check|escape)\s*=\s*(\S+)\s*", re.IGNORECASE)
 _HEREDOC = re.compile(r"\d*<<(-?)(?!<)(.*)")
+_PARAMETER = r"[a-zA-Z_]\w*|\d+|[*@#?$!-]"
+_REFERENCE = re.compile(
+    rf"\$(?:({_PARAMETER})|\{{({_PARAMETER})(:?[-+?]|\}})|\{{)", re.ASCII
+)
 
 
 # Keep quoting until after splitting so an expanded value never creates extra words.
@@ -94,19 +96,16 @@ class _Words:
                 elif (
                     char == "$"
                     and env is not None
-                    and (ref := REFERENCE.match(raw, pos - 1))
+                    and (ref := _REFERENCE.match(raw, pos - 1))
                 ):
                     pos = ref.end()
-                    if ref[0] == "$$":
-                        # BuildKit treats $$ as an unset shell parameter.
-                        continue
                     plain, braced, op = ref.groups()
                     name = plain or braced
                     if name is None:
                         raise ValueError("Invalid variable reference")
                     value = env.get(name)
                     if op and op != "}":
-                        # Read a complete operand in its own quoting context.
+                        # BuildKit expands the operand even when its value is discarded.
                         word, pos = read(pos, "}")
                         missing = value is None or (op.startswith(":") and not value)
                         if op.endswith("+"):
@@ -145,9 +144,10 @@ class _Words:
         return flags, ""
 
     def paths(self, raw: str, values: dict[str, str]) -> list[str]:
-        if (paths := _json(raw)) is not None:
-            return [expand(path, values) for path in paths]
-        return [self.value(word, values) for word in self.word.findall(raw)]
+        paths = _json(raw)
+        if paths is None:
+            paths = self.word.findall(raw)
+        return [self.value(path, values) for path in paths]
 
     def assignments(
         self, line: int, raw: str, values: dict[str, str]
