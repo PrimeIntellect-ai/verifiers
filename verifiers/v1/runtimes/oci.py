@@ -159,13 +159,18 @@ async def _fetch(client: httpx.AsyncClient, ref: str) -> Image:
     image, _ = await get("blobs", manifest["config"]["digest"])
     if not _linux_amd64(image):
         raise SandboxError(f"Image {ref!r} requires linux/amd64")
-    size = sum(layer["size"] for layer in manifest["layers"])
+    # OCI reports wire sizes. Estimate 3:1 expansion for compressed layers,
+    # without downloading the filesystem to measure it on the evaluator.
+    size = sum(
+        layer["size"]
+        * (3 if layer.get("mediaType", "").endswith(("gzip", "zstd")) else 1)
+        for layer in manifest["layers"]
+    )
     config = image.get("config") or {}
+    # Transfer the same immutable image whose defaults we just inspected.
     if host != _HUB:
         return Image(ref, config, size, source=f"{host}/{repo}@{digest}")
     name = repo.removeprefix("library/")
-    if not version.startswith("sha256:") and name != "alpine":
-        return Image(f"{name}:{version}", config, size)
     # Official Hub images can reuse cached private imports keyed by Docker RootFS.
     rootfs = None
     if repo.startswith("library/") and (fs := image.get("rootfs")):

@@ -161,7 +161,7 @@ async def _images(project) -> dict[str, Image]:
                 service = services[name]
                 if not service.get("build") or service.get("pull_policy") == "never":
                     raise
-                builds[name] = build
+                builds[name] = service["build"]
         else:
             images.update(dict.fromkeys(names, image))
 

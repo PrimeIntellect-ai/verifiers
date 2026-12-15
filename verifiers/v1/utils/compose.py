@@ -11,8 +11,16 @@ from verifiers.v1.utils.env import expand
 
 
 class _Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
-    def construct_mapping(self, node, deep=False):
-        # Check authored keys before PyYAML flattens legitimate anchor overrides.
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._flattened = set()
+
+    def flatten_mapping(self, node):
+        # PyYAML recursively flattens merge sources in place. Check each mapping
+        # only on its first visit, while it still contains just the authored keys.
+        if node in self._flattened:
+            return
+        self._flattened.add(node)
         keys = set()
         for key, _ in node.value:
             if not isinstance(key, yaml.ScalarNode) or key.value in keys:
@@ -20,7 +28,7 @@ class _Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
                     f"Invalid or duplicate Compose key at line {key.start_mark.line + 1}"
                 )
             keys.add(key.value)
-        return super().construct_mapping(node, deep)
+        super().flatten_mapping(node)
 
     # PyYAML's YAML 1.1 resolver turns e.g. NO into False and 1:30 into 90.
     def resolve(self, kind, value, implicit):

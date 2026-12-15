@@ -66,9 +66,11 @@ def expand(text: str, env: Mapping[str, str], *, keep_unset: bool = False) -> st
             if op.endswith("+"):
                 value = "" if missing else expand(word, env, keep_unset=keep_unset)
             elif missing:
-                if op.endswith("?"):
-                    raise ValueError(f"{key}: {word or 'required variable is missing'}")
                 value = expand(word, env, keep_unset=keep_unset)
+                if op.endswith("?"):
+                    raise ValueError(
+                        f"{key}: {value or 'required variable is missing'}"
+                    )
         if value is None:
             value = match[0] if keep_unset else ""
         parts.append(value)

@@ -32,7 +32,7 @@ class Copy(NamedTuple):
     keyword: str
     sources: list[str]
     destination: str
-    flags: dict[str, str]
+    flags: dict[str, str | list[str]]
 
 
 @dataclass(slots=True)
@@ -59,9 +59,99 @@ class Dockerfile:
 
 _HEADER = re.compile(r"#\s*(syntax|check|escape)\s*=\s*(\S+)\s*", re.IGNORECASE)
 _HEREDOC = re.compile(r"\d*<<(-?)(?!<)(.*)")
+
+
 # Keep quoting until after splitting so an expanded value never creates extra words.
-_WORD = re.compile(r"""(?:'[^']*'|"(?:[^"\\]++|\\.)*"|\\.|[^\s'"\\]++)+""")
-_QUOTED = re.compile(r"""'([^']*)'|"((?:[^"\\]++|\\.)*)"|\\(.)|[^'"\\]+""")
+class _Words:
+    def __init__(self, escape: str):
+        self.escape = escape
+        esc = re.escape(escape)
+        self.word = re.compile(
+            rf"""(?:'[^']*'|"(?:[^"{esc}]++|{esc}.)*"|{esc}.|[^\s'"{esc}]++)+"""
+        )
+        self.quoted = re.compile(
+            rf"""'([^']*)'|"((?:[^"{esc}]++|{esc}.)*)"|{esc}(.)|[^'"{esc}]+"""
+        )
+        self.double = re.compile(rf'{esc}(["${esc}])|[^{esc}]+|{esc}')
+
+    def value(self, raw: str, env: Mapping[str, str] | None = None) -> str:
+        """Remove quotes and escapes. Heredoc delimiters receive no expansion."""
+        if not ("'" in raw or '"' in raw or self.escape in raw):
+            return raw if env is None else expand(raw, env)
+
+        def unescape(part: re.Match) -> str:
+            return part[1] or (part[0] if env is None else expand(part[0], env))
+
+        def replace(m: re.Match) -> str:
+            if m[1] is not None:
+                return m[1]
+            if m[2] is not None:
+                return self.double.sub(unescape, m[2])
+            return m[3] or (m[0] if env is None else expand(m[0], env))
+
+        return self.quoted.sub(replace, raw)
+
+    def flags(
+        self, argument: str, env: Mapping[str, str] | None = None
+    ) -> tuple[dict, str]:
+        flags: dict = {}
+        if not argument.startswith("--"):
+            return flags, argument
+        for word in self.word.finditer(argument):
+            if not word[0].startswith("--"):
+                return flags, argument[word.start() :]
+            if word[0] == "--":
+                return flags, argument[word.end() :].lstrip()
+            key, _, value = word[0][2:].partition("=")
+            value = self.value(value, env)
+            if key == "exclude":
+                flags.setdefault(key, []).append(value)
+            else:
+                flags[key] = value
+        return flags, ""
+
+    def paths(self, raw: str, values: dict[str, str]) -> list[str]:
+        if (paths := _json(raw)) is not None:
+            return [expand(path, values) for path in paths]
+        return [self.value(word, values) for word in self.word.findall(raw)]
+
+    def assignments(
+        self, line: int, raw: str, values: dict[str, str]
+    ) -> dict[str, str]:
+        # All assignments in one ENV see the same snapshot, including the legacy KEY value form.
+        words = self.word.findall(raw)
+        if words and "=" not in words[0]:
+            words = ["=".join(raw.split(None, 1))]
+        updates = {}
+        for word in words:
+            name, sep, value = word.partition("=")
+            name = self.value(name, values)
+            if not name or not sep:
+                raise ValueError(f"Line {line}: invalid assignment")
+            updates[name] = self.value(value, values)
+        return updates
+
+    def args(
+        self,
+        raw: str,
+        values: dict[str, str],
+        overrides: Mapping[str, str],
+        defaults: Mapping[str, str] | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        for declaration in self.word.findall(raw):
+            name, sep, default = declaration.partition("=")
+            if env and name in env:
+                continue
+            if name in overrides:
+                values[name] = overrides[name]
+            elif sep:
+                values[name] = self.value(default, values)
+            elif defaults and name in defaults:
+                values[name] = defaults[name]
+
+
+_SYNTAX = {char: _Words(char) for char in ("\\", "`")}
 
 
 def _instruction(line: int, text: str, bodies: tuple[str, ...] = ()) -> Directive:
@@ -73,21 +163,29 @@ def _instruction(line: int, text: str, bodies: tuple[str, ...] = ()) -> Directiv
 
 def directives(text: str) -> Iterator[Directive]:
     """Stream logical instructions with 1-based source lines and inline file bodies."""
+    return _read(text)[1]
+
+
+def _read(text: str) -> tuple[_Words, Iterator[Directive]]:
     lines = enumerate(text.removeprefix("\ufeff").splitlines(), 1)
-    escape, header = "\\", True
+    words = _SYNTAX["\\"]
+    for start, line in lines:
+        if not (option := _HEADER.fullmatch(line.strip())):
+            return words, _directives(chain([(start, line)], lines), words)
+        if option[1].lower() == "escape":
+            if option[2] not in _SYNTAX:
+                raise ValueError(f"Line {start}: invalid escape character")
+            words = _SYNTAX[option[2]]
+    return words, iter(())
+
+
+def _directives(lines: Iterator[tuple[int, str]], words: _Words) -> Iterator[Directive]:
     for start, line in lines:
         line = line.strip()
-        if header and (option := _HEADER.fullmatch(line)):
-            if option[1].lower() == "escape":
-                if option[2] not in ("\\", "`"):
-                    raise ValueError(f"Line {start}: invalid escape character")
-                escape = option[2]
-            continue
-        header = False
         if not line or line.startswith("#"):
             continue
         parts = []
-        while (len(line) - len(line.rstrip(escape))) % 2:
+        while (len(line) - len(line.rstrip(words.escape))) % 2:
             parts.append(line[:-1])
             for _, line in lines:
                 if line.strip() and not line.lstrip().startswith("#"):
@@ -98,65 +196,34 @@ def directives(text: str) -> Iterator[Directive]:
         parts.append(line)
         item = _instruction(start, "".join(parts))
         if "<<" in item.argument:
-            item = item._replace(heredocs=tuple(_heredocs(item, lines)))
+            item = item._replace(heredocs=tuple(_heredocs(item, lines, words)))
         yield item
 
 
-def _heredocs(item: Directive, lines: Iterator[tuple[int, str]]) -> Iterator[str]:
+def _heredocs(
+    item: Directive, lines: Iterator[tuple[int, str]], syntax: _Words
+) -> Iterator[str]:
     if item.keyword == "ONBUILD":
         item = _instruction(item.line, item.argument)
     if item.keyword not in {"RUN", "COPY", "ADD"}:
         return
-    words = iter(_WORD.findall(item.argument))
+    words = iter(syntax.word.findall(item.argument))
     for word in words:
         if not (match := _HEREDOC.fullmatch(word)):
             continue
-        delimiter = (match[2] or next(words, "")).strip("\"'")
+        delimiter = syntax.value(match[2] or next(words, ""))
         body = []
         for _, content in lines:
             if match[1]:
                 content = content.lstrip("\t")
             if content == delimiter:
                 break
-            body.append(content)
+            body.append(content + "\n")
         else:
             raise ValueError(
                 f"Line {item.line}: missing heredoc terminator {delimiter!r}"
             )
-        yield "\n".join(body)
-
-
-def _value(raw: str, env: Mapping[str, str]) -> str:
-    """Unquote a Docker word, expanding only unquoted and double-quoted references."""
-
-    if not ("'" in raw or '"' in raw or "\\" in raw):
-        return expand(raw, env, keep_unset=True)
-
-    def unescape(part: re.Match) -> str:
-        return part[1] or expand(part[0], env, keep_unset=True)
-
-    def replace(m: re.Match) -> str:
-        if m[1] is not None:
-            return m[1]
-        if m[2] is not None:
-            return re.sub(r'\\(["$\\])|[^\\]+|\\', unescape, m[2])
-        return m[3] or expand(m[0], env, keep_unset=True)
-
-    return _QUOTED.sub(replace, raw)
-
-
-def _flags(argument: str) -> tuple[dict[str, str], str]:
-    flags = {}
-    if not argument.startswith("--"):
-        return flags, argument
-    for word in _WORD.finditer(argument):
-        if not word[0].startswith("--"):
-            return flags, argument[word.start() :]
-        if word[0] == "--":
-            return flags, argument[word.end() :].lstrip()
-        key, _, value = word[0][2:].partition("=")
-        flags[key] = value
-    return flags, ""
+        yield "".join(body)
 
 
 def _json(argument: str) -> list[str] | None:
@@ -170,28 +237,8 @@ def _json(argument: str) -> list[str] | None:
     return None
 
 
-def _paths(raw: str, values: dict[str, str]) -> list[str]:
-    if (paths := _json(raw)) is not None:
-        return [expand(path, values, keep_unset=True) for path in paths]
-    return [_value(word, values) for word in _WORD.findall(raw)]
-
-
-def _assignments(line: int, raw: str, values: dict[str, str]) -> dict[str, str]:
-    # All assignments in one ENV see the same snapshot, including the legacy KEY value form.
-    words = _WORD.findall(raw)
-    if words and "=" not in words[0]:
-        words = ["=".join(raw.split(None, 1))]
-    updates = {}
-    for word in words:
-        name, sep, value = word.partition("=")
-        if not name or not sep:
-            raise ValueError(f"Line {line}: invalid assignment")
-        updates[name] = _value(value, values)
-    return updates
-
-
-def _stage(item: Directive, defaults: dict[str, str]) -> Stage:
-    flags, raw = _flags(item.argument)
+def _stage(item: Directive, defaults: dict[str, str], words: _Words) -> Stage:
+    flags, raw = words.flags(item.argument, defaults)
     match raw.split():
         case [image]:
             name = None
@@ -199,35 +246,19 @@ def _stage(item: Directive, defaults: dict[str, str]) -> Stage:
             name = name.lower()
         case _:
             raise ValueError(f"Line {item.line}: invalid FROM")
-    platform = _value(flags["platform"], defaults) if flags.get("platform") else None
-    return Stage(item.line, _value(image, defaults), name, platform)
+    return Stage(item.line, words.value(image, defaults), name, flags.get("platform"))
 
 
-def _healthcheck(line: int, raw: str) -> dict:
+def _healthcheck(line: int, raw: str, words: _Words) -> dict:
     if raw.upper() == "NONE":
         return {"test": ["NONE"]}
-    flags, command = _flags(raw)
+    flags, command = words.flags(raw)
     cmd = _instruction(line, command)
     if cmd.keyword != "CMD":
         raise ValueError(f"Line {line}: invalid HEALTHCHECK")
     argv = _json(cmd.argument)
     test = ["CMD", *argv] if argv is not None else ["CMD-SHELL", cmd.argument]
     return {**flags, "test": test}
-
-
-def _arg(
-    raw: str,
-    values: dict[str, str],
-    overrides: Mapping[str, str],
-    defaults: Mapping[str, str] | None = None,
-) -> None:
-    name, sep, default = raw.partition("=")
-    if name in overrides:
-        values[name] = overrides[name]
-    elif sep:
-        values[name] = _value(default, values)
-    elif defaults and name in defaults:
-        values[name] = defaults[name]
 
 
 def parse_dockerfile(
@@ -244,9 +275,10 @@ def parse_dockerfile(
     stages: list[Stage] = []
     named: dict[str, Stage] = {}
 
-    for item in directives(text):
+    words, instructions = _read(text)
+    for item in instructions:
         if item.keyword == "FROM":
-            stage = _stage(item, defaults)
+            stage = _stage(item, defaults, words)
             if stage.name is not None:
                 if stage.name in named:
                     raise ValueError(
@@ -257,7 +289,7 @@ def parse_dockerfile(
         elif stages:
             stages[-1].directives.append(item)
         elif item.keyword == "ARG":
-            _arg(item.argument, defaults, overrides)
+            words.args(item.argument, defaults, overrides)
         else:
             raise ValueError(f"Line {item.line}: expected ARG or FROM")
     if not stages:
@@ -278,11 +310,11 @@ def parse_dockerfile(
         env=dict(base_env or {}),
         workdir=base_workdir,
     )
-    _apply(result, overrides)
+    _apply(result, overrides, words)
     return result
 
 
-def _apply(result: Dockerfile, overrides: Mapping[str, str]) -> None:
+def _apply(result: Dockerfile, overrides: Mapping[str, str], words: _Words) -> None:
     """Replay only inherited instructions. An ONBUILD fires on the immediate child."""
     values = result.env.copy()
     triggers = []
@@ -294,29 +326,28 @@ def _apply(result: Dockerfile, overrides: Mapping[str, str]) -> None:
                 case "ONBUILD":
                     triggers.append(_instruction(line, raw, bodies))
                 case "ARG":
-                    if raw.partition("=")[0] not in result.env:
-                        _arg(raw, values, overrides, result.global_args)
+                    words.args(raw, values, overrides, result.global_args, result.env)
                 case "ENV":
-                    updates = _assignments(line, raw, values)
+                    updates = words.assignments(line, raw, values)
                     result.env.update(updates)
                     values.update(updates)
                 case "LABEL":
-                    result.labels.update(_assignments(line, raw, values))
+                    result.labels.update(words.assignments(line, raw, values))
                 case "STOPSIGNAL":
-                    result.stop_signal = _value(raw, values)
+                    result.stop_signal = words.value(raw, values)
                 case "EXPOSE":
-                    result.expose.extend(_value(raw, values).split())
+                    result.expose.extend(words.value(raw, values).split())
                 case "VOLUME":
-                    result.volumes.extend(_paths(raw, values))
+                    result.volumes.extend(words.paths(raw, values))
                 case "HEALTHCHECK":
-                    result.healthcheck = _healthcheck(line, raw)
+                    result.healthcheck = _healthcheck(line, raw, words)
                 case "WORKDIR":
-                    path = _value(raw, values)
-                    if path.startswith("/") or result.workdir:
-                        path = posixpath.join(result.workdir or "/", path)
-                        result.workdir = posixpath.normpath(path)
+                    path = words.value(raw, values)
+                    result.workdir = posixpath.normpath(
+                        posixpath.join(result.workdir or "/", path)
+                    )
                 case "USER":
-                    result.user = _value(raw, values)
+                    result.user = words.value(raw, values)
                 case "SHELL":
                     if not (shell := _json(raw)):
                         raise ValueError(f"Line {line}: SHELL requires a JSON array")
@@ -332,9 +363,8 @@ def _apply(result: Dockerfile, overrides: Mapping[str, str]) -> None:
                         if not has_cmd:
                             result.cmd = None
                 case "COPY" | "ADD":
-                    flags, raw = _flags(raw)
-                    flags = {k: _value(v, values) for k, v in flags.items()}
-                    paths = _paths(raw, values)
+                    flags, raw = words.flags(raw, values)
+                    paths = words.paths(raw, values)
                     if len(paths) < 2:
                         raise ValueError(
                             f"Line {line}: missing {key} source or destination"

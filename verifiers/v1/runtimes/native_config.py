@@ -1,6 +1,5 @@
 """Resolve the supported Compose settings for a Prime deployment."""
 
-import json
 import re
 from collections import ChainMap
 from graphlib import CycleError, TopologicalSorter
@@ -107,7 +106,25 @@ def _docker_bytes(value) -> int:
     return int(float(size[1]) * 1024**power)
 
 
-def _env_file(root: Path, path: Path, env: dict, *, required=True, raw=False) -> dict:
+_QUOTED = re.compile(r"""(?:"((?:[^"\\]++|\\.)*)"|'((?:[^'\\]++|\\.)*)')\s*(?:#.*)?""")
+# Escape a literal dollar for the subsequent interpolation pass.
+_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "$": "$$",
+}
+
+
+def _env_file(
+    root: Path, path: Path, env: dict, *, inherited=None, required=True, raw=False
+) -> dict:
     path = path.resolve()
     if not path.is_relative_to(root):
         raise SandboxError("Native Compose environment files must be inside the task")
@@ -116,12 +133,16 @@ def _env_file(root: Path, path: Path, env: dict, *, required=True, raw=False) ->
     if not path.is_file():
         raise SandboxError(f"Expected regular environment file {path.name!r}")
     values: dict = {}
-    scope = ChainMap(env, values)
+    # Project and service values win. A file can replace variables from earlier files.
+    scope = ChainMap(env, values, inherited or {})
     lines = iter(path.read_text(encoding="utf-8-sig").splitlines())
     for line in lines:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        name, sep, value = line.lstrip().removeprefix("export ").partition("=")
+        entry = line.lstrip().removeprefix("export ")
+        name, sep, value = entry.partition("=")
+        if not raw and ":" in name:
+            name, sep, value = entry.partition(":")
         name = name.strip()
         if not name or any(c.isspace() for c in name):
             raise SandboxError(f"Invalid variable in {path.name!r}")
@@ -129,26 +150,27 @@ def _env_file(root: Path, path: Path, env: dict, *, required=True, raw=False) ->
             values[name] = env.get(name)
             continue
         if not raw:
+            # Compose keeps a leading # as data, even after whitespace following '='.
             value = value.strip()
             if value.startswith(("'", '"')):
-                quote = value[0]
-                while not (
-                    end := re.search(
-                        r"""(?<!\\)""" + quote + r"\s*(?:#.*)?$", value[1:]
-                    )
-                ):
+                while not (quoted := _QUOTED.fullmatch(value)):
                     if (more := next(lines, None)) is None:
                         raise SandboxError(f"Unclosed quote in {path.name!r}")
                     value += "\n" + more
-                if quote == "'":
-                    values[name] = value[1 : 1 + end.start()].replace("\\'", "'")
+                if quoted[2] is not None:
+                    values[name] = quoted[2].replace("\\'", "'")
                     continue
-                value = json.loads(value[: 2 + end.start()], strict=False)
+                value = re.sub(r"\\(.)", lambda m: _ESCAPES.get(m[1], m[0]), quoted[1])
             else:
                 value = re.split(r"\s+#", value, 1)[0]
             value = expand(value, scope)
         values[name] = value
     return values
+
+
+def _options(mapping: dict) -> dict:
+    """Ignore extensions in Compose options, preserving user keys in env, args and service names."""
+    return {k: v for k, v in mapping.items() if not k.startswith("x-")}
 
 
 def _validate_service(name: str, service: dict, directory: Path, root: Path) -> None:
@@ -166,6 +188,7 @@ def _validate_service(name: str, service: dict, directory: Path, root: Path) -> 
         if service.get(key) is not None and not isinstance(service[key], kind):
             raise SandboxError(f"Invalid {key} for Compose service {name!r}")
     if build := service.get("build"):
+        build = service["build"] = _options(build)
         if build.keys() - _BUILD_FIELDS:
             raise SandboxError(f"Unsupported build options for {name!r}")
         context = (directory / build["context"]).resolve()
@@ -184,9 +207,9 @@ def _validate_service(name: str, service: dict, directory: Path, root: Path) -> 
 
 
 def _resources(name: str, service: dict) -> None:
-    deploy = service.get("deploy", {})
-    resources = deploy.get("resources", {})
-    limits = resources.get("limits", {})
+    deploy = _options(service.get("deploy", {}))
+    resources = _options(deploy.get("resources", {}))
+    limits = _options(resources.get("limits", {}))
     if (
         {k for k, v in deploy.items() if v} - {"resources", "replicas"}
         or deploy.get("replicas", 1) != 1
@@ -201,7 +224,7 @@ def _resources(name: str, service: dict) -> None:
         if key in service:
             service[key] = _docker_bytes(service[key])
     storage = service.get("storage_opt", {})
-    if storage.keys() - {"size"}:
+    if _options(storage).keys() - {"size"}:
         raise SandboxError(f"Service {name!r} supports only storage_opt.size")
     if "size" in storage:
         storage["size"] = _docker_bytes(storage["size"])
@@ -233,18 +256,26 @@ def _volumes(services: dict, volumes: dict, directory: Path, root: Path) -> None
             source = mount.get("source")
             if mount["type"] == "bind":
                 path = (directory / source).resolve()
-                options = {k for k, v in mount.get("bind", {}).items() if v}
+                bind = _options(mount.get("bind", {}))
+                options = {k for k, v in bind.items() if v}
                 if not path.is_relative_to(root) or options - {
                     "create_host_path",
                     "selinux",
                 }:
                     raise SandboxError(f"Service {name!r} can bind only task files")
+                if (
+                    not _BOOL.validate_python(bind.get("create_host_path", True))
+                    and not path.exists()
+                ):
+                    raise SandboxError(
+                        f"Service {name!r} requires existing bind source {source!r}"
+                    )
                 mount["source"] = str(path)
                 binds.append((path, read_only, f"{name}:{target}"))
             elif (
                 mount["type"] != "volume"
                 or read_only
-                or any(mount.get("volume", {}).values())
+                or any(_options(mount.get("volume", {})).values())
             ):
                 raise SandboxError(
                     f"Service {name!r} supports only task binds and plain volumes"
@@ -312,7 +343,7 @@ def _networks(services: dict, networks: dict) -> None:
         for dep, options in deps.items():
             if (
                 dep not in services
-                or options.keys() - {"condition", "restart", "required"}
+                or _options(options).keys() - {"condition", "restart", "required"}
                 or options.get("condition") not in _CONDITIONS
                 or _BOOL.validate_python(options.get("restart", False))
                 or not _BOOL.validate_python(options.get("required", True))
@@ -337,7 +368,7 @@ def _networks(services: dict, networks: dict) -> None:
                 service["network_mode"] = owner["network_mode"]
         attached = service["networks"]
         if attached.keys() - networks.keys() or any(
-            set(v or {}) - {"aliases"} for v in attached.values()
+            _options(v or {}).keys() - {"aliases"} for v in attached.values()
         ):
             raise SandboxError(
                 f"Native Compose service {name!r} requires project networks with optional aliases"
@@ -354,7 +385,7 @@ def _networks(services: dict, networks: dict) -> None:
 def _environment(files, root: Path, directory: Path, variables: dict) -> dict:
     inherited = {}
     for entry in files if isinstance(files, list) else [files]:
-        opts = {"path": entry} if isinstance(entry, str) else entry
+        opts = {"path": entry} if isinstance(entry, str) else _options(entry)
         fmt = opts.get("format", "")
         if opts.keys() - {"path", "required", "format"} or fmt not in {"", "raw"}:
             raise SandboxError("Unsupported Compose env_file options")
@@ -362,7 +393,12 @@ def _environment(files, root: Path, directory: Path, variables: dict) -> dict:
         path = directory / opts["path"]
         inherited.update(
             _env_file(
-                root, path, inherited | variables, required=required, raw=fmt == "raw"
+                root,
+                path,
+                variables,
+                inherited=inherited,
+                required=required,
+                raw=fmt == "raw",
             )
         )
     return inherited
@@ -375,7 +411,7 @@ def resolve_native(
     if doc.get("include") or any(s.get("extends") for s in doc["services"].values()):
         raise SandboxError("Native Compose does not support include or extends")
     allowed = {"version", "name", "services", "networks", "volumes"}
-    if any(not k.startswith("x-") for k in doc.keys() - allowed):
+    if _options(doc).keys() - allowed:
         raise SandboxError("Native Compose does not support secrets or configs")
 
     directory = Path(variables["CONTEXT_DIR"])
@@ -387,16 +423,20 @@ def resolve_native(
     doc["name"] = variables["MAIN_IMAGE_NAME"]
     for key in ("networks", "volumes"):
         doc[key] = base.get(key, {}) | {
-            k: v or {} for k, v in (doc.get(key) or {}).items()
+            k: _options(v or {}) for k, v in (doc.get(key) or {}).items()
         }
     services = doc["services"]
     services["main"] = base["services"]["main"] | services.get("main", {})
     for name, service in services.items():
+        service = services[name] = _options(service)
         _validate_service(name, service, directory, root)
         _resources(name, service)
         files = service.pop("env_file", [])
-        inherited = _environment(files, root, directory, variables)
-        service["environment"] = inherited | service.get("environment", {})
+        explicit = service.get("environment", {})
+        inherited = (
+            _environment(files, root, directory, explicit | variables) if files else {}
+        )
+        service["environment"] = inherited | explicit
     services["main"]["environment"].update(environment)
     _networks(services, doc["networks"])
     _volumes(services, doc["volumes"], directory, root)
@@ -434,13 +474,15 @@ def healthcheck(image: dict, check: dict) -> dict:
     if _BOOL.validate_python(check.get("disable", False)):
         return {"Test": ["NONE"]}
     health = dict(image.get("Healthcheck") or {})
-    for key, value in check.items():
+    for key, value in _options(check).items():
         if key == "test":
             health["Test"] = value
         elif key == "retries":
-            health["Retries"] = int(value)
+            if retries := int(value):
+                health["Retries"] = retries
         elif key in {"interval", "timeout", "start_period", "start_interval"}:
-            health[key.title().replace("_", "")] = _duration(value)
+            if duration := _duration(value):
+                health[key.title().replace("_", "")] = duration
         elif key != "disable":
             raise SandboxError(f"Unsupported Compose healthcheck field {key!r}")
     test = health.get("Test", ["NONE"])
