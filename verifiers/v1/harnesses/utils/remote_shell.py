@@ -63,6 +63,34 @@ for signal in TERM KILL; do
     if [ "$signal" = TERM ]; then sleep 0.2; fi
 done
 """
+# Check the stop marker in sh before Bash can run BASH_ENV. exec
+# preserves the published PID and process group across startup.
+_JOB_RUNNER = f"""
+group=
+if command -v setsid >/dev/null 2>&1; then group=setsid; fi
+$group sh -c '
+    echo "$$" > "$1" || exit 1
+    [ ! -d "$1.stop" ] || exit 143
+    exec bash "$2"
+' sh "$1" "$2" &
+pid=$!
+if [ "$4" != 0 ]; then
+    (
+        trap 'kill "$!" 2>/dev/null; wait "$!" 2>/dev/null; exit' TERM
+        sleep "$4" & wait "$!"
+        trap '' TERM
+        {_STOP_JOB}
+    ) & watcher=$!
+fi
+rc=0
+wait "$pid" || rc=$?
+if [ "$4" != 0 ]; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+fi
+printf "%s\\n" "$rc" > "$3"
+rm -f "$2"
+"""
 # Read all active exit files in one exec. A single-job poll can also return
 # the new log bytes. Never wait for a writer if a job replaced a file with a pipe.
 _JOB_QUERY = r"""
@@ -473,31 +501,12 @@ class WorkspaceShellTools:
         prefix = self.runtime.temp_path(f"vf-bg-{task_id[:8]}")
         log, pid_file, exit_file = f"{prefix}.log", f"{prefix}.pid", f"{prefix}.exit"
         script_file = f"{prefix}.sh"
-        pid = shlex.quote(pid_file)
-        script = (
-            f'echo "$$" > {pid} || exit 1\n'
-            f"[ ! -d {pid}.stop ] || exit 143\n"
-            + _with_cwd(args.command, args.cwd)
-            + "\n"
-        )
+        script = _with_cwd(args.command, args.cwd) + "\n"
         await self.runtime.write(script_file, script.encode())
-        # Run in a dedicated session (`setsid` when available) with file-backed PID
-        # and exit-code tracking so background jobs hold no host stream, survive VM
-        # checkpoints, and `_kill_job` / timeout watchdogs reap the entire process group.
-        watchdog = (
-            f"(sleep {timeout:g}; {_STOP_JOB}) & watcher=$!; " if timeout > 0 else ""
+        params = [pid_file, script_file, exit_file, f"{timeout or 0:g}"]
+        await self.runtime.run_background(
+            ["sh", "-c", _JOB_RUNNER, "sh", *params], args.env, log
         )
-        cleanup_watcher = 'kill "$watcher" 2>/dev/null || true; ' if timeout > 0 else ""
-        q_script = shlex.quote(script_file)
-        runner = (
-            f"if command -v setsid >/dev/null 2>&1; then setsid bash {q_script} & else bash {q_script} & fi; "
-            "pid=$!; "
-            f"{watchdog}"
-            f'rc=0; wait "$pid" || rc=$?; {cleanup_watcher}'
-            f'printf "%s\\n" "$rc" > {shlex.quote(exit_file)}; '
-            f"rm -f {q_script}"
-        )
-        await self.runtime.run_background(["sh", "-c", runner], args.env, log)
         job = _Job(log, pid_file, exit_file, args.command)
         self._jobs[task_id] = job
         return task_id, job

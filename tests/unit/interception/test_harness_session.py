@@ -1157,7 +1157,11 @@ async def test_early_stop_survives_disconnect(local_runtime, tmp_path, monkeypat
     tools = WorkspaceShellTools(
         local_runtime.with_env({"TMPDIR": str(tmp_path)}), "openclaw"
     )
-    _, job = await tools._background(_Shell(command="exit 42"), timeout=0)
+    hook = tmp_path / "env"
+    hook.write_text("echo startup hook ran; exit 21")
+    _, job = await tools._background(
+        _Shell(command="exit 42", env={"BASH_ENV": str(hook)}), timeout=0
+    )
     # The provider accepted the job but hasn't started its runner. Disconnect
     # after sending the stop and before receiving the runner's exit status.
     with monkeypatch.context() as patch:
@@ -1192,7 +1196,7 @@ async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
         local_runtime.with_env({"TMPDIR": str(tmp_path)}), "hermes_agent"
     )
     task_id, job = await tools._background(
-        _Shell(command='printf %s "$MODE"', env={"MODE": "initial"}), timeout=0
+        _Shell(command='printf %s "$MODE"', env={"MODE": "initial"}), timeout=30
     )
     try:
         await tools._wait_jobs([job], timeout=5)
