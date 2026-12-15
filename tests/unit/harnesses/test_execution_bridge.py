@@ -103,3 +103,23 @@ async def test_prime_import_probe_uses_workspace_even_with_closed_stdin(monkeypa
     assert await bridge.run("prime_agent") == 1
     bridge.rpc.assert_any_await("open", worker="prime_probe")
     bridge.write.assert_awaited_once_with(b"import rlm\n")
+
+
+async def test_worker_wait_outlasts_read_timeouts(monkeypatch):
+    monkeypatch.setattr(
+        sys, "argv", ["bridge", "config", "-P", "-s", "-c", "import rlm"]
+    )
+    timeouts = 5
+
+    def handle(request):
+        nonlocal timeouts
+        if json.loads(request.content)["operation"] == "wait" and timeouts:
+            timeouts -= 1
+            raise httpx.ReadTimeout("worker still running")
+        return httpx.Response(200, json={"exit_code": 3})
+
+    async with SessionClient(
+        "http://session", "k", transport=httpx.MockTransport(handle)
+    ) as client:
+        assert await Bridge(client, "prime", {}).run("prime_agent") == 3
+    assert not timeouts

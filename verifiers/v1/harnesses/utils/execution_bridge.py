@@ -73,6 +73,13 @@ class Bridge:
             **kwargs,
         )
 
+    async def wait(self) -> int:
+        # The session answers `wait` only once the worker exits, so a read
+        # timeout means the worker is still running.
+        while True:
+            with contextlib.suppress(httpx.ReadTimeout):
+                return (await self.rpc("wait"))["exit_code"]
+
     async def write(self, data: bytes) -> None:
         async with self.writing:
             await self.rpc(
@@ -310,18 +317,18 @@ class Bridge:
                 # The supervisor closes stdin for probes. Run its one-line import
                 # check in the same workspace interpreter as the real kernel.
                 await self.write(sys.argv[5].encode() + b"\n")
-                return (await self.rpc("wait"))["exit_code"]
+                return await self.wait()
             async with asyncio.TaskGroup() as tasks:
                 outputs = [
                     tasks.create_task(self.stdout()),
                     tasks.create_task(self.stderr()),
                 ]
                 stdin = tasks.create_task(self.stdin())
-                result = await self.rpc("wait")
+                exit_code = await self.wait()
                 stdin.cancel()
                 async with asyncio.timeout(10):
                     await asyncio.gather(*outputs)
-            return result["exit_code"]
+            return exit_code
         finally:
             with contextlib.suppress(httpx.HTTPError, TimeoutError):
                 await asyncio.wait_for(self.rpc("kill"), 5)
