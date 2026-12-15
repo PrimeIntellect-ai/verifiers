@@ -31,7 +31,7 @@ def resolve_env(values: Mapping[str, str]) -> dict[str, str]:
     return resolved
 
 
-_REFERENCE = re.compile(
+REFERENCE = re.compile(
     r"\$(?:\$|([a-zA-Z_]\w*)|\{([a-zA-Z_]\w*)(:?[-+?]|\})|\{)", re.ASCII
 )
 
@@ -42,7 +42,7 @@ def expand(text: str, env: Mapping[str, str], *, keep_unset: bool = False) -> st
         return text
     parts = []
     pos = 0
-    while match := _REFERENCE.search(text, pos):
+    while match := REFERENCE.search(text, pos):
         parts.append(text[pos : match.start()])
         pos = match.end()
         plain, braced, op = match.groups()

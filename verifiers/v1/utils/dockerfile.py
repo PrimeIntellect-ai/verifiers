@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import NamedTuple
 
-from verifiers.v1.utils.env import expand
+from verifiers.v1.utils.env import REFERENCE, expand
 
 
 class Directive(NamedTuple):
@@ -69,27 +69,61 @@ class _Words:
         self.word = re.compile(
             rf"""(?:'[^']*'|"(?:[^"{esc}]++|{esc}.)*"|{esc}.|[^\s'"{esc}]++)+"""
         )
-        self.quoted = re.compile(
-            rf"""'([^']*)'|"((?:[^"{esc}]++|{esc}.)*)"|{esc}(.)|[^'"{esc}]+"""
-        )
-        self.double = re.compile(rf'{esc}(["${esc}])|[^{esc}]+|{esc}')
 
     def value(self, raw: str, env: Mapping[str, str] | None = None) -> str:
-        """Remove quotes and escapes. Heredoc delimiters receive no expansion."""
-        if not ("'" in raw or '"' in raw or self.escape in raw):
-            return raw if env is None else expand(raw, env)
+        """Read a Docker word. Heredoc delimiters receive no expansion."""
+        if not ("'" in raw or '"' in raw or self.escape in raw or "$" in raw):
+            return raw
 
-        def unescape(part: re.Match) -> str:
-            return part[1] or (part[0] if env is None else expand(part[0], env))
+        def read(pos: int, end: str = "") -> tuple[str, int]:
+            parts = []
+            while pos < len(raw):
+                char = raw[pos]
+                pos += 1
+                if char == end:
+                    return "".join(parts), pos
+                if char == self.escape and pos < len(raw):
+                    if end != '"' or raw[pos] in ('"', "$", self.escape):
+                        char = raw[pos]
+                        pos += 1
+                elif char == "'" and end != '"':
+                    stop = raw.index("'", pos)
+                    char, pos = raw[pos:stop], stop + 1
+                elif char == '"':
+                    char, pos = read(pos, '"')
+                elif (
+                    char == "$"
+                    and env is not None
+                    and (ref := REFERENCE.match(raw, pos - 1))
+                ):
+                    pos = ref.end()
+                    if ref[0] == "$$":
+                        # BuildKit treats $$ as an unset shell parameter.
+                        continue
+                    plain, braced, op = ref.groups()
+                    name = plain or braced
+                    if name is None:
+                        raise ValueError("Invalid variable reference")
+                    value = env.get(name)
+                    if op and op != "}":
+                        # Read a complete operand in its own quoting context.
+                        word, pos = read(pos, "}")
+                        missing = value is None or (op.startswith(":") and not value)
+                        if op.endswith("+"):
+                            value = "" if missing else word
+                        elif missing:
+                            if op.endswith("?"):
+                                raise ValueError(
+                                    f"{name}: {word or 'required variable is missing'}"
+                                )
+                            value = word
+                    char = value or ""
+                parts.append(char)
+            if end:
+                raise ValueError(f"Unclosed Dockerfile expression, expected {end!r}")
+            return "".join(parts), pos
 
-        def replace(m: re.Match) -> str:
-            if m[1] is not None:
-                return m[1]
-            if m[2] is not None:
-                return self.double.sub(unescape, m[2])
-            return m[3] or (m[0] if env is None else expand(m[0], env))
-
-        return self.quoted.sub(replace, raw)
+        return read(0)[0]
 
     def flags(
         self, argument: str, env: Mapping[str, str] | None = None
