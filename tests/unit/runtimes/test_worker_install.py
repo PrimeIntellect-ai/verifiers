@@ -139,3 +139,35 @@ async def test_interrupted_upload_preserves_existing_install(monkeypatch, tmp_pa
             )
     assert (target / "original").read_bytes() == b"old"
     assert not list(tmp_path.glob(".vf-worker-*"))
+
+
+@pytest.mark.parametrize("version", [(3, 6), (3, 7)])
+async def test_workspace_python_rejects_interpreters_older_than_the_worker(
+    monkeypatch, tmp_path, version
+):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for tool in ("sh", "uname"):
+        (tools / tool).symlink_to(shutil.which(tool))
+    old = tools / "python3"
+    old.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -I -S -c "import sys; '
+        f"sys.version_info = {version}; sys.executable = '/old/python3'; "
+        f'exec(sys.argv.pop(1))" "$4"\n'
+    )
+    old.chmod(0o755)
+
+    class Bootstrapped(Exception):
+        pass
+
+    def bootstrap(platform):
+        raise Bootstrapped
+
+    monkeypatch.setattr(worker_install, "bootstrap_files", bootstrap)
+    async with provision_runtime(SubprocessConfig(), env={"PATH": str(tools)}) as rt:
+        try:
+            found = await worker_install.workspace_python(rt)
+        except Bootstrapped:
+            found = None
+    # A rejected interpreter falls through to the next candidate or the bundle.
+    assert (found == "/old/python3") == (version >= (3, 7))

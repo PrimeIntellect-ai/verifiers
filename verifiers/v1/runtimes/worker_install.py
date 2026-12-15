@@ -102,13 +102,14 @@ def bootstrap_files(platform: WorkerPlatform) -> dict[str, bytes]:
 async def workspace_python(runtime: Runtime) -> str:
     """Find an isolated interpreter for the filesystem worker or supply one offline."""
     root = "/var/tmp/agent-tools/vf-fs-python"
+    # The worker needs os.scandir on a directory descriptor (Python 3.7+).
     probe = await runtime.run(
         [
             "sh",
             "-ec",
             """
             for py in python3 /usr/bin/python3 /usr/local/bin/python3 "$1/bin/python"; do
-                if "$py" -I -S -c 'import base64,json,sys; print(sys.executable)' 2>/dev/null; then exit; fi
+                if "$py" -I -S -c 'import base64,json,sys; assert sys.version_info >= (3, 7); print(sys.executable)' 2>/dev/null; then exit; fi
             done
             """
             + PLATFORM_PROBE,
