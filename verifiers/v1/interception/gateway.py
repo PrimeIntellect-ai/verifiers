@@ -13,7 +13,17 @@ from pydantic import TypeAdapter, ValidationError
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
-from verifiers.v1.errors import TaskError
+from verifiers.v1.errors import (
+    HarnessError,
+    InterceptionError,
+    ProviderError,
+    RelayError,
+    RolloutError,
+    SandboxError,
+    TaskError,
+    ToolsetError,
+    TunnelError,
+)
 from verifiers.v1.judge import JudgeRequest
 from verifiers.v1.semantic import ACPInfo
 from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
@@ -33,6 +43,19 @@ logger = get_logger(__name__)
 _DIALECTS_BY_NAME: dict[str, Dialect] = {d.name: d for d in DIALECTS}
 _TOOLS_ADAPTER = TypeAdapter(list[Tool])
 _REWRITES_ADAPTER = TypeAdapter(list[InterceptRecord])
+_STOP_ERRORS: dict[str, type[RolloutError]] = {
+    cls.__name__: cls
+    for cls in (
+        HarnessError,
+        InterceptionError,
+        ProviderError,
+        RelayError,
+        SandboxError,
+        TaskError,
+        ToolsetError,
+        TunnelError,
+    )
+}
 
 
 def _billable(handler) -> SessionHandler:
@@ -226,7 +249,8 @@ async def handle_gateway_stop(
     if isinstance(error := body.get("error"), str):
         # Hooks run inside the harness VM. Wake the host rollout with the
         # original failure before the harness can retry or mask it.
-        session.abort(TaskError(error))
+        error_cls = _STOP_ERRORS.get(str(body.get("error_type")), TaskError)
+        session.abort(error_cls(error))
         return web.json_response({"ok": True})
     condition = body.get("condition")
     if not isinstance(condition, str) or not condition:

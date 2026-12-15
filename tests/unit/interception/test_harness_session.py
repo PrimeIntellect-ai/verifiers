@@ -18,7 +18,7 @@ from aiohttp import test_utils, web
 
 import verifiers.v1 as vf
 from verifiers.v1.clients import EvalClientConfig
-from verifiers.v1.errors import HarnessError, RelayError
+from verifiers.v1.errors import HarnessError, RelayError, TaskError
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.interception.harness_session import (
     GatewayClient,
@@ -272,18 +272,25 @@ async def test_only_the_daemon_can_call_the_host_gateway(session):
             assert response.status == 401
 
 
-@pytest.mark.parametrize("fail", [False, True])
-async def test_remote_request_hook_reaches_host_before_sampling(session_server, fail):
-    from verifiers.v1.errors import TaskError
-
+@pytest.mark.parametrize(
+    "raised, recorded",
+    [
+        (None, None),
+        (ValueError("bad task hook"), TaskError),
+        (HarnessError("bad task hook"), HarnessError),
+    ],
+)
+async def test_remote_request_hook_reaches_host_before_sampling(
+    session_server, raised, recorded
+):
     server, handle = session_server
     vm = server.session
     trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
     host = RolloutSession(vm.route, trace, workspace_auth_provider=AsyncMock())
 
     def stop(request: Request):
-        if fail:
-            raise ValueError("bad task hook")
+        if raised is not None:
+            raise raised
         return True, {"reason": "done"}
 
     vm.request_stops.append(stop)
@@ -302,8 +309,8 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
         ) as reply:
             assert reply.status == 400, await reply.text()
         assert not trace.calls and not vm.trace.calls
-        if fail:
-            assert isinstance(host.aborted, TaskError)
+        if recorded is not None:
+            assert type(host.aborted) is recorded
             assert "bad task hook" in str(host.aborted)
         else:
             assert trace.stop_condition == "stop"
