@@ -78,6 +78,33 @@ async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspa
         assert len(stream) <= TOOL_OUTPUT_MAX_BYTES
 
 
+async def test_shell_returns_while_a_background_writer_keeps_its_pipes():
+    async with provision_runtime(SubprocessConfig()) as rt:
+        root = rt.backend.workdir
+        # The job needs the next call to proceed. A closed pipe loses its output
+        # to SIGPIPE, and an unattended one blocks once the buffer fills.
+        command = """
+        echo foreground
+        (while [ ! -e go ]; do sleep .02; done
+         head -c 300000 /dev/zero && touch done) &
+        """
+        try:
+            async with asyncio.timeout(3):
+                result = await run_shell(rt, command, {})
+        finally:
+            (root / "go").touch()
+        assert result.stdout == "foreground\n"
+        assert "still running" in result.stderr
+        async with asyncio.timeout(3):
+            while not (root / "done").exists():
+                await asyncio.sleep(0.02)
+
+        result = await run_shell(rt, "echo hello > >(sleep .1; cat)", {})
+        assert result.stdout == "hello\n" and not result.stderr
+        result = await run_shell(rt, "(sleep .6; echo late) & wait; echo done", {})
+        assert result.stdout == "late\ndone\n" and not result.stderr
+
+
 @pytest.mark.parametrize(
     ("harness", "name", "status"),
     [

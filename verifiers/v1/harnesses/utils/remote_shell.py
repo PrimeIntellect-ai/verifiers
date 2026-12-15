@@ -6,6 +6,7 @@ import asyncio
 import fnmatch
 import json
 import posixpath
+import re
 import shlex
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -23,6 +24,35 @@ from verifiers.v1.types import ToolCall, ToolMessage
 # Leave room for the job identifier, status and exit code inside the tool
 # message budget. Escaping can expand the output further (see _shell_result).
 _JOB_MAX_BYTES = TOOL_OUTPUT_MAX_BYTES - 256
+# A background descendant can hold the provider's pipes indefinitely. Give
+# process substitutions half a second to finish, then drain any remaining
+# output inside the workspace so the job can keep writing without SIGPIPE.
+_DRAIN_BACKGROUND = r"""
+cat=$(command -pv cat) || exec "$@"
+relay() {
+    "$cat" <&0 &
+    copy=$!
+    trap 'kill "$copy" 2>/dev/null; wait "$copy" 2>/dev/null; exec "$cat" >/dev/null 2>&1' USR1
+    wait "$copy"
+}
+# Keep the two streams separate. Only the command should inherit both writers.
+exec 3> >(relay)
+out=$!
+exec 4> >(relay 3>&- >&2)
+err=$!
+"$@" >&3 2>&4 3>&- 4>&-
+status=$?
+exec 3>&- 4>&-
+for _ in {1..10}; do
+    kill -0 "$out" "$err" 2>/dev/null || exit "$status"
+    command -p sleep .05
+done
+if kill -USR1 "$out" "$err" 2>/dev/null; then
+    echo '[A background process is still running. Later output is omitted.]' >&2
+fi
+exit "$status"
+"""
+
 # Used by both the timeout watchdog and an explicit stop. Include descendants
 # when setsid is unavailable in the workspace.
 _STOP_JOB = """
@@ -113,6 +143,9 @@ async def run_shell(
         # stdin must see EOF, not consume the rest of the script or block.
         argv = [shell, "-s"]
         stdin = b"{ :\n" + data + b"\n\n} </dev/null\nexit $?\n"
+    # Keep ordinary commands, including && and 2>&1, on the direct path.
+    if shell == "bash" and re.search(r"(?<![&<>])&(?![&>])|[<>]\(", command):
+        argv = [shell, "-c", _DRAIN_BACKGROUND, "vf-shell", *argv]
     # Retain a process handle to stop the guest on timeout. Dropping the
     # Docker CLI alone would leave the command running.
     if backend is not None:
