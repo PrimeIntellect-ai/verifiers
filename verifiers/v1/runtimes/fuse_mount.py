@@ -27,7 +27,7 @@ import uuid
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -827,11 +827,15 @@ def _make_fuse_ops(
             """Confine both relative and absolute symlinks to the mounted workspace."""
             if not raw_target:
                 raise FuseOSError(errno.EINVAL)
-            rel_dir = posixpath.dirname(link_path.lstrip("/"))
-            resolved = posixpath.normpath(
-                posixpath.join(mount_root, rel_dir, raw_target)
-            )
-            if not _within_root(resolved, mount_root):
+            # Only leading ".." components have a known starting depth. The
+            # kernel follows a preceding symlink before processing its "..".
+            target = PurePosixPath(raw_target)
+            parents = target.parts.count("..")
+            if (
+                target.parts[:parents] != ("..",) * parents
+                or parents > link_path.lstrip("/").count("/")
+                or (target.is_absolute() and not target.is_relative_to(mount_root))
+            ):
                 raise FuseOSError(errno.EACCES)
             return raw_target
 

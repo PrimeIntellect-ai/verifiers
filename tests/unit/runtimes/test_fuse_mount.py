@@ -395,30 +395,34 @@ async def test_fuse_confines_symlinks(tmp_path, mounted_workspace) -> None:
     inside_file = ws_dir / "safe.txt"
     inside_file.write_text("hello safe")
 
-    # Workspace process creates symlinks pointing outside /workspace and to /dev/zero
+    (ws_dir / "sub").mkdir()
+    (ws_dir / "alias").symlink_to(".")
+    (ws_dir / "indirect").symlink_to("alias/../harness_secret.txt")
     (ws_dir / "escape_abs").symlink_to(outside_secret)
     (ws_dir / "escape_rel").symlink_to("../../../../harness_secret.txt")
     (ws_dir / "dev_zero").symlink_to("/dev/zero")
     (ws_dir / "safe_rel").symlink_to("safe.txt")
 
     def check_symlinks() -> None:
-        # 1. FUSE readlink blocks both absolute and relative escapes out of mountpoint
-        for path in ("/escape_abs", "/escape_rel"):
+        for path in ("/escape_abs", "/escape_rel", "/indirect"):
             with pytest.raises(FuseOSError) as error:
                 ops.readlink(path)
             assert error.value.errno == errno.EACCES
 
-        # 2. FUSE symlink() creation outside mountpoint is rejected
-        with pytest.raises(FuseOSError) as e3:
-            ops.symlink("/new_escape", "/tmp/vf-session/boot.json")
-        assert e3.value.errno == errno.EACCES
+        for target in (str(outside_secret), "alias/../file", f"{ws_dir}/alias/../file"):
+            with pytest.raises(FuseOSError) as error:
+                ops.symlink("/new_escape", target)
+            assert error.value.errno == errno.EACCES
 
-        # 3. Safe intra-workspace symlink works
         assert ops.readlink("/safe_rel") == "safe.txt"
+        ops.symlink("/sub/sibling", "../safe.txt")
+        assert ops.readlink("/sub/sibling") == "../safe.txt"
+        ops.symlink("/safe_abs", str(inside_file))
+        assert ops.readlink("/safe_abs") == str(inside_file)
 
     await asyncio.to_thread(check_symlinks)
 
-    # 4. WorkspaceFSClient blocks reading through workspace-side symlinks that escape root or hit /dev/zero
+    # WorkspaceFSClient independently guards files opened by the worker.
     with pytest.raises(OSError) as e4:
         await _call(fs, "open", "escape_abs", flags=os.O_RDONLY, mode=0)
     assert e4.value.errno == errno.EACCES

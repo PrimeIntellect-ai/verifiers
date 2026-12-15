@@ -456,25 +456,31 @@ class WorkspaceShellTools:
     async def _kill_job(self, job: _Job) -> None:
         if job.status is not None:
             return
-        # The provider can accept a job before its runner starts. Only the
-        # runner publishes an exit code, after wait has reaped the command.
+        # Record an early stop before checking the PID. A delayed job must
+        # still see it if the caller disconnects while waiting for the exit.
         script = (
-            'while [ ! -s "$1" ] && [ ! -e "$2" ]; do sleep .05; done; '
-            '[ ! -e "$2" ] || exit 0; [ -f "$1" ] || exit 1; '
+            '[ ! -e "$2" ] || exit 0; '
+            '[ -s "$1" ] || mkdir "$1.stop" 2>/dev/null || [ -d "$1.stop" ] || exit 1; '
+            '[ -s "$1" ] && [ ! -e "$2" ] || exit 0; [ -f "$1" ] || exit 1; '
             'pid=$(head -c 16 < "$1"); case "$pid" in ""|0*|1|*[!0-9]*) exit 1;; esac; '
             + _STOP_JOB
-            + 'while [ ! -s "$2" ]; do sleep .05; done'
         )
         await self._job_command(script, job.pid_file, job.exit_file)
+        await self._wait_jobs([job], timeout=5)
 
     async def _background(self, args: _Shell, timeout: float) -> tuple[str, _Job]:
         task_id = uuid.uuid4().hex
         prefix = self.runtime.temp_path(f"vf-bg-{task_id[:8]}")
         log, pid_file, exit_file = f"{prefix}.log", f"{prefix}.pid", f"{prefix}.exit"
         script_file = f"{prefix}.sh"
-        await self.runtime.write(
-            script_file, (_with_cwd(args.command, args.cwd) + "\n").encode()
+        pid = shlex.quote(pid_file)
+        script = (
+            f'echo "$$" > {pid} || exit 1\n'
+            f"[ ! -d {pid}.stop ] || exit 143\n"
+            + _with_cwd(args.command, args.cwd)
+            + "\n"
         )
+        await self.runtime.write(script_file, script.encode())
         # Run in a dedicated session (`setsid` when available) with file-backed PID
         # and exit-code tracking so background jobs hold no host stream, survive VM
         # checkpoints, and `_kill_job` / timeout watchdogs reap the entire process group.
@@ -486,7 +492,6 @@ class WorkspaceShellTools:
         runner = (
             f"if command -v setsid >/dev/null 2>&1; then setsid bash {q_script} & else bash {q_script} & fi; "
             "pid=$!; "
-            f'printf "%s\\n" "$pid" > {shlex.quote(pid_file)}; '
             f"{watchdog}"
             f'rc=0; wait "$pid" || rc=$?; {cleanup_watcher}'
             f'printf "%s\\n" "$rc" > {shlex.quote(exit_file)}; '

@@ -763,6 +763,13 @@ async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
         with pytest.raises(FileExistsError):
             (view / "dangling").open("xb").close()
         assert not (workspace / "missing").exists()
+        (workspace / "alias").symlink_to(".")
+        (workspace / "indirect").symlink_to("alias/../other")
+        with pytest.raises(PermissionError):
+            os.readlink(view / "indirect")
+        (view / "sub").mkdir()
+        (view / "sub" / "relative").symlink_to("../lock")
+        assert (view / "sub" / "relative").samefile(view / "lock")
         assert not (view / "output").exists()
         (workspace / "output").write_bytes(b"job result")
         with pytest.raises(FileExistsError):
@@ -1141,26 +1148,28 @@ async def test_background_status_batches_and_ignores_blocking_pipes(
             await tools._wait_jobs([job], timeout=None)
 
 
-async def test_immediate_stop_waits_for_background_pid(
-    local_runtime, tmp_path, monkeypatch
-):
+async def test_early_stop_survives_disconnect(local_runtime, tmp_path, monkeypatch):
     from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, _Shell
 
     start = local_runtime.backend.run_background
-
-    async def delayed(runtime, argv, env, log):
-        await start(
-            runtime, ["sh", "-c", 'sleep .25; exec "$@"', "sh", *argv], env, log
-        )
-
+    delayed = AsyncMock()
     monkeypatch.setattr(local_runtime.backend, "run_background", delayed)
     tools = WorkspaceShellTools(
         local_runtime.with_env({"TMPDIR": str(tmp_path)}), "openclaw"
     )
-    _, job = await tools._background(_Shell(command="exec sleep 5"), timeout=0)
-    await tools._kill_job(job)
-    await tools._poll_jobs([job])
-    assert job.status is not None
+    _, job = await tools._background(_Shell(command="exit 42"), timeout=0)
+    # The provider accepted the job but hasn't started its runner. Disconnect
+    # after sending the stop and before receiving the runner's exit status.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tools, "_wait_jobs", AsyncMock(side_effect=asyncio.CancelledError)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await tools._kill_job(job)
+    assert job.status is None
+    await start(*delayed.await_args.args)
+    await tools._wait_jobs([job], timeout=3)
+    assert job.status == 143
     with pytest.raises(ProcessLookupError):
         os.kill(int(Path(job.pid_file).read_text()), 0)
 
