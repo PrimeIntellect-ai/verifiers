@@ -67,6 +67,8 @@ jobs:
 
   publish-prime:
     needs: [targets, publish]
+    # Forks have no Prime registry credentials.
+    if: github.repository == 'PrimeIntellect-ai/verifiers'
     runs-on: ubuntu-latest
     steps:
       - uses: astral-sh/setup-uv@v7
@@ -77,8 +79,8 @@ jobs:
           PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
         run: |
           if [ -z "${PRIME_API_KEY:-}" ]; then
-            echo "PRIME_API_KEY not set; skipping Prime image publish"
-            exit 0
+            echo "::error::PRIME_API_KEY is not set; Prime VM images were not published"
+            exit 1
           fi
           manifest="$(mktemp --suffix=.jsonl)"
           jq -c '.include[] | {source: .image, image: .prime_image}' <<< "$MATRIX" > "$manifest"
