@@ -301,13 +301,25 @@ async def validate_workspace_tool_paths(
             key != "input" or "***" in value or tool_name == "apply_patch"
         ):
             before = len(paths)
-            for line in value.splitlines():
-                if not line.lstrip().startswith("***"):
+            update_line = None
+            for index, line in enumerate(value.split("\n")):
+                marker = line.lstrip()
+                if not marker.startswith("***"):
                     continue
-                header, _, target = line.strip()[3:].partition(":")
+                header, _, target = marker[3:].partition(":")
                 op = " ".join(header.split())
+                # A space marks unchanged text inside an update. Some tools
+                # also accept an indented Move to immediately after its header.
+                if (
+                    update_line is not None
+                    and line.startswith(" ")
+                    and (op != "Move to" or index != update_line + 1)
+                ):
+                    continue
                 if op in {"Begin Patch", "End Patch", "End of File"}:
                     continue
+                if op != "Move to":
+                    update_line = index if op == "Update File" else None
                 endpoints = target.split("->") if op == "Move File" else [target]
                 if (
                     op not in _PATCH_HEADERS

@@ -752,6 +752,10 @@ async def test_kernel_workspace_mount(tmp_path, local_runtime, session_server):
         assert pipe.value.errno == errno.EINVAL
         with (view / "lock").open("xb"), pytest.raises(FileExistsError):
             (workspace / "lock").open("xb").close()
+        (workspace / "dangling").symlink_to("missing")
+        with pytest.raises(FileExistsError):
+            (view / "dangling").open("xb").close()
+        assert not (workspace / "missing").exists()
         assert not (view / "output").exists()
         (workspace / "output").write_bytes(b"job result")
         with pytest.raises(FileExistsError):
@@ -1223,6 +1227,9 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         f"*** Move File: work -> {skill}",
         f"***Move File: {skill} -> work",
         f"*** Move to: {skill}",
+        f"*** Update File: work\n *** Move to: {skill}",
+        f"*** Add File: work\n+text\n *** Delete File: {skill}",
+        f"*** Update File: work\n@@\n ***\n*** Delete File: {skill}",
         "*** Move File: work",
         "*** Update File: work\n*** Unknown: other",
         "no path",
@@ -1232,6 +1239,14 @@ async def test_allowed_tool_roots_permit_skill_reads_but_block_patches(
         "apply_patch",
         patch="*** Begin Patch\n***Move File: first -> second\n*** End Patch",
     )
+    # An update hunk can contain a Markdown divider or literal patch examples.
+    patch = (
+        "*** Begin Patch\n*** Update File: guide.md\n@@\n ***\n"
+        f" *** Delete File: {skill}\n *** Move to: {skill}\n"
+        "-before\n+after\n*** End Patch"
+    )
+    assert not await validate("apply_patch", input=patch)
+    assert not await validate("patch", patchText=patch.replace("\n@@", ""))
 
     server, handle = session_server
     server.session.workspace_root = "/app"
@@ -1257,7 +1272,8 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
 
         (src_skill / "sub" / "SKILL.md").symlink_to("../SKILL.md")
         (src_skill / "loop").symlink_to(".")
-        (src_skill / "broken").symlink_to("missing")
+        (src_skill / "cycle").symlink_to("cycle")
+        (src_skill / "broken").symlink_to("missing/../SKILL.md")
         (tmp_path / "private").write_text("out of scope")
         (src_skill / "outside").symlink_to("../private")
         dest_dir = src_skill / "harness-skills"
@@ -1267,10 +1283,11 @@ async def test_runtime_skill_install_confines_paths_and_newlines(
         env = SimpleNamespace(harness=local_runtime, workspace=workspace)
         for _ in range(2):
             await harness.install_skills(env, str(dest_dir))
-        assert not (dest_dir / dest_dir.name).exists()
-        assert not (dest_dir / "outside").exists()
-        assert not (dest_dir / "loop").exists()
-        assert not (dest_dir / "broken").is_symlink()
+        assert {p.name for p in dest_dir.iterdir()} == {
+            "SKILL.md",
+            "sub",
+            "weird\nname.txt",
+        }
         assert (dest_dir / "sub" / "SKILL.md").read_text() == "# Valid skill\n"
         installed = dest_dir / "SKILL.md"
         assert installed.read_text() == "# Valid skill\n"

@@ -74,7 +74,9 @@ def visit(folder, seen):
     if resolved in seen or (resolved == dest and dest != root):
         return
     for path in folder.iterdir():
-        target = path.resolve()
+        if not path.exists():
+            continue
+        target = path.resolve(strict=True)
         if root not in target.parents:
             continue
         if target.is_dir():
