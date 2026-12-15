@@ -23,6 +23,8 @@ from collections.abc import Iterator
 from itertools import pairwise
 from typing import Literal
 
+from pydantic import Field
+
 import verifiers.v1 as vf
 
 DATASET = "kalomaze/alphabetic-arxiv-authors-it1"
@@ -30,8 +32,8 @@ SEED = 1337420
 
 
 class AlphabetSortTaskConfig(vf.TaskConfig):
-    similarity_power: int = 4
-    """Exponent applied to each turn's sequence-similarity score (higher = sharper penalty)."""
+    similarity_power: int = Field(4, ge=1)
+    """Positive exponent for sequence similarity. Use 1 for no penalty scaling."""
     power_per_turn: bool = True
     """Power-scale each turn then average (True), or average raw similarities then power once (False)."""
 
