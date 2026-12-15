@@ -1296,6 +1296,28 @@ async def test_save_all_and_release_all_filter_by_trace_ids(monkeypatch):
     assert first_session.flowing.is_set()
 
 
+async def test_late_pause_recovery_has_one_deadline(monkeypatch):
+    run, _, _ = make_rollout()
+    backend = AsyncMock(spec=PrimeBackend)
+    run._harness_runtime = vf.Runtime(backend)
+    paused = vf.SandboxError("sandbox is paused")
+    resume = AsyncMock(side_effect=[paused, paused, paused, None])
+    monkeypatch.setattr(run._remote_session, "resume", resume)
+    monkeypatch.setattr("verifiers.v1.rollout.REATTACH_BACKOFFS", (0.001,) * 3)
+    monkeypatch.setattr("verifiers.v1.rollout.PAUSE_RECOVERY_SECONDS", 0.1)
+
+    async def recover(**kwargs):
+        # The first status still says RUNNING. The next provider call stalls.
+        if backend.ensure_running.await_count > 1:
+            await asyncio.Event().wait()
+
+    backend.ensure_running.side_effect = recover
+    async with asyncio.timeout(2):
+        await run._resume_remote_session()
+    assert backend.ensure_running.await_count == 2
+    assert resume.await_count == 4
+
+
 async def test_tool_vm_drains_before_gateway_hold_and_resume_is_retried(monkeypatch):
     run, backend, session = make_rollout()
     run.deployment.tool_vms = {"ticker": vf.PrimeConfig()}

@@ -41,6 +41,7 @@ from verifiers.v1.interception.launcher import (
 from verifiers.v1.mcp import MCPEndpoint, SharedToolServer, Toolset, serve_tools
 from verifiers.v1.restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1.runtimes import (
+    PrimeBackend,
     Runtime,
     RuntimeConfig,
     RuntimeLoss,
@@ -111,6 +112,8 @@ HOLD_SECONDS = 120
 """How long a saved rollout waits for its owner's `release` before it goes on by itself."""
 REATTACH_BACKOFFS = (0.25, 0.5, 1.0, 2.0, 4.0)
 """Delays between retries when reattaching detached components after a snapshot."""
+PAUSE_RECOVERY_SECONDS = 120
+"""Time for a late VM pause to clear across all reattachment attempts."""
 
 
 def _origin(url: str) -> str:
@@ -834,7 +837,7 @@ class Rollout:
     async def _resume_remote_session(self, routes: SessionRoutes | None = None) -> None:
         """Wait out a delayed VM resume and reattach the worker streams."""
         assert self._remote_session is not None
-        ensured = False
+        recover_by = None
         for delay in (*REATTACH_BACKOFFS, 0):
             try:
                 await self._remote_session.resume(routes)
@@ -845,14 +848,16 @@ class Rollout:
                         f"failed to resume harness session after snapshot: {error}"
                     ) from error
                 # The platform may still report a paused VM after a network checkpoint.
-                if not ensured and "sandbox is paused" in str(error).lower():
-                    from verifiers.v1.runtimes import PrimeBackend
-
+                if "sandbox is paused" in str(error).lower():
                     assert self._harness_runtime is not None
                     backend = self._harness_runtime.backend
-                    if isinstance(backend, PrimeBackend):
+                    now = asyncio.get_running_loop().time()
+                    if recover_by is None:
+                        recover_by = now + PAUSE_RECOVERY_SECONDS
+                    if isinstance(backend, PrimeBackend) and now < recover_by:
                         with contextlib.suppress(Exception):
-                            ensured = await backend.ensure_running(retry_seconds=120.0)
+                            async with asyncio.timeout_at(recover_by):
+                                await backend.ensure_running()
                 await asyncio.sleep(delay)
 
     async def _harness_data(self) -> TaskData:
@@ -942,8 +947,6 @@ class Rollout:
         self, workspace: Runtime, live: LiveState | None
     ) -> ExecutionConnection:
         """Bind workspace workers and select where their requests are served."""
-        from verifiers.v1.runtimes import PrimeBackend
-
         assert self.deployment is not None
         assert self._harness_runtime is not None
         self._session.workspace_root = self.deployment.workspace_root
