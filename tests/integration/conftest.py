@@ -47,14 +47,14 @@ CI_RETRIES = RetryConfig(
                 "RelayError",
             )
         ),
-        # Transient Prime sandbox platform errors: unavailable RPCs, VM creation
-        # burst limits, terminated sandbox streams, and gateway upload hiccups.
+        # Retry confirmed provider faults, never an ordinary guest shutdown.
         RetryRule(
             type="SandboxError",
             message=(
                 r"\(unavailable\)"
                 r"|HTTP 429:"
                 r"|process stream RPC failed \(not_found\): The sandbox has been terminated"
+                r"|^workspace lost by its provider \(GUEST_CRASHED\)$"
                 r"|Upload failed:"
             ),
             max_retries=2,
