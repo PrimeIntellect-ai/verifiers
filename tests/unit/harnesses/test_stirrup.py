@@ -4,11 +4,15 @@ import json
 from contextlib import aclosing
 from pathlib import Path
 
+import pytest
+
 import verifiers.v1 as vf
-from verifiers.v1.clients import EvalClientConfig, ModelContext
+from verifiers.v1 import graph
+from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
 from verifiers.v1.harnesses import StirrupHarness, StirrupHarnessConfig
 from verifiers.v1.harnesses.utils.gate_client import workspace_file
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.session import RolloutSession
 
 
 async def test_skills_staged_once_in_workspace(tmp_path: Path) -> None:
@@ -86,3 +90,45 @@ def test_finish_only_accepts_files_in_mount(tmp_path: Path, monkeypatch) -> None
         assert not workspace_file(file)
     output.unlink()
     assert not workspace_file("link")
+
+
+@pytest.mark.parametrize(
+    ("name", "gated"),
+    [("code_exec", True), ("fetch_web_page", True), ("docs__search", False)],
+)
+async def test_denied_call_ends_rollout_unless_program_gates_it(
+    name: str, gated: bool
+) -> None:
+    def deny(request: vf.Request) -> vf.Request:
+        request.messages[-1].content = "Blocked by policy."
+        return request
+
+    harness = StirrupHarness(StirrupHarnessConfig())
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
+        vf.Trace(
+            agent=vf.AgentInfo(config=vf.AgentConfig()),
+            task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt=None)),
+        ),
+        request_interceptors=[deny],
+        gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
+        tool_gate_can_deny=harness.can_gate_tool,
+    )
+    call = vf.ToolCall(id="call", name=name, arguments="{}")
+    turn = graph.prepare_turn(
+        session.trace, [vf.UserMessage(content="go")], dialect="chat_completions"
+    )
+    node = turn.commit(
+        vf.Response(
+            id="",
+            created=0,
+            model="test",
+            message=vf.AssistantMessage(tool_calls=[call]),
+            finish_reason="stop",
+        )
+    )
+    stopped = await session.gate_tool_calls(node, "chat_completions")
+    assert (stopped is None) is gated
+    if gated:
+        verdict = await session.decide_tool("call", name, {})
+        assert verdict["action"] == "deny"

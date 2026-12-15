@@ -6,6 +6,7 @@ from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
+from verifiers.v1.types import ToolCall
 
 STIRRUP_DIR = "/var/tmp/vf-stirrup"
 STIRRUP_PYTHON = f"{STIRRUP_DIR}/venv/bin/python"
@@ -27,6 +28,11 @@ class StirrupHarnessConfig(HarnessConfig):
 
 class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
     HARNESS_TARGET = "stirrup"
+
+    def can_gate_tool(self, call: ToolCall) -> bool:
+        # program.py's run_tool asks the gate only for these. MCP and finish
+        # calls run in-process, so a denial there must end the rollout.
+        return call.name in {"code_exec", "fetch_web_page"}
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_text_prompt(env.data)
