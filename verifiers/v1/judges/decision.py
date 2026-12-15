@@ -126,7 +126,8 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
             raw = await client.post(
                 self.config.base_url, cast_to=dict[str, Any], body=request
             )
-        result = raw.get("result", raw)  # Workers AI wraps its response in `result`.
+        # Workers AI wraps its response in `result`; malformed bodies still need a trace receipt.
+        result = raw.get("result", raw) if isinstance(raw, dict) else None
         # Some providers echo the input state and image data in the response.
         compact = bool(images) or trace_state is not None
         answers = result.get("answers") if isinstance(result, dict) else None
