@@ -693,19 +693,26 @@ async def test_close_during_snapshot_reclaims_descriptor(
     assert result == {}
 
 
-async def test_expired_fs_request_held_by_snapshot_is_never_dispatched(
+async def test_checkpoint_delays_reads_without_extending_write_deadlines(
     session_server, monkeypatch, attach_fs
 ):
     _, handle = session_server
     fs = AsyncMock()
+    fs.request.return_value = b'{"ok":true,"size":42}'
     client = await attach_fs(fs)
     monkeypatch.setattr("verifiers.v1.runtimes.fuse_mount.FUSE_OP_TIMEOUT", 0.05)
     await handle.quiesce()
-    with pytest.raises(OSError) as exc:
-        await asyncio.to_thread(client.call, "unlink", "file")
-    assert exc.value.errno == errno.ETIMEDOUT
-    await handle.resume()
-    fs.request.assert_not_awaited()
+    read = asyncio.create_task(asyncio.to_thread(client.call, "stat", "file"))
+    try:
+        with pytest.raises(OSError) as exc:
+            await asyncio.to_thread(client.call, "unlink", "file")
+        assert exc.value.errno == errno.ETIMEDOUT
+        await asyncio.sleep(0.1)
+        fs.request.assert_not_awaited()
+    finally:
+        await handle.resume()
+    assert await read == {"size": 42}
+    fs.request.assert_awaited_once_with("stat", path="file")
 
 
 @pytest.mark.skipif(

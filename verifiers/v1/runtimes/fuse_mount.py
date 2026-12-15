@@ -43,13 +43,15 @@ _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 FUSE_OP_TIMEOUT = 5.0
 _RETRYABLE_READS = {"stat", "fstat", "statfs", "readdir", "readlink", "read"}
+_READ_HELD = b"paused\n"
+_READ_HOLD_SECONDS = 120
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
 FUSE_START_SECONDS = 30
 
 
 def _time_left(expires: float | None) -> float:
-    """Share a single request budget across local retries and snapshot holds."""
+    """Share a single request budget across local retries and worker dispatch."""
     if expires is None:
         return FUSE_OP_TIMEOUT
     return min(FUSE_OP_TIMEOUT, expires - time.time())
@@ -555,6 +557,11 @@ class _FuseClient:
                 stream.sendall(packet)
                 with stream.makefile("rb") as reply:
                     raw = reply.readline(_MAX_FS_REPLY_BYTES + 1)
+                    if raw == _READ_HELD and op in _RETRYABLE_READS:
+                        # Only a confirmed checkpoint hold extends the socket wait.
+                        stream.settimeout(_READ_HOLD_SECONDS + FUSE_OP_TIMEOUT + 1)
+                        raw = reply.readline(_MAX_FS_REPLY_BYTES + 1)
+                        stream.settimeout(FUSE_OP_TIMEOUT + 1)
                 if not raw.endswith(b"\n"):
                     raise OSError(errno.EIO, "incomplete filesystem reply")
                 data = json.loads(raw)
@@ -870,7 +877,11 @@ class WorkspaceFuseMount:
         self._ops_count: Counter[str] = Counter()
 
     async def _request(
-        self, reader: asyncio.StreamReader, op: str, **kwargs: Any
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        op: str,
+        **kwargs: Any,
     ) -> bytes:
         started = time.perf_counter()
         try:
@@ -879,7 +890,16 @@ class WorkspaceFuseMount:
                 if op == "release":
                     self.fs.defer_release(kwargs["fh"])
                     return b'{"ok":true}'
-                async with asyncio.timeout(_time_left(kwargs.get("expires"))):
+                timeout = _time_left(kwargs.get("expires"))
+                if op in _RETRYABLE_READS:
+                    # A stat during a network pause can outlast the normal I/O
+                    # deadline. Start its worker budget on resume. A delayed
+                    # mutation must still expire even if its caller disappeared.
+                    writer.write(_READ_HELD)
+                    await writer.drain()
+                    timeout = _READ_HOLD_SECONDS
+                    kwargs.pop("expires", None)
+                async with asyncio.timeout(timeout):
                     await self.session.flowing.wait()
             if op != "release" and reader.at_eof():
                 raise ConnectionResetError
@@ -900,7 +920,7 @@ class WorkspaceFuseMount:
         self.session.adopt(asyncio.current_task())
         try:
             while raw := await reader.readline():
-                reply = await self._request(reader, **json.loads(raw))
+                reply = await self._request(reader, writer, **json.loads(raw))
                 writer.writelines((reply, b"\n"))
                 await writer.drain()
         except (ConnectionError, ValueError, TypeError):
