@@ -47,10 +47,12 @@ async def test_failed_cwd_stops_the_whole_script(workspace):
 async def test_workspace_shell_contracts():
     async with provision_runtime(SubprocessConfig()) as rt:
 
-        async def run(harness, command):
+        async def run(harness, command, **options):
             return await WorkspaceShellTools(rt, harness)(
                 vf.ToolCall(
-                    id="tool", name="bash", arguments=json.dumps({"command": command})
+                    id="tool",
+                    name="bash",
+                    arguments=json.dumps({"command": command, **options}),
                 )
             )
 
@@ -59,6 +61,8 @@ async def test_workspace_shell_contracts():
         )
         reply = await run("mini_swe_agent", 'echo "$PAGER:$MANPAGER:$PIP_PROGRESS_BAR"')
         assert json.loads(reply.content)["output"].strip() == "cat:cat:off"
+        reply = await run("bash", 'printf %s "$MODE"', env={"MODE": "test"})
+        assert reply.content == "test"
 
 
 async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspace):
@@ -86,14 +90,16 @@ async def test_shell_returns_while_a_background_writer_keeps_its_pipes():
         command = """
         echo foreground
         (while [ ! -e go ]; do sleep .02; done
-         head -c 300000 /dev/zero && touch done) &
+         head -c 300000 /dev/zero && touch done) 2>/dev/null &
+        exit 7
         """
         try:
             async with asyncio.timeout(3):
-                result = await run_shell(rt, command, {})
+                result = await run_shell(rt, command, {"SHELLOPTS": "errexit"})
         finally:
             (root / "go").touch()
         assert result.stdout == "foreground\n"
+        assert result.exit_code == 7
         assert "still running" in result.stderr
         async with asyncio.timeout(3):
             while not (root / "done").exists():

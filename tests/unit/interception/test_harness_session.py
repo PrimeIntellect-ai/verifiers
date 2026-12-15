@@ -1141,6 +1141,30 @@ async def test_background_status_batches_and_ignores_blocking_pipes(
             await tools._wait_jobs([job], timeout=None)
 
 
+async def test_immediate_stop_waits_for_background_pid(
+    local_runtime, tmp_path, monkeypatch
+):
+    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools, _Shell
+
+    start = local_runtime.backend.run_background
+
+    async def delayed(runtime, argv, env, log):
+        await start(
+            runtime, ["sh", "-c", 'sleep .25; exec "$@"', "sh", *argv], env, log
+        )
+
+    monkeypatch.setattr(local_runtime.backend, "run_background", delayed)
+    tools = WorkspaceShellTools(
+        local_runtime.with_env({"TMPDIR": str(tmp_path)}), "openclaw"
+    )
+    _, job = await tools._background(_Shell(command="exec sleep 5"), timeout=0)
+    await tools._kill_job(job)
+    await tools._poll_jobs([job])
+    assert job.status is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(Path(job.pid_file).read_text()), 0)
+
+
 async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
     local_runtime, tmp_path
 ):
@@ -1151,17 +1175,21 @@ async def test_background_poll_reads_only_new_bytes_and_task_output_is_text(
     from verifiers.v1.harnesses.utils.remote_shell import (
         _JOB_MAX_BYTES,
         WorkspaceShellTools,
+        _Shell,
     )
     from verifiers.v1.types import ToolCall
 
     tools = WorkspaceShellTools(
         local_runtime.with_env({"TMPDIR": str(tmp_path)}), "hermes_agent"
     )
-    task_id, job = await tools._background("printf 'initial'", timeout=0)
+    task_id, job = await tools._background(
+        _Shell(command='printf %s "$MODE"', env={"MODE": "initial"}), timeout=0
+    )
     try:
         await tools._wait_jobs([job], timeout=5)
         assert job.status == 0
         log = Path(job.log)
+        assert log.read_text() == "initial"
         log.write_bytes(b"x" * _JOB_MAX_BYTES + b"done")
         poll = ToolCall(
             id="1",

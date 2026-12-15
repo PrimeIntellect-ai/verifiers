@@ -229,12 +229,13 @@ def _handle(req):
     if op == "chmod":
         os.chmod(_guard_resolved(full, must_exist=True), int(req["mode"]) & 0o7777)
         return {}
-    if op == "chown":
-        os.lchown(_guard_parent(full), int(req["uid"]), int(req["gid"]))
-        return {}
-    if op == "utimens":
-        times = req["times"]
-        os.utime(_guard_parent(full), tuple(times) if times else None, follow_symlinks=False)
+    if op in ("chown", "utimens"):
+        path = ROOT if full == ROOT else _guard_parent(full)
+        if op == "chown":
+            os.lchown(path, int(req["uid"]), int(req["gid"]))
+        else:
+            times = req["times"]
+            os.utime(path, tuple(times) if times else None, follow_symlinks=False)
         return {}
     if op == "mkdir":
         os.mkdir(_guard_parent(full), int(req["mode"]) & 0o7777)

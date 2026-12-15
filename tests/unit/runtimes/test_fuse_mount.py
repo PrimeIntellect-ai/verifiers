@@ -450,6 +450,16 @@ async def test_daemon_unlinks_boot_config_before_loading_hooks(tmp_path, monkeyp
         await hs_mod._run_daemon(tmp_path)
 
 
+async def test_root_metadata_does_not_require_access_to_its_parent(mounted_workspace):
+    root, _, ops = mounted_workspace
+    await asyncio.to_thread(ops.chown, "/", os.getuid(), os.getgid())
+    await asyncio.to_thread(ops.utimens, "/", (111, 222))
+    assert root.stat().st_mtime == 222
+    with pytest.raises(FuseOSError) as exc:
+        await asyncio.to_thread(ops.rmdir, "/")
+    assert exc.value.errno == errno.EACCES
+
+
 async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
     mounted_workspace,
 ) -> None:
