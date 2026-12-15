@@ -5,7 +5,7 @@ import base64
 import json
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import (
@@ -244,6 +244,12 @@ class Harness(ABC, Generic[ConfigT]):
         content changes, so a replayed turn matches the turn it came from in the trace
         graph instead of forking it."""
         return message
+
+    def replay_view_for(
+        self, workdir: str | None
+    ) -> Callable[[Message, DialectName | None], Message]:
+        """Bind any directory-specific replay rules to this trace."""
+        return self.replay_view
 
     def resolve_prompt(
         self, task: TaskData

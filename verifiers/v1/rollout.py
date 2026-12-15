@@ -299,7 +299,6 @@ class Rollout:
                 on_trace(self.trace)
         # Earlier attempts still own their snapshots and may clean them up on cancellation.
         self._inherited_checkpoints = len(self.trace.checkpoints)
-        self.trace._replay_view = harness.replay_view
         self._session = RolloutSession(
             route=route,
             trace=self.trace,
@@ -956,6 +955,9 @@ class Rollout:
         assert self.deployment is not None
         assert self._harness_runtime is not None
         self._session.workspace_root = self.deployment.workspace_root
+        self.trace._replay_view = self.harness.replay_view_for(
+            self._session.workspace_root
+        )
         bridge = ExecutionConnection(workspace)
         self._stack.push_async_callback(bridge.aclose)
         if live is None:

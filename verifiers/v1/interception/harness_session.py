@@ -736,7 +736,6 @@ async def _build_daemon_session(
         state=state_cls(type(task)).model_validate(boot.get("state", {})),
         agent=AgentInfo(config=AgentConfig(model=boot["model"])),
     )
-    trace._replay_view = harness.replay_view
     fs_python = ws_info["fs_python"]
     session = RolloutSession(
         route=model_route,
@@ -747,6 +746,7 @@ async def _build_daemon_session(
         execution_bridge=bridge,
         workspace_root=ws_info["workdir"] if fs_python else None,
     )
+    trace._replay_view = harness.replay_view_for(session.workspace_root)
     session.bind_hooks(task, harness)
     mount = None
     if session.workspace_root:

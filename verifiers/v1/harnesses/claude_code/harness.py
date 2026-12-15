@@ -1,6 +1,8 @@
 """Run Claude Code through the Claude Agent SDK ACP adapter."""
 
 import json
+import shlex
+from functools import partial
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
@@ -8,7 +10,7 @@ from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersi
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
-from verifiers.v1.types import Message
+from verifiers.v1.types import AssistantMessage, Message
 
 CLAUDE_ACP_DIR = "/var/tmp/vf-claude-agent-acp-{version}-{acp_version}"
 PACKAGES_DIR = f"{CLAUDE_ACP_DIR}/packages"
@@ -26,9 +28,40 @@ class ClaudeCodeHarnessConfig(HarnessConfig):
 class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
     HARNESS_TARGET = "claude-code"
 
-    # Claude Code 2.1.327 filters each whitespace-only text block on replay.
-    def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
-        return drop_blank_text_blocks(message)
+    def replay_view_for(self, workdir: str | None):
+        cd = f"cd {workdir} && " if workdir and shlex.quote(workdir) == workdir else ""
+        return partial(self.replay_view, cd=cd)
+
+    def replay_view(
+        self, message: Message, dialect: DialectName | None, *, cd: str = ""
+    ) -> Message:
+        message = drop_blank_text_blocks(message)
+        if not isinstance(message, AssistantMessage) or not message.tool_calls:
+            return message
+        # Claude Code strips a redundant cd and fills in Edit's default.
+        # Match the sampled turn to recover its pinned workspace results.
+        calls = message.tool_calls.copy()
+        for i, call in enumerate(calls):
+            if call.type != "function" or call.name not in ("Bash", "Edit"):
+                continue
+            try:
+                args = json.loads(call.arguments)
+            except ValueError:
+                continue
+            match call.name, args:
+                case "Bash", {"command": str(cmd)} if cd and cmd.startswith(cd):
+                    start = len(cd)
+                    while cmd.startswith(cd, start):
+                        start += len(cd)
+                    args["command"] = cmd[start:]
+                case "Edit", {"replace_all": False}:
+                    del args["replace_all"]
+                case _:
+                    continue
+            calls[i] = call.model_copy(update={"arguments": json.dumps(args)})
+        if calls == message.tool_calls:
+            return message
+        return message.model_copy(update={"tool_calls": calls})
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
