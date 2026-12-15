@@ -151,6 +151,15 @@ class WireAgentConfig(AgentConfig):
     @classmethod
     def _resolve_harness(cls, data):
         """Override: a record read resolves no plugins."""
+        # Records written before the harness split carry `deployment.mode`,
+        # whose only value was "colocated".
+        if isinstance(data, dict) and isinstance(data.get("deployment"), dict):
+            deployment = data["deployment"]
+            if deployment.get("mode") == "colocated":
+                data = {
+                    **data,
+                    "deployment": {k: v for k, v in deployment.items() if k != "mode"},
+                }
         return data
 
 

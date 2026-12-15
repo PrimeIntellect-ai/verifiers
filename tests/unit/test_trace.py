@@ -449,3 +449,16 @@ def test_run_sampling_stays_with_run_client(pinned):
     if not pinned:
         expected |= {"temperature": 0.8, "top_k": 20}
     assert resolved.model_dump(exclude_none=True) == expected
+
+
+def test_wire_agent_config_reads_pre_split_deployment_mode():
+    from pydantic import ValidationError
+
+    from verifiers.v1.configs.agent import AgentConfig, WireAgentConfig
+
+    record = {"deployment": {"mode": "colocated", "trust_compose": True}}
+    assert WireAgentConfig.model_validate(record).deployment.trust_compose
+    with pytest.raises(ValidationError, match="mode"):
+        AgentConfig.model_validate(record)
+    with pytest.raises(ValidationError, match="mode"):
+        WireAgentConfig.model_validate({"deployment": {"mode": "split"}})
