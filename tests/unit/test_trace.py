@@ -174,6 +174,31 @@ def test_record_reward_rejects_nonfinite_product_before_replacing_score(score, w
     assert trace.reward == 0.125
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_record_reward_rejects_overflowing_sum_without_mutating_components(replace):
+    trace = _streamed_trace()
+    trace.record_reward("first", 1e308)
+    if replace:
+        trace.record_reward("second", -1e308)
+    before = trace.rewards.copy()
+
+    with pytest.raises(ValueError, match="total reward must be finite"):
+        trace.record_reward("second", 1e308)
+
+    assert trace.rewards == before
+    assert trace.reward == (0.0 if replace else 1e308)
+
+
+def test_replacing_reward_preserves_sum_order_and_skips_unset_components():
+    trace = _streamed_trace()
+    trace.record_reward("first", 1e308)
+    trace.rewards["absent"] = None
+    trace.record_reward("second", -1e308)
+    trace.record_reward("third", 1e308)
+    trace.record_reward("second", -1e308)
+    assert trace.reward == 1e308
+
+
 def test_record_run_stamps_the_episode_and_every_trace():
     work = vf.TrainWorkInfo(step=3, policy=vf.PolicySpan(start=0, end=1))
     episode = vf.Episode(

@@ -367,6 +367,10 @@ class Reward(BaseModel):
         return self.score * self.weight
 
 
+def _reward_total(rewards: Mapping[str, Reward | None]) -> float:
+    return sum(r.value for r in rewards.values() if r is not None)
+
+
 class PolicyEvent(BaseModel):
     """A framework policy decision applied to a model call before inference."""
 
@@ -803,7 +807,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     @computed_field
     @property
     def reward(self) -> float:
-        return sum(r.value for r in self.rewards.values() if r is not None)
+        return _reward_total(self.rewards)
 
     @computed_field
     @property
@@ -1078,6 +1082,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
             raise ValueError(
                 f"weighted reward {name!r} must be finite, got {reward.value}"
             )
+        # Replacing a component must keep its position in the floating-point sum.
+        total = _reward_total(self.rewards | {name: reward})
+        if not math.isfinite(total):
+            raise ValueError(f"total reward must be finite, got {total}")
         self.rewards[name] = reward
 
     def record_judge_call(
