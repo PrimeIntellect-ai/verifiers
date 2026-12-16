@@ -413,35 +413,63 @@ def _accumulate_reasoning_details(
             details.append(dict(detail))
 
 
-def _accumulate_extra_field(
-    extra_fields: dict[str, Any],
-    extra_str_parts: dict[str, list[str]],
-    key: str,
-    value: Any,
-) -> None:
-    if value is None:
-        return
-    if key in extra_str_parts:
-        if isinstance(value, str):
-            extra_str_parts[key].append(value)
+class _ExtraAccumulator:
+    """O(N) recursive accumulator for arbitrary extra delta fields (strings, lists, dicts)."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+        self.str_parts: dict[str, list[str]] = {}
+        self.nested: dict[str, _ExtraAccumulator] = {}
+
+    def feed(self, key: str, value: Any) -> None:
+        if value is None:
+            return
+        if key in self.str_parts:
+            if isinstance(value, str):
+                self.str_parts[key].append(value)
+                return
+            self.str_parts.pop(key)
+        if key in self.nested:
+            if isinstance(value, dict):
+                self.nested[key].feed_dict(value)
+                return
+            self.nested.pop(key)
+        if key not in self.values:
+            if isinstance(value, str):
+                self.str_parts[key] = [value]
+                return
+            if isinstance(value, dict):
+                child = _ExtraAccumulator()
+                child.feed_dict(value)
+                self.nested[key] = child
+                return
+            self.values[key] = list(value) if isinstance(value, list) else value
+            return
+        existing = self.values[key]
+        if isinstance(existing, list) and isinstance(value, list):
+            existing.extend(value)
+        elif isinstance(value, str):
+            self.values.pop(key)
+            self.str_parts[key] = [value]
+        elif isinstance(value, dict):
+            self.values.pop(key)
+            child = _ExtraAccumulator()
+            child.feed_dict(value)
+            self.nested[key] = child
         else:
-            extra_str_parts.pop(key)
-            extra_fields[key] = value
-        return
-    if isinstance(value, str) and key not in extra_fields:
-        extra_str_parts[key] = [value]
-        return
-    existing = extra_fields.get(key)
-    if existing is None:
-        extra_fields[key] = list(value) if isinstance(value, list) else value
-    elif isinstance(existing, list) and isinstance(value, list):
-        existing.extend(value)
-    elif isinstance(existing, dict) and isinstance(value, dict):
-        merged = dict(existing)
-        merged.update(value)
-        extra_fields[key] = merged
-    else:
-        extra_fields[key] = value
+            self.values[key] = value
+
+    def feed_dict(self, mapping: dict[str, Any]) -> None:
+        for key, value in mapping.items():
+            self.feed(key, value)
+
+    def build(self) -> dict[str, Any]:
+        result: dict[str, Any] = dict(self.values)
+        for key, parts in self.str_parts.items():
+            result[key] = "".join(parts)
+        for key, child in self.nested.items():
+            result[key] = child.build()
+        return result
 
 
 class _ToolCallAccumulator:
@@ -450,14 +478,11 @@ class _ToolCallAccumulator:
         self.type: str | None = None
         self.name_parts: list[str] = []
         self.arguments_parts: list[str] = []
-        self.function_extra_fields: dict[str, Any] = {}
-        self.function_extra_str_parts: dict[str, list[str]] = {}
+        self.function_extras = _ExtraAccumulator()
         self.custom_name_parts: list[str] = []
         self.custom_input_parts: list[str] = []
-        self.custom_extra_fields: dict[str, Any] = {}
-        self.custom_extra_str_parts: dict[str, list[str]] = {}
-        self.extra_fields: dict[str, Any] = {}
-        self.extra_str_parts: dict[str, list[str]] = {}
+        self.custom_extras = _ExtraAccumulator()
+        self.extras = _ExtraAccumulator()
 
     def feed(self, delta) -> None:
         if delta.id is not None:
@@ -469,13 +494,8 @@ class _ToolCallAccumulator:
                 self.name_parts.append(delta.function.name)
             if delta.function.arguments is not None:
                 self.arguments_parts.append(delta.function.arguments)
-            for key, value in (delta.function.model_extra or {}).items():
-                _accumulate_extra_field(
-                    self.function_extra_fields,
-                    self.function_extra_str_parts,
-                    key,
-                    value,
-                )
+            if delta.function.model_extra:
+                self.function_extras.feed_dict(delta.function.model_extra)
         extras = delta.model_extra or {}
         if extras:
             custom = extras.get("custom")
@@ -487,59 +507,33 @@ class _ToolCallAccumulator:
                 if custom.get("input") is not None:
                     self.custom_input_parts.append(custom["input"])
                 for key, value in custom.items():
-                    if key in ("name", "input"):
-                        continue
-                    _accumulate_extra_field(
-                        self.custom_extra_fields,
-                        self.custom_extra_str_parts,
-                        key,
-                        value,
-                    )
+                    if key not in ("name", "input"):
+                        self.custom_extras.feed(key, value)
             for key, value in extras.items():
-                if key == "custom":
-                    continue
-                _accumulate_extra_field(
-                    self.extra_fields, self.extra_str_parts, key, value
-                )
+                if key != "custom":
+                    self.extras.feed(key, value)
 
     def build(self):
-        extras: dict[str, Any] = {
-            **self.extra_fields,
-            **{key: "".join(parts) for key, parts in self.extra_str_parts.items()},
-        }
+        extras = self.extras.build()
         call_id = "".join(self.id_parts)
         if self.type == "custom":
-            custom_extras: dict[str, Any] = {
-                **self.custom_extra_fields,
-                **{
-                    key: "".join(parts)
-                    for key, parts in self.custom_extra_str_parts.items()
-                },
-            }
             return ChatCompletionMessageCustomToolCall.model_construct(
                 id=call_id,
                 type="custom",
                 custom=Custom.model_construct(
                     name="".join(self.custom_name_parts),
                     input="".join(self.custom_input_parts),
-                    **custom_extras,
+                    **self.custom_extras.build(),
                 ),
                 **extras,
             )
-        function_extras: dict[str, Any] = {
-            **self.function_extra_fields,
-            **{
-                key: "".join(parts)
-                for key, parts in self.function_extra_str_parts.items()
-            },
-        }
         return ChatCompletionMessageToolCall.model_construct(
             id=call_id,
             type=self.type or "function",
             function=Function.model_construct(
                 name="".join(self.name_parts),
                 arguments="".join(self.arguments_parts),
-                **function_extras,
+                **self.function_extras.build(),
             ),
             **extras,
         )
@@ -558,8 +552,7 @@ class _ChoiceAccumulator:
         self.reasoning_content_parts: list[str] = []
         self.reasoning_details: list[dict] = []
         self.reasoning_detail_parts: dict[int, tuple[str, list[str]]] = {}
-        self.extra_fields: dict[str, Any] = {}
-        self.extra_str_parts: dict[str, list[str]] = {}
+        self.extras = _ExtraAccumulator()
         self.finish_reason: str | None = None
         self.logprobs_seen = False
         self.logprobs_content: list | None = None
@@ -612,9 +605,7 @@ class _ChoiceAccumulator:
                             value,
                         )
                 else:
-                    _accumulate_extra_field(
-                        self.extra_fields, self.extra_str_parts, key, value
-                    )
+                    self.extras.feed(key, value)
 
         if choice.finish_reason:
             self.finish_reason = choice.finish_reason
@@ -631,10 +622,7 @@ class _ChoiceAccumulator:
                 self.logprobs_refusal.extend(choice.logprobs.refusal)
 
     def build(self) -> Choice:
-        message_kwargs: dict[str, Any] = {
-            **self.extra_fields,
-            **{key: "".join(parts) for key, parts in self.extra_str_parts.items()},
-        }
+        message_kwargs = self.extras.build()
         if self.reasoning_parts:
             message_kwargs["reasoning"] = "".join(self.reasoning_parts)
         if self.reasoning_content_parts:

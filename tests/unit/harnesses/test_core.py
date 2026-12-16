@@ -165,6 +165,12 @@ async def test_chat_accumulates_content_refusal_tool_calls_usage_and_logprobs():
                         "role": "assistant",
                         "content": "Checking ",
                         "refusal": "warn: ",
+                        "audio": {
+                            "id": "aud_1",
+                            "data": "abc",
+                            "transcript": "Hello ",
+                            "expires_at": 999,
+                        },
                         "tool_calls": [
                             {
                                 "index": 1,
@@ -217,6 +223,7 @@ async def test_chat_accumulates_content_refusal_tool_calls_usage_and_logprobs():
                     "delta": {
                         "content": "files.",
                         "refusal": "none",
+                        "audio": {"data": "def", "transcript": "world"},
                         "tool_calls": [
                             {
                                 "index": 0,
@@ -286,6 +293,11 @@ async def test_chat_accumulates_content_refusal_tool_calls_usage_and_logprobs():
     ]
     dumped_calls = choice.message.model_dump(exclude_none=True)["tool_calls"]
     assert dumped_calls[0]["function"]["namespace"] == "shell"
+    assert choice.message.audio is not None
+    assert choice.message.audio.id == "aud_1"
+    assert choice.message.audio.data == "abcdef"
+    assert choice.message.audio.transcript == "Hello world"
+    assert choice.message.audio.expires_at == 999
     assert choice.logprobs is not None
     assert [tok.token for tok in choice.logprobs.content or []] == [
         "Checking ",
