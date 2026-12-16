@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 from abc import ABC, abstractmethod
@@ -363,6 +364,30 @@ class Harness(ABC, Generic[ConfigT]):
             raise InterceptionError(
                 f"harness {self.config.id!r} model connection to interception failed: {detail}"
             )
+        if result.exit_code == 137:
+            from verifiers.v1.runtimes.oom import AGENT_CGROUP
+            from verifiers.v1.runtimes.runtime import run_control
+
+            events = None
+            with contextlib.suppress(Exception):
+                events = await run_control(
+                    runtime, ["cat", f"{AGENT_CGROUP}/memory.events"]
+                )
+            if (
+                events is not None
+                and events.exit_code == 0
+                and any(
+                    (parts := line.split())[:1] == ["oom_kill"]
+                    and len(parts) == 2
+                    and parts[1].isdecimal()
+                    and int(parts[1]) > 0
+                    for line in events.stdout.splitlines()
+                )
+            ):
+                raise HarnessError(
+                    f"harness {self.config.id!r} was OOM-killed by harness memory limit "
+                    f"(exit {result.exit_code}): {detail}"
+                )
         raise HarnessError(
             f"harness {self.config.id!r} exited {result.exit_code}: {detail}"
         )

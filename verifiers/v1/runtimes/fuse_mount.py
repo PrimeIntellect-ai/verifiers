@@ -1057,6 +1057,10 @@ def _main() -> None:
     codecs.register(lambda name: paths if name == paths.name else None)
 
     mountpoint, path = sys.argv[1:]
+    with contextlib.suppress(OSError):
+        # Must stay self-contained: `_main()` runs via `python3 -I <file>`,
+        # without `verifiers` on `sys.path`.
+        Path("/proc/self/oom_score_adj").write_text("-500\n")
     with contextlib.suppress(OSError, ValueError):
         import resource
 

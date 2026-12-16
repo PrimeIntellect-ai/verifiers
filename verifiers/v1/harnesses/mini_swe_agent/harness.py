@@ -11,6 +11,7 @@ from verifiers.v1.harnesses.utils.launch import (
 from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.oom import confined_agent_command
 from verifiers.v1.trace import Trace
 
 REPEATED_FORMAT_ERROR_EXIT_CODE = 98
@@ -75,4 +76,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
         }
-        return await env.harness.run(program, process_env, program=env.program)
+        return await env.harness.run(
+            confined_agent_command(program), process_env, program=env.program
+        )

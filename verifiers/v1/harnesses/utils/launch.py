@@ -29,6 +29,7 @@ from verifiers.v1.harnesses.utils.remote_shell import (
 )
 from verifiers.v1.runtimes import ProgramResult, process_worker, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.oom import confined_agent_command
 from verifiers.v1.runtimes.runtime import python_program, stage_program
 from verifiers.v1.types import Messages
 
@@ -270,4 +271,6 @@ async def run_python_program(
 ) -> ProgramResult:
     """Pass a program its private JSON request file as the only argument."""
     command = await stage_program(env.harness, program, request)
-    return await env.harness.run(command, process_env, program=env.program)
+    return await env.harness.run(
+        confined_agent_command(command), process_env, program=env.program
+    )

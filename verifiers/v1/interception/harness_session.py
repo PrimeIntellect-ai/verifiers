@@ -37,6 +37,11 @@ from verifiers.v1.interception.server import (
     register_session_routes,
 )
 from verifiers.v1.judge import JudgeRequest, JudgeResult, _judge_gateway_proxy
+from verifiers.v1.runtimes.oom import (
+    DAEMON_OOM_SCORE_ADJ,
+    set_oom_score_adj,
+    setup_agent_cgroup,
+)
 from verifiers.v1.session import MESSAGES_ADAPTER, RolloutSession
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Response
@@ -762,6 +767,11 @@ async def _build_daemon_session(
 
 async def _run_daemon(root: Path) -> None:
     import signal
+
+    # Protect the session daemon (and its FUSE child) from the kernel OOM
+    # killer and pre-create the memory-capped agent cgroup while privileged.
+    set_oom_score_adj(DAEMON_OOM_SCORE_ADJ)
+    setup_agent_cgroup()
 
     cfg_file = root / "boot.json"
     boot = json.loads(cfg_file.read_text())

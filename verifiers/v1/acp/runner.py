@@ -31,6 +31,14 @@ from acp.schema import (
 from aiohttp import web
 
 from verifiers.v1.acp.protocol import ACPTurn
+from verifiers.v1.runtimes.oom import (
+    DAEMON_OOM_SCORE_ADJ,
+    cgroup_oom_killed,
+    confined_agent_command,
+    read_cgroup_oom_kills,
+    set_oom_score_adj,
+    setup_agent_cgroup,
+)
 from verifiers.v1.runtimes.session_client import SessionClient
 
 
@@ -47,6 +55,7 @@ class ACPSession(Client):
         self.message_id: str | None = None
         self.tool_inputs: dict[tuple[str, str], Any] = {}
         self.turn = ACPTurn(reply="")
+        self._oom_kills_before: int | None = None
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         tool_call_id = getattr(update, "tool_call_id", None)
@@ -137,12 +146,15 @@ class ACPSession(Client):
         cwd = config.get("cwd") or os.getcwd()
         if gate := config.get("tool_interception"):
             self.gate = await self.stack.enter_async_context(SessionClient(**gate))
+        setup_agent_cgroup()
+        self._oom_kills_before = read_cgroup_oom_kills()
+        wrapped = confined_agent_command(command)
         try:
             agent_process = await self.stack.enter_async_context(
                 spawn_agent_process(
                     self,
-                    command[0],
-                    *command[1:],
+                    wrapped[0],
+                    *wrapped[1:],
                     cwd=cwd,
                     env=os.environ.copy(),
                     transport_kwargs={"stderr": None},
@@ -244,6 +256,9 @@ class ACPSession(Client):
             params["messageId"] = message_id
         return await self.connection.ext_method("session/steering", params)
 
+    def _oom_killed(self) -> bool:
+        return cgroup_oom_killed(self._oom_kills_before)
+
     async def close(self) -> dict[str, Any]:
         session_id, self.session_id = self.session_id, None
         try:
@@ -313,6 +328,9 @@ def _safe_volume_paths(paths: dict[str, str]) -> bool:
 
 def serve(socket: str, config: dict) -> None:
     """One detached session per harness, including during memory snapshots."""
+    # Keep the ACP runner outside the agent cgroup and protected from VM OOM so
+    # an OOM-killed agent still returns a structured error to the host.
+    set_oom_score_adj(DAEMON_OOM_SCORE_ADJ)
     session = ACPSession()
 
     async def handle(request: web.Request) -> web.Response:
@@ -333,14 +351,19 @@ def serve(socket: str, config: dict) -> None:
             return web.json_response({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001 - serialize protocol failures
             traceback.print_exc()
+            error_text = f"{type(error).__name__}: {error}"
             response = {
                 "ok": False,
-                "error": f"{type(error).__name__}: {error}",
+                "error": error_text,
                 "error_type": type(error).__name__,
             }
             if isinstance(error, RequestError) and isinstance(error.data, dict):
                 response["error"] = error.data.get("details") or str(error)
                 response["error_data"] = error.data
+            if session._oom_killed():
+                response["error"] = (
+                    f"ACP agent OOM-killed by harness memory limit ({response['error']})"
+                )
             if operation == "prompt":
                 response["result"] = session.turn.model_dump(mode="json")
             return web.json_response(response)

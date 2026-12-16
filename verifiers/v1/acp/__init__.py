@@ -17,7 +17,7 @@ from verifiers.v1.acp.protocol import ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv, Harness, HarnessSession
-from verifiers.v1.runtimes import ProgramResult, session_client
+from verifiers.v1.runtimes import ProgramResult, oom, session_client
 from verifiers.v1.runtimes.runtime import (
     post_control,
     python_program,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from verifiers.v1.mcp.auth import MCPEndpoint
 
 ACP_PROGRAM = python_program(
-    Path(__file__).with_name("runner.py"), session_client, protocol
+    Path(__file__).with_name("runner.py"), session_client, protocol, oom
 )
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
