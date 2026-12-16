@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ctypes
 import errno
 import itertools
 import json
@@ -98,7 +99,7 @@ def _to_fuse_stat(values: list[int]) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 _FS_WORKER_SCRIPT = r"""
-import base64, errno, itertools, json, os, posixpath, stat, sys, time
+import base64, errno, itertools, json, os, posixpath, socket, stat, struct, sys, time
 
 ROOT = os.path.realpath(sys.argv[1])
 handles = {}
@@ -165,11 +166,20 @@ def _handle(req):
         return None
     if time.time() >= req["expires"]:
         raise OSError(errno.ETIMEDOUT, "expired workspace-fs request")
-    if op in ("read", "write", "fstat", "ftruncate", "fsync"):
+    if op in ("read", "write", "fstat", "ftruncate", "fsync", "handoff"):
         fh = req["fh"]
         if fh not in handles:
             raise OSError(errno.EBADF, "unknown workspace file handle")
         fd = handles[fh]
+        if op == "handoff":
+            # Both workers run in the workspace VM. Never block filesystem
+            # traffic on a launch that has disappeared or stopped reading.
+            token = bytes.fromhex(req["token"])
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.setblocking(False)
+                sock.sendmsg([token[16:]], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                             struct.pack("i", fd))], 0, b"\0vf-" + token[:16].hex().encode())
+            return {}
         if op == "read":
             data = os.pread(fd, int(req["size"]), int(req["offset"]))
             return {"data": base64.b64encode(data).decode("ascii")}
@@ -783,6 +793,14 @@ def _make_fuse_ops(
         def write(self, path: str, data: bytes, offset: int, fi: Any) -> int:
             res = self._rpc("write", fh=fi.fh, offset=offset, data=_b64e(data))
             return res["written"]
+
+        def ioctl(self, path, cmd, arg, fi, flags, data):
+            # _IOW('V', 1, char[36]): the kernel pins the original open file
+            # for this call. The proxy supplies a rendezvous, never a handle ID.
+            if cmd != 0x40245601 or not data or flags:
+                raise FuseOSError(errno.ENOTTY)
+            self._rpc("handoff", fh=fi.fh, token=ctypes.string_at(data, 36).hex())
+            return 0
 
         def release(self, path: str, fi: Any) -> int:
             self._rpc("release", fh=fi.fh)

@@ -89,31 +89,52 @@ def bootstrap_files(platform: WorkerPlatform) -> dict[str, bytes]:
     return {
         "bin/python": (root / "bin/python3.14").read_bytes(),
         "lib/python314.zip": data.getvalue(),
+        # CPython probes this directory even on fully static builds. Without
+        # it a startup warning leaks into every proxied command's stderr.
+        "lib/python3.14/lib-dynload/.keep": b"",
         # Standalone builds can ship these as extensions instead of built-ins.
         # zipimport needs zlib before it can read even the first Python module.
         **{
             str(path.relative_to(root)): path.read_bytes()
             for path in (lib / "lib-dynload").glob("*.so")
-            if path.name.split(".")[0] in {"zlib", "_struct", "binascii", "_json"}
+            if path.name.split(".")[0]
+            in {
+                "zlib",
+                "_struct",
+                "_socket",
+                "array",
+                "binascii",
+                "_json",
+                "fcntl",
+                "termios",
+                "select",
+                "_posixsubprocess",
+                "math",
+                "_locale",
+            }
         },
     }
 
 
-async def workspace_python(runtime: Runtime) -> str:
-    """Find an isolated interpreter for the filesystem worker or supply one offline."""
+async def workspace_python(runtime: Runtime, *, process: bool = False) -> str:
+    """Find an isolated interpreter for the workspace worker or supply one offline."""
     root = "/var/tmp/agent-tools/vf-fs-python"
+    check = "import base64,json,socket,struct,sys; "
+    if process:
+        check += "import fcntl,termios,select,shutil,subprocess; from os import memfd_create; from socket import recv_fds; "
     probe = await runtime.run(
         [
             "sh",
             "-ec",
             """
             for py in python3 /usr/bin/python3 /usr/local/bin/python3 "$1/bin/python"; do
-                if "$py" -I -S -c 'import base64,json,sys; print(sys.executable)' 2>/dev/null; then exit; fi
+                if "$py" -I -S -c "$2" 2>/dev/null; then exit; fi
             done
             """
             + PLATFORM_PROBE,
             "vf-fs",
             root,
+            check + "print(sys.executable)",
         ],
         {},
     )

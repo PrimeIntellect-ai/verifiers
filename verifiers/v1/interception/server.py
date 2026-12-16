@@ -500,7 +500,9 @@ def register_session_routes(
             return web.json_response({"error": "rollout concluded"}, status=409)
         session.adopt(asyncio.current_task())
         if handler is None:
-            return await _stream_execution_response(request, session)
+            return await _stream_execution_response(
+                request, session, on_result=on_result
+            )
         try:
             body = from_json(await request.read())
         except (ConnectionError, ValueError):
@@ -513,7 +515,7 @@ def register_session_routes(
 
     posts: dict[str, SessionHandler] = {
         "/tool": partial(_handle_tool_request, on_result=on_result),
-        "/execution": _handle_execution_request,
+        "/execution": partial(_handle_execution_request, on_result=on_result),
     }
     if gateway:
         from verifiers.v1.interception.gateway import gateway_routes
@@ -577,7 +579,11 @@ async def _handle_tool_request(
 
 
 async def _handle_execution_request(
-    _request: web.Request, session: RolloutSession, body: dict
+    _request: web.Request,
+    session: RolloutSession,
+    body: dict,
+    *,
+    on_result: Callable[[], None] | None = None,
 ) -> web.Response:
     """Shared `/execution` RPC handler for host and harness-side session servers."""
     if session.execution_bridge is None:
@@ -585,6 +591,8 @@ async def _handle_execution_request(
     await session.flowing.wait()
     try:
         result = await session.execution_bridge.handle(body)
+        if on_result is not None and body.get("operation") == "release":
+            on_result()
         await session.flowing.wait()
         return web.json_response(result)
     except RolloutError as error:
@@ -593,7 +601,10 @@ async def _handle_execution_request(
 
 
 async def _stream_execution_response(
-    request: web.Request, session: RolloutSession
+    request: web.Request,
+    session: RolloutSession,
+    *,
+    on_result: Callable[[], None] | None = None,
 ) -> web.StreamResponse:
     """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
 
@@ -613,9 +624,32 @@ async def _stream_execution_response(
         return web.json_response({"error": "invalid stream parameters"}, status=400)
 
     response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
-    chunks = session.execution_bridge.iter_stream(
-        process_id, stream_name, after_seq=after_seq
-    )
+    bridge = session.execution_bridge
+    chunks = bridge.iter_stream(process_id, stream_name, after_seq=after_seq)
+    worker = bridge.workers.get(process_id)
+    owner = object()
+    if worker and worker.name == "process" and stream_name == "stderr":
+        worker.proxy_owner = owner
+
+    async def release_disconnected() -> None:
+        # SIGKILL bypasses the proxy's finally block. A reconnect takes over
+        # ownership; a paused checkpoint must not consume the reconnect window.
+        while True:
+            await session.flowing.wait()
+            await asyncio.sleep(2)
+            if session.flowing.is_set():
+                break
+        if (
+            worker
+            and worker.proxy_owner is owner
+            and bridge.workers.get(process_id) is worker
+        ):
+            try:
+                await bridge.handle({"operation": "release", "process_id": process_id})
+                if on_result:
+                    on_result()
+            except RolloutError as error:
+                session.error = error
 
     async def forward() -> web.StreamResponse:
         await session.flowing.wait()
@@ -633,6 +667,11 @@ async def _stream_execution_response(
 
     try:
         return await _while_connected(request, forward())
+    except (ConnectionResetError, asyncio.CancelledError) as exc:
+        if worker and worker.proxy_owner is owner and not session.released:
+            session.adopt(asyncio.create_task(release_disconnected()))
+        if isinstance(exc, asyncio.CancelledError):
+            raise
     except RolloutError as error:
         logger.warning(
             "Execution stream failed process_id=%s stream=%s - %s: %s",
@@ -645,8 +684,6 @@ async def _stream_execution_response(
         with contextlib.suppress(ConnectionResetError, RuntimeError):
             await response.write(STREAM_HEADER.pack(STREAM_ERROR, len(msg)) + msg)
             await response.write_eof()
-    except ConnectionResetError:
-        pass
     return response
 
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import errno
 import json
 import os
+import socket
 import stat
 import sys
 import types
@@ -178,6 +180,45 @@ async def mounted_workspace(fs_worker):
     finally:
         client.close()
         await mount.unmount()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
+async def test_handoff_pins_open_file_until_receiver_takes_ownership(mounted_workspace):
+    root, _, ops = mounted_workspace
+    path = root / "original"
+    path.write_bytes(b"initial")
+    token = os.urandom(36)
+    fi = types.SimpleNamespace(flags=os.O_WRONLY | os.O_APPEND)
+
+    def handoff():
+        ops.open("/original", fi)
+        path.rename(root / "moved")
+        path.write_bytes(b"replacement")
+        data = ctypes.create_string_buffer(token)
+        with pytest.raises(FuseOSError) as exc:
+            ops.ioctl("/original", 0, None, fi, 0, data)
+        assert exc.value.errno == errno.ENOTTY
+        ops.ioctl("/original", 0x40245601, None, fi, 0, data)
+        ops.release("/original", fi)
+        with pytest.raises(FuseOSError) as exc:
+            ops.ioctl("/original", 0x40245601, None, fi, 0, data)
+        assert exc.value.errno == errno.EBADF
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(b"\0vf-" + token[:16].hex().encode())
+        receiver.settimeout(2)
+        await asyncio.to_thread(handoff)
+        data, (fd,), _, _ = socket.recv_fds(receiver, 20, 1)
+        try:
+            assert data == token[16:]
+            with pytest.raises(OSError) as exc:
+                os.read(fd, 1)
+            assert exc.value.errno == errno.EBADF
+            os.write(fd, b"!")
+        finally:
+            os.close(fd)
+    assert (root / "moved").read_bytes() == b"initial!"
+    assert path.read_bytes() == b"replacement"
 
 
 async def test_lost_workspace_reply_retries_reads_but_never_appends_twice(tmp_path):

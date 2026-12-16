@@ -84,7 +84,9 @@ class Bridge:
         async with self.output:
             await asyncio.to_thread(sys.stdout.buffer.write, data)
 
-    async def chunks(self, stream: str) -> AsyncIterator[bytes]:
+    async def chunks(
+        self, stream: str, connected: asyncio.Event | None = None
+    ) -> AsyncIterator[bytes]:
         """Resume after the last complete frame if a checkpoint drops the stream."""
         params = {"process_id": self.pid, "stream": stream, "after_seq": "0"}
         retries = 0
@@ -116,6 +118,8 @@ class Bridge:
                                 raise RuntimeError(data.decode(errors="replace"))
                             if seq == STREAM_READY:
                                 ready = True
+                                if connected is not None:
+                                    connected.set()
                                 continue
                             params["after_seq"] = str(seq)
                             retries = 0
@@ -298,8 +302,8 @@ class Bridge:
                         continue
                     await self.emit(packet)
 
-    async def stderr(self) -> None:
-        async for data in self.chunks("stderr"):
+    async def stderr(self, connected: asyncio.Event | None = None) -> None:
+        async for data in self.chunks("stderr", connected):
             await asyncio.to_thread(sys.stderr.buffer.write, data)
 
     async def run(self, worker: str) -> int:

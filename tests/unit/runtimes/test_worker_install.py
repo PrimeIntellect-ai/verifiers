@@ -20,7 +20,7 @@ def test_bootstrap_includes_dynamic_stdlib_modules(tmp_path, monkeypatch):
     python.touch()
     lib = tmp_path / "lib/python3.14/lib-dynload"
     lib.mkdir(parents=True)
-    needed = {"zlib", "_struct", "binascii", "_json"}
+    needed = {"zlib", "_struct", "binascii", "_json", "_socket", "array"}
     for name in needed | {"_tkinter"}:
         (lib / f"{name}.cpython-314-x86_64-linux-gnu.so").write_bytes(name.encode())
     files = worker_install.bootstrap_files.__wrapped__(

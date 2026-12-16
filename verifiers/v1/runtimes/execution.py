@@ -10,6 +10,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from verifiers.v1.errors import HarnessError, SandboxError
@@ -93,6 +94,7 @@ class _Worker:
     input_seq: int = 0
     input_digest: bytes = b""
     last_write: asyncio.Task[dict] | None = None
+    proxy_owner: object | None = None
 
 
 class ExecutionConnection:
@@ -106,6 +108,7 @@ class ExecutionConnection:
         self.runtime = runtime
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
+        self._released: set[str] = set()
         self._open_lock = asyncio.Lock()
         self._attached = asyncio.Event()
         self._attached.set()
@@ -134,6 +137,14 @@ class ExecutionConnection:
         if keep_detached:
             argv = ["sh", "-ec", _KEEP_DETACHED, "sh", *argv]
         self.commands[name] = (list(argv), dict(env))
+
+    async def register_process_worker(self) -> None:
+        """Opt a harness into native launches on its workspace runtime."""
+        from verifiers.v1.runtimes.worker_install import workspace_python
+
+        python = await workspace_python(self.runtime, process=True)
+        source = Path(__file__).with_name("process_worker.py").read_text()
+        self.register("process", [python, "-I", "-S", "-u", "-c", source], {})
 
     async def exec_worker(self, name: str) -> RuntimeProcess:
         """Start a registered process in the workspace and mark it for teardown."""
@@ -235,6 +246,8 @@ class ExecutionConnection:
             async with self._open_lock:
                 if self.closed:
                     raise HarnessError("split execution bridge is closed")
+                if process_id in self._released:
+                    raise HarnessError("split process_id was already released")
                 existing = self.workers.get(process_id)
                 if existing is None:
                     process = await self.exec_worker(name)
@@ -245,6 +258,25 @@ class ExecutionConnection:
 
         # Finish acquiring the process handle so close() can reap it on cancellation.
         return self._mutate(run_shielded(start()))
+
+    async def _release(self, process_id: str) -> dict:
+        # A native launch is short lived. Drop its replay window but remember
+        # the ID so a delayed open cannot run the command a second time.
+        async with self._open_lock:
+            if process_id in self._released:
+                return {}
+            worker = self._worker(process_id)
+            if await worker.process.poll() is None:
+                await worker.process.terminate()
+                try:
+                    async with asyncio.timeout(2):
+                        await worker.process.wait()
+                except TimeoutError:
+                    await worker.process.kill()
+                    await worker.process.wait()
+            self._released.add(process_id)
+            del self.workers[process_id]
+            return {}
 
     def _write_worker(
         self, process_id: str, data: bytes, seq: int
@@ -260,7 +292,18 @@ class ExecutionConnection:
             raise HarnessError("reused or out-of-order worker input sequence")
 
         async def write() -> dict:
-            await worker.process.write(data)
+            try:
+                await worker.process.write(data)
+            except (ConnectionError, SandboxError):
+                # A short command can finish before a pipe EOF or resize
+                # arrives. Only a clean worker exit guarantees the final
+                # frame (which carries the command's own exit status).
+                if (
+                    worker.name != "process"
+                    or seq == 1
+                    or await worker.process.poll() != 0
+                ):
+                    raise
             return {}
 
         worker.input_seq, worker.input_digest = seq, digest
@@ -286,6 +329,8 @@ class ExecutionConnection:
 
         if operation == "open":
             task = self.open_worker(process_id, body.get("worker", ""))
+        elif operation == "release":
+            task = self._mutate(self._release(process_id))
         elif operation == "write":
             seq = body.get("seq")
             if type(seq) is not int or seq < 1:
