@@ -613,6 +613,10 @@ def _make_fuse_ops(
     mount_root = posixpath.normpath(mountpoint or "/workspace")
 
     class _WorkspaceFuseOps(Operations):
+        # With hard_remove, libfuse forgets the path of an unlinked open file.
+        # Its descriptor calls then arrive without a path and use the worker fd.
+        flag_nullpath_ok = True
+
         def __init__(self) -> None:
             self._seen_invalidate_ns = 0
             self._cache_epoch = 0
@@ -1084,6 +1088,9 @@ def _main() -> None:
             nothreads=False,
             allow_other=True,
             direct_io=True,
+            # The worker keeps unlinked files open. Renaming them to
+            # .fuse_hidden* instead shows them in the workspace and blocks rmdir.
+            hard_remove=True,
             entry_timeout=0,
             attr_timeout=0,
             negative_timeout=0,

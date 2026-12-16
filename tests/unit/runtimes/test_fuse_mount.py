@@ -505,6 +505,41 @@ async def test_root_metadata_does_not_require_access_to_its_parent(mounted_works
     assert exc.value.errno == errno.EACCES
 
 
+async def test_unlinked_open_file_is_removed_and_stays_usable(
+    mounted_workspace, monkeypatch
+):
+    import resource
+
+    root, _, ops = mounted_workspace
+    mounted = {}
+
+    def fake_fuse(operations, mountpoint, **kwargs):
+        mounted.update(kwargs, nullpath=getattr(operations, "flag_nullpath_ok", 0))
+
+    monkeypatch.setattr(sys.modules["fuse"], "FUSE", fake_fuse, raising=False)
+    monkeypatch.setattr(resource, "setrlimit", lambda *_: None)
+    monkeypatch.setenv("FUSE_THREAD_STACK", "")
+    monkeypatch.setattr(sys, "argv", ["fuse_mount", str(root), str(root / "sock")])
+    fuse_mount._main()
+    # libfuse would otherwise rename the file to .fuse_hidden* in the workspace.
+    assert mounted.get("hard_remove") and mounted["nullpath"]
+
+    def exercise() -> None:
+        fi = types.SimpleNamespace(flags=os.O_RDWR)
+        ops.create("/log", 0o644, fi)
+        ops.unlink("/log")
+        assert os.listdir(root) == []
+        # libfuse passes no path for descriptor calls on an unlinked file.
+        assert ops.write(None, b"kept", 0, fi) == 4
+        ops.truncate(None, 3, fi)
+        ops.fsync(None, 0, fi)
+        assert ops.getattr(None, fi)["st_size"] == 3
+        assert ops.read(None, 8, 0, fi) == b"kep"
+        ops.release(None, fi)
+
+    await asyncio.to_thread(exercise)
+
+
 async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
     mounted_workspace,
 ) -> None:
