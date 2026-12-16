@@ -11,6 +11,7 @@ import os
 import socket
 import stat
 import sys
+import time
 import types
 from typing import Any
 from unittest.mock import MagicMock
@@ -503,6 +504,25 @@ async def test_root_metadata_does_not_require_access_to_its_parent(mounted_works
     with pytest.raises(FuseOSError) as exc:
         await asyncio.to_thread(ops.rmdir, "/")
     assert exc.value.errno == errno.EACCES
+
+
+async def test_utimens_sets_now_and_keeps_an_omitted_time(mounted_workspace):
+    root, _, ops = mounted_workspace
+    # libfuse sends these only to filesystems that opt in.
+    assert getattr(ops, "flag_utime_omit_ok", False)
+    # fusepy passes UTIME_NOW and UTIME_OMIT as tv_sec 0 plus tv_nsec / 1e9.
+    now, omit = ((1 << 30) - 1) / 1e9, ((1 << 30) - 2) / 1e9
+    path = root / "file"
+    path.touch()
+    os.utime(path, ns=(1_000_000_000_123_456_789, 1_100_000_000_123_456_789))
+    started = time.time()
+    await asyncio.to_thread(ops.utimens, "/file", (omit, now))
+    st = path.stat()
+    assert st.st_atime_ns == 1_000_000_000_123_456_789
+    assert st.st_mtime >= started - 1
+    await asyncio.to_thread(ops.utimens, "/file", (222.5, omit))
+    assert path.stat().st_atime == 222.5
+    assert path.stat().st_mtime_ns == st.st_mtime_ns
 
 
 async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(

@@ -48,6 +48,10 @@ _READ_HELD = b"paused\n"
 _READ_HOLD_SECONDS = 120
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN = 5.0
+# libfuse marks UTIME_NOW and UTIME_OMIT with tv_sec 0 and these tv_nsec
+# values. fusepy turns each timespec into tv_sec + tv_nsec / 1e9.
+_UTIME_NOW = ((1 << 30) - 1) / 1e9
+_UTIME_OMIT = ((1 << 30) - 2) / 1e9
 FUSE_START_SECONDS = 30
 
 
@@ -245,7 +249,14 @@ def _handle(req):
             os.lchown(path, int(req["uid"]), int(req["gid"]))
         else:
             times = req["times"]
-            os.utime(path, tuple(times) if times else None, follow_symlinks=False)
+            if times and None in times:
+                # os.utime has no UTIME_OMIT. Rewrite the omitted time unchanged.
+                st = os.lstat(path)
+                old = (st.st_atime_ns, st.st_mtime_ns)
+                ns = tuple(o if t is None else round(t * 1e9) for t, o in zip(times, old))
+                os.utime(path, ns=ns, follow_symlinks=False)
+            else:
+                os.utime(path, tuple(times) if times else None, follow_symlinks=False)
         return {}
     if op == "mkdir":
         os.mkdir(_guard_parent(full), int(req["mode"]) & 0o7777)
@@ -613,6 +624,9 @@ def _make_fuse_ops(
     mount_root = posixpath.normpath(mountpoint or "/workspace")
 
     class _WorkspaceFuseOps(Operations):
+        # Without this, libfuse2 drops a utimens that sets only one time.
+        flag_utime_omit_ok = True
+
         def __init__(self) -> None:
             self._seen_invalidate_ns = 0
             self._cache_epoch = 0
@@ -868,6 +882,12 @@ def _make_fuse_ops(
             return 0
 
         def utimens(self, path: str, times: Any = None) -> int:
+            if times is not None:
+                now = time.time()
+                times = [
+                    now if t == _UTIME_NOW else None if t == _UTIME_OMIT else t
+                    for t in times
+                ]
             self._rpc("utimens", path, times=times)
             return 0
 
