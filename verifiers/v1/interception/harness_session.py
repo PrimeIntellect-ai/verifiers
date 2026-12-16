@@ -501,7 +501,11 @@ class HarnessSessionServer:
         with contextlib.suppress(Exception):
             await self.gateway.post_json(
                 "/gateway/stop",
-                {**payload, "request_rewrites": self._take_request_rewrites()},
+                {
+                    **payload,
+                    "request_rewrites": self._take_request_rewrites(),
+                    "outcome_id": uuid.uuid4().hex,
+                },
             )
 
     async def handle_tool_vm(self, request: web.Request) -> web.StreamResponse:

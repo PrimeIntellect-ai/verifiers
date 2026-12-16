@@ -231,9 +231,16 @@ async def handle_gateway_stop(
     condition = body.get("condition")
     if not isinstance(condition, str) or not condition:
         return web.json_response({"error": "condition is required"}, status=400)
+    outcome_id = body.get("outcome_id")
     await session.flowing.wait()
     try:
         with session.committing():
+            # A retried delivery must not record the stop's rewrites twice.
+            if (
+                isinstance(outcome_id, str)
+                and outcome_id in session.applied_outcome_ids
+            ):
+                return web.json_response({"ok": True})
             if "prompt" in body and body["prompt"] is not None:
                 prompt_messages = MESSAGES_ADAPTER.validate_python(body["prompt"])
                 tools = _TOOLS_ADAPTER.validate_python(body.get("tools") or [])
@@ -247,6 +254,8 @@ async def handle_gateway_stop(
                     _REWRITES_ADAPTER.validate_python(req_rewrites)
                 )
             session.trace.stop(condition, info=dict(body.get("info") or {}))
+            if isinstance(outcome_id, str) and outcome_id:
+                session.applied_outcome_ids.add(outcome_id)
             session.trace.notify()
     except (ValueError, ValidationError) as err:
         return web.json_response({"error": str(err)}, status=400)

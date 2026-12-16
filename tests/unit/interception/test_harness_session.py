@@ -311,6 +311,33 @@ async def test_remote_request_hook_reaches_host_before_sampling(session_server, 
             assert trace.messages == vm.trace.messages
 
 
+async def test_retried_stop_records_rewrites_once(session_server, monkeypatch):
+    from verifiers.v1.trace import InterceptRecord
+
+    server, _ = session_server
+    vm = server.session
+    trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
+    host = RolloutSession(vm.route, trace, workspace_auth_provider=AsyncMock())
+    vm.trace.request_rewrites.append(InterceptRecord(handler="hook"))
+    send = server.gateway._post
+
+    async def lost_reply(*args):
+        await send(*args)
+        return await send(*args)
+
+    monkeypatch.setattr(server.gateway, "_post", lost_reply)
+    async with (
+        InterceptionServer() as gateway,
+        gateway.acquire(host) as slot,
+    ):
+        server.gateway.reconnect(
+            gateway_url=gateway.base_url, gateway_token=slot.model_secret
+        )
+        await server._report_stop(condition="done")
+    assert trace.stop_condition == "done"
+    assert [r.handler for r in trace.request_rewrites] == ["hook"]
+
+
 @pytest.fixture
 def attach_fs(session_server, request):
     server, _ = session_server
