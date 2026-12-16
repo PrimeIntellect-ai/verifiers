@@ -5,6 +5,7 @@ import json
 import math
 import re
 import tomllib
+from fractions import Fraction
 from functools import cached_property
 from pathlib import Path
 from typing import Annotated, cast
@@ -120,9 +121,15 @@ class Criterion(BaseModel):
 def weighted_score(scores: dict[str, float], criteria: list[Criterion]) -> float:
     """The criteria's weighted mean score, for a verdict that drops nothing (`drop_reason`).
     Zero-weight criteria never contribute."""
-    weighted = [c for c in criteria if c.weight]
-    total = sum(c.weight for c in weighted)
-    return sum(c.weight * scores[c.name] for c in weighted) / total
+    # A finite weighted mean can have overflowing or underflowing intermediate
+    # products. Accumulate the exact float ratios and round only the final score.
+    numerator = denominator = Fraction()
+    for criterion in criteria:
+        if criterion.weight:
+            weight = Fraction(criterion.weight)
+            numerator += weight * Fraction(scores[criterion.name])
+            denominator += weight
+    return float(numerator / denominator)
 
 
 CRITERIA_ADAPTER = TypeAdapter(list[Criterion])
