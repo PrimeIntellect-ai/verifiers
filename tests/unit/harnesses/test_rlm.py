@@ -57,16 +57,20 @@ def test_rlm_stop_reason_survives_completion_and_serialization(reason, condition
     assert restored.is_format_violation is (condition == "format_violation")
 
 
-def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
-    runtime = SimpleNamespace(config=runtime_config, env={})
+def _sent_contract(
+    config: RLMHarnessConfig, runtime_config, env: dict | None = None
+) -> dict:
+    runtime = SimpleNamespace(config=runtime_config, env=env or {})
     metadata = RLMHarness(config)._runtime_metadata(
         SimpleNamespace(model="m"), _trace(), runtime, "http://endpoint", "s", None
     )
     return metadata[RLM_RUNTIME_METADATA_KEY]
 
 
-def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
-    return _sent_contract(config, runtime_config)["policy"]
+def _sent_policy(
+    config: RLMHarnessConfig, runtime_config, env: dict | None = None
+) -> dict:
+    return _sent_contract(config, runtime_config, env)["policy"]
 
 
 @pytest.mark.parametrize("max_retries", [0, 30])
@@ -116,4 +120,23 @@ def test_rlm_image_input_is_opt_in():
     assert (
         _sent_policy(RLMHarnessConfig(id="rlm", vision=True), DockerConfig())["vision"]
         is True
+    )
+
+
+def test_rlm_lifts_the_git_guard_only_for_a_task_that_sets_rlm_allow_git():
+    config = RLMHarnessConfig(id="rlm")
+    assert (
+        _sent_policy(config, DockerConfig(), {"RLM_ALLOW_GIT": "1"})["allow_git"]
+        is True
+    )
+    for env in ({}, {"RLM_ALLOW_GIT": "0"}, {"RLM_ALLOW_GIT": "true"}):
+        assert "allow_git" not in _sent_policy(config, DockerConfig(), env)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_rlm_explicit_allow_git_overrides_the_task(value):
+    config = RLMHarnessConfig(id="rlm", allow_git=value)
+    assert (
+        _sent_policy(config, DockerConfig(), {"RLM_ALLOW_GIT": "1"})["allow_git"]
+        is value
     )

@@ -213,7 +213,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "max_subagent_calls": self.config.max_subagent_calls,
             "delegation_prompt": self.config.delegation_prompt,
             "exec_timeout": self.config.exec_timeout,
-            "allow_git": self.config.allow_git,
+            "allow_git": self._allow_git(runtime),
             "network_guidance": self._network_guidance(runtime),
             "max_total_turns": self.config.max_total_turns,
             "max_total_tokens": self.config.max_total_tokens or None,
@@ -275,6 +275,15 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if self.config.builtin_tools is not None:
             payload["builtin_tools"] = list(self.config.builtin_tools)
         return {RLM_RUNTIME_METADATA_KEY: payload}
+
+    def _allow_git(self, runtime: Runtime) -> bool | None:
+        if self.config.allow_git is not None:
+            return self.config.allow_git
+        # A task whose box holds no repository history may lift the guard for its own rollouts by setting
+        # `RLM_ALLOW_GIT=1` in its environment (nano-rlm's own switch, which it reads only when run standalone).
+        if (getattr(runtime, "env", None) or {}).get("RLM_ALLOW_GIT") == "1":
+            return True
+        return None
 
     def _network_guidance(self, runtime: Runtime) -> bool | None:
         if self.config.network_guidance is not None:
