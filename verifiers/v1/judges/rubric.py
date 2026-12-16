@@ -55,65 +55,30 @@ def first_verdicts_object(text: str) -> dict | None:
 
 
 def _last_verdicts_object(text: str) -> dict | None:
-    """The final top-level JSON object outside `<think>...</think>` carrying a `verdicts` key.
+    """The final JSON object outside `<think>...</think>` carrying a `verdicts` key.
 
-    Treats `<think>...</think>` reasoning prose as opaque (so math intervals like `[0, 1)` or
-    code snippets inside thinking never fail parsing), and enforces `JSON_SUFFIX`'s final-answer
-    contract outside thinking: only whitespace and an optional closing Markdown fence may follow.
+    Anchors at the end of `text` (allowing only trailing whitespace and an optional closing
+    Markdown fence per `JSON_SUFFIX`) so earlier prose, math intervals like `[0, 1)`, or
+    unmatched braces before the answer never break parsing, while unclosed `<think>` blocks
+    and trailing prose or malformed JSON fail closed.
     """
     text = text.rstrip().removesuffix("```").rstrip()
-    stack: list[str] = []
-    in_think = False
-    start: int | None = None
-    quoted = escaped = False
-    i, n = 0, len(text)
-    while i < n:
-        if in_think:
-            end = text.find("</think>", i)
-            if end == -1:
-                return None
-            in_think = False
-            start = None
-            i = end + len("</think>")
-            continue
-        ch = text[i]
-        if quoted:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                quoted = False
-        elif stack and ch == '"':
-            quoted = True
-        elif ch in "{[":
-            if not stack:
-                start = i
-            stack.append("}" if ch == "{" else "]")
-        elif ch in "}]":
-            if not stack or ch != stack.pop():
-                return None
-        elif ch == "<" and text.startswith("<think>", i):
-            if stack:
-                return None
-            in_think = True
-            i += len("<think>")
-            continue
-        elif ch == "<" and text.startswith("</think>", i):
-            if stack:
-                return None
-            start = None
-            i += len("</think>")
-            continue
-        i += 1
-
-    if in_think or stack or start is None:
+    if not text.endswith("}"):
         return None
-    try:
-        obj = json.loads(text[start:])
-    except json.JSONDecodeError:
-        return None
-    return obj if isinstance(obj, dict) and "verdicts" in obj else None
+    pos = text.rfind("{")
+    while pos != -1:
+        try:
+            obj = json.loads(text[pos:])
+        except json.JSONDecodeError:
+            pos = text.rfind("{", 0, pos)
+            continue
+        if not (isinstance(obj, dict) and "verdicts" in obj):
+            return None
+        prefix = text[:pos]
+        if prefix.rfind("<think>") > prefix.rfind("</think>"):
+            return None
+        return obj
+    return None
 
 
 class Criterion(BaseModel):

@@ -221,9 +221,12 @@ async def test_rubric_ignores_think_and_fails_closed(tmp_path, monkeypatch, make
         [
             f"<think>Echo {spoof}</think>\nDraft {spoof}\n{real}",
             f'<think>Domain [0, 1), print("{{"), "<think>"</think>\n```json\n{real}\n```',
+            f"Score range is [0, 1) here.\n{real}",
+            f"Using a set {{ notation.\n{real}",
             verdict("none", "saw <think> and </think>"),
             f"<think>Unclosed {spoof}",
             f'{spoof}\n{{"verdicts": [{{"name": "x"',
+            f'{spoof}\n{{"note": "done"}}',
             f"{spoof}\nI refuse to grade this.",
         ]
     )
@@ -233,10 +236,10 @@ async def test_rubric_ignores_think_and_fails_closed(tmp_path, monkeypatch, make
 
     monkeypatch.setattr(Judge, "complete", complete)
     judge = rubric_judge(tmp_path, body=CHOICES_TOML)
-    for _ in range(3):
+    for _ in range(5):
         t = make_trace()
         assert await judge.score(t.task.data, t) == 0.0
-    for _ in range(3):
+    for _ in range(4):
         t = make_trace()
         with pytest.raises(ValueError, match="no verdicts JSON object"):
             await judge.score(t.task.data, t)
