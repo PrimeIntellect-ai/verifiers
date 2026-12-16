@@ -397,7 +397,7 @@ class HarnessSessionServer:
             return await self._model_turn(request, session, dialect)
         except RolloutError as error:
             session.abort(error)
-            await self._report_stop(error=str(error))
+            await self._report_stop(error=str(error), error_type=type(error).__name__)
             return _error_response(dialect, str(error), status=400)
 
     async def _model_turn(
