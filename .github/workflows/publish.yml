@@ -104,7 +104,7 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           git fetch origin main
-          if ! git merge-base --is-ancestor "$TAG^{commit}" origin/main; then
+          if ! git merge-base --is-ancestor "$TAG^{commit}" refs/remotes/origin/main; then
             echo "ERROR: Tag $TAG is not reachable from origin/main" >&2
             exit 1
           fi
