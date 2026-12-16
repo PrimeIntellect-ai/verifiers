@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import os
 from abc import ABC, abstractmethod
@@ -57,6 +58,15 @@ logger = get_logger(__name__)
 _WARNED_SYSTEM_PROMPT: set[str] = set()
 """Harness ids already warned about folding the system prompt: the warning is per
 config, so it fires once per process, not once per rollout."""
+
+_REMOVED_HOOKS = {
+    "setup": "prepare per-rollout state in launch(env) or session(env)",
+    "cleanup": "release per-rollout resources in HarnessSession.close()",
+}
+"""Pre-split lifecycle hooks the rollout no longer calls."""
+
+_ENTRYPOINT_ARGS = {"launch": 1, "session": 1, "prepare_acp": 1, "resume": 2}
+"""Positional arguments after `self`: `env`, plus `messages` for `resume`."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -218,6 +228,24 @@ class Harness(ABC, Generic[ConfigT]):
             raise TypeError(
                 f"{cls.__name__} must not override Harness.__init__; initialize per run in launch()"
             )
+        for name, migration in _REMOVED_HOOKS.items():
+            if name in cls.__dict__:
+                raise TypeError(
+                    f"{cls.__name__}.{name}() is no longer called; {migration}"
+                )
+        for name, count in _ENTRYPOINT_ARGS.items():
+            fn = cls.__dict__.get(name)
+            if not inspect.isfunction(fn):
+                continue
+            try:
+                inspect.signature(fn).bind(*[None] * (count + 1))
+            except TypeError:
+                expected = ", ".join(["self", "env", "messages"][: count + 1])
+                raise TypeError(
+                    f"{cls.__name__}.{name}() must take ({expected}); read the "
+                    "model context, trace, runtimes, endpoint and MCP servers "
+                    "from env: ExecutionEnv"
+                ) from None
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
