@@ -85,7 +85,7 @@ Set `ignore_dockerfile = true` when loading tasks that only ship a Dockerfile so
 
 ## Timeouts and resources
 
-**By default, each task's declared agent and verifier timeouts are ignored** (`ignore_timeouts = true`): Harbor task timeouts are authored against Harbor's own runtime, so enforcing them directly can confound model capability with the speed of your inference stack. Set `ignore_timeouts = false` (or pass `--no-env.taskset.ignore-timeouts`) to enforce the task's agent and verifier time limits, for example when running a direct comparison against Harbor.
+**By default, each task's declared agent timeout is ignored while its verifier timeout is preserved** (`ignore_timeouts = true`): Harbor agent timeouts are authored against Harbor's own runtime, so enforcing them directly can confound model capability with the speed of your inference stack, whereas verifier test suites do not call the model and still need their declared `[verifier].timeout_sec` bound so hung tests fail instead of stalling a run. Set `ignore_timeouts = false` (or pass `--no-env.taskset.ignore-timeouts`) to enforce each task's agent timeout as well, for example when running a direct comparison against Harbor. Override either limit at the run level with `--env.<agent>.timeout.rollout` or `--env.<agent>.timeout.scoring`.
 
 You can also scale task timeouts and resource requests across a Harbor taskset with `timeout_multiplier` and `resource_multiplier`:
 
@@ -97,7 +97,7 @@ timeout_multiplier = 2.0
 resource_multiplier = 2.0
 ```
 
-`timeout_multiplier` scales both the agent and verifier timeouts whenever `ignore_timeouts = false`, while `resource_multiplier` scales the task's CPU, memory, and disk requests regardless of the timeout setting. Both are useful when tasks specify tight resource bounds or when you are evaluating a slower model or harness.
+`timeout_multiplier` scales the task's verifier timeout (and its agent timeout whenever `ignore_timeouts = false`), while `resource_multiplier` scales the task's CPU, memory, and disk requests regardless of the timeout setting. Both are useful when tasks specify tight resource bounds or when you are evaluating a slower model or harness.
 
 ## Network policies
 
