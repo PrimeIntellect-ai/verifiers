@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
 
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig, mount_target
 from verifiers.v1.errors import SandboxError
@@ -28,8 +29,30 @@ from verifiers.v1.runtimes.private_network import (
 )
 from verifiers.v1.utils.aio import run_concurrently
 
-_SYSTEM_DIRS = frozenset(
-    ["bin", "dev", "etc", "lib", "lib64", "proc", "run", "sbin", "sys", "usr"]
+# Other /usr children, such as /usr/src/app in Node images, hold no harness files.
+_SYSTEM_DIRS = tuple(
+    PurePosixPath(path)
+    for path in (
+        "/bin",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr/bin",
+        "/usr/include",
+        "/usr/lib",
+        "/usr/lib32",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/usr/libx32",
+        "/usr/local",
+        "/usr/sbin",
+        "/usr/share",
+    )
 )
 
 
@@ -49,7 +72,10 @@ def _prepare_harness_backend(
                 raise SandboxError(f"invalid workspace mount: {exc}") from exc
             # Task files must not replace harness executables, system files or HOME.
             if (
-                path.parts[1] in _SYSTEM_DIRS
+                any(
+                    path.is_relative_to(system) or system.is_relative_to(path)
+                    for system in _SYSTEM_DIRS
+                )
                 or str(path) == "/root"
                 or str(path).startswith("/root/.")
             ):

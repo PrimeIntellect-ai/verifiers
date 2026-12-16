@@ -121,7 +121,10 @@ async def test_docker_shares_only_the_requested_workspace_volume(monkeypatch, ne
         "/root",
         "/root/.config",
         "/root/.local/bin",
+        "/usr",
         "/usr/local/bin",
+        "/usr/share/app",
+        "/etc/app",
         "/proc/self",
     ],
 )
@@ -136,6 +139,20 @@ async def test_workspace_cannot_cover_private_harness_files(monkeypatch, workdir
     deployment = workspace.deploy()
     with pytest.raises(SandboxError, match="workspace mount"):
         await deployment.start(HarnessSpec(needs_workspace_fs=True))
+
+
+@pytest.mark.parametrize("workdir", ["/usr/src/app", "/root/project", "/srv/app"])
+async def test_workspace_may_mount_beside_private_harness_files(monkeypatch, workdir):
+    workspace = DockerBackend(DockerConfig(workdir=workdir))
+    monkeypatch.setattr(DockerBackend, "start", lambda backend: asyncio.sleep(0))
+    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
+    deployment = workspace.deploy()
+    try:
+        await deployment.start(HarnessSpec(needs_workspace_fs=True))
+        assert deployment.workspace_root == workdir
+        assert deployment.harness_backend.config.workdir == workdir
+    finally:
+        await deployment.close()
 
 
 class FuseOSError(OSError):
