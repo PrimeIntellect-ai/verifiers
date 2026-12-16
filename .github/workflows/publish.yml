@@ -99,6 +99,16 @@ jobs:
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Verify tag is on main
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$TAG^{commit}" refs/remotes/origin/main; then
+            echo "ERROR: Tag $TAG is not reachable from origin/main" >&2
+            exit 1
+          fi
+
       - name: Check dependencies are stable
         run: |
           python3 - <<'PY'
