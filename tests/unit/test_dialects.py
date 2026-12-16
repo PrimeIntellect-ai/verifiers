@@ -206,6 +206,31 @@ def test_message_hash_is_kept_with_the_message():
 
 
 @pytest.mark.parametrize(
+    "call",
+    [
+        {"id": "call_0", "type": "function", "function": {"name": "lookup"}},
+        {
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": None},
+        },
+        {"id": "call_0", "type": "custom", "custom": {"name": "lookup"}},
+    ],
+    ids=["function-missing", "function-null", "custom-missing"],
+)
+def test_chat_parses_a_tool_call_without_arguments(call):
+    """A server can stream a tool call whose arguments never arrive (vLLM's hermes parser
+    does for `{"name": ...}`), and a harness replays it without them: it parses with empty
+    arguments, as the stream accumulator records the same reply."""
+    body = {"messages": [{"role": "assistant", "content": None, "tool_calls": [call]}]}
+    (message,) = ChatDialect().parse_request(body).messages
+    assert isinstance(message, AssistantMessage)
+    assert message.tool_calls == [
+        ToolCall(id="call_0", type=call["type"], name="lookup", arguments="")
+    ]
+
+
+@pytest.mark.parametrize(
     "status,kind",
     [(502, "server_error"), (429, "rate_limit_error"), (400, "invalid_request_error")],
 )

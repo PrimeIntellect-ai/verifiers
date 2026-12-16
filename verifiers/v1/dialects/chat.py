@@ -155,13 +155,15 @@ def parse_message(raw: dict) -> Message:
                 "custom" if call.get("custom") is not None else "function"
             )
             native = call[kind]
+            input_field = "input" if kind == "custom" else "arguments"
             calls.append(
                 ToolCall(
                     id=call["id"],
                     type=kind,
                     name=native["name"],
                     namespace=native.get("namespace"),
-                    arguments=native["input" if kind == "custom" else "arguments"],
+                    # A call streamed without arguments may be replayed without the field.
+                    arguments=native.get(input_field) or "",
                 )
             )
         return AssistantMessage(
