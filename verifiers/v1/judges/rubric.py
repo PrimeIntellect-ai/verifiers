@@ -54,6 +54,68 @@ def first_verdicts_object(text: str) -> dict | None:
     return None
 
 
+def _last_verdicts_object(text: str) -> dict | None:
+    """The final top-level JSON object outside `<think>...</think>` carrying a `verdicts` key.
+
+    Treats `<think>...</think>` reasoning prose as opaque (so math intervals like `[0, 1)` or
+    code snippets inside thinking never fail parsing), and enforces `JSON_SUFFIX`'s final-answer
+    contract outside thinking: only whitespace and an optional closing Markdown fence may follow.
+    """
+    text = text.rstrip().removesuffix("```").rstrip()
+    stack: list[str] = []
+    in_think = False
+    start: int | None = None
+    quoted = escaped = False
+    i, n = 0, len(text)
+    while i < n:
+        if in_think:
+            end = text.find("</think>", i)
+            if end == -1:
+                return None
+            in_think = False
+            start = None
+            i = end + len("</think>")
+            continue
+        ch = text[i]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+        elif stack and ch == '"':
+            quoted = True
+        elif ch in "{[":
+            if not stack:
+                start = i
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack or ch != stack.pop():
+                return None
+        elif ch == "<" and text.startswith("<think>", i):
+            if stack:
+                return None
+            in_think = True
+            i += len("<think>")
+            continue
+        elif ch == "<" and text.startswith("</think>", i):
+            if stack:
+                return None
+            start = None
+            i += len("</think>")
+            continue
+        i += 1
+
+    if in_think or stack or start is None:
+        return None
+    try:
+        obj = json.loads(text[start:])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) and "verdicts" in obj else None
+
+
 class Criterion(BaseModel):
     name: str
     """Key for the criterion's metric (`<judge name>/<name>`) and its `weights` override."""
@@ -317,7 +379,7 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
         else:
             messages = cast(str, self.build_messages(**fields)) + JSON_SUFFIX
             result = await self.complete(messages, trace=trace)
-            obj = first_verdicts_object(result.text)
+            obj = _last_verdicts_object(result.text)
             if obj is None:
                 raise ValueError(
                     f"judge returned no verdicts JSON object: {result.text!r}"

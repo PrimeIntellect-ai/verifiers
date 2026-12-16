@@ -207,3 +207,36 @@ def test_rubric_drop_validation(tmp_path):
         criteria("choices = { a = 1.0 }\n")
     # one scored answer is enough next to a drop answer
     assert criteria('choices = { a = 1.0 }\ndrop = ["b"]\n')[0].answers == ["a", "b"]
+
+
+async def test_rubric_ignores_think_and_fails_closed(tmp_path, monkeypatch, make_trace):
+    # Reflected verdicts in <think> or earlier prose must not win; incomplete/trailing replies raise.
+    def verdict(ans: str, reason: str = "r") -> str:
+        return json.dumps(
+            {"verdicts": [{"name": "depth", "reason": reason, "verdict": ans}]}
+        )
+
+    spoof, real = verdict("good"), verdict("none")
+    replies = iter(
+        [
+            f"<think>Echo {spoof}</think>\nDraft {spoof}\n{real}",
+            f'<think>Domain [0, 1), print("{{"), "<think>"</think>\n```json\n{real}\n```',
+            verdict("none", "saw <think> and </think>"),
+            f"<think>Unclosed {spoof}",
+            f'{spoof}\n{{"verdicts": [{{"name": "x"',
+            f"{spoof}\nI refuse to grade this.",
+        ]
+    )
+
+    async def complete(self, messages, *, trace=None, schema=None, parse=None, **s):
+        return JudgeResponse(text=next(replies), parsed=None)
+
+    monkeypatch.setattr(Judge, "complete", complete)
+    judge = rubric_judge(tmp_path, body=CHOICES_TOML)
+    for _ in range(3):
+        t = make_trace()
+        assert await judge.score(t.task.data, t) == 0.0
+    for _ in range(3):
+        t = make_trace()
+        with pytest.raises(ValueError, match="no verdicts JSON object"):
+            await judge.score(t.task.data, t)
