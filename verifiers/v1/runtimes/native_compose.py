@@ -110,6 +110,8 @@ _CAPABILITIES = (
 )
 
 
+_HEALTH_TIMEOUT_NS = 30_000_000_000
+
 # Bound task files travel with each rollout; larger inputs belong in an image.
 _BIND_MAX_BYTES = 256 * 1024**2
 # Mount sources stage here; no Compose target can contain it, as `/` is never one.
@@ -140,6 +142,36 @@ class NativeService:
     mounts: list[NativeMount] = field(default_factory=list)
     image_env: dict[str, str] = field(default_factory=dict)
     localhost_forwards: dict[int, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_process(
+        cls,
+        *,
+        argv: list[str],
+        env: dict[str, str],
+        user: str | None,
+        shell: list[str],
+        health: dict,
+        depends_on: dict,
+        aliases: list[str],
+        min_health_timeout_ns: int = 0,
+    ) -> "NativeService":
+        """Build a service on the default network from an already resolved image command.
+
+        Remote checks include the trip to the backend. Callers may set a floor
+        in Docker nanoseconds, leaving disabled checks and longer timeouts intact.
+        """
+        timeout = health.get("Timeout") or _HEALTH_TIMEOUT_NS
+        if (
+            min_health_timeout_ns > timeout
+            and (health.get("Test") or ["NONE"])[0] != "NONE"
+        ):
+            health = {**health, "Timeout": min_health_timeout_ns}
+        definition = {
+            "networks": {"default": {"aliases": aliases}},
+            "depends_on": depends_on,
+        }
+        return cls(PrimeConfig(), argv, env, health, shell, definition, user)
 
 
 def validate_native(project) -> dict[str, str]:
@@ -953,7 +985,7 @@ class NativeProcesses:
             start_interval = (
                 service.health.get("StartInterval") or 5_000_000_000
             ) / 1e9
-            timeout = (service.health.get("Timeout") or 30_000_000_000) / 1e9
+            timeout = (service.health.get("Timeout") or _HEALTH_TIMEOUT_NS) / 1e9
             grace = service.health.get("StartPeriod", 0) / 1e9
             retries = service.health.get("Retries") or 3
             since = time.monotonic()

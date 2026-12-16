@@ -497,7 +497,22 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 await self.stage_tests(runtime)
         return await self.run_verifier(runtime, trace)
 
+    async def prepare_verifier(self, runtime: Runtime, trace: Trace) -> None:
+        """Stage optional verifier inputs once the tests are available."""
+
+    async def finalize_verifier(self, runtime: Runtime, trace: Trace) -> None:
+        """Collect optional outputs after scoring, including unsuccessful scoring attempts."""
+
     async def run_verifier(
+        self, runtime: Runtime, trace: Trace
+    ) -> float | dict[str, float]:
+        await self.prepare_verifier(runtime, trace)
+        try:
+            return await self._run_verifier(runtime, trace)
+        finally:
+            await self.finalize_verifier(runtime, trace)
+
+    async def _run_verifier(
         self, runtime: Runtime, trace: Trace
     ) -> float | dict[str, float]:
         # By absolute path, in the runtime's configured workdir: Harbor execs the
