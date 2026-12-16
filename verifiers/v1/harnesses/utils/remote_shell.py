@@ -496,7 +496,9 @@ class WorkspaceShellTools:
         await self._job_command(script, job.pid_file, job.exit_file)
         await self._wait_jobs([job], timeout=5)
 
-    async def _background(self, args: _Shell, timeout: float) -> tuple[str, _Job]:
+    async def _background(
+        self, args: _Shell, timeout: float | None
+    ) -> tuple[str, _Job]:
         task_id = uuid.uuid4().hex
         prefix = self.runtime.temp_path(f"vf-bg-{task_id[:8]}")
         log, pid_file, exit_file = f"{prefix}.log", f"{prefix}.pid", f"{prefix}.exit"
@@ -513,7 +515,7 @@ class WorkspaceShellTools:
 
     async def _exec_bash(self, args: _Shell) -> str:
         mini = self.harness == "mini_swe_agent"
-        timeout = self.timeout
+        timeout: float | None = None
         if args.timeoutMs is not None:
             timeout = args.timeoutMs / 1000
         elif args.timeout is not None:
@@ -523,6 +525,8 @@ class WorkspaceShellTools:
                 else args.timeout
             )
         if args.run_in_background and not mini:
+            # A job such as a server the task wants left running must outlive
+            # the default command limit; only an explicit timeout bounds it.
             task_id, job = await self._background(args, timeout)
             if self.harness == "openclaw":
                 return _shell_result(
@@ -532,6 +536,8 @@ class WorkspaceShellTools:
                 f"task_id: {task_id}\nstatus: running\noutput_path: {job.log}\n"
                 f"Read output_path for the latest output (last {_JOB_MAX_BYTES} bytes)"
             )
+        if timeout is None:
+            timeout = self.timeout
         try:
             async with asyncio.timeout(timeout or None):
                 result = await run_shell(
