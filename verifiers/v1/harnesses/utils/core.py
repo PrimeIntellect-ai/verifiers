@@ -450,8 +450,12 @@ class _ToolCallAccumulator:
         self.type: str | None = None
         self.name_parts: list[str] = []
         self.arguments_parts: list[str] = []
+        self.function_extra_fields: dict[str, Any] = {}
+        self.function_extra_str_parts: dict[str, list[str]] = {}
         self.custom_name_parts: list[str] = []
         self.custom_input_parts: list[str] = []
+        self.custom_extra_fields: dict[str, Any] = {}
+        self.custom_extra_str_parts: dict[str, list[str]] = {}
         self.extra_fields: dict[str, Any] = {}
         self.extra_str_parts: dict[str, list[str]] = {}
 
@@ -465,6 +469,13 @@ class _ToolCallAccumulator:
                 self.name_parts.append(delta.function.name)
             if delta.function.arguments is not None:
                 self.arguments_parts.append(delta.function.arguments)
+            for key, value in (delta.function.model_extra or {}).items():
+                _accumulate_extra_field(
+                    self.function_extra_fields,
+                    self.function_extra_str_parts,
+                    key,
+                    value,
+                )
         extras = delta.model_extra or {}
         if extras:
             custom = extras.get("custom")
@@ -475,6 +486,15 @@ class _ToolCallAccumulator:
                     self.custom_name_parts.append(custom["name"])
                 if custom.get("input") is not None:
                     self.custom_input_parts.append(custom["input"])
+                for key, value in custom.items():
+                    if key in ("name", "input"):
+                        continue
+                    _accumulate_extra_field(
+                        self.custom_extra_fields,
+                        self.custom_extra_str_parts,
+                        key,
+                        value,
+                    )
             for key, value in extras.items():
                 if key == "custom":
                     continue
@@ -489,21 +509,37 @@ class _ToolCallAccumulator:
         }
         call_id = "".join(self.id_parts)
         if self.type == "custom":
+            custom_extras: dict[str, Any] = {
+                **self.custom_extra_fields,
+                **{
+                    key: "".join(parts)
+                    for key, parts in self.custom_extra_str_parts.items()
+                },
+            }
             return ChatCompletionMessageCustomToolCall.model_construct(
                 id=call_id,
                 type="custom",
                 custom=Custom.model_construct(
                     name="".join(self.custom_name_parts),
                     input="".join(self.custom_input_parts),
+                    **custom_extras,
                 ),
                 **extras,
             )
+        function_extras: dict[str, Any] = {
+            **self.function_extra_fields,
+            **{
+                key: "".join(parts)
+                for key, parts in self.function_extra_str_parts.items()
+            },
+        }
         return ChatCompletionMessageToolCall.model_construct(
             id=call_id,
             type=self.type or "function",
             function=Function.model_construct(
                 name="".join(self.name_parts),
                 arguments="".join(self.arguments_parts),
+                **function_extras,
             ),
             **extras,
         )

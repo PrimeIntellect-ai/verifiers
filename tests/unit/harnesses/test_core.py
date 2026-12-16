@@ -176,7 +176,11 @@ async def test_chat_accumulates_content_refusal_tool_calls_usage_and_logprobs():
                                 "index": 0,
                                 "id": "call_a",
                                 "type": "function",
-                                "function": {"name": "ba", "arguments": '{"command":'},
+                                "function": {
+                                    "name": "ba",
+                                    "namespace": "shell",
+                                    "arguments": '{"command":',
+                                },
                             },
                         ],
                     },
@@ -280,6 +284,8 @@ async def test_chat_accumulates_content_refusal_tool_calls_usage_and_logprobs():
         '{"command": "ls"}',
         '{"path": "a.py"}',
     ]
+    dumped_calls = choice.message.model_dump(exclude_none=True)["tool_calls"]
+    assert dumped_calls[0]["function"]["namespace"] == "shell"
     assert choice.logprobs is not None
     assert [tok.token for tok in choice.logprobs.content or []] == [
         "Checking ",
