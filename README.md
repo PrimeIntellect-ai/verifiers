@@ -53,7 +53,7 @@ Most unit tests run locally. The runtime tests provision Docker containers when 
 
 ```bash
 uv run pytest tests/unit -n auto                       # unit
-uv run pytest tests/integration -n 8                   # integration
+uv run --group examples pytest tests/integration -n 8  # integration
 uv run pytest tests/integration/test_single_turn.py    # one behavior
 uv run pytest tests/integration -m "docker and codex"  # one runtime and harness
 ```

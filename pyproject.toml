@@ -58,26 +58,29 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-xdist>=3.8.0",
 ]
-# Install local tasksets by default for vf-run, vf-validate and vf-debug.
-examples = [
+# Keep examples that require datasets or OpenEnv opt-in.
+basic-examples = [
     "compact",
-    "gsm8k",
     "glossary",
     "deepwiki",
-    "wiki-search",
     "code-golf",
     "proposer-solver",
-    "reverse-text",
     "color-codeword",
     "wordle",
-    "openenv-wordle",
-    "alphabet-sort",
     "scratchpad",
     "kuhn-poker",
     "interception",
     "grayscale-interception",
     "bash-interception",
     "web-search-interception",
+]
+examples = [
+    { include-group = "basic-examples" },
+    "gsm8k",
+    "wiki-search",
+    "reverse-text",
+    "openenv-wordle",
+    "alphabet-sort",
 ]
 
 [project.optional-dependencies]
@@ -99,7 +102,7 @@ override-dependencies = ["pillow>=13.0.0"]
 preview = true
 required-version = ">=0.11.1"
 exclude-newer = "7 days"
-default-groups = ["dev", "examples"]
+default-groups = ["dev", "basic-examples"]
 
 [[tool.uv.index]]
 name = "pypi"
@@ -213,7 +216,13 @@ known-first-party = ["verifiers"]
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = ["tests"]
-pythonpath = ["tests/integration", "tests/integration/fixtures"]
+# Unit tests resolve these configs without running the optional providers.
+pythonpath = [
+    "tests/integration",
+    "tests/integration/fixtures",
+    "environments/openenv_wordle",
+    "environments/reverse_text",
+]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]

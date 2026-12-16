@@ -169,7 +169,7 @@ jobs:
                 hf-tokenizers-${{ runner.os }}-
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync ${{ matrix.behavior == 'Examples' && '--group examples' || '' }}
 
       - name: Resolve wiki-search corpus revision
         if: matrix.behavior == 'Examples'
@@ -177,7 +177,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          uv run python - <<'PY' >> "$GITHUB_OUTPUT"
+          uv run --no-sync python - <<'PY' >> "$GITHUB_OUTPUT"
           from huggingface_hub import dataset_info
           from wiki_search.servers.wiki import DATASET
           print(f"revision={dataset_info(DATASET).sha}")
@@ -198,7 +198,7 @@ jobs:
           PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          uv run pytest ${{ matrix.tests }} -vv -n ${{ matrix.workers || 8 }} --dist worksteal --durations=25 --junitxml=test-results.xml
+          uv run --no-sync pytest ${{ matrix.tests }} -vv -n ${{ matrix.workers || 8 }} --dist worksteal --durations=25 --junitxml=test-results.xml
 
       - name: Upload test results
         if: always()

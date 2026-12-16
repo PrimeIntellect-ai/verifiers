@@ -5172,6 +5172,21 @@ ta = [
 ]
 
 [package.dev-dependencies]
+basic-examples = [
+    { name = "bash-interception" },
+    { name = "code-golf" },
+    { name = "color-codeword" },
+    { name = "compact" },
+    { name = "deepwiki" },
+    { name = "glossary" },
+    { name = "grayscale-interception" },
+    { name = "interception" },
+    { name = "kuhn-poker" },
+    { name = "proposer-solver" },
+    { name = "scratchpad" },
+    { name = "web-search-interception" },
+    { name = "wordle" },
+]
 dev = [
     { name = "pre-commit" },
     { name = "pytest" },
@@ -5230,6 +5245,21 @@ requires-dist = [
 provides-extras = ["harbor", "openenv", "ta"]
 
 [package.metadata.requires-dev]
+basic-examples = [
+    { name = "bash-interception", editable = "environments/bash_interception" },
+    { name = "code-golf", editable = "environments/code_golf" },
+    { name = "color-codeword", editable = "environments/color_codeword" },
+    { name = "compact", editable = "environments/compact" },
+    { name = "deepwiki", editable = "environments/deepwiki" },
+    { name = "glossary", editable = "environments/glossary" },
+    { name = "grayscale-interception", editable = "environments/grayscale_interception" },
+    { name = "interception", editable = "environments/interception" },
+    { name = "kuhn-poker", editable = "environments/kuhn_poker" },
+    { name = "proposer-solver", editable = "environments/proposer_solver" },
+    { name = "scratchpad", editable = "environments/scratchpad" },
+    { name = "web-search-interception", editable = "environments/web_search_interception" },
+    { name = "wordle", editable = "environments/wordle" },
+]
 dev = [
     { name = "pre-commit", specifier = ">=2.19.0" },
     { name = "pytest", specifier = ">=7.0.0,<9.1.0" },
