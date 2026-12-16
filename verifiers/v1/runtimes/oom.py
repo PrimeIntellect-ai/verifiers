@@ -70,7 +70,9 @@ def agent_memory_limit_bytes(mem_total_bytes: int) -> int:
     if mem_total_bytes <= 0:
         raise ValueError(f"invalid total memory: {mem_total_bytes}")
     headroom = min(_SYSTEM_HEADROOM_BYTES, mem_total_bytes // 2)
-    return max(min(_MIN_AGENT_MEMORY_BYTES, mem_total_bytes), mem_total_bytes - headroom)
+    return max(
+        min(_MIN_AGENT_MEMORY_BYTES, mem_total_bytes), mem_total_bytes - headroom
+    )
 
 
 def setup_agent_cgroup(
@@ -122,9 +124,7 @@ def read_cgroup_oom_kills(cgroup_dir: Path = AGENT_CGROUP) -> int | None:
     return None
 
 
-def cgroup_oom_killed(
-    before: int | None, *, cgroup_dir: Path = AGENT_CGROUP
-) -> bool:
+def cgroup_oom_killed(before: int | None, *, cgroup_dir: Path = AGENT_CGROUP) -> bool:
     """Whether `oom_kill` in `cgroup_dir` increased since `before`."""
     if before is None:
         return False

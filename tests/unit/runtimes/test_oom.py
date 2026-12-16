@@ -80,7 +80,10 @@ def test_setup_agent_cgroup_configures_limits_and_degrades_cleanly(
     assert setup_agent_cgroup(cgroup_root=no_mem, meminfo_path=meminfo) is None
 
     # Unreadable / missing cgroup tree degrades cleanly to None.
-    assert setup_agent_cgroup(cgroup_root=tmp_path / "missing", meminfo_path=meminfo) is None
+    assert (
+        setup_agent_cgroup(cgroup_root=tmp_path / "missing", meminfo_path=meminfo)
+        is None
+    )
 
 
 def test_read_cgroup_oom_kills_and_delta(tmp_path: Path) -> None:
