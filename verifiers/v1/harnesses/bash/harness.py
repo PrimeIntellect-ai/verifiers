@@ -39,7 +39,10 @@ class BashHarness(ChatHarness[BashHarnessConfig]):
 
     def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
         return WorkspaceShellTools(
-            connection.runtime, "bash", tuple(self.config.disabled_tools or ())
+            connection.runtime,
+            "bash",
+            tuple(self.config.disabled_tools or ()),
+            timeout=self.config.tool_timeout,
         )
 
     def _chat_options(self):

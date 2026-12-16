@@ -65,6 +65,18 @@ async def test_workspace_shell_contracts():
         assert reply.content == "test"
 
 
+async def test_bash_tool_uses_configured_timeout():
+    async with provision_runtime(SubprocessConfig()) as rt:
+        harness = BashHarness(BashHarnessConfig(tool_timeout=0.2))
+        handler = harness.remote_tools(vf.ExecutionConnection(rt))
+        call = vf.ToolCall(
+            id="call", name="bash", arguments=json.dumps({"command": "sleep 5"})
+        )
+        async with asyncio.timeout(3):
+            reply = await handler(call)
+    assert "timed out after 0.2 seconds" in reply.content
+
+
 async def test_large_shell_script_gets_eof_and_keeps_both_ends_of_output(workspace):
     command = "#" + "x" * 70000 + "\nread line && exit 91\n"
     async with asyncio.timeout(5):
