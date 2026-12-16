@@ -35,7 +35,6 @@ from verifiers.v1.configs.agent import (
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects import parse_message
 from verifiers.v1.errors import RolloutError, TaskError, boundary
-from verifiers.v1.harness import Harness
 from verifiers.v1.interception import Interception, InterceptionServer
 from verifiers.v1.mcp import SharedToolServer
 from verifiers.v1.restore import CallKey, EpisodeCalls, open_restore, unsaveable
@@ -628,10 +627,9 @@ class Agent:
 
     Built from an `AgentConfig` alone; `interception=` injects a live resource to
     borrow — its owner keeps the lifecycle. The endpoint stays config: the interception
-    server owns the `Client`, so an agent holds no transport. The config's
-    `runtime` is a *policy*: each `run` provisions a fresh box from it, resolved
-    per task; `run(runtime=...)` places the run into an existing box instead
-    (borrowed boxes are never started or torn down by the run)."""
+    server owns the client. Each run starts a dedicated harness and provisions
+    a workspace using the task's runtime policy. Passing `runtime=...` borrows
+    only the workspace and leaves its lifecycle to the owner."""
 
     def __init__(
         self,
@@ -711,28 +709,6 @@ class Agent:
         if server is not None:
             await server.__aexit__(*exc)
 
-    def _interception_for(
-        self, run_is_local: bool, task: Task, shared_tools: Mapping
-    ) -> Interception | None:
-        """Which interception this run rides: an injected one always (its owner
-        sized its reach); the owned server only when provably reachable from all
-        the run's consumers — when it tunnels, else for a local run with no tool
-        servers in play (such servers may sit in a remote runtime and must reach
-        `/state`). Otherwise `None`: a per-run server sized to the task."""
-        if self.interception is not None:
-            return self.interception
-        if self._server is None:
-            return None
-        if any(tool.state_secret for tool in shared_tools.values()):
-            # Shared state credentials are attached per run, after this owned
-            # server was created; let the rollout size a scoped server instead.
-            return None
-        if self._server.tunnel is not None or (
-            run_is_local and not shared_tools and not task.toolsets(task.config)
-        ):
-            return self._server
-        return None
-
     def _checkpointing(self) -> RolloutCheckpointConfig | None:
         """The checkpoint config when this harness on this runtime can take and restore
         checkpoints; otherwise None, with a warning once per harness and runtime."""
@@ -751,23 +727,6 @@ class Agent:
                 reason,
             )
         return None
-
-    def _check_resume_support(self) -> None:
-        # Multi-turn capability is derived: a harness needs transcript replay, a
-        # native resume implementation, or a rollout-scoped session implementation.
-        harness = self.harness
-        if (
-            type(harness).session is Harness.session
-            and type(harness).resume is Harness.resume
-            and not harness.SUPPORTS_RESUME
-        ):
-            raise ValueError(
-                f"Harness {harness.config.id!r} cannot host a user: resuming an "
-                "exchange takes transcript-backed resume (SUPPORTS_RESUME) for the "
-                "default relaunch-on-the-conversation, a native resume() override, "
-                "or a rollout-scoped session() override. Use a harness that has "
-                "one (e.g. bash or null)."
-            )
 
     async def run(
         self,
@@ -1093,9 +1052,7 @@ class Agent:
                 if handle is not None:
                     handle._active = run
                 try:
-                    continuable = (
-                        await run.restore() if restore is not None else await run.step()
-                    )
+                    continuable = await run.step()
                     while continuable and run.runtime is not None:
                         loop = asyncio.get_running_loop()
                         budget = run._agent_time_remaining
@@ -1189,7 +1146,11 @@ class Agent:
         apply here. `route` is where its model turns go, as for `run()`."""
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
-        self._check_resume_support()
+        if not self.harness.supports_interaction():
+            raise ValueError(
+                f"Harness {self.harness.config.id!r} cannot host a user. Set "
+                "SUPPORTS_RESUME to replay the conversation or implement resume() or session()."
+            )
         trace_id = uuid.uuid4().hex
         with scope(trace=short_id(trace_id), agent=self._log_name):
             params = self._rollout_params(
@@ -1238,36 +1199,36 @@ class Agent:
         interception — shared by `run` and `interaction`."""
         harness = self.harness
         skills = [*task.data.skills, *harness.config.skills]
-        if skills:
-            # Skill installations can hold run-specific state, such as RLM's package environment.
-            harness = type(harness)(
-                harness.config.model_copy(update={"skills": skills})
-            )
         if runtime is not None:
             _check_borrowed_placement(task, runtime, self.runtime_config)
             runtime_config = runtime.config
-            run_is_local = runtime.is_local
         else:
             runtime_config = resolve_runtime_config(
                 self.runtime_config, task, self._warned_resources
             )
-            run_is_local = runtime_is_local(runtime_config)
+        # Skill installations and split execution workers hold run-specific state,
+        # such as RLM's package environment or Codex's executor cwd.
+        harness = type(harness)(harness.config.model_copy(update={"skills": skills}))
+        # Build task tools at setup unless we must reject an unsupported pairing here.
+        tools = () if harness.SUPPORTS_MCP else task.toolsets(task.config)
         validate_pairing(
-            harness,
-            type(task),
-            runtime_config,
-            tools=[*task.toolsets(task.config), *shared_tools.values()],
+            harness, type(task), runtime_config, tools=shared_tools or tools
         )
-        timeouts = resolve_rollout_timeouts(self.timeout, task)
+        # A standalone agent's server predates any shared state credentials.
+        interception = self.interception
+        if interception is None and not any(
+            t.state_secret for t in shared_tools.values()
+        ):
+            interception = self._server
         return {
             "agent_config": self.config,
             "harness": harness,
             "route": route,
             "runtime_config": runtime_config,
-            "timeouts": timeouts,
+            "timeouts": resolve_rollout_timeouts(self.timeout, task),
             "limits": self.limits,
             "shared_tools": shared_tools,
-            "interception": self._interception_for(run_is_local, task, shared_tools),
+            "interception": interception,
             "runtime": runtime,
         }
 
@@ -1280,7 +1241,7 @@ class Agent:
             if task is not None
             else self.runtime_config
         )
-        async with provision_backend(config) as backend:
+        async with provision_backend(config, workspace=True) as backend:
             # Keep sandbox startup task-neutral: this box may later host another task.
             backend.env = dict(task.runtime_env()) if task is not None else {}
             yield backend.bind()

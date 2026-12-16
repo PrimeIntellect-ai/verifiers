@@ -21,18 +21,16 @@ from verifiers.v1.configs.agent import (
     agent_config_fields,
     resolve_agent,
 )
-from verifiers.v1.configs.env import EnvConfig, default_agent_harness
+from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.errors import EnvError, boundary
-from verifiers.v1.harness import Harness, HarnessConfig
 from verifiers.v1.interception import (
     Interception,
     make_interception,
-    requires_tunnel,
 )
 from verifiers.v1.mcp import SharedToolServer, serve_shared
 from verifiers.v1.restore import EpisodeCalls
-from verifiers.v1.runtimes import SubprocessConfig, runtime_is_local
+from verifiers.v1.runtimes import runtime_is_local
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, Trace, TraceTask
 from verifiers.v1.utils.format import format_time
@@ -110,42 +108,17 @@ class Env(ABC, Generic[ConfigT]):
                 "`eval <taskset-id>`)"
             )
         self.taskset = load_taskset(config.taskset)
-        self._default_harness = default_agent_harness(config.taskset.id)
-        task_cls = type(self.taskset).task_type()
-        self._task_cls: type[Task] = task_cls
-        self._agent_specs: dict[str, AgentConfig] = agent_config_fields(self.config)
-        if not self._agent_specs:
+        self._task_cls = type(self.taskset).task_type()
+        self._harnesses = {
+            name: load_harness(cfg) for name, cfg in config.agent_harnesses().items()
+        }
+        if not self._harnesses:
             raise ValueError(
                 f"{type(self).__name__} declares no agents; declare each as an "
                 "AgentConfig field on the env's config "
                 "(`solver: vf.AgentConfig = vf.AgentConfig()`) — the field name is "
                 "the agent's name. The single-agent case is SingleAgentEnv."
             )
-        # Same harness config -> one loaded object (harnesses are stateless values).
-        loaded: dict[str, Harness] = {}
-        self._harnesses: dict[str, Harness] = {}
-        for name, spec in self._agent_specs.items():
-            cfg = self._agent_harness(spec)
-            key = cfg.model_dump_json()
-            if key not in loaded:
-                loaded[key] = load_harness(cfg)
-            self._harnesses[name] = loaded[key]
-        warned: set[str] = set()
-        for name, harness in self._harnesses.items():
-            # Warn once per distinct harness; tool-less chat loops are exempt.
-            if (
-                harness.EXECUTES_CODE
-                and isinstance(self._agent_specs[name].runtime, SubprocessConfig)
-                and harness.config.id not in warned
-            ):
-                warned.add(harness.config.id)
-                logger.warning(
-                    "Harness %r is running in the subprocess runtime on the local system. "
-                    "Local files and settings may affect the evaluation; use subprocess only "
-                    "for debugging. Use --env.<role>.runtime.type docker or prime "
-                    "for an isolated run.",
-                    harness.config.id,
-                )
         # Serving resources, live only inside `serving()`; the env's agents borrow them.
         self._shared_tools: dict[str, SharedToolServer] = {}
         self._interception: Interception | None = None
@@ -193,10 +166,6 @@ class Env(ABC, Generic[ConfigT]):
 
     # --- machinery (the base owns everything below) -----------------------------
 
-    def _agent_harness(self, agent: AgentConfig) -> HarnessConfig:
-        """The role's harness config: its own pin, else the taskset's default."""
-        return agent.harness if agent.harness is not None else self._default_harness
-
     def _episode_agents(
         self,
         ctx: ModelContext,
@@ -219,7 +188,7 @@ class Env(ABC, Generic[ConfigT]):
                 model=ctx.model,
                 client=ctx.client,
                 sampling=ctx.sampling,
-                harness=self._default_harness,
+                harness=self._harnesses[name].config,
             )
             return _EpisodeAgent(
                 resolved,
@@ -235,8 +204,7 @@ class Env(ABC, Generic[ConfigT]):
                 calls=calls,
             )
 
-        agents = Agents(self.config, make)
-        return agents
+        return Agents(self.config, make)
 
     async def run_episode(
         self,
@@ -427,51 +395,32 @@ class Env(ABC, Generic[ConfigT]):
     async def serving(self):
         """Hold the env-level serving resources for the duration of an eval; plan and
         run slots inside. Torn down on exit (`stop()`, then the framework's)."""
-        async with self.shared_tools() as shared:
-            interception = make_interception(
+        local = all(
+            runtime_is_local(spec.runtime)
+            for spec in agent_config_fields(self.config).values()
+        )
+        servers = self.taskset.toolsets(self.taskset.config)
+        async with (
+            serve_shared(servers, harness_is_local=local) as shared,
+            make_interception(
                 self.config.interception,
-                requires_tunnel=self._requires_tunnel(shared),
+                requires_tunnel=not local,
                 state_service_secrets=tuple(
                     server.state_secret
                     for server in shared.values()
                     if server.state_secret
                 ),
-            )
-            async with interception:
-                self._shared_tools = shared
-                self._interception = interception
+            ) as interception,
+        ):
+            self._shared_tools = shared
+            self._interception = interception
+            try:
+                await self.start()
+                yield
+            finally:
                 try:
-                    await self.start()
-                    yield
+                    # Keep the same tools and interception available through stop().
+                    await self.stop()
                 finally:
-                    try:
-                        # stop() sees what start() saw; the framework unwinds after.
-                        await self.stop()
-                    finally:
-                        self._shared_tools = {}
-                        self._interception = None
-
-    def _runs_local(self) -> bool:
-        """Whether every role's runtime policy is local (any remote role means tunnels)."""
-        return all(
-            runtime_is_local(spec.runtime) for spec in self._agent_specs.values()
-        )
-
-    def _requires_tunnel(self, shared: dict[str, SharedToolServer]) -> bool:
-        """`requires_tunnel` over the consumers known before any rollout: role
-        runtimes, live `shared` servers, and the task class's tool servers
-        (`Task.toolsets` is a classmethod, so no task instance is needed)."""
-        task_cls = type(self.taskset).task_type()
-        configs = [
-            server.config for server in task_cls.toolsets(self.taskset.config.task)
-        ]
-        return requires_tunnel(self._runs_local(), configs, shared.values())
-
-    @contextlib.asynccontextmanager
-    async def shared_tools(self):
-        servers = self.taskset.toolsets(self.taskset.config)
-        if not servers:
-            yield {}
-            return
-        async with serve_shared(servers, harness_is_local=self._runs_local()) as shared:
-            yield shared
+                    self._shared_tools = {}
+                    self._interception = None

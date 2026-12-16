@@ -14,7 +14,7 @@ from urllib.parse import parse_qs
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
-from verifiers.v1.interception.relay import read_route
+from verifiers.v1.mcp.auth import authorized, read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
@@ -110,24 +110,6 @@ def _request_query(name: str) -> str | None:
     if len(values) > 1:
         raise ValueError(f"duplicate {name!r} state coordinate")
     return values[0] if values else None
-
-
-class MCPURL(str):
-    """A URL carrying a separate bearer credential for a tunneled MCP server."""
-
-    mcp_secret: str
-
-    def __new__(cls, url: str, secret: str):
-        value = super().__new__(cls, url)
-        value.mcp_secret = secret
-        return value
-
-
-def _authorized(headers: list[tuple[bytes, bytes]], secret: str) -> bool:
-    credentials = [value for name, value in headers if name.lower() == b"authorization"]
-    return len(credentials) == 1 and hmac.compare_digest(
-        credentials[0], f"Bearer {secret}".encode()
-    )
 
 
 def _die_with_parent() -> None:
@@ -301,7 +283,6 @@ class ServerBase(Generic[ConfigT, StateT]):
     def _serve(self) -> None:
         import asyncio
         import socket
-        from pathlib import Path
 
         import uvicorn
         from mcp.server.mcpserver import MCPServer
@@ -310,9 +291,9 @@ class ServerBase(Generic[ConfigT, StateT]):
 
         _die_with_parent()
         mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
+        if not mcp_secret:
+            raise ValueError("TOOL_SERVICE_MCP_SECRET is required to serve MCP")
         host = os.environ.get("MCP_HOST", "127.0.0.1")
-        # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
-        # before setup so an expensive setup does not block port discovery.
         # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
         # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
         # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
@@ -320,9 +301,16 @@ class ServerBase(Generic[ConfigT, StateT]):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
-        port_file = os.environ.get("MCP_PORT_FILE")
-        if port_file:
-            Path(port_file).write_text(str(sock.getsockname()[1]))
+        ready = os.environ.pop("MCP_READY_FD", None)
+        if ready is not None:
+            os.set_inheritable(int(ready), False)
+
+        class Server(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets)
+                if self.started and ready is not None:
+                    with os.fdopen(int(ready), "w") as pipe:
+                        print(sock.getsockname()[1], file=pipe)
 
         async def serve() -> None:
             import httpx
@@ -363,10 +351,9 @@ class ServerBase(Generic[ConfigT, StateT]):
 
                     async def app(scope, receive, send):
                         if (
-                            mcp_secret
-                            and scope["type"] == "http"
+                            scope["type"] == "http"
                             and scope.get("path") != HEALTH_PATH
-                            and not _authorized(scope.get("headers", []), mcp_secret)
+                            and not authorized(scope.get("headers", []), mcp_secret)
                         ):
                             await PlainTextResponse("unauthorized", status_code=401)(
                                 scope, receive, send
@@ -386,7 +373,7 @@ class ServerBase(Generic[ConfigT, StateT]):
                         finally:
                             _request_query_params.reset(token)
 
-                    server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
+                    server = Server(uvicorn.Config(app, log_level="critical"))
                     await server.serve(sockets=[sock])
             finally:
                 self._state_client = None

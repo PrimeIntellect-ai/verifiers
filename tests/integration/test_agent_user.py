@@ -1,9 +1,9 @@
-"""The task's non-root agent user: a scripted agent is denied root-only actions
-(agent-user), and every harness installs and runs as that user against a scripted
-upstream (agent-user-harness), on the runtimes that can switch users."""
+"""Run the harness against a workspace owned by a non-root agent user."""
 
 import pytest
 from grid import assert_one_branch, grid, runtimes_grid
+
+from verifiers.v1.utils.loaders import load_harness
 
 
 @pytest.mark.parametrize(
@@ -36,8 +36,7 @@ async def test_agent_user_cannot_act_as_root(run, harness_runtime):
     "harness,harness_runtime", grid(needs=("user",)), indirect=True
 )
 async def test_agent_user_harness(run, harness, harness_runtime, scripted_model):
-    """Each harness installs and runs a turn as a non-root agent user against a scripted
-    upstream, so the run fails only if the harness can't set up or run without root."""
+    """Each prepared harness can use the task's non-root workspace."""
     (episode,) = await run(
         "agent-user-harness",
         harness=harness,
@@ -48,3 +47,5 @@ async def test_agent_user_harness(run, harness, harness_runtime, scripted_model)
     assert_one_branch(trace, harness, forks=("mini-swe-agent",))
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.num_turns >= 1
+    assert trace.agent.runtime.id != trace.agent.harness_runtime.id
+    assert ("fuse_stats" in trace.info) == load_harness(harness).needs_workspace_fs

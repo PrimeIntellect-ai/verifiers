@@ -1,46 +1,43 @@
-import inspect
+import asyncio
 import json
-import logging
-import uuid
+from abc import abstractmethod
 from collections.abc import Sequence
+from pathlib import Path
 from types import ModuleType
+from typing import Literal, TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
 
-from verifiers.v1.clients import ModelContext
+from verifiers.v1 import errors
+from verifiers.v1.acp import ACPHarness
 from verifiers.v1.configs.harness import HarnessConfig
+from verifiers.v1.dialects import chat_stream
 from verifiers.v1.dialects.chat import message_to_wire
-from verifiers.v1.harnesses.utils import compaction, core, mcp
-from verifiers.v1.harnesses.utils.install import remove_dir
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
-from verifiers.v1.trace import Trace
-from verifiers.v1.types import Messages
-from verifiers.v1.utils import network
-from verifiers.v1.utils.logging import clip, get_logger
-
-logger = get_logger(__name__)
-
-PEP_723_END = "# ///\n"
-
-
-def bundle_program(program: str, *modules: ModuleType) -> str:
-    """Embed utils modules so PEP 723 programs need only their declared packages."""
-    metadata, body = program.split(PEP_723_END, 1)
-    sources = "\n".join(inspect.getsource(module) for module in modules)
-    return f"{metadata}{PEP_723_END}{sources}\n{body}"
-
-
-# The shared Null/Bash chat program is the utils modules themselves: `core` ends with
-# the `__main__` entry point, so the program text is only the script metadata. Secrets
-# use argv so tools do not inherit them.
-CHAT_PROGRAM = (
-    '# /// script\n# requires-python = ">=3.10"\n'
-    '# dependencies = ["openai", "mcp==2.3.0", "httpx", "httpx2", "tenacity", "certifi"]\n'
-    "# ///\n"
+from verifiers.v1.harness import ExecutionEnv, Harness
+from verifiers.v1.harnesses.utils import (
+    compaction,
+    core,
+    execution_bridge,
+    gate_client,
+    mcp,
+    process_proxy,
 )
-CHAT_PROGRAM_SOURCE = bundle_program(CHAT_PROGRAM, network, mcp, compaction, core)
+from verifiers.v1.harnesses.utils.remote_shell import (
+    WorkspaceShellTools,
+    shell_tool_names,
+)
+from verifiers.v1.runtimes import ProgramResult, process_worker, session_client
+from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.oom import confined_agent_command
+from verifiers.v1.runtimes.runtime import python_program, stage_program
+from verifiers.v1.types import Messages
+
+ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
+
+CHAT_PROGRAM = python_program(
+    core, session_client, chat_stream, mcp, compaction, errors
+)
 
 
 class CompactionConfig(BaseConfig):
@@ -56,119 +53,224 @@ class CompactionConfig(BaseConfig):
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
-def compaction_args(compaction: CompactionConfig | None) -> list[str]:
-    """Chat-program flags for a compaction policy; `None` leaves compaction off."""
-    if compaction is None:
-        return []
-    args = ["--compaction"]
-    if compaction.summarize_at_tokens is not None:
-        args.append(f"--summarize-at-tokens={compaction.summarize_at_tokens}")
-    if compaction.max_attempts is not None:
-        args.append(f"--compaction-attempts={compaction.max_attempts}")
-    return args
-
-
-async def stage_text(
-    runtime: Runtime,
-    trace: Trace,
-    name: str,
-    text: str,
-    *,
-    env: dict[str, str] | None = None,
-) -> str:
-    """Write `text` to a new file in `runtime` and return its path.
-
-    Prompt text reaches programs by file, never on argv: an agent's `pkill -f <word>`
-    kills every process whose command line contains the word, and Linux caps one
-    argument at 128 KiB. Each call gets its own path, so concurrent launches on one
-    trace do not collide. The program that reads the file deletes it."""
-    stem, dot, suffix = name.partition(".")
-    path = runtime.temp_path(
-        f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
+async def stage_tool_program(
+    env: ExecutionEnv, target: str, *, python: str | None = None, **options
+) -> list[str]:
+    """Package a Python agent or hook with the same fail-closed workspace gate."""
+    name = target.replace("-", "_")
+    main = Path(__file__).parents[1] / name / "program.py"
+    return await stage_program(
+        env.harness,
+        python_program(main, gate_client),
+        {
+            "api_key": env.secret,
+            "gate_url": env.gate_url,
+            "native_tools": []
+            if "process" in env.bridge.commands
+            else sorted(shell_tool_names(name)),
+            **options,
+        },
+        python=python,
     )
-    await runtime.write(path, text.encode())
-    return path
+
+
+async def stage_node_gate(
+    env: ExecutionEnv, root: str, plugin: Path, *, shell: str | None = None
+) -> None:
+    """Install a native plugin and its private connection settings in the harness."""
+    settings = {
+        "url": env.gate_url,
+        "secret": env.secret,
+        "native": sorted(shell_tool_names(shell))
+        if shell and "process" not in env.bridge.commands
+        else [],
+        # OpenClaw loads a private copy of the plugin in a different directory.
+        "readyFile": f"{root}/ready",
+    }
+    client = Path(__file__).with_name("gate_client.mjs")
+    await asyncio.gather(
+        env.harness.write(f"{root}/index{plugin.suffix}", plugin.read_bytes()),
+        env.harness.write(f"{root}/{client.name}", client.read_bytes()),
+        env.harness.write(f"{root}/gate.json", json.dumps(settings).encode()),
+    )
+
+
+async def worker_command(
+    env: ExecutionEnv,
+    worker: str,
+    *,
+    protocol: Literal["raw", "rlm", "prime", "codex"],
+    mcp_configs: dict[str, dict] | None = None,
+    module_dir: str | None = None,
+) -> list[str]:
+    """Connect the agent's stdio to a registered worker in the workspace."""
+    return await stage_program(
+        env.harness,
+        python_program(execution_bridge, session_client),
+        {
+            "base_url": env.base_url,
+            "secret": env.secret,
+            "worker": worker,
+            "protocol": protocol,
+            "mcp_configs": mcp_configs or {},
+            "module_dir": module_dir,
+        },
+    )
+
+
+class SyscallProxyConfig(HarnessConfig):
+    process_proxy: Literal[False, "syscall"] = False
+    """Experimental Linux x86-64 routing of child execs to the workspace."""
+
+
+class ProcessProxyConfig(HarnessConfig):
+    process_proxy: bool | Literal["syscall"] = False
+    """Route supported native tool subprocesses through the workspace execution bridge."""
+
+
+async def stage_process_proxy(
+    env: ExecutionEnv, adapter: ModuleType | None = None
+) -> list[str]:
+    modules = (process_proxy,) if adapter else ()
+    return await stage_program(
+        env.harness,
+        python_program(
+            adapter or process_proxy,
+            *modules,
+            process_worker,
+            execution_bridge,
+            session_client,
+        ),
+        {
+            "url": env.base_url,
+            "secret": env.secret,
+            "root": env.workspace.info.workdir,
+            "config": env.agent_dir,
+        },
+        prefix=f"{env.agent_dir}/proxy",
+    )
+
+
+# Source role, executable, exact argv (or a prefix for dynamic launchers), destination role.
+LocalExec = tuple[str, str, list[str] | dict[str, list[str]], str]
+
+
+async def stage_supervisor(
+    env: ExecutionEnv,
+    command: list[str],
+    edges: Sequence[LocalExec] = (),
+    adapter: ModuleType | None = None,
+) -> list[str]:
+    """Keep only the trusted root and its declared launcher transitions local."""
+    relay = await stage_process_proxy(env, adapter)
+    return await stage_program(
+        env.harness,
+        python_program(Path(__file__).with_name("exec_supervisor.py")),
+        {"command": command, "edges": edges, "relay": [*relay, "--exec"]},
+        prefix=f"{env.agent_dir}/supervisor",
+    )
+
+
+class MountedACPHarness(ACPHarness[ConfigT]):
+    """Native files use the mounted workspace. Shell commands run in the workspace."""
+
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+    NEEDS_WORKSPACE_FS = True
+    SUPPORTS_SKILLS = True
+
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        if (
+            isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig))
+            and self.config.process_proxy
+        ):
+            await connection.register_process_worker()
+
+    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
+        handler = WorkspaceShellTools(
+            connection.runtime,
+            self.HARNESS_TARGET.replace("-", "_"),
+            tuple(self.config.disabled_tools or ()),
+        )
+        if (
+            isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig))
+            and self.config.process_proxy
+        ):
+            # Still require a sampled, approved call. Leave execution to the
+            # native tool so the gate doesn't also run the command itself.
+            handler.native_tools = frozenset()
+        return handler
+
+
+class ChatHarness(Harness[ConfigT]):
+    """Built-in harnesses that use the same chat loop and tool gate."""
+
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
+    SUPPORTS_RESUME = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    @abstractmethod
+    def _chat_options(self) -> tuple[str | None, list[str], CompactionConfig | None]:
+        """System preamble, native tools and compaction policy."""
+
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
+        system, prompt = self.resolve_prompt(env.data)
+        preamble, tools, policy = self._chat_options()
+        # On default resume the transcript can already include the harness prompt.
+        if preamble and not (
+            system is None
+            and isinstance(prompt, list)
+            and any(m.role == "system" and m.content == preamble for m in prompt)
+        ):
+            system = f"{preamble}\n\n{system}" if system else preamble
+        return await launch_chat_program(
+            self.config,
+            env,
+            system,
+            prompt,
+            tools=tools,
+            policy=policy,
+        )
 
 
 async def launch_chat_program(
-    source: str,
     config: HarnessConfig,
-    ctx: ModelContext,
-    trace: Trace,
-    runtime: Runtime,
-    endpoint: str,
-    secret: str,
-    mcp_urls: dict[str, str],
+    env: ExecutionEnv,
     system_prompt: str | None,
     prompt: str | Messages | None,
     *,
-    extra_args: Sequence[str] = (),
-    env: dict[str, str] | None = None,
-    activate: bool = True,
+    tools: Sequence[str] = (),
+    policy: CompactionConfig | None = None,
 ) -> ProgramResult:
-    """Prepare and run a standalone chat program with the shared wire arguments."""
-    args = [
-        f"--base-url={endpoint}",
-        f"--api-key={secret}",
-        f"--model={ctx.model}",
-        *extra_args,
-    ]
-    process_env = env if env is not None else {**config.resolved_env}
-    prompt_files = []
-    try:
-        if system_prompt:
-            path = await stage_text(
-                runtime, trace, "system-prompt.txt", system_prompt, env=process_env
-            )
-            prompt_files.append(path)
-            args.append(f"--system-prompt-file={path}")
-        if mcp_urls:
-            mcp_headers = config.resolve_mcp_headers(mcp_urls)
-            args.append(
-                "--mcp-config="
-                + json.dumps(
-                    {
-                        "mcpServers": {
-                            name: {
-                                "url": url,
-                                "headers": mcp_headers.get(name, {}),
-                                "timeout": config.tool_timeout,
-                            }
-                            for name, url in mcp_urls.items()
-                        }
-                    }
-                )
-            )
-        if isinstance(prompt, str):
-            initial = [{"role": "user", "content": prompt}] if prompt else []
-        else:
-            initial = [message_to_wire(message) for message in prompt or []]
-        if initial:
-            path = await stage_text(
-                runtime,
-                trace,
-                "initial-messages.json",
-                json.dumps(initial),
-                env=process_env,
-            )
-            prompt_files.append(path)
-            args.append(f"--initial-messages-file={path}")
-        program = await runtime.prepare_uv_script(
-            source, config.resolved_env, activate=activate
-        )
-        return await runtime.run(
-            [*program, *args], process_env, program=current_program.get()
-        )
-    finally:
-        for path in prompt_files:
-            try:
-                await remove_dir(runtime, path, "prompt file")
-            except Exception as error:
-                # Teardown is the backstop if the runtime is gone or the agent
-                # changed permissions. Preserve the result or original failure.
-                logger.warning(
-                    "Failed to clean up prompt file - %s: %s",
-                    type(error).__name__,
-                    clip(str(error)),
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
+    """Run the chat loop in the harness, with every tool call gated."""
+    messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+    if isinstance(prompt, str):
+        if prompt:
+            messages.append({"role": "user", "content": prompt})
+    else:
+        messages.extend(message_to_wire(message) for message in prompt or [])
+    request = core.ChatRequest(
+        session_url=env.base_url,
+        api_key=env.secret,
+        model=env.ctx.model,
+        messages=messages,
+        tools=list(tools),
+        edit_root=env.workspace.info.workdir if "edit" in tools else None,
+        compaction=policy.model_dump(exclude_none=True) if policy is not None else None,
+        servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),
+    )
+    return await run_python_program(
+        env, config.resolved_env, CHAT_PROGRAM, vars(request)
+    )
+
+
+async def run_python_program(
+    env: ExecutionEnv, process_env: dict[str, str], program: bytes, request: dict
+) -> ProgramResult:
+    """Pass a program its private JSON request file as the only argument."""
+    command = await stage_program(env.harness, program, request)
+    return await env.harness.run(
+        confined_agent_command(command), process_env, program=env.program
+    )

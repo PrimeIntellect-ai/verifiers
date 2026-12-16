@@ -50,9 +50,11 @@ pre-plug them as class defaults) — and `Task.score` builds and runs it after t
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
+from openai.lib._parsing import type_to_response_format_param
 from openai.types.chat.completion_create_params import (
     CompletionCreateParamsNonStreaming,
 )
@@ -60,6 +62,7 @@ from pydantic import BaseModel
 from typing_extensions import TypeVar
 
 from verifiers.v1.clients.base import build_async_openai
+from verifiers.v1.configs.client import BaseClientConfig
 from verifiers.v1.configs.judge import (
     JudgeConfig,
     judge_key,
@@ -84,6 +87,62 @@ class JudgeResponse(BaseModel, Generic[ParsedT]):
 
 
 JudgeView = Literal["last_reply", "full_trace"]
+
+
+class JudgeResult(BaseModel):
+    """The billed reply, before the caller applies its schema or scoring function."""
+
+    response: JudgeResponse[Any]
+    refusal: str | None = None
+    finish_reason: str | None = None
+    answers: dict | None = None
+
+
+class JudgeRequest(BaseModel):
+    """One provider call. Only the evaluator resolves the endpoint credentials."""
+
+    config: BaseClientConfig
+    name: str
+    body: dict[str, Any]
+    decision: bool = False
+    trace_state: dict[str, Any] | None = None
+
+    async def run(self) -> JudgeResult:
+        proxy = _judge_gateway_proxy.get()
+        return await proxy(self) if proxy else await self.fetch()
+
+    async def fetch(self) -> JudgeResult:
+        if self.decision:
+            from verifiers.v1.judges.decision import _post_evaluation
+
+            return await _post_evaluation(self)
+        async with build_async_openai(self.config) as client:
+            completion = await client.chat.completions.create(**self.body)
+        choice = completion.choices[0]
+        return JudgeResult(
+            response=JudgeResponse(
+                text=choice.message.content or "",
+                usage=Usage.from_openai(completion.usage),
+            ),
+            refusal=choice.message.refusal,
+            finish_reason=choice.finish_reason,
+        )
+
+    def record(self, trace: Trace, response: JudgeResponse) -> None:
+        if self.decision:
+            logged = self.body.copy()
+            if images := logged.pop("images", None):
+                logged["image_count"] = len(images)
+            if self.trace_state is not None:
+                logged["state"] = self.trace_state
+        else:
+            logged = {key: self.body[key] for key in ("model", "messages")}
+        trace.record_judge_call(name=self.name, request=logged, response=response)
+
+
+_judge_gateway_proxy: ContextVar[
+    Callable[[JudgeRequest], Awaitable[JudgeResult]] | None
+] = ContextVar("vf_judge_gateway_proxy", default=None)
 
 
 def judge_question(task: TaskData, question_field: str) -> str:
@@ -199,46 +258,31 @@ class Judge(Generic[ParsedT, ConfigT]):
         }
         kwargs.update(request_options)
 
-        response: JudgeResponse[Any] | None = None
+        if schema is not None:
+            kwargs["response_format"] = type_to_response_format_param(schema)
+        request = JudgeRequest(config=self.config, name=self.reward_name, body=kwargs)
+        result = await request.run()
+        response = result.response
         try:
-            async with build_async_openai(self.config) as client:
-                if schema is not None:
-                    completion = await client.beta.chat.completions.parse(
-                        response_format=schema, **kwargs
+            if schema is not None:
+                if result.refusal is not None:
+                    raise RuntimeError(
+                        f"judge refused structured output: {result.refusal}"
                     )
-                    choice = completion.choices[0]
-                    response = JudgeResponse(
-                        text=choice.message.content or "",
-                        parsed=choice.message.parsed,
-                        usage=Usage.from_openai(completion.usage),
+                if not response.text or result.finish_reason in (
+                    "length",
+                    "content_filter",
+                ):
+                    raise RuntimeError(
+                        f"judge returned no parseable structured output (finish_reason={result.finish_reason})"
                     )
-                    if choice.message.refusal is not None:
-                        raise RuntimeError(
-                            f"judge refused structured output: {choice.message.refusal}"
-                        )
-                    if response.parsed is None:
-                        raise RuntimeError(
-                            f"judge returned no parseable structured output (finish_reason={choice.finish_reason})"
-                        )
-                else:
-                    completion = await client.chat.completions.create(**kwargs)
-                    response = JudgeResponse(
-                        text=completion.choices[0].message.content or "",
-                        usage=Usage.from_openai(completion.usage),
-                    )
+                response.parsed = schema.model_validate_json(response.text)
             if parse is not None:
                 response.parsed = parse(response)
             return response
         finally:
-            if trace is not None and response is not None:
-                trace.record_judge_call(
-                    name=self.reward_name,
-                    request={
-                        "model": kwargs["model"],
-                        "messages": kwargs["messages"],
-                    },
-                    response=response,
-                )
+            if trace is not None:
+                request.record(trace, response)
 
     async def evaluate(
         self, *, trace: Trace | None = None, **fields: Any

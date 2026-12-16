@@ -6,6 +6,7 @@ import os
 
 import pytest
 from conftest import CI_RETRIES
+from service_harnesses import ServiceHarness
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.agent import TimeoutConfig
@@ -20,22 +21,6 @@ from verifiers.v1.tasksets.harbor.taskset import (
 SOLVERS: dict[str, list] = {}
 
 IMAGE = "python:3.11-slim"
-
-
-class ServiceHarness(vf.Harness):
-    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
-        return await runtime.run(
-            [
-                "python",
-                "-c",
-                (
-                    "import urllib.request; "
-                    "url = open('/app/service-url').read(); "
-                    "open('/app/answer', 'wb').write(urllib.request.urlopen(url, timeout=15).read())"
-                ),
-            ],
-            {},
-        )
 
 
 class ServiceTask(HarborTask):

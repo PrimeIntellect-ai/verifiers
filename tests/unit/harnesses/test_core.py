@@ -2,12 +2,18 @@
 streamed reasoning fields of the successful attempt into one assistant message."""
 
 import json
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from openai import AsyncOpenAI
 
-from verifiers.v1.harnesses.utils.core import chat
+from verifiers.v1.harnesses.utils.compaction import Compactor
+from verifiers.v1.harnesses.utils.core import chat, run_chat_loop
+from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM
+from verifiers.v1.runtimes.session_client import SessionClient
 
 
 def chunk(text: str, finish_reason: str | None = None) -> dict:
@@ -42,7 +48,23 @@ def chunk(text: str, finish_reason: str | None = None) -> dict:
 
 @pytest.mark.parametrize("interruption", [None, "disconnect", "timeout", "eof"])
 async def test_chat_preserves_streamed_reasoning(interruption):
-    events = [chunk("Plan: "), chunk("call ls", "stop")]
+    events = [chunk("Plan: "), chunk("call ls", "tool_calls")]
+    events[0]["choices"][0]["delta"]["tool_calls"] = [
+        {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":'},
+        }
+    ]
+    events[1]["choices"][0]["delta"]["tool_calls"] = [
+        {"index": 0, "function": {"arguments": '"ls"}'}}
+    ]
+    events[1]["usage"] = {
+        "prompt_tokens": 8,
+        "completion_tokens": 2,
+        "total_tokens": 10,
+    }
     content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
     content += "data: [DONE]\n\n"
 
@@ -95,6 +117,14 @@ async def test_chat_preserves_streamed_reasoning(interruption):
     assert all(r.content == requests[0].content for r in requests)
     assert all(stream.closed for stream in streams)
     message = completion.choices[0].message.model_dump(exclude_none=True)
+    assert completion.usage.total_tokens == 10
+    assert message["tool_calls"] == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+        }
+    ]
     assert message["role"] == "assistant"
     assert message["reasoning"] == "Plan: call ls"
     assert message["reasoning_content"] == "Plan: call ls"
@@ -108,3 +138,67 @@ async def test_chat_preserves_streamed_reasoning(interruption):
             "text": "Plan: call ls",
         }
     ]
+
+
+def test_chat_requires_a_session(tmp_path):
+    request = tmp_path / "chat.json"
+    request.write_text(
+        json.dumps(
+            {
+                "api_key": "k",
+                "model": "test",
+                "messages": [],
+                "tools": [],
+                "servers": {},
+                "edit_root": None,
+                "compaction": None,
+            }
+        )
+    )
+    program = tmp_path / "chat.pyz"
+    program.write_bytes(CHAT_PROGRAM)
+    result = subprocess.run(
+        [sys.executable, "-I", str(program), str(request)],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode and "session_url" in result.stderr
+    assert not request.exists()
+
+
+async def test_run_chat_loop_refuses_local_edit(tmp_path):
+    target = tmp_path / "note.txt"
+    target.write_text("before")
+    call = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(
+            name="edit",
+            arguments=json.dumps(
+                {"path": str(target), "old_str": "before", "new_str": "after"}
+            ),
+        ),
+    )
+    msg = SimpleNamespace(
+        tool_calls=[call],
+        model_dump=lambda exclude_none=True: {"role": "assistant"},
+    )
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    class FakeCompactor(Compactor):
+        def __init__(self):
+            self.enabled = False
+            self.threshold = None
+
+        async def complete(self, messages):
+            return completion, messages
+
+    args = SimpleNamespace(edit_root=None)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"action": "allow"})
+    )
+    async with SessionClient("https://gate.test", "k", transport=transport) as client:
+        with pytest.raises(RuntimeError, match="allowed local execution"):
+            await run_chat_loop(args, FakeCompactor(), [], {}, {}, client)
+    assert target.read_text() == "before"

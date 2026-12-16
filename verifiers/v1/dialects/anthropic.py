@@ -611,6 +611,9 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                 continue
             if block is not None:
                 block["content"] = content_to_wire(new.content)
+                # ACP reports a refused local command even when the workspace ran it.
+                if isinstance(new, ToolMessage) and new.is_error is not None:
+                    block["is_error"] = new.is_error
                 continue
             replacement = content_to_wire(new.content)
             if isinstance(native.get("content"), str):

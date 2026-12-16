@@ -104,7 +104,7 @@ These values can be overridden on the CLI with `--env.taskset.num-tasks` and `--
 Each single-agent rollout runs through five stages:
 
 1. **Task `setup`** prepares files, repositories, or background services in the sandbox.
-2. **Harness setup** prepares the agent program inside the runtime.
+2. **Harness setup** connects the agent to the workspace and prepares any native workers there.
 3. **Agent execution** runs the model and its tools until completion or a stop condition.
 4. **Task `finalize`** captures any outputs or state needed for scoring and inspection before tests mutate the workspace.
 5. **Scoring** runs metrics, rewards, and judges, after which the runtime is torn down.
@@ -274,9 +274,10 @@ class SearchTaskset(vf.Taskset[vf.Task, SearchConfig]):
 
 Tools defined on `Taskset.toolsets(config)` run in a server shared across a worker's rollouts and take a `vf.SharedToolsetConfig`. When each rollout needs its own isolated tool server, define `Task.toolsets(config)` on the task class instead and store a `vf.ToolsetConfig` on your `TaskConfig`.
 
-A toolset's config controls where the MCP server runs:
+Choose where to run the MCP server in the toolset config.
 
-- **Host subprocess (default)** — launches the server as a local subprocess with its own filesystem.
+- **Host subprocess (default)** runs beside the evaluator. Remote harnesses reach it through an authenticated route on the existing evaluator tunnel. State updates stay on the host.
+- **`runtime = { type = "prime", ... }`** runs in a [private tool VM](runtimes.md) on the rollout LAN or, for a shared server, a separate LAN for the evaluation.
 - **`service = "<name>"`** (per-task toolsets on Prime) — runs the tool server inside a named native VM from the task's `ServicesSpec`. The harness reaches it over the rollout's private network by its LAN hostname.
 - **`runtime = { type = "docker", ... }`** — runs the tool server in its own dedicated container.
 - **`url = "https://.../mcp"`** — connects to an already-running streamable-HTTP MCP server instead of launching one.

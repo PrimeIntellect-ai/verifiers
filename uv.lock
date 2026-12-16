@@ -3324,7 +3324,7 @@ toml = [
 
 [[package]]
 name = "prime-sandboxes"
-version = "0.5.20"
+version = "0.5.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -3336,9 +3336,9 @@ dependencies = [
     { name = "pyqwest" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/70/96/8542755f405e6290ec844a3e75bb2c8ee80cc008016f2d6bdf363b9d7d6d/prime_sandboxes-0.5.20.tar.gz", hash = "sha256:b38819c175d82885edfad67f6accdaf58e635803565e2028b623a5ebede9f749", size = 188046, upload-time = "2026-11-29T05:12:41.569Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/31/660103140c13e8c677dfcbb3af1f298f18906f4b4cde1d73ca56d053fec7/prime_sandboxes-0.5.25.tar.gz", hash = "sha256:cc2433ecb1ed6c0f9a575b58a86f982eb0dab316aeb6914195e1326ed3f6e530", size = 221449, upload-time = "2026-12-10T23:27:45.775Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/57/77/2bae7703e9fcc48daa6512682cc881fd9fccc079685434569f9b1f74b32f/prime_sandboxes-0.5.20-py3-none-any.whl", hash = "sha256:108232e4aec1708151a7a20a153f58b80634bd33bfd2b1a4e21c84bd5dcd3ce3", size = 115666, upload-time = "2026-11-29T05:12:40.047Z" },
+    { url = "https://files.pythonhosted.org/packages/25/67/157265a2a6925d68bccb14c535e19752767bce49410b2d50741752a46375/prime_sandboxes-0.5.25-py3-none-any.whl", hash = "sha256:f587485e23b64b212ef358e87d28fbb1a4c5dd4fe0e68e6bed419237b769a243", size = 136559, upload-time = "2026-12-10T23:27:44.188Z" },
 ]
 
 [[package]]

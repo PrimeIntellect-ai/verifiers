@@ -26,7 +26,7 @@ from verifiers.v1.runtimes.backends.prime import leased_client
 from verifiers.v1.runtimes.base import RuntimeBackend, RuntimeProcess
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_project
 from verifiers.v1.runtimes.private_network import lan_host
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.paths import CACHE_DIR
 from verifiers.v1.utils.retries import retrying
@@ -757,7 +757,8 @@ class NativeProcesses:
     processes: dict[str, RuntimeProcess] = field(default_factory=dict)
 
     async def start(self, deployment) -> None:
-        async def prepare_service(name: str, backend: RuntimeBackend) -> None:
+        async def prepare_service(name: str) -> None:
+            backend = deployment.target_backends[name]
             service = self.services[name]
             runtime = backend.bind().with_user(None).with_env({})
             backend.env = service.env
@@ -887,21 +888,9 @@ class NativeProcesses:
                             f"Native Compose VM {name!r} lacks {', '.join(missing)}"
                         )
 
-            async with asyncio.TaskGroup() as service_group:
-                service_group.create_task(configure_network())
-                service_group.create_task(configure_vm())
+            await run_concurrently(configure_network(), configure_vm())
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                for name in self.services:
-                    group.create_task(
-                        prepare_service(name, deployment.target_backends[name])
-                    )
-        except ExceptionGroup as failed:
-            err = failed
-            while isinstance(err, ExceptionGroup):
-                err = err.exceptions[0]
-            raise err
+        await run_concurrently(*(prepare_service(name) for name in self.services))
         started = {name: asyncio.Event() for name in self.services}
         healthy = {}
         completed = {

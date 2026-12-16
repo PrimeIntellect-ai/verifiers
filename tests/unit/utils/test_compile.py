@@ -19,19 +19,19 @@ class BoxedTask(vf.Task):
 
 
 def test_in_house_loops_run_on_the_host() -> None:
-    for harness_id in ("null", "bash"):
-        validate_pairing(harness(harness_id), vf.Task, SubprocessConfig())
+    validate_pairing(harness("null"), vf.Task, SubprocessConfig())
 
 
-def test_agent_programs_need_a_container() -> None:
-    with pytest.raises(ValueError, match="needs a container runtime"):
-        validate_pairing(harness("codex"), vf.Task, SubprocessConfig())
-    validate_pairing(harness("codex"), vf.Task, DockerConfig())
+def test_code_executing_harnesses_need_a_container() -> None:
+    for harness_id in ("bash", "codex"):
+        with pytest.raises(ValueError, match="needs a container runtime"):
+            validate_pairing(harness(harness_id), vf.Task, SubprocessConfig())
+        validate_pairing(harness(harness_id), vf.Task, DockerConfig())
 
 
 def test_a_boxed_task_needs_a_container() -> None:
     with pytest.raises(ValueError, match="BoxedTask needs a container runtime"):
-        validate_pairing(harness("bash"), BoxedTask, SubprocessConfig())
+        validate_pairing(harness("null"), BoxedTask, SubprocessConfig())
     validate_pairing(harness("bash"), BoxedTask, DockerConfig())
 
 
@@ -47,4 +47,8 @@ def test_skills_need_a_harness_that_discovers_them(tmp_path) -> None:
     (tmp_path / "SKILL.md").write_text("# a skill\n")
     with pytest.raises(ValueError, match="no native skill support"):
         validate_pairing(harness("bash", skills=[tmp_path]), vf.Task, DockerConfig())
-    validate_pairing(harness("claude-code", skills=[tmp_path]), vf.Task, DockerConfig())
+    claude = harness("claude-code", skills=[tmp_path])
+    validate_pairing(claude, vf.Task, vf.PrimeConfig())
+    with pytest.raises(ValueError, match="trust_workspace_files"):
+        validate_pairing(claude, vf.Task, DockerConfig())
+    validate_pairing(claude, vf.Task, DockerConfig(trust_workspace_files=True))

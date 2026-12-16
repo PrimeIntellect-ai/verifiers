@@ -180,14 +180,10 @@ async def scoring_session(
         ),
         judge_only=True,
     )
-    async with serve_interception(interception, runtime, session, [], {}) as (
-        base_url,
-        token,
-        _,
-    ):
+    async with serve_interception(interception, runtime, session, {}) as slot:
         connection = {
-            "base_url": runtime.host_url(f"{base_url.rstrip('/')}/v1"),
-            "api_key": token,
+            "base_url": f"{slot.url(runtime)}/v1",
+            "api_key": slot.model_secret,
         }
         bound = runtime.with_env(
             {
@@ -435,7 +431,6 @@ async def grade_submission(
     deployment = Deployment(
         runtime.backend, borrowed_runtime=runtime, env=dict(runtime.env)
     )
-    await deployment.start()
     try:
         await grade_task(grader, trace, config, task.data.timeout, policy, deployment)
     except TimeoutError:

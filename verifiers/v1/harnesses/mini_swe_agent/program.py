@@ -1,13 +1,11 @@
-# /// script
-# requires-python = ">=3.10,<3.15"
-# dependencies = ["mini-swe-agent=={version}", "litellm[proxy]==1.110.0"]
-# ///
-
+import json
 import sys
-from pathlib import Path
 
+from minisweagent.environments.local import LocalEnvironment
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.run.mini import app
+
+from verifiers.v1.harnesses.utils.gate_client import ToolGate
 
 # LiteLLM nests OpenRouter `reasoning` and `reasoning_details` under
 # `provider_specific_fields` and sends them nested on replay; promote them back
@@ -42,12 +40,59 @@ def _prepare_with_reasoning_details(self, messages):
 
 LitellmModel._prepare_messages_for_api = _prepare_with_reasoning_details
 
-# The harness passes the task as a file. Expanding it in sys.argv keeps it out of
-# this process's /proc/<pid>/cmdline, which stays as exec'd.
-index = sys.argv.index("--task-file")
-task_file = Path(sys.argv[index + 1])
-sys.argv[index : index + 2] = ["--task", task_file.read_text(encoding="utf-8")]
-task_file.unlink()
+gate = ToolGate()
+native_execute = LocalEnvironment.execute
+
+
+def execute(self, action, cwd="", *, timeout=None):
+    verdict = gate(
+        "bash", {"command": action.get("command", "")}, action.get("tool_call_id")
+    )
+    if verdict["action"] == "allow":
+        return native_execute(self, action, cwd=cwd, timeout=timeout)
+    content = verdict["message"]["content"]
+    try:
+        output = json.loads(content)
+    except (TypeError, ValueError):
+        output = None
+    if not isinstance(output, dict) or not output.pop("_vf_shell_result", False):
+        # A hook can supply a synthetic result without executing a command.
+        text = content if isinstance(content, str) else json.dumps(content)
+        output = {"output": text, "returncode": 0, "exception_info": ""}
+    self._check_finished(output)
+    return output
+
+
+LocalEnvironment.execute = execute
+
+# Set the CLI options in process, keeping the prompt and credentials off argv.
+config = gate.config
+sys.argv[1:] = [
+    "--model",
+    config.model,
+    "--model-class",
+    "litellm",
+    "--task",
+    config.prompt,
+    "--exit-immediately",
+    "--yolo",
+    "-c",
+    "mini",
+    "-c",
+    "agent.cost_limit=0",
+    "-c",
+    f"environment.timeout={config.timeout}",
+    "-c",
+    "model.cost_tracking=ignore_errors",
+    "-c",
+    "model.model_kwargs.custom_llm_provider=openai",
+    "-c",
+    "model.model_kwargs.parallel_tool_calls=true",
+    "-c",
+    f"model.model_kwargs.api_base={config.base_url}",
+    "-c",
+    f"model.model_kwargs.api_key={config.api_key}",
+]
 
 agent = app(standalone_mode=False)
 if isinstance(agent, int):
@@ -58,4 +103,4 @@ if (
     messages
     and messages[-1].get("extra", {}).get("exit_status") == "RepeatedFormatError"
 ):
-    sys.exit(int("{repeated_format_error_exit_code}"))
+    sys.exit(config.format_exit_code)

@@ -1025,3 +1025,14 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
     )
     trace.calls.append(vf.ModelCall(finish_reason=response.finish_reason))
     assert trace.is_truncated
+
+
+def test_chat_stream_accumulates_fragmented_tool_names():
+    from verifiers.v1.dialects.chat_stream import ChatStream
+
+    stream = ChatStream()
+    for name, args in [("get_", "{"), ("weather", "}")]:
+        tool = {"index": 0, "function": {"name": name, "arguments": args}}
+        stream.add({"choices": [{"delta": {"tool_calls": [tool]}}]})
+    (call,) = stream.completion()["choices"][0]["message"]["tool_calls"]
+    assert call["function"] == {"name": "get_weather", "arguments": "{}"}

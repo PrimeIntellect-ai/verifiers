@@ -1,0 +1,88 @@
+name: Publish harness images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - images/harness/Dockerfile
+      - .github/workflows/harness-image.yml
+      - pyproject.toml
+
+permissions:
+  contents: read
+
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - id: discover
+        run: |
+          uv run python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from verifiers.v1.utils.loaders import builtin_harness_ids, load_harness, harness_config_type
+
+          images = {}
+          for hid in builtin_harness_ids():
+              h = load_harness(harness_config_type(hid)(id=hid))
+              target = h.HARNESS_TARGET
+              images[target] = {
+                  "target": target,
+                  "image": h.harness_image("docker"),
+                  "prime_image": h.harness_image("prime").rsplit("/", 1)[-1],
+              }
+          print("matrix=" + json.dumps({"include": list(images.values())}))
+          PY
+
+  publish:
+    needs: targets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.targets.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: images/harness/Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ matrix.image }}
+
+  publish-prime:
+    needs: [targets, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - name: Publish VM images to Prime registry
+        env:
+          MATRIX: ${{ needs.targets.outputs.matrix }}
+          PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
+          PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
+        run: |
+          if [ -z "${PRIME_API_KEY:-}" ]; then
+            echo "PRIME_API_KEY not set; skipping Prime image publish"
+            exit 0
+          fi
+          manifest="$(mktemp --suffix=.jsonl)"
+          jq -c '.include[] | {source: .image, image: .prime_image}' <<< "$MATRIX" > "$manifest"
+          uvx --from prime prime images push-bulk \
+            --manifest "$manifest" \
+            --public \
+            --plain

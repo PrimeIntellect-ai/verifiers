@@ -1,8 +1,6 @@
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
-
-from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.interception import (
     BaseInterceptionConfig,
@@ -12,42 +10,17 @@ from verifiers.v1.configs.interception import (
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.interception.base import Interception, Slot
+from verifiers.v1.interception.launcher import HarnessSessionHandle
 from verifiers.v1.interception.pool import (
     ElasticInterceptionPool,
     StaticInterceptionPool,
 )
 from verifiers.v1.interception.server import InterceptionServer
-from verifiers.v1.runtimes import Runtime, runtime_is_local
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.session import RolloutSession
 
 if TYPE_CHECKING:
     from verifiers.v1.mcp import SharedToolServer
-
-
-def requires_tunnel(
-    harness_is_local: bool,
-    server_configs: Iterable[BaseConfig] = (),
-    shared: "Iterable[SharedToolServer]" = (),
-) -> bool:
-    """Whether the interception must be exposed via a tunnel — some consumer is off the
-    host network: the harness itself, a live `shared` server in a remote runtime, or a
-    tool server config placing one there (each reaches the `/state` channel from
-    its own runtime). Task-format adapters share the harness's locality. Skipped as
-    non-consumers: a config-`url` server (external —
-    it connects out), and an `external` shared server (outside the state machinery
-    entirely). False means every consumer reaches the server at localhost."""
-    from verifiers.v1.mcp.toolset import BaseToolsetConfig
-
-    if not harness_is_local:
-        return True
-    if any(not s.external and not s.local for s in shared):
-        return True
-    return any(
-        isinstance(config, BaseToolsetConfig)
-        and not config.url
-        and not runtime_is_local(config.runtime)
-        for config in server_configs
-    )
 
 
 def make_interception(
@@ -71,7 +44,6 @@ async def serve_interception(
     interception: Interception | None,
     runtime: Runtime,
     session: RolloutSession,
-    servers: list,
     shared_tools: "dict[str, SharedToolServer]",
 ) -> AsyncIterator[Slot]:
     """A slot on the shared interception when one was injected (its owner keeps the
@@ -82,13 +54,8 @@ async def serve_interception(
         async with interception.acquire(session) as slot:
             yield slot
         return
-    tunneled = requires_tunnel(
-        runtime.is_local,
-        [server.config for server in servers],
-        shared_tools.values(),
-    )
     server = InterceptionServer(
-        requires_tunnel=tunneled,
+        requires_tunnel=not runtime.is_local,
         state_service_secrets=tuple(
             tool.state_secret for tool in shared_tools.values() if tool.state_secret
         ),
@@ -101,6 +68,7 @@ __all__ = [
     "BaseInterceptionConfig",
     "ElasticInterceptionPool",
     "ElasticInterceptionPoolConfig",
+    "HarnessSessionHandle",
     "Interception",
     "InterceptionConfig",
     "InterceptionServer",
@@ -109,6 +77,5 @@ __all__ = [
     "StaticInterceptionPool",
     "StaticInterceptionPoolConfig",
     "make_interception",
-    "requires_tunnel",
     "serve_interception",
 ]
