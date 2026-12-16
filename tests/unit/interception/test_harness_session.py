@@ -250,6 +250,59 @@ async def test_judge_replay_keeps_evidence_out_of_the_trace(
         assert [u.prompt_tokens for u in t.extra_usage] == [7]
 
 
+@pytest.mark.parametrize("configured", [False, True])
+async def test_gateway_judge_only_reaches_task_endpoints(
+    session_server, monkeypatch, configured
+):
+    from openai.types.chat import ChatCompletion
+
+    from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
+
+    server, _ = session_server
+    vm = server.session
+    trace = vf.Trace(agent=vm.trace.agent, task=vm.trace.task)
+    host = RolloutSession(vm.route, trace, workspace_auth_provider=AsyncMock())
+    config = vf.ReferenceJudgeConfig(
+        base_url="http://judge.invalid/v1",
+        api_key_var="OPENAI_API_KEY",
+        headers_from_env={"X-Secret": "HOME"},
+    )
+    if configured:
+        task = vf.Task(vm.trace.task.data, vf.TaskConfig(judges=[config]))
+        host.bind_hooks(task, NullHarness(NullHarnessConfig(id="null")))
+    client = AsyncMock()
+    monkeypatch.setattr("verifiers.v1.judge.build_async_openai", lambda _: client)
+    create = client.__aenter__.return_value.chat.completions.create
+    create.return_value = ChatCompletion.model_validate(
+        {
+            "id": "c",
+            "created": 0,
+            "model": config.model,
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "yes"},
+                }
+            ],
+        }
+    )
+    async with (
+        InterceptionServer() as gateway,
+        gateway.acquire(host) as slot,
+    ):
+        server.gateway.reconnect(
+            gateway_url=gateway.base_url, gateway_token=slot.model_secret
+        )
+        if configured:
+            assert (await vf.Judge(config).complete("q")).text == "yes"
+        else:
+            with pytest.raises(RuntimeError, match="not in the task config"):
+                await vf.Judge(config).complete("q")
+    assert create.await_count == int(configured)
+
+
 async def test_only_the_daemon_can_call_the_host_gateway(session):
     async with (
         InterceptionServer() as server,

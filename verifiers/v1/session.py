@@ -34,6 +34,7 @@ from pydantic import TypeAdapter
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, ModelContext, ModelRoute
+from verifiers.v1.configs.client import BaseClientConfig, client_configs
 from verifiers.v1.configs.harness import DialectName
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
@@ -510,6 +511,9 @@ class RolloutSession:
     their parse, which the next request's equal prefix reuses instead of parsing again."""
     judge_only: bool = False
     """Serve packaged grader calls without touching the solver graph, limits, or state."""
+    judge_clients: list[BaseClientConfig] = field(default_factory=list, repr=False)
+    """Endpoints from the task config. The host serves judge calls from the harness VM
+    only for these, so the VM cannot pick where evaluator credentials go."""
     network_policy_source: Callable[[], NetworkPolicyConfig] | None = field(
         default=None, repr=False
     )
@@ -549,6 +553,7 @@ class RolloutSession:
             stops[hook_boundary(fn, allow_trace=True)].append(fn)
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False:
                 skip_scoring[_hook_name(fn)] = None if skip is True else float(skip)
+        self.judge_clients = list(client_configs(task.config))
         self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
         self.tool_gate_can_deny = harness.can_gate_tool
         self.check_tool_call = harness.check_tool_call
