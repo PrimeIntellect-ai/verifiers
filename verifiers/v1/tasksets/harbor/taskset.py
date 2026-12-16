@@ -780,9 +780,9 @@ def resolve_image(
         return image
     compose = task_dir / "environment" / "docker-compose.yaml"
     if not verifier and compose.is_file():
-        import yaml
+        from verifiers.v1.utils.compose import load_compose
 
-        main = yaml.safe_load(compose.read_text())["services"].get("main", {})
+        main = load_compose(compose.read_bytes())["services"].get("main", {})
         if (
             main.get("image")
             or "build" in main
@@ -973,9 +973,9 @@ def parse_verifier_extras(
         compose = task_dir / "environment" / "docker-compose.yaml"
         declared: set[str] = set()
         if compose.is_file():
-            import yaml
+            from verifiers.v1.utils.compose import load_compose
 
-            declared = set(yaml.safe_load(compose.read_text())["services"])
+            declared = set(load_compose(compose.read_bytes())["services"])
         if missing := services - declared:
             raise ValueError(
                 f"{task_dir.name}: artifacts or collect hooks target services "
