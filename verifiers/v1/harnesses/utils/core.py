@@ -570,6 +570,15 @@ class _ChoiceAccumulator:
             if self.refusal_parts is None:
                 self.refusal_parts = []
             self.refusal_parts.append(delta.refusal)
+        audio = getattr(delta, "audio", None)
+        if audio is not None:
+            # Declared field on openai>=3.x ChoiceDelta (extra dict on 2.x).
+            audio_dict = (
+                audio
+                if isinstance(audio, dict)
+                else audio.model_dump(exclude_none=True)
+            )
+            self.extras.feed("audio", audio_dict)
         if delta.function_call is not None:
             if delta.function_call.name is not None:
                 if self.function_call_name is None:
@@ -604,6 +613,8 @@ class _ChoiceAccumulator:
                             self.reasoning_detail_parts,
                             value,
                         )
+                elif key == "audio":
+                    continue
                 else:
                     self.extras.feed(key, value)
 
