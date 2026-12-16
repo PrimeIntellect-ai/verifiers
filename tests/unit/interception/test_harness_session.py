@@ -426,6 +426,203 @@ async def test_worker_command_relays_output_and_exit(session_server, local_runti
             await bridge.aclose()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.uname().machine != "x86_64",
+    reason="Linux x86-64 exec supervisor",
+)
+async def test_supervised_exec_uses_workspace_once(
+    session_server, local_runtime, tmp_path
+):
+    from verifiers.v1.harnesses.utils.launch import stage_supervisor
+
+    server, handle = session_server
+    bridge = server.session.execution_bridge = vf.ExecutionConnection(local_runtime)
+    await bridge.register_process_worker()
+    env = SimpleNamespace(
+        harness=local_runtime,
+        workspace=SimpleNamespace(info=SimpleNamespace(workdir=str(tmp_path))),
+        agent_dir=str(tmp_path / "private"),
+        base_url=handle.url,
+        secret="box-secret",
+    )
+    # The gate and ordinary command use the same interpreter. Only the exact
+    # hook invocation stays local.
+    gate = ["/bin/sh", "-c", 'test "$HARNESS_ONLY" = yes && test -z "$VF_EXEC_ID"']
+    script = r"""
+import os, subprocess, sys
+subprocess.run(sys.argv[1:], check=True)
+with open('file', 'rb') as source:
+    fd = source.fileno()
+    source.seek(2)
+    program = '''
+        test -n "$VF_EXEC_ID" && test -z "$HARNESS_ONLY" || exit 9
+        echo "$1" >> count
+        cat
+        cat "$0" >&2
+        exit 23
+    '''
+    result = subprocess.run(['custom-name', '-c', program, f'/proc/self/fd/{fd}', 'once'],
+        executable='/bin/sh', input=b'hello\x00\xff', pass_fds=(fd,))
+    assert result.returncode == 23, result
+subprocess.run(['/bin/sh', '-c', 'test -n "$VF_EXEC_ID" && ! read line'], check=True)
+assert sys.stdin.readline() == 'control\n'
+# Keep stdin open while waiting for output, as interactive tools do.
+with subprocess.Popen(['cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    for line in (b'first\n', b'second\n'):
+        child.stdin.write(line)
+        child.stdin.flush()
+        assert child.stdout.readline() == line
+
+# An interactive harness submits a single long command to its terminal. Only
+# the workspace terminal may process input, echo bytes or translate newlines.
+import termios
+master, slave = os.openpty()
+original = termios.tcgetattr(slave)
+shell = '''
+    stty raw -echo
+    printf 'ready\\n'
+    test "$(head -c 8192 | wc -c)" = 8192 || exit 1
+    printf '%s:%s:%s:%s:%s\\n' "$TERM" "$PAGER" "$GIT_PAGER" "$PROMPT_COMMAND" "${HARNESS_ONLY-unset}"
+'''
+settings = dict(os.environ, TERM='dumb', PAGER='cat', GIT_PAGER='cat', PROMPT_COMMAND='echo ready')
+with subprocess.Popen(['/bin/sh', '-c', shell], stdin=slave, stdout=slave, stderr=slave,
+                      env=settings) as child, os.fdopen(master, 'rb', buffering=0) as tty:
+    assert tty.readline() == b'ready\n'
+    assert os.write(master, b'x' * 8192) == 8192
+    assert tty.readline() == b'dumb:cat:cat:echo ready:unset\n'
+    assert child.wait(timeout=5) == 0
+    assert termios.tcgetattr(slave) == original
+os.close(slave)
+"""
+    (tmp_path / "file").write_bytes(b"workspace-content")
+    command = await stage_supervisor(
+        env,
+        [sys.executable, "-I", "-c", script, *gate],
+        [("root", gate[0], gate, "gate")],
+    )
+    pipe = asyncio.subprocess.PIPE
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=tmp_path,
+        env={"HARNESS_ONLY": "yes"},
+        stdin=pipe,
+        stdout=pipe,
+        stderr=pipe,
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(b"control\n"), 15)
+        assert process.returncode == 0, err
+        assert out == b"hello\x00\xff" and err == b"workspace-content"
+        assert (tmp_path / "count").read_bytes() == b"once\n"
+        assert not bridge.workers
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await bridge.aclose()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux descriptor transport")
+async def test_process_replays_open_file_not_replaced_path(
+    session_server, local_runtime, tmp_path
+):
+    from verifiers.v1.harnesses.utils.process_proxy import run_process, workspace_file
+    from verifiers.v1.runtimes.session_client import SessionClient
+
+    server, handle = session_server
+    bridge = server.session.execution_bridge = vf.ExecutionConnection(local_runtime)
+    await bridge.register_process_worker()
+    path = tmp_path / "input"
+    output = tmp_path / "output"
+    data = bytes(range(256)) * 1500
+    path.write_bytes(data)
+    async with SessionClient(handle.url, "box-secret") as client:
+        with path.open("r+b") as writable, pytest.raises(ValueError, match="read-only"):
+            workspace_file(writable.fileno(), tmp_path)
+        with path.open("rb") as source:
+            source.seek(7)
+            with pytest.raises(ValueError, match="workspace file"):
+                workspace_file(source.fileno(), tmp_path / "elsewhere")
+            path.unlink()
+            path.write_bytes(b"replacement")
+            status, files = await run_process(
+                client,
+                {
+                    "argv": [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        f"import os; open('output/copy','wb').write(os.read({source.fileno()}, 400000))",
+                        f"/proc/self/fd/{source.fileno()}",
+                    ],
+                    "cwd": str(tmp_path),
+                    "output_dir": str(output),
+                },
+                root=tmp_path,
+            )
+            assert source.tell() == 7
+    assert status == 0 and files == {"copy": data[7:]}
+    assert not output.exists()
+    assert not bridge.workers
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process worker")
+@pytest.mark.parametrize("status", [0, 7])
+async def test_shared_output_prefix(session_server, local_runtime, tmp_path, status):
+    from verifiers.v1.harnesses.utils.process_proxy import run_with_output_prefix
+    from verifiers.v1.runtimes.session_client import SessionClient
+
+    server, handle = session_server
+    bridge = server.session.execution_bridge = vf.ExecutionConnection(local_runtime)
+    await bridge.register_process_worker()
+    async with SessionClient(handle.url, "box-secret") as client:
+        result = await run_with_output_prefix(
+            client,
+            tmp_path,
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                """
+import os, sys
+prefix = sys.argv[-1]
+open(prefix + '.bin', 'wb').write(b'abc')
+os.symlink('/etc/hosts', prefix + '.link')
+sys.exit(int(sys.argv[1]))
+""",
+                str(status),
+            ],
+            "result",
+        )
+    assert result == (status, {} if status else {"result.bin": b"abc"})
+    assert not list(tmp_path.glob(".vf-output-*"))
+    assert not bridge.workers
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process worker")
+async def test_process_exit_wins_over_late_stdin(session_server, local_runtime):
+    from verifiers.v1.harnesses.utils.execution_bridge import Bridge
+    from verifiers.v1.harnesses.utils.process_proxy import _events
+    from verifiers.v1.runtimes.session_client import SessionClient
+
+    server, handle = session_server
+    connection = server.session.execution_bridge = vf.ExecutionConnection(local_runtime)
+    await connection.register_process_worker()
+    async with SessionClient(handle.url, "box-secret") as client:
+        bridge = Bridge(client, "raw", {})
+        await bridge.rpc("open", worker="process")
+        try:
+            await bridge.write(b'{"argv":["sh","-c","exit 17"],"cwd":"/"}\n')
+            assert await bridge.rpc("wait") == {"exit_code": 0}
+            # The parent can close its pipe after the worker has exited but
+            # before the relay has received the command's final frame.
+            await bridge.write(b'{"eof":true}\n')
+            assert [event async for event in _events(bridge)] == [{"exit": 17}]
+            assert server.session.error is None
+        finally:
+            await bridge.rpc("release")
+
+
 async def test_execution_retries_replay_only_the_latest_acknowledgement(monkeypatch):
     from verifiers.v1.runtimes import execution
 
@@ -456,6 +653,12 @@ async def test_execution_retries_replay_only_the_latest_acknowledgement(monkeypa
             with pytest.raises(BrokenPipeError):
                 await bridge.handle({**write, "seq": 3})
         assert process.write.await_count == 3
+        release = {"operation": "release", "process_id": "w"}
+        await asyncio.gather(bridge.handle(release), bridge.handle(release))
+        assert not bridge.workers
+        with pytest.raises(HarnessError, match="already released"):
+            await bridge.handle(start)
+        bridge.exec_worker.assert_awaited_once()
     finally:
         await bridge.aclose()
 

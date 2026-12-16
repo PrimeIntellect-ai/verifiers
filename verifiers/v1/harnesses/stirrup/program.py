@@ -5,6 +5,8 @@ import json
 import sys
 from contextlib import redirect_stdout
 from contextvars import ContextVar
+from copy import copy
+from pathlib import Path
 from typing import Annotated
 
 from acp import (
@@ -61,8 +63,16 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         return await asyncio.to_thread(workspace_file, path)
 
     async def run_command(self, cmd, *, timeout=None):
-        raise RuntimeError(
-            "Stirrup code_exec must execute through the remote tool gate"
+        if "code_exec" in gate.config.native_tools:
+            raise RuntimeError(
+                "Stirrup code_exec must execute through the remote tool gate"
+            )
+        # Keep the provider's disposable upload directory separate: its exit
+        # hook recursively deletes that directory, never the mounted cwd.
+        backend = copy(self)
+        backend._temp_dir = Path.cwd()
+        return await LocalCodeExecToolProvider.run_command(
+            backend, cmd, timeout=timeout
         )
 
 

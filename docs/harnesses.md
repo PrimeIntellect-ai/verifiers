@@ -49,6 +49,32 @@ Request interceptors check calls before execution without changing the transport
 
 The default coding tools, skills, composed services, and separate MCP servers are supported. Harbor task-local MCP servers run in the workspace and use the execution relay to reach the harness. Adapters reject optional tools they cannot isolate, including agent delegation, provider integrations, and interactive questions; an unsupported tool never falls back to running in the harness sandbox.
 
+### Native process proxy (experimental)
+
+Set `process_proxy = "syscall"` to keep the harness's native tools while routing their child programs to the workspace. This is opt-in on Antigravity, Claude Code, Codex, DeepSeek, Hermes Agent, Kimi Code, mini-swe-agent, OpenClaw, OpenCode, Pi, and Stirrup. The default routes in the table above are unchanged.
+
+```toml
+[env.agent.harness]
+id = "claude-code"
+process_proxy = "syscall"
+```
+
+The harness VM must support Linux x86-64, `ptrace` of child processes, and seccomp filters. A supervisor follows the harness process tree. Only the harness entry point and specific launcher, helper, and gate invocations run locally. Other `exec` calls start a relay in place of the child. The relay sends the executable, arguments, and current directory over `/execution`. The command inherits the workspace environment, not the harness's credentials. Codex uses this route instead of its dedicated exec server.
+
+`/tool` still checks proposed calls. On approval, the native tool runs once, without a replacement shell command from the gate. The relay forwards terminal or pipe I/O and exit status, and stops the attached process group on cancellation. If the harness kills the relay outright, the server allows two seconds for a stream reconnect before stopping the group. Detached processes can survive until rollout cleanup.
+
+For interactive shells, the workspace terminal handles input and echo. The proxy forwards only the terminal settings the harness changes for its child (`TERM`, `PAGER`, `GIT_PAGER`, `PS1`, `PROMPT_COMMAND`). DeepSeek uses its shell prompt to detect when the remote command finishes. The local relay can accept input even while that command is running.
+
+FUSE shares files, not a process's working directory. Claude Code reads its shell's directory report after a successful command, so `cd sub` affects subsequent commands and relative file reads. Only directories inside the shared mount persist. Pi keeps its own working-directory behavior.
+
+On Prime, a child inherits regular files opened on the workspace FUSE mount, including redirected stdin, stdout, and stderr. FUSE identifies the open file. The filesystem worker passes it directly to the process worker inside the workspace VM, without copying bytes or reopening a path. Reads and writes follow the original file across renames, with the same access mode, append behavior, and starting offset. The relay updates the harness offset on normal completion if the harness hasn't moved it. Concurrent seeks across VMs and cursor updates after cancellation or detached writes are not synchronized. Without FUSE, only explicitly referenced read-only inputs can be copied (64 MiB per launch).
+
+Claude Code runs `pdftoppm` in the workspace for PDF page reads. Install Poppler there. The renderer writes pages under a temporary directory on the shared mount. If the workdir is read-only, the worker returns the files from workspace `/tmp` instead. The adapter accepts up to 128 files totaling 16 MiB and publishes only page JPEGs in Claude's private result directory.
+
+The supervisor routes process launches. It does not move in-process code, mirror the harness's private filesystem, or forward arbitrary sockets. Tools that exchange private paths still need an adapter such as Claude's. Keep the two VMs separate: tracing is not an isolation boundary. Recheck launcher rules when upgrading a harness.
+
+Claude Code 2.1.327 and Pi 1.5.2 also accept `process_proxy = true` to use explicit launch hooks instead of syscall tracing. Those hooks cover the shell and, on Claude Code, `pdftoppm`.
+
 ## A minimal harness implementation
 
 Subclass `vf.Harness` and `vf.HarnessConfig` to integrate an agent program. The example assumes the program is available in the harness image and accepts a prompt file.

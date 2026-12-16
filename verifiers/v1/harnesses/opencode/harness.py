@@ -5,10 +5,15 @@ import json
 from pathlib import Path
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_node_gate
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_node_gate,
+    stage_supervisor,
+)
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.types import Message, ToolCall
 
@@ -19,7 +24,7 @@ MCP_READY = (HERE / "mcp-ready.js").read_bytes()
 UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
 
-class OpenCodeHarnessConfig(HarnessConfig):
+class OpenCodeHarnessConfig(SyscallProxyConfig):
     version: PinnedVersion = "2.3.2"
     """OpenCode 2 release used by the harness image."""
     dialect: DialectName = "chat_completions"
@@ -128,11 +133,33 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             "snapshots": False,
             "plugins": plugins,
         }
+        command = [
+            f"{OPENCODE_DIR}/{self.config.version}/node_modules/.bin/opencode",
+            "acp",
+        ]
+        if self.config.process_proxy:
+            server = f"{OPENCODE_DIR}/{self.config.version}/node_modules/@opencode/cli/bin/opencode.exe"
+            pty = f"{root}/cache/opencode/bin/opencode-pty/0.6.0-3a781ac5ff8bc189/opencode-pty"
+            command = await stage_supervisor(
+                env,
+                command,
+                [
+                    (
+                        "root",
+                        server,
+                        [server, "serve", "--stdio", "--port", "0"],
+                        "server",
+                    ),
+                    (
+                        "server",
+                        pty,
+                        {"prefix": [pty, "daemon", "--runtime-dir"]},
+                        "pty",
+                    ),
+                ],
+            )
         return ACPConfig(
-            command=[
-                f"{OPENCODE_DIR}/{self.config.version}/node_modules/.bin/opencode",
-                "acp",
-            ],
+            command=command,
             env={
                 **self.config.resolved_env,
                 KEY_VAR: env.secret,

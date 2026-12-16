@@ -6,16 +6,20 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_supervisor,
+)
 
 DEEPSEEK_DIR = "/var/tmp/vf-deepseek-{version}"
 USAGE_COMPAT = (Path(__file__).parent / "usage.mjs").read_bytes()
 GATE = (Path(__file__).parent / "gate.mjs").read_bytes()
 
 
-class DeepSeekHarnessConfig(HarnessConfig):
+class DeepSeekHarnessConfig(SyscallProxyConfig):
     # The `deepseek-official` route speaks Anthropic messages:
     # https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/llm/llm-deepseek/src/messages-api.ts#L14-L17
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
@@ -68,6 +72,18 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
                 ]
             },
         ]
+        if self.config.process_proxy:
+            patches = [
+                p
+                for p in patches
+                if p.get("id") not in ("persistent-bash", "tool-working-directory")
+            ]
+            # The local foreground process is the relay: it polls stdin even
+            # while the remote command runs. Rely on DSH's prompt marker until
+            # sdk-minimal's 300s command deadline, not the local stdin probe.
+            patches.append(
+                {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}}
+            )
         if system_prompt:
             patches.append(
                 {
@@ -98,17 +114,20 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
             env.harness.write(patch_path, json.dumps(patches).encode()),
             env.harness.write(usage_path, USAGE_COMPAT),
         )
+        command = [
+            "node",
+            "--import",
+            usage_path,
+            f"{DEEPSEEK_DIR.format(version=self.config.version)}/node_modules/@deepseek-ai/dsh/lib/bin.js",
+            "--profile",
+            "sdk-minimal",
+            "--patch",
+            patch_path,
+        ]
         return ACPConfig(
-            command=[
-                "node",
-                "--import",
-                usage_path,
-                f"{DEEPSEEK_DIR.format(version=self.config.version)}/node_modules/@deepseek-ai/dsh/lib/bin.js",
-                "--profile",
-                "sdk-minimal",
-                "--patch",
-                patch_path,
-            ],
+            command=await stage_supervisor(env, command)
+            if self.config.process_proxy
+            else command,
             env={
                 **self.config.resolved_env,
                 "DSH_HOME": home,

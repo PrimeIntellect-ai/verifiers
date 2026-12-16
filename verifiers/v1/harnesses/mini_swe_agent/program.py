@@ -41,12 +41,16 @@ def _prepare_with_reasoning_details(self, messages):
 LitellmModel._prepare_messages_for_api = _prepare_with_reasoning_details
 
 gate = ToolGate()
+native_execute = LocalEnvironment.execute
 
 
 def execute(self, action, cwd="", *, timeout=None):
-    content = gate(
+    verdict = gate(
         "bash", {"command": action.get("command", "")}, action.get("tool_call_id")
-    )["message"]["content"]
+    )
+    if verdict["action"] == "allow":
+        return native_execute(self, action, cwd=cwd, timeout=timeout)
+    content = verdict["message"]["content"]
     try:
         output = json.loads(content)
     except (TypeError, ValueError):

@@ -5,16 +5,21 @@ from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.client import EvalClientConfig
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_supervisor,
+    stage_tool_program,
+)
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.types import Message
 
 HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 
 
-class HermesAgentHarnessConfig(HarnessConfig):
+class HermesAgentHarnessConfig(SyscallProxyConfig):
     version: PinnedVersion = "v0.23.2"
     """Hermes Agent Git release tag to install, pinned for reproducibility."""
     use_bundled_skill: bool = False
@@ -91,13 +96,16 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
             "HERMES_INFERENCE_MODEL": env.ctx.model,
         }
         system_prompt, prompt = self.resolve_prompt(env.data)
+        command = await stage_tool_program(
+            env,
+            self.HARNESS_TARGET,
+            python=f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
+        )
         return ACPConfig(
             env=process_env,
-            command=await stage_tool_program(
-                env,
-                self.HARNESS_TARGET,
-                python=f"{HERMES_DIR.format(version=self.config.version)}/.venv/bin/python",
-            ),
+            command=await stage_supervisor(env, command)
+            if self.config.process_proxy
+            else command,
             prompt=prompt,
             system_prompt=system_prompt,
             mcp={},

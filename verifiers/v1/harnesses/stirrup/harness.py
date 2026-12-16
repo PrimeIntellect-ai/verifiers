@@ -3,15 +3,20 @@ from typing import Literal
 from pydantic import PositiveInt, model_validator
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_supervisor,
+    stage_tool_program,
+)
 
 STIRRUP_DIR = "/var/tmp/vf-stirrup"
 STIRRUP_PYTHON = f"{STIRRUP_DIR}/venv/bin/python"
 
 
-class StirrupHarnessConfig(HarnessConfig):
+class StirrupHarnessConfig(SyscallProxyConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: PinnedVersion = "c092cee80ce09cd1dfb93aef053296a9ecd9dbb6"
     """Stirrup Git revision used by the harness image."""
@@ -48,6 +53,12 @@ class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
             disabled_tools=self.config.disabled_tools or [],
         )
         await self.install_skills(env, "skills")
+        if self.config.process_proxy:
+            # MoviePy checks its bundled binary at import time.
+            ffmpeg = f"{STIRRUP_DIR}/venv/lib/python3.13/site-packages/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2"
+            program = await stage_supervisor(
+                env, program, [("root", ffmpeg, [ffmpeg, "-version"], "version")]
+            )
         return ACPConfig(
             env=self.config.resolved_env,
             command=program,

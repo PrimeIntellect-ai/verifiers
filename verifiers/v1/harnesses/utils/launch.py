@@ -3,6 +3,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Literal, TypeVar
 
 from pydantic import PositiveInt
@@ -20,12 +21,13 @@ from verifiers.v1.harnesses.utils import (
     execution_bridge,
     gate_client,
     mcp,
+    process_proxy,
 )
 from verifiers.v1.harnesses.utils.remote_shell import (
     WorkspaceShellTools,
     shell_tool_names,
 )
-from verifiers.v1.runtimes import ProgramResult, session_client
+from verifiers.v1.runtimes import ProgramResult, process_worker, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.runtime import python_program, stage_program
 from verifiers.v1.types import Messages
@@ -62,7 +64,9 @@ async def stage_tool_program(
         {
             "api_key": env.secret,
             "gate_url": env.gate_url,
-            "native_tools": sorted(shell_tool_names(name)),
+            "native_tools": []
+            if "process" in env.bridge.commands
+            else sorted(shell_tool_names(name)),
             **options,
         },
         python=python,
@@ -76,7 +80,9 @@ async def stage_node_gate(
     settings = {
         "url": env.gate_url,
         "secret": env.secret,
-        "native": sorted(shell_tool_names(shell)) if shell else [],
+        "native": sorted(shell_tool_names(shell))
+        if shell and "process" not in env.bridge.commands
+        else [],
         # OpenClaw loads a private copy of the plugin in a different directory.
         "readyFile": f"{root}/ready",
     }
@@ -111,6 +117,59 @@ async def worker_command(
     )
 
 
+class SyscallProxyConfig(HarnessConfig):
+    process_proxy: Literal[False, "syscall"] = False
+    """Experimental Linux x86-64 routing of child execs to the workspace."""
+
+
+class ProcessProxyConfig(HarnessConfig):
+    process_proxy: bool | Literal["syscall"] = False
+    """Route supported native tool subprocesses through the workspace execution bridge."""
+
+
+async def stage_process_proxy(
+    env: ExecutionEnv, adapter: ModuleType | None = None
+) -> list[str]:
+    modules = (process_proxy,) if adapter else ()
+    return await stage_program(
+        env.harness,
+        python_program(
+            adapter or process_proxy,
+            *modules,
+            process_worker,
+            execution_bridge,
+            session_client,
+        ),
+        {
+            "url": env.base_url,
+            "secret": env.secret,
+            "root": env.workspace.info.workdir,
+            "config": env.agent_dir,
+        },
+        prefix=f"{env.agent_dir}/proxy",
+    )
+
+
+# Source role, executable, exact argv (or a prefix for dynamic launchers), destination role.
+LocalExec = tuple[str, str, list[str] | dict[str, list[str]], str]
+
+
+async def stage_supervisor(
+    env: ExecutionEnv,
+    command: list[str],
+    edges: Sequence[LocalExec] = (),
+    adapter: ModuleType | None = None,
+) -> list[str]:
+    """Keep only the trusted root and its declared launcher transitions local."""
+    relay = await stage_process_proxy(env, adapter)
+    return await stage_program(
+        env.harness,
+        python_program(Path(__file__).with_name("exec_supervisor.py")),
+        {"command": command, "edges": edges, "relay": [*relay, "--exec"]},
+        prefix=f"{env.agent_dir}/supervisor",
+    )
+
+
 class MountedACPHarness(ACPHarness[ConfigT]):
     """Native files use the mounted workspace. Shell commands run in the workspace."""
 
@@ -120,12 +179,27 @@ class MountedACPHarness(ACPHarness[ConfigT]):
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        if (
+            isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig))
+            and self.config.process_proxy
+        ):
+            await connection.register_process_worker()
+
     def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
-        return WorkspaceShellTools(
+        handler = WorkspaceShellTools(
             connection.runtime,
             self.HARNESS_TARGET.replace("-", "_"),
             tuple(self.config.disabled_tools or ()),
         )
+        if (
+            isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig))
+            and self.config.process_proxy
+        ):
+            # Still require a sampled, approved call. Leave execution to the
+            # native tool so the gate doesn't also run the command itself.
+            handler.native_tools = frozenset()
+        return handler
 
 
 class ChatHarness(Harness[ConfigT]):

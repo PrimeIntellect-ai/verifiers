@@ -6,9 +6,16 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import PinnedVersion
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_node_gate
+from verifiers.v1.harnesses.utils.launch import (
+    LocalExec,
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_node_gate,
+    stage_supervisor,
+)
 from verifiers.v1.runtimes import Runtime
 
 GATE_MANIFEST = {
@@ -66,7 +73,7 @@ wait "$acp"
 ]
 
 
-class OpenClawHarnessConfig(HarnessConfig):
+class OpenClawHarnessConfig(SyscallProxyConfig):
     version: PinnedVersion = "2026.11.5"
     """OpenClaw release used by the harness image."""
     dialect: Literal["auto"] = "auto"
@@ -95,6 +102,117 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             )
             cataloged[model] = result.exit_code == 0
         return cataloged[model]
+
+    async def _supervise(
+        self, env: ExecutionEnv, process_env: dict[str, str]
+    ) -> list[str]:
+        # The gateway owns a broker and a process-group anchor. Their IPC
+        # stays local; the command spawned by the anchor crosses /execution.
+        node = "/usr/local/bin/node"
+        cli = process_env["VF_OPENCLAW_BIN"]
+        port = process_env["OPENCLAW_GATEWAY_PORT"]
+        dist = f"{OPENCLAW_DIR.format(version=self.config.version)}/node_modules/openclaw/dist"
+        preload = await env.harness.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                f"import {{CLI_PARENT_BOUND_PRELOAD as data}} from '{dist}/../cli-parent-lifetime.mjs'; console.log(data)",
+            ],
+            {},
+        )
+        if preload.exit_code:
+            raise HarnessError("Cannot identify OpenClaw's ACP launcher")
+        acp = [
+            "acp",
+            "--verbose",
+            "--session",
+            f"agent:main:acp-bridge:{env.trace.id}",
+            "--no-prefix-cwd",
+        ]
+        edges: list[LocalExec] = [
+            (
+                "root",
+                "/usr/bin/curl",
+                [
+                    "curl",
+                    "-fs",
+                    "--noproxy",
+                    "*",
+                    "--max-time",
+                    "2",
+                    f"http://127.0.0.1:{port}/readyz",
+                ],
+                "health",
+            ),
+            ("root", "/usr/bin/sleep", ["sleep", "1"], "delay"),
+            (
+                "root",
+                "/usr/bin/tail",
+                ["tail", "-100", f"{env.agent_dir}/gateway.log"],
+                "log",
+            ),
+            (
+                "acp",
+                node,
+                [
+                    node,
+                    "--import",
+                    preload.stdout.strip(),
+                    "--disable-warning=ExperimentalWarning",
+                    cli,
+                    *acp,
+                ],
+                "bridge",
+            ),
+            (
+                "gateway",
+                node,
+                [node, f"{dist}/process/spawn-broker/worker.js"],
+                "broker",
+            ),
+            (
+                "broker",
+                node,
+                [node, f"{dist}/process/supervisor/service-child-group-anchor.js"],
+                "anchor",
+            ),
+            (
+                "gateway",
+                node,
+                [
+                    node,
+                    f"{dist}/state/openclaw-state-ownership.worker.js",
+                    f"{env.agent_dir}/state/openclaw.sqlite",
+                ],
+                "state",
+            ),
+        ]
+        for src in ("gateway", "broker"):
+            edges.append(
+                (
+                    src,
+                    node,
+                    [
+                        node,
+                        f"{dist}/infra/sqlite-readonly-location.worker.js",
+                        "--openclaw-sqlite-readonly-child",
+                        "session",
+                    ],
+                    "readonly",
+                )
+            )
+        for args in (["gateway", "run"], acp):
+            role = args[0]
+            edges.extend(
+                [
+                    ("root", "/usr/bin/setsid", ["setsid", cli, *args], "setsid"),
+                    ("setsid", cli, [cli, *args], "env"),
+                    ("env", node, ["node", cli, *args], role),
+                    (role, node, [node, cli, *args], role),
+                ]
+            )
+        return await stage_supervisor(env, OPENCLAW_COMMAND, edges)
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
@@ -204,7 +322,9 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
         # config owns the equivalent task-scoped server definitions.
         return ACPConfig(
             env=process_env,
-            command=OPENCLAW_COMMAND,
+            command=await self._supervise(env, process_env)
+            if self.config.process_proxy
+            else OPENCLAW_COMMAND,
             ready_file=f"{gate_dir}/ready",
             prompt=prompt,
             mcp={},

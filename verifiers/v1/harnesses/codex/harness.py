@@ -9,10 +9,15 @@ from typing import Literal
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import stage_node_gate, worker_command
+from verifiers.v1.harnesses.utils.launch import (
+    SyscallProxyConfig,
+    stage_node_gate,
+    stage_supervisor,
+    worker_command,
+)
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
@@ -41,7 +46,7 @@ GATE_HANDLER = {
 }
 
 
-class CodexHarnessConfig(HarnessConfig):
+class CodexHarnessConfig(SyscallProxyConfig):
     # Codex accepts no other wire API:
     # https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/model-provider-info/src/lib.rs#L119
     dialect: Literal["responses"] = "responses"
@@ -88,8 +93,15 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
+    @property
+    def needs_workspace_fs(self) -> bool:
+        return bool(self.config.process_proxy)
+
     async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Install the static musl Codex binary in the worker sandbox without Node or npm."""
+        if self.config.process_proxy:
+            await connection.register_process_worker()
+            return
         target_root = connection.runtime.with_user(None)
         arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
         b_vendor = _LINUX_VENDOR.get(arch)
@@ -119,12 +131,51 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
         process_env = await self.build_env(env)
+        packages = PACKAGES_DIR.format(
+            version=self.config.version, acp_version=ACP_VERSION
+        )
+        command = [
+            "node",
+            ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
+        ]
+        if self.config.process_proxy:
+            node = "/usr/local/bin/node"
+            npm = f"{packages}/node_modules/@openai"
+            native = f"{npm}/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+            command = await stage_supervisor(
+                env,
+                command,
+                [
+                    (
+                        "root",
+                        node,
+                        [node, f"{npm}/codex/bin/codex.js", "app-server"],
+                        "npm",
+                    ),
+                    ("npm", native, [native, "app-server"], "app"),
+                    (
+                        "app",
+                        "/proc/self/exe",
+                        {"prefix": ["/proc/self/exe", "--codex-run-as-process-setup"]},
+                        "setup",
+                    ),
+                    (
+                        "app",
+                        "/bin/bash",
+                        ["/bin/bash", "-c", str(GATE_HANDLER["command"])],
+                        "hook",
+                    ),
+                    (
+                        "hook",
+                        node,
+                        ["node", f"{env.agent_dir}/tool-gate/index.mjs"],
+                        "gate",
+                    ),
+                ],
+            )
         return ACPConfig(
             env=process_env,
-            command=[
-                "node",
-                ACP_BIN.format(version=self.config.version, acp_version=ACP_VERSION),
-            ],
+            command=command,
             prompt=prompt,
             # Codex reads MCP servers from the config written by build_env().
             mcp={},
@@ -143,9 +194,9 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             },
         )
 
-    async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
-        home = env.agent_dir
-        await self.install_skills(env)
+    async def _configure_worker(self, env: ExecutionEnv) -> None:
+        if self.config.process_proxy:
+            return
         command = await worker_command(
             env,
             "codex",
@@ -161,6 +212,13 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 {"id": "task", "program": command[0], "args": command[1:]}
             ],
         }
+        await env.harness.write(
+            f"{env.agent_dir}/environments.toml", tomli_w.dumps(environments).encode()
+        )
+
+    async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
+        home = env.agent_dir
+        await self.install_skills(env)
         config_path = f"{home}/config.toml"
         # The app server and its ACP sessions must start with the same provider.
         settings: dict[str, object] = {
@@ -201,9 +259,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             stage_node_gate(
                 env, f"{home}/tool-gate", Path(__file__).with_name("gate.mjs")
             ),
-            env.harness.write(
-                f"{home}/environments.toml", tomli_w.dumps(environments).encode()
-            ),
+            self._configure_worker(env),
             env.harness.write(config_path, tomli_w.dumps(settings).encode()),
         )
         disabled = set(self.config.disabled_tools or ())

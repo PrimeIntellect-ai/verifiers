@@ -5,9 +5,13 @@ from typing import Literal
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_supervisor,
+)
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.types import Message
 
@@ -16,7 +20,7 @@ KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
 ACP_COMMAND = ["node", KIMI_BIN, "acp"]
 
 
-class KimiCodeHarnessConfig(HarnessConfig):
+class KimiCodeHarnessConfig(SyscallProxyConfig):
     version: PinnedVersion = "2.6.3"
     """Kimi Code release used by the harness image."""
     dialect: Literal[
@@ -81,7 +85,9 @@ class KimiCodeHarness(MountedACPHarness[KimiCodeHarnessConfig]):
                 "KIMI_DISABLE_TELEMETRY": "1",
                 "KIMI_CODE_NO_AUTO_UPDATE": "1",
             },
-            command=ACP_COMMAND,
+            command=await stage_supervisor(env, ACP_COMMAND)
+            if self.config.process_proxy
+            else ACP_COMMAND,
             prompt=prompt,
             system_prompt=system_prompt,
         )

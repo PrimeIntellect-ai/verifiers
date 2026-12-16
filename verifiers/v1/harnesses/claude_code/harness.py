@@ -6,9 +6,17 @@ from functools import partial
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, PinnedVersion
+from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness
+from verifiers.v1.harnesses.claude_code import proxy
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    ProcessProxyConfig,
+    stage_process_proxy,
+    stage_supervisor,
+)
+from verifiers.v1.harnesses.utils.pi import install_wrapper
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.types import AssistantMessage, Message
 
@@ -19,7 +27,7 @@ CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
 
 
-class ClaudeCodeHarnessConfig(HarnessConfig):
+class ClaudeCodeHarnessConfig(ProcessProxyConfig):
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
     version: PinnedVersion = "2.1.327"
     """Claude Code release used by the harness image."""
@@ -107,9 +115,37 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "DISABLE_AUTOUPDATER": "1",
             "IS_SANDBOX": "1",
         }
+        acp = ["node", ACP_BIN.format(**versions)]
+        if self.config.process_proxy and self.config.version != "2.1.327":
+            raise HarnessError("native process routing requires Claude Code 2.1.327")
+        if self.config.process_proxy == "syscall":
+            acp = await stage_supervisor(
+                env,
+                acp,
+                [
+                    (
+                        "root",
+                        process_env["CLAUDE_CODE_EXECUTABLE"],
+                        {"prefix": [process_env["CLAUDE_CODE_EXECUTABLE"]]},
+                        "claude",
+                    ),
+                ],
+                proxy,
+            )
+            # Claude checks for an executable file before it calls execve.
+            # The supervisor intercepts this path; never render locally.
+            await install_wrapper(env, "bin/pdftoppm", ["/bin/false"])
+        elif self.config.process_proxy:
+            command = await stage_process_proxy(env, proxy)
+            process_env["CLAUDE_CODE_SHELL_PREFIX"] = await install_wrapper(
+                env, "workspace-shell", [*command, "bash"]
+            )
+            await install_wrapper(env, "bin/pdftoppm", [*command, "pdftoppm"])
+        if self.config.process_proxy:
+            process_env["PATH"] = f"{config_dir}/bin:/usr/local/bin:/usr/bin:/bin"
         return ACPConfig(
             env=process_env,
-            command=["node", ACP_BIN.format(**versions)],
+            command=acp,
             prompt=prompt or "",
             system_prompt=system_prompt,
             session_meta=session_meta,

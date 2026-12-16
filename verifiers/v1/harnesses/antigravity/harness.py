@@ -5,10 +5,15 @@ import shlex
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, PinnedVersion
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, stage_tool_program
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    SyscallProxyConfig,
+    stage_supervisor,
+    stage_tool_program,
+)
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message, ToolCall
@@ -33,7 +38,7 @@ DISABLED_UTILITY_MODEL = "gemini-api://127.0.0.1:1/models/disabled"
 TRANSPORT_ERROR_MARKER = "⚠ There was a network issue connecting to the server"
 
 
-class AntigravityHarnessConfig(HarnessConfig):
+class AntigravityHarnessConfig(SyscallProxyConfig):
     version: PinnedVersion = ANTIGRAVITY_RELEASE
     """Antigravity CLI release (`<version>-<build>`) to install, pinned for reproducibility."""
     dialect: Literal["gemini_generate_content", "chat_completions"] = "chat_completions"
@@ -136,18 +141,33 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             if system_prompt
             else None
         )
+        command = [
+            self._bin(),
+            "acp",
+            "--disable-telemetry",
+            "--dangerously-skip-permissions",
+            "--gemini-dir",
+            gemini_dir,
+            "--app-data-dir",
+            "antigravity-cli",
+        ]
+        if self.config.process_proxy:
+            command = await stage_supervisor(
+                env,
+                command,
+                [
+                    (
+                        "root",
+                        "/usr/bin/sh",
+                        ["sh", "-c", shlex.join(gate_program)],
+                        "hook",
+                    ),
+                    ("hook", "/usr/local/bin/python3", gate_program, "gate"),
+                ],
+            )
         return ACPConfig(
             env=process_env,
-            command=[
-                self._bin(),
-                "acp",
-                "--disable-telemetry",
-                "--dangerously-skip-permissions",
-                "--gemini-dir",
-                gemini_dir,
-                "--app-data-dir",
-                "antigravity-cli",
-            ],
+            command=command,
             prompt=prompt,
             session_meta=session_meta,
         )
