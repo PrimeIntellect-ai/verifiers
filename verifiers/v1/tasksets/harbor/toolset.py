@@ -1,9 +1,10 @@
 """Adapt Harbor's task-declared MCP servers to the harness's HTTP transport."""
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from urllib.parse import urlparse, urlunparse
 
 from mcp import Client
 from mcp.client.sse import sse_client
@@ -30,11 +31,53 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
         return self.config.server["name"]
 
     @asynccontextmanager
-    async def serve(self, runtime: Runtime, **kwargs) -> AsyncIterator[str]:
-        # Harbor commands and task-local URLs belong to the task environment.
-        port = await serve_in_runtime(self, runtime, exposed=False)
-        host = "localhost" if runtime.network_restricted else "127.0.0.1"
-        yield f"http://{host}:{port}/mcp"
+    async def serve(
+        self,
+        runtime: Runtime,
+        *,
+        services: Mapping[str, Runtime] | None = None,
+        hosts: Mapping[str, str] | None = None,
+        **kwargs,
+    ) -> AsyncIterator[str]:
+        # A service-backed declaration dials its LAN hostname, not the compose-era
+        # service name: the adapter runs in the harness runtime, where only the
+        # deployment's private-network name for the service VM resolves. The rewrite
+        # must ride the config, because serve_in_runtime hands the child process
+        # this adapter's config verbatim — an instance attribute would never reach it.
+        original = self.config
+        upstream = original.server.get("url")
+        try:
+            if upstream:
+                parsed = urlparse(upstream)
+                # urlparse lowercases .hostname, so a mixed-case service name in the
+                # URL still matches the deployment's hosts mapping; matching on the
+                # raw text would miss it. Rebuilding from parts — instead of a
+                # substring replace — keeps the scheme, credentials, and port intact
+                # even when a service is named like the scheme (for example "http").
+                lan = (hosts or {}).get(parsed.hostname or "")
+                if lan:
+                    netloc = lan
+                    if parsed.port is not None:
+                        netloc = f"{netloc}:{parsed.port}"
+                    if parsed.username is not None:
+                        cred = parsed.username
+                        if parsed.password is not None:
+                            cred = f"{cred}:{parsed.password}"
+                        netloc = f"{cred}@{netloc}"
+                    self.config = original.model_copy(
+                        update={
+                            "server": {
+                                **original.server,
+                                "url": urlunparse(parsed._replace(netloc=netloc)),
+                            }
+                        }
+                    )
+            # Harbor commands and task-local URLs belong to the task environment.
+            port = await serve_in_runtime(self, runtime, exposed=False)
+            host = "localhost" if runtime.network_restricted else "127.0.0.1"
+            yield f"http://{host}:{port}/mcp"
+        finally:
+            self.config = original
 
     async def setup(self) -> None:
         spec = self.config.server

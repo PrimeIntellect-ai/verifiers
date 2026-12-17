@@ -3,7 +3,7 @@
 # dependencies = [
 #     "stirrup[mcp] @ https://github.com/ArtificialAnalysis/Stirrup/archive/{version}.tar.gz",
 #     "mcp==1.30.0",
-#     "agent-client-protocol==1.0.0",
+#     "agent-client-protocol==1.1.0",
 # ]
 # ///
 """Expose Stirrup's agent loop as a rollout-scoped ACP agent over stdio."""
@@ -15,7 +15,9 @@ import os
 import signal
 import sys
 from contextlib import redirect_stdout, suppress
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Annotated
 from uuid import uuid4
 
 from acp import (
@@ -34,10 +36,13 @@ from acp.schema import (
     PromptResponse,
     SessionCapabilities,
     SessionCloseCapabilities,
+    SessionSystemPromptCapabilities,
     TextContentBlock,
 )
 from openai import APIError
+from pydantic import BaseModel, Field
 from stirrup import Agent
+from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.clients.chat_completions_client import ChatCompletionsClient
 from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
@@ -49,6 +54,15 @@ from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 COMMAND_CLEANUP_TIMEOUT = 5.0
 
 
+class RuntimeCodeExecutionParams(BaseModel):
+    """Shell command to execute in the sandboxed runtime."""
+
+    cmd: Annotated[
+        str,
+        Field(description="Shell command to execute (bash syntax)."),
+    ]
+
+
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
     """Borrow the container workspace; its lifetime belongs to Verifiers."""
 
@@ -57,10 +71,12 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         self.workspace = Path(cwd)
 
     async def __aenter__(self):
-        # The pinned local backend only exposes temporary directories. The
-        # runtime already provides isolation and owns this workspace's lifetime.
+        # The pinned local backend only exposes temporary directories and its
+        # default parameter schema forbids absolute paths. Verifiers owns
+        # sandbox isolation, so expose an unrestricted schema for this workspace.
         self._temp_dir = self.workspace
-        return self.get_code_exec_tool()
+        tool = self.get_code_exec_tool()
+        return tool.model_copy(update={"parameters": RuntimeCodeExecutionParams})
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self._temp_dir = None
@@ -128,6 +144,72 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
                         await asyncio.wait_for(process.wait(), COMMAND_CLEANUP_TIMEOUT)
 
 
+_RAW_REASONING_KEY = "_vf_raw_reasoning"
+_raw_reasoning: ContextVar[list[dict] | None] = ContextVar(
+    "_vf_raw_reasoning", default=None
+)
+_orig_to_openai_messages = _stirrup_cc.to_openai_messages
+
+
+def _to_openai_messages_with_raw_reasoning(msgs, *args, **kwargs):
+    wire_messages = _orig_to_openai_messages(msgs, *args, **kwargs)
+    for msg, wire in zip(msgs, wire_messages, strict=True):
+        metadata = getattr(msg, "metadata", None)
+        raw = metadata.get(_RAW_REASONING_KEY) if isinstance(metadata, dict) else None
+        if not raw:
+            continue
+        if raw.get("reasoning"):
+            wire.pop("reasoning_content", None)  # Stirrup's copy of `reasoning`
+        wire.update(raw)
+    return wire_messages
+
+
+_stirrup_cc.to_openai_messages = _to_openai_messages_with_raw_reasoning
+
+
+class _ReasoningChatClient(ChatCompletionsClient):
+    """Replay the provider's `reasoning` and `reasoning_details` fields verbatim."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        orig_create = self._client.chat.completions.create
+
+        async def _create(**req_kwargs):
+            resp = await orig_create(**req_kwargs)
+            msg = resp.choices[0].message if resp.choices else None
+            raw = {}
+            if msg is not None:
+                details = getattr(msg, "reasoning_details", None)
+                if isinstance(details, list) and details:
+                    raw["reasoning_details"] = details
+                reasoning = getattr(msg, "reasoning", None)
+                if isinstance(reasoning, str) and reasoning:
+                    raw["reasoning"] = reasoning
+            slot = _raw_reasoning.get()
+            if raw and slot is not None:
+                slot.append(raw)
+            if (
+                msg is not None
+                and not getattr(msg, "reasoning_content", None)
+                and "reasoning" in raw
+            ):
+                msg.reasoning_content = raw["reasoning"]
+            return resp
+
+        self._client.chat.completions.create = _create
+
+    async def generate(self, messages, tools):
+        slot: list[dict] = []
+        token = _raw_reasoning.set(slot)
+        try:
+            result = await super().generate(messages, tools)
+        finally:
+            _raw_reasoning.reset(token)
+        if slot:
+            result.metadata[_RAW_REASONING_KEY] = slot[-1]
+        return result
+
+
 class RuntimeSessionAgent(SessionAgent):
     """Retain accepted history when a model or summarizer hits its output limit."""
 
@@ -154,10 +236,11 @@ class Session:
     session/close's separate RPC task would violate their lifetime rules.
     """
 
-    def __init__(self, args, cwd, servers):
+    def __init__(self, args, cwd, servers, system_prompt=None):
         self.args = args
         self.cwd = cwd
         self.servers = servers
+        self.system_prompt = system_prompt
         self.queue = asyncio.Queue()
         self.ready = asyncio.get_running_loop().create_future()
         self.worker = asyncio.create_task(self.run())
@@ -167,7 +250,7 @@ class Session:
         client = None
         try:
             args = self.args
-            client = ChatCompletionsClient(
+            client = _ReasoningChatClient(
                 model=args.model,
                 base_url=args.base_url,
                 api_key=args.api_key,
@@ -190,7 +273,7 @@ class Session:
                 name="stirrup",
                 client=client,
                 tools=tools,
-                system_prompt=args.system_prompt,
+                system_prompt=self.system_prompt,
                 max_turns=sys.maxsize,  # Verifiers owns per-run limits.
             )
             async with agent.session(
@@ -275,16 +358,28 @@ class StirrupACPAgent:
             agent_capabilities=AgentCapabilities(
                 mcp_capabilities=McpCapabilities(http=True, sse=False),
                 session_capabilities=SessionCapabilities(
-                    close=SessionCloseCapabilities()
+                    close=SessionCloseCapabilities(),
+                    system_prompt=SessionSystemPromptCapabilities(),
                 ),
             ),
         )
 
-    async def new_session(self, cwd, mcp_servers=None, **kwargs):
+    async def new_session(self, cwd, mcp_servers=None, system_prompt=None, **kwargs):
         if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
             raise RequestError.invalid_params(
                 {"details": "cwd must be an existing absolute directory"}
             )
+        prompt_text = None
+        if system_prompt is not None:
+            if system_prompt.mode != "append" or not system_prompt.content:
+                raise RequestError.invalid_params(
+                    {"details": "Stirrup supports non-empty append systemPrompt only"}
+                )
+            if any(block.type != "text" for block in system_prompt.content):
+                raise RequestError.invalid_params(
+                    {"details": "Stirrup accepts text systemPrompt blocks only"}
+                )
+            prompt_text = "\n\n".join(block.text for block in system_prompt.content)
         servers = {}
         for server in mcp_servers or []:
             if getattr(server, "type", None) != "http":
@@ -298,7 +393,7 @@ class StirrupACPAgent:
                 "sse_read_timeout": self.args.tool_timeout,
             }
         session_id = uuid4().hex
-        session = Session(self.args, cwd, servers)
+        session = Session(self.args, cwd, servers, system_prompt=prompt_text)
         self.sessions[session_id] = session
         try:
             await session.ready
@@ -359,18 +454,12 @@ async def main() -> None:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--system-prompt-file")
     parser.add_argument("--context-window-tokens", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, required=True)
     parser.add_argument("--skills-dir", required=True)
     parser.add_argument("--tool-timeout", type=float, required=True)
     parser.add_argument("--disabled-tools", default="[]")
     args = parser.parse_args()
-    args.system_prompt = (
-        Path(args.system_prompt_file).read_text(encoding="utf-8")
-        if args.system_prompt_file
-        else None
-    )
     agent = StirrupACPAgent(args)
     reader, writer = await stdio_streams()
     # Reserve stdout for ACP packets; Stirrup's logger prints rich console output.
@@ -380,7 +469,6 @@ async def main() -> None:
                 agent,
                 input_stream=writer,
                 output_stream=reader,
-                use_unstable_protocol=True,  # session/close in the pinned SDK.
             )
         finally:
             await agent.close()

@@ -14,7 +14,7 @@
 Each tool call pipes the model's code to browser-harness, whose daemon holds the
 CDP connection and pre-imports its page helpers. `chromium` launches and owns a
 local browser; `cdp` attaches to an HTTP or WebSocket endpoint it does not own.
-Trace-scoped state preserves tabs across resume and records owned process IDs.
+Trace-scoped state preserves tabs across resume.
 """
 
 import argparse

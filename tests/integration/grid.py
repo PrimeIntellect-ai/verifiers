@@ -11,7 +11,8 @@ the code.
 
 A harness without a capability the behavior needs is collected as a skip with its
 reason (`Harness.EXECUTES_CODE`, `SUPPORTS_MCP`, `SUPPORTS_SKILLS`, resume support via
-`SUPPORTS_RESUME` or a native session).
+`SUPPORTS_RESUME` or a native session). A `memory` need asks the runtime for
+`SUPPORTS_MEMORY_SNAPSHOTS` and the harness for `Harness.SUPPORTS_MEMORY_RESTORE`.
 
 A runtime without a feature the behavior needs (`RuntimeBackend.SUPPORTS_*`, or a
 `NetworkPolicyConfig` for a network policy) skips the cell the same way. That a runtime
@@ -23,8 +24,8 @@ Every cell carries its axes' marks, so `-m` selects subsets:
     uv run pytest tests/integration -n 8 -m "prime and codex"
     uv run pytest tests/integration -n 8 -m prime
 
-`terminus-2` (drives the host tmux) and `browser-use` (needs its Playwright image, which
-prime cannot pull) stay outside the grid.
+`browser-use` (needs its Playwright image, which prime cannot pull) stays outside the
+grid.
 """
 
 from collections.abc import Sequence
@@ -43,6 +44,7 @@ HARNESSES: list[str | dict] = [
     "null",
     "bash",
     "rlm",
+    "antigravity",
     "codex",
     "claude-code",
     "hermes-agent",
@@ -63,21 +65,38 @@ RUNTIME_FEATURES = {
     "container": "task images",
     "user": "running as another user",
     "network": "network policies",
-    "expose": "port exposure",
     "compose": "Compose services",
     "services": "native service VMs",
+    "memory": "memory snapshots",
 }
+
 
 # Harness dialects that cannot run against the CI model yet.
 # TODO: drop each entry once its fix lands.
 CI_MODEL_GAPS = {
+    (
+        "antigravity",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
     ("kimi-code", "chat_completions"): "Prime rejects Kimi chat prompt_cache_key",
+    (
+        "kimi-code",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("opencode", "gemini_interactions"): "CI model does not serve Gemini Interactions",
+    (
+        "opencode",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("pi", "gemini_generate_content"): "CI model does not serve Gemini generateContent",
 }
 
 
 # Harnesses whose program rewrites earlier turns by design, so a rollout can record
 # several branches. Each test names the ones it lets fork. Recheck on version bumps.
 FORKS = {
+    # OpenAI gateway converter drops assistant reasoning_content/reasoning on replay.
+    "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
     "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",
@@ -97,6 +116,7 @@ def assert_one_branch(
     if harness.id in forks or trace.num_branches == 1:
         return
     first_child: dict[int | None, int] = {}
+    errors = [f"{error.type}: {error.message[:500]}" for error in trace.errors]
     for i, node in enumerate(trace.nodes):
         first = first_child.setdefault(node.parent, i)
         if first != i:
@@ -110,9 +130,10 @@ def assert_one_branch(
                 changed.append("tools")
             pytest.fail(
                 f"{trace.num_branches} branches at parent {node.parent}, "
-                f"nodes {first} ({a.role}) and {i} ({b.role}), differing fields {changed}"
+                f"nodes {first} ({a.role}) and {i} ({b.role}), differing fields {changed}, "
+                f"errors {errors}"
             )
-    pytest.fail(f"{trace.num_branches} branches")
+    pytest.fail(f"{trace.num_branches} branches, errors {errors}")
 
 
 def agent_seats(taskset: str, env_id: str = "") -> list[str]:
@@ -160,8 +181,8 @@ def supports(runtime: str, feature: str) -> bool:
     flag = {
         "container": "SUPPORTS_TASK_IMAGES",
         "user": "SUPPORTS_USER_SWITCHING",
-        "expose": "SUPPORTS_PORT_EXPOSURE",
         "compose": "SUPPORTS_COMPOSE",
+        "memory": "SUPPORTS_MEMORY_SNAPSHOTS",
     }[feature]
     return getattr(runtime_cls(runtime), flag)
 
@@ -191,6 +212,8 @@ def unsupported(
         return f"{name} has no native skill support"
     if "resume" in needs and not resumes(cls):
         return f"{name} cannot resume an exchange"
+    if "memory" in needs and not cls.SUPPORTS_MEMORY_RESTORE:
+        return f"{name} cannot continue from a memory snapshot"
     runtime_needs = (*(("container",) if cls.NEEDS_CONTAINER else ()), *needs)
     for feature in runtime_needs:
         if feature in RUNTIME_FEATURES and not supports(runtime, feature):
@@ -303,7 +326,7 @@ def placements(
     service VM beside the harness (`service`), or in its own runtime
     (on Prime beside a Prime harness, a VM on the rollout's private network). A
     `subprocess` tool runtime is a server on the host, reached from the sandbox through
-    the tunnel. A `shared` server runs once per eval, so it joins no rollout's network."""
+    the tunnel. A `shared` Prime server runs once per eval on its own LAN."""
     cells = []
     for harness_runtime in harness_runtimes:
         for tool_runtime in tool_runtimes:
@@ -311,9 +334,8 @@ def placements(
             reason = None
             if tool_runtime == "service":
                 reason = unsupported("null", harness_runtime, ("services",))
-            # Beside a Prime harness, a rollout's Prime server joins its private network.
-            elif shared or tool_runtime != "prime" or harness_runtime != "prime":
-                reason = unsupported("null", tool_runtime, ("expose",))
+            elif tool_runtime == "prime" and harness_runtime != "prime":
+                reason = "a Prime tool server requires a Prime consumer"
             if reason:
                 marks.append(pytest.mark.skip(reason=reason))
             cells.append(

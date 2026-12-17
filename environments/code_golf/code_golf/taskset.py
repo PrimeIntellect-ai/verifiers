@@ -37,8 +37,8 @@ SYSTEM = (
 def extract_program(trace: vf.Trace) -> str:
     """The python from the last assistant message's code block (or its raw text)."""
     text = trace.last_reply
-    match = re.search(r"```(?:python)?\n(.*?)```", text or "", re.DOTALL)
-    return (match.group(1) if match else text or "").strip()
+    match = re.search(r"```(?:python)?\n(.*?)```", text, re.DOTALL)
+    return match.group(1).strip() if match else text
 
 
 class CodeGolfData(vf.TaskData):
@@ -83,22 +83,21 @@ class CodeGolfEnv(vf.Env[CodeGolfEnvConfig]):
         """The sibling comparison: among the PASSING attempts, the shortest source
         wins `most_concise` and the lowest recorded latency wins `fastest` (ties
         share); a failed attempt earns nothing on either."""
-        passing = [
-            t
-            for t in episode.traces
-            if not t.is_format_violation and t.metrics.get("passed")
-        ]
-        min_length = min((len(extract_program(t)) for t in passing), default=None)
-        min_latency = min((t.metrics["latency"] for t in passing), default=None)
+        passing = []
         for trace in episode.traces:
             if trace.is_format_violation:
                 continue
-            if trace not in passing:
+            if trace.metrics.get("passed"):
+                passing.append((trace, len(extract_program(trace))))
+            else:
                 trace.record_reward("most_concise", 0.0, 0.5)
                 trace.record_reward("fastest", 0.0, 0.5)
-                continue
-            concise = float(len(extract_program(trace)) == min_length)
-            trace.record_reward("most_concise", concise, 0.5)
+        if not passing:
+            return
+        min_length = min(length for _, length in passing)
+        min_latency = min(t.metrics["latency"] for t, _ in passing)
+        for trace, length in passing:
+            trace.record_reward("most_concise", float(length == min_length), 0.5)
             trace.record_reward(
                 "fastest", float(trace.metrics["latency"] == min_latency), 0.5
             )

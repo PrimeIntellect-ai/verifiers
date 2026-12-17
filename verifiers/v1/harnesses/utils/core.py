@@ -2,16 +2,21 @@
 
 import argparse
 import asyncio
+import fcntl
 import json
 import logging
 import os
+import select
 import selectors
+import struct
 import subprocess
+import termios
+import threading
 import time
 import traceback
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import certifi
 import httpx
@@ -22,7 +27,17 @@ from openai import (
     DefaultAsyncHttpxClient,
     omit,
 )
-from openai.lib.streaming.chat import AsyncChatCompletionStream
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat.chat_completion import Choice, ChoiceLogprobs
+from openai.types.chat.chat_completion_message import FunctionCall
+from openai.types.chat.chat_completion_message_custom_tool_call import (
+    ChatCompletionMessageCustomToolCall,
+    Custom,
+)
+from openai.types.chat.chat_completion_message_tool_call import (
+    ChatCompletionMessageToolCall,
+    Function,
+)
 from pydantic import AnyHttpUrl, ValidationError
 from tenacity import (
     AsyncRetrying,
@@ -35,7 +50,10 @@ from tenacity import (
 if TYPE_CHECKING:
     # The harness bundles this module into the generated script before execution.
     from verifiers.v1.harnesses.utils.compaction import (  # noqa: TC004
+        COMPACTION_ATTEMPTS,
         TOOL_OUTPUT_MAX_BYTES,
+        CompactionFailed,
+        CompactionFormatViolation,
         Compactor,
         bound_tool_message,
         compactable,
@@ -46,9 +64,11 @@ if TYPE_CHECKING:
     from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
     from verifiers.v1.utils.network import network_rule_matches  # noqa: TC004
 
-# Mirror of verifiers.v1.errors.MODEL_TRANSPORT_ERROR_EXIT_CODE;
+# Mirrors of verifiers.v1.errors' reserved exit codes;
 # this bundled script cannot import verifiers.
 MODEL_TRANSPORT_ERROR_EXIT_CODE = 97
+COMPACTION_FAILED_EXIT_CODE = 98
+COMPACTION_FORMAT_VIOLATION_EXIT_CODE = 99
 
 SERPER_URL = "https://google.serper.dev/search"
 
@@ -199,25 +219,94 @@ class _BashOutput:
         self.size += len(chunk)
 
 
+BASH_TIMEOUT = 3600
+
+EXIT_GRACE = 0.5
+"""Seconds to keep reading after bash exits, e.g. for a process substitution."""
+
+BACKGROUND_NOTE = "[a process started by this command is still running and holds its output; later output is not shown]"
+
+
+def _pending(fd: int) -> int:
+    """Bytes waiting in a pipe right now."""
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+
+
+def _at_end(fd: int) -> bool:
+    """Whether every writer has closed the pipe; late bytes read here are dropped."""
+    poller = select.poll()  # select.select rejects fds >= 1024
+    poller.register(fd, select.POLLIN)
+    if not poller.poll(0):
+        return False
+    return not os.read(fd, 65536)
+
+
+def _discard_until_eof(fd: int) -> None:
+    """Read a held pipe to EOF, so its writer neither blocks nor gets SIGPIPE."""
+    with open(fd, "rb", buffering=0) as pipe:
+        while pipe.read(65536):
+            pass
+
+
+def _drain_in_background(fd: int) -> None:
+    """Drain a held pipe on a daemon thread; never raises."""
+    try:
+        copy = os.dup(fd)
+    except OSError:
+        return
+    try:
+        threading.Thread(target=_discard_until_eof, args=(copy,), daemon=True).start()
+    except Exception:  # noqa: BLE001 - e.g. no more threads
+        with suppress(OSError):
+            os.close(copy)
+
+
 def run_bash(command: str) -> str:
+    held_open = False
     try:
         with subprocess.Popen(
             ["bash", "-c", command],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as process:
             stdout, stderr = _BashOutput(), _BashOutput()
-            deadline = time.monotonic() + 3600
+            deadline = time.monotonic() + BASH_TIMEOUT
+            exited = None
             try:
                 with selectors.DefaultSelector() as selector:
                     assert process.stdout is not None and process.stderr is not None
                     selector.register(process.stdout, selectors.EVENT_READ, stdout)
                     selector.register(process.stderr, selectors.EVENT_READ, stderr)
                     while selector.get_map():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise subprocess.TimeoutExpired(process.args, 3600)
-                        for key, _ in selector.select(remaining):
+                        now = time.monotonic()
+                        if exited is None and process.poll() is not None:
+                            exited = now
+                        if exited is None:
+                            if now >= deadline:
+                                raise subprocess.TimeoutExpired(
+                                    process.args, BASH_TIMEOUT
+                                )
+                            wait = min(deadline - now, 0.1)
+                        elif now - exited < EXIT_GRACE:
+                            # A process bash did not wait for may still be writing.
+                            wait = exited + EXIT_GRACE - now
+                        else:
+                            # A pipe still open is held by a job left running.
+                            for key in list(selector.get_map().values()):
+                                pending = _pending(key.fd)
+                                while pending > 0:
+                                    chunk = os.read(key.fd, min(pending, 65536))
+                                    if not chunk:
+                                        break
+                                    pending -= len(chunk)
+                                    key.data.add(chunk)
+                                selector.unregister(key.fileobj)
+                                if not _at_end(key.fd):
+                                    held_open = True
+                                    _drain_in_background(key.fd)
+                            break
+                        for key, _ in selector.select(wait):
                             chunk = os.read(key.fd, 8192)
                             if chunk:
                                 key.data.add(chunk)
@@ -230,19 +319,29 @@ def run_bash(command: str) -> str:
                     process.kill()
                     process.wait()
         size = stdout.size + stderr.size
-        if size <= TOOL_OUTPUT_MAX_BYTES:
+        # Leave room for the note.
+        budget = TOOL_OUTPUT_MAX_BYTES - (
+            len(BACKGROUND_NOTE.encode()) + 1 if held_open else 0
+        )
+        if size <= budget:
+            # A held pipe may be cut mid-character.
             text = "".join(
-                output.head.decode().replace("\r\n", "\n").replace("\r", "\n")
+                output.head.decode(errors="replace")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
                 for output in (stdout, stderr)
             )
         else:
             marker = f"\n[... bash output truncated; {size} bytes total ...]\n"
-            keep = (TOOL_OUTPUT_MAX_BYTES - len(marker.encode())) // 2
+            keep = (budget - len(marker.encode())) // 2
             # Preserve stdout-then-stderr ordering, including when just one is large.
             head = (stdout.head + stderr.head)[:keep].decode(errors="ignore")
             tail = (stdout.tail + stderr.tail)[-keep:].decode(errors="ignore")
             text = head + marker + tail
-        return text.replace("\r\n", "\n").replace("\r", "\n")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if held_open:
+            text += ("\n" if text and not text.endswith("\n") else "") + BACKGROUND_NOTE
+        return text
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
         return f"error: {e}"
 
@@ -277,29 +376,14 @@ def run_edit(path: str, old_str: str, new_str: str) -> str:
     return f"Edited {path}"
 
 
-_STREAMED_MESSAGE_FIELDS = (
-    "role",
-    "reasoning",
-    "reasoning_content",
-    "reasoning_details",
-)
-
-
-def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
-    """Accumulate message fields whose stream semantics differ from the SDK defaults."""
-    if role := delta.get("role"):
-        accumulated["role"] = role
-
-    for field_name in ("reasoning", "reasoning_content"):
-        if value := delta.get(field_name):
-            accumulated[field_name] = accumulated.get(field_name, "") + value
-
-    delta_details = delta.get("reasoning_details") or []
-    if not delta_details:
-        return
-    reasoning_details = accumulated.setdefault("reasoning_details", [])
+def _accumulate_reasoning_details(
+    details: list[dict],
+    detail_parts: dict[int, tuple[str, list[str]]],
+    delta_details: list[dict],
+) -> None:
+    """Fold streamed `reasoning_details` blocks in O(1) amortized per delta."""
     for detail in delta_details:
-        previous = reasoning_details[-1] if reasoning_details else {}
+        previous = details[-1] if details else {}
         detail_type = detail.get("type")
         content_field = {
             "reasoning.summary": "summary",
@@ -315,9 +399,10 @@ def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
                 for field_name in ("id", "index", "format")
             )
         ):
-            previous[content_field] = (previous.get(content_field) or "") + (
-                detail.get(content_field) or ""
-            )
+            detail_parts.setdefault(
+                len(details) - 1,
+                (content_field, [previous.get(content_field) or ""]),
+            )[1].append(detail.get(content_field) or "")
             for field_name in ("id", "index", "signature", "format"):
                 if (
                     previous.get(field_name) is None
@@ -325,7 +410,279 @@ def _accumulate_streamed_message(accumulated: dict, delta: dict) -> None:
                 ):
                     previous[field_name] = detail[field_name]
         else:
-            reasoning_details.append(dict(detail))
+            details.append(dict(detail))
+
+
+class _ExtraAccumulator:
+    """O(N) recursive accumulator for arbitrary extra delta fields (strings, lists, dicts)."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+        self.str_parts: dict[str, list[str]] = {}
+        self.nested: dict[str, _ExtraAccumulator] = {}
+
+    def feed(self, key: str, value: Any) -> None:
+        if value is None:
+            return
+        if key in self.str_parts:
+            if isinstance(value, str):
+                self.str_parts[key].append(value)
+                return
+            self.str_parts.pop(key)
+        if key in self.nested:
+            if isinstance(value, dict):
+                self.nested[key].feed_dict(value)
+                return
+            self.nested.pop(key)
+        if key not in self.values:
+            if isinstance(value, str):
+                self.str_parts[key] = [value]
+                return
+            if isinstance(value, dict):
+                child = _ExtraAccumulator()
+                child.feed_dict(value)
+                self.nested[key] = child
+                return
+            self.values[key] = list(value) if isinstance(value, list) else value
+            return
+        existing = self.values[key]
+        if isinstance(existing, list) and isinstance(value, list):
+            existing.extend(value)
+        elif isinstance(value, str):
+            self.values.pop(key)
+            self.str_parts[key] = [value]
+        elif isinstance(value, dict):
+            self.values.pop(key)
+            child = _ExtraAccumulator()
+            child.feed_dict(value)
+            self.nested[key] = child
+        else:
+            self.values[key] = value
+
+    def feed_dict(self, mapping: dict[str, Any]) -> None:
+        for key, value in mapping.items():
+            self.feed(key, value)
+
+    def build(self) -> dict[str, Any]:
+        result: dict[str, Any] = dict(self.values)
+        for key, parts in self.str_parts.items():
+            result[key] = "".join(parts)
+        for key, child in self.nested.items():
+            result[key] = child.build()
+        return result
+
+
+class _ToolCallAccumulator:
+    def __init__(self) -> None:
+        self.id_parts: list[str] = []
+        self.type: str | None = None
+        self.name_parts: list[str] = []
+        self.arguments_parts: list[str] = []
+        self.function_extras = _ExtraAccumulator()
+        self.custom_name_parts: list[str] = []
+        self.custom_input_parts: list[str] = []
+        self.custom_extras = _ExtraAccumulator()
+        self.extras = _ExtraAccumulator()
+
+    def feed(self, delta) -> None:
+        if delta.id is not None:
+            self.id_parts.append(delta.id)
+        if delta.type is not None:
+            self.type = delta.type
+        if delta.function is not None:
+            if delta.function.name is not None:
+                self.name_parts.append(delta.function.name)
+            if delta.function.arguments is not None:
+                self.arguments_parts.append(delta.function.arguments)
+            if delta.function.model_extra:
+                self.function_extras.feed_dict(delta.function.model_extra)
+        extras = delta.model_extra or {}
+        if extras:
+            custom = extras.get("custom")
+            if isinstance(custom, dict):
+                if self.type is None:
+                    self.type = "custom"
+                if custom.get("name") is not None:
+                    self.custom_name_parts.append(custom["name"])
+                if custom.get("input") is not None:
+                    self.custom_input_parts.append(custom["input"])
+                for key, value in custom.items():
+                    if key not in ("name", "input"):
+                        self.custom_extras.feed(key, value)
+            for key, value in extras.items():
+                if key != "custom":
+                    self.extras.feed(key, value)
+
+    def build(self):
+        extras = self.extras.build()
+        call_id = "".join(self.id_parts)
+        if self.type == "custom":
+            return ChatCompletionMessageCustomToolCall.model_construct(
+                id=call_id,
+                type="custom",
+                custom=Custom.model_construct(
+                    name="".join(self.custom_name_parts),
+                    input="".join(self.custom_input_parts),
+                    **self.custom_extras.build(),
+                ),
+                **extras,
+            )
+        return ChatCompletionMessageToolCall.model_construct(
+            id=call_id,
+            type=self.type or "function",
+            function=Function.model_construct(
+                name="".join(self.name_parts),
+                arguments="".join(self.arguments_parts),
+                **self.function_extras.build(),
+            ),
+            **extras,
+        )
+
+
+class _ChoiceAccumulator:
+    def __init__(self, index: int) -> None:
+        self.index = index
+        self.role: str | None = None
+        self.content_parts: list[str] | None = None
+        self.refusal_parts: list[str] | None = None
+        self.function_call_name: list[str] | None = None
+        self.function_call_args: list[str] | None = None
+        self.tool_calls: dict[int, _ToolCallAccumulator] = {}
+        self.reasoning_parts: list[str] = []
+        self.reasoning_content_parts: list[str] = []
+        self.reasoning_details: list[dict] = []
+        self.reasoning_detail_parts: dict[int, tuple[str, list[str]]] = {}
+        self.extras = _ExtraAccumulator()
+        self.finish_reason: str | None = None
+        self.logprobs_seen = False
+        self.logprobs_content: list | None = None
+        self.logprobs_refusal: list | None = None
+
+    def feed(self, choice) -> None:
+        delta = choice.delta
+        if delta.role:
+            self.role = delta.role
+        if delta.content is not None:
+            if self.content_parts is None:
+                self.content_parts = []
+            self.content_parts.append(delta.content)
+        if delta.refusal is not None:
+            if self.refusal_parts is None:
+                self.refusal_parts = []
+            self.refusal_parts.append(delta.refusal)
+        audio = getattr(delta, "audio", None)
+        if audio is not None:
+            # Declared field on openai>=3.x ChoiceDelta (extra dict on 2.x).
+            audio_dict = (
+                audio
+                if isinstance(audio, dict)
+                else audio.model_dump(exclude_none=True)
+            )
+            self.extras.feed("audio", audio_dict)
+        if delta.function_call is not None:
+            if delta.function_call.name is not None:
+                if self.function_call_name is None:
+                    self.function_call_name = []
+                self.function_call_name.append(delta.function_call.name)
+            if delta.function_call.arguments is not None:
+                if self.function_call_args is None:
+                    self.function_call_args = []
+                self.function_call_args.append(delta.function_call.arguments)
+        for tool_delta in delta.tool_calls or ():
+            slot = self.tool_calls.get(tool_delta.index)
+            if slot is None:
+                slot = _ToolCallAccumulator()
+                self.tool_calls[tool_delta.index] = slot
+            slot.feed(tool_delta)
+
+        extras = delta.model_extra
+        if extras:
+            for key, value in extras.items():
+                if value is None:
+                    continue
+                if key == "reasoning":
+                    if value:
+                        self.reasoning_parts.append(value)
+                elif key == "reasoning_content":
+                    if value:
+                        self.reasoning_content_parts.append(value)
+                elif key == "reasoning_details":
+                    if value:
+                        _accumulate_reasoning_details(
+                            self.reasoning_details,
+                            self.reasoning_detail_parts,
+                            value,
+                        )
+                elif key == "audio":
+                    continue
+                else:
+                    self.extras.feed(key, value)
+
+        if choice.finish_reason:
+            self.finish_reason = choice.finish_reason
+
+        if choice.logprobs is not None:
+            self.logprobs_seen = True
+            if choice.logprobs.content is not None:
+                if self.logprobs_content is None:
+                    self.logprobs_content = []
+                self.logprobs_content.extend(choice.logprobs.content)
+            if choice.logprobs.refusal is not None:
+                if self.logprobs_refusal is None:
+                    self.logprobs_refusal = []
+                self.logprobs_refusal.extend(choice.logprobs.refusal)
+
+    def build(self) -> Choice:
+        message_kwargs = self.extras.build()
+        if self.reasoning_parts:
+            message_kwargs["reasoning"] = "".join(self.reasoning_parts)
+        if self.reasoning_content_parts:
+            message_kwargs["reasoning_content"] = "".join(self.reasoning_content_parts)
+        if self.reasoning_details:
+            for detail_index, (
+                content_field,
+                parts,
+            ) in self.reasoning_detail_parts.items():
+                self.reasoning_details[detail_index][content_field] = "".join(parts)
+            message_kwargs["reasoning_details"] = self.reasoning_details
+
+        function_call = None
+        if self.function_call_name is not None or self.function_call_args is not None:
+            function_call = FunctionCall.model_construct(
+                name="".join(self.function_call_name or ()),
+                arguments="".join(self.function_call_args or ()),
+            )
+        tool_calls = (
+            [self.tool_calls[idx].build() for idx in sorted(self.tool_calls)]
+            if self.tool_calls
+            else None
+        )
+        message = ChatCompletionMessage.model_construct(
+            role=self.role or "assistant",
+            content=(
+                "".join(self.content_parts) if self.content_parts is not None else None
+            ),
+            refusal=(
+                "".join(self.refusal_parts) if self.refusal_parts is not None else None
+            ),
+            function_call=function_call,
+            tool_calls=tool_calls,
+            **message_kwargs,
+        )
+        logprobs = (
+            ChoiceLogprobs.model_construct(
+                content=self.logprobs_content,
+                refusal=self.logprobs_refusal,
+            )
+            if self.logprobs_seen
+            else None
+        )
+        return Choice.model_construct(
+            index=self.index,
+            finish_reason=self.finish_reason,
+            message=message,
+            logprobs=logprobs,
+        )
 
 
 async def chat(
@@ -369,40 +726,53 @@ async def chat(
         raise SystemExit(MODEL_TRANSPORT_ERROR_EXIT_CODE) from error
 
 
-async def _read_chat_completion(raw_stream):
-    # Accumulate native deltas without auto-parsing tool arguments or treating
-    # finish_reason="length" as an exception: compaction owns that decision.
-    async with AsyncChatCompletionStream(
-        raw_stream=raw_stream, response_format=omit, input_tools=[]
-    ) as response:
-        completion = None
-        message_overrides: dict[int, dict] = {}
-        async for event in response:
-            if event.type == "chunk":
-                completion = event.snapshot
-                for choice in event.chunk.choices:
-                    delta = choice.delta.model_dump(exclude_none=True)
-                    if any(
-                        delta.get(field_name) for field_name in _STREAMED_MESSAGE_FIELDS
-                    ):
-                        _accumulate_streamed_message(
-                            message_overrides.setdefault(choice.index, {}), delta
-                        )
-        if (
-            completion is None
-            or not completion.choices
-            or any(choice.finish_reason is None for choice in completion.choices)
-        ):
-            raise APIConnectionError(
-                message="Model stream ended before a completion finished",
-                request=raw_stream.response.request,
-            )
-        for choice in completion.choices:
-            overrides = message_overrides.setdefault(choice.index, {})
-            overrides.setdefault("role", "assistant")
-            for field_name, value in overrides.items():
-                setattr(choice.message, field_name, value)
-        return completion
+async def _read_chat_completion(raw_stream) -> ChatCompletion:
+    # Accumulate chunks directly in O(N) instead of via AsyncChatCompletionStream,
+    # whose LogprobsContentDeltaEvent re-validates the full logprobs list on every
+    # chunk (O(N^2)), and without auto-parsing tool arguments or treating
+    # finish_reason="length" as an exception (compaction owns that decision).
+    head = None
+    choices: dict[int, _ChoiceAccumulator] = {}
+    usage = None
+    system_fingerprint = None
+    service_tier = None
+    async with raw_stream:
+        async for chunk in raw_stream:
+            if chunk.object != "chat.completion.chunk":
+                continue
+            if head is None:
+                head = chunk
+            if chunk.usage is not None:
+                usage = chunk.usage
+            if chunk.system_fingerprint is not None:
+                system_fingerprint = chunk.system_fingerprint
+            if chunk.service_tier is not None:
+                service_tier = chunk.service_tier
+            for choice in chunk.choices:
+                acc = choices.get(choice.index)
+                if acc is None:
+                    acc = _ChoiceAccumulator(choice.index)
+                    choices[choice.index] = acc
+                acc.feed(choice)
+    if (
+        head is None
+        or not choices
+        or any(acc.finish_reason is None for acc in choices.values())
+    ):
+        raise APIConnectionError(
+            message="Model stream ended before a completion finished",
+            request=raw_stream.response.request,
+        )
+    return ChatCompletion.model_construct(
+        id=head.id,
+        object="chat.completion",
+        created=head.created,
+        model=head.model,
+        choices=[choices[idx].build() for idx in sorted(choices)],
+        usage=usage,
+        system_fingerprint=system_fingerprint,
+        service_tier=service_tier,
+    )
 
 
 async def gate_tool_call(
@@ -508,7 +878,6 @@ async def run_chat_loop(
                 else:
                     content = f"error: unknown tool {name!r}"
             tool_message["content"] = content
-            # Results are rewritten at the model boundary, not here.
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message["content"]))
@@ -538,6 +907,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
+    parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
@@ -589,13 +959,23 @@ async def main() -> None:
             tools,
             args.compaction,
             args.summarize_at_tokens,
+            args.compaction_attempts,
         )
         if compactor.enabled and compactor.threshold is None:
             compactor.threshold = await discover_threshold(client, args.model)
         # The initial conversation is the floor for checkpoint fallbacks: a first-turn
         # checkpoint must never retry from an empty base.
         compactor.note_good(messages)
-        await run_chat_loop(args, compactor, messages, dispatch, servers, tool_client)
+        try:
+            await run_chat_loop(
+                args, compactor, messages, dispatch, servers, tool_client
+            )
+        except CompactionFormatViolation as error:
+            traceback.print_exc()
+            raise SystemExit(COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
+        except CompactionFailed as error:
+            traceback.print_exc()
+            raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
     if tool_client is not None:
         await tool_client.aclose()
 

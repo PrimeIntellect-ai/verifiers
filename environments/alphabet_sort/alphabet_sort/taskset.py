@@ -13,7 +13,7 @@ prompt, and each follow-up turn resumes the assistant onto the conversation (the
 assistant yields, the interaction answers, the exchange resumes); when the turns run out,
 leaving the interaction ends the exchange. The taskset is
 `INFINITE`: `load` generates episodes on demand, forever — each pass over the source name
-lists draws fresh turn splits, so the stream never repeats; runs bound it with `-n`.
+lists draws fresh turn splits. Bound a run with `-n`.
 """
 
 import difflib
@@ -22,8 +22,6 @@ import re
 from collections.abc import Iterator
 from itertools import pairwise
 from typing import Literal
-
-from datasets import load_dataset
 
 import verifiers.v1 as vf
 
@@ -87,13 +85,11 @@ class AlphabetSortTask(vf.Task[AlphabetSortTaskData, vf.State, AlphabetSortTaskC
                     if self.config.power_per_turn
                     else sim
                 )
-            if not attempts:
-                scores.append(0.0)
-            elif len(attempts) == 1:
-                scores.append(attempts[0])
-            else:
-                improved = all(b > a for a, b in pairwise(attempts))
-                scores.append(attempts[-1] if improved else 0.0)
+            scores.append(
+                attempts[-1]
+                if attempts and all(b > a for a, b in pairwise(attempts))
+                else 0.0
+            )
         avg = sum(scores) / num_turns if num_turns else 0.0
         return avg if self.config.power_per_turn else avg**self.config.similarity_power
 
@@ -114,6 +110,8 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
     INFINITE = True
 
     def load(self) -> Iterator[AlphabetSortTask]:
+        from datasets import load_dataset
+
         c = self.config
         assert 1 <= c.min_turns <= c.max_turns, "need 1 <= min_turns <= max_turns"
         assert 1 <= c.min_names_per_turn <= c.max_names_per_turn, (
@@ -122,8 +120,6 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
         rng = random.Random(SEED)
         entries = load_dataset(DATASET, split=c.split)
         idx = 0
-        # Cycle the source name lists forever; the rng advances across passes, so every
-        # pass draws fresh turn splits and the episode stream never repeats.
         while True:
             pass_start = idx
             for entry in entries:
@@ -169,9 +165,7 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
                 for t in range(1, len(turns)):
                     shuffled = turns[t][:]
                     rng.shuffle(shuffled)
-                    shown = rng.randint(
-                        c.min_names_per_turn, sum(len(x) for x in turns[: t + 1])
-                    )
+                    shown = rng.randint(c.min_names_per_turn, len(ground_truths[t]))
                     threshold = rng.randint(0, shown - 1)
                     prompt = (
                         f"Now sort ALL of these names alphabetically by {label} name: {', '.join(shuffled)}\n\n"

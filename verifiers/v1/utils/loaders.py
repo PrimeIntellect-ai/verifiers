@@ -251,7 +251,7 @@ def load_plugged_fn(
     attr: str,
     decorated: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    """Build a task hook from a config entry: the imported async function — or, with
+    """Build a task hook from a config entry: the imported function — or, with
     no `fn`, the task's `decorated` method it overrides — wrapped under the plugged
     `name`, tagged like its `@vf.<attr>` equivalent. Unset metadata fields keep the
     wrapped function's tags."""

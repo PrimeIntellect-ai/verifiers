@@ -16,8 +16,8 @@ MAX_RETRIES = 0
 """No client-side retries: failures surface to the harness SDK and the trace instead of
 being silently reattempted."""
 
-# An API version path segment (`v1`, `v2`, ...) — the only kind `join_url` dedups.
-VERSION_SEGMENT = re.compile(r"v\d+")
+# An API version path segment (`v1`, `v1beta`, `v2`, ...) — the only kind `join_url` dedups.
+VERSION_SEGMENT = re.compile(r"v\d+(?:alpha|beta\d*)?")
 
 
 def build_async_httpx(config: BaseClientConfig) -> httpx.AsyncClient:
@@ -39,10 +39,12 @@ def build_async_openai(config: BaseClientConfig) -> AsyncOpenAI:
 
 def join_url(base_url: str, path: str) -> str:
     """Join `base_url` with a dialect path without repeating the API version segment:
-    `.../api/v1` + `/v1/messages` -> `.../api/v1/messages`. Only version-shaped segments
-    dedup, so a base ending in `/chat` doesn't swallow `/chat/completions`."""
-    head = path.split("/")[1] if path.startswith("/") else ""
+    `.../api/v1` + `/v1/messages` -> `.../api/v1/messages`, and
+    `.../v1` + `/v1beta/interactions` -> `.../v1/interactions`. Only version-shaped
+    segments dedup, so a base ending in `/chat` doesn't swallow `/chat/completions`."""
+    head, _, rest = path.lstrip("/").partition("/")
     base = base_url.rstrip("/")
-    if VERSION_SEGMENT.fullmatch(head) and base.endswith(f"/{head}"):
-        base = base[: -len(head) - 1]
+    tail = base.rsplit("/", 1)[-1]
+    if VERSION_SEGMENT.fullmatch(head) and VERSION_SEGMENT.fullmatch(tail):
+        return f"{base}/{rest}" if rest else base
     return base + path

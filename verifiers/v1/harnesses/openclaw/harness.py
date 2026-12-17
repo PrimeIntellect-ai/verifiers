@@ -131,7 +131,6 @@ class OpenClawHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2026.11.5"
     """OpenClaw release to install, pinned for reproducibility."""
     dialect: Literal["auto"] = "auto"
-    """OpenClaw takes the transport from its model catalog."""
     use_bundled_skill: bool = True
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 
@@ -140,10 +139,6 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-
-    def __init__(self, config: OpenClawHarnessConfig) -> None:
-        super().__init__(config)
-        self._cataloged: dict[str, bool] = {}
 
     async def setup(self, runtime: Runtime) -> None:
         directory = OPENCLAW_DIR.format(version=self.config.version)
@@ -168,7 +163,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
-        if model not in self._cataloged:
+        cataloged = getattr(self, "_cataloged", None)
+        if cataloged is None:
+            cataloged = self._cataloged = {}
+        if model not in cataloged:
             check_dir = f"{state_dir}/catalog-check"
             result = await runtime.run(
                 ["sh", "-c", CATALOG_CHECK],
@@ -180,8 +178,8 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                     "VF_OPENCLAW_MODEL": json.dumps(model),
                 },
             )
-            self._cataloged[model] = result.exit_code == 0
-        return self._cataloged[model]
+            cataloged[model] = result.exit_code == 0
+        return cataloged[model]
 
     async def prepare_acp(
         self,
@@ -208,6 +206,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
         config = {
             "gateway": {
                 "mode": "local",
@@ -240,6 +239,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 "servers": {
                     name: {
                         "url": url,
+                        "headers": mcp_headers.get(name, {}),
                         "transport": "streamable-http",
                         "connectionTimeoutMs": 60_000,
                         "requestTimeoutMs": int(self.config.tool_timeout * 1000),

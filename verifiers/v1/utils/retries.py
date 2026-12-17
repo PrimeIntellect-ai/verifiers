@@ -123,9 +123,8 @@ async def run_episode_with_retry(
     retry: RetryConfig,
 ) -> Episode:
     """Run one episode (each attempt builds a fresh one under the same id),
-    retrying while it ends with a retryable error. When the final attempt fails
-    too, the earlier attempts' errors are prepended so the episode shows the full
-    history; a final good attempt returns clean."""
+    retrying while it ends with a retryable error. Earlier attempts' errors are
+    prepended onto the final episode so it carries the full history."""
     history: list = []
     state = RetryState(retry)
     for attempt in range(state.max_retries + 1):

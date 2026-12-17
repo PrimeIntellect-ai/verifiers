@@ -61,10 +61,15 @@ class CodexHarnessConfig(HarnessConfig):
     """Enable Code Mode when the model's metadata does not select its tool mode."""
     multi_agent: bool = False
     """Enable Codex's native multi-agent v2 tools."""
+    web_search: Literal["disabled", "cached", "live"] = "disabled"
+    """Codex's native web search tool (Codex's own `web_search` setting). Off by
+    default: it needs a provider that serves the Responses `web_search` tool, which
+    self-hosted models (vLLM, Dynamo) do not, and Dynamo refuses a request that
+    carries it."""
 
 
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = False  # TODO
+    APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
@@ -118,10 +123,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
-        if data.system_prompt is not None and not isinstance(data.prompt, str):
-            system_prompt, prompt = data.system_prompt, data.prompt
-        else:
-            system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(data)
         env = await self.build_env(ctx, trace, runtime, endpoint, secret, mcp_urls)
         return ACPConfig(
             env=env,
@@ -140,7 +142,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "jetbrains": {
                         "air": {
                             "version": 1,
-                            "capabilities": ["sessionFailure", "sessionIndex"],
+                            "capabilities": ["sessionFailure"],
                         }
                     }
                 }
@@ -197,6 +199,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
     ) -> dict[str, str]:
         home = self.trace_home(trace)
         await self.install_skills(runtime, f"{home}/skills")
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
         # The app server and its ACP sessions must start with the same provider.
         settings = {
             "model_provider": "custom-gateway",
@@ -210,11 +213,13 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 }
             },
             "features": {"mcp_2026_07_28": True},
+            "web_search": self.config.web_search,
             "mcp_servers": {
                 name: {
                     "url": url,
                     "required": True,
                     "omit_tools_from": ["deferred", "code_mode"],
+                    "http_headers": mcp_headers.get(name, {}),
                     "startup_timeout_sec": 60.0,
                     "tool_timeout_sec": self.config.tool_timeout,
                 }

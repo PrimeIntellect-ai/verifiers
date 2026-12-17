@@ -11,15 +11,18 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
+from pydantic import BaseModel
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 
@@ -59,9 +62,9 @@ _ENSURE_UV = (
     f"|| {{ {{ {_INSTALL_CURL}; {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts; }}"
 )
 
-# The single port a sandbox runtime forwards out for a server hosted in it, e.g. a host
-# loopback port on Docker. A server placed in such
-# a runtime binds this (on 0.0.0.0) and is reached at the URL `expose` returns.
+# The single port a local sandbox runtime forwards to host loopback for a server
+# hosted in it, e.g. Docker's published port. A server placed in such a runtime
+# binds this (on 0.0.0.0) and is reached at the URL `local_service_url` returns.
 SERVICE_PORT = 8000
 
 
@@ -114,11 +117,8 @@ def parse_gpu(gpu: str | None) -> tuple[str | None, int]:
 
 
 # `stop()` frees a runtime's external resource on the normal path (the rollout's `finally`),
-# shielded so a Ctrl-C / SIGTERM task cancellation can't cut it short. A second Ctrl-C
-# raises KeyboardInterrupt out of the event loop itself — no task-level shield survives
-# that — so runtimes are also tracked in `_LIVE` and freed by a *synchronous* `atexit`
-# hook (`cleanup`), sync because the loop is gone at interpreter shutdown. SIGKILL runs
-# none of this.
+# shielded against cancellation. If the loop exits before teardown finishes, a
+# synchronous atexit hook cleans up any runtimes still tracked in `_LIVE`.
 _LIVE: weakref.WeakSet[RuntimeBackend] = weakref.WeakSet()
 _atexit_armed = False
 
@@ -149,31 +149,73 @@ class BaseRuntimeInfo(BaseConfig):
     (`Agent.run(runtime=...)`) rather than provisioning its own."""
 
 
+class Snapshot(BaseModel):
+    """A snapshot of a box's files and memory (`RuntimeBackend.snapshot`). A new box
+    made from it (`restore_config`) continues every process where the snapshot stopped
+    it; any number of boxes can."""
+
+    id: str
+    """The provider's id for the snapshot."""
+
+
+@dataclass
+class Program:
+    """A harness's main program, as its runtime started it
+    (`Runtime.run(..., program=)`). A box that boots from a memory snapshot still runs
+    it, and `Runtime.attach` waits for it there."""
+
+    job: dict[str, Any] | None = None
+    """The provider's handle of the program while it runs; None before and after."""
+
+
+current_program: ContextVar[Program | None] = ContextVar(
+    "vf_current_program", default=None
+)
+"""The `Program` of the harness segment this task runs (`HarnessSession.turn`), for the
+launch that runs the segment's main program."""
+
+
 @dataclass
 class RuntimeCache:
     """Framework state for one provisioned resource, kept off the backend contract:
     prepared uv scripts and the tool-server sources installed into it."""
 
     uv_interpreters: dict[str, str] = field(default_factory=dict)
-    uv_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    uv_locks: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = field(
+        default_factory=dict
+    )
+    uv_ready: set[str] = field(default_factory=set)
+    """Users (`""` for the runtime's own) whose uv bootstrap succeeded."""
+    uv_bootstrap_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=dict
+    )
+    """Held by a script preparation that may bootstrap uv: two bootstraps at once race
+    (concurrent `pip install --user`, downloads to one path, apt's lock)."""
     curl_ready: bool = False
+    mcp_workdir: str | None = None
     mcp_sources: set[str] = field(default_factory=set)
+    mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def uv_lock(self, path: str) -> asyncio.Lock:
+        return loop_lock(self.uv_locks, path)
+
+    def uv_bootstrap_lock(self) -> asyncio.Lock:
+        return loop_resource(self.uv_bootstrap_locks, asyncio.Lock)
 
 
 class RuntimeBackend(ABC):
     """Provider implementation for one container, VM, or local execution environment.
 
     A backend implements `start`, `exec`, `write`, and `cleanup` or `teardown`, and
-    may override `run`, `read`, `expose`, `prepare_execution`, and `host_url`. Its
+    may override `run`, `read`, `local_service_url`, `prepare_execution`, and `host_url`. Its
     `SUPPORTS_*` flags declare optional features. Tasks and harnesses use it through
     `Runtime` views (`bind`), which add user and environment bindings.
     """
 
     is_local: bool = False
     """Whether this runtime exchanges host-local URLs without a public tunnel, as
-    subprocess and docker do. Remote runtimes use a host `Tunnel` inward plus `expose`
-    outward."""
+    subprocess and docker do. Remote runtimes use a host `Tunnel` inward."""
 
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = False
     """Whether the runtime boots a task image in its own filesystem. Tasks with an image,
@@ -191,16 +233,16 @@ class RuntimeBackend(ABC):
     SUPPORTS_DISK_LIMIT: ClassVar[bool] = False
     """Whether a positive `config.disk` enforces a runtime-wide storage ceiling."""
 
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = False
-    """Whether `expose` can publish a port inside this runtime to the outside, so a
-    server here is reachable from another runtime."""
-
     SUPPORTS_COMPOSE: ClassVar[bool] = False
     """Whether the runtime can run a task's Docker Compose services."""
 
     scripts_dir: ClassVar[str] = "/tmp/vf-scripts"
     """Digest-keyed PEP 723 scripts inside the runtime. Sandboxes own their `/tmp`;
     the host subprocess runtime overrides this with its per-user cache."""
+
+    SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = False
+    """Whether `snapshot` captures the box's memory with its files, so a new box
+    continues the processes of the old one (`restore_config`, `attach`)."""
 
     info: BaseRuntimeInfo
 
@@ -209,7 +251,12 @@ class RuntimeBackend(ABC):
         # Per-run task values live on the runtime rather than its serializable config/info.
         # Explicit process values (model credentials, proxy settings, etc.) override these.
         self.env: dict[str, str] = {}
+        self.active_network: NetworkPolicyConfig | None = None
+        """Latest network policy applied via `Runtime.set_network`, if overridden."""
         self.cache = RuntimeCache()
+        self.stray_snapshots: list[Snapshot] = []
+        """Snapshots this box took that never became restorable (a failed or cancelled
+        durability wait), so no trace records them; freed after the box is gone."""
         self._setup_claimed = False
         self._background: list[RuntimeProcess] = []
         self.stopped = False
@@ -235,6 +282,65 @@ class RuntimeBackend(ABC):
     @abstractmethod
     async def start(self) -> None:
         pass
+
+    async def snapshot(
+        self, taken: Callable[[Snapshot], None] | None = None
+    ) -> Snapshot:
+        """Snapshot the box's files and memory. The box stops while the snapshot is
+        taken and runs again when this returns; its connections to the outside may be
+        dead by then. `taken` gets the snapshot as soon as the provider names it,
+        before the box has stopped; a snapshot that fails after that still raises
+        here. The snapshot becomes restorable only later (`wait_snapshot`)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
+
+    def snapshot_pace(self, vms: int = 1) -> AbstractAsyncContextManager[Any]:
+        """Entered around a snapshot and what holds the box for it: a backend that
+        paces snapshots (`snapshots_per_min`) waits for its turn here, before the box
+        is held. `vms` counts the VMs that stop together (the box and its tool server
+        VMs), each one snapshot of the pace."""
+        return contextlib.nullcontext()
+
+    async def attach(
+        self,
+        runtime: Runtime,
+        job: dict[str, Any],
+        *,
+        program: Program | None = None,
+    ) -> ProgramResult:
+        """Wait for a program that a box started before the memory snapshot this box
+        booted from (`Program.job`), and return its result like `run`."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support memory snapshots"
+        )
+
+    async def wait_snapshot(self, snapshot: Snapshot) -> int | None:
+        """Wait until `snapshot` is restorable and return its stored size in bytes,
+        when the provider reports it. Raises if it never becomes restorable. The box
+        must stay alive until then: its teardown fails a pending snapshot."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
+
+    async def discard_snapshots(self, snapshots: list[Snapshot]) -> list[str]:
+        """Free snapshots nothing will restore from and return the ids it freed.
+        Best-effort: a provider may refuse one a live box still needs (prime: the
+        newest one of a running box)."""
+        return await self.discard(snapshots)
+
+    @classmethod
+    async def discard(cls, snapshots: list[Snapshot]) -> list[str]:
+        """`discard_snapshots` without a box: for an owner that holds snapshots past
+        the boxes that took them (`Checkpoint.pinned`)."""
+        return []
+
+    @classmethod
+    async def wait_restorable(cls, snapshot: Snapshot) -> None:
+        """Wait until a new box can continue `snapshot`, without a box of this kind:
+        for a restore whose box is made later, under a stricter budget."""
+
+    @classmethod
+    def restore_config(cls, config: Any, snapshot: Snapshot) -> Any:
+        """The runtime config for a new box that continues `snapshot` instead of
+        booting the task's image."""
+        raise NotImplementedError(f"{cls.__name__} does not support snapshots")
 
     async def stop(self) -> None:
         """Free the provisioned resource on the normal path (the owner's `finally`),
@@ -391,19 +497,13 @@ class RuntimeBackend(ABC):
 
     @property
     def published_port(self) -> int | None:
-        """A fixed port this runtime exposes to the outside at startup, declared up front to the
-        provider (some forward only ports named at creation). When set, a server placed
-        here binds it instead of a host-chosen free port, and `expose` returns its public URL.
-        `None` for runtimes whose services already sit on host loopback (subprocess),
-        which pick a free port."""
+        """A fixed service port published to host loopback at startup, if any."""
         return None
 
-    async def expose(self, port: int) -> str:
-        """Publish a port running *inside this runtime* to a URL reachable from the host/outside.
-        A runtime on the host network is reached at host loopback as is; a sandbox overrides
-        this with its port exposure (e.g. a container engine's published port), torn
-        down with the sandbox in `stop()`. The reverse of a
-        host `Tunnel` (interception.tunnel, which reaches a host port from inside a runtime)."""
+    def local_service_url(self, port: int) -> str:
+        """Host-loopback URL for a service in a local runtime."""
+        if not self.is_local:
+            raise ValueError(f"{self.type} runtime has no host-local service URL")
         return f"http://127.0.0.1:{port}"
 
 

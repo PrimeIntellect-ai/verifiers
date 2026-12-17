@@ -152,7 +152,7 @@ class SingleAgentEnvConfig(EnvConfig):
 
     agent: AgentConfig = AgentConfig()
     """The one seat — the policy under evaluation/training; pin
-    `--env.agent.harness.*` to choose its program or runtime."""
+    `--env.agent.harness.*` or `--env.agent.runtime.*` to choose its program or runtime."""
 
 
 def default_agent_harness(taskset_id: str) -> HarnessConfig:

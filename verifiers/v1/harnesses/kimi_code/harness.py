@@ -1,6 +1,7 @@
 """Run Kimi Code's native ACP server against interception."""
 
 import tomllib
+from typing import Literal
 
 import tomli_w
 
@@ -40,7 +41,12 @@ fi
 class KimiCodeHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2.6.3"
     """Kimi Code release to install, pinned for reproducibility."""
-    dialect: DialectName = "chat_completions"
+    dialect: Literal[
+        "chat_completions",
+        "responses",
+        "anthropic_messages",
+        "gemini_generate_content",
+    ] = "chat_completions"
 
 
 class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
@@ -85,10 +91,11 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             "chat_completions": "openai",
             "responses": "openai_responses",
             "anthropic_messages": "anthropic",
+            "gemini_generate_content": "google-genai",
         }[self.config.dialect]
         base_url = (
             endpoint.removesuffix("/v1")
-            if self.config.dialect == "anthropic_messages"
+            if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
             else endpoint
         )
         config = {

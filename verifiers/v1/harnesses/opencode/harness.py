@@ -17,7 +17,9 @@ from verifiers.v1.types import Message
 OPENCODE_DIR = "/var/tmp/vf-opencode"
 STATE_ROOT = "/tmp/vf-opencode-runs"
 KEY_VAR = "VF_OPENCODE_API_KEY"
-MCP_READY = (Path(__file__).resolve().parent / "mcp-ready.js").read_bytes()
+HERE = Path(__file__).resolve().parent
+MCP_READY = (HERE / "mcp-ready.js").read_bytes()
+UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
 INSTALL = r"""
 set -e
@@ -86,14 +88,21 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "chat_completions": "openai-compatible",
             "responses": "openai-compatible/responses",
             "anthropic_messages": "anthropic-compatible",
+            "gemini_interactions": "google/interactions",
+            "gemini_generate_content": "google",
         }[self.config.dialect]
+        base_url = (
+            endpoint.removesuffix("/v1")
+            if self.config.dialect in ("gemini_interactions", "gemini_generate_content")
+            else endpoint
+        )
         settings = {
             "model": "intercept/model",
             "providers": {
                 "intercept": {
                     "env": [KEY_VAR],
                     "package": f"@opencode/ai/providers/{package}",
-                    "settings": {"baseURL": endpoint},
+                    "settings": {"baseURL": base_url},
                     "models": {"model": {"modelID": ctx.model}},
                 }
             },
@@ -111,10 +120,23 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "share": "disabled",
             "snapshots": False,
         }
+        # OpenCode drops thinking blocks with an empty signature on replay over
+        # Anthropic messages unless the model opts out of requiring one, and its
+        # config schema strips that option. Non-Claude models behind interception
+        # (e.g. DeepSeek) return unsigned thinking. Recheck on version bumps:
+        # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L922-L927
+        thinking_dir = f"{root}/unsigned-thinking"
+        await runtime.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING)
+        plugins = [
+            {
+                "package": thinking_dir,
+                "options": {"provider": "intercept", "model": "model"},
+            }
+        ]
         if mcp_urls:
             plugin_dir = f"{root}/mcp-ready"
             await runtime.write(f"{plugin_dir}/index.js", MCP_READY)
-            settings["plugins"] = [
+            plugins.append(
                 {
                     "package": plugin_dir,
                     "options": {
@@ -122,7 +144,8 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                         "timeout": int(self.config.tool_timeout * 1000),
                     },
                 }
-            ]
+            )
+        settings["plugins"] = plugins
         return ACPConfig(
             command=[
                 f"{OPENCODE_DIR}/{self.config.version}/node_modules/.bin/opencode",
