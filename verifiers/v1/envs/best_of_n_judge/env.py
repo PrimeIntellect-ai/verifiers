@@ -264,6 +264,9 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
         attempts = [run.result() for run in runs]
         for attempt in attempts:
             attempt.record_metric("task_reward", attempt.reward)
+            # The rank reward below says how an attempt compares, not whether it solved the task.
+            if attempt.ok:
+                attempt.passed = task.passes(attempt)
         if not all(attempt.ok for attempt in attempts):
             # A failed attempt already fails the episode, and trainers skip failed
             # episodes whole: a ranking of the rest would be spent for nothing.
