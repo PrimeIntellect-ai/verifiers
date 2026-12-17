@@ -244,6 +244,14 @@ class Task(Generic[DataT, StateT, ConfigT]):
         trace.rewards, trace.metrics, trace.extra_usage = {}, {}, []
         trace.dropped = None
         await self.score(trace)
+        trace.passed = self.passes(trace)
+
+    def passes(self, trace: Trace) -> bool:
+        """Whether a scored trace solved the task. Trainers use it to find groups
+        where every rollout or no rollout solved it. The default suits rewards in
+        [0, 1]; override it for other ranges, or when auxiliary rewards can reach
+        0.5 without solving the task."""
+        return trace.reward >= 0.5
 
     def defer_scoring(self) -> Self:
         """An independent copy whose task signals are deferred.

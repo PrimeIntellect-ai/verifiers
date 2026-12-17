@@ -204,3 +204,72 @@ def test_skip_reason_per_limit(stop, skip, expected) -> None:
         trace=trace, _scoring_policy=ScoringConfig(skip=skip), _skip_scoring_stops={}
     )
     assert Rollout._scoring_skip(rollout) == expected
+
+
+class SignedTask(vf.Task[HookData]):
+    @vf.reward
+    async def correct(self, trace: vf.Trace) -> float:
+        return float(trace.info["correct"])
+
+    @vf.reward(weight=-0.6)
+    async def tool_errors(self, trace: vf.Trace) -> float:
+        return 1.0
+
+    def passes(self, trace: vf.Trace) -> bool:
+        return trace.rewards["correct"].score == 1.0
+
+
+def signed_trace(task: vf.Task, *, correct: bool, ok: bool = True) -> vf.Trace:
+    return vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type=type(task).__name__, data=task.data),
+        info={"correct": correct},
+        ok=ok,
+    )
+
+
+async def test_rescore_stamps_passes() -> None:
+    task = SignedTask(HookData(idx=0, prompt="abc"))
+    solved, unsolved = (signed_trace(task, correct=c) for c in (True, False))
+    for trace in (solved, unsolved):
+        await task.rescore(trace)
+    assert (solved.reward, solved.passed) == (pytest.approx(0.4), True)
+    assert (unsolved.reward, unsolved.passed) == (-0.6, False)
+    # the default threshold would have failed the solved trace
+    assert not vf.Task.passes(task, solved)
+
+
+async def test_run_episode_stamps_passes_after_finalize() -> None:
+    task = SignedTask(HookData(idx=0, prompt="abc"))
+    solved, unsolved, failed, judged = (
+        signed_trace(task, correct=True),
+        signed_trace(task, correct=False),
+        signed_trace(task, correct=True, ok=False),
+        signed_trace(task, correct=False),
+    )
+
+    class StampEnv:
+        config = vf.EnvConfig()
+
+        def _episode_agents(self, ctx, completed, *_):
+            self.completed = completed
+
+        async def setup(self, agents) -> None:
+            pass
+
+        async def run(self, task, agents) -> None:
+            self.completed.extend([solved, unsolved, failed, judged])
+
+        async def finalize(self, task, episode) -> None:
+            for trace in episode.traces:
+                if trace.ok:
+                    await task.score(trace)
+            judged.passed = True
+
+    await vf.Env.run_episode(StampEnv(), task, ctx=None)
+    assert [t.passed for t in (solved, unsolved, failed, judged)] == [
+        True,
+        False,
+        None,
+        True,
+    ]

@@ -304,6 +304,10 @@ class Env(ABC, Generic[ConfigT]):
                 episode.is_timeout = True
             episode.errors.append(_as_error(e))
             return episode
+        # Rewards are final only after `finalize()`; a verdict the env set stands.
+        for trace in episode.traces:
+            if trace.ok and trace.passed is None:
+                trace.passed = task.passes(trace)
         # Both hooks and every trace concluded — stamp the attempt's verdict
         # (retry history merges into `errors` later without touching it).
         episode.ok = all(t.ok for t in episode.traces)
