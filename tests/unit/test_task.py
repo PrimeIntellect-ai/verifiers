@@ -235,8 +235,8 @@ async def test_rescore_stamps_passed() -> None:
         await task.rescore(trace)
     assert (solved.reward, solved.passed) == (pytest.approx(0.4), True)
     assert (unsolved.reward, unsolved.passed) == (-0.6, False)
-    # the default threshold would have failed the solved trace
-    assert not vf.Task.passed(task, solved)
+    # a task that does not override the hook gives no verdict
+    assert vf.Task.passed(task, solved) is None
 
 
 async def test_run_episode_stamps_passed_after_finalize() -> None:

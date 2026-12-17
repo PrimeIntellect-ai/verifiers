@@ -726,7 +726,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     """Unweighted, named metrics; `None` as in `rewards`."""
     passed: bool | None = None
     """Whether the trace solved its task (`Task.passed`), stamped once the episode
-    is scored; `None` when the episode failed before that."""
+    is scored; `None` when the task gives no verdict or the episode failed first."""
     info: dict[str, Any] = Field(default_factory=dict)
     """Scratch space for task-specific metadata."""
     root_reply: str | None = None
