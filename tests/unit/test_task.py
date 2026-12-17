@@ -291,3 +291,31 @@ def test_a_signal_named_passed_is_refused() -> None:
             @vf.reward
             async def passed(self, trace: vf.Trace) -> float:
                 return 1.0
+
+
+async def test_a_raising_verdict_fails_the_episode() -> None:
+    class BrokenTask(vf.Task[HookData]):
+        def passed(self, trace: vf.Trace) -> bool:
+            return trace.rewards["missing"].score == 1.0
+
+    task = BrokenTask(HookData(idx=0, prompt="abc"))
+    trace = signed_trace(task, correct=True)
+
+    class OneTraceEnv:
+        config = vf.EnvConfig()
+
+        def _episode_agents(self, ctx, completed, *_):
+            self.completed = completed
+
+        async def setup(self, agents) -> None:
+            pass
+
+        async def run(self, task, agents) -> None:
+            self.completed.append(trace)
+
+        async def finalize(self, task, episode) -> None:
+            pass
+
+    episode = await vf.Env.run_episode(OneTraceEnv(), task, ctx=None)
+    assert not episode.ok
+    assert "BrokenTask.passed()" in episode.errors[-1].message
