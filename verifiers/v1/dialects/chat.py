@@ -618,4 +618,12 @@ class ChatDialect(Dialect[ChatCompletion]):
             for k, v in body.items()
             if not max_tokens_overridden or k not in max_token_keys
         }
+        # The eval owns the limit, the program owns the field: OpenAI reasoning models reject
+        # `max_tokens`, and some other providers accept only `max_tokens`.
+        if (
+            "max_tokens" in overrides
+            and "max_completion_tokens" in body
+            and "max_tokens" not in body
+        ):
+            overrides["max_completion_tokens"] = overrides.pop("max_tokens")
         return {**steered, **overrides, "model": model}
