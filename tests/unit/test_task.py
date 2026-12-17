@@ -241,12 +241,20 @@ async def test_rescore_stamps_passed() -> None:
 
 async def test_run_episode_stamps_passed_after_finalize() -> None:
     task = SignedTask(HookData(idx=0, prompt="abc"))
-    solved, unsolved, failed, judged = (
+    solved, unsolved, failed, judged, seat = (
         signed_trace(task, correct=True),
         signed_trace(task, correct=False),
         signed_trace(task, correct=True, ok=False),
         signed_trace(task, correct=False),
+        signed_trace(task, correct=True),
     )
+
+    class SeatTask(vf.Task[HookData]):
+        def passed(self, trace: vf.Trace) -> bool:
+            return False
+
+    # a seat that ran its own task is judged by it, not by the episode's task
+    seat._task = SeatTask(HookData(idx=0, prompt="abc"))
 
     class StampEnv:
         config = vf.EnvConfig()
@@ -258,7 +266,7 @@ async def test_run_episode_stamps_passed_after_finalize() -> None:
             pass
 
         async def run(self, task, agents) -> None:
-            self.completed.extend([solved, unsolved, failed, judged])
+            self.completed.extend([solved, unsolved, failed, judged, seat])
 
         async def finalize(self, task, episode) -> None:
             for trace in episode.traces:
@@ -267,11 +275,12 @@ async def test_run_episode_stamps_passed_after_finalize() -> None:
             judged.passed = True
 
     await vf.Env.run_episode(StampEnv(), task, ctx=None)
-    assert [t.passed for t in (solved, unsolved, failed, judged)] == [
+    assert [t.passed for t in (solved, unsolved, failed, judged, seat)] == [
         True,
         False,
         None,
         True,
+        False,
     ]
 
 

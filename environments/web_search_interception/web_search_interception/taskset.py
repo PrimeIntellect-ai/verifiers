@@ -17,6 +17,10 @@ class WebSearchInterceptionTask(vf.Task):
         )
         return any(BLOCKED_WORD in source.casefold() for source in sources)
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("blocked")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward
     async def blocked(self, trace: vf.Trace) -> float:
         return float(trace.stop_condition == "stop_on_result")

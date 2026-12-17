@@ -124,6 +124,10 @@ class RankTask(vf.Task):
         super().__init__(data)
         self.labels = labels
 
+    def passed(self, trace: vf.Trace) -> None:
+        # A judge's run ranks other traces; it has nothing to solve.
+        return None
+
     @staticmethod
     def record(attempt: vf.Trace) -> bytes:
         # This snapshot is evidence for verification, not its final outcome.
