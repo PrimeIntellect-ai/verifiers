@@ -167,6 +167,20 @@ async def test_harbor_keeps_every_verifier_score(tmp_path):
     _, trace = make([])
     runtime = Runtime(cast(RuntimeBackend, RewardBackend()))
     assert await task.run_verifier(runtime, trace) == {"reward": 0.5}
-    harbor = trace.info["scoring_diagnostics"]["harbor"]
-    assert harbor["exit_code"] == 0 and harbor["stdout"] == "ok"
-    assert harbor["scores"] == {"reward": 0.5, "test_a": 1.0, "test_b": 0.0}
+    assert trace.info["scoring_diagnostics"]["harbor"] == {
+        "scores": {"reward": 0.5, "test_a": 1.0, "test_b": 0.0}
+    }
+
+
+async def test_scoring_max_output_chars_default_and_configurable():
+    from verifiers.v1.grading import scoring_session
+
+    assert vf.ScoringConfig().max_output_chars >= 1024 * 1024
+    _, trace = make([])
+    runtime = Runtime(cast(RuntimeBackend, Backend()))
+    policy = vf.ScoringConfig(max_output_chars=2)
+    async with scoring_session(trace, runtime, policy) as scoring_runtime:
+        await scoring_runtime.run(["pytest"], {})
+    run = trace.info["scoring_diagnostics"]["runs"][0]
+    assert run["stdout"] == "ok" and run["stdout_truncated"] is False
+    assert run["stderr"] == "rn" and run["stderr_truncated"] is True

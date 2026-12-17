@@ -34,8 +34,8 @@ from verifiers.v1.utils.retries import RetryState, backoff
 
 logger = get_logger(__name__)
 _SCORING_INFO_KEYS = ("judge_calls", "scoring_diagnostics")
-MAX_SCORING_OUTPUT_CHARS = 16 * 1024
-"""Each recorded scoring command keeps this many trailing characters of its output."""
+MAX_SCORING_OUTPUT_CHARS = 1024 * 1024
+"""Default trailing characters kept from each recorded scoring command's output."""
 _grading: dict[int, tuple[Trace, Task, Task]] = {}
 """What a running `grade_task` grades, by the id of the trace it grades: the staged
 copy of the trace, the grader task staging prepared, and the task it was copied from."""
@@ -74,11 +74,20 @@ class RecordingRuntime(Runtime):
     `with_user`) keep recording to the same trace."""
 
     trace: Trace = field(repr=False)
+    max_output_chars: int = MAX_SCORING_OUTPUT_CHARS
 
     @classmethod
-    def wrap(cls, runtime: Runtime, trace: Trace) -> "RecordingRuntime":
+    def wrap(
+        cls,
+        runtime: Runtime,
+        trace: Trace,
+        *,
+        max_output_chars: int = MAX_SCORING_OUTPUT_CHARS,
+    ) -> "RecordingRuntime":
         return cls(
-            **{f.name: getattr(runtime, f.name) for f in fields(Runtime)}, trace=trace
+            **{f.name: getattr(runtime, f.name) for f in fields(Runtime)},
+            trace=trace,
+            max_output_chars=max_output_chars,
         )
 
     async def run(
@@ -93,10 +102,11 @@ class RecordingRuntime(Runtime):
             raise
         else:
             record["exit_code"] = result.exit_code
+            cap = self.max_output_chars
             for name in ("stdout", "stderr"):
                 output = getattr(result, name)
-                record[name] = output[-MAX_SCORING_OUTPUT_CHARS:]
-                record[f"{name}_truncated"] = len(output) > MAX_SCORING_OUTPUT_CHARS
+                record[name] = output[-cap:] if cap > 0 else ""
+                record[f"{name}_truncated"] = len(output) > cap
             return result
         finally:
             record["duration_s"] = round(time.monotonic() - started, 4)
@@ -195,7 +205,9 @@ async def scoring_session(
 ):
     """Bind a revocable inference capability for this scoring attempt only, and
     record the commands scoring runs."""
-    runtime = RecordingRuntime.wrap(runtime, trace)
+    runtime = RecordingRuntime.wrap(
+        runtime, trace, max_output_chars=policy.max_output_chars
+    )
     policy_network = (
         network
         if network is not None

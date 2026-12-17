@@ -36,7 +36,6 @@ from verifiers.v1.configs.scoring import ScoringConfig
 from verifiers.v1.configs.task import TaskConfig
 from verifiers.v1.configs.taskset import TasksetConfig
 from verifiers.v1.errors import SandboxError, TaskError
-from verifiers.v1.grading import MAX_SCORING_OUTPUT_CHARS
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.state import State
@@ -514,13 +513,6 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 }
             ),
         )
-        diagnostics = trace.info.setdefault("scoring_diagnostics", {})["harbor"] = {
-            "exit_code": result.exit_code,
-            "stdout": result.stdout[-MAX_SCORING_OUTPUT_CHARS:],
-            "stderr": result.stderr[-MAX_SCORING_OUTPUT_CHARS:],
-            "stdout_truncated": len(result.stdout) > MAX_SCORING_OUTPUT_CHARS,
-            "stderr_truncated": len(result.stderr) > MAX_SCORING_OUTPUT_CHARS,
-        }
         scores = await self.read_reward_json(runtime)
         if scores is None:
             try:
@@ -540,7 +532,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                     f"(exit {result.exit_code}): "
                     f"{(result.stderr or result.stdout).strip()[-500:]}"
                 ) from exc
-        diagnostics["scores"] = scores
+        trace.info.setdefault("scoring_diagnostics", {})["harbor"] = {"scores": scores}
         key = self.config.reward_key
         if key not in scores:
             raise TaskError(

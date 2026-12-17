@@ -57,20 +57,22 @@ def package_provenance(
         commit = json.loads(direct_url or "{}").get("vcs_info", {}).get("commit_id")
     except ValueError:
         commit = None
-    if commit or module_path is None:
+    if module_path is None:
         return PackageProvenance(package=package, version=version, commit=commit)
     directory = module_path if module_path.is_dir() else module_path.parent
     # git discovers `.git` upward, so an installed package in a venv inside an
     # unrelated git project would answer with that project's repo: the package's
     # own files must be tracked there.
     if _git(directory, "ls-files", "--error-unmatch", "--", str(module_path)) is None:
-        return PackageProvenance(package=package, version=version)
+        return PackageProvenance(package=package, version=version, commit=commit)
     head = _git(directory, "rev-parse", "HEAD")
     status = _git(directory, "status", "--porcelain")
+    if status is None:
+        status = _git(directory, "status", "--porcelain", "--ignore-submodules=dirty")
     return PackageProvenance(
         package=package,
         version=version,
-        commit=(head or "").strip() or None,
+        commit=(head or "").strip() or commit,
         dirty=None if status is None else bool(status.strip()),
     )
 
