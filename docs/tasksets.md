@@ -122,7 +122,7 @@ Both decorators accept `trace`, `runtime`, or `task` by parameter name (where `t
 
 For software engineering tasks, call `await vf.capture_patch(trace, runtime, base_commit=...)` in `finalize` so the agent's git diff is saved to `trace.info["patch"]` before your grading script modifies the working tree or checks out test files. Pass a dataset base commit (or record `await vf.resolve_head(runtime)` during `setup`) so commits created by the agent are included in the diff. If the container image already has untracked files before the agent starts, snapshot them in `setup` with `verifiers.v1.utils.git.snapshot_untracked(runtime)` and pass that list as `ignore=...` so they aren't swept into the agent's patch.
 
-Rewards may take any finite value, so `trace.reward` alone does not say whether the agent solved the task. `Task.passes(trace)` decides that, and its verdict is stored as `trace.passed` once the episode is scored. Trainers use it to tell groups where every rollout solved the task (or none did) apart from groups that carry signal. The default is `trace.reward >= 0.5`, which suits rewards in `[0, 1]`. Override it when your reward has another range, or when auxiliary rewards could reach the threshold without solving the task:
+Rewards may take any finite value, so `trace.reward` alone does not say whether the agent solved the task. `Task.passed(trace)` decides that, and its verdict is stored as `trace.passed` once the episode is scored. Trainers use it to tell groups where every rollout solved the task (or none did) apart from groups that carry signal. The default is `trace.reward >= 0.5`, which suits rewards in `[0, 1]`. Override it when your reward has another range, or when auxiliary rewards could reach the threshold without solving the task:
 
 ```python
 class MyTask(vf.Task[MyData]):
@@ -132,7 +132,7 @@ class MyTask(vf.Task[MyData]):
     @vf.reward(weight=-0.1)
     async def tool_errors(self, trace: vf.Trace) -> float: ...
 
-    def passes(self, trace: vf.Trace) -> bool:
+    def passed(self, trace: vf.Trace) -> bool:
         reward = trace.rewards.get("correct")
         return reward is not None and reward.score == 1.0
 ```

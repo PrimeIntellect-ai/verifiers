@@ -725,7 +725,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     metrics: dict[str, float | None] = Field(default_factory=dict)
     """Unweighted, named metrics; `None` as in `rewards`."""
     passed: bool | None = None
-    """Whether the trace solved its task (`Task.passes`), stamped once the episode
+    """Whether the trace solved its task (`Task.passed`), stamped once the episode
     is scored; `None` when the episode failed before that."""
     info: dict[str, Any] = Field(default_factory=dict)
     """Scratch space for task-specific metadata."""

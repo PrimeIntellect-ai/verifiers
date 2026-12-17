@@ -215,7 +215,7 @@ class SignedTask(vf.Task[HookData]):
     async def tool_errors(self, trace: vf.Trace) -> float:
         return 1.0
 
-    def passes(self, trace: vf.Trace) -> bool:
+    def passed(self, trace: vf.Trace) -> bool:
         return trace.rewards["correct"].score == 1.0
 
 
@@ -228,7 +228,7 @@ def signed_trace(task: vf.Task, *, correct: bool, ok: bool = True) -> vf.Trace:
     )
 
 
-async def test_rescore_stamps_passes() -> None:
+async def test_rescore_stamps_passed() -> None:
     task = SignedTask(HookData(idx=0, prompt="abc"))
     solved, unsolved = (signed_trace(task, correct=c) for c in (True, False))
     for trace in (solved, unsolved):
@@ -236,10 +236,10 @@ async def test_rescore_stamps_passes() -> None:
     assert (solved.reward, solved.passed) == (pytest.approx(0.4), True)
     assert (unsolved.reward, unsolved.passed) == (-0.6, False)
     # the default threshold would have failed the solved trace
-    assert not vf.Task.passes(task, solved)
+    assert not vf.Task.passed(task, solved)
 
 
-async def test_run_episode_stamps_passes_after_finalize() -> None:
+async def test_run_episode_stamps_passed_after_finalize() -> None:
     task = SignedTask(HookData(idx=0, prompt="abc"))
     solved, unsolved, failed, judged = (
         signed_trace(task, correct=True),
@@ -273,3 +273,12 @@ async def test_run_episode_stamps_passes_after_finalize() -> None:
         None,
         True,
     ]
+
+
+def test_a_signal_named_passed_is_refused() -> None:
+    with pytest.raises(TypeError, match="pass verdict hook"):
+
+        class LegacyTask(vf.Task[HookData]):
+            @vf.reward
+            async def passed(self, trace: vf.Trace) -> float:
+                return 1.0
