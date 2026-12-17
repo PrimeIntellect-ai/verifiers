@@ -94,7 +94,13 @@ if [ ! -x "$prefix/bin/agy" ]; then
     url="$AGENT_AGY_RELEASE_BASE/$AGENT_AGY_RELEASE/$relpath"
     download_dir="$(mktemp -d "$AGENT_AGY_DIR/install.XXXXXX")"
     trap 'rm -rf "$download_dir"' EXIT
-    curl -fsSL --retry 5 --retry-all-errors "$url" -o "$download_dir/agy.tar.gz"
+    # --retry-all-errors needs curl 7.71; task images can ship older curl.
+    for attempt in 1 2 3 4 5 6; do
+        curl -fsSL "$url" -o "$download_dir/agy.tar.gz" && break
+        rc=$?
+        [ "$attempt" -lt 6 ] || exit "$rc"
+        sleep "$((1 << (attempt - 1)))"
+    done
     if [ "$AGENT_AGY_RELEASE" = "$AGENT_AGY_DEFAULT_RELEASE" ]; then
         printf '%s  %s\n' "$sha" "agy.tar.gz" > "$download_dir/SHA512SUMS"
         if command -v sha512sum >/dev/null; then
