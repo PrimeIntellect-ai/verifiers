@@ -865,7 +865,7 @@ class PrimeBackend(RuntimeBackend):
                     )
                     if getattr(res, "exit_code", 1) != 0:
                         return False
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - clock sync is best-effort
                 logger.warning(
                     "Failed to sync clock on prime sandbox %s: %s",
                     self.info.id,
