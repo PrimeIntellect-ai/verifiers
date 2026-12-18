@@ -114,6 +114,22 @@ class _MCPRoute:
     handlers: set[asyncio.Task] = field(default_factory=set)
 
 
+def _codex_request_kind(headers: Mapping[str, str], body: dict) -> str | None:
+    """Codex sends the same JSON turn metadata in a header and client_metadata."""
+    key = "x-codex-turn-metadata"
+    raw = headers.get(key)
+    client_metadata = body.get("client_metadata")
+    if raw is None and isinstance(client_metadata, dict):
+        raw = client_metadata.get(key)
+    if not isinstance(raw, str):
+        return None
+    try:
+        metadata = from_json(raw)
+    except ValueError:
+        return None
+    return metadata.get("request_kind") if isinstance(metadata, dict) else None
+
+
 def is_retried_request(headers: Mapping[str, str]) -> bool:
     try:
         return int(headers.get(RETRY_COUNT_HEADER, 0)) > 0
@@ -885,6 +901,11 @@ class InterceptionServer(Interception):
             body = from_json(raw)
         except ValueError:
             body = json.loads(raw)
+        codex_request_kind = (
+            _codex_request_kind(request.headers, body)
+            if session.codex_version and dialect.name == "responses"
+            else None
+        )
         # One context for the whole request: a route updated while it is in flight applies
         # from the next request, never to half of this one.
         ctx = session.ctx
@@ -1251,6 +1272,7 @@ class InterceptionServer(Interception):
                                 node,
                                 dialect.name,
                                 harness_history,
+                                codex_request_kind=codex_request_kind,
                                 codex_thread_id=(
                                     request.headers.get("thread-id")
                                     or request.headers.get("thread_id")

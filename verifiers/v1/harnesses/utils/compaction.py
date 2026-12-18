@@ -18,7 +18,7 @@ tool-calling reply is resampled."""
 TOOL_OUTPUT_MAX_BYTES = 20_000
 """Middle-out truncation budget for one tool result before it enters the conversation."""
 
-CHECKPOINT_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+CODEX_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
 Include:
 - Current progress and key decisions made
@@ -26,7 +26,9 @@ Include:
 - What remains to be done (clear next steps)
 - Any critical data, examples, or references needed to continue
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work."""
+
+CHECKPOINT_COMPACTION_PROMPT = f"""{CODEX_COMPACTION_PROMPT}
 
 Reply with the summary as plain text. Do not call any tools - summarize from the conversation as it stands."""
 
