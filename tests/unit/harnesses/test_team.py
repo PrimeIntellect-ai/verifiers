@@ -874,3 +874,309 @@ async def test_team_blackboard_silent_notes_search_and_idempotency() -> None:
         assert 21 in bus.snapshot_delivered_senders("peer_0")
     finally:
         await server.stop()
+
+
+def test_team_mixed_size_sampling_config_and_group_consistency() -> None:
+    """`sizes` samples consistently per task (GRPO group) or per rollout, with validation."""
+    cfg = TeamHarnessConfig(
+        sizes=[1, 2, 4],
+        size_weights=[0.25, 0.25, 0.5],
+        size_seed=7,
+        size_scope="task",
+    )
+    same_task = TaskData(prompt="Wide research question")
+    group_sizes = {
+        cfg.resolve_size(task_data=same_task, trace_id=f"trace-{i}") for i in range(8)
+    }
+    assert len(group_sizes) == 1  # every rollout in the GRPO group gets the same size
+
+    across_tasks = {
+        cfg.resolve_size(task_data=TaskData(prompt=f"Task {i}"), trace_id="t0")
+        for i in range(40)
+    }
+    assert across_tasks == {1, 2, 4}
+
+    per_rollout = TeamHarnessConfig(sizes=[1, 2, 4], size_seed=7, size_scope="rollout")
+    rollout_sizes = {
+        per_rollout.resolve_size(task_data=same_task, trace_id=f"trace-{i}")
+        for i in range(40)
+    }
+    assert rollout_sizes == {1, 2, 4}
+
+    with pytest.raises(ValueError, match="non-empty"):
+        TeamHarnessConfig(sizes=[])
+    with pytest.raises(ValueError, match=">= 1"):
+        TeamHarnessConfig(sizes=[0, 2])
+    with pytest.raises(ValueError, match="requires sizes"):
+        TeamHarnessConfig(size_weights=[1.0])
+    with pytest.raises(ValueError, match="match length"):
+        TeamHarnessConfig(sizes=[1, 2], size_weights=[1.0])
+    with pytest.raises(ValueError, match="> 0"):
+        TeamHarnessConfig(sizes=[1, 2], size_weights=[1.0, 0.0])
+
+
+@pytest.mark.asyncio
+async def test_team_max_calls_per_peer_caps_runaway_teammate_cleanly() -> None:
+    """`max_calls_per_peer` stops a looping teammate cleanly without aborting the team."""
+    peer1_calls = 0
+
+    async def handle_chat(request: web.Request) -> web.Response:
+        nonlocal peer1_calls
+        body = await request.json()
+        messages = body["messages"]
+        stream = bool(body.get("stream"))
+        full_text = "\n".join(str(m.get("content", "")) for m in messages)
+
+        if "You are `peer_1`" in full_text:
+            peer1_calls += 1
+            # Keep issuing tool calls so NullHarness tries to make another model call.
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": f"p1_call_{peer1_calls}",
+                        "type": "function",
+                        "function": {
+                            "name": "team_send_message",
+                            "arguments": json.dumps(
+                                {"to": "board", "text": f"note-{peer1_calls}"}
+                            ),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+
+        # peer_0 waits for peer_1's cap notice, then finishes cleanly.
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        if not tool_msgs:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "p0_wait",
+                        "type": "function",
+                        "function": {
+                            "name": "team_wait_messages",
+                            "arguments": json.dumps({"timeout_s": 5.0}),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        assert "per-peer call cap" in str(tool_msgs[-1].get("content", ""))
+        return _chat_completion_response(
+            content="LEAD FINISHED AFTER PEER CAP", stream=stream
+        )
+
+    mock_app = web.Application()
+    mock_app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(mock_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    mock_port = site._server.sockets[0].getsockname()[1]
+
+    interception = InterceptionServer()
+    await interception.start()
+    try:
+        harness_cfg = TeamHarnessConfig(
+            size=2,
+            max_calls_per_peer=2,
+            harness=NullHarnessConfig(id="null"),
+            peer_transcripts=False,
+            isolated_home=False,
+        )
+        rollout = Rollout(
+            task=_SimpleTask(TaskData(prompt="Test per-peer cap.")),
+            harness=load_harness(harness_cfg),
+            route=ModelRoute(
+                ctx=ModelContext(
+                    model="mock-model",
+                    client=EvalClientConfig(
+                        base_url=f"http://127.0.0.1:{mock_port}/v1",
+                        api_key_var="EMPTY",
+                    ),
+                    sampling=SamplingConfig(max_tokens=128),
+                )
+            ),
+            runtime_config=SubprocessConfig(),
+            agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
+            interception=interception,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open()
+        await rollout.step()
+        await rollout.close()
+
+        trace = rollout.trace
+        assert not trace.has_error
+        assert trace.stop_condition is None
+        assert peer1_calls == 2
+        assert trace.last_reply == "LEAD FINISHED AFTER PEER CAP"
+        assert trace.info["team"]["capped_peers"] == ["peer_1"]
+        await rollout.harness.score(trace, rollout.runtime)
+        assert trace.metrics["team_capped_peers"] == 1.0
+    finally:
+        await interception.stop()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
+    """Multiple outer `turn()` calls preserve TeamBus history/blackboard and peer branches."""
+
+    async def handle_chat(request: web.Request) -> web.Response:
+        body = await request.json()
+        messages = body["messages"]
+        stream = bool(body.get("stream"))
+        full_text = "\n".join(str(m.get("content", "")) for m in messages)
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+
+        if "You are `peer_1`" in full_text:
+            # Outer turn 1: write a silent blackboard note, then finish turn.
+            if "CHECK_BOARD_FOLLOWUP" not in full_text:
+                if not tool_msgs:
+                    return _chat_completion_response(
+                        tool_calls=[
+                            {
+                                "id": "p1_note",
+                                "type": "function",
+                                "function": {
+                                    "name": "team_send_message",
+                                    "arguments": json.dumps(
+                                        {"to": "board", "text": "FACT=42"}
+                                    ),
+                                },
+                            }
+                        ],
+                        stream=stream,
+                    )
+                return _chat_completion_response(
+                    content="p1-turn1-ready", stream=stream
+                )
+
+            # Outer turn 2 wake: read the persisted blackboard note and report back.
+            if len(tool_msgs) == 1:
+                return _chat_completion_response(
+                    tool_calls=[
+                        {
+                            "id": "p1_read_board",
+                            "type": "function",
+                            "function": {
+                                "name": "team_read_messages",
+                                "arguments": json.dumps(
+                                    {"after": 0, "kind": "note", "query": "fact"}
+                                ),
+                            },
+                        }
+                    ],
+                    stream=stream,
+                )
+            assert "FACT=42" in str(tool_msgs[-1].get("content", ""))
+            return _chat_completion_response(content="CONFIRMED_FACT_42", stream=stream)
+
+        # peer_0 path
+        if "FOLLOWUP_TURN_2" not in full_text:
+            if not tool_msgs:
+                return _chat_completion_response(
+                    tool_calls=[
+                        {
+                            "id": "p0_wait_1",
+                            "type": "function",
+                            "function": {
+                                "name": "team_wait_messages",
+                                "arguments": json.dumps({"timeout_s": 5.0}),
+                            },
+                        }
+                    ],
+                    stream=stream,
+                )
+            return _chat_completion_response(content="OUTER_TURN_1_OK", stream=stream)
+
+        # Outer turn 2 on peer_0's preserved branch (still sees OUTER_TURN_1_OK!).
+        assert "OUTER_TURN_1_OK" in full_text
+        if len(tool_msgs) == 1:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "p0_wake_p1",
+                        "type": "function",
+                        "function": {
+                            "name": "team_send_message",
+                            "arguments": json.dumps(
+                                {"to": "peer_1", "text": "CHECK_BOARD_FOLLOWUP"}
+                            ),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        if len(tool_msgs) == 2:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "p0_wait_2",
+                        "type": "function",
+                        "function": {
+                            "name": "team_wait_messages",
+                            "arguments": json.dumps({"timeout_s": 5.0}),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        assert "CONFIRMED_FACT_42" in str(tool_msgs[-1].get("content", ""))
+        return _chat_completion_response(content="OUTER_TURN_2_OK", stream=stream)
+
+    mock_app = web.Application()
+    mock_app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(mock_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    mock_port = site._server.sockets[0].getsockname()[1]
+
+    interception = InterceptionServer()
+    await interception.start()
+    try:
+        harness_cfg = TeamHarnessConfig(
+            size=2,
+            harness=NullHarnessConfig(id="null"),
+            peer_transcripts=False,
+            isolated_home=False,
+        )
+        rollout = Rollout(
+            task=_SimpleTask(TaskData(prompt="Multi-turn team task.")),
+            harness=load_harness(harness_cfg),
+            route=ModelRoute(
+                ctx=ModelContext(
+                    model="mock-model",
+                    client=EvalClientConfig(
+                        base_url=f"http://127.0.0.1:{mock_port}/v1",
+                        api_key_var="EMPTY",
+                    ),
+                    sampling=SamplingConfig(max_tokens=128),
+                )
+            ),
+            runtime_config=SubprocessConfig(),
+            agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
+            interception=interception,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open()
+        await rollout.step()
+        assert rollout.trace.last_reply == "OUTER_TURN_1_OK"
+        from verifiers.v1.types import UserMessage
+
+        await rollout.step([UserMessage(content="FOLLOWUP_TURN_2")])
+        assert rollout.trace.last_reply == "OUTER_TURN_2_OK"
+        await rollout.close()
+
+        trace = rollout.trace
+        assert not trace.has_error
+        assert trace.info["team"]["notes"] == 1
+        assert trace.info["team"]["wake_ups"] >= 1
+    finally:
+        await interception.stop()
+        await runner.cleanup()

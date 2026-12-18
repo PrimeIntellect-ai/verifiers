@@ -96,6 +96,8 @@ class TeamBus:
         self.history: list[TeamMessage] = []
         self._seq = 0
         self.closed = False
+        self.turn_paused = False
+        self.capped_peers: set[str] = set()
         self.dms = 0
         self.broadcasts = 0
         self.notes = 0
@@ -126,7 +128,7 @@ class TeamBus:
         """Wake any waiting peer if no other peer is actively working anymore."""
         for pid, state in self.peers.items():
             if state.status == "waiting" and (
-                self.closed or self._all_others_quiescent(pid)
+                self.closed or self.turn_paused or self._all_others_quiescent(pid)
             ):
                 state.wake_event.set()
 
@@ -136,9 +138,27 @@ class TeamBus:
         if status in ("idle", "done", "waiting"):
             self._notify_quiescent_waiters()
 
+    def mark_capped(self, peer_id: str) -> None:
+        self._require_peer(peer_id)
+        self.capped_peers.add(peer_id)
+
+    def pause_turn(self) -> None:
+        """End the current outer turn and release waiting/idle peer runners without closing the bus."""
+        self.turn_paused = True
+        for state in self.peers.values():
+            state.wake_event.set()
+
+    def resume_turn(self) -> None:
+        """Begin a follow-up outer turn on the existing bus while preserving history and inboxes."""
+        self.turn_paused = False
+        for state in self.peers.values():
+            if not state.unread:
+                state.wake_event.clear()
+
     def close(self) -> None:
         """Signal team shutdown and wake every waiting/idle peer immediately."""
         self.closed = True
+        self.turn_paused = True
         for state in self.peers.values():
             state.wake_event.set()
 
@@ -315,7 +335,7 @@ class TeamBus:
         immediate = self.drain_unread(peer_id, record_delivery=record_delivery)
         if immediate:
             return immediate, "received"
-        if self.closed:
+        if self.closed or self.turn_paused:
             return [], "closed"
         if self._all_others_quiescent(peer_id):
             return [], "quiescent"
@@ -346,27 +366,29 @@ class TeamBus:
         batch = self.drain_unread(peer_id, record_delivery=record_delivery)
         if batch:
             return batch, "received"
-        if self.closed:
+        if self.closed or self.turn_paused:
             return [], "closed"
         return [], "quiescent"
 
     async def wait_for_wake(
         self, peer_id: str, *, record_delivery: bool = True
     ) -> list[TeamMessage]:
-        """Park an idle teammate until a message arrives for it or the team closes."""
+        """Park an idle teammate until a message arrives for it, the turn pauses, or the team closes."""
         state = self._require_peer(peer_id)
         batch = self.drain_unread(peer_id, record_delivery=record_delivery)
         if batch:
             state.wake_ups += 1
             return batch
-        if self.closed:
+        if self.closed or self.turn_paused:
             return []
         state.status = "idle"
         state.wake_event.clear()
         self._notify_quiescent_waiters()
-        while not self.closed:
+        while not self.closed and not self.turn_paused:
             await state.wake_event.wait()
             state.wake_event.clear()
+            if self.closed or self.turn_paused:
+                return []
             batch = self.drain_unread(peer_id, record_delivery=record_delivery)
             if batch:
                 state.status = "running"
@@ -417,6 +439,7 @@ class TeamBus:
             "silent_peer_rate": len(silent_peers) / size if size else 0.0,
             "silent_team": messages_sent == 0,
             "wake_ups": sum(st.wake_ups for st in self.peers.values()),
+            "capped_peers": sorted(self.capped_peers),
             "peer_turns": {pid: st.turns for pid, st in self.peers.items()},
             "peer_roots": {
                 pid: st.root_node

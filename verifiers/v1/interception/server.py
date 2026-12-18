@@ -1137,6 +1137,13 @@ class InterceptionServer(Interception):
                 return _error_response(
                     dialect, f"rollout stopped: {refused}", status=400
                 )
+            if peer is not None and session.on_peer_refused is not None:
+                peer_refused = session.on_peer_refused(peer)
+                if peer_refused is not None:
+                    await session.flowing.wait()
+                    return _error_response(
+                        dialect, f"peer {peer} stopped: {peer_refused}", status=400
+                    )
             original_request = model_request
             harness_history = original_request.messages
             model_request, request_rewrites, stopped = await session.rewrite_request(
