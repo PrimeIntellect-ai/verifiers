@@ -1,0 +1,394 @@
+"""Unit tests for modeled virtual time (`verifiers.v1.clock` & `configs.clock`)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+
+import verifiers.v1 as vf
+from verifiers.v1.clients import ModelContext, ModelRoute
+from verifiers.v1.clock import (
+    MODELED_TIME_INFO_KEY,
+    TOOL_EVENTS_INFO_KEY,
+    VirtualClock,
+)
+from verifiers.v1.configs.agent import AgentConfig
+from verifiers.v1.configs.clock import (
+    ModelClockConfig,
+    ModeledClockConfig,
+    ToolClockConfig,
+)
+from verifiers.v1.dialects import ChatDialect
+from verifiers.v1.graph import MessageNode
+from verifiers.v1.interception.server import InterceptionServer
+from verifiers.v1.session import RolloutLimits, RolloutSession
+from verifiers.v1.trace import Checkpoint, ModelCall, TimeSpan, Trace
+from verifiers.v1.types import (
+    AssistantMessage,
+    ToolCall,
+    ToolMessage,
+    Usage,
+    UserMessage,
+)
+
+
+def _make_trace() -> Trace:
+    return Trace(
+        agent=vf.AgentInfo(config=AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="q")),
+    )
+
+
+def _append_node(trace: Trace, parent: int | None, message) -> int:
+    idx = len(trace.nodes)
+    trace.nodes.append(MessageNode(parent=parent, message=message))
+    return idx
+
+
+def test_public_exports_and_agent_config_roundtrip() -> None:
+    assert vf.VirtualClock is VirtualClock
+    assert vf.ModeledClockConfig is ModeledClockConfig
+    assert vf.ModelClockConfig is ModelClockConfig
+    assert vf.ToolClockConfig is ToolClockConfig
+
+    cfg = AgentConfig(
+        model="gpt-5",
+        clock=ModeledClockConfig(
+            model=ModelClockConfig(
+                overhead_seconds=0.5,
+                input_tokens_per_second=1000.0,
+                cached_input_tokens_per_second=5000.0,
+                output_tokens_per_second=100.0,
+            ),
+            tools=ToolClockConfig(
+                default_latency_seconds=1.0,
+                max_actual_gap_seconds=30.0,
+                latencies={"bash": 2.5},
+            ),
+            start_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+            max_seconds=120.0,
+            sync_runtime_clock=True,
+        ),
+    )
+    dumped = cfg.model_dump(mode="json")
+    restored = AgentConfig.model_validate(dumped)
+    assert restored.clock is not None
+    assert restored.clock.max_seconds == 120.0
+    assert restored.clock.tools.latencies["bash"] == 2.5
+    assert restored.clock.sync_runtime_clock is True
+
+
+def test_model_clock_latency_and_override_resolution() -> None:
+    default_model = ModelClockConfig(
+        overhead_seconds=0.5,
+        input_tokens_per_second=1000.0,
+        cached_input_tokens_per_second=10000.0,
+        output_tokens_per_second=50.0,
+    )
+    # 0.5 + 500/1000 + 2000/10000 + 100/50 = 0.5 + 0.5 + 0.2 + 2.0 = 3.2s
+    assert default_model.latency(
+        uncached_input_tokens=500, cached_input_tokens=2000, output_tokens=100
+    ) == pytest.approx(3.2)
+
+    # Cached fallback to uncached rate when cached_input_tokens_per_second is unset
+    fallback_model = ModelClockConfig(
+        input_tokens_per_second=1000.0, output_tokens_per_second=100.0
+    )
+    assert fallback_model.latency(
+        uncached_input_tokens=400, cached_input_tokens=600, output_tokens=50
+    ) == pytest.approx(1.5)
+
+    fast = ModelClockConfig(overhead_seconds=0.1, output_tokens_per_second=200.0)
+    medium = ModelClockConfig(overhead_seconds=0.2, output_tokens_per_second=100.0)
+    clock_cfg = ModeledClockConfig(
+        model=default_model,
+        model_overrides={"claude": medium, "claude-haiku": fast},
+    )
+    assert clock_cfg.resolve_model("claude-haiku-4.5") is fast
+    assert clock_cfg.resolve_model("CLAUDE-SONNET") is medium
+    assert clock_cfg.resolve_model("other-model") is default_model
+
+
+def test_virtual_clock_prefix_cache_and_modeled_tool_latencies() -> None:
+    cfg = ModeledClockConfig(
+        model=ModelClockConfig(
+            overhead_seconds=1.0,
+            input_tokens_per_second=1000.0,
+            cached_input_tokens_per_second=10000.0,
+            output_tokens_per_second=100.0,
+        ),
+        tools=ToolClockConfig(latencies={"bash": 3.0, "read": 0.5}),
+        start_at=1_700_000_000.0,
+        max_seconds=20.0,
+    )
+    clock = VirtualClock(cfg)
+    trace = _make_trace()
+
+    # Turn 1: prompt=1000 (all uncached), completion=200 -> 1.0 + 1.0 + 2.0 = 4.0s
+    u0 = _append_node(trace, None, UserMessage(content="solve"))
+    a1 = _append_node(
+        trace,
+        u0,
+        AssistantMessage(
+            content="",
+            tool_calls=[
+                ToolCall(id="tc1", name="bash", arguments="{}"),
+                ToolCall(id="tc2", name="read", arguments="{}"),
+            ],
+        ),
+    )
+    c1 = ModelCall(
+        node=a1,
+        model="m",
+        usage=Usage(prompt_tokens=1000, completion_tokens=200),
+        time=TimeSpan(start=100.0, end=101.0),
+    )
+    trace.calls.append(c1)
+    snap1 = clock.observe_call(trace, c1)
+    assert snap1["elapsed_seconds"] == pytest.approx(4.0)
+    assert snap1["now_epoch"] == pytest.approx(1_700_000_004.0)
+
+    # Turn 2: parallel tools bash (3.0s) & read (0.5s) -> max = 3.0s tool gap
+    # prev_total = 1200 -> prompt=1700 has cached=1200 (0.12s), uncached=500 (0.5s)
+    # completion=100 (1.0s) + overhead 1.0s -> model_latency = 2.62s
+    # total = 4.0 + 3.0 + 2.62 = 9.62s
+    t1 = _append_node(trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok"))
+    t2 = _append_node(trace, t1, ToolMessage(tool_call_id="tc2", name="read", content="ok"))
+    a2 = _append_node(trace, t2, AssistantMessage(content="done"))
+    c2 = ModelCall(
+        node=a2,
+        model="m",
+        usage=Usage(prompt_tokens=1700, completion_tokens=100),
+        time=TimeSpan(start=150.0, end=151.0),  # wall gap ignored when all tools modeled
+    )
+    trace.calls.append(c2)
+    snap2 = clock.observe_call(trace, c2)
+    assert snap2["elapsed_seconds"] == pytest.approx(9.62)
+    assert snap2["remaining_seconds"] == pytest.approx(10.38)
+    assert snap2["exceeded"] is False
+
+    # Replay must reproduce exact identical result
+    replayed = VirtualClock(cfg)
+    assert replayed.replay(trace)["elapsed_seconds"] == pytest.approx(9.62)
+
+
+def test_virtual_clock_hybrid_actual_gap_checkpoint_freeze_and_cap() -> None:
+    cfg = ModeledClockConfig(
+        model=ModelClockConfig(overhead_seconds=1.0),
+        tools=ToolClockConfig(max_actual_gap_seconds=15.0),
+    )
+    clock = VirtualClock(cfg)
+    trace = _make_trace()
+
+    u0 = _append_node(trace, None, UserMessage(content="run"))
+    a1 = _append_node(
+        trace,
+        u0,
+        AssistantMessage(
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="bash", arguments="{}")],
+        ),
+    )
+    c1 = ModelCall(
+        node=a1,
+        usage=Usage(prompt_tokens=10, completion_tokens=10),
+        time=TimeSpan(start=100.0, end=102.0),
+    )
+    trace.calls.append(c1)
+    clock.observe_call(trace, c1)
+
+    # Overlapping checkpoint freeze spans covering [105, 118] -> 13s frozen
+    trace.checkpoints.extend(
+        [
+            Checkpoint(id="cp1", snapshots={}, time=TimeSpan(start=105.0, end=112.0)),
+            Checkpoint(id="cp2", snapshots={}, time=TimeSpan(start=110.0, end=118.0)),
+        ]
+    )
+
+    t1 = _append_node(trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok"))
+    a2 = _append_node(trace, t1, AssistantMessage(content="after"))
+    # Raw gap = 125 - 102 = 23s; minus 13s freeze = 10s (< 15s cap)
+    c2 = ModelCall(
+        node=a2,
+        usage=Usage(prompt_tokens=20, completion_tokens=10),
+        time=TimeSpan(start=125.0, end=126.0),
+    )
+    trace.calls.append(c2)
+    snap2 = clock.observe_call(trace, c2)
+    # 1.0 (c1) + 10.0 (gap) + 1.0 (c2) = 12.0s
+    assert snap2["elapsed_seconds"] == pytest.approx(12.0)
+
+    # Another turn with huge 90s actual gap -> capped at 15.0s
+    t2 = _append_node(trace, a2, ToolMessage(tool_call_id="tc2", name="bash", content="ok"))
+    a3 = _append_node(trace, t2, AssistantMessage(content="capped"))
+    c3 = ModelCall(
+        node=a3,
+        usage=Usage(prompt_tokens=30, completion_tokens=10),
+        time=TimeSpan(start=216.0, end=217.0),
+    )
+    trace.calls.append(c3)
+    snap3 = clock.observe_call(trace, c3)
+    # 12.0 + 15.0 (cap) + 1.0 = 28.0s
+    assert snap3["elapsed_seconds"] == pytest.approx(28.0)
+
+
+def test_virtual_clock_parallel_branches_and_background_jobs() -> None:
+    cfg = ModeledClockConfig(
+        model=ModelClockConfig(overhead_seconds=2.0),
+        tools=ToolClockConfig(default_latency_seconds=1.0),
+    )
+    clock = VirtualClock(cfg)
+    trace = _make_trace()
+    trace.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "bg_start", "kind": "bash_bg", "latency_s": 0.5, "job_id": "j1", "job_duration_s": 25.0},
+        {"tool_call_id": "bg_wait", "kind": "bash_wait", "latency_s": 0.1, "awaits_job_id": "j1"},
+    ]
+
+    u0 = _append_node(trace, None, UserMessage(content="fork"))
+    root = _append_node(trace, u0, AssistantMessage(content="root"))
+    c_root = ModelCall(node=root, usage=Usage(prompt_tokens=10, completion_tokens=10))
+    trace.calls.append(c_root)
+    clock.observe_call(trace, c_root)  # ends at 2.0
+
+    # Branch A starts bg job j1 (ready at 2.0 + 25.0 = 27.0)
+    ta = _append_node(trace, root, ToolMessage(tool_call_id="bg_start", name="bash", content="started"))
+    ba = _append_node(trace, ta, AssistantMessage(content="branch a"))
+    c_a = ModelCall(node=ba, usage=Usage(prompt_tokens=10, completion_tokens=10))
+    trace.calls.append(c_a)
+    clock.observe_call(trace, c_a)  # 2.0 + 0.5 + 2.0 = 4.5
+
+    # Branch B runs in parallel off root (1.0 tool + 2.0 model = 5.0 critical path, not 9.5!)
+    tb = _append_node(trace, root, ToolMessage(tool_call_id="other", name="read", content="data"))
+    bb = _append_node(trace, tb, AssistantMessage(content="branch b"))
+    c_b = ModelCall(node=bb, usage=Usage(prompt_tokens=10, completion_tokens=10))
+    trace.calls.append(c_b)
+    clock.observe_call(trace, c_b)
+    assert clock.elapsed_seconds == pytest.approx(5.0)
+
+    # Branch A awaits j1 -> jumps to max(4.5 + 0.1, 27.0) = 27.0, then + 2.0 = 29.0
+    tw = _append_node(trace, ba, ToolMessage(tool_call_id="bg_wait", name="bash", content="done"))
+    ba2 = _append_node(trace, tw, AssistantMessage(content="joined"))
+    c_a2 = ModelCall(node=ba2, usage=Usage(prompt_tokens=10, completion_tokens=10))
+    trace.calls.append(c_a2)
+    clock.observe_call(trace, c_a2)
+    assert clock.elapsed_seconds == pytest.approx(29.0)
+
+
+def test_rollout_limits_max_modeled_time() -> None:
+    trace = _make_trace()
+    limits = RolloutLimits(max_modeled_time=10.0)
+    assert limits.reached(trace) is None
+
+    trace.info[MODELED_TIME_INFO_KEY] = {"elapsed_seconds": 9.5}
+    assert limits.reached(trace) is None
+
+    trace.info[MODELED_TIME_INFO_KEY] = {"elapsed_seconds": 10.0}
+    assert limits.reached(trace) == "max_modeled_time"
+
+
+@pytest.mark.asyncio
+async def test_interception_server_clock_endpoint_and_stop_enforcement() -> None:
+    cfg = ModeledClockConfig(
+        model=ModelClockConfig(overhead_seconds=6.0),
+        start_at=1_800_000_000.0,
+        max_seconds=10.0,
+    )
+    clock = VirtualClock(cfg)
+    synced: list[float] = []
+
+    async def _listener(epoch: float, _snap: dict) -> None:
+        synced.append(epoch)
+
+    clock.register_listener(_listener)
+
+    trace = _make_trace()
+    session = RolloutSession(
+        route=ModelRoute(
+            ModelContext(model="test-model", client=vf.EvalClientConfig())
+        ),
+        trace=trace,
+        limits=RolloutLimits(max_modeled_time=cfg.max_seconds),
+        clock=clock,
+    )
+    plain_session = RolloutSession(
+        route=ModelRoute(
+            ModelContext(model="test-model", client=vf.EvalClientConfig())
+        ),
+        trace=_make_trace(),
+    )
+
+    async with InterceptionServer() as server:
+        model_secret, state_secret = server.register(session)
+        plain_secret, _ = server.register(plain_session)
+        try:
+            async with httpx.AsyncClient() as client:
+                # Unauthorized rejected
+                r_unauth = await client.get(f"{server.base_url}/clock")
+                assert r_unauth.status_code == 401
+
+                # Initial modeled clock via model bearer
+                r0 = await client.get(
+                    f"{server.base_url}/clock",
+                    headers={"Authorization": f"Bearer {model_secret}"},
+                )
+                assert r0.status_code == 200
+                body0 = r0.json()
+                assert body0["modeled"] is True
+                assert body0["elapsed_seconds"] == 0.0
+                assert body0["remaining_seconds"] == 10.0
+
+                # State bearer also works (for MCP / host tool servers)
+                r_state = await client.get(
+                    f"{server.base_url}/clock",
+                    headers={"Authorization": f"Bearer {state_secret}"},
+                )
+                assert r_state.status_code == 200
+                assert r_state.json()["start_epoch"] == 1_800_000_000.0
+
+                # Real-clock fallback when session.clock is None
+                r_plain = await client.get(
+                    f"{server.base_url}/clock",
+                    headers={"Authorization": f"Bearer {plain_secret}"},
+                )
+                assert r_plain.status_code == 200
+                assert r_plain.json()["modeled"] is False
+
+                # Record two calls (6s + 6s = 12s >= 10s budget) -> stops trace
+                u0 = _append_node(trace, None, UserMessage(content="hi"))
+                a1 = _append_node(trace, u0, AssistantMessage(content="one"))
+                dialect = ChatDialect()
+                server.record_call(
+                    session,
+                    dialect,
+                    {"model": "test-model"},
+                    started=100.0,
+                    node=a1,
+                    usage=Usage(prompt_tokens=10, completion_tokens=5),
+                )
+                assert trace.stop_condition is None
+                a2 = _append_node(trace, a1, AssistantMessage(content="two"))
+                server.record_call(
+                    session,
+                    dialect,
+                    {"model": "test-model"},
+                    started=101.0,
+                    node=a2,
+                    usage=Usage(prompt_tokens=20, completion_tokens=5),
+                )
+                assert trace.stop_condition == "max_modeled_time"
+                await asyncio.sleep(0)
+                assert len(synced) == 2
+                assert synced[-1] == pytest.approx(1_800_000_012.0)
+
+                r1 = await client.get(
+                    f"{server.base_url}/clock",
+                    headers={"Authorization": f"Bearer {model_secret}"},
+                )
+                assert r1.json()["exceeded"] is True
+                assert r1.json()["elapsed_seconds"] == pytest.approx(12.0)
+        finally:
+            server.unregister(model_secret, state_secret)
+            server.unregister(plain_secret, "")
