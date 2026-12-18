@@ -23,11 +23,14 @@ from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-MessageKind = Literal["message", "final-response", "notice"]
+MessageKind = Literal["message", "note", "final-response", "notice"]
 PeerStatus = Literal["running", "waiting", "idle", "done"]
 
 _CURRENT_PEER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "vf_team_peer", default=None
+)
+_CURRENT_IDEMPOTENCY_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "vf_team_idempotency_key", default=None
 )
 
 PushHook = Callable[[str, "TeamMessage"], Awaitable[bool]]
@@ -40,7 +43,7 @@ class TeamMessage:
     seq: int
     sender: str
     to: str
-    """Target peer id (`peer_k`) or `"all"` for team-wide broadcast."""
+    """Target peer id (`peer_k`), `"all"` (broadcast), or `"board"` (silent shared note)."""
     text: str
     sender_node: int | None = None
     """Committed `Trace.nodes` index of the sender's most recent turn when sent."""
@@ -95,6 +98,10 @@ class TeamBus:
         self.closed = False
         self.dms = 0
         self.broadcasts = 0
+        self.notes = 0
+        self._idempotency: dict[
+            tuple[str, str], tuple[str, str, TeamMessage, list[str]]
+        ] = {}
 
     def set_push_hook(self, hook: PushHook | None) -> None:
         self._push_hook = hook
@@ -196,17 +203,20 @@ class TeamBus:
         kind: MessageKind = "message",
         sender_node: int | None = None,
         record_delivery: bool = True,
+        idempotency_key: str | None = None,
     ) -> tuple[TeamMessage, list[str], list[TeamMessage]]:
-        """Route a message to one peer or `"all"`.
+        """Route a message to one peer, `"all"` (broadcast), or `"board"` (silent blackboard note).
 
         Returns `(message, recipient_ids, piggybacked_unread_for_sender)`.
+        When `idempotency_key` is repeated by `sender` with the same `(to, text)`,
+        the original message is returned without double-posting or re-notifying.
         """
         sender_state = self._require_peer(sender)
         if not isinstance(text, str) or not text.strip():
             raise ValueError("message text must be a non-empty string")
         encoded = text.encode("utf-8")
         if len(encoded) > self.max_message_bytes:
-            if kind == "message":
+            if kind in ("message", "note"):
                 raise ValueError(
                     f"message exceeds {self.max_message_bytes} bytes ({len(encoded)} bytes); "
                     "write large outputs to a workspace file and send the path"
@@ -215,7 +225,24 @@ class TeamBus:
             suffix = "\n[truncated]"
             budget = max(64, self.max_message_bytes - len(suffix.encode("utf-8")))
             text = encoded[:budget].decode("utf-8", errors="ignore") + suffix
-        if to == "all":
+
+        if idempotency_key:
+            cached = self._idempotency.get((sender, idempotency_key))
+            if cached is not None:
+                prev_to, prev_text, prev_msg, prev_recipients = cached
+                if prev_to != to or prev_text != text:
+                    raise ValueError(
+                        f"idempotency key {idempotency_key!r} reused with different payload"
+                    )
+                return prev_msg, list(prev_recipients), []
+
+        effective_kind: MessageKind = kind
+        if to == "board":
+            recipients: list[str] = []
+            if kind == "message":
+                effective_kind = "note"
+                self.notes += 1
+        elif to == "all":
             recipients = [pid for pid in self.peer_ids if pid != sender]
             if kind == "message":
                 self.broadcasts += 1
@@ -237,11 +264,18 @@ class TeamBus:
             to=to,
             text=text,
             sender_node=resolved_sender_node,
-            kind=kind,
+            kind=effective_kind,
         )
         self.history.append(msg)
-        if kind == "message":
+        if effective_kind in ("message", "note"):
             sender_state.sent_count += 1
+        if idempotency_key:
+            self._idempotency[(sender, idempotency_key)] = (
+                to,
+                text,
+                msg,
+                list(recipients),
+            )
 
         for recipient_id in recipients:
             target = self.peers[recipient_id]
@@ -346,16 +380,23 @@ class TeamBus:
         *,
         after: int = 0,
         limit: int = 50,
+        query: str | None = None,
+        sender: str | None = None,
+        kind: str | None = None,
         record_delivery: bool = True,
     ) -> list[TeamMessage]:
-        """Return messages visible to `peer_id` with `seq > after`."""
+        """Return messages and blackboard notes visible to `peer_id` with `seq > after`."""
         self._require_peer(peer_id)
         cap = max(1, min(int(limit), 200))
+        needle = query.lower() if query else None
         visible = [
             m
             for m in self.history
             if m.seq > after
-            and (m.to == "all" or m.to == peer_id or m.sender == peer_id)
+            and (m.to in ("all", "board") or m.to == peer_id or m.sender == peer_id)
+            and (sender is None or m.sender == sender)
+            and (kind is None or m.kind == kind)
+            and (needle is None or needle in m.text.lower())
         ][:cap]
         if record_delivery:
             self.mark_delivered(peer_id, visible)
@@ -371,6 +412,7 @@ class TeamBus:
             "messages_sent": messages_sent,
             "dms": self.dms,
             "broadcasts": self.broadcasts,
+            "notes": self.notes,
             "silent_peers": silent_peers,
             "silent_peer_rate": len(silent_peers) / size if size else 0.0,
             "silent_team": messages_sent == 0,
@@ -402,15 +444,16 @@ class TeamMCPServer:
         return f"{self.base_url}/mcp/{peer_id}"
 
     async def start(self) -> None:
-        recipients_desc = ", ".join([*self.bus.peer_ids, "all"])
+        recipients_desc = ", ".join([*self.bus.peer_ids, "all", "board"])
         default_timeout = self.bus.default_wait_timeout_s
         mcp = MCPServer("team")
 
         @mcp.tool(
             name="send_message",
             description=(
-                f"Send a message to a teammate ({recipients_desc}). Returns a delivery receipt plus "
-                "any unread messages waiting for you."
+                f"Send a message to a teammate ({recipients_desc}). Use 'all' to broadcast or "
+                "'board' to append a silent shared blackboard note without interrupting peers. "
+                "Returns a delivery receipt plus any unread messages waiting for you."
             ),
         )
         async def send_message(to: str, text: str) -> str:
@@ -418,7 +461,13 @@ class TeamMCPServer:
             if peer_id is None:
                 raise ValueError("missing peer identity")
             return await self._dispatch(
-                peer_id, "send_message", {"to": to, "text": text}
+                peer_id,
+                "send_message",
+                {
+                    "to": to,
+                    "text": text,
+                    "idempotency_key": _CURRENT_IDEMPOTENCY_KEY.get(),
+                },
             )
 
         @mcp.tool(
@@ -439,12 +488,19 @@ class TeamMCPServer:
         @mcp.tool(
             name="read_messages",
             description=(
-                "Read full messages visible to you on the shared team board starting after "
-                "sequence number `after`. Use `offset_chars` to continue reading a long message."
+                "Read or search messages and silent blackboard notes on the shared team board "
+                "starting after sequence number `after`. Optional filters: `query` (substring), "
+                "`sender` (`peer_k`), `kind` (`message`, `note`, `final-response`), and "
+                "`offset_chars` to continue reading a long message."
             ),
         )
         async def read_messages(
-            after: int = 0, limit: int = 50, offset_chars: int = 0
+            after: int = 0,
+            limit: int = 50,
+            offset_chars: int = 0,
+            query: str | None = None,
+            sender: str | None = None,
+            kind: str | None = None,
         ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
@@ -452,7 +508,14 @@ class TeamMCPServer:
             return await self._dispatch(
                 peer_id,
                 "read_messages",
-                {"after": after, "limit": limit, "offset_chars": offset_chars},
+                {
+                    "after": after,
+                    "limit": limit,
+                    "offset_chars": offset_chars,
+                    "query": query,
+                    "sender": sender,
+                    "kind": kind,
+                },
             )
 
         @mcp.custom_route(HEALTH_PATH, methods=["GET"])
@@ -482,10 +545,17 @@ class TeamMCPServer:
                     await resp(scope, receive, send)
                     return
                 rewritten = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+                idem_key: str | None = None
+                for k, v in scope.get("headers") or ():
+                    if k.lower() == b"x-idempotency-key":
+                        idem_key = v.decode("utf-8", errors="ignore").strip() or None
+                        break
                 token = _CURRENT_PEER.set(peer_id)
+                idem_token = _CURRENT_IDEMPOTENCY_KEY.set(idem_key)
                 try:
                     await inner_app(rewritten, receive, send)
                 finally:
+                    _CURRENT_IDEMPOTENCY_KEY.reset(idem_token)
                     _CURRENT_PEER.reset(token)
                 return
             await inner_app(scope, receive, send)
@@ -531,14 +601,17 @@ class TeamMCPServer:
         if name == "send_message":
             to = str(args.get("to", ""))
             text = str(args.get("text", ""))
+            idem_raw = args.get("idempotency_key")
+            idem_key = str(idem_raw) if idem_raw else None
             msg, recipients, piggyback = await self.bus.send_message(
-                peer_id, to, text, record_delivery=False
+                peer_id, to, text, record_delivery=False, idempotency_key=idem_key
             )
             receipt = json.dumps(
                 {
                     "ok": True,
                     "seq": msg.seq,
-                    "to": recipients,
+                    "to": "board" if msg.to == "board" else recipients,
+                    "kind": msg.kind,
                     "delivered": len(recipients),
                 }
             )
@@ -583,11 +656,20 @@ class TeamMCPServer:
             after = int(args.get("after", 0))
             limit = int(args.get("limit", 50))
             offset_chars = max(0, int(args.get("offset_chars", 0)))
+            query = str(args["query"]) if args.get("query") else None
+            sender = str(args["sender"]) if args.get("sender") else None
+            kind = str(args["kind"]) if args.get("kind") else None
             messages = self.bus.read_messages(
-                peer_id, after=after, limit=limit, record_delivery=False
+                peer_id,
+                after=after,
+                limit=limit,
+                query=query,
+                sender=sender,
+                kind=kind,
+                record_delivery=False,
             )
             if not messages:
-                return f"No messages after seq {after}."
+                return f"No matching messages after seq {after}."
             rendered, included, _ = format_messages_bounded(
                 messages,
                 max_bytes=self.bus.max_response_bytes,

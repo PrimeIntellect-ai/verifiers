@@ -796,3 +796,81 @@ async def test_team_mcp_bounded_previews_pagination_and_large_final_response() -
         assert msg.text.endswith("[truncated]")
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_blackboard_silent_notes_search_and_idempotency() -> None:
+    """`to='board'` appends silent notes without waking peers; `read_messages` filters & links edges."""
+    pushed: list[tuple[str, int]] = []
+
+    async def push(peer_id: str, msg: Any) -> bool:
+        pushed.append((peer_id, msg.seq))
+        return True
+
+    bus = TeamBus(["peer_0", "peer_1", "peer_2"], push_hook=push)
+    bus.record_turn_committed("peer_1", 21)
+    bus.record_turn_committed("peer_2", 22)
+    server = TeamMCPServer(bus)
+    await server.start()
+    try:
+        # 1. Silent blackboard note does not push or queue unread for anyone.
+        receipt_json = await server._dispatch(
+            "peer_1",
+            "send_message",
+            {
+                "to": "board",
+                "text": "Found SEC 10-K revenue = $4.2B in filing.txt",
+                "idempotency_key": "req-1",
+            },
+        )
+        receipt = json.loads(receipt_json)
+        assert receipt["ok"] is True
+        assert receipt["to"] == "board"
+        assert receipt["kind"] == "note"
+        assert receipt["delivered"] == 0
+        assert pushed == []
+        assert bus.peers["peer_0"].unread == []
+        assert bus.peers["peer_2"].unread == []
+        assert bus.notes == 1
+
+        # 2. Retrying the same idempotency_key with identical payload deduplicates cleanly.
+        retry_json = await server._dispatch(
+            "peer_1",
+            "send_message",
+            {
+                "to": "board",
+                "text": "Found SEC 10-K revenue = $4.2B in filing.txt",
+                "idempotency_key": "req-1",
+            },
+        )
+        assert json.loads(retry_json)["seq"] == receipt["seq"]
+        assert len(bus.history) == 1
+        assert bus.notes == 1
+
+        # Conflicting payload on the same idempotency_key raises ValueError.
+        with pytest.raises(ValueError, match="different payload"):
+            await server._dispatch(
+                "peer_1",
+                "send_message",
+                {
+                    "to": "board",
+                    "text": "Different text",
+                    "idempotency_key": "req-1",
+                },
+            )
+
+        # 3. Another peer sends a normal DM, then peer_0 searches only blackboard notes by query/sender.
+        await bus.send_message("peer_2", "peer_0", "Working on margins", sender_node=22)
+        found = await server._dispatch(
+            "peer_0",
+            "read_messages",
+            {"after": 0, "query": "10-k", "sender": "peer_1", "kind": "note"},
+        )
+        assert 'to="board"' in found
+        assert 'type="note"' in found
+        assert "4.2B" in found
+        assert "margins" not in found
+        # Reading peer_1's silent note records peer_1's sender node for an exact causal edge!
+        assert 21 in bus.snapshot_delivered_senders("peer_0")
+    finally:
+        await server.stop()

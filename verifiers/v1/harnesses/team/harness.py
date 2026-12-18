@@ -735,6 +735,7 @@ class TeamHarness(Harness[TeamHarnessConfig]):
                 {
                     "team_size": float(team["size"]),
                     "team_messages_sent": float(team["messages_sent"]),
+                    "team_notes": float(team.get("notes", 0)),
                     "team_silent_peer_rate": float(team["silent_peer_rate"]),
                     "team_silent_team": float(bool(team["silent_team"])),
                     "team_wake_ups": float(team["wake_ups"]),

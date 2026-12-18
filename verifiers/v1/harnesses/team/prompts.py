@@ -16,7 +16,7 @@ def format_message(
     offset_chars: int = 0,
 ) -> str:
     """Format one team message as an XML-tagged block, optionally sliced/preview-bounded."""
-    scope = ' to="all"' if msg.to == "all" else ""
+    scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
     total = len(msg.text)
     start = max(0, min(int(offset_chars), total))
     body = msg.text[start:]
@@ -185,11 +185,12 @@ def render_team_prompt(
         *role_lines,
         "Messaging tools (MCP server `team`):",
         (
-            "- `send_message(to, text)`: send a message to one peer (`peer_0`, `peer_1`, ...) or "
-            '`"all"` (broadcast). Keep messages concise and self-contained; put large outputs in workspace files and share paths.'
+            "- `send_message(to, text)`: send a message to one peer (`peer_0`, `peer_1`, ...), "
+            '`"all"` (broadcast), or `"board"` (silent shared blackboard note — logs findings for teammates to read without interrupting or waking them). '
+            "Keep messages concise and self-contained; put large outputs in workspace files and share paths."
         ),
         "- `wait_messages(timeout_s)`: wait for incoming peer messages (returns immediately if messages are already waiting or if all other peers are idle/done).",
-        "- `read_messages(after, limit, offset_chars)`: read full message bodies on the shared team board from sequence number `after` (use `offset_chars` to page long messages).",
+        '- `read_messages(after, limit, offset_chars, query, sender, kind)`: read or search messages and blackboard notes (`kind="note"`) on the shared team board (use `offset_chars` to page long entries).',
     ]
     if transcripts_dir:
         lines.append(
