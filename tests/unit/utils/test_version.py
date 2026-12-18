@@ -81,3 +81,19 @@ def test_env_provenance_resolves_builtin_plugins_to_verifiers():
     assert provenance["verifiers"]["version"] == verifiers.__version__
     assert "taskset" not in provenance and "env" not in provenance
     assert provenance["harnesses"]["agent"] == provenance["verifiers"]
+
+
+def test_module_provenance_handles_namespace_package(tmp_path):
+    """PEP 420 namespace packages have __file__ = None and resolve via __path__."""
+    from types import ModuleType
+
+    from verifiers.v1.utils.version import module_provenance
+
+    pkg_dir, commit = checkout(tmp_path)
+    ns_mod = ModuleType("ns_pkg")
+    ns_mod.__file__ = None
+    ns_mod.__path__ = [str(pkg_dir)]
+
+    prov = module_provenance(ns_mod)
+    assert prov.commit == commit
+    assert prov.dirty is False

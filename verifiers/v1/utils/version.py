@@ -29,7 +29,7 @@ class PackageProvenance(BaseModel):
 def _git(directory: Path, *args: str) -> str | None:
     try:
         result = subprocess.run(
-            ["git", "-C", str(directory), *args],
+            ["git", "-c", "safe.directory=*", "-C", str(directory), *args],
             capture_output=True,
             text=True,
             timeout=5,
@@ -89,7 +89,12 @@ def module_provenance(module: ModuleType) -> PackageProvenance:
     """Provenance of the distribution that provides `module`."""
     top = module.__name__.partition(".")[0]
     package = packages_distributions().get(top, [top])[0]
-    return package_provenance(package, module_path=Path(str(module.__file__)).resolve())
+    raw_path = getattr(module, "__file__", None)
+    if raw_path is None:
+        paths = getattr(module, "__path__", None)
+        raw_path = next(iter(paths), None) if paths else None
+    module_path = Path(str(raw_path)).resolve() if raw_path else None
+    return package_provenance(package, module_path=module_path)
 
 
 def env_provenance(config: "EnvConfig") -> dict[str, Any]:
