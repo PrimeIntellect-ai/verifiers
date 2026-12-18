@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -68,7 +68,7 @@ def test_public_exports_and_agent_config_roundtrip() -> None:
                 max_actual_gap_seconds=30.0,
                 latencies={"bash": 2.5},
             ),
-            start_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+            start_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
             max_seconds=120.0,
             sync_runtime_clock=True,
         ),
