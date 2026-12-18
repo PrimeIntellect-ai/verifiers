@@ -552,7 +552,7 @@ class BackgroundJobGuard:
                 return
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - background freeze is best-effort
+        except Exception:
             logger.warning("Background job freeze watcher failed", exc_info=True)
 
     async def _stop_timer(self) -> None:
