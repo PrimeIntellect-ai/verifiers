@@ -297,9 +297,7 @@ class Rollout:
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
         clock = (
-            VirtualClock(agent_config.clock)
-            if agent_config.clock is not None
-            else None
+            VirtualClock(agent_config.clock) if agent_config.clock is not None else None
         )
         self._session = RolloutSession(
             route=route,
