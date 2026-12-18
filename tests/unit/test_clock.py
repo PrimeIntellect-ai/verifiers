@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 import pytest
@@ -425,41 +426,44 @@ async def test_interception_server_clock_endpoint_and_stop_enforcement() -> None
 
 
 @pytest.mark.asyncio
-async def test_prime_backend_sync_clock_sdk_and_fallback() -> None:
+async def test_prime_backend_sync_clock_monotonic_and_waits_for_unheld() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from verifiers.v1.runtimes.backends.prime import PrimeBackend
 
-    def _make_backend(client) -> PrimeBackend:
-        backend = object.__new__(PrimeBackend)
-        backend.stopped = False
-        backend.info = SimpleNamespace(id="sbx-clock-1")
-        backend._client = client
-        backend._clock_lock = asyncio.Lock()
-        backend._latest_clock_epoch = None
-        backend._awake = asyncio.Event()
-        backend._awake.set()
-        return backend
-
-    # 1. Uses AsyncSandboxClient.set_clock when available and ignores stale lower epochs
-    sdk_client = SimpleNamespace(set_clock=AsyncMock())
-    backend = _make_backend(sdk_client)
-    assert await backend.sync_clock(1_800_000_010.0) is True
-    assert await backend.sync_clock(1_800_000_005.0) is True
-    sdk_client.set_clock.assert_awaited_once_with("sbx-clock-1", 1_800_000_010.0)
-
-    # 2. Falls back to execute_command(..., user="root") on older prime-sandboxes releases
-    legacy_client = SimpleNamespace(
+    client = SimpleNamespace(
         execute_command=AsyncMock(return_value=SimpleNamespace(exit_code=0))
     )
-    legacy = _make_backend(legacy_client)
-    assert await legacy.sync_clock(1_800_000_020.5) is True
-    legacy_client.execute_command.assert_awaited_once()
-    args, kwargs = legacy_client.execute_command.call_args
+    backend = object.__new__(PrimeBackend)
+    backend.stopped = False
+    backend.info = SimpleNamespace(id="sbx-clock-1")
+    backend._client = client
+    backend._clock_lock = asyncio.Lock()
+    backend._latest_clock_epoch = None
+    backend._awake = asyncio.Event()
+    backend._awake.set()
+    backend._unheld = asyncio.Event()
+    backend._unheld.set()
+
+    # Applies root clock_settime and ignores stale lower epochs monotonically.
+    assert await backend.sync_clock(1_800_000_020.5) is True
+    assert await backend.sync_clock(1_800_000_010.0) is True
+    client.execute_command.assert_awaited_once()
+    args, kwargs = client.execute_command.call_args
     assert args[0] == "sbx-clock-1"
     assert "time.clock_settime(time.CLOCK_REALTIME, 1800000020.500000)" in args[1]
     assert kwargs["user"] == "root"
+
+    # Blocks while a VM hold is active, then proceeds once released.
+    backend._unheld.clear()
+    sync_task = asyncio.create_task(backend.sync_clock(1_800_000_030.0))
+    await asyncio.sleep(0.02)
+    assert not sync_task.done()
+    assert client.execute_command.await_count == 1
+    backend._unheld.set()
+    assert await sync_task is True
+    assert client.execute_command.await_count == 2
 
 
 def test_virtual_clock_semantic_parents_compaction_and_subagents() -> None:
@@ -735,61 +739,171 @@ async def test_background_job_controller_abort_and_parallel_subagent_unfreeze() 
 
 
 @pytest.mark.asyncio
-async def test_prime_backend_freeze_sdk_and_fallback() -> None:
+async def test_prime_backend_hold_release_renew_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from verifiers.v1.configs.runtime import PrimeConfig
+    from verifiers.v1.runtimes.backends import prime as prime_mod
     from verifiers.v1.runtimes.backends.prime import PrimeBackend
 
-    # 1) New prime-sandboxes SDK path
-    backend = PrimeBackend(PrimeConfig())
-    backend.info.id = "sbx-frz-1"
-    backend._client = SimpleNamespace(
-        snapshot_process_ids=AsyncMock(return_value=[1, 100, 150]),
-        freeze_processes=AsyncMock(
-            return_value=SimpleNamespace(frozen=True, process_count=2)
-        ),
-        unfreeze_processes=AsyncMock(
-            return_value=SimpleNamespace(frozen=False, process_count=2)
-        ),
-        get_freeze_status=AsyncMock(
-            return_value=SimpleNamespace(frozen=False, process_count=1)
-        ),
-    )
+    class _FakeAPIError(Exception):
+        def __init__(self, message: str, *, status_code: int, code: str = "") -> None:
+            super().__init__(message)
+            self.status_code = status_code
+            self.code = code
 
-    assert await backend.snapshot_process_ids() == [1, 100, 150]
-    assert await backend.freeze_processes(exclude_pids=[200]) == 2
-    backend._client.freeze_processes.assert_awaited_once_with(
-        "sbx-frz-1", exclude_pids=[1, 100, 150, 200]
+    def _new_backend(sbx_id: str, client: Any) -> PrimeBackend:
+        backend = PrimeBackend(PrimeConfig())
+        backend.info.id = sbx_id
+        backend._client = client
+        return backend
+
+    # 1) Happy path: uses prime-sandboxes hold()/release() with caller-generated lease_id,
+    #    re-entrant freeze is a no-op, and long holds renew before TTL expires.
+    monkeypatch.setattr(prime_mod, "_HOLD_RENEW_INTERVAL_SECONDS", 0.02)
+    hold_calls: list[dict[str, Any]] = []
+    release_calls: list[tuple[str, str]] = []
+
+    async def fake_hold(
+        sandbox_id: str, *, ttl_seconds: int = 60, lease_id: str | None = None
+    ) -> Any:
+        hold_calls.append(
+            {"sandbox_id": sandbox_id, "ttl_seconds": ttl_seconds, "lease_id": lease_id}
+        )
+        return SimpleNamespace(
+            sandbox_id=sandbox_id,
+            lease_id=lease_id,
+            held=True,
+            held_total_ms=500,
+            cap_ms=240_000,
+        )
+
+    async def fake_release(sandbox_id: str, lease_id: str) -> Any:
+        release_calls.append((sandbox_id, lease_id))
+        return SimpleNamespace(
+            sandbox_id=sandbox_id,
+            lease_id=lease_id,
+            held=False,
+            held_total_ms=500,
+            cap_ms=240_000,
+        )
+
+    backend = _new_backend(
+        "sbx-hold-1",
+        SimpleNamespace(hold=fake_hold, release=fake_release),
     )
-    assert await backend.count_background_processes() == 1
+    assert await backend.freeze_processes() == 1
+    assert not backend._unheld.is_set()
+    # Re-entrant freeze does not open a conflicting second lease.
+    assert await backend.freeze_processes() == 1
+    first_lease = hold_calls[0]["lease_id"]
+    assert first_lease is not None
+    assert len(hold_calls) == 1
+    # Wait for at least one renewal with the same lease_id.
+    await asyncio.sleep(0.05)
+    assert len(hold_calls) >= 2
+    assert all(call["lease_id"] == first_lease for call in hold_calls)
     assert await backend.unfreeze_processes() is True
+    assert backend._unheld.is_set()
+    assert release_calls == [("sbx-hold-1", first_lease)]
 
-    # 2) Fallback execute_command path on older prime-sandboxes SDK
-    backend2 = PrimeBackend(PrimeConfig())
-    backend2.info.id = "sbx-frz-2"
-    backend2._client = SimpleNamespace(
-        execute_command=AsyncMock(
-            side_effect=[
-                SimpleNamespace(exit_code=0, stdout='{"pids": [1, 50]}\n', stderr=""),
-                SimpleNamespace(
-                    exit_code=0,
-                    stdout='{"frozen": true, "process_count": 3}\n',
-                    stderr="",
-                ),
-                SimpleNamespace(
-                    exit_code=0,
-                    stdout='{"frozen": false, "process_count": 3}\n',
-                    stderr="",
-                ),
-            ]
+    # 2) 409 cap/GPU/disabled disables hold for this sandbox launch and falls back to in-guest freeze.
+    exec_mock = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                exit_code=0,
+                stdout='{"frozen": true, "process_count": 2}\n',
+                stderr="",
+            ),
+            SimpleNamespace(
+                exit_code=0,
+                stdout='{"frozen": false, "process_count": 2}\n',
+                stderr="",
+            ),
+            SimpleNamespace(
+                exit_code=0,
+                stdout='{"frozen": true, "process_count": 1}\n',
+                stderr="",
+            ),
+        ]
+    )
+    hold_409 = AsyncMock(
+        side_effect=_FakeAPIError(
+            "hold cap reached", status_code=409, code="HOLD_CAP_EXCEEDED"
         )
     )
-    assert await backend2.snapshot_process_ids() == [1, 50]
-    assert await backend2.freeze_processes() == 3
-    assert await backend2.unfreeze_processes() is True
+    backend_cap = _new_backend(
+        "sbx-hold-cap",
+        SimpleNamespace(hold=hold_409, release=AsyncMock(), execute_command=exec_mock),
+    )
+    assert await backend_cap.freeze_processes() == 2
+    assert backend_cap._hold_disabled is True
+    assert backend_cap._unheld.is_set()
+    assert await backend_cap.unfreeze_processes() is True
+    # Subsequent turn skips hold() and goes straight to in-guest fallback.
+    assert await backend_cap.freeze_processes() == 1
+    assert hold_409.await_count == 1
+    assert backend_cap._client.release.await_count == 0
+
+    # 3) Mid-flight cancellation during hold() runs shielded idempotent release with the same lease_id.
+    hold_started = asyncio.Event()
+    cancel_releases: list[tuple[str, str]] = []
+
+    async def slow_hold(
+        sandbox_id: str, *, ttl_seconds: int = 60, lease_id: str | None = None
+    ) -> Any:
+        hold_started.set()
+        await asyncio.sleep(10.0)
+        return SimpleNamespace(held=True, lease_id=lease_id)
+
+    async def track_release(sandbox_id: str, lease_id: str) -> Any:
+        cancel_releases.append((sandbox_id, lease_id))
+        return SimpleNamespace(held=False, lease_id=lease_id)
+
+    backend_cancel = _new_backend(
+        "sbx-hold-cancel",
+        SimpleNamespace(hold=slow_hold, release=track_release),
+    )
+    task = asyncio.create_task(backend_cancel.freeze_processes())
+    await hold_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(cancel_releases) == 1
+    assert cancel_releases[0][0] == "sbx-hold-cancel"
+    assert backend_cancel._hold_lease_id is None
+    assert backend_cancel._unheld.is_set()
+
+    # 4) Fallback execute_command path on older prime-sandboxes SDK without hold().
+    backend_legacy = _new_backend(
+        "sbx-frz-legacy",
+        SimpleNamespace(
+            execute_command=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(
+                        exit_code=0, stdout='{"pids": [1, 50]}\n', stderr=""
+                    ),
+                    SimpleNamespace(
+                        exit_code=0,
+                        stdout='{"frozen": true, "process_count": 3}\n',
+                        stderr="",
+                    ),
+                    SimpleNamespace(
+                        exit_code=0,
+                        stdout='{"frozen": false, "process_count": 3}\n',
+                        stderr="",
+                    ),
+                ]
+            )
+        ),
+    )
+    assert await backend_legacy.snapshot_process_ids() == [1, 50]
+    assert await backend_legacy.freeze_processes() == 3
+    assert await backend_legacy.unfreeze_processes() is True
     assert all(
         call.kwargs["user"] == "root"
-        for call in backend2._client.execute_command.await_args_list
+        for call in backend_legacy._client.execute_command.await_args_list
     )

@@ -576,8 +576,7 @@ class BackgroundJobGuard:
         remaining = max(0.0, exact_model_latency_seconds - ran)
         if remaining <= 0.02:
             return
-        has_jobs = self.did_freeze or (await self._controller.count_jobs() > 0)
-        if not has_jobs:
+        if await self._controller.count_jobs() <= 0:
             return
         target_end = self._controller.monotonic() + remaining
         while True:

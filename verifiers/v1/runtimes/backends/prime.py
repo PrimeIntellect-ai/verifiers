@@ -198,6 +198,39 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
     )
 
 
+_HOLD_TTL_SECONDS = 60
+_HOLD_RENEW_INTERVAL_SECONDS = 40.0
+_HOLD_MAX_DURATION_SECONDS = (
+    115.0  # Platform caps a single hold at 120s incl. renewals.
+)
+
+
+def _classify_hold_error(exc: Exception) -> tuple[bool, bool]:
+    """Classify a `hold()` error as `(rejected_by_server, disable_for_launch)`.
+
+    `rejected_by_server` is True when a 404/409 response guarantees the platform did
+    not activate the hold (so no compensating `release()` is needed).
+    `disable_for_launch` is True when subsequent holds on this sandbox launch will
+    also fail (endpoint absent, feature disabled, GPU/arm64 unsupported, cap reached).
+    """
+    status_code = getattr(exc, "status_code", None)
+    code = str(getattr(exc, "code", "") or "").lower()
+    if status_code is None:
+        msg = str(exc)
+        if "HTTP 404" in msg:
+            status_code = 404
+        elif "HTTP 409" in msg:
+            status_code = 409
+    if status_code == 404:
+        return True, True
+    if status_code == 409:
+        transient_conflict = any(
+            token in code for token in ("conflict", "active", "lease")
+        )
+        return True, not transient_conflict
+    return False, False
+
+
 class PrimeBackend(RuntimeBackend):
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
@@ -227,6 +260,14 @@ class PrimeBackend(RuntimeBackend):
         self._latest_clock_epoch: float | None = None
         self._freeze_lock = asyncio.Lock()
         self._baseline_pids: list[int] = []
+        self._unheld = asyncio.Event()
+        """Cleared while a VM time hold (`hold()`) pauses the sandbox."""
+        self._unheld.set()
+        self._hold_lease_id: str | None = None
+        self._hold_started_at: float | None = None
+        self._hold_renew_task: asyncio.Task[None] | None = None
+        self._hold_disabled: bool = False
+        self._fallback_frozen: bool = False
         self._awake = asyncio.Event()
         """Cleared while a memory snapshot stops the box: the platform refuses every
         call into a stopped box, so calls wait for it."""
@@ -503,6 +544,10 @@ class PrimeBackend(RuntimeBackend):
         assert network is not None or not peers
 
         async def create() -> list[Snapshot]:
+            # Release any active VM time hold before pausing for a memory snapshot.
+            for member in members:
+                if member._hold_lease_id is not None:
+                    await member.unfreeze_processes()
             # Shielded as one: a member left paused never runs its rollout again.
             for member in members:
                 member._awake.clear()
@@ -830,10 +875,9 @@ class PrimeBackend(RuntimeBackend):
     async def sync_clock(self, epoch_seconds: float) -> bool:
         """Synchronize the Prime microVM guest clock (`CLOCK_REALTIME`) to `epoch_seconds`.
 
-        Uses `AsyncSandboxClient.set_clock` when available in `prime-sandboxes`, falling
-        back to a root `clock_settime` / `date -u -s` command on older SDK releases.
-        Serialized with a monotonic high-water mark so concurrent advances never step
-        the guest clock backwards.
+        Waits for any active VM pause or time hold to end, then applies `epoch_seconds`
+        via root `clock_settime` (with `date -u -s` fallback). Serialized with a
+        monotonic high-water mark so concurrent advances never step backwards.
         """
         if self.stopped or not self.info.id or self._client is None:
             return False
@@ -847,27 +891,24 @@ class PrimeBackend(RuntimeBackend):
             ):
                 return True
             await self._awake.wait()
+            await self._unheld.wait()
             if self.stopped or not self.info.id or self._client is None:
                 return False
             try:
-                set_clock = getattr(self._client, "set_clock", None)
-                if callable(set_clock):
-                    await set_clock(self.info.id, target)
-                else:
-                    epoch_str = f"{target:.6f}"
-                    epoch_int = int(target)
-                    cmd = (
-                        "if command -v python3 >/dev/null 2>&1; then "
-                        "python3 -c 'import time; "
-                        f"time.clock_settime(time.CLOCK_REALTIME, {epoch_str})'; "
-                        f"else date -u -s '@{epoch_str}' >/dev/null 2>&1 "
-                        f"|| date -u -s '@{epoch_int}'; fi"
-                    )
-                    res = await self._client.execute_command(
-                        self.info.id, cmd, user="root", timeout=15
-                    )
-                    if getattr(res, "exit_code", 1) != 0:
-                        return False
+                epoch_str = f"{target:.6f}"
+                epoch_int = int(target)
+                cmd = (
+                    "if command -v python3 >/dev/null 2>&1; then "
+                    "python3 -c 'import time; "
+                    f"time.clock_settime(time.CLOCK_REALTIME, {epoch_str})'; "
+                    f"else date -u -s '@{epoch_str}' >/dev/null 2>&1 "
+                    f"|| date -u -s '@{epoch_int}'; fi"
+                )
+                res = await self._client.execute_command(
+                    self.info.id, cmd, user="root", timeout=15
+                )
+                if getattr(res, "exit_code", 1) != 0:
+                    return False
             except Exception as e:  # noqa: BLE001 - clock sync is best-effort
                 logger.warning(
                     "Failed to sync clock on prime sandbox %s: %s",
@@ -1016,21 +1057,101 @@ class PrimeBackend(RuntimeBackend):
                     merged.append(pid)
         return merged
 
+    async def _cancel_hold_renew(self) -> None:
+        task, self._hold_renew_task = self._hold_renew_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _renew_hold_loop(self, lease_id: str) -> None:
+        """Renew an active VM hold before its TTL expires, up to the platform 120s cap."""
+        while (
+            self._hold_lease_id == lease_id
+            and not self.stopped
+            and self.info.id
+            and self._client is not None
+        ):
+            await asyncio.sleep(_HOLD_RENEW_INTERVAL_SECONDS)
+            if (
+                self._hold_lease_id != lease_id
+                or self.stopped
+                or not self.info.id
+                or self._client is None
+            ):
+                return
+            started = self._hold_started_at or time.monotonic()
+            elapsed = time.monotonic() - started
+            remaining = _HOLD_MAX_DURATION_SECONDS - elapsed
+            if remaining <= 1.0:
+                return
+            ttl = max(1, min(_HOLD_TTL_SECONDS, math.ceil(remaining)))
+            hold_fn = getattr(self._client, "hold", None)
+            if not callable(hold_fn):
+                return
+            try:
+                res = await hold_fn(self.info.id, ttl_seconds=ttl, lease_id=lease_id)
+                if not getattr(res, "held", False):
+                    return
+            except Exception as e:  # noqa: BLE001 - renewal is best-effort
+                rejected, disable = _classify_hold_error(e)
+                if disable:
+                    self._hold_disabled = True
+                log_fn = logger.debug if rejected else logger.warning
+                log_fn(
+                    "Failed to renew VM hold on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return
+
+    async def _release_hold_locked(self) -> bool:
+        """Release the active VM hold lease (caller holds `self._freeze_lock`)."""
+        await self._cancel_hold_renew()
+        lease_id = self._hold_lease_id
+        self._hold_lease_id = None
+        self._hold_started_at = None
+        try:
+            if (
+                lease_id is None
+                or self.stopped
+                or not self.info.id
+                or self._client is None
+            ):
+                return True
+            release_fn = getattr(self._client, "release", None)
+            if not callable(release_fn):
+                return False
+            await release_fn(self.info.id, lease_id)
+            return True
+        except Exception as e:  # noqa: BLE001 - release is best-effort
+            logger.warning(
+                "Failed to release VM hold on prime sandbox %s: %s",
+                self.info.id,
+                e,
+            )
+            return False
+        finally:
+            self._unheld.set()
+
     async def snapshot_process_ids(self) -> list[int]:
         """Record and return baseline user PIDs inside the sandbox before agent run."""
         if self.stopped or not self.info.id or self._client is None:
             return []
+        await self._awake.wait()
+        await self._unheld.wait()
         async with self._freeze_lock:
             await self._awake.wait()
-            if self.stopped or not self.info.id or self._client is None:
+            if (
+                self.stopped
+                or not self.info.id
+                or self._client is None
+                or self._hold_lease_id is not None
+            ):
                 return []
             try:
-                snap_fn = getattr(self._client, "snapshot_process_ids", None)
-                if callable(snap_fn):
-                    pids = list(await snap_fn(self.info.id))
-                else:
-                    data = await self._run_fallback_freeze("snapshot_pids")
-                    pids = [int(p) for p in data.get("pids", ())]
+                data = await self._run_fallback_freeze("snapshot_pids")
+                pids = [int(p) for p in data.get("pids", ())]
             except Exception as e:  # noqa: BLE001 - best-effort baseline snapshot
                 logger.warning(
                     "Failed to snapshot process IDs on prime sandbox %s: %s",
@@ -1044,7 +1165,14 @@ class PrimeBackend(RuntimeBackend):
     async def freeze_processes(
         self, *, exclude_pids: Sequence[int] | None = None
     ) -> int:
-        """Freeze background workload processes in the Prime microVM sandbox."""
+        """Freeze the Prime microVM sandbox while waiting on an LLM call.
+
+        Prefers the platform VM time-hold API (`AsyncSandboxClient.hold()`), which
+        pauses the entire VM and its guest clocks in place without executing commands
+        inside the guest. Falls back to in-guest cgroup v2 / SIGSTOP process freezing
+        when `hold()` is unavailable or rejected (404/409: rollout pending, GPU/arm64,
+        feature disabled, or launch hold cap reached).
+        """
         if self.stopped or not self.info.id or self._client is None:
             return 0
         excluded = self._merged_exclude_pids(exclude_pids)
@@ -1052,13 +1180,61 @@ class PrimeBackend(RuntimeBackend):
             await self._awake.wait()
             if self.stopped or not self.info.id or self._client is None:
                 return 0
+            if self._hold_lease_id is not None:
+                return 1
+            hold_fn = getattr(self._client, "hold", None)
+            if callable(hold_fn) and not self._hold_disabled:
+                lease_id = str(uuid.uuid4())
+                # Record lease before awaiting so a lost reply or mid-flight cancel
+                # can still idempotently release the hold on the platform.
+                self._hold_lease_id = lease_id
+                self._hold_started_at = time.monotonic()
+                self._unheld.clear()
+                try:
+                    res = await hold_fn(
+                        self.info.id,
+                        ttl_seconds=_HOLD_TTL_SECONDS,
+                        lease_id=lease_id,
+                    )
+                except asyncio.CancelledError:
+                    await run_shielded(self._release_hold_locked())
+                    raise
+                except Exception as e:  # noqa: BLE001 - fall back to in-guest freeze
+                    rejected, disable = _classify_hold_error(e)
+                    if disable:
+                        self._hold_disabled = True
+                    if rejected:
+                        self._hold_lease_id = None
+                        self._hold_started_at = None
+                        self._unheld.set()
+                        logger.info(
+                            "VM hold unavailable on prime sandbox %s (%s); "
+                            "falling back to in-guest freeze",
+                            self.info.id,
+                            getattr(e, "code", None) or e,
+                        )
+                    else:
+                        logger.warning(
+                            "VM hold failed on prime sandbox %s (%s); "
+                            "releasing lease and falling back to in-guest freeze",
+                            self.info.id,
+                            e,
+                        )
+                        await run_shielded(self._release_hold_locked())
+                else:
+                    if getattr(res, "held", False):
+                        self._hold_renew_task = asyncio.create_task(
+                            self._renew_hold_loop(lease_id)
+                        )
+                        return 1
+                    self._hold_lease_id = None
+                    self._hold_started_at = None
+                    self._unheld.set()
             try:
-                freeze_fn = getattr(self._client, "freeze_processes", None)
-                if callable(freeze_fn):
-                    res = await freeze_fn(self.info.id, exclude_pids=excluded)
-                    return int(getattr(res, "process_count", 0)) if res.frozen else 0
                 data = await self._run_fallback_freeze("freeze", excluded)
-                return int(data.get("process_count", 0)) if data.get("frozen") else 0
+                frozen = bool(data.get("frozen"))
+                self._fallback_frozen = frozen
+                return int(data.get("process_count", 0)) if frozen else 0
             except Exception as e:  # noqa: BLE001 - freeze is best-effort
                 logger.warning(
                     "Failed to freeze processes on prime sandbox %s: %s",
@@ -1068,18 +1244,29 @@ class PrimeBackend(RuntimeBackend):
                 return 0
 
     async def unfreeze_processes(self) -> bool:
-        """Resume background workload processes in the Prime microVM sandbox."""
+        """Resume the Prime microVM sandbox (release VM hold or unfreeze in-guest)."""
         if self.stopped or not self.info.id or self._client is None:
+            await self._cancel_hold_renew()
+            self._hold_lease_id = None
+            self._hold_started_at = None
+            self._fallback_frozen = False
+            self._unheld.set()
             return False
         async with self._freeze_lock:
             await self._awake.wait()
             if self.stopped or not self.info.id or self._client is None:
+                await self._cancel_hold_renew()
+                self._hold_lease_id = None
+                self._hold_started_at = None
+                self._fallback_frozen = False
+                self._unheld.set()
                 return False
+            if self._hold_lease_id is not None:
+                return await self._release_hold_locked()
+            if not self._fallback_frozen:
+                return True
+            self._fallback_frozen = False
             try:
-                unfreeze_fn = getattr(self._client, "unfreeze_processes", None)
-                if callable(unfreeze_fn):
-                    await unfreeze_fn(self.info.id)
-                    return True
                 await self._run_fallback_freeze("unfreeze")
                 return True
             except Exception as e:  # noqa: BLE001 - unfreeze is best-effort
@@ -1097,15 +1284,18 @@ class PrimeBackend(RuntimeBackend):
         if self.stopped or not self.info.id or self._client is None:
             return 0
         excluded = self._merged_exclude_pids(exclude_pids)
+        await self._awake.wait()
+        await self._unheld.wait()
         async with self._freeze_lock:
             await self._awake.wait()
-            if self.stopped or not self.info.id or self._client is None:
+            if (
+                self.stopped
+                or not self.info.id
+                or self._client is None
+                or self._hold_lease_id is not None
+            ):
                 return 0
             try:
-                status_fn = getattr(self._client, "get_freeze_status", None)
-                if callable(status_fn):
-                    res = await status_fn(self.info.id, exclude_pids=excluded)
-                    return int(getattr(res, "process_count", 0))
                 data = await self._run_fallback_freeze("status", excluded)
                 return int(data.get("process_count", 0))
             except Exception as e:  # noqa: BLE001 - status check is best-effort
@@ -1408,6 +1598,11 @@ class PrimeBackend(RuntimeBackend):
     async def teardown(self) -> None:
         # Best-effort, idempotent teardown: delete the sandbox (the costly resource). Runs via
         # `stop`, shielded from cancellation, so it fires on success, error, and Ctrl-C.
+        await self._cancel_hold_renew()
+        self._hold_lease_id = None
+        self._hold_started_at = None
+        self._fallback_frozen = False
+        self._unheld.set()
         client, self._client = self._client, None  # `_client` is the idempotency guard
         if client is None:
             return

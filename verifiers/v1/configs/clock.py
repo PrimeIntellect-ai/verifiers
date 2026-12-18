@@ -111,8 +111,10 @@ class ModeledClockConfig(BaseConfig):
     AWS SigV4, OAuth/JWTs). Leaves `VirtualClock` itself unclamped and exact.
     """
     freeze_background_jobs: bool = False
-    """If True, freeze non-harness background processes in the runtime while an LLM
-    request exceeds its modeled latency budget, and unfreeze on completion."""
+    """If True, freeze sandbox execution while an LLM request exceeds its modeled
+    latency budget, and resume on completion. On Prime microVMs, prefers hypervisor
+    VM `hold()`/`release()` (stopping processes and guest clocks cleanly) and falls
+    back to in-guest cgroup v2 / SIGSTOP freezing when hold is unavailable (404/409)."""
     catch_up_background_jobs: bool = True
     """When `freeze_background_jobs=True` and background jobs are running, let them
     run up to the turn's exact modeled latency `T_mod` before returning the LLM reply
