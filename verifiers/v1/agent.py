@@ -1175,6 +1175,10 @@ class Agent:
                     run.trace.stop("agent_completed")
             trace = await run.close()
         except BaseException:
+            if (eor := getattr(run, "end_of_rollout_checkpoint", None)) is not None:
+                eor.pinned = False
+                if eor not in run.trace.checkpoints:
+                    run.rewound_snapshots.extend(eor.snapshots.values())
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise
