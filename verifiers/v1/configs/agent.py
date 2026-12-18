@@ -63,8 +63,8 @@ class RolloutCheckpointConfig(BaseConfig):
     one."""
     end_of_rollout: bool = False
     """Capture a pinned between-segment checkpoint when the agent completes cleanly
-    (before scoring) and record an ``end_of_rollout`` fork point in
-    ``trace.info["prime_rl.fork_points"]`` for rollout prefix replay."""
+    (before scoring) with ``session["fork_tag"] = "end_of_rollout"`` on
+    ``trace.checkpoints`` for rollout prefix replay."""
 
 
 class AgentConfig(BaseConfig):

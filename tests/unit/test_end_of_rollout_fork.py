@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
+import numpy as np
 import verifiers.v1 as vf
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPHarnessSession
 from verifiers.v1.clients import ModelContext, ModelRoute
@@ -15,7 +16,7 @@ from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.graph import MessageNode
 from verifiers.v1.harness import Harness, HarnessSession
-from verifiers.v1.restore import open_restore
+from verifiers.v1.restore import open_restore, restorable
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.runtimes.base import ProgramResult
 from verifiers.v1.session import RolloutLimits, RolloutSession
@@ -37,7 +38,10 @@ def _make_trace(prompt: str = "solve 2+2", reply: str = "4") -> vf.Trace:
 
 
 class _FakeRelay:
-    state = {"dir": "/tmp/vf-relay/t", "url": "http://127.0.0.1:4000"}
+    state: ClassVar[dict[str, str]] = {
+        "dir": "/tmp/vf-relay/t",
+        "url": "http://127.0.0.1:4000",
+    }
 
     async def reroute(self) -> None:
         return None
@@ -171,7 +175,9 @@ def _make_idle_memory_rollout(
     run._capturing = asyncio.Lock()
     run._state_unsaved = None
     run._tools_busy = False
-    run.deployment = SimpleNamespace(tool_vms={})  # type: ignore[assignment]
+    run.end_of_rollout_checkpoint = None
+    run.deployment = SimpleNamespace(tool_vms={}, spec=None)  # type: ignore[assignment]
+    run._shared_tools = {}
     run._urls = {}
     run._tool_relays = {}
     run._pruning = asyncio.Lock()
@@ -188,9 +194,23 @@ async def test_save_end_of_rollout_memory_snapshot_and_idle_restore():
     idle_payload = {"runner": ["uv", "run", "acp"], "dir": "/tmp/verifiers-acp/parent"}
     run, backend, _ = _make_idle_memory_rollout(memory=True, idle=idle_payload)
 
-    saved = await run.save_end_of_rollout()
-    assert saved is not None
+    ckpt = await run.save_end_of_rollout()
+    assert ckpt is not None
+    assert run.end_of_rollout_checkpoint is ckpt
     assert backend.snapshots_taken == 1
+    assert ckpt.pinned is True
+    assert ckpt.session is not None
+    assert ckpt.session["fork_tag"] == "end_of_rollout"
+    assert ckpt.session["live"]["program"] is None
+    assert ckpt.session["live"]["idle"] == idle_payload
+    assert "workspace" in ckpt.snapshots
+    # Trace stays JSON-serializable and does not duplicate nodes into trace.info
+    # (even when nodes carry binary token arrays).
+    run.trace.nodes[-1].token_ids = np.array([1, 2, 3], dtype=np.int32)
+    assert "prime_rl.fork_points" not in run.trace.info
+    assert run.trace.to_json()
+
+    saved = restorable(run.trace, ckpt)
     assert len(saved["checkpoints"]) == 1
     ckpt_entry = saved["checkpoints"][0]
     assert ckpt_entry["pinned"] is True
@@ -225,8 +245,9 @@ async def test_save_end_of_rollout_memory_snapshot_and_idle_restore():
 
 async def test_idle_restore_without_resume_messages_fails_cleanly():
     run, _, _ = _make_idle_memory_rollout(memory=True)
-    saved = await run.save_end_of_rollout()
-    assert saved is not None
+    ckpt = await run.save_end_of_rollout()
+    assert ckpt is not None
+    saved = restorable(run.trace, ckpt)
     task = vf.Task(vf.TaskData(idx=0, prompt="solve 2+2"))
     restored_trace, restored_ckpt = open_restore(saved, task)
 
@@ -245,6 +266,24 @@ async def test_save_end_of_rollout_skips_stateful_without_memory_snapshots():
     assert await run.save_end_of_rollout() is None
 
 
+async def test_save_end_of_rollout_skips_stateless_with_services_or_tools():
+    for attr, value in (
+        ("_shared_tools", {"svc": object()}),
+        ("_urls", {"mcp": "http://127.0.0.1:8000"}),
+    ):
+        run, _, _ = _make_idle_memory_rollout(
+            memory=False, executes_code=False, needs_container=False
+        )
+        setattr(run, attr, value)
+        assert await run.save_end_of_rollout() is None
+
+    run_compose, _, _ = _make_idle_memory_rollout(
+        memory=False, executes_code=False, needs_container=False
+    )
+    run_compose.deployment = SimpleNamespace(tool_vms={}, spec=object())  # type: ignore[assignment]
+    assert await run_compose.save_end_of_rollout() is None
+
+
 async def test_save_end_of_rollout_skips_non_resumable_harness():
     run, _, _ = _make_idle_memory_rollout(memory=True, supports_resume=False)
     assert await run.save_end_of_rollout() is None
@@ -258,8 +297,12 @@ async def test_stateless_trace_only_end_of_rollout_open_and_restore(monkeypatch)
     run, _, _ = _make_idle_memory_rollout(
         memory=False, executes_code=False, needs_container=False
     )
-    saved = await run.save_end_of_rollout()
-    assert saved is not None
+    ckpt = await run.save_end_of_rollout()
+    assert ckpt is not None
+    assert ckpt.snapshots == {}
+    assert ckpt.pinned is True
+    assert ckpt.session is not None and ckpt.session["fork_tag"] == "end_of_rollout"
+    saved = restorable(run.trace, ckpt)
     ckpt_entry = saved["checkpoints"][0]
     assert ckpt_entry["snapshots"] == {}
     assert ckpt_entry["pinned"] is True
@@ -378,11 +421,13 @@ async def test_stateless_trace_only_end_of_rollout_open_and_restore(monkeypatch)
                 ("user", "Double-check your arithmetic."),
             ]
         ]
-        # Deep fork: the resumed rollout can emit its own end_of_rollout fork point!
+        # Deep fork: the resumed rollout can emit its own end_of_rollout checkpoint!
         depth2 = await child.save_end_of_rollout()
         assert depth2 is not None
-        assert len(depth2["nodes"]) == 4
-        assert depth2["checkpoints"][0]["node"] == 3
+        assert len(child.trace.nodes) == 4
+        assert depth2.node == 3
+        assert depth2.session is not None
+        assert depth2.session["fork_tag"] == "end_of_rollout"
     finally:
         await child.abort()
 
@@ -430,28 +475,55 @@ def test_acp_session_preserves_runner_dir_across_forked_trace_id():
     assert child._dir == "/tmp/vf-acp/parent-trace-id"
 
 
-async def test_agent_run_once_emits_and_prunes_end_of_rollout_fork_point(monkeypatch):
+async def test_agent_run_stateless_capture_restore_and_snapshot_cleanup(monkeypatch):
+    """Covers:
+    1. `Agent._run` captures and restores trace-only `end_of_rollout` checkpoints even
+       when `_checkpointing()` is `None` (e.g. `SubprocessConfig` + stateless harness).
+    2. Failed scoring, retried attempts, and failed durability uploads unpin and discard
+       their `end_of_rollout` memory snapshots cleanly in `Agent._run`'s `finally`.
+    """
     import verifiers.v1.agent as agent_module
+    from verifiers.v1.configs.agent import RetryConfig
+    from verifiers.v1.trace import Error
 
-    saved_payload = {
-        "id": "t1",
-        "checkpoints": [{"id": "ck-eor", "snapshots": {}, "session": {}}],
-        "nodes": [{}, {}],
-    }
+    discarded: list[str] = []
+
+    class _CleanupBackend:
+        async def discard_snapshots(self, snaps):
+            ids = [s.id for s in snaps]
+            discarded.extend(ids)
+            return ids
 
     class _FakeRollout:
-        def __init__(self, *, trace_id, checkpoint, delete_on_close=False, **kwargs):
-            self.trace = _make_trace()
+        def __init__(
+            self,
+            *,
+            trace_id,
+            attempt,
+            restore=None,
+            checkpoint=None,
+            mode="ok_stateless",
+            **kwargs,
+        ):
+            self.trace = restore[0] if restore is not None else _make_trace()
             self.trace.id = trace_id
-            self.runtime = SimpleNamespace()
+            self.trace.attempt = attempt
+            self.runtime = SimpleNamespace(backend=_CleanupBackend())
             self.deployment = SimpleNamespace()
             self.harness = SimpleNamespace(SUPPORTS_RESUME=True)
             self.resumes_scoring = False
             self._agent_time_remaining = None
             self._agent_time_spent = 0.0
             self.ok = True
-            self._delete_on_close = delete_on_close
-            self._checkpoint = checkpoint
+            self.rewound_snapshots = []
+            self.deleted_snapshots: set[str] = set()
+            self.restored_turns = 1 if restore is not None else None
+            self.end_of_rollout_checkpoint: Checkpoint | None = None
+            self._restore = restore
+            self._mode = mode
+
+        def record_deleted(self, ids):
+            self.deleted_snapshots.update(ids)
 
         async def open(self) -> bool:
             return True
@@ -459,75 +531,119 @@ async def test_agent_run_once_emits_and_prunes_end_of_rollout_fork_point(monkeyp
         async def step(self, messages=None) -> bool:
             return True
 
+        async def restore(self) -> bool:
+            assert self._restore is not None
+            self.trace.info["restored_from"] = self._restore[1].id
+            return True
+
         async def save_end_of_rollout(self):
-            self.trace.checkpoints.append(
-                Checkpoint(id="ck-eor", snapshots={}, pinned=True)
+            now = 10.0
+            snaps = (
+                {}
+                if self._mode == "ok_stateless"
+                else {"workspace": vf.Snapshot(id=f"snap-{self.trace.attempt}")}
             )
-            return saved_payload
+            ckpt = Checkpoint(
+                id=f"ck-eor-{self.trace.attempt}",
+                node=len(self.trace.nodes) - 1,
+                session={"fork_tag": "end_of_rollout", "state": {}, "info": {}},
+                snapshots=snaps,
+                time=TimeSpan(start=now, end=now),
+                captured=now,
+                pinned=True,
+            )
+            self.trace.checkpoints.append(ckpt)
+            self.end_of_rollout_checkpoint = ckpt
+            return ckpt
 
         async def close(self) -> vf.Trace:
-            if self._delete_on_close and self.trace.checkpoints:
-                self.trace.checkpoints[-1].deleted = True
+            if self._mode == "scoring_fail":
+                self.trace.errors.append(
+                    Error(stage="scoring", type="Boom", message="boom")
+                )
+            elif self._mode == "partial_upload_drop":
+                self.trace.checkpoints.clear()
+            elif self._mode == "retry_then_ok" and self.trace.attempt == 1:
+                self.trace.errors.append(
+                    Error(stage="scoring", type="ScoringError", message="transient")
+                )
+            self.trace.ok = not self.trace.errors
             return self.trace
 
         async def abort(self) -> None:
             return None
 
-    agent = vf.Agent.__new__(vf.Agent)
+    def _make_agent(retries: int = 0) -> vf.Agent:
+        agent = vf.Agent.__new__(vf.Agent)
+        agent._closed = False
+        agent._log_name = "test-agent"
+        agent.config = vf.AgentConfig(
+            runtime=vf.SubprocessConfig(),
+            checkpoint=RolloutCheckpointConfig(end_of_rollout=True),
+            retries=RetryConfig(max_retries=retries, rules=[]),
+        )
+        agent.ctx = ModelContext(model="m", client=EvalClientConfig())
+        agent.harness = _StatelessHarness(_StatelessHarnessConfig())
+        agent._rollout_params = lambda *args, **kwargs: {
+            "runtime_config": vf.SubprocessConfig()
+        }
+        return agent
+
     task = vf.Task(vf.TaskData(idx=0, prompt="hi"))
 
-    # Case 1: end_of_rollout=True emits fork point.
-    monkeypatch.setattr(agent_module, "Rollout", _FakeRollout)
-    run = await agent._run_once(
-        task,
-        None,
-        {},
-        None,
-        False,
-        None,
-        None,
-        trace_id="t1",
-        attempt=1,
-        checkpoint=RolloutCheckpointConfig(end_of_rollout=True),
-    )
-    fps = run.trace.info.get("prime_rl.fork_points")
-    assert isinstance(fps, list) and len(fps) == 1
-    assert fps[0]["tag"] == "end_of_rollout"
-    assert fps[0]["prefix_nodes"] == 2
-    assert fps[0]["restore"] == saved_payload
-    assert run.trace.stop_condition == "agent_completed"
-
-    # Case 2: end_of_rollout=False emits nothing.
-    run_off = await agent._run_once(
-        task,
-        None,
-        {},
-        None,
-        False,
-        None,
-        None,
-        trace_id="t2",
-        attempt=1,
-        checkpoint=RolloutCheckpointConfig(end_of_rollout=False),
-    )
-    assert "prime_rl.fork_points" not in run_off.trace.info
-
-    # Case 3: if upload failed and checkpoint was marked deleted at close(), entry is pruned.
+    # 1. Stateless capture + restore works even when _checkpointing() returns None.
+    agent = _make_agent()
+    assert agent._checkpointing() is None
     monkeypatch.setattr(
         agent_module,
         "Rollout",
-        lambda **kwargs: _FakeRollout(delete_on_close=True, **kwargs),
+        lambda **kwargs: _FakeRollout(mode="ok_stateless", **kwargs),
     )
-    run_dropped = await agent._run_once(
-        task,
-        None,
-        {},
-        None,
-        False,
-        None,
-        None,
-        trace_id="t3",
-        attempt=1,
-        checkpoint=RolloutCheckpointConfig(end_of_rollout=True),
+    trace = await agent.run(task)
+    assert trace.ok
+    assert "prime_rl.fork_points" not in trace.info
+    assert len(trace.checkpoints) == 1
+    assert trace.checkpoints[0].pinned is True
+    assert trace.checkpoints[0].session["fork_tag"] == "end_of_rollout"
+
+    saved = restorable(trace, trace.checkpoints[0])
+    child_trace = await agent.run(task, restore=saved)
+    assert child_trace.ok
+    assert child_trace.info["restored_from"] == trace.checkpoints[0].id
+
+    # 2. Failed scoring unpins and discards the end-of-rollout memory snapshot.
+    discarded.clear()
+    monkeypatch.setattr(
+        agent_module,
+        "Rollout",
+        lambda **kwargs: _FakeRollout(mode="scoring_fail", **kwargs),
     )
-    assert run_dropped.trace.info.get("prime_rl.fork_points") == []
+    failed = await agent.run(task)
+    assert not failed.ok
+    assert discarded == ["snap-1"]
+    assert failed.checkpoints[0].pinned is False
+
+    # 3. Partial durability failure (checkpoint dropped from trace.checkpoints) discards snapshot.
+    discarded.clear()
+    monkeypatch.setattr(
+        agent_module,
+        "Rollout",
+        lambda **kwargs: _FakeRollout(mode="partial_upload_drop", **kwargs),
+    )
+    dropped = await agent.run(task)
+    assert dropped.ok
+    assert discarded == ["snap-1"]
+
+    # 4. Retry discards attempt 1's end-of-rollout snapshot and keeps attempt 2's pinned.
+    discarded.clear()
+    retry_agent = _make_agent(retries=1)
+    monkeypatch.setattr(
+        agent_module,
+        "Rollout",
+        lambda **kwargs: _FakeRollout(mode="retry_then_ok", **kwargs),
+    )
+    monkeypatch.setattr(agent_module, "backoff", lambda _: 0.0)
+    retried = await retry_agent.run(task)
+    assert retried.ok
+    assert discarded == ["snap-1"]
+    assert [c.id for c in retried.checkpoints if c.pinned] == ["ck-eor-2"]

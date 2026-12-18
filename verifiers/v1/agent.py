@@ -862,6 +862,9 @@ class Agent:
         retry = self.config.retries
         retry_state = RetryState(retry)
         checkpointing = self._checkpointing()
+        end_of_rollout = bool(
+            self.config.checkpoint and self.config.checkpoint.end_of_rollout
+        )
         trace_id = uuid.uuid4().hex  # one id for the run across its attempts
         history: list[Error] = []  # errors of the attempts started over from
         trace: Trace | None = None
@@ -869,7 +872,10 @@ class Agent:
         first_attempt = 0  # the attempts the trace made before this run
         offered: str | None = None  # the checkpoint of the owner's saved trace
         if restore is not None:
-            if checkpointing is None:
+            restored_trace, restored_target = open_restore(restore, task)
+            if (restored_target.snapshots and checkpointing is None) or (
+                not restored_target.snapshots and not self.harness.SUPPORTS_RESUME
+            ):
                 logger.warning(
                     "Starting rollout %s over: this agent takes no checkpoints, so it "
                     "cannot continue from its saved trace",
@@ -878,13 +884,15 @@ class Agent:
                 if on_retry is not None:
                     on_retry(False)
             else:
-                trace, target = open_restore(restore, task)
+                trace, target = restored_trace, restored_target
                 offered = target.id
                 trace_id = trace.id
                 first_attempt = trace.attempt
                 if on_trace is not None:
                     on_trace(trace)
         snapshots: dict[str, Snapshot] = {}  # every box snapshot any attempt took
+        end_of_rollout_ckpts: list[Checkpoint] = []
+        finished = False
         deleted: set[str] = set()
         failed_restores: set[str] = set()
         run: Rollout | None = None
@@ -922,8 +930,13 @@ class Agent:
                         attempt=first_attempt + attempt + 1,
                         restore=restoring_from,
                         checkpoint=checkpointing,
+                        end_of_rollout=end_of_rollout,
                     )
                     trace = run.trace
+                    if (
+                        eor := getattr(run, "end_of_rollout_checkpoint", None)
+                    ) is not None:
+                        end_of_rollout_ckpts.append(eor)
                     snapshots.update((s.id, s) for s in run.rewound_snapshots)
                     # An owner's snapshots (`save_all`) are the owner's to delete.
                     snapshots.update(
@@ -1028,7 +1041,23 @@ class Agent:
                     )
                     await asyncio.sleep(delay)
                     attempt += 1
+                finished = True
             finally:
+                # End-of-rollout checkpoints only stay pinned when durable on a final
+                # ok trace returned to the caller; failed, retried, cancelled, or
+                # partial uploads are unpinned and discarded here.
+                for ckpt in end_of_rollout_ckpts:
+                    keep_pinned = (
+                        finished
+                        and trace is not None
+                        and trace.ok
+                        and ckpt in trace.checkpoints
+                        and not ckpt.deleted
+                        and bool(ckpt.time.end)
+                    )
+                    if not keep_pinned:
+                        ckpt.pinned = False
+                        snapshots.update((s.id, s) for s in ckpt.snapshots.values())
                 # The run is final (or cancelled): delete every snapshot left. Every box
                 # is gone by now, so the platform refuses none of them.
                 drop = [
@@ -1073,6 +1102,7 @@ class Agent:
         attempt: int,
         restore: tuple[Trace, Checkpoint] | None = None,
         checkpoint: RolloutCheckpointConfig | None = None,
+        end_of_rollout: bool = False,
     ) -> Rollout:
         if collect_artifacts:
             _check_artifact_runtime(params["runtime_config"])
@@ -1087,7 +1117,6 @@ class Agent:
             attempt=attempt,
             **params,
         )
-        end_of_rollout_ckpt_id: str | None = None
         try:
             # A run that continues its scoring goes straight to it.
             if await run.open() and not run.resumes_scoring:
@@ -1141,51 +1170,14 @@ class Agent:
                     if handle is not None:
                         handle._active = None
                 if run.ok:
-                    if (
-                        continuable
-                        and checkpoint is not None
-                        and checkpoint.end_of_rollout
-                        and run.harness.SUPPORTS_RESUME
-                    ):
-                        saved = await run.save_end_of_rollout()
-                        if saved is not None:
-                            end_of_rollout_ckpt_id = saved["checkpoints"][0]["id"]
-                            run.trace.info.setdefault(
-                                "prime_rl.fork_points", []
-                            ).append(
-                                {
-                                    "tag": "end_of_rollout",
-                                    "restore": saved,
-                                    "prefix_nodes": len(run.trace.nodes),
-                                }
-                            )
+                    if continuable and end_of_rollout and run.harness.SUPPORTS_RESUME:
+                        await run.save_end_of_rollout()
                     run.trace.stop("agent_completed")
             trace = await run.close()
         except BaseException:
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise
-        if end_of_rollout_ckpt_id is not None:
-            ckpt = next(
-                (c for c in trace.checkpoints if c.id == end_of_rollout_ckpt_id), None
-            )
-            if ckpt is None or ckpt.deleted:
-                fork_points = trace.info.get("prime_rl.fork_points")
-                if isinstance(fork_points, list):
-                    trace.info["prime_rl.fork_points"] = [
-                        fp
-                        for fp in fork_points
-                        if not (
-                            isinstance(fp, dict)
-                            and fp.get("tag") == "end_of_rollout"
-                            and isinstance(fp.get("restore"), dict)
-                            and any(
-                                c.get("id") == end_of_rollout_ckpt_id
-                                for c in (fp["restore"].get("checkpoints") or ())
-                                if isinstance(c, dict)
-                            )
-                        )
-                    ]
         if trace.agent.runtime is not None:
             trace.agent.runtime.borrowed = runtime is not None
         return run
