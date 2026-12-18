@@ -88,3 +88,23 @@ async def test_prime_agent_omits_settings_json_when_unset():
     )
     assert not any(k.endswith("/settings.json") for k in runtime.files)
     assert "--subagent-effort" not in acp.command
+
+
+def test_prime_agent_multi_version_resolution():
+    import pytest
+
+    from verifiers.v1.harnesses.prime_agent.harness import PRIME_AGENT_RELEASES
+
+    for ver, (commit, shas) in PRIME_AGENT_RELEASES.items():
+        cfg = PrimeAgentHarnessConfig(version=ver)  # type: ignore[arg-type]
+        assert cfg.commit == commit
+        assert set(shas) == {"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"}
+        # Resolving by commit alone still works for backwards compatibility
+        cfg_by_commit = PrimeAgentHarnessConfig(commit=commit)
+        assert cfg_by_commit.version == ver
+
+    with pytest.raises(ValueError, match="does not match"):
+        PrimeAgentHarnessConfig(
+            version="0.9.8",
+            commit=PRIME_AGENT_RELEASES["0.10.8"][0],
+        )

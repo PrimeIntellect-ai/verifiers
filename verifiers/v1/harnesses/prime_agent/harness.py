@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
@@ -24,10 +24,58 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
-    "e955fba0803be8450ade01644e3d8082052ae763"
-)
-PRIME_AGENT_VERSION = "0.10.7"
+PrimeAgentVersion = Literal["0.9.8", "0.10.2", "0.10.5", "0.10.7", "0.10.8"]
+
+PRIME_AGENT_RELEASES: dict[str, tuple[str, dict[str, str]]] = {
+    "0.9.8": (
+        "7d442aafa985f9342134fac16c2ef41f03fb45c1",
+        {
+            "linux-x64": "83fb09129bf78e3e60268212cd70932166591b15188caa70c1b0efbcc76235e2",
+            "linux-arm64": "88a98ceff22d56f9a28ad8c41f38857f6586165f06761641f2190b0d5f8e4626",
+            "darwin-x64": "0ddac4fa06eb47043f661bee8da8d16d9a7d740a09adb8269d12bf3a76ded87a",
+            "darwin-arm64": "078c9abd519978ef27f6404367e37a2981267db47f1b95b60940ea7fe6ead8b9",
+        },
+    ),
+    "0.10.2": (
+        "ea9d9602ec0938d9e454e8963107cd85af1565c6",
+        {
+            "linux-x64": "09659961dfde201cc39f1e69b607385d708da3e591f267a4fea04970afb8b005",
+            "linux-arm64": "cd31de3a52dac3bdee44b723f10341cc5255f135acbcde8894575e324fa852b7",
+            "darwin-x64": "32683ec045940093f6fea66ad234894f0361fd7c466932365c09097edf97499a",
+            "darwin-arm64": "2f0894811f8ba047eb1874cc1d7392f45c0d6135be6090e7601983de17a6d1d7",
+        },
+    ),
+    "0.10.5": (
+        "033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe",
+        {
+            "linux-x64": "b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3",
+            "linux-arm64": "8ddee5f1ed1a4443829944117509212f1294abbf0cbed22765f8a6efefaa2516",
+            "darwin-x64": "2a19423b21e79ac45050a246a18d507db66801072437e321b1f7063c6bcf9a4b",
+            "darwin-arm64": "6eb082c66f5259b953c38f21c72055d11942fa61372718a5eab25603247bd49c",
+        },
+    ),
+    "0.10.7": (
+        "e955fba0803be8450ade01644e3d8082052ae763",
+        {
+            "linux-x64": "a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600",
+            "linux-arm64": "2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167",
+            "darwin-x64": "81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76",
+            "darwin-arm64": "704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64",
+        },
+    ),
+    "0.10.8": (
+        "821925f705ce9f20ac8a9d5a0ff1ec834d89d01c",
+        {
+            "linux-x64": "4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56",
+            "linux-arm64": "e056bb9087de7bfcea778fce9aed29c527e9a3d9cfa917356aafa867fc6560c9",
+            "darwin-x64": "0c3296105f5deb00a081968543798128072f9ece0a71133f06a99688981d658e",
+            "darwin-arm64": "3091c720f4bb32bcc61f501496fb08dc4470b1aaf0e2bffa3dc3016db23d4e58",
+        },
+    ),
+}
+_COMMIT_TO_VERSION = {commit: ver for ver, (commit, _) in PRIME_AGENT_RELEASES.items()}
+PRIME_AGENT_VERSION: PrimeAgentVersion = "0.10.8"
+PRIME_AGENT_COMMIT = PRIME_AGENT_RELEASES[PRIME_AGENT_VERSION][0]
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
@@ -43,10 +91,10 @@ prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
 if [ ! -x "$prefix/bin/prime-agent" ]; then
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;;
-        Darwin-x86_64) platform=darwin-x64; sha=81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76 ;;
-        Darwin-arm64) platform=darwin-arm64; sha=704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64 ;;
+        Linux-x86_64) platform=linux-x64; sha="$PRIME_AGENT_SHA_LINUX_X64" ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha="$PRIME_AGENT_SHA_LINUX_ARM64" ;;
+        Darwin-x86_64) platform=darwin-x64; sha="$PRIME_AGENT_SHA_DARWIN_X64" ;;
+        Darwin-arm64) platform=darwin-arm64; sha="$PRIME_AGENT_SHA_DARWIN_ARM64" ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
     command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } || apk add --no-cache curl ca-certificates
@@ -81,8 +129,26 @@ touch "$prefix/.ready"
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
-    """Prime Agent release commit to install."""
+    version: PrimeAgentVersion = PRIME_AGENT_VERSION
+    """Pinned Prime Agent stable release version to install."""
+    commit: str | None = None
+    """Release commit SHA (resolved automatically from `version` when omitted)."""
+
+    @model_validator(mode="after")
+    def _resolve_release(self):
+        if "commit" in self.model_fields_set and self.commit is not None:
+            matched = _COMMIT_TO_VERSION.get(self.commit)
+            if matched is None:
+                raise ValueError(
+                    f"Unknown prime-agent commit {self.commit!r}; supported versions: {sorted(PRIME_AGENT_RELEASES)}"
+                )
+            if "version" in self.model_fields_set and self.version != matched:
+                raise ValueError(
+                    f"prime-agent version {self.version!r} does not match commit {self.commit!r} (expected {matched!r})"
+                )
+            self.version = matched  # type: ignore[assignment]
+        self.commit = PRIME_AGENT_RELEASES[self.version][0]
+        return self
 
     autonomous: bool = False
     """Enable Prime Agent's autonomous continuation loop."""
@@ -179,8 +245,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         statuses.append(status)
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug("Ensuring prime-agent %s is installed", self.config.commit)
-        ready = f"{PRIME_AGENT_DIR}/{self.config.commit}/.ready"
+        commit, shas = PRIME_AGENT_RELEASES[self.config.version]
+        logger.debug(
+            "Ensuring prime-agent %s (%s) is installed", self.config.version, commit
+        )
+        ready = f"{PRIME_AGENT_DIR}/{commit}/.ready"
         await ensure_installed(
             runtime,
             directory=PRIME_AGENT_DIR,
@@ -196,11 +265,15 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 **self.config.resolved_env,
                 "AGENT_PRIME_AGENT_DIR": PRIME_AGENT_DIR,
                 "AGENT_PRIME_AGENT_GITHUB_RELEASE_URL": GITHUB_RELEASE_URL,
-                "PRIME_AGENT_COMMIT": self.config.commit,
-                "PRIME_AGENT_RELEASE_VERSION": PRIME_AGENT_VERSION,
+                "PRIME_AGENT_COMMIT": commit,
+                "PRIME_AGENT_RELEASE_VERSION": self.config.version,
+                "PRIME_AGENT_SHA_LINUX_X64": shas["linux-x64"],
+                "PRIME_AGENT_SHA_LINUX_ARM64": shas["linux-arm64"],
+                "PRIME_AGENT_SHA_DARWIN_X64": shas["darwin-x64"],
+                "PRIME_AGENT_SHA_DARWIN_ARM64": shas["darwin-arm64"],
                 "PRIME_AGENT_KERNEL_VENV": self._kernel_venv(),
             },
-            label="prime-agent",
+            label=f"prime-agent-{self.config.version}",
         )
         await super().setup(runtime)
 
