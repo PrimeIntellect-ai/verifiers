@@ -9,18 +9,123 @@ if TYPE_CHECKING:
     from verifiers.v1.harnesses.team.bus import TeamMessage
 
 
-def format_message(msg: TeamMessage) -> str:
-    """Format one team message as an XML-tagged block matching Hydra's peer protocol."""
+def format_message(
+    msg: TeamMessage,
+    *,
+    max_chars: int | None = None,
+    offset_chars: int = 0,
+) -> str:
+    """Format one team message as an XML-tagged block, optionally sliced/preview-bounded."""
     scope = ' to="all"' if msg.to == "all" else ""
+    total = len(msg.text)
+    start = max(0, min(int(offset_chars), total))
+    body = msg.text[start:]
+    suffix = ""
+    if max_chars is not None and len(body) > max_chars:
+        end = start + max_chars
+        body = body[:max_chars]
+        suffix = (
+            f"\n[truncated: showing chars {start}..{end} of {total}; "
+            f"call read_messages(after={msg.seq - 1}, limit=1, offset_chars={end}) for more]"
+        )
     return (
         f'<peer-message seq="{msg.seq}" from="{msg.sender}"{scope} '
-        f'type="{msg.kind}">\n{msg.text}\n</peer-message>'
+        f'type="{msg.kind}">\n{body}{suffix}\n</peer-message>'
     )
 
 
 def format_messages(messages: Sequence[TeamMessage]) -> str:
     """Render one or more team messages in sequence order."""
     return "\n\n".join(format_message(m) for m in messages)
+
+
+def _fit_single_message(
+    msg: TeamMessage,
+    *,
+    max_bytes: int,
+    preview_chars: int | None = None,
+    offset_chars: int = 0,
+) -> str:
+    """Render one message guaranteed to fit inside `max_bytes` UTF-8 bytes when possible."""
+    rendered = format_message(msg, max_chars=preview_chars, offset_chars=offset_chars)
+    if len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+    total = len(msg.text)
+    start = max(0, min(int(offset_chars), total))
+    hi = (
+        min(total - start, preview_chars)
+        if preview_chars is not None
+        else total - start
+    )
+    lo = 0
+    best = format_message(msg, max_chars=0, offset_chars=start)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = format_message(msg, max_chars=mid, offset_chars=start)
+        if len(cand.encode("utf-8")) <= max_bytes:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def format_messages_bounded(
+    messages: Sequence[TeamMessage],
+    *,
+    max_bytes: int,
+    preview_chars: int | None = None,
+    offset_chars: int = 0,
+) -> tuple[str, list[TeamMessage], int]:
+    """Render a prefix of `messages` fitting within `max_bytes` UTF-8 bytes.
+
+    Always includes at least the first message (slicing its body if needed). Returns
+    `(rendered_text, included_messages, remaining_count)`.
+    """
+    if not messages:
+        return "", [], 0
+
+    budget = max(256, int(max_bytes))
+    chunks: list[str] = []
+    included: list[TeamMessage] = []
+    used = 0
+    footer_reserve = 128
+
+    for idx, msg in enumerate(messages):
+        msg_offset = offset_chars if idx == 0 else 0
+        has_more_after = idx + 1 < len(messages)
+        if idx == 0:
+            first_budget = max(256, budget - (footer_reserve if has_more_after else 0))
+            chunk = _fit_single_message(
+                msg,
+                max_bytes=first_budget,
+                preview_chars=preview_chars,
+                offset_chars=msg_offset,
+            )
+            chunks.append(chunk)
+            included.append(msg)
+            used = len(chunk.encode("utf-8"))
+            continue
+
+        chunk = format_message(msg, max_chars=preview_chars)
+        sep_bytes = 2  # "\n\n"
+        chunk_bytes = len(chunk.encode("utf-8"))
+        reserve = footer_reserve if has_more_after else 0
+        if used + sep_bytes + chunk_bytes + reserve > budget:
+            break
+        chunks.append(chunk)
+        included.append(msg)
+        used += sep_bytes + chunk_bytes
+
+    remaining = len(messages) - len(included)
+    body = "\n\n".join(chunks)
+    if remaining > 0:
+        last_seq = included[-1].seq
+        body = (
+            f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
+            f"call read_messages(after={last_seq}) to continue]"
+        )
+    return body, included, remaining
 
 
 def render_team_prompt(
@@ -84,7 +189,7 @@ def render_team_prompt(
             '`"all"` (broadcast). Keep messages concise and self-contained; put large outputs in workspace files and share paths.'
         ),
         "- `wait_messages(timeout_s)`: wait for incoming peer messages (returns immediately if messages are already waiting or if all other peers are idle/done).",
-        "- `read_messages(after, limit)`: read earlier messages on the shared team board from sequence number `after`.",
+        "- `read_messages(after, limit, offset_chars)`: read full message bodies on the shared team board from sequence number `after` (use `offset_chars` to page long messages).",
     ]
     if transcripts_dir:
         lines.append(

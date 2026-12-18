@@ -720,3 +720,79 @@ async def test_team_harness_peer_error_aborts_whole_team() -> None:
     finally:
         await interception.stop()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_mcp_bounded_previews_pagination_and_large_final_response() -> None:
+    """Notifications and wait_messages preview-bound long bodies and requeue overflow cleanly."""
+    bus = TeamBus(
+        ["peer_0", "peer_1"],
+        max_message_bytes=4096,
+        notification_preview_chars=120,
+        max_response_bytes=1024,
+    )
+    bus.record_turn_committed("peer_1", 10)
+    bus.record_turn_committed("peer_1", 11)
+    server = TeamMCPServer(bus)
+    await server.start()
+    try:
+        # 1. Long message is preview-truncated on wait_messages, then paged in full via read_messages.
+        long_body = ("A" * 500) + ("B" * 500) + ("C" * 500)
+        await bus.send_message("peer_1", "peer_0", long_body, sender_node=10)
+
+        preview_text = await server._dispatch(
+            "peer_0", "wait_messages", {"timeout_s": 1.0}
+        )
+        assert len(preview_text.encode("utf-8")) <= 1024
+        assert "truncated: showing chars 0..120 of 1500" in preview_text
+        assert "read_messages(after=0, limit=1, offset_chars=120)" in preview_text
+        assert bus.snapshot_delivered_senders("peer_0") == {10}
+        bus.ack_delivered_senders("peer_0", {10})
+
+        page1 = await server._dispatch(
+            "peer_0", "read_messages", {"after": 0, "limit": 1, "offset_chars": 0}
+        )
+        assert len(page1.encode("utf-8")) <= 1024
+        assert "AAAA" in page1 and "offset_chars=" in page1
+        # Continue from the reported offset_chars until the tail ("CCCC") is received.
+        marker = "offset_chars="
+        idx = page1.index(marker) + len(marker)
+        next_offset = int(page1[idx : page1.index(")", idx)])
+        page2 = await server._dispatch(
+            "peer_0",
+            "read_messages",
+            {"after": 0, "limit": 1, "offset_chars": next_offset},
+        )
+        assert len(page2.encode("utf-8")) <= 1024
+        assert "CCCC" in page2
+
+        # 2. A burst of unread messages exceeding max_response_bytes requeues overflow without loss.
+        for i in range(6):
+            await bus.send_message(
+                "peer_1", "peer_0", f"burst-{i}-" + ("x" * 180), sender_node=11
+            )
+        first_batch = await server._dispatch(
+            "peer_0", "wait_messages", {"timeout_s": 1.0}
+        )
+        assert len(first_batch.encode("utf-8")) <= 1024
+        assert "omitted due to response budget" in first_batch
+        assert len(bus.peers["peer_0"].unread) > 0
+
+        # Drain remaining unread bursts cleanly via wait_messages without dropping any message.
+        seen_bursts = {i for i in range(6) if f"burst-{i}-" in first_batch}
+        while bus.peers["peer_0"].unread:
+            nxt = await server._dispatch("peer_0", "wait_messages", {"timeout_s": 1.0})
+            assert len(nxt.encode("utf-8")) <= 1024
+            seen_bursts.update(i for i in range(6) if f"burst-{i}-" in nxt)
+        assert seen_bursts == set(range(6))
+
+        # 3. Harness-emitted final-response exceeding max_message_bytes truncates safely instead of raising.
+        huge_reply = "Z" * 8000
+        msg, recipients, _ = await bus.send_message(
+            "peer_1", "peer_0", huge_reply, kind="final-response", sender_node=11
+        )
+        assert recipients == ["peer_0"]
+        assert len(msg.text.encode("utf-8")) <= 4096
+        assert msg.text.endswith("[truncated]")
+    finally:
+        await server.stop()

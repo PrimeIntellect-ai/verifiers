@@ -40,7 +40,7 @@ from verifiers.v1.harnesses.team.bus import (
 )
 from verifiers.v1.harnesses.team.prompts import (
     format_message,
-    format_messages,
+    format_messages_bounded,
     render_team_prompt,
 )
 from verifiers.v1.runtimes import ProgramResult, Runtime
@@ -82,6 +82,11 @@ class TeamHarnessConfig(HarnessConfig):
     """Default timeout (seconds) for `wait_messages` when omitted by a peer."""
     max_message_bytes: int = Field(16_384, ge=256)
     """Maximum UTF-8 byte length of a single `send_message` body."""
+    notification_preview_chars: int = Field(1000, ge=100)
+    """Maximum characters shown per message body in push notices, piggybacked unreads,
+    `wait_messages`, and wake turns; peers can call `read_messages` for the full body."""
+    max_response_bytes: int = Field(12_000, ge=1024)
+    """Maximum UTF-8 byte budget for any single team MCP tool response or wake payload."""
     wake_idle_peers: bool = True
     """Park teammates idle after completing a subtask so later messages can wake them on their
     own branch (requires inner harness resume/session support; falls back cleanly if absent)."""
@@ -232,7 +237,10 @@ class TeamHarnessSession(HarnessSession):
             return False
         try:
             receipt = await sess.steer(
-                format_message(msg), message_id=f"notice:team-{msg.seq}"
+                format_message(
+                    msg, max_chars=self.team_harness.config.notification_preview_chars
+                ),
+                message_id=f"notice:team-{msg.seq}",
             )
         except NotImplementedError:
             self._can_steer[peer_id] = False
@@ -448,6 +456,8 @@ class TeamHarnessSession(HarnessSession):
         bus = TeamBus(
             peer_ids,
             max_message_bytes=cfg.max_message_bytes,
+            notification_preview_chars=cfg.notification_preview_chars,
+            max_response_bytes=cfg.max_response_bytes,
             default_wait_timeout_s=cfg.wait_timeout_s,
             push_hook=self._push_to_peer,
         )
@@ -568,7 +578,7 @@ class TeamHarnessSession(HarnessSession):
                         ):
                             bus.set_status(pid, "done")
                             return
-                        incoming = await bus.wait_for_wake(pid)
+                        incoming = await bus.wait_for_wake(pid, record_delivery=False)
                         if (
                             not incoming
                             or bus.closed
@@ -576,7 +586,14 @@ class TeamHarnessSession(HarnessSession):
                         ):
                             bus.set_status(pid, "done")
                             return
-                        wake_text = format_messages(incoming)
+                        wake_text, included, _ = format_messages_bounded(
+                            incoming,
+                            max_bytes=cfg.max_response_bytes,
+                            preview_chars=cfg.notification_preview_chars,
+                        )
+                        bus.mark_delivered(pid, included)
+                        if len(included) < len(incoming):
+                            bus.requeue_unread(pid, incoming[len(included) :])
                         if is_stateful:
                             await sess.turn([UserMessage(content=wake_text)])
                         else:

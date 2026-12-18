@@ -17,7 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import PlainTextResponse
 
-from verifiers.v1.harnesses.team.prompts import format_messages
+from verifiers.v1.harnesses.team.prompts import format_messages_bounded
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.utils.logging import get_logger
 
@@ -75,6 +75,8 @@ class TeamBus:
         peer_ids: list[str],
         *,
         max_message_bytes: int = 16_384,
+        notification_preview_chars: int = 1000,
+        max_response_bytes: int = 12_000,
         default_wait_timeout_s: float = 60.0,
         push_hook: PushHook | None = None,
     ) -> None:
@@ -83,6 +85,8 @@ class TeamBus:
         self.peer_ids = list(peer_ids)
         self.lead_id = peer_ids[0]
         self.max_message_bytes = max_message_bytes
+        self.notification_preview_chars = notification_preview_chars
+        self.max_response_bytes = max_response_bytes
         self.default_wait_timeout_s = default_wait_timeout_s
         self._push_hook = push_hook
         self.peers: dict[str, PeerState] = {pid: PeerState(pid) for pid in peer_ids}
@@ -150,16 +154,37 @@ class TeamBus:
         if senders:
             self._require_peer(peer_id).delivered_senders.difference_update(senders)
 
-    def drain_unread(self, peer_id: str) -> list[TeamMessage]:
-        """Drain unread messages for `peer_id` and record their sender nodes as delivered."""
+    def requeue_unread(self, peer_id: str, messages: list[TeamMessage]) -> None:
+        """Push budget-deferred messages back to the front of `peer_id`'s unread inbox."""
+        if not messages:
+            return
+        state = self._require_peer(peer_id)
+        state.unread = [*messages, *state.unread]
+        state.wake_event.set()
+
+    def mark_delivered(self, peer_id: str, messages: list[TeamMessage]) -> None:
+        """Mark `messages` as read/delivered and record sender nodes for `agent_message` edges."""
+        if not messages:
+            return
+        state = self._require_peer(peer_id)
+        seen_seqs = {m.seq for m in messages}
+        if state.unread:
+            state.unread = [m for m in state.unread if m.seq not in seen_seqs]
+        for msg in messages:
+            if msg.sender != peer_id and msg.sender_node is not None:
+                state.delivered_senders.add(msg.sender_node)
+
+    def drain_unread(
+        self, peer_id: str, *, record_delivery: bool = True
+    ) -> list[TeamMessage]:
+        """Drain unread messages for `peer_id`, optionally recording delivery now."""
         state = self._require_peer(peer_id)
         if not state.unread:
             return []
         batch = list(state.unread)
         state.unread.clear()
-        for msg in batch:
-            if msg.sender_node is not None:
-                state.delivered_senders.add(msg.sender_node)
+        if record_delivery:
+            self.mark_delivered(peer_id, batch)
         return batch
 
     async def send_message(
@@ -170,6 +195,7 @@ class TeamBus:
         *,
         kind: MessageKind = "message",
         sender_node: int | None = None,
+        record_delivery: bool = True,
     ) -> tuple[TeamMessage, list[str], list[TeamMessage]]:
         """Route a message to one peer or `"all"`.
 
@@ -180,10 +206,15 @@ class TeamBus:
             raise ValueError("message text must be a non-empty string")
         encoded = text.encode("utf-8")
         if len(encoded) > self.max_message_bytes:
-            raise ValueError(
-                f"message exceeds {self.max_message_bytes} bytes ({len(encoded)} bytes); "
-                "write large outputs to a workspace file and send the path"
-            )
+            if kind == "message":
+                raise ValueError(
+                    f"message exceeds {self.max_message_bytes} bytes ({len(encoded)} bytes); "
+                    "write large outputs to a workspace file and send the path"
+                )
+            # Harness-generated final-response / notice messages must never abort a rollout.
+            suffix = "\n[truncated]"
+            budget = max(64, self.max_message_bytes - len(suffix.encode("utf-8")))
+            text = encoded[:budget].decode("utf-8", errors="ignore") + suffix
         if to == "all":
             recipients = [pid for pid in self.peer_ids if pid != sender]
             if kind == "message":
@@ -227,11 +258,19 @@ class TeamBus:
 
         # Piggyback unread messages for the sender on normal send_message calls so
         # active peers receive teammate updates without burning extra polling turns.
-        piggyback = self.drain_unread(sender) if kind == "message" else []
+        piggyback = (
+            self.drain_unread(sender, record_delivery=record_delivery)
+            if kind == "message"
+            else []
+        )
         return msg, recipients, piggyback
 
     async def wait_messages(
-        self, peer_id: str, timeout_s: float | None = None
+        self,
+        peer_id: str,
+        timeout_s: float | None = None,
+        *,
+        record_delivery: bool = True,
     ) -> tuple[list[TeamMessage], str]:
         """Wait for unread messages for `peer_id`.
 
@@ -239,7 +278,7 @@ class TeamBus:
         `"received"`, `"quiescent"`, `"closed"`, `"timeout"`.
         """
         state = self._require_peer(peer_id)
-        immediate = self.drain_unread(peer_id)
+        immediate = self.drain_unread(peer_id, record_delivery=record_delivery)
         if immediate:
             return immediate, "received"
         if self.closed:
@@ -262,22 +301,27 @@ class TeamBus:
             try:
                 await asyncio.wait_for(state.wake_event.wait(), timeout=wait_s)
             except TimeoutError:
-                return self.drain_unread(peer_id), "timeout"
+                return (
+                    self.drain_unread(peer_id, record_delivery=record_delivery),
+                    "timeout",
+                )
         finally:
             if state.status == "waiting":
                 state.status = prev_status
 
-        batch = self.drain_unread(peer_id)
+        batch = self.drain_unread(peer_id, record_delivery=record_delivery)
         if batch:
             return batch, "received"
         if self.closed:
             return [], "closed"
         return [], "quiescent"
 
-    async def wait_for_wake(self, peer_id: str) -> list[TeamMessage]:
+    async def wait_for_wake(
+        self, peer_id: str, *, record_delivery: bool = True
+    ) -> list[TeamMessage]:
         """Park an idle teammate until a message arrives for it or the team closes."""
         state = self._require_peer(peer_id)
-        batch = self.drain_unread(peer_id)
+        batch = self.drain_unread(peer_id, record_delivery=record_delivery)
         if batch:
             state.wake_ups += 1
             return batch
@@ -289,7 +333,7 @@ class TeamBus:
         while not self.closed:
             await state.wake_event.wait()
             state.wake_event.clear()
-            batch = self.drain_unread(peer_id)
+            batch = self.drain_unread(peer_id, record_delivery=record_delivery)
             if batch:
                 state.status = "running"
                 state.wake_ups += 1
@@ -297,10 +341,15 @@ class TeamBus:
         return []
 
     def read_messages(
-        self, peer_id: str, *, after: int = 0, limit: int = 50
+        self,
+        peer_id: str,
+        *,
+        after: int = 0,
+        limit: int = 50,
+        record_delivery: bool = True,
     ) -> list[TeamMessage]:
         """Return messages visible to `peer_id` with `seq > after`."""
-        state = self._require_peer(peer_id)
+        self._require_peer(peer_id)
         cap = max(1, min(int(limit), 200))
         visible = [
             m
@@ -308,19 +357,8 @@ class TeamBus:
             if m.seq > after
             and (m.to == "all" or m.to == peer_id or m.sender == peer_id)
         ][:cap]
-        # Any unread messages covered by this read count as delivered now.
-        seen_seqs = {m.seq for m in visible}
-        remaining: list[TeamMessage] = []
-        for m in state.unread:
-            if m.seq in seen_seqs:
-                if m.sender_node is not None:
-                    state.delivered_senders.add(m.sender_node)
-            else:
-                remaining.append(m)
-        state.unread = remaining
-        for m in visible:
-            if m.sender != peer_id and m.sender_node is not None:
-                state.delivered_senders.add(m.sender_node)
+        if record_delivery:
+            self.mark_delivered(peer_id, visible)
         return visible
 
     def summary(self) -> dict[str, Any]:
@@ -401,16 +439,20 @@ class TeamMCPServer:
         @mcp.tool(
             name="read_messages",
             description=(
-                "Read earlier messages visible to you on the shared team board starting after "
-                "sequence number `after`."
+                "Read full messages visible to you on the shared team board starting after "
+                "sequence number `after`. Use `offset_chars` to continue reading a long message."
             ),
         )
-        async def read_messages(after: int = 0, limit: int = 50) -> str:
+        async def read_messages(
+            after: int = 0, limit: int = 50, offset_chars: int = 0
+        ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
                 raise ValueError("missing peer identity")
             return await self._dispatch(
-                peer_id, "read_messages", {"after": after, "limit": limit}
+                peer_id,
+                "read_messages",
+                {"after": after, "limit": limit, "offset_chars": offset_chars},
             )
 
         @mcp.custom_route(HEALTH_PATH, methods=["GET"])
@@ -489,7 +531,9 @@ class TeamMCPServer:
         if name == "send_message":
             to = str(args.get("to", ""))
             text = str(args.get("text", ""))
-            msg, recipients, piggyback = await self.bus.send_message(peer_id, to, text)
+            msg, recipients, piggyback = await self.bus.send_message(
+                peer_id, to, text, record_delivery=False
+            )
             receipt = json.dumps(
                 {
                     "ok": True,
@@ -499,17 +543,36 @@ class TeamMCPServer:
                 }
             )
             if piggyback:
-                return f"{receipt}\n\n{format_messages(piggyback)}"
+                remaining_budget = max(
+                    512, self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2
+                )
+                rendered, included, _ = format_messages_bounded(
+                    piggyback,
+                    max_bytes=remaining_budget,
+                    preview_chars=self.bus.notification_preview_chars,
+                )
+                self.bus.mark_delivered(peer_id, included)
+                if len(included) < len(piggyback):
+                    self.bus.requeue_unread(peer_id, piggyback[len(included) :])
+                return f"{receipt}\n\n{rendered}"
             return receipt
 
         if name == "wait_messages":
             timeout_raw = args.get("timeout_s")
             timeout_s = None if timeout_raw is None else float(timeout_raw)
             messages, status = await self.bus.wait_messages(
-                peer_id, timeout_s=timeout_s
+                peer_id, timeout_s=timeout_s, record_delivery=False
             )
             if messages:
-                return format_messages(messages)
+                rendered, included, _ = format_messages_bounded(
+                    messages,
+                    max_bytes=self.bus.max_response_bytes,
+                    preview_chars=self.bus.notification_preview_chars,
+                )
+                self.bus.mark_delivered(peer_id, included)
+                if len(included) < len(messages):
+                    self.bus.requeue_unread(peer_id, messages[len(included) :])
+                return rendered
             if status == "quiescent":
                 return "No new messages. All other peers are currently idle, waiting, or finished."
             if status == "closed":
@@ -519,10 +582,19 @@ class TeamMCPServer:
         if name == "read_messages":
             after = int(args.get("after", 0))
             limit = int(args.get("limit", 50))
-            messages = self.bus.read_messages(peer_id, after=after, limit=limit)
+            offset_chars = max(0, int(args.get("offset_chars", 0)))
+            messages = self.bus.read_messages(
+                peer_id, after=after, limit=limit, record_delivery=False
+            )
             if not messages:
                 return f"No messages after seq {after}."
-            return format_messages(messages)
+            rendered, included, _ = format_messages_bounded(
+                messages,
+                max_bytes=self.bus.max_response_bytes,
+                offset_chars=offset_chars,
+            )
+            self.bus.mark_delivered(peer_id, included)
+            return rendered
 
         raise ValueError(f"unknown team tool {name!r}")
 
