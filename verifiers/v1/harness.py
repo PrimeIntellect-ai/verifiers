@@ -4,7 +4,7 @@ import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
@@ -20,7 +20,13 @@ from verifiers.v1.errors import (
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
 from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Message, Messages
+from verifiers.v1.types import (
+    AssistantMessage,
+    Message,
+    Messages,
+    UserMessage,
+    content_text,
+)
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
@@ -42,6 +48,31 @@ config, so it fires once per process, not once per rollout."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
+
+CompactionBoundary = Literal["pre_compaction", "post_compaction"]
+
+
+def match_compaction_boundary(
+    messages: Messages, *, pre_prefix: str, post_prefix: str
+) -> CompactionBoundary | None:
+    """Classify an incoming model prompt as a pre- or post-compaction boundary."""
+    if not messages:
+        return None
+    has_assistant = any(isinstance(m, AssistantMessage) for m in messages)
+    last = messages[-1]
+    if (
+        has_assistant
+        and isinstance(last, UserMessage)
+        and content_text(last.content).lstrip().startswith(pre_prefix)
+    ):
+        return "pre_compaction"
+    if not has_assistant and any(
+        isinstance(m, UserMessage)
+        and content_text(m.content).lstrip().startswith(post_prefix)
+        for m in messages
+    ):
+        return "post_compaction"
+    return None
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -93,6 +124,11 @@ class Harness(ABC, Generic[ConfigT]):
         content changes, so a replayed turn matches the turn it came from in the trace
         graph instead of forking it."""
         return message
+
+    def compaction_boundary(self, messages: Messages) -> CompactionBoundary | None:
+        """Classify an incoming model request prompt as a ``pre_compaction`` or
+        ``post_compaction`` fork boundary, or ``None`` for ordinary turns."""
+        return None
 
     def resolve_prompt(
         self, task: TaskData
