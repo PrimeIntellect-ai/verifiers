@@ -372,8 +372,7 @@ class VirtualClock:
         self.observed_calls += 1
         self.model_seconds += model_latency
         self.tool_seconds += effective_tool_delta
-        if turn_end > self.elapsed_seconds:
-            self.elapsed_seconds = turn_end
+        self.elapsed_seconds = max(self.elapsed_seconds, turn_end)
 
         snap = self.snapshot()
         trace.info[MODELED_TIME_INFO_KEY] = snap
@@ -399,7 +398,7 @@ class VirtualClock:
                 result = listener(epoch, snap)
                 if inspect.isawaitable(result):
                     await result
-            except Exception:  # noqa: BLE001 - clock sync must not break a rollout
+            except Exception:
                 logger.warning("VirtualClock listener failed", exc_info=True)
 
     def schedule_listeners(self) -> None:
@@ -414,10 +413,9 @@ class VirtualClock:
             for listener in list(self._listeners):
                 try:
                     result = listener(epoch, snap)
-                    if inspect.isawaitable(result):
-                        if inspect.iscoroutine(result):
-                            result.close()
-                except Exception:  # noqa: BLE001
+                    if inspect.isawaitable(result) and inspect.iscoroutine(result):
+                        result.close()
+                except Exception:
                     logger.warning("VirtualClock listener failed", exc_info=True)
             return
         loop.create_task(self.notify_listeners())
