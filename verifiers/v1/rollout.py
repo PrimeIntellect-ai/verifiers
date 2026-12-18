@@ -328,6 +328,8 @@ class Rollout:
         it takes them."""
         self.save_skipped: str | None = None
         """Why the last `save` returned nothing."""
+        self.end_of_rollout_checkpoint: Checkpoint | None = None
+        """The pinned between-segment checkpoint taken by `save_end_of_rollout`, if any."""
         self._state_unsaved: str | None = None
         """Why the newest snapshot could not record the task state, if it could not."""
         self._tools_busy = False
@@ -1139,14 +1141,14 @@ class Rollout:
             return False
         return await self.step(messages)
 
-    async def save_end_of_rollout(self) -> dict[str, Any] | None:
+    async def save_end_of_rollout(self) -> Checkpoint | None:
         """Capture a pinned between-segment checkpoint once the agent completes
-        cleanly, returning its saved trace (`restorable`) for rollout prefix replay.
+        cleanly, recording `fork_tag = "end_of_rollout"` in its `Checkpoint.session`.
 
         Stateful rollouts with memory snapshots snapshot the idle box (and tool VMs
-        plus any persistent harness session state); stateless chat rollouts
-        (`not EXECUTES_CODE` and `not NEEDS_CONTAINER`) emit a lightweight trace-only
-        checkpoint with no VM snapshot.
+        plus any persistent harness session state); purely stateless chat rollouts
+        (no code execution, containers, services, shared tools, or tool servers)
+        emit a lightweight trace-only checkpoint with no VM snapshot.
         """
         if (
             self._closed
@@ -1160,10 +1162,22 @@ class Rollout:
                 checkpoint = await self._take_snapshot(
                     pinned=True, allow_idle=True, wait_capture=True
                 )
-            if checkpoint is None or checkpoint not in self.trace.checkpoints:
+            if (
+                checkpoint is None
+                or checkpoint not in self.trace.checkpoints
+                or checkpoint.session is None
+            ):
                 return None
-            return restorable(self.trace, checkpoint)
-        if self.harness.EXECUTES_CODE or self.harness.NEEDS_CONTAINER:
+            checkpoint.session["fork_tag"] = "end_of_rollout"
+            self.end_of_rollout_checkpoint = checkpoint
+            return checkpoint
+        if (
+            self.harness.EXECUTES_CODE
+            or self.harness.NEEDS_CONTAINER
+            or self._shared_tools
+            or (self.deployment is not None and self.deployment.spec is not None)
+            or bool(self._urls)
+        ):
             return None
         while not self._session.settled.is_set():
             await self._session.settled.wait()
@@ -1178,6 +1192,7 @@ class Rollout:
                 e,
             )
             return None
+        data["fork_tag"] = "end_of_rollout"
         now = time.time()
         checkpoint = Checkpoint(
             id=f"idle-{uuid.uuid4().hex}",
@@ -1190,7 +1205,8 @@ class Rollout:
             pinned=True,
         )
         self.trace.checkpoints.append(checkpoint)
-        return restorable(self.trace, checkpoint)
+        self.end_of_rollout_checkpoint = checkpoint
+        return checkpoint
 
     def _live(self, key: str) -> Any:
         """What continues the restored box (`Checkpoint.session`'s `live`)."""
