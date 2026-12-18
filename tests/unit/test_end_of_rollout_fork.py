@@ -803,7 +803,9 @@ async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
     assert pre_ckpt.session is not None
     assert pre_ckpt.session["fork_tag"] == "pre_compaction"
     assert pre_ckpt.session["live"]["program"] == {"pid": 123}
-    assert "retry:/v1/chat/completions:pre1" in pre_ckpt.session["fork_captured_keys"]
+    assert (
+        "0::retry:/v1/chat/completions:pre1" in pre_ckpt.session["fork_captured_keys"]
+    )
     assert "" in pre_ckpt.session["compaction_cycles"]
 
     # 2. Retry attempt 2 of the same compaction cycle (even with trimmed messages /
@@ -855,7 +857,9 @@ async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
     assert post_ckpt.session is not None
     assert post_ckpt.session["fork_tag"] == "post_compaction"
     assert "" not in post_ckpt.session["compaction_cycles"]
-    assert "retry:/v1/chat/completions:post1" in post_ckpt.session["fork_captured_keys"]
+    assert (
+        "0::retry:/v1/chat/completions:post1" in post_ckpt.session["fork_captured_keys"]
+    )
 
     # 5. Restored child from post_ckpt skips re-snapshotting the replayed post_compaction
     #    request, then captures a fresh pre_compaction on a second compaction later!
@@ -1101,6 +1105,14 @@ async def test_compaction_cycles_are_scoped_per_agent_session_and_cleaned_on_can
     # Root compaction retry attempt 2 is still deduped.
     await run._on_before_turn(pre_msgs, ("retry:root-pre-retry",), "root-session")
     assert backend.snapshots_taken == 1
+
+    # Another agent session sending an identical compaction request (same body-digest
+    # retry key) still captures its own checkpoint, while its own retry is deduped.
+    await run._on_before_turn(pre_msgs, ("retry:root-pre-1",), "child-session")
+    assert backend.snapshots_taken == 2
+    assert "child-session" in run._session.compaction_cycles
+    await run._on_before_turn(pre_msgs, ("retry:root-pre-1",), "child-session")
+    assert backend.snapshots_taken == 2
 
     # Cancellation during Agent._run_once unpins mid-rollout compaction fork checkpoints
     # before run.abort() discards unpinned snapshots.
