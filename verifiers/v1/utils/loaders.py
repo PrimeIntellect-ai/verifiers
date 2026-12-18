@@ -55,11 +55,14 @@ def narrow_plugin_field(
     default_id: str | None = None,
 ) -> None:
     raw = data.get(field)
+    config_id: str | None = None
     if isinstance(raw, BaseConfig):
+        if isinstance(getattr(raw, "id", None), str):
+            config_id = raw.id
         # Unset fields take the concrete type's defaults, which may narrow the base's.
         raw = raw.model_dump(exclude_unset=True)
     raw = dict(raw or {})
-    ident = raw.get("id") or default_id
+    ident = raw.get("id") or config_id or default_id
     if not ident:
         return
     if not isinstance(ident, str):

@@ -671,14 +671,20 @@ class InterceptionServer(Interception):
         app.router.add_get(HEALTH_PATH, self.handle_health)
         for dialect in DIALECTS:
             for route in dialect.routes:
-                app.router.add_post(route, self._handler_for(dialect))
+                handler = self._handler_for(dialect)
+                app.router.add_post(route, handler)
+                app.router.add_post(f"/team/{{peer}}{route}", handler)
             for aux in dialect.aux_routes:
-                app.router.add_post(aux, self._aux_handler_for(dialect, aux))
+                aux_handler = self._aux_handler_for(dialect, aux)
+                app.router.add_post(aux, aux_handler)
+                app.router.add_post(f"/team/{{peer}}{aux}", aux_handler)
         app.router.add_get("/v1/models", self.handle_models)
+        app.router.add_get("/team/{peer}/v1/models", self.handle_models)
         # Tool servers use a state-only capability; the model bearer cannot reach these.
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/team/{peer}/tool", self.handle_tool)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
@@ -907,12 +913,14 @@ class InterceptionServer(Interception):
         # alias after parsing so the wire body does not survive model inference.
         request._read_bytes = None
         del raw
+        peer = request.match_info.get("peer")
         try:
             acp, upstream_headers = extract_acp_info(request.headers)
         except ValueError as error:
             return _error_response(dialect, str(error), status=400)
         upstream_session_id = routing_session_id(
-            session.trace.id, acp.agent_session_id if acp is not None else None
+            session.trace.id,
+            acp.agent_session_id if acp is not None else peer,
         )
         logger.debug(
             "Received %s request stream=%s retry=%s",
@@ -969,14 +977,23 @@ class InterceptionServer(Interception):
                 if isinstance(dialect, ChatDialect) and isinstance(
                     body.get("messages"), list
                 ):
-                    model_request = dialect.parse_request(body, session.last_request)
-                    session.last_request = (
+                    cached_last = (
+                        session.last_request_by_peer.get(peer, ((), []))
+                        if peer is not None
+                        else session.last_request
+                    )
+                    model_request = dialect.parse_request(body, cached_last)
+                    parsed_cache = (
                         [
                             dict(raw) if isinstance(raw, dict) else raw
                             for raw in body["messages"]
                         ],
                         list(model_request.messages),
                     )
+                    if peer is not None:
+                        session.last_request_by_peer[peer] = parsed_cache
+                    else:
+                        session.last_request = parsed_cache
                 else:
                     model_request = dialect.parse_request(body)
             except ValueError as error:
@@ -1184,6 +1201,12 @@ class InterceptionServer(Interception):
             on_input, session.on_turn_input = session.on_turn_input, None
             on_input()
 
+        peer_token = (
+            session.on_peer_request(peer)
+            if session.on_peer_request is not None
+            else None
+        )
+
         async def sample() -> web.Response:
             session.error = None
             call_response: Response | None = None
@@ -1237,6 +1260,8 @@ class InterceptionServer(Interception):
                     with session.committing():
                         node = turn.commit(call_response)
                         idempotent.node = node
+                        if session.on_peer_commit is not None:
+                            session.on_peer_commit(peer, node, peer_token)
                         session.commit_rewrites(
                             turn,
                             session.trace.nodes[node].parent,
