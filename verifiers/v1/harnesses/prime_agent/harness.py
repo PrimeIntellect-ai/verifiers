@@ -2,7 +2,9 @@
 
 import hashlib
 import json
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import Field
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
@@ -84,11 +86,32 @@ class PrimeAgentHarnessConfig(HarnessConfig):
 
     autonomous: bool = False
     """Enable Prime Agent's autonomous continuation loop."""
+    rlm_max_depth: int | None = Field(None, ge=0)
+    """Maximum subagent recursion depth written to `settings.json` (`rlmMaxDepth`; 0 disables subagents)."""
+    subagent_effort: Literal["off", "low", "medium", "high"] | None = None
+    """Subagent delegation effort passed via `--subagent-effort`."""
+    compaction: dict[str, Any] | None = None
+    """Compaction settings written to `settings.json` (`compaction`, e.g. `{"enabled": True, "reserveTokens": 16384}`)."""
+    settings: dict[str, Any] = Field(default_factory=dict)
+    """Extra `settings.json` entries merged beneath `rlm_max_depth` and `compaction`."""
     api: str | None = None
     """The API Prime Agent speaks to the model's provider, e.g. `openai-completions` for an
     OpenAI-compatible endpoint that serves only chat completions. Unset, Prime Agent picks the
     provider's native API (Responses for `openai`)."""
     dialect: Literal["auto"] = "auto"
+
+    def resolved_settings(self) -> dict[str, Any]:
+        merged = dict(self.settings)
+        if self.rlm_max_depth is not None:
+            merged["rlmMaxDepth"] = self.rlm_max_depth
+        if self.compaction is not None:
+            existing = merged.get("compaction")
+            merged["compaction"] = (
+                {**existing, **self.compaction}
+                if isinstance(existing, dict)
+                else dict(self.compaction)
+            )
+        return merged
 
 
 class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
@@ -251,6 +274,12 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
             )
 
+        if agent_settings := self.config.resolved_settings():
+            await runtime.write(
+                f"{agent_dir}/settings.json",
+                json.dumps(agent_settings).encode(),
+            )
+
         system_prompt, prompt = self.resolve_prompt(data)
         args = [
             self._bin(),
@@ -267,6 +296,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         ]
         if self.config.autonomous:
             args.append("--autonomous")
+        if self.config.subagent_effort is not None:
+            args += ["--subagent-effort", self.config.subagent_effort]
         for skill in self.config.skills:
             args += ["--skill", skill_destination(skill, skills_dir)]
         if system_prompt:
