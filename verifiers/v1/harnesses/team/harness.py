@@ -20,11 +20,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import random
 import shlex
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from pydantic import Field, FiniteFloat, SerializeAsAny, model_validator
@@ -47,7 +45,7 @@ from verifiers.v1.harnesses.team.prompts import (
 )
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.semantic import ParentLink
-from verifiers.v1.task import TaskData, task_key
+from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import (
     AssistantMessage,
@@ -69,19 +67,8 @@ class TeamHarnessConfig(HarnessConfig):
 
     id: str = "team"
     size: int = Field(2, ge=1)
-    """Number of peers (`peer_0` = lead, `peer_1..peer_{N-1}` = teammates) when `sizes`
-    is unset. `size=1` runs the inner harness directly as a Solo baseline without team
-    MCP/prompt overhead."""
-    sizes: list[int] | None = None
-    """Optional candidate team sizes to sample from for mixed-size RL/eval (e.g. `[1, 2, 4]`).
-    When set, overrides `size` per rollout according to `size_scope` and `size_weights`."""
-    size_weights: list[float] | None = None
-    """Optional positive sampling weights matching `sizes` (uniform if omitted)."""
-    size_seed: int | None = None
-    """Optional seed for deterministic team-size sampling."""
-    size_scope: Literal["task", "rollout"] = "task"
-    """Sampling granularity when `sizes` is set. `"task"` hashes `(size_seed, task_key)` so
-    every rollout in a GRPO group gets the same team size; `"rollout"` samples per rollout."""
+    """Number of peers (`peer_0` = lead, `peer_1..peer_{N-1}` = teammates). `size=1` runs
+    the inner harness directly as a solo baseline without team MCP or prompt overhead."""
     harness: SerializeAsAny[HarnessConfig] = Field(default_factory=BashHarnessConfig)
     """Inner harness config executed by every peer in the team."""
     isolated_home: bool = True
@@ -125,39 +112,7 @@ class TeamHarnessConfig(HarnessConfig):
             raise ValueError(
                 "TeamHarnessConfig.harness cannot nest another 'team' harness"
             )
-        if self.sizes is not None:
-            if not self.sizes:
-                raise ValueError("TeamHarnessConfig.sizes must be non-empty when set")
-            if any(s < 1 for s in self.sizes):
-                raise ValueError("TeamHarnessConfig.sizes entries must all be >= 1")
-        if self.size_weights is not None:
-            if self.sizes is None:
-                raise ValueError(
-                    "TeamHarnessConfig.size_weights requires sizes to be set"
-                )
-            if len(self.size_weights) != len(self.sizes):
-                raise ValueError(
-                    "TeamHarnessConfig.size_weights must match length of sizes"
-                )
-            if any(w <= 0 for w in self.size_weights):
-                raise ValueError(
-                    "TeamHarnessConfig.size_weights entries must all be > 0"
-                )
         return self
-
-    def resolve_size(self, *, task_data: TaskData, trace_id: str) -> int:
-        """Select the team size for one rollout (deterministic under `size_scope`)."""
-        if not self.sizes:
-            return self.size
-        key = (
-            task_key(task_data.model_dump(mode="json"))
-            if self.size_scope == "task"
-            else trace_id
-        )
-        seed_material = f"{self.size_seed}:{key}".encode()
-        digest = hashlib.blake2b(seed_material, digest_size=8).digest()
-        rng = random.Random(int.from_bytes(digest, "big"))
-        return rng.choices(self.sizes, weights=self.size_weights, k=1)[0]
 
 
 def _peer_endpoint(endpoint: str, peer_id: str) -> str:
@@ -263,7 +218,6 @@ class TeamHarnessSession(HarnessSession):
         self._peer_data: dict[str, TaskData] = {}
         self._peer_team_mcp_urls: dict[str, str] = {}
         self._solo_session: HarnessSession | None = None
-        self._resolved_size: int | None = None
         self._turn_count: int = 0
         self._prev_hooks: tuple[Any, Any] | None = None
         self._can_steer: dict[str, bool] = {}
@@ -577,16 +531,12 @@ class TeamHarnessSession(HarnessSession):
         if self._closed:
             raise RuntimeError("TeamHarnessSession is already closed")
         cfg = self.team_harness.config
-        if self._resolved_size is None:
-            self._resolved_size = cfg.resolve_size(
-                task_data=self.data, trace_id=self.trace.id
-            )
-        if self._resolved_size == 1:
+        if cfg.size == 1:
             await self._run_solo(messages)
             self._turn_count += 1
             return
 
-        bus = await self._ensure_team_started(self._resolved_size)
+        bus = await self._ensure_team_started(cfg.size)
         is_followup = self._turn_count > 0
         bus.resume_turn()
 

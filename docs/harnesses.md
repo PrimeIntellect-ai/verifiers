@@ -26,7 +26,7 @@ max_turns = 120                     # shared team-wide turn budget
 
 [env.agent.harness]
 id = "team"
-size = 4                            # or sizes = [1, 2, 4] for mixed-size RL/eval
+size = 4                            # number of peers (1 = solo fast path)
 harness = { id = "bash" }           # any MCP-capable v1 harness
 ```
 
@@ -39,7 +39,7 @@ vf-eval my-env \
   --env.agent.harness.harness.id bash
 ```
 
-When the resolved size is `1` (either `size = 1` or when `1` is sampled from `sizes`), `team` delegates directly to the inner harness with zero team MCP or prompt overhead while still recording `team_size = 1.0`.
+When `size = 1`, `team` delegates directly to the inner harness with zero team MCP or prompt overhead while still recording `team_size = 1.0`.
 
 ### How a team rollout works
 
@@ -57,7 +57,6 @@ When the resolved size is `1` (either `size = 1` or when `1` is sampled from `si
 2. **Shared workspace, isolated `$HOME`**: Every peer sees the same workspace files, while getting its own `$HOME`, `$XDG_*`, and `$TMPDIR` under a rollout temp directory (`isolated_home = true`). When `peer_transcripts = true`, each peer's committed turns are mirrored to read-only `<temp>/team_transcripts/<peer_id>.jsonl` files outside the workspace so peers can inspect teammates' tool outputs without polluting `git diff`.
 3. **Idle parking & wake-on-DM**: When a teammate finishes an assignment, its reply is automatically delivered to `peer_0` and the teammate parks idle at zero inference cost (`wake_idle_peers = true`). Any later DM or broadcast wakes that teammate on its own trace branch with its prior conversation intact.
 4. **Shared limits & clean failure**: `RolloutLimits` (`max_turns`, `max_total_tokens`, etc.) apply across the whole team trace. Any peer infra/provider error aborts the entire team attempt cleanly.
-5. **Mixed team-size sampling**: Set `sizes = [1, 2, 4]` (with optional `size_weights` and `size_seed`) to train or evaluate across team sizes. The default `size_scope = "task"` hashes `(size_seed, task_key)` so every rollout in a GRPO group gets the same team size; `size_scope = "rollout"` samples independently per rollout.
 
 ### Tools available to every peer
 

@@ -884,45 +884,6 @@ async def test_team_blackboard_silent_notes_search_and_idempotency() -> None:
         await server.stop()
 
 
-def test_team_mixed_size_sampling_config_and_group_consistency() -> None:
-    """`sizes` samples consistently per task (GRPO group) or per rollout, with validation."""
-    cfg = TeamHarnessConfig(
-        sizes=[1, 2, 4],
-        size_weights=[0.25, 0.25, 0.5],
-        size_seed=7,
-        size_scope="task",
-    )
-    same_task = TaskData(prompt="Wide research question")
-    group_sizes = {
-        cfg.resolve_size(task_data=same_task, trace_id=f"trace-{i}") for i in range(8)
-    }
-    assert len(group_sizes) == 1  # every rollout in the GRPO group gets the same size
-
-    across_tasks = {
-        cfg.resolve_size(task_data=TaskData(prompt=f"Task {i}"), trace_id="t0")
-        for i in range(40)
-    }
-    assert across_tasks == {1, 2, 4}
-
-    per_rollout = TeamHarnessConfig(sizes=[1, 2, 4], size_seed=7, size_scope="rollout")
-    rollout_sizes = {
-        per_rollout.resolve_size(task_data=same_task, trace_id=f"trace-{i}")
-        for i in range(40)
-    }
-    assert rollout_sizes == {1, 2, 4}
-
-    with pytest.raises(ValueError, match="non-empty"):
-        TeamHarnessConfig(sizes=[])
-    with pytest.raises(ValueError, match=">= 1"):
-        TeamHarnessConfig(sizes=[0, 2])
-    with pytest.raises(ValueError, match="requires sizes"):
-        TeamHarnessConfig(size_weights=[1.0])
-    with pytest.raises(ValueError, match="match length"):
-        TeamHarnessConfig(sizes=[1, 2], size_weights=[1.0])
-    with pytest.raises(ValueError, match="> 0"):
-        TeamHarnessConfig(sizes=[1, 2], size_weights=[1.0, 0.0])
-
-
 @pytest.mark.asyncio
 async def test_team_shared_max_turns_stops_whole_team_cleanly() -> None:
     """Shared `RolloutLimits(max_turns=...)` caps total team turns and marks the trace truncated."""
