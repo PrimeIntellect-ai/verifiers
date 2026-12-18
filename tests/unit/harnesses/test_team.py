@@ -150,11 +150,19 @@ async def test_team_mcp_server_streamable_http() -> None:
             mcp_client({"url": server.peer_url("peer_1")}) as c1,
         ):
             tools0 = await c0.list_tools()
-            assert {t.name for t in tools0.tools} == {
+            by_name = {t.name: t for t in tools0.tools}
+            assert set(by_name) == {
                 "send_message",
                 "wait_messages",
                 "read_messages",
             }
+            for tool in by_name.values():
+                props = tool.input_schema["properties"]
+                assert props
+                for param, schema in props.items():
+                    assert schema.get("description"), (
+                        f"{tool.name}.{param} missing description"
+                    )
             res0 = await c0.call_tool(
                 "send_message", {"to": "peer_1", "text": "hello from lead"}
             )
@@ -983,7 +991,8 @@ async def test_team_shared_max_turns_stops_whole_team_cleanly() -> None:
         assert not trace.has_error
         assert trace.stop_condition == "max_turns"
         assert trace.is_truncated is True
-        assert trace.num_turns == 3
+        # Two concurrent peers can have one extra turn already in flight as the 3rd commits.
+        assert 3 <= trace.num_turns <= 4
     finally:
         await interception.stop()
         await runner.cleanup()

@@ -10,11 +10,12 @@ import json
 import socket
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
 from starlette.responses import PlainTextResponse
 
 from verifiers.v1.harnesses.team.prompts import format_messages_bounded
@@ -473,7 +474,27 @@ class TeamMCPServer:
                 "Returns a delivery receipt plus any unread messages waiting for you."
             ),
         )
-        async def send_message(to: str, text: str) -> str:
+        async def send_message(
+            to: Annotated[
+                str,
+                Field(
+                    description=(
+                        "Recipient: one peer id (e.g. 'peer_0', 'peer_1'), "
+                        "'all' (broadcast to every other peer), or 'board' (silent shared "
+                        "blackboard note that does not interrupt or wake peers)."
+                    )
+                ),
+            ],
+            text: Annotated[
+                str,
+                Field(
+                    description=(
+                        "Message body (concise and self-contained; put large outputs in "
+                        "workspace files and share their paths)."
+                    )
+                ),
+            ],
+        ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
                 raise ValueError("missing peer identity")
@@ -494,7 +515,16 @@ class TeamMCPServer:
                 "are already waiting or if all other peers are idle/done."
             ),
         )
-        async def wait_messages(timeout_s: float = default_timeout) -> str:
+        async def wait_messages(
+            timeout_s: Annotated[
+                float,
+                Field(
+                    description=(
+                        "Maximum seconds to wait before returning (0 for a non-blocking inbox check)."
+                    )
+                ),
+            ] = default_timeout,
+        ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
                 raise ValueError("missing peer identity")
@@ -512,12 +542,38 @@ class TeamMCPServer:
             ),
         )
         async def read_messages(
-            after: int = 0,
-            limit: int = 50,
-            offset_chars: int = 0,
-            query: str | None = None,
-            sender: str | None = None,
-            kind: str | None = None,
+            after: Annotated[
+                int,
+                Field(
+                    description="Return only entries with sequence number strictly greater than `after` (0 reads from the start)."
+                ),
+            ] = 0,
+            limit: Annotated[
+                int,
+                Field(description="Maximum number of messages to return (1..200)."),
+            ] = 50,
+            offset_chars: Annotated[
+                int,
+                Field(
+                    description="Character offset into the first returned message's body to continue reading a truncated entry."
+                ),
+            ] = 0,
+            query: Annotated[
+                str | None,
+                Field(
+                    description="Optional case-insensitive substring filter over message text."
+                ),
+            ] = None,
+            sender: Annotated[
+                str | None,
+                Field(description="Optional sender filter (e.g. 'peer_0', 'peer_1')."),
+            ] = None,
+            kind: Annotated[
+                str | None,
+                Field(
+                    description="Optional kind filter: 'message' (DM/broadcast), 'note' (board entry), or 'final-response' (teammate completion reply)."
+                ),
+            ] = None,
         ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
