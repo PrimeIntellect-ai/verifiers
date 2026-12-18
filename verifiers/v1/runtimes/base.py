@@ -11,7 +11,7 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -388,6 +388,39 @@ class RuntimeBackend(ABC):
         result whose safety depends on cleanup. Ordinary rollout cleanup remains
         best-effort; callers that execute untrusted submissions use this check."""
         raise SandboxError(f"the {self.type} runtime cannot confirm termination")
+
+    async def sync_clock(self, epoch_seconds: float) -> bool:
+        """Synchronize the sandbox guest clock to `epoch_seconds` (Unix epoch).
+
+        Optional hook for virtualized runtimes (e.g. microVM RTC / guest-agent
+        clock sync) when `ModeledClockConfig.sync_runtime_clock` is enabled.
+        Returns True if the backend applied the timestamp, False if unsupported.
+        """
+        return False
+
+    async def freeze_processes(
+        self, *, exclude_pids: Sequence[int] | None = None
+    ) -> int:
+        """Freeze background workload processes inside the runtime.
+
+        Returns the number of frozen background processes (`0` if none are running
+        or the backend does not support process freezing).
+        """
+        return 0
+
+    async def unfreeze_processes(self) -> bool:
+        """Resume processes previously frozen by `freeze_processes`."""
+        return False
+
+    async def count_background_processes(
+        self, *, exclude_pids: Sequence[int] | None = None
+    ) -> int:
+        """Return count of live non-protected background workload processes."""
+        return 0
+
+    async def snapshot_process_ids(self) -> list[int]:
+        """Return baseline user-space PIDs currently running in the runtime."""
+        return []
 
     @abstractmethod
     async def exec(

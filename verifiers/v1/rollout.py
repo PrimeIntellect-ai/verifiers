@@ -12,6 +12,11 @@ from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from verifiers.v1.clients import ModelRoute
+from verifiers.v1.clock import (
+    MODELED_TIME_INFO_KEY,
+    BackgroundJobController,
+    VirtualClock,
+)
 from verifiers.v1.configs.agent import AgentConfig, RolloutCheckpointConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import resolve_scoring
@@ -295,6 +300,9 @@ class Rollout:
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
         execution_policy = runtime_config
+        clock = (
+            VirtualClock(agent_config.clock) if agent_config.clock is not None else None
+        )
         self._session = RolloutSession(
             route=route,
             trace=self.trace,
@@ -305,6 +313,7 @@ class Rollout:
             ),
             trace_stops=[fn for boundary, fn in stops if boundary is Trace],
             limits=limits,
+            clock=clock,
             request_interceptors=[
                 fn for boundary, fn in interceptors if boundary is Request
             ],
@@ -541,6 +550,26 @@ class Rollout:
                             "verifier runtime overrides require isolated verification"
                         )
                 await runtime.backend.prepare_setup()
+                if (
+                    self._session.clock is not None
+                    and self._session.clock.config.sync_runtime_clock
+                ):
+                    clock_cfg = self._session.clock.config
+
+                    async def _sync_runtime_clock(
+                        epoch_seconds: float, _snapshot: dict[str, Any]
+                    ) -> None:
+                        clamped = clock_cfg.clamp_sync_epoch(
+                            epoch_seconds, real_now=time.time()
+                        )
+                        await runtime.sync_clock(clamped)
+
+                    self._session.clock.register_listener(_sync_runtime_clock)
+                    await runtime.sync_clock(
+                        clock_cfg.clamp_sync_epoch(
+                            self._session.clock.now_epoch(), real_now=time.time()
+                        )
+                    )
                 now = time.time()
                 self.trace.timing.boot.end = now
                 self.trace.timing.setup.start = now
@@ -591,6 +620,19 @@ class Rollout:
                     # A restored box still runs the harness.
                     if not restored:
                         await self.harness.setup(self._agent_runtime)
+                    if (
+                        self._session.clock is not None
+                        and self._session.clock.config.freeze_background_jobs
+                    ):
+                        await runtime.snapshot_process_ids()
+                        bg_controller = BackgroundJobController(
+                            freeze_fn=runtime.freeze_processes,
+                            unfreeze_fn=runtime.unfreeze_processes,
+                            count_fn=runtime.count_background_processes,
+                            catch_up=self._session.clock.config.catch_up_background_jobs,
+                        )
+                        self._session.bg_jobs = bg_controller
+                        self._stack.push_async_callback(bg_controller.ensure_unfrozen)
                 self.unsaveable = unsaveable(self.trace.agent.config, self.harness) or (
                     # Only `Agent.run` continues a rollout from a checkpoint.
                     "it is an interaction, which no checkpoint can continue"
@@ -1861,6 +1903,12 @@ class Rollout:
             if not self._agent_finished():
                 await self._close_harness()
             self._session.flush_rewrites()
+            if self._session.clock is not None:
+                snap = self._session.clock.snapshot()
+                trace.info[MODELED_TIME_INFO_KEY] = snap
+                trace.record_metric(
+                    "modeled_time_seconds", self._session.clock.elapsed_seconds
+                )
             trace.notify()
             if not self._failed and self._opened:
                 assert runtime is not None
