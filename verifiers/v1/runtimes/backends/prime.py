@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import math
 import shlex
 import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -243,6 +244,8 @@ class PrimeBackend(RuntimeBackend):
         self._egress_lock = asyncio.Lock()
         self._clock_lock = asyncio.Lock()
         self._latest_clock_epoch: float | None = None
+        self._freeze_lock = asyncio.Lock()
+        self._baseline_pids: list[int] = []
         self._awake = asyncio.Event()
         """Cleared while a memory snapshot stops the box: the platform refuses every
         call into a stopped box, so calls wait for it."""
@@ -899,6 +902,244 @@ class PrimeBackend(RuntimeBackend):
                 return False
             self._latest_clock_epoch = target
             return True
+
+    async def _run_fallback_freeze(
+        self, action: str, exclude_pids: Sequence[int] | None = None
+    ) -> dict[str, Any]:
+        """Fallback in-guest cgroup v2 / SIGSTOP helper for older `prime-sandboxes` SDKs."""
+        payload = json.dumps(
+            {
+                "action": action,
+                "cgroup": "prime_freeze",
+                "exclude_pids": list(exclude_pids or ()),
+                "exclude_comms": ["init", "sandboxd", "sshd", "frpc"],
+            }
+        )
+        script = (
+            "import json,os,signal,sys,time\n"
+            "cfg=json.loads(sys.argv[1]);act=cfg['action'];cg=cfg['cgroup']\n"
+            "ex_p=set(int(x) for x in cfg['exclude_pids']);ex_c=set(cfg['exclude_comms'])\n"
+            "procs={}\n"
+            "for n in os.listdir('/proc'):\n"
+            " if not n.isdigit():continue\n"
+            " p=int(n)\n"
+            " try:\n"
+            "  st=open(f'/proc/{p}/stat').read();l=st.find('(');r=st.rfind(')')\n"
+            "  comm=st[l+1:r];rs=st[r+2:].split();cmd=open(f'/proc/{p}/cmdline','rb').read().replace(b'\\0',b' ').decode('utf-8','replace').strip()\n"
+            " except OSError:continue\n"
+            " if p==2 or int(rs[1])==2 or not cmd or rs[0]=='Z':continue\n"
+            " procs[p]=(comm,int(rs[1]),rs[19],cmd)\n"
+            "if act=='snapshot_pids':\n"
+            " print(json.dumps({'pids':sorted(p for p in procs if p!=os.getpid())}));sys.exit(0)\n"
+            "prot={1,os.getpid()}|ex_p\n"
+            "r_pids=set()\n"
+            "for p,(c,pp,_,cmd) in procs.items():\n"
+            " if c in ex_c or '/tmp/vf-relay' in cmd:prot.add(p)\n"
+            " if '/tmp/vf-relay' in cmd:r_pids.add(p)\n"
+            "if r_pids:\n"
+            " def inodes(pid):\n"
+            "  s=set()\n"
+            "  try:\n"
+            "   for fd in os.listdir(f'/proc/{pid}/fd'):\n"
+            "    try:\n"
+            "     t=os.readlink(f'/proc/{pid}/fd/{fd}')\n"
+            "     if t.startswith('socket:[') and t.endswith(']'):s.add(t[8:-1])\n"
+            "    except OSError:pass\n"
+            "  except OSError:pass\n"
+            "  return s\n"
+            " ri=set().union(*(inodes(p) for p in r_pids))\n"
+            " rows=[];lp=set()\n"
+            " for fn in ('/proc/net/tcp','/proc/net/tcp6'):\n"
+            "  try:\n"
+            "   for ln in open(fn).readlines()[1:]:\n"
+            "    ps=ln.split()\n"
+            "    if len(ps)<10:continue\n"
+            "    la,lpt=ps[1].split(':',1);ra,rpt=ps[2].split(':',1);s_=ps[3].upper();ino=ps[9]\n"
+            "    rows.append((ra.upper(),rpt.upper(),s_,ino))\n"
+            "    if s_=='0A' and ino in ri:lp.add(lpt.upper())\n"
+            "  except OSError:pass\n"
+            " lb={'0100007F','00000000000000000000000001000000','0000000000000000FFFF00000100007F'}\n"
+            " ei={ino for ra,rpt,s_,ino in rows if s_=='01' and rpt in lp and ra in lb}\n"
+            " for p in procs:\n"
+            "  if p not in r_pids and (inodes(p)&ei):prot.add(p)\n"
+            "for p in list(prot):\n"
+            " cur=p;seen=set()\n"
+            " while cur in procs and cur not in seen:\n"
+            "  seen.add(cur);pp=procs[cur][1]\n"
+            "  if pp<=1:break\n"
+            "  prot.add(pp);cur=pp\n"
+            "cands=sorted(p for p in procs if p not in prot)\n"
+            "cgd=f'/sys/fs/cgroup/{cg}';ff=f'{cgd}/cgroup.freeze';pf=f'{cgd}/cgroup.procs'\n"
+            "use_cg=os.path.isfile('/sys/fs/cgroup/cgroup.controllers')\n"
+            "if use_cg:\n"
+            " try:os.makedirs(cgd,exist_ok=True)\n"
+            " except OSError:use_cg=False\n"
+            " use_cg=use_cg and os.path.exists(ff)\n"
+            "if use_cg:\n"
+            " if act=='freeze':\n"
+            "  if not cands:print(json.dumps({'frozen':False,'process_count':0}));sys.exit(0)\n"
+            "  for p in cands:\n"
+            "   try:open(pf,'a').write(f'{p}\\n')\n"
+            "   except OSError:pass\n"
+            "  open(ff,'w').write('1\\n');print(json.dumps({'frozen':True,'process_count':len(cands)}))\n"
+            " elif act=='unfreeze':\n"
+            "  live=[int(x) for x in open(pf).read().split() if x.isdigit()] if os.path.exists(pf) else []\n"
+            "  try:open(ff,'w').write('0\\n')\n"
+            "  except OSError:pass\n"
+            "  for p in live:\n"
+            "   try:open('/sys/fs/cgroup/cgroup.procs','a').write(f'{p}\\n')\n"
+            "   except OSError:pass\n"
+            "  print(json.dumps({'frozen':False,'process_count':len(live)}))\n"
+            " else:\n"
+            "  fr=open(ff).read().strip()=='1' if os.path.exists(ff) else False\n"
+            "  print(json.dumps({'frozen':fr,'process_count':len(cands)}))\n"
+            "else:\n"
+            " sp=f'/tmp/.prime-freeze-{cg}.json'\n"
+            " if act=='freeze':\n"
+            "  st=[]\n"
+            "  for p in cands:\n"
+            "   try:os.kill(p,signal.SIGSTOP);st.append([p,procs[p][2]])\n"
+            "   except OSError:pass\n"
+            "  if st:json.dump(st,open(sp,'w'))\n"
+            "  print(json.dumps({'frozen':bool(st),'process_count':len(st)}))\n"
+            " elif act=='unfreeze':\n"
+            "  n=0\n"
+            "  if os.path.exists(sp):\n"
+            "   for p,s_ in json.load(open(sp)):\n"
+            "    if p in procs and procs[p][2]==s_:\n"
+            "     try:os.kill(p,signal.SIGCONT);n+=1\n"
+            "     except OSError:pass\n"
+            "   try:os.remove(sp)\n"
+            "   except OSError:pass\n"
+            "  print(json.dumps({'frozen':False,'process_count':n}))\n"
+            " else:print(json.dumps({'frozen':os.path.exists(sp),'process_count':len(cands)}))\n"
+        )
+        cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(payload)}"
+        res = await self._client.execute_command(
+            self.info.id, cmd, user="root", timeout=15
+        )
+        if getattr(res, "exit_code", 1) != 0:
+            return {}
+        lines = [
+            line.strip()
+            for line in (getattr(res, "stdout", "") or "").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return {}
+        return json.loads(lines[-1])
+
+    def _merged_exclude_pids(
+        self, exclude_pids: Sequence[int] | None = None
+    ) -> list[int]:
+        merged = list(self._baseline_pids)
+        if exclude_pids:
+            seen = set(merged)
+            for pid in exclude_pids:
+                if pid not in seen:
+                    seen.add(pid)
+                    merged.append(pid)
+        return merged
+
+    async def snapshot_process_ids(self) -> list[int]:
+        """Record and return baseline user PIDs inside the sandbox before agent run."""
+        if self.stopped or not self.info.id or self._client is None:
+            return []
+        async with self._freeze_lock:
+            await self._awake.wait()
+            if self.stopped or not self.info.id or self._client is None:
+                return []
+            try:
+                snap_fn = getattr(self._client, "snapshot_process_ids", None)
+                if callable(snap_fn):
+                    pids = list(await snap_fn(self.info.id))
+                else:
+                    data = await self._run_fallback_freeze("snapshot_pids")
+                    pids = [int(p) for p in data.get("pids", ())]
+            except Exception as e:  # noqa: BLE001 - best-effort baseline snapshot
+                logger.warning(
+                    "Failed to snapshot process IDs on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return []
+            self._baseline_pids = pids
+            return list(pids)
+
+    async def freeze_processes(
+        self, *, exclude_pids: Sequence[int] | None = None
+    ) -> int:
+        """Freeze background workload processes in the Prime microVM sandbox."""
+        if self.stopped or not self.info.id or self._client is None:
+            return 0
+        excluded = self._merged_exclude_pids(exclude_pids)
+        async with self._freeze_lock:
+            await self._awake.wait()
+            if self.stopped or not self.info.id or self._client is None:
+                return 0
+            try:
+                freeze_fn = getattr(self._client, "freeze_processes", None)
+                if callable(freeze_fn):
+                    res = await freeze_fn(self.info.id, exclude_pids=excluded)
+                    return int(getattr(res, "process_count", 0)) if res.frozen else 0
+                data = await self._run_fallback_freeze("freeze", excluded)
+                return int(data.get("process_count", 0)) if data.get("frozen") else 0
+            except Exception as e:  # noqa: BLE001 - freeze is best-effort
+                logger.warning(
+                    "Failed to freeze processes on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return 0
+
+    async def unfreeze_processes(self) -> bool:
+        """Resume background workload processes in the Prime microVM sandbox."""
+        if self.stopped or not self.info.id or self._client is None:
+            return False
+        async with self._freeze_lock:
+            await self._awake.wait()
+            if self.stopped or not self.info.id or self._client is None:
+                return False
+            try:
+                unfreeze_fn = getattr(self._client, "unfreeze_processes", None)
+                if callable(unfreeze_fn):
+                    await unfreeze_fn(self.info.id)
+                    return True
+                await self._run_fallback_freeze("unfreeze")
+                return True
+            except Exception as e:  # noqa: BLE001 - unfreeze is best-effort
+                logger.warning(
+                    "Failed to unfreeze processes on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return False
+
+    async def count_background_processes(
+        self, *, exclude_pids: Sequence[int] | None = None
+    ) -> int:
+        """Return count of live non-protected background processes in the sandbox."""
+        if self.stopped or not self.info.id or self._client is None:
+            return 0
+        excluded = self._merged_exclude_pids(exclude_pids)
+        async with self._freeze_lock:
+            await self._awake.wait()
+            if self.stopped or not self.info.id or self._client is None:
+                return 0
+            try:
+                status_fn = getattr(self._client, "get_freeze_status", None)
+                if callable(status_fn):
+                    res = await status_fn(self.info.id, exclude_pids=excluded)
+                    return int(getattr(res, "process_count", 0))
+                data = await self._run_fallback_freeze("status", excluded)
+                return int(data.get("process_count", 0))
+            except Exception as e:  # noqa: BLE001 - status check is best-effort
+                logger.warning(
+                    "Failed to check background processes on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return 0
 
     async def run(
         self,

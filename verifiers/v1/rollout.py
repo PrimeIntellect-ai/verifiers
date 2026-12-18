@@ -12,7 +12,11 @@ from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from verifiers.v1.clients import ModelRoute
-from verifiers.v1.clock import MODELED_TIME_INFO_KEY, VirtualClock
+from verifiers.v1.clock import (
+    MODELED_TIME_INFO_KEY,
+    BackgroundJobController,
+    VirtualClock,
+)
 from verifiers.v1.configs.agent import AgentConfig, RolloutCheckpointConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import resolve_scoring
@@ -560,14 +564,22 @@ class Rollout:
                     self._session.clock is not None
                     and self._session.clock.config.sync_runtime_clock
                 ):
+                    clock_cfg = self._session.clock.config
 
                     async def _sync_runtime_clock(
                         epoch_seconds: float, _snapshot: dict[str, Any]
                     ) -> None:
-                        await runtime.sync_clock(epoch_seconds)
+                        clamped = clock_cfg.clamp_sync_epoch(
+                            epoch_seconds, real_now=time.time()
+                        )
+                        await runtime.sync_clock(clamped)
 
                     self._session.clock.register_listener(_sync_runtime_clock)
-                    await runtime.sync_clock(self._session.clock.now_epoch())
+                    await runtime.sync_clock(
+                        clock_cfg.clamp_sync_epoch(
+                            self._session.clock.now_epoch(), real_now=time.time()
+                        )
+                    )
                 now = time.time()
                 self.trace.timing.boot.end = now
                 self.trace.timing.setup.start = now
@@ -618,6 +630,19 @@ class Rollout:
                     # A restored box still runs the harness.
                     if not restored:
                         await self.harness.setup(self._agent_runtime)
+                    if (
+                        self._session.clock is not None
+                        and self._session.clock.config.freeze_background_jobs
+                    ):
+                        await runtime.snapshot_process_ids()
+                        bg_controller = BackgroundJobController(
+                            freeze_fn=runtime.freeze_processes,
+                            unfreeze_fn=runtime.unfreeze_processes,
+                            count_fn=runtime.count_background_processes,
+                            catch_up=self._session.clock.config.catch_up_background_jobs,
+                        )
+                        self._session.bg_jobs = bg_controller
+                        self._stack.push_async_callback(bg_controller.ensure_unfrozen)
                 self.unsaveable = unsaveable(self.trace.agent.config, self.harness) or (
                     # Only `Agent.run` continues a rollout from a checkpoint.
                     "it is an interaction, which no checkpoint can continue"
