@@ -155,14 +155,20 @@ def test_virtual_clock_prefix_cache_and_modeled_tool_latencies() -> None:
     # prev_total = 1200 -> prompt=1700 has cached=1200 (0.12s), uncached=500 (0.5s)
     # completion=100 (1.0s) + overhead 1.0s -> model_latency = 2.62s
     # total = 4.0 + 3.0 + 2.62 = 9.62s
-    t1 = _append_node(trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok"))
-    t2 = _append_node(trace, t1, ToolMessage(tool_call_id="tc2", name="read", content="ok"))
+    t1 = _append_node(
+        trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok")
+    )
+    t2 = _append_node(
+        trace, t1, ToolMessage(tool_call_id="tc2", name="read", content="ok")
+    )
     a2 = _append_node(trace, t2, AssistantMessage(content="done"))
     c2 = ModelCall(
         node=a2,
         model="m",
         usage=Usage(prompt_tokens=1700, completion_tokens=100),
-        time=TimeSpan(start=150.0, end=151.0),  # wall gap ignored when all tools modeled
+        time=TimeSpan(
+            start=150.0, end=151.0
+        ),  # wall gap ignored when all tools modeled
     )
     trace.calls.append(c2)
     snap2 = clock.observe_call(trace, c2)
@@ -208,7 +214,9 @@ def test_virtual_clock_hybrid_actual_gap_checkpoint_freeze_and_cap() -> None:
         ]
     )
 
-    t1 = _append_node(trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok"))
+    t1 = _append_node(
+        trace, a1, ToolMessage(tool_call_id="tc1", name="bash", content="ok")
+    )
     a2 = _append_node(trace, t1, AssistantMessage(content="after"))
     # Raw gap = 125 - 102 = 23s; minus 13s freeze = 10s (< 15s cap)
     c2 = ModelCall(
@@ -222,7 +230,9 @@ def test_virtual_clock_hybrid_actual_gap_checkpoint_freeze_and_cap() -> None:
     assert snap2["elapsed_seconds"] == pytest.approx(12.0)
 
     # Another turn with huge 90s actual gap -> capped at 15.0s
-    t2 = _append_node(trace, a2, ToolMessage(tool_call_id="tc2", name="bash", content="ok"))
+    t2 = _append_node(
+        trace, a2, ToolMessage(tool_call_id="tc2", name="bash", content="ok")
+    )
     a3 = _append_node(trace, t2, AssistantMessage(content="capped"))
     c3 = ModelCall(
         node=a3,
@@ -243,8 +253,19 @@ def test_virtual_clock_parallel_branches_and_background_jobs() -> None:
     clock = VirtualClock(cfg)
     trace = _make_trace()
     trace.info[TOOL_EVENTS_INFO_KEY] = [
-        {"tool_call_id": "bg_start", "kind": "bash_bg", "latency_s": 0.5, "job_id": "j1", "job_duration_s": 25.0},
-        {"tool_call_id": "bg_wait", "kind": "bash_wait", "latency_s": 0.1, "awaits_job_id": "j1"},
+        {
+            "tool_call_id": "bg_start",
+            "kind": "bash_bg",
+            "latency_s": 0.5,
+            "job_id": "j1",
+            "job_duration_s": 25.0,
+        },
+        {
+            "tool_call_id": "bg_wait",
+            "kind": "bash_wait",
+            "latency_s": 0.1,
+            "awaits_job_id": "j1",
+        },
     ]
 
     u0 = _append_node(trace, None, UserMessage(content="fork"))
@@ -254,14 +275,20 @@ def test_virtual_clock_parallel_branches_and_background_jobs() -> None:
     clock.observe_call(trace, c_root)  # ends at 2.0
 
     # Branch A starts bg job j1 (ready at 2.0 + 25.0 = 27.0)
-    ta = _append_node(trace, root, ToolMessage(tool_call_id="bg_start", name="bash", content="started"))
+    ta = _append_node(
+        trace,
+        root,
+        ToolMessage(tool_call_id="bg_start", name="bash", content="started"),
+    )
     ba = _append_node(trace, ta, AssistantMessage(content="branch a"))
     c_a = ModelCall(node=ba, usage=Usage(prompt_tokens=10, completion_tokens=10))
     trace.calls.append(c_a)
     clock.observe_call(trace, c_a)  # 2.0 + 0.5 + 2.0 = 4.5
 
     # Branch B runs in parallel off root (1.0 tool + 2.0 model = 5.0 critical path, not 9.5!)
-    tb = _append_node(trace, root, ToolMessage(tool_call_id="other", name="read", content="data"))
+    tb = _append_node(
+        trace, root, ToolMessage(tool_call_id="other", name="read", content="data")
+    )
     bb = _append_node(trace, tb, AssistantMessage(content="branch b"))
     c_b = ModelCall(node=bb, usage=Usage(prompt_tokens=10, completion_tokens=10))
     trace.calls.append(c_b)
@@ -269,7 +296,9 @@ def test_virtual_clock_parallel_branches_and_background_jobs() -> None:
     assert clock.elapsed_seconds == pytest.approx(5.0)
 
     # Branch A awaits j1 -> jumps to max(4.5 + 0.1, 27.0) = 27.0, then + 2.0 = 29.0
-    tw = _append_node(trace, ba, ToolMessage(tool_call_id="bg_wait", name="bash", content="done"))
+    tw = _append_node(
+        trace, ba, ToolMessage(tool_call_id="bg_wait", name="bash", content="done")
+    )
     ba2 = _append_node(trace, tw, AssistantMessage(content="joined"))
     c_a2 = ModelCall(node=ba2, usage=Usage(prompt_tokens=10, completion_tokens=10))
     trace.calls.append(c_a2)

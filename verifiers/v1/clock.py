@@ -30,7 +30,9 @@ TOOL_EVENTS_INFO_KEY = "tool_events"
 ClockListener = Callable[[float, dict[str, Any]], Awaitable[Any] | Any]
 
 
-def _merge_intervals(intervals: Iterable[tuple[float, float]]) -> list[tuple[float, float]]:
+def _merge_intervals(
+    intervals: Iterable[tuple[float, float]],
+) -> list[tuple[float, float]]:
     """Merge overlapping `[start, end]` intervals so freeze spans are never double-counted."""
     cleaned = sorted((s, e) for s, e in intervals if e > s)
     if not cleaned:
@@ -278,9 +280,7 @@ class VirtualClock:
         events_by_id = _tool_events_by_call_id(trace)
 
         parent_node = (
-            self._structural_parent(trace, call.node)
-            if call.node is not None
-            else None
+            self._structural_parent(trace, call.node) if call.node is not None else None
         )
 
         if parent_node is not None:
