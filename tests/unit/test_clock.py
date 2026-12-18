@@ -459,3 +459,78 @@ async def test_prime_backend_sync_clock_sdk_and_fallback() -> None:
     assert args[0] == "sbx-clock-1"
     assert "time.clock_settime(time.CLOCK_REALTIME, 1800000020.500000)" in args[1]
     assert kwargs["user"] == "root"
+
+
+def test_virtual_clock_semantic_parents_compaction_and_subagents() -> None:
+    cfg = ModeledClockConfig(
+        model=ModelClockConfig(
+            overhead_seconds=1.0,
+            input_tokens_per_second=1000.0,
+            cached_input_tokens_per_second=10000.0,
+            output_tokens_per_second=100.0,
+        ),
+        tools=ToolClockConfig(default_latency_seconds=0.5),
+    )
+    clock = VirtualClock(cfg)
+    trace = _make_trace()
+
+    # Turn 1 (parent root): 1000 uncached + 100 out + 1.0 overhead = 3.0s
+    u0 = _append_node(trace, None, UserMessage(content="start"))
+    a1 = _append_node(trace, u0, AssistantMessage(content="spawning subagent"))
+    c1 = ModelCall(node=a1, usage=Usage(prompt_tokens=1000, completion_tokens=100))
+    trace.calls.append(c1)
+    clock.observe_call(trace, c1)
+    assert clock.elapsed_seconds == pytest.approx(3.0)
+
+    # Subagent spawned with fresh physical root (parent=None) + semantic parent a1
+    # Fresh KV prefix: 500 uncached (0.5s) + 200 out (2.0s) + 1.0s = 3.5s -> ends at 3.0 + 3.5 = 6.5s
+    sub_u = _append_node(trace, None, UserMessage(content="subtask"))
+    sub_a = len(trace.nodes)
+    trace.nodes.append(
+        MessageNode(
+            parent=sub_u,
+            message=AssistantMessage(content="subagent result"),
+            semantic_parents=[vf.ParentLink(node=a1, type="subagent_spawn")],
+        )
+    )
+    c_sub = ModelCall(node=sub_a, usage=Usage(prompt_tokens=500, completion_tokens=200))
+    trace.calls.append(c_sub)
+    clock.observe_call(trace, c_sub)
+    assert clock.elapsed_seconds == pytest.approx(6.5)
+
+    # Parent resumes after subagent returns (physical parent a1 -> cached=1100, uncached=200)
+    # semantic_parents=[sub_a] forces turn_start = max(3.0 + 0.5, 6.5) = 6.5s
+    # model_latency = 1.0 + 200/1000 + 1100/10000 + 100/100 = 2.31s -> ends at 8.81s
+    t_ret = _append_node(
+        trace, a1, ToolMessage(tool_call_id="sub1", name="subagent", content="done")
+    )
+    a2 = len(trace.nodes)
+    trace.nodes.append(
+        MessageNode(
+            parent=t_ret,
+            message=AssistantMessage(content="after subagent"),
+            semantic_parents=[vf.ParentLink(node=sub_a, type="subagent_return")],
+        )
+    )
+    c2 = ModelCall(node=a2, usage=Usage(prompt_tokens=1300, completion_tokens=100))
+    trace.calls.append(c2)
+    clock.observe_call(trace, c2)
+    assert clock.elapsed_seconds == pytest.approx(8.81)
+
+    # Compaction: new physical root (parent=None) linked via semantic_parents=[a2]
+    # Fresh KV prefix (400 uncached = 0.4s) + 100 out (1.0s) + 1.0s = 2.4s -> ends at 8.81 + 2.4 = 11.21s
+    comp_u = _append_node(trace, None, UserMessage(content="summary"))
+    comp_a = len(trace.nodes)
+    trace.nodes.append(
+        MessageNode(
+            parent=comp_u,
+            message=AssistantMessage(content="continued"),
+            semantic_parents=[vf.ParentLink(node=a2, type="compaction")],
+        )
+    )
+    c3 = ModelCall(node=comp_a, usage=Usage(prompt_tokens=400, completion_tokens=100))
+    trace.calls.append(c3)
+    snap = clock.observe_call(trace, c3)
+    assert snap["elapsed_seconds"] == pytest.approx(11.21)
+    assert snap["tool_seconds"] == pytest.approx(0.0)
+    assert VirtualClock(cfg).replay(trace)["elapsed_seconds"] == pytest.approx(11.21)
