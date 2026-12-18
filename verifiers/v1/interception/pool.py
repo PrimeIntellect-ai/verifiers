@@ -156,13 +156,13 @@ class ElasticInterceptionPool(Interception):
         # Fast path: register synchronously on a healthy server with spare capacity,
         # without waiting behind another rollout bringing up a new tunnel.
         if (server := self._pick()) is not None:
-            model_secret, state_secret = server.register(session)
+            slot = server.register(session)
         else:
             # Register under the lock so concurrent grows see each other's load.
             async with self._lock:
                 server = await self._server()
-                model_secret, state_secret = server.register(session)
+                slot = server.register(session)
         try:
-            yield server.base_url, model_secret, state_secret
+            yield slot
         finally:
-            server.unregister(model_secret, state_secret)
+            server.unregister(slot)

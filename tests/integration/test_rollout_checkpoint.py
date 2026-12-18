@@ -10,10 +10,9 @@ a box that booted from files alone would fail. Every case checks that the run le
 snapshot."""
 
 import asyncio
-import json
 import pickle
 import time
-from collections.abc import AsyncIterator
+from collections import defaultdict
 from contextlib import asynccontextmanager
 
 import pytest
@@ -25,13 +24,15 @@ from tick_restore import COMMAND, TURNS
 from tool_tick_restore import EXPECTED as TICKS
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.env import RunSlot
+from verifiers.v1.errors import ProviderError
+from verifiers.v1.interception.server import ModelExchange
 from verifiers.v1.restore import LIVE, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.utils.loaders import harness_class, load_environment
 
 RETRIES = {"max_retries": 0, "rules": [{"type": "ProviderError", "max_retries": 1}]}
+pytestmark = pytest.mark.usefixtures("taken")
 NEEDS = ("memory",)
 SHELLS = ["bash", "rlm"]
 # rlm with its guidance on how to hand work to sub-agents.
@@ -39,145 +40,11 @@ SUB_AGENTS = {"id": "rlm", "delegation_prompt": True}
 
 
 @pytest.fixture
-async def taken(monkeypatch) -> AsyncIterator[list[str]]:
-    """The id of every snapshot the run's boxes take, in every attempt. Each id is
-    recorded once the platform names the snapshot, since a save returns then. Every
-    one is deleted after the test, also after a failed one."""
-    snapshots: list[str] = []
-    snapshot_network = PrimeBackend.snapshot_network
-
-    async def recording(self, peers, named=None):
-        def record(results):
-            snapshots.extend(result.id for result in results)
-            if named is not None:
-                named(results)
-
-        return await snapshot_network(self, peers, record)
-
-    monkeypatch.setattr(PrimeBackend, "snapshot_network", recording)
-    yield snapshots
-    await PrimeBackend.discard([Snapshot(id=snapshot_id) for snapshot_id in snapshots])
-
-
-@pytest.fixture
-async def command_model(request):
-    """Replay one tool call per turn, then finish. Retries receive the same reply."""
-    from aiohttp import web
-
+async def command_model(request, models):
+    """Replay one tool call per turn for any model, then finish."""
     calls = getattr(request, "param", [("bash", {"command": COMMAND})] * TURNS)
-    dialect = ChatDialect()
-
-    async def answer(request: web.Request) -> web.StreamResponse:
-        body = await request.json()
-        turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
-        if turn <= len(calls):
-            name, arguments = calls[turn - 1]
-            call = {
-                "id": f"call_{turn}",
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(arguments),
-                },
-            }
-            message = {"role": "assistant", "content": None, "tool_calls": [call]}
-        else:
-            message = {"role": "assistant", "content": "done"}
-        raw = {
-            "id": f"chatcmpl-{turn}",
-            "object": "chat.completion",
-            "created": 0,
-            "model": str(body.get("model", "scripted")),
-            "choices": [
-                {
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": "tool_calls" if turn <= len(calls) else "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-        if not dialect.streaming(body):
-            return web.json_response(raw)
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        for event in dialect.stream_events(raw):
-            await response.write(event)
-        await response.write_eof()
-        return response
-
-    app = web.Application()
-    app.router.add_post("/{tail:.*}", answer)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        yield {"base_url": f"http://127.0.0.1:{port}/v1"}
-    finally:
-        await runner.cleanup()
-
-
-async def platform_state(client: AsyncSandboxClient, snapshot_id: str) -> str | None:
-    """The snapshot's state on prime, or None once it is gone."""
-    try:
-        return (await client.get_checkpoint(snapshot_id)).state
-    except Exception:  # noqa: BLE001 - a deleted snapshot is not found
-        return None
-
-
-async def assert_no_leaks(taken: list[str]) -> None:
-    """Every snapshot the run took is deleted on the platform."""
-    leaked = {}
-    async with AsyncSandboxClient() as client:
-        for snapshot_id in taken:
-            state = await platform_state(client, snapshot_id)
-            if state not in (None, "DELETING"):
-                leaked[snapshot_id] = state
-    assert leaked == {}
-
-
-async def restored_trace(
-    run, harness, harness_runtime, *, fail_turn: int, **checkpoint
-):
-    (episode,) = await run(
-        "memory-restore-v1",
-        harness=harness,
-        runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": fail_turn}},
-        env={
-            "agent": {
-                "retries": RETRIES,
-                "checkpoint": checkpoint,
-            }
-        },
-        max_turns=12,
-        max_tokens=4096,
-    )
-    (trace,) = episode.traces
-    assert trace.ok, [error.message for error in trace.errors]
-    if not trace.errors:
-        # The harness handled the failed reply itself and finished its run: nothing
-        # failed, so nothing was restored.
-        pytest.skip(f"{harness.id} recovers from a failed model call by itself")
-    # The process `setup` started kept its memory across the restore.
-    assert trace.reward == 1.0
-    assert [error.type for error in trace.errors] == ["ProviderError"]
-    assert [(error.attempt, error.stage) for error in trace.errors] == [(1, "agent")]
-    assert trace.attempt == 2
-    assert trace.has_restored
-    assert trace.agent.runtime is not None
-    restored_from = trace.agent.runtime.checkpoint
-    assert [c.id for c in trace.checkpoints if c.restored] == [restored_from]
-    # The harness program never restarted: one root.
-    assert sum(node.parent is None for node in trace.nodes) == 1
-    # Every turn kept has its call; the failed turn's call stays, unlinked.
-    assert [call.node for call in trace.calls if call.node is not None] == [
-        i for i, node in enumerate(trace.nodes) if node.sampled
-    ]
-    assert any(call.node is None for call in trace.calls)
-    return trace
+    models.scripts = defaultdict(lambda: calls)
+    return models.client
 
 
 async def saved_rollout(config, ctx, ready=lambda trace: trace.num_turns >= 1):
@@ -207,22 +74,69 @@ async def saved_rollout(config, ctx, ready=lambda trace: trace.num_turns >= 1):
 
 
 @pytest.mark.parametrize("harness,harness_runtime", grid(needs=NEEDS), indirect=True)
-async def test_retry_restores_checkpoint(run, taken, harness, harness_runtime):
+async def test_retry_restores_checkpoint(
+    run, taken, harness, harness_runtime, monkeypatch
+):
     """A timed capture lets a failed harness resume in its original process."""
     shell = harness_class(harness.id).EXECUTES_CODE
     fail_turn = 2 if shell else 1
-    trace = await restored_trace(
-        run, harness, harness_runtime, fail_turn=fail_turn, interval=15
+    fetch = ModelExchange.fetch
+
+    async def fail_first_attempt(self, body, turn=None):
+        # Only the evaluator sees checkpoint durability and the retry number.
+        # Keep the gateway request in flight until it is captured.
+        trace = self.attempt.session.trace
+        if trace.attempt == 1 and trace.num_turns + 1 >= fail_turn:
+            async with asyncio.timeout(180):
+                while not any(point.time.end for point in trace.checkpoints):
+                    await asyncio.sleep(0.2)
+            raise ProviderError("injected mid-rollout failure", status_code=400)
+        return await fetch(self, body, turn)
+
+    monkeypatch.setattr(ModelExchange, "fetch", fail_first_attempt)
+    (episode,) = await run(
+        "memory-restore-v1",
+        harness=harness,
+        runtime=harness_runtime,
+        env={
+            "agent": {
+                "retries": RETRIES,
+                "checkpoint": {"interval": 15},
+            }
+        },
+        max_turns=12,
+        max_tokens=4096,
     )
+    (trace,) = episode.traces
+    assert trace.ok, [error.message for error in trace.errors]
+    if not trace.errors:
+        # The harness handled the failed reply itself and finished its run: nothing
+        # failed, so nothing was restored.
+        pytest.skip(f"{harness.id} recovers from a failed model call by itself")
+    # The process `setup` started kept its memory across the restore.
+    assert trace.reward == 1.0
+    assert [error.type for error in trace.errors] == ["ProviderError"]
+    assert [(error.attempt, error.stage) for error in trace.errors] == [(1, "agent")]
+    assert trace.attempt == 2
+    assert trace.has_restored
+    assert trace.agent.runtime is not None
+    restored_from = trace.agent.runtime.checkpoint
+    assert [c.id for c in trace.checkpoints if c.restored] == [restored_from]
+    # The harness program never restarted: one root.
+    assert sum(node.parent is None for node in trace.nodes) == 1
+    # Every turn kept has its call; the failed turn's call stays, unlinked.
+    assert [call.node for call in trace.calls if call.node is not None] == [
+        i for i, node in enumerate(trace.nodes) if node.sampled
+    ]
+    assert any(call.node is None for call in trace.calls)
     if shell:
         assert trace.num_turns >= 2
         assert trace.metrics["copied"] == 1.0
     assert trace.agent.runtime.checkpoint in taken
-    await assert_no_leaks(taken)
 
 
 @pytest.mark.parametrize("harness,harness_runtime", grid(needs=NEEDS), indirect=True)
-async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_runtime):
+async def test_another_owner_continues_a_saved_rollout(harness, harness_runtime):
     """`save_all` checkpoints a running rollout for its owner. The rollout is then
     cancelled with everything it holds, and its restore point goes through a pickle. A
     second env, with a server, a tunnel and secrets of its own, continues the rollout
@@ -234,7 +148,6 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         max_turns=12,
         max_tokens=4096,
     )
@@ -269,19 +182,20 @@ async def test_another_owner_continues_a_saved_rollout(taken, harness, harness_r
     assert trace.has_restored and trace.attempt >= 2
     assert sum(node.parent is None for node in trace.nodes) == 1
     # The owner holds the snapshot: no rollout deleted it.
-    (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
-    assert snapshot_id == restore_entry(point)["id"]
+    (checkpoint,) = [c for c in trace.checkpoints if c.pinned]
+    snapshots = list(checkpoint.snapshots.values())
+    assert checkpoint.id == restore_entry(point)["id"]
     async with AsyncSandboxClient() as client:
-        assert (await client.get_checkpoint(snapshot_id)).state == "DURABLE"
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
-    await assert_no_leaks(taken)
+        for snapshot in snapshots:
+            assert (await client.get_checkpoint(snapshot.id)).state == "DURABLE"
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
 
 
 @pytest.mark.parametrize(
     "harness,harness_runtime", grid(SHELLS, needs=NEEDS), indirect=True
 )
 async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
-    taken, harness, harness_runtime
+    harness, harness_runtime
 ):
     """A restore point whose snapshot the platform no longer restores costs the rollout
     no retry: it starts over under the same trace id and finishes."""
@@ -289,7 +203,6 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         max_turns=12,
         max_tokens=4096,
     )
@@ -298,8 +211,10 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     )
 
     slot, point = await saved_rollout(config, ctx)
-    snapshot = restore_entry(point)["snapshots"]["workspace"]
-    snapshot_id, snapshot["id"] = snapshot["id"], "no-such-checkpoint"
+    saved_snapshots = [
+        Snapshot.model_validate(s) for s in restore_entry(point)["snapshots"].values()
+    ]
+    restore_entry(point)["snapshots"]["workspace"]["id"] = "no-such-checkpoint"
 
     second = load_environment(config.env)
     (task,) = list(second.taskset)
@@ -312,18 +227,18 @@ async def test_a_restore_point_that_leads_nowhere_starts_the_rollout_over(
     assert trace.attempt >= 3
 
     async with AsyncSandboxClient() as client, asyncio.timeout(300):
-        while (await client.get_checkpoint(snapshot_id)).state != "DURABLE":
-            await asyncio.sleep(2)
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
-    await assert_no_leaks(taken)
+        for snap in saved_snapshots:
+            while (await client.get_checkpoint(snap.id)).state != "DURABLE":
+                await asyncio.sleep(2)
+    assert await PrimeBackend.discard(saved_snapshots) == [
+        s.id for s in saved_snapshots
+    ]
 
 
 @pytest.mark.parametrize(
     "harness,harness_runtime", grid([SUB_AGENTS], needs=NEEDS), indirect=True
 )
-async def test_another_owner_continues_running_sub_agents(
-    taken, harness, harness_runtime
-):
+async def test_another_owner_continues_running_sub_agents(harness, harness_runtime):
     """A rollout is saved while two sub-agents of its harness are at work (subagent-
     restore). The second owner's box continues both: neither is started again, each
     takes its next turns, and each reads its nonce from a process that only a box with
@@ -359,16 +274,16 @@ async def test_another_owner_continues_running_sub_agents(
         assert [turn for turn in turns if turn >= saved], name
     # The coordinator and each sub-agent started once: three conversations.
     assert sum(node.parent is None for node in trace.nodes) == 3
-    (snapshot_id,) = [c.id for c in trace.checkpoints if c.pinned]
-    assert await PrimeBackend.discard([Snapshot(id=snapshot_id)]) == [snapshot_id]
-    await assert_no_leaks(taken)
+    (checkpoint,) = [c for c in trace.checkpoints if c.pinned]
+    snapshots = list(checkpoint.snapshots.values())
+    assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
 
 
 @pytest.mark.parametrize(
     "harness,harness_runtime", grid(["bash"], needs=NEEDS), indirect=True
 )
 async def test_every_saved_turn_continues_to_the_same_result(
-    taken, harness, harness_runtime, command_model
+    harness, harness_runtime, command_model
 ):
     """One rollout is saved at its first, second and third turn and then finishes. A
     second owner continues each saved trace, and every continuation ends with the
@@ -430,11 +345,14 @@ async def test_every_saved_turn_continues_to_the_same_result(
         assert trace.reward == 1.0
         assert sum(node.parent is None for node in trace.nodes) == 1
         assert messages(trace) == messages(reference)
-    snapshots = [Snapshot(id=restore_entry(point)["id"]) for point in points]
+    snapshots = [
+        Snapshot.model_validate(s)
+        for point in points
+        for s in restore_entry(point)["snapshots"].values()
+    ]
     assert sorted(await PrimeBackend.discard(snapshots)) == sorted(
         snapshot.id for snapshot in snapshots
     )
-    await assert_no_leaks(taken)
 
 
 def counted(ticks: list[int]) -> bool:
@@ -445,9 +363,7 @@ def counted(ticks: list[int]) -> bool:
 @pytest.mark.parametrize(
     "harness,harness_runtime", grid(needs=(*NEEDS, "mcp")), indirect=True
 )
-async def test_another_owner_continues_a_tool_server_vm(
-    taken, harness, harness_runtime
-):
+async def test_another_owner_continues_a_tool_server_vm(harness, harness_runtime):
     """The task's tool server runs on a Prime VM of its own and counts only in its
     memory. The rollout is saved after its first call and then finishes in its own
     boxes, which resumed from the snapshot's stop. A second owner continues the saved
@@ -495,7 +411,7 @@ async def test_another_owner_continues_a_tool_server_vm(
     assert saved and counted(saved), saved
     assert len(saved) < len(TICKS), "the rollout made every call before the save"
     snapshots = [Snapshot.model_validate(s) for s in entry["snapshots"].values()]
-    assert list(entry["snapshots"]) == ["workspace", "tool:ticker"]
+    assert list(entry["snapshots"]) == ["workspace", "harness", "tool:ticker"]
     point = pickle.loads(pickle.dumps(point))
 
     second = load_environment(config.env)
@@ -513,7 +429,6 @@ async def test_another_owner_continues_a_tool_server_vm(
     )
     # The owner deletes the box's snapshot and its server's.
     assert await PrimeBackend.discard(snapshots) == [s.id for s in snapshots]
-    await assert_no_leaks(taken)
 
 
 @asynccontextmanager
@@ -569,7 +484,6 @@ async def test_held_save_inside_rlm_cell(
         "memory-restore-v1",
         harness=harness,
         runtime=harness_runtime,
-        taskset_overrides={"task": {"fail_turn": 99}},
         env={"agent": {"checkpoint": {"interval": 150}, "retries": {"max_retries": 0}}},
         client=command_model,
         rollout_timeout=600,
@@ -611,7 +525,9 @@ async def test_held_save_inside_rlm_cell(
             before = taken.copy()
             (point,) = await save_all(hold=True)
             entry = restore_entry(point)
-            owned.append(Snapshot(id=entry["id"]))
+            owned.extend(
+                Snapshot.model_validate(s) for s in entry["snapshots"].values()
+            )
             assert entry["pinned"] and entry["id"] == recent[-1].id
             assert taken == before
             if already_owned:
@@ -620,15 +536,20 @@ async def test_held_save_inside_rlm_cell(
                 release_all()
                 (point,) = await save_all(hold=True)
                 entry = restore_entry(point)
-                owned.append(Snapshot(id=entry["id"]))
-                assert entry["pinned"] and taken == [*before, entry["id"]]
+                second_snaps = [
+                    Snapshot.model_validate(s) for s in entry["snapshots"].values()
+                ]
+                owned.extend(second_snaps)
+                expected_new = [s.id for s in second_snaps]
+                assert entry["pinned"] and set(taken) == {*before, *expected_new}
                 assert entry["id"] != recent[-1].id
                 async with AsyncSandboxClient() as client:
                     # A save returns before the upload; it becomes durable after.
-                    durable = await client.wait_for_checkpoint(
-                        entry["id"], timeout_seconds=600
-                    )
-                    assert durable.state == "DURABLE"
+                    for snap_id in expected_new:
+                        durable = await client.wait_for_checkpoint(
+                            snap_id, timeout_seconds=600
+                        )
+                        assert durable.state == "DURABLE"
 
         second = load_environment(config.env)
         (task,) = list(second.taskset)
@@ -648,4 +569,3 @@ async def test_held_save_inside_rlm_cell(
     finally:
         if owned:
             await PrimeBackend.discard(owned)
-    await assert_no_leaks(taken)

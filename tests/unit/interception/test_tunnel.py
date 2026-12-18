@@ -1,18 +1,21 @@
 """A prime tunnel is kept serving by the SDK through the service's health route. A tunnel
 that can never work again retires its server: the pools skip it, its rollouts that reach
-it through a relay move to a new tunnel, and the others fail."""
+it through a harness session move to a new tunnel, and the others fail."""
 
 import asyncio
 import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from prime_tunnel import TunnelGoneError
+from prime_tunnel import TunnelAuthError, TunnelGoneError
+from prime_tunnel import TunnelError as PrimeTunnelError
 
 from verifiers.v1.configs.interception import (
     InterceptionServerConfig,
+    PrimeTunnelConfig,
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.errors import TunnelError
@@ -56,7 +59,7 @@ def tunnel(monkeypatch):
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     monkeypatch.setattr(prime, "tunnel_limiter", unlimited)
     monkeypatch.setattr("prime_tunnel.Tunnel", FakeClient)
-    return prime.PrimeTunnel()
+    return prime.PrimeTunnel(PrimeTunnelConfig())
 
 
 async def test_held_tunnel_is_kept_serving_and_stopped_on_exit(tunnel):
@@ -66,6 +69,22 @@ async def test_held_tunnel_is_kept_serving_and_stopped_on_exit(tunnel):
         assert FakeClient.instance.health_paths == [HEALTH_PATH]
         assert FakeClient.instance.stops == 0
     assert FakeClient.instance.stops == 1
+
+
+async def test_tunnel_can_outlast_a_shared_token_burst(tunnel, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    limited = PrimeTunnelError("Too Many Requests (per-token limit)")
+    start = AsyncMock(side_effect=[limited] * 7 + ["https://t.example"])
+    monkeypatch.setattr(FakeClient, "start", start)
+    async with tunnel.expose(1234):
+        assert sum(call.args[0] for call in sleep.await_args_list) >= 60
+    start.reset_mock()
+    start.side_effect = TunnelAuthError("unauthorized")
+    with pytest.raises(TunnelError, match="unauthorized"):
+        async with tunnel.expose(1234):
+            pytest.fail("invalid credentials")
+    start.assert_awaited_once_with()
 
 
 async def test_gone_tunnel_reports_once_and_is_still_stopped_on_exit(
