@@ -1261,9 +1261,12 @@ class Rollout:
                 and scope in self._session.compaction_cycles
             ):
                 return
-            if any(k in self._session.fork_captured_keys for k in keys):
+            scoped_keys = [f"{len(scope)}:{scope}:{k}" for k in keys]
+            if any(k in self._session.fork_captured_keys for k in scoped_keys):
                 return
-            added_keys = [k for k in keys if k not in self._session.fork_captured_keys]
+            added_keys = [
+                k for k in scoped_keys if k not in self._session.fork_captured_keys
+            ]
             self._session.fork_captured_keys.update(added_keys)
             entered_cycle = False
             if boundary == "pre_compaction":
