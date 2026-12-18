@@ -61,6 +61,10 @@ class RolloutCheckpointConfig(BaseConfig):
     """Snapshots kept while the rollout runs: the newest (`"last"`), or every k-th plus
     the newest (`k`; 1 keeps every one). A failed restore falls back to an older kept
     one."""
+    end_of_rollout: bool = False
+    """Capture a pinned between-segment checkpoint when the agent completes cleanly
+    (before scoring) and record an ``end_of_rollout`` fork point in
+    ``trace.info["prime_rl.fork_points"]`` for rollout prefix replay."""
 
 
 class AgentConfig(BaseConfig):

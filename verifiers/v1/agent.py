@@ -1095,6 +1095,7 @@ class Agent:
         )
         run.trace._retry_usage = retry_usage
         run.trace._earlier_errors = earlier_errors
+        end_of_rollout_ckpt_id: str | None = None
         try:
             # A run that continues its scoring goes straight to it.
             if await run.open() and not run.resumes_scoring:
@@ -1148,12 +1149,52 @@ class Agent:
                     if handle is not None:
                         handle._active = None
                 if run.ok:
+                    if (
+                        continuable
+                        and checkpoint is not None
+                        and checkpoint.end_of_rollout
+                        and run.harness.SUPPORTS_RESUME
+                    ):
+                        saved = await run.save_end_of_rollout()
+                        if saved is not None:
+                            end_of_rollout_ckpt_id = saved["checkpoints"][0]["id"]
+                            run.trace.info.setdefault(
+                                "prime_rl.fork_points", []
+                            ).append(
+                                {
+                                    "tag": "end_of_rollout",
+                                    "restore": saved,
+                                    "prefix_nodes": len(run.trace.nodes),
+                                }
+                            )
                     run.trace.stop("agent_completed")
             await run.close()
         except BaseException:
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise
+        if end_of_rollout_ckpt_id is not None:
+            ckpt = next(
+                (c for c in run.trace.checkpoints if c.id == end_of_rollout_ckpt_id),
+                None,
+            )
+            if ckpt is None or ckpt.deleted:
+                fork_points = run.trace.info.get("prime_rl.fork_points")
+                if isinstance(fork_points, list):
+                    run.trace.info["prime_rl.fork_points"] = [
+                        fp
+                        for fp in fork_points
+                        if not (
+                            isinstance(fp, dict)
+                            and fp.get("tag") == "end_of_rollout"
+                            and isinstance(fp.get("restore"), dict)
+                            and any(
+                                c.get("id") == end_of_rollout_ckpt_id
+                                for c in (fp["restore"].get("checkpoints") or ())
+                                if isinstance(c, dict)
+                            )
+                        )
+                    ]
         return run
 
     @asynccontextmanager
