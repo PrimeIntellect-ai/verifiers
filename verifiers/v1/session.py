@@ -477,10 +477,6 @@ class RolloutSession:
         default_factory=dict, repr=False
     )
     """Per-peer parse cache for multi-agent team rollouts sharing one session."""
-    on_peer_refused: Callable[[str | None], str | None] | None = field(
-        default=None, repr=False
-    )
-    """Optional per-peer limit hook checked before upstream inference (refuses one peer without stopping the whole rollout)."""
     on_peer_request: Callable[[str | None], Any] | None = field(
         default=None, repr=False
     )

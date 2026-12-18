@@ -97,7 +97,6 @@ class TeamBus:
         self._seq = 0
         self.closed = False
         self.turn_paused = False
-        self.capped_peers: set[str] = set()
         self.dms = 0
         self.broadcasts = 0
         self.notes = 0
@@ -137,10 +136,6 @@ class TeamBus:
         state.status = status
         if status in ("idle", "done", "waiting"):
             self._notify_quiescent_waiters()
-
-    def mark_capped(self, peer_id: str) -> None:
-        self._require_peer(peer_id)
-        self.capped_peers.add(peer_id)
 
     def pause_turn(self) -> None:
         """End the current outer turn and release waiting/idle peer runners without closing the bus."""
@@ -439,7 +434,6 @@ class TeamBus:
             "silent_peer_rate": len(silent_peers) / size if size else 0.0,
             "silent_team": messages_sent == 0,
             "wake_ups": sum(st.wake_ups for st in self.peers.values()),
-            "capped_peers": sorted(self.capped_peers),
             "peer_turns": {pid: st.turns for pid, st in self.peers.items()},
             "peer_roots": {
                 pid: st.root_node

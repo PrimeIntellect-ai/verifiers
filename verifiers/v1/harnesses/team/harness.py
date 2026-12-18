@@ -82,10 +82,6 @@ class TeamHarnessConfig(HarnessConfig):
     size_scope: Literal["task", "rollout"] = "task"
     """Sampling granularity when `sizes` is set. `"task"` hashes `(size_seed, task_key)` so
     every rollout in a GRPO group gets the same team size; `"rollout"` samples per rollout."""
-    max_calls_per_peer: int | None = Field(None, ge=1)
-    """Optional per-peer model-call ceiling enforced at interception before upstream
-    inference. Stops only the capped peer cleanly (notifying `peer_0`) without aborting
-    the rest of the team."""
     harness: SerializeAsAny[HarnessConfig] = Field(default_factory=BashHarnessConfig)
     """Inner harness config executed by every peer in the team."""
     isolated_home: bool = True
@@ -269,7 +265,7 @@ class TeamHarnessSession(HarnessSession):
         self._solo_session: HarnessSession | None = None
         self._resolved_size: int | None = None
         self._turn_count: int = 0
-        self._prev_hooks: tuple[Any, Any, Any] | None = None
+        self._prev_hooks: tuple[Any, Any] | None = None
         self._can_steer: dict[str, bool] = {}
         self._transcript_tasks: set[asyncio.Task[Any]] = set()
         self._transcript_locks: dict[str, asyncio.Lock] = {}
@@ -333,22 +329,12 @@ class TeamHarnessSession(HarnessSession):
         self._transcript_tasks.add(task)
         task.add_done_callback(self._transcript_tasks.discard)
 
-    def _install_session_hooks(self, bus: TeamBus) -> tuple[Any, Any, Any]:
+    def _install_session_hooks(self, bus: TeamBus) -> tuple[Any, Any]:
         session = self.rollout_session
         if session is None:
-            return None, None, None
-        prev_on_refused = session.on_peer_refused
+            return None, None
         prev_on_request = session.on_peer_request
         prev_on_commit = session.on_peer_commit
-        max_calls = self.team_harness.config.max_calls_per_peer
-
-        def _on_refused(peer_id: str | None) -> str | None:
-            if max_calls is None or peer_id is None or peer_id not in bus.peers:
-                return None
-            if bus.peers[peer_id].turns >= max_calls:
-                bus.mark_capped(peer_id)
-                return "max_calls_per_peer"
-            return None
 
         def _on_request(peer_id: str | None) -> Any:
             if peer_id is None or peer_id not in bus.peers:
@@ -378,15 +364,13 @@ class TeamHarnessSession(HarnessSession):
             self.trace.info.setdefault("team_peer_nodes", {})[str(node)] = peer_id
             self._schedule_transcript_append(peer_id, node)
 
-        session.on_peer_refused = _on_refused
         session.on_peer_request = _on_request
         session.on_peer_commit = _on_commit
-        return prev_on_refused, prev_on_request, prev_on_commit
+        return prev_on_request, prev_on_commit
 
-    def _restore_session_hooks(self, previous: tuple[Any, Any, Any]) -> None:
+    def _restore_session_hooks(self, previous: tuple[Any, Any]) -> None:
         if self.rollout_session is not None:
             (
-                self.rollout_session.on_peer_refused,
                 self.rollout_session.on_peer_request,
                 self.rollout_session.on_peer_commit,
             ) = previous
@@ -517,7 +501,6 @@ class TeamHarnessSession(HarnessSession):
             "silent_peer_rate": 1.0,
             "silent_team": True,
             "wake_ups": 0,
-            "capped_peers": [],
         }
 
     async def _ensure_team_started(self, size: int) -> TeamBus:
@@ -630,12 +613,6 @@ class TeamHarnessSession(HarnessSession):
             p_tool_url = _peer_tool_interception_url(self.tool_interception_url, pid)
             p_mcp = {**self.mcp_urls, "team": self._peer_team_mcp_urls[pid]}
 
-            if pid in bus.capped_peers:
-                bus.set_status(pid, "done")
-                if is_lead:
-                    await _finish_lead(pid)
-                return
-
             try:
                 if is_lead:
                     bus.set_status(pid, "running")
@@ -690,7 +667,6 @@ class TeamHarnessSession(HarnessSession):
                     skip_initial_report = False
                     if (
                         not can_wake
-                        or pid in bus.capped_peers
                         or bus.closed
                         or bus.turn_paused
                         or self.trace.stop_condition is not None
@@ -733,19 +709,6 @@ class TeamHarnessSession(HarnessSession):
                 raise
             except Exception:
                 bus.set_status(pid, "done")
-                if pid in bus.capped_peers:
-                    if is_lead:
-                        await _finish_lead(pid)
-                    else:
-                        with contextlib.suppress(Exception):
-                            await bus.send_message(
-                                pid,
-                                bus.lead_id,
-                                f"{pid} reached its per-peer call cap ({cfg.max_calls_per_peer}) and stopped.",
-                                kind="notice",
-                                sender_node=bus.peers[pid].last_node,
-                            )
-                    return
                 if self.trace.stop_condition is not None or lead_done.is_set():
                     return
                 bus.close()
@@ -877,7 +840,6 @@ class TeamHarness(Harness[TeamHarnessConfig]):
                     "team_silent_peer_rate": float(team["silent_peer_rate"]),
                     "team_silent_team": float(bool(team["silent_team"])),
                     "team_wake_ups": float(team["wake_ups"]),
-                    "team_capped_peers": float(len(team.get("capped_peers", []))),
                 }
             )
 

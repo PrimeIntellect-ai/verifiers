@@ -916,55 +916,27 @@ def test_team_mixed_size_sampling_config_and_group_consistency() -> None:
 
 
 @pytest.mark.asyncio
-async def test_team_max_calls_per_peer_caps_runaway_teammate_cleanly() -> None:
-    """`max_calls_per_peer` stops a looping teammate cleanly without aborting the team."""
-    peer1_calls = 0
+async def test_team_shared_max_turns_stops_whole_team_cleanly() -> None:
+    """Shared `RolloutLimits(max_turns=...)` caps total team turns and marks the trace truncated."""
+    calls = 0
 
     async def handle_chat(request: web.Request) -> web.Response:
-        nonlocal peer1_calls
+        nonlocal calls
+        calls += 1
         body = await request.json()
-        messages = body["messages"]
         stream = bool(body.get("stream"))
-        full_text = "\n".join(str(m.get("content", "")) for m in messages)
-
-        if "You are `peer_1`" in full_text:
-            peer1_calls += 1
-            # Keep issuing tool calls so NullHarness tries to make another model call.
-            return _chat_completion_response(
-                tool_calls=[
-                    {
-                        "id": f"p1_call_{peer1_calls}",
-                        "type": "function",
-                        "function": {
-                            "name": "team_send_message",
-                            "arguments": json.dumps(
-                                {"to": "board", "text": f"note-{peer1_calls}"}
-                            ),
-                        },
-                    }
-                ],
-                stream=stream,
-            )
-
-        # peer_0 waits for peer_1's cap notice, then finishes cleanly.
-        tool_msgs = [m for m in messages if m.get("role") == "tool"]
-        if not tool_msgs:
-            return _chat_completion_response(
-                tool_calls=[
-                    {
-                        "id": "p0_wait",
-                        "type": "function",
-                        "function": {
-                            "name": "team_wait_messages",
-                            "arguments": json.dumps({"timeout_s": 5.0}),
-                        },
-                    }
-                ],
-                stream=stream,
-            )
-        assert "per-peer call cap" in str(tool_msgs[-1].get("content", ""))
         return _chat_completion_response(
-            content="LEAD FINISHED AFTER PEER CAP", stream=stream
+            tool_calls=[
+                {
+                    "id": f"call_{calls}",
+                    "type": "function",
+                    "function": {
+                        "name": "team_send_message",
+                        "arguments": json.dumps({"to": "board", "text": f"n-{calls}"}),
+                    },
+                }
+            ],
+            stream=stream,
         )
 
     mock_app = web.Application()
@@ -980,13 +952,12 @@ async def test_team_max_calls_per_peer_caps_runaway_teammate_cleanly() -> None:
     try:
         harness_cfg = TeamHarnessConfig(
             size=2,
-            max_calls_per_peer=2,
             harness=NullHarnessConfig(id="null"),
             peer_transcripts=False,
             isolated_home=False,
         )
         rollout = Rollout(
-            task=_SimpleTask(TaskData(prompt="Test per-peer cap.")),
+            task=_SimpleTask(TaskData(prompt="Test shared team turn cap.")),
             harness=load_harness(harness_cfg),
             route=ModelRoute(
                 ctx=ModelContext(
@@ -1002,7 +973,7 @@ async def test_team_max_calls_per_peer_caps_runaway_teammate_cleanly() -> None:
             agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
             interception=interception,
             timeouts=RolloutTimeouts(),
-            limits=RolloutLimits(),
+            limits=RolloutLimits(max_turns=3),
         )
         assert await rollout.open()
         await rollout.step()
@@ -1010,12 +981,9 @@ async def test_team_max_calls_per_peer_caps_runaway_teammate_cleanly() -> None:
 
         trace = rollout.trace
         assert not trace.has_error
-        assert trace.stop_condition is None
-        assert peer1_calls == 2
-        assert trace.last_reply == "LEAD FINISHED AFTER PEER CAP"
-        assert trace.info["team"]["capped_peers"] == ["peer_1"]
-        await rollout.harness.score(trace, rollout.runtime)
-        assert trace.metrics["team_capped_peers"] == 1.0
+        assert trace.stop_condition == "max_turns"
+        assert trace.is_truncated is True
+        assert trace.num_turns == 3
     finally:
         await interception.stop()
         await runner.cleanup()
