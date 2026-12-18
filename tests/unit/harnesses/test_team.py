@@ -1118,3 +1118,107 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
     finally:
         await interception.stop()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_harness_isolates_prime_agent_acp_peers() -> None:
+    """Each peer gets its own trace.id-derived state dir, daemon socket, models.json,
+    system prompt, and ACP runner dir when wrapping PrimeAgentHarness (and other CLI/ACP
+    harnesses), while sharing one rollout Trace and cleaning up every peer."""
+    from verifiers.v1.acp import ACPHarnessSession
+    from verifiers.v1.harnesses.prime_agent.harness import (
+        ENV_AGENT_DIR,
+        PrimeAgentHarness,
+        PrimeAgentHarnessConfig,
+    )
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+    from verifiers.v1.trace import AgentInfo, Trace, TraceTask
+
+    harness_cfg = TeamHarnessConfig(
+        size=2,
+        harness=PrimeAgentHarnessConfig(id="prime_agent"),
+        peer_transcripts=False,
+        isolated_home=True,
+    )
+    team = load_harness(harness_cfg)
+    assert isinstance(team.inner, PrimeAgentHarness)
+
+    backend = SubprocessBackend(SubprocessConfig())
+    await backend.start()
+    runtime = backend.bind()
+    data = TaskData(prompt="Collaborate on the repo.", system_prompt="Base system.")
+    trace = Trace(
+        id="trace-pa-isolation-test",
+        agent=AgentInfo(config=AgentConfig(harness=harness_cfg)),
+        task=TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(
+        model="openai/gpt-5",
+        client=EvalClientConfig(
+            base_url="http://127.0.0.1:8000/v1",
+            api_key_var="EMPTY",
+        ),
+        sampling=SamplingConfig(max_tokens=128),
+    )
+
+    session = await team.session(
+        ctx,
+        trace,
+        runtime,
+        "http://127.0.0.1:9999/v1",
+        "secret-key",
+        {},
+        data,
+    )
+    try:
+        await session._ensure_team_started(2)
+        s0 = session._peer_sessions["peer_0"]
+        s1 = session._peer_sessions["peer_1"]
+        assert isinstance(s0, ACPHarnessSession)
+        assert isinstance(s1, ACPHarnessSession)
+
+        # 1) ACP runner dirs and PrimeAgent state dirs / daemon sockets are completely disjoint.
+        assert s0._dir != s1._dir
+        assert s0._dir.endswith("-peer_0")
+        assert s1._dir.endswith("-peer_1")
+
+        dir0 = s0.config.env[ENV_AGENT_DIR]
+        dir1 = s1.config.env[ENV_AGENT_DIR]
+        assert dir0 != dir1
+        sock0 = s0.config.command[s0.config.command.index("--daemon-socket") + 1]
+        sock1 = s1.config.command[s1.config.command.index("--daemon-socket") + 1]
+        assert sock0 != sock1
+
+        # 2) models.json points each peer to its own /team/{peer_id} interception prefix.
+        m0 = json.loads((await runtime.read(f"{dir0}/models.json")).decode())
+        m1 = json.loads((await runtime.read(f"{dir1}/models.json")).decode())
+        assert (
+            m0["providers"]["openai"]["baseUrl"] == "http://127.0.0.1:9999/team/peer_0"
+        )
+        assert (
+            m1["providers"]["openai"]["baseUrl"] == "http://127.0.0.1:9999/team/peer_1"
+        )
+
+        # 3) Each peer gets its own role-specific system prompt and peer-scoped team MCP URL.
+        sp0 = (await runtime.read(f"{dir0}/system-prompt.md")).decode()
+        sp1 = (await runtime.read(f"{dir1}/system-prompt.md")).decode()
+        assert "You are `peer_0` (the team lead" in sp0
+        assert "You are `peer_1` (a teammate)" in sp1
+        assert s0.mcp_urls["team"] != s1.mcp_urls["team"]
+
+        # 4) Non-lead peer cannot clobber trace.root_reply, while shared trace.info/calls work.
+        s0.trace.root_reply = "LEAD_ANSWER"
+        s1.trace.root_reply = "TEAMMATE_NOISE"
+        assert trace.root_reply == "LEAD_ANSWER"
+        s1.trace.info["shared_marker"] = True
+        assert trace.info["shared_marker"] is True
+    finally:
+        await session.close()
+        await team.cleanup(trace, runtime)
+        await backend.stop()
+
+    # 5) cleanup() removed both peer state directories cleanly.
+    import os
+
+    assert not os.path.exists(dir0)
+    assert not os.path.exists(dir1)

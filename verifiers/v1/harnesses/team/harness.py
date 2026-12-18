@@ -22,7 +22,7 @@ import asyncio
 import contextlib
 import shlex
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from pydantic import Field, FiniteFloat, SerializeAsAny, model_validator
@@ -182,6 +182,42 @@ def _extract_peer_reply(trace: Trace, node_idx: int | None) -> str:
     return ""
 
 
+class _PeerTrace:
+    """Peer-scoped view over a shared `Trace` giving each peer a unique `trace.id`.
+
+    Inner CLI/ACP harnesses (`prime_agent`, `claude_code`, `codex`, `opencode`, `pi`,
+    `ACPHarnessSession._dir`, etc.) derive per-session state directories, sockets, and
+    config paths from `trace.id`. Scoping `id` per peer isolates those directories
+    automatically while keeping `nodes`, `calls`, `info`, `stop()`, metrics, and
+    semantic edges on the single shared rollout `Trace`.
+    """
+
+    def __init__(self, trace: Trace, peer_id: str, *, lead_id: str = "peer_0") -> None:
+        object.__setattr__(self, "_trace", trace)
+        object.__setattr__(self, "_peer_id", peer_id)
+        object.__setattr__(self, "_lead_id", lead_id)
+        object.__setattr__(self, "_id", f"{trace.id}-{peer_id}")
+
+    @property
+    def id(self) -> str:
+        return object.__getattribute__(self, "_id")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_trace"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "root_reply" and (
+            object.__getattribute__(self, "_peer_id")
+            != object.__getattribute__(self, "_lead_id")
+        ):
+            return
+        setattr(object.__getattribute__(self, "_trace"), name, value)
+
+
+def _peer_trace(trace: Trace, peer_id: str, *, lead_id: str = "peer_0") -> Trace:
+    return cast(Trace, _PeerTrace(trace, peer_id, lead_id=lead_id))
+
+
 class TeamHarnessSession(HarnessSession):
     """Rollout-scoped session running N concurrent inner harness sessions on one Trace."""
 
@@ -331,7 +367,9 @@ class TeamHarnessSession(HarnessSession):
 
     async def _prepare_peer_runtime(self, peer_id: str) -> Runtime:
         if not self.team_harness.config.isolated_home or not self.inner.EXECUTES_CODE:
-            return self.runtime
+            return self.runtime.with_env(
+                {**self.runtime.env, "VF_TEAM_PEER_ID": peer_id}
+            )
         root = self.runtime.temp_path(f"vf-team-{self.trace.id[:12]}-{peer_id}")
         home = f"{root}/home"
         tmp = f"{root}/tmp"
@@ -416,7 +454,7 @@ class TeamHarnessSession(HarnessSession):
         )
         result = await self.inner.launch(
             self.ctx,
-            self.trace,
+            _peer_trace(self.trace, peer_id, lead_id=bus.lead_id),
             peer_runtime,
             peer_endpoint,
             self.secret,
@@ -516,7 +554,7 @@ class TeamHarnessSession(HarnessSession):
             )
             sess = await self.inner.session(
                 self.ctx,
-                self.trace,
+                _peer_trace(self.trace, pid, lead_id=bus.lead_id),
                 self._peer_runtimes[pid],
                 p_endpoint,
                 self.secret,
@@ -777,7 +815,12 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         await self.inner.setup(runtime)
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await self.inner.cleanup(trace, runtime)
+        if self.config.size == 1:
+            await self.inner.cleanup(trace, runtime)
+            return
+        for i in range(self.config.size):
+            with contextlib.suppress(Exception):
+                await self.inner.cleanup(_peer_trace(trace, f"peer_{i}"), runtime)
 
     async def score(self, trace: Trace, runtime: Runtime) -> None:
         await self.inner.score(trace, runtime)
