@@ -587,6 +587,13 @@ class Rollout:
                     logger.debug(
                         "Set up task in %s", format_time(time.perf_counter() - started)
                     )
+                    if self._restore is not None and self._restore.session is not None:
+                        # Trace-only restore reran task.setup to provision a fresh runtime;
+                        # preserve the saved checkpoint's task state and trace info.
+                        self.trace.state = state_cls(type(self.task)).model_validate(
+                            self._restore.session["state"]
+                        )
+                        self._session.restore(self._restore.session)
                 started = time.perf_counter()
                 async with (
                     boundary(HarnessError, "harness setup"),

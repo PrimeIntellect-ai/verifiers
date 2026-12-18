@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import numpy as np
+
 import verifiers.v1 as vf
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPHarnessSession
 from verifiers.v1.clients import ModelContext, ModelRoute
