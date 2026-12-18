@@ -434,6 +434,16 @@ class HarnessSession:
         one. `state` is what `memory_state` returned when the snapshot was taken."""
         self._attached = state
 
+    def idle_state(self) -> dict[str, Any] | None:
+        """What `reattach_idle` needs to continue this session between segments in a
+        box restored from an idle memory snapshot, or None when no live harness state
+        persists between segments."""
+        return None
+
+    def reattach_idle(self, state: dict[str, Any]) -> None:
+        """Prepare this new session to continue from an idle between-segment memory
+        snapshot (`idle_state`)."""
+
     async def _continue(self, state: dict[str, Any]) -> ProgramResult:
         return await self.runtime.attach(state["job"], program=self.program)
 
