@@ -104,6 +104,27 @@ class ModeledClockConfig(BaseConfig):
     """Hard modeled-time budget in seconds (`RolloutLimits.max_modeled_time`)."""
     sync_runtime_clock: bool = False
     """If True, call `Runtime.sync_clock(epoch_seconds)` whenever virtual time advances."""
+    max_clock_skew_seconds: float | None = Field(default=None, ge=0.0)
+    """Optional safety bound (seconds from real UTC) applied when syncing the guest OS clock.
+
+    Useful when sandbox code talks to clock-skew-sensitive external services (TLS,
+    AWS SigV4, OAuth/JWTs). Leaves `VirtualClock` itself unclamped and exact.
+    """
+    freeze_background_jobs: bool = False
+    """If True, freeze non-harness background processes in the runtime while an LLM
+    request exceeds its modeled latency budget, and unfreeze on completion."""
+    catch_up_background_jobs: bool = True
+    """When `freeze_background_jobs=True` and background jobs are running, let them
+    run up to the turn's exact modeled latency `T_mod` before returning the LLM reply
+    (exiting early if all background jobs finish)."""
+
+    def clamp_sync_epoch(self, epoch_seconds: float, *, real_now: float) -> float:
+        """Clamp `epoch_seconds` within `±max_clock_skew_seconds` of `real_now` when set."""
+        if self.max_clock_skew_seconds is None:
+            return epoch_seconds
+        lo = real_now - self.max_clock_skew_seconds
+        hi = real_now + self.max_clock_skew_seconds
+        return min(max(epoch_seconds, lo), hi)
 
     def resolve_model(self, model_name: str | None) -> ModelClockConfig:
         """Resolve latency parameters for `model_name` using overrides when present."""

@@ -21,7 +21,7 @@ import hashlib
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -254,7 +254,10 @@ def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
 
 
 async def _collect_stream(
-    dialect: Dialect, reply: RelayReply
+    dialect: Dialect,
+    reply: RelayReply,
+    *,
+    on_chunk: Callable[[bytes], None] | None = None,
 ) -> tuple[Response, bytes]:
     """Read a relayed provider stream whole: the assembled response and the events to serve
     for it. Comment-only events (the provider's own keepalives) are dropped; the served
@@ -266,6 +269,8 @@ async def _collect_stream(
         async for chunk in reply.chunks:
             if not any(line.startswith(b"data:") for line in chunk.splitlines()):
                 continue
+            if on_chunk is not None:
+                on_chunk(chunk)
             events += chunk
             saw_terminal |= dialect.is_terminal_event(chunk)
             if parser.on_done is not None and is_sse_done_event(chunk):
@@ -1053,7 +1058,10 @@ class InterceptionServer(Interception):
             return served
 
         async def call_upstream(
-            body: dict, turn: graph.PendingTurn | None = None
+            body: dict,
+            turn: graph.PendingTurn | None = None,
+            *,
+            on_chunk: Callable[[bytes], None] | None = None,
         ) -> tuple[Response, bytes | None]:
             if relay:
                 reply = await client.relay(
@@ -1062,7 +1070,7 @@ class InterceptionServer(Interception):
                     headers=upstream_headers,
                     session_id=upstream_session_id,
                 )
-                return await _collect_stream(dialect, reply)
+                return await _collect_stream(dialect, reply, on_chunk=on_chunk)
             return (
                 await client.get_response(
                     dialect,
@@ -1202,9 +1210,29 @@ class InterceptionServer(Interception):
             node: int | None = None
             error: Exception | None = None
             started = time.time()
+            bg_guard = None
+            if session.clock is not None and session.bg_jobs is not None:
+                parent_node = turn.prefix_node_ids[-1] if turn.prefix_node_ids else None
+                prompt_tokens_est = max(0, len(json.dumps(body)) // 5)
+                budget = session.clock.estimate_prefill_seconds(
+                    session.trace,
+                    parent_node,
+                    model,
+                    prompt_tokens_est=prompt_tokens_est,
+                )
+                bg_guard = session.bg_jobs.start_turn(
+                    budget, model_cfg=session.clock.config.resolve_model(model)
+                )
             try:
                 try:
-                    call_response, events = await call_upstream(body, turn)
+                    on_chunk = (
+                        (lambda _chunk: bg_guard.extend_tokens(1))
+                        if bg_guard is not None
+                        else None
+                    )
+                    call_response, events = await call_upstream(
+                        body, turn, on_chunk=on_chunk
+                    )
                     usage = call_response.usage
                     logger.debug(
                         "Served turn in %s tool_calls=%d%s",
@@ -1315,6 +1343,17 @@ class InterceptionServer(Interception):
                     policy_paths=policy_paths,
                     acp=acp,
                 )
+                if bg_guard is not None:
+                    if (
+                        served is not None
+                        and error is None
+                        and session.clock is not None
+                        and not session.released
+                        and not session.stopped
+                    ):
+                        await bg_guard.finish(session.clock.last_model_latency)
+                    else:
+                        await bg_guard.abort()
             assert served is not None
             return served
 

@@ -35,7 +35,11 @@ from pydantic import TypeAdapter
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, ModelContext, ModelRoute
-from verifiers.v1.clock import MODELED_TIME_INFO_KEY, VirtualClock
+from verifiers.v1.clock import (
+    MODELED_TIME_INFO_KEY,
+    BackgroundJobController,
+    VirtualClock,
+)
 from verifiers.v1.configs.harness import DialectName
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
@@ -397,6 +401,8 @@ class RolloutSession:
     limits: RolloutLimits = field(default_factory=RolloutLimits)
     clock: VirtualClock | None = None
     """Optional online modeled virtual clock updated on every recorded model call."""
+    bg_jobs: BackgroundJobController | None = field(default=None, repr=False)
+    """Optional controller that freezes/catches up runtime background jobs during LLM calls."""
     request_interceptors: list[Callable] = field(default_factory=list)
     response_interceptors: list[Callable] = field(default_factory=list)
     request_stops: list[Callable] = field(default_factory=list)

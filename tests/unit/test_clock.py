@@ -13,6 +13,7 @@ from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.clock import (
     MODELED_TIME_INFO_KEY,
     TOOL_EVENTS_INFO_KEY,
+    BackgroundJobController,
     VirtualClock,
 )
 from verifiers.v1.configs.agent import AgentConfig
@@ -534,3 +535,261 @@ def test_virtual_clock_semantic_parents_compaction_and_subagents() -> None:
     assert snap["elapsed_seconds"] == pytest.approx(11.21)
     assert snap["tool_seconds"] == pytest.approx(0.0)
     assert VirtualClock(cfg).replay(trace)["elapsed_seconds"] == pytest.approx(11.21)
+
+
+def test_clamp_sync_epoch_respects_max_clock_skew() -> None:
+    unclamped = ModeledClockConfig()
+    assert unclamped.clamp_sync_epoch(2_000.0, real_now=1_000.0) == pytest.approx(
+        2_000.0
+    )
+
+    clamped = ModeledClockConfig(max_clock_skew_seconds=240.0)
+    assert clamped.clamp_sync_epoch(2_000.0, real_now=1_000.0) == pytest.approx(1_240.0)
+    assert clamped.clamp_sync_epoch(500.0, real_now=1_000.0) == pytest.approx(760.0)
+    assert clamped.clamp_sync_epoch(1_100.0, real_now=1_000.0) == pytest.approx(1_100.0)
+
+
+@pytest.mark.asyncio
+async def test_background_job_controller_freezes_slow_llm_and_catches_up() -> None:
+    events: list[str] = []
+    job_count = 2
+
+    async def freeze_fn() -> int:
+        events.append("freeze")
+        return job_count
+
+    async def unfreeze_fn() -> bool:
+        events.append("unfreeze")
+        return True
+
+    async def count_fn() -> int:
+        return job_count
+
+    controller = BackgroundJobController(
+        freeze_fn=freeze_fn,
+        unfreeze_fn=unfreeze_fn,
+        count_fn=count_fn,
+        catch_up=True,
+        poll_interval=0.02,
+    )
+    # Slow LLM: budget=0.03s, real LLM waits 0.12s -> freezes at ~0.03s.
+    # Exact T_mod = 0.09s -> after unfreeze, tops up ~0.06s.
+    guard = controller.start_turn(0.03)
+    await asyncio.sleep(0.10)
+    assert guard.did_freeze is True
+    assert controller.is_frozen is True
+    assert events == ["freeze"]
+
+    t_before_finish = asyncio.get_running_loop().time()
+    await guard.finish(0.09)
+    finish_elapsed = asyncio.get_running_loop().time() - t_before_finish
+
+    assert controller.is_frozen is False
+    assert events == ["freeze", "unfreeze"]
+    assert finish_elapsed >= 0.03  # caught up remaining T_mod - t_ran
+
+
+@pytest.mark.asyncio
+async def test_background_job_controller_fast_llm_exits_early_when_job_finishes() -> (
+    None
+):
+    calls = {"freeze": 0, "unfreeze": 0, "count": 0}
+    job_alive = True
+
+    async def freeze_fn() -> int:
+        calls["freeze"] += 1
+        return 1 if job_alive else 0
+
+    async def unfreeze_fn() -> bool:
+        calls["unfreeze"] += 1
+        return True
+
+    async def count_fn() -> int:
+        calls["count"] += 1
+        return 1 if job_alive else 0
+
+    controller = BackgroundJobController(
+        freeze_fn=freeze_fn,
+        unfreeze_fn=unfreeze_fn,
+        count_fn=count_fn,
+        catch_up=True,
+        poll_interval=0.02,
+    )
+    guard = controller.start_turn(5.0)  # Fast LLM finishes well before budget
+
+    async def stop_job_soon() -> None:
+        nonlocal job_alive
+        await asyncio.sleep(0.04)
+        job_alive = False
+
+    stopper = asyncio.create_task(stop_job_soon())
+    t0 = asyncio.get_running_loop().time()
+    await guard.finish(2.0)  # Would wait 2s if job stayed alive, but exits early!
+    elapsed = asyncio.get_running_loop().time() - t0
+    await stopper
+
+    assert calls["freeze"] == 0
+    assert calls["unfreeze"] == 0
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_background_job_controller_noop_when_no_jobs() -> None:
+    calls = {"freeze": 0, "unfreeze": 0}
+
+    async def freeze_fn() -> int:
+        calls["freeze"] += 1
+        return 0  # No background jobs running
+
+    async def unfreeze_fn() -> bool:
+        calls["unfreeze"] += 1
+        return True
+
+    async def count_fn() -> int:
+        return 0
+
+    controller = BackgroundJobController(
+        freeze_fn=freeze_fn,
+        unfreeze_fn=unfreeze_fn,
+        count_fn=count_fn,
+        catch_up=True,
+    )
+    guard = controller.start_turn(0.02)
+    await asyncio.sleep(0.06)
+    assert guard.did_freeze is False
+    assert controller.is_frozen is False
+
+    t0 = asyncio.get_running_loop().time()
+    await guard.finish(2.0)
+    assert asyncio.get_running_loop().time() - t0 < 0.2
+    assert calls["freeze"] == 1
+    assert calls["unfreeze"] == 0
+
+
+@pytest.mark.asyncio
+async def test_background_job_controller_streaming_extends_deadline() -> None:
+    frozen = False
+
+    async def freeze_fn() -> int:
+        nonlocal frozen
+        frozen = True
+        return 1
+
+    async def unfreeze_fn() -> bool:
+        return True
+
+    async def count_fn() -> int:
+        return 0
+
+    controller = BackgroundJobController(
+        freeze_fn=freeze_fn,
+        unfreeze_fn=unfreeze_fn,
+        count_fn=count_fn,
+        catch_up=False,
+    )
+    model_cfg = ModelClockConfig(output_tokens_per_second=20.0)  # 0.05s / token
+    guard = controller.start_turn(0.04, model_cfg=model_cfg)
+    for _ in range(4):
+        await asyncio.sleep(0.02)
+        guard.extend_tokens(1)
+    await guard.finish(0.24)
+    assert frozen is False
+    assert guard.did_freeze is False
+
+
+@pytest.mark.asyncio
+async def test_background_job_controller_abort_and_parallel_subagent_unfreeze() -> None:
+    events: list[str] = []
+
+    async def freeze_fn() -> int:
+        events.append("freeze")
+        return 1
+
+    async def unfreeze_fn() -> bool:
+        events.append("unfreeze")
+        return True
+
+    async def count_fn() -> int:
+        return 0
+
+    controller = BackgroundJobController(
+        freeze_fn=freeze_fn,
+        unfreeze_fn=unfreeze_fn,
+        count_fn=count_fn,
+        catch_up=False,
+    )
+    # Parallel subagents: A freezes, B finishes first -> immediately unfreezes so B can run tools.
+    guard_a = controller.start_turn(0.02)
+    guard_b = controller.start_turn(5.0)
+    await asyncio.sleep(0.05)
+    assert controller.is_frozen is True
+
+    await guard_b.finish(0.05)
+    assert controller.is_frozen is False
+    assert events == ["freeze", "unfreeze"]
+
+    # Abort path (error/cancel) + teardown safety net
+    await guard_a.abort()
+    await controller.ensure_unfrozen()
+    assert controller.is_frozen is False
+
+
+@pytest.mark.asyncio
+async def test_prime_backend_freeze_sdk_and_fallback() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from verifiers.v1.configs.runtime import PrimeConfig
+    from verifiers.v1.runtimes.backends.prime import PrimeBackend
+
+    # 1) New prime-sandboxes SDK path
+    backend = PrimeBackend(PrimeConfig())
+    backend.info.id = "sbx-frz-1"
+    backend._client = SimpleNamespace(
+        snapshot_process_ids=AsyncMock(return_value=[1, 100, 150]),
+        freeze_processes=AsyncMock(
+            return_value=SimpleNamespace(frozen=True, process_count=2)
+        ),
+        unfreeze_processes=AsyncMock(
+            return_value=SimpleNamespace(frozen=False, process_count=2)
+        ),
+        get_freeze_status=AsyncMock(
+            return_value=SimpleNamespace(frozen=False, process_count=1)
+        ),
+    )
+
+    assert await backend.snapshot_process_ids() == [1, 100, 150]
+    assert await backend.freeze_processes(exclude_pids=[200]) == 2
+    backend._client.freeze_processes.assert_awaited_once_with(
+        "sbx-frz-1", exclude_pids=[1, 100, 150, 200]
+    )
+    assert await backend.count_background_processes() == 1
+    assert await backend.unfreeze_processes() is True
+
+    # 2) Fallback execute_command path on older prime-sandboxes SDK
+    backend2 = PrimeBackend(PrimeConfig())
+    backend2.info.id = "sbx-frz-2"
+    backend2._client = SimpleNamespace(
+        execute_command=AsyncMock(
+            side_effect=[
+                SimpleNamespace(exit_code=0, stdout='{"pids": [1, 50]}\n', stderr=""),
+                SimpleNamespace(
+                    exit_code=0,
+                    stdout='{"frozen": true, "process_count": 3}\n',
+                    stderr="",
+                ),
+                SimpleNamespace(
+                    exit_code=0,
+                    stdout='{"frozen": false, "process_count": 3}\n',
+                    stderr="",
+                ),
+            ]
+        )
+    )
+    assert await backend2.snapshot_process_ids() == [1, 50]
+    assert await backend2.freeze_processes() == 3
+    assert await backend2.unfreeze_processes() is True
+    assert all(
+        call.kwargs["user"] == "root"
+        for call in backend2._client.execute_command.await_args_list
+    )
