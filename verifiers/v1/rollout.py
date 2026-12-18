@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import logging
 import time
 import uuid
@@ -583,6 +584,10 @@ class Rollout:
                         self.trace.state = state_cls(type(self.task)).model_validate(
                             self._restore.session["state"]
                         )
+                        if "info" in self._restore.session:
+                            self.trace.info = copy.deepcopy(
+                                self._restore.session["info"]
+                            )
                         self._session.restore(self._restore.session)
                 started = time.perf_counter()
                 async with (
