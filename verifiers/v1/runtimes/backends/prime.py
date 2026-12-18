@@ -241,6 +241,8 @@ class PrimeBackend(RuntimeBackend):
         self.boot_offline: bool = False
         self._applied_egress: dict[str, list[str]] | None = None
         self._egress_lock = asyncio.Lock()
+        self._clock_lock = asyncio.Lock()
+        self._latest_clock_epoch: float | None = None
         self._awake = asyncio.Event()
         """Cleared while a memory snapshot stops the box: the platform refuses every
         call into a stopped box, so calls wait for it."""
@@ -846,6 +848,57 @@ class PrimeBackend(RuntimeBackend):
             policy.get("allow"),
             policy.get("deny"),
         )
+
+    async def sync_clock(self, epoch_seconds: float) -> bool:
+        """Synchronize the Prime microVM guest clock (`CLOCK_REALTIME`) to `epoch_seconds`.
+
+        Uses `AsyncSandboxClient.set_clock` when available in `prime-sandboxes`, falling
+        back to a root `clock_settime` / `date -u -s` command on older SDK releases.
+        Serialized with a monotonic high-water mark so concurrent advances never step
+        the guest clock backwards.
+        """
+        if self.stopped or not self.info.id or self._client is None:
+            return False
+        target = float(epoch_seconds)
+        if not math.isfinite(target) or target < 0.0:
+            return False
+        async with self._clock_lock:
+            if (
+                self._latest_clock_epoch is not None
+                and target < self._latest_clock_epoch
+            ):
+                return True
+            await self._awake.wait()
+            if self.stopped or not self.info.id or self._client is None:
+                return False
+            try:
+                set_clock = getattr(self._client, "set_clock", None)
+                if callable(set_clock):
+                    await set_clock(self.info.id, target)
+                else:
+                    epoch_str = f"{target:.6f}"
+                    epoch_int = int(target)
+                    cmd = (
+                        "if command -v python3 >/dev/null 2>&1; then "
+                        "python3 -c 'import time; "
+                        f"time.clock_settime(time.CLOCK_REALTIME, {epoch_str})'; "
+                        f"else date -u -s '@{epoch_str}' >/dev/null 2>&1 "
+                        f"|| date -u -s '@{epoch_int}'; fi"
+                    )
+                    res = await self._client.execute_command(
+                        self.info.id, cmd, user="root", timeout=15
+                    )
+                    if getattr(res, "exit_code", 1) != 0:
+                        return False
+            except Exception as e:
+                logger.warning(
+                    "Failed to sync clock on prime sandbox %s: %s",
+                    self.info.id,
+                    e,
+                )
+                return False
+            self._latest_clock_epoch = target
+            return True
 
     async def run(
         self,

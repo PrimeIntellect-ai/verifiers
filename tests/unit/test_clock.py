@@ -421,3 +421,41 @@ async def test_interception_server_clock_endpoint_and_stop_enforcement() -> None
         finally:
             server.unregister(model_secret, state_secret)
             server.unregister(plain_secret, "")
+
+
+@pytest.mark.asyncio
+async def test_prime_backend_sync_clock_sdk_and_fallback() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from verifiers.v1.runtimes.backends.prime import PrimeBackend
+
+    def _make_backend(client) -> PrimeBackend:
+        backend = object.__new__(PrimeBackend)
+        backend.stopped = False
+        backend.info = SimpleNamespace(id="sbx-clock-1")
+        backend._client = client
+        backend._clock_lock = asyncio.Lock()
+        backend._latest_clock_epoch = None
+        backend._awake = asyncio.Event()
+        backend._awake.set()
+        return backend
+
+    # 1. Uses AsyncSandboxClient.set_clock when available and ignores stale lower epochs
+    sdk_client = SimpleNamespace(set_clock=AsyncMock())
+    backend = _make_backend(sdk_client)
+    assert await backend.sync_clock(1_800_000_010.0) is True
+    assert await backend.sync_clock(1_800_000_005.0) is True
+    sdk_client.set_clock.assert_awaited_once_with("sbx-clock-1", 1_800_000_010.0)
+
+    # 2. Falls back to execute_command(..., user="root") on older prime-sandboxes releases
+    legacy_client = SimpleNamespace(
+        execute_command=AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    )
+    legacy = _make_backend(legacy_client)
+    assert await legacy.sync_clock(1_800_000_020.5) is True
+    legacy_client.execute_command.assert_awaited_once()
+    args, kwargs = legacy_client.execute_command.call_args
+    assert args[0] == "sbx-clock-1"
+    assert "time.clock_settime(time.CLOCK_REALTIME, 1800000020.500000)" in args[1]
+    assert kwargs["user"] == "root"
