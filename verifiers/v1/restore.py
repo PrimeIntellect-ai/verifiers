@@ -28,14 +28,14 @@ import hashlib
 import importlib
 import time
 import weakref
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
-from verifiers.v1.state import state_cls
+from verifiers.v1.state import State, state_cls
 from verifiers.v1.trace import WORKSPACE, Checkpoint, Trace
 from verifiers.v1.utils.logging import get_logger
 
@@ -87,6 +87,9 @@ class _Call:
     """What the restore point held for it, until it finishes or starts over: a save
     that takes no newer point of it keeps this one."""
 
+    def __str__(self) -> str:
+        return f"{self.seat} call {self.n}"
+
 
 @dataclass
 class EpisodeCalls:
@@ -114,21 +117,18 @@ class EpisodeCalls:
         call of its seat."""
         if point is None:
             return cls()
-        if "episode_point" not in point:
-            seat = (point.get("agent") or {}).get("name") or "agent"
-            point = {
-                "calls": [
-                    {
-                        "seat": seat,
-                        "n": 0,
-                        "fingerprint": None,
-                        "parent": None,
-                        "state": "running",
-                        "trace": point,
-                    }
-                ]
-            }
-        return cls(memo={(c["seat"], c["n"]): c for c in point["calls"]})
+        if "episode_point" in point:
+            return cls(memo={(c["seat"], c["n"]): c for c in point["calls"]})
+        seat = (point.get("agent") or {}).get("name") or "agent"
+        first = {
+            "seat": seat,
+            "n": 0,
+            "fingerprint": None,
+            "parent": None,
+            "state": "running",
+            "trace": point,
+        }
+        return cls(memo={(seat, 0): first})
 
     def start(
         self,
@@ -165,24 +165,15 @@ class EpisodeCalls:
         if current is not None:
             self.tasks.add(current)
         saved = None if interaction else self.memo.pop(key, None)
-        if not replay:
-            # The caller continues this call from a trace of its own.
-            saved = None
-        if saved is None:
+        if saved is None or not replay:
             return key, None
-        if (
-            saved["fingerprint"] is not None
-            and saved["fingerprint"] != call.fingerprint
-        ):
-            self.diverged = (
-                f"{seat} call {key[1]} was asked for another task than at the save"
-            )
+        if saved["fingerprint"] not in (None, call.fingerprint):
+            self.diverged = f"{call} was asked for another task than at the save"
             raise ReplayDiverged(self.diverged)
         self.consumed[key] = saved
-        if saved["state"] == "fresh":
-            return key, None
-        call.pending = saved
-        return key, saved
+        if saved["state"] != "fresh":
+            call.pending = saved
+        return key, call.pending
 
     def lost(self, key: CallKey) -> None:
         """`key`'s saved point led nowhere in a box it borrowed, which it cannot start
@@ -199,36 +190,34 @@ class EpisodeCalls:
         they run fresh."""
         if not from_saved and (own := self.calls.get(key)) is not None:
             own.pending = None
-        nested = self._nested(key)
-        for child in nested:
+        for child in self._nested(key):
             # A saved call no attempt reached yet is still in `memo`.
-            saved = self.consumed.pop(child, None) or self.memo.get(child)
-            self.memo.pop(child, None)
+            saved = self.consumed.pop(child, None) or self.memo.pop(child, None)
             self.calls.pop(child, None)
-            if from_saved and saved is not None:
-                self.memo[child] = saved
-        if from_saved:
-            # Number the seats' calls again from the first offered one; `start` skips
-            # the keys other calls hold.
-            for seat in {child[0] for child in nested}:
-                first = min(n for s, n in nested if s == seat)
-                self.counts[seat] = min(self.counts[seat], first)
+            if from_saved:
+                if saved is not None:
+                    self.memo[child] = saved
+                # Restart numbering at each seat's earliest child; skip held keys.
+                seat, n = child
+                self.counts[seat] = min(self.counts[seat], n)
 
-    def _nested(self, key: CallKey) -> list[CallKey]:
+    def _nested(self, key: CallKey, *, pending_only: bool = False) -> list[CallKey]:
         """The calls made inside `key`'s scoring, at any depth, saved or started."""
+        saved = self.memo if pending_only else self.memo | self.consumed
         parents = {
-            k: tuple(c["parent"]) if c["parent"] else None
-            for k, c in [*self.memo.items(), *self.consumed.items()]
+            k: tuple(c["parent"]) if c["parent"] else None for k, c in saved.items()
         }
-        parents.update((k, c.parent) for k, c in self.calls.items())
+        if not pending_only:
+            parents.update((k, c.parent) for k, c in self.calls.items())
+        children = defaultdict(list)
+        for child, parent in parents.items():
+            children[parent].append(child)
         found: list[CallKey] = []
         frontier = [key]
         while frontier:
-            parent = frontier.pop()
-            for child, of in parents.items():
-                if of == parent and child not in found:
-                    found.append(child)
-                    frontier.append(child)
+            nested = children.pop(frontier.pop(), [])
+            found.extend(nested)
+            frontier.extend(nested)
         return found
 
     def _next_key(self, seat: str, parent: CallKey | None, *, replay: bool) -> CallKey:
@@ -276,29 +265,20 @@ class EpisodeCalls:
         """The finished call `saved`, and the calls its scoring made, at any depth, in
         the order they finished, as traces for the episode. They keep their keys, so a
         later save of this episode holds them again."""
-        subtree: list[dict[str, Any]] = []
-        parents = [[*key]]
-        while parents:
-            parent = parents.pop()
-            for child in [c for c in self.memo.values() if c["parent"] == parent]:
-                del self.memo[(child["seat"], child["n"])]
-                self.consumed[(child["seat"], child["n"])] = child
-                subtree.append(child)
-                parents.append([child["seat"], child["n"]])
+        subtree = self._nested(key, pending_only=True)
+        for child in subtree:
+            self.consumed[child] = self.memo.pop(child)
         nested: list[Trace] = []
-        for child in sorted(subtree, key=lambda c: c["order"]):
-            child_key = (child["seat"], child["n"])
+        for child_key in sorted(subtree, key=lambda k: self.consumed[k]["order"]):
+            child = self.consumed[child_key]
+            seat, n = child_key
             # An earlier saved call of the seat that has not started keeps its key.
-            if not any(
-                seat == child["seat"] and n < child["n"] for seat, n in self.memo
-            ):
-                self.counts[child["seat"]] = max(
-                    self.counts[child["seat"]], child["n"] + 1
-                )
+            if not any(s == seat and i < n for s, i in self.memo):
+                self.counts[seat] = max(self.counts[seat], n + 1)
             trace = _finished_trace(child, _state_class(child))
             self.calls[child_key] = _Call(
-                child["seat"],
-                child["n"],
+                seat,
+                n,
                 child["fingerprint"],
                 tuple(child["parent"]),
                 trace,
@@ -311,12 +291,10 @@ class EpisodeCalls:
         return trace, nested
 
 
-def _state_class(saved: dict[str, Any]) -> type:
-    from verifiers.v1.state import State
-
+def _state_class(saved: dict[str, Any]) -> type[State]:
     module, _, name = (saved.get("state_class") or "").partition(":")
     try:
-        found = importlib.import_module(module)
+        found: Any = importlib.import_module(module)
         for part in name.split("."):
             found = getattr(found, part)
         return found
@@ -324,11 +302,15 @@ def _state_class(saved: dict[str, Any]) -> type:
         return State
 
 
-def _finished_trace(saved: dict[str, Any], state: type) -> Trace:
+def _finished_trace(saved: dict[str, Any], state: type[State]) -> Trace:
     trace = Trace.model_validate(saved["trace"])
     if saved.get("task_state") is not None:
         trace.state = state.model_validate(saved["task_state"])
     return trace
+
+
+def _saved_state(trace: Trace) -> Any:
+    return TypeAdapter(type(trace.state)).dump_python(trace.state, mode="json")
 
 
 def scoring_point(
@@ -350,21 +332,14 @@ def scoring_point(
         "grading_task": {},
         "finalized": bool(trace.timing.finalize.end),
         "stop": [trace.stop_condition, trace.stop_info],
-        "state": TypeAdapter(type(trace.state)).dump_python(trace.state, mode="json"),
+        "state": _saved_state(trace),
         "info": copy.deepcopy(trace.info),
         "rewrites": (len(trace.request_rewrites), len(trace.response_rewrites)),
-        "pins": [],
-        "decisions": [],
-        "gated": [],
-        "prepared": {},
-        "replays": {},
     }
     from verifiers.v1.grading import grading_copy, staged_task_state
 
     if not own_box and (copy_ := grading_copy(trace)) is not None:
-        session["grading_state"] = TypeAdapter(type(copy_.state)).dump_python(
-            copy_.state, mode="json"
-        )
+        session["grading_state"] = _saved_state(copy_)
         session["grading_task"] = staged_task_state(trace)
     data["checkpoints"] = [
         {
@@ -400,159 +375,119 @@ def episode_restore_point(
     if calls is None:
         return None, "it has not started"
     by_trace = {trace["id"]: trace for trace in saved}
-    nested = {call.parent for call in calls.calls.values() if call.parent is not None}
-
-    def scoring_box(key: CallKey, trace: Trace) -> tuple[dict[str, Any], bool] | None:
-        """The snapshot of the box that a running call of `key`'s scoring took there,
-        and whether that box is `key`'s own: it holds the call and what `key`'s scoring
-        works on."""
-        box = trace.agent.runtime.id if trace.agent.runtime is not None else None
-        for child in calls.calls.values():
-            saved_child = by_trace.get(child.trace.id) if child.trace else None
-            runtime = child.trace.agent.runtime if child.trace else None
-            # Only a call that runs in a box it borrowed holds what `key`'s scoring
-            # works on; one in a box of its own does not.
-            if (
-                child.parent == key
-                and child.borrowed
-                and saved_child is not None
-                and runtime is not None
-            ):
-                workspace = _snapshots(restore_entry(saved_child))[WORKSPACE]
-                return workspace, runtime.id == box
-        return None
-
+    nested = {call.parent for call in calls.calls.values()}
+    scoring_boxes: dict[CallKey, tuple[dict, str | None]] = {}
     # Calls that run in one box at once each snapshot it at their own moment: no
     # restore continues all of them from one box.
-    boxes: dict[str, list[_Call]] = {}
+    boxes: dict[str | None, list[_Call]] = {}
     for call in calls.calls.values():
-        if call.finished or call.trace is None or call.trace.id not in by_trace:
+        if call.trace is None or call.trace.id not in by_trace:
             continue
-        if (runtime := call.trace.agent.runtime) is not None:
+        runtime = call.trace.agent.runtime
+        if runtime is None:
+            continue
+        if not call.finished:
             boxes.setdefault(runtime.id, []).append(call)
+        # Only a call in a borrowed box holds the parent's scoring workspace.
+        if call.parent is not None and call.borrowed:
+            scoring_boxes.setdefault(call.parent, (by_trace[call.trace.id], runtime.id))
     for shared in boxes.values():
         if len(shared) > 1:
-            names = ", ".join(f"{c.seat} call {c.n}" for c in shared)
+            names = ", ".join(map(str, shared))
             return None, f"{names}: they run in one box"
     # A box the env lends a call (`agent.provision()`) holds what its calls did, and a
     # continued episode gets a new, empty one.
     for call in calls.calls.values():
         if call.parent is None and call.borrowed:
-            return None, f"{call.seat} call {call.n}: it runs in a box the env lent it"
+            return None, f"{call}: it runs in a box the env lent it"
 
     def unchanged(key: CallKey) -> bool:
         """Whether a continued call, and every call of its scoring, did nothing since
         it took its saved point: no new turn, and no call of its scoring that
         finished since or runs fresh."""
         call = calls.calls[key]
-        if call.pending is None or call.finished:
+        if call.finished:
+            # A call that had finished at the save only replayed.
+            return calls.consumed.get(key, {}).get("state") == "finished"
+        if call.pending is None:
             return False
         saved = sum(
             node.get("sampled", False) for node in call.pending["trace"]["nodes"]
         )
         if call.trace is not None and call.trace.num_turns > saved:
             return False
-        return all(
-            unchanged(k)
-            for k, c in calls.calls.items()
-            if c.parent == key
-            # A call that had finished at the save only replayed.
-            and not (
-                c.finished and calls.consumed.get(k, {}).get("state") == "finished"
-            )
-        )
+        return all(unchanged(k) for k, c in calls.calls.items() if c.parent == key)
 
     entries: list[dict[str, Any]] = []
-    snapshots: list[dict[str, Any]] = []
-
-    def keep(point: dict[str, Any]) -> None:
-        for snapshot in _snapshots(restore_entry(point)).values():
-            if all(s["id"] != snapshot["id"] for s in snapshots):
-                snapshots.append(snapshot)
-
     for order, (key, call) in enumerate(calls.calls.items()):
         trace = call.trace
         if call.interaction:
-            reason = "it is an interaction, which no checkpoint can continue"
-            return None, f"{call.seat} call {call.n}: {reason}"
+            return (
+                None,
+                f"{call}: it is an interaction, which no checkpoint can continue",
+            )
+        if trace is None and call.pending is not None:
+            # A continued call waiting for its turn keeps its saved trace.
+            entries.append(call.pending)
+            continue
         entry: dict[str, Any] = {
             "seat": call.seat,
             "n": call.n,
+            "state": "fresh",  # reserve the key even before the first turn
             "fingerprint": call.fingerprint,
             "parent": None if call.parent is None else [*call.parent],
             "order": order if call.finish_order is None else call.finish_order,
             "state_class": call.state_class,
         }
+        entries.append(entry)
         if trace is None:
-            if call.pending is not None:
-                # A continued call that waits for its turn still continues its saved trace.
-                entries.append(call.pending)
-                keep(call.pending["trace"])
-            else:
-                # Its key stays taken, so later calls of its seat keep theirs.
-                entries.append({**entry, "state": "fresh"})
             continue
         if call.finished:
             try:
-                state = TypeAdapter(type(trace.state)).dump_python(
-                    trace.state, mode="json"
-                )
+                entry["task_state"] = _saved_state(trace)
             except Exception:  # noqa: BLE001 - the state's values decide it
-                return (
-                    None,
-                    f"{call.seat} call {call.n}: its task state cannot be serialized",
-                )
-            entries.append(
-                {
-                    **entry,
-                    "state": "finished",
-                    "trace": trace.model_dump(context={"token_arrays": True}),
-                    "task_state": state,
-                }
-            )
+                return None, f"{call}: its task state cannot be serialized"
+            entry["state"] = "finished"
+            entry["trace"] = trace.model_dump(context={"token_arrays": True})
             continue
         point = by_trace.get(trace.id)
-        if (
-            point is None
-            and key in nested
-            and any(c.tool_snapshots() for c in trace.checkpoints)
-        ):
+        if point is None and key in nested:
             # A run of its scoring snapshots only the box, not its tool server VMs.
-            reason = "it is in scoring, and its tool server VMs have no snapshot there"
-            return None, f"{call.seat} call {call.n}: {reason}"
-        if point is None and key in nested and (box := scoring_box(key, trace)):
-            try:
-                point = scoring_point(trace, box[0], own_box=box[1])
-            except Exception:  # noqa: BLE001 - the state's values decide it
-                reason = "its task state cannot be serialized"
-                return None, f"{call.seat} call {call.n}: {reason}"
+            if any(c.tool_snapshots() for c in trace.checkpoints):
+                return (
+                    None,
+                    f"{call}: it is in scoring, and its tool server VMs have no snapshot there",
+                )
+            if key in scoring_boxes:
+                child, box = scoring_boxes[key]
+                workspace = restore_entry(child)["snapshots"][WORKSPACE]
+                own = getattr(trace.agent.runtime, "id", None)
+                try:
+                    point = scoring_point(trace, workspace, own_box=box == own)
+                except Exception:  # noqa: BLE001 - the state's values decide it
+                    return None, f"{call}: its task state cannot be serialized"
         if point is None and call.pending is not None and unchanged(key):
             # Its box still restores, or the calls of its scoring wait: the point it
             # continues from still holds.
             point = call.pending["trace"]
-        if point is None:
-            if call.parent is not None or key in nested:
-                return (
-                    None,
-                    f"{call.seat} call {call.n}: it runs inside another run's scoring",
-                )
-            if trace.num_turns == 0:
-                entries.append({**entry, "state": "fresh"})
-                continue
-            return None, f"{call.seat} call {call.n}: {_skip_reason(trace.id)}"
-        entries.append({**entry, "state": "running", "trace": point})
-        # A call in scoring continues from the snapshot its scoring's call took.
-        keep(point)
-    # Saved calls the replay has not reached yet still continue later.
-    for unreached in calls.memo.values():
-        entries.append(unreached)
-        if unreached["state"] == "running":
-            keep(unreached["trace"])
+        if point is not None:
+            entry.update(state="running", trace=point)
+        elif call.parent is not None or key in nested:
+            return None, f"{call}: it runs inside another run's scoring"
+        elif trace.num_turns:
+            return None, f"{call}: {_skip_reason(trace.id)}"
+    # Include unreached calls. A scorer and its borrowed judge share a snapshot.
+    entries.extend(calls.memo.values())
+    snapshots = {}
+    for entry in entries:
+        if entry["state"] == "running":
+            for part in restore_entry(entry["trace"])["snapshots"].values():
+                snapshots.setdefault(part["id"], part)
     point = {
         "episode_point": EPISODE_POINT_VERSION,
         "episode_id": slot.id,
         "calls": entries,
-        "snapshots": snapshots,
+        "snapshots": list(snapshots.values()),
     }
     return point, None
 
@@ -569,13 +504,6 @@ def restorable(trace: Trace, checkpoint: Checkpoint) -> dict[str, Any]:
     data["checkpoints"] = [entry]
     entry["session"] = checkpoint.session
     return data
-
-
-def _snapshots(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """A checkpoint entry's snapshots by role (`Checkpoint.snapshots`)."""
-    if "snapshots" in entry:
-        return entry["snapshots"]
-    return {WORKSPACE: entry["snapshot"]}
 
 
 def restore_entry(trace: dict[str, Any]) -> dict[str, Any]:
@@ -672,26 +600,21 @@ async def save_all(
             skipped[reason] = skipped.get(reason, 0) + 1
         return point
 
-    rollouts = _live(trace_ids)
     started = time.monotonic()
-    saves = [asyncio.ensure_future(save(rollout)) for rollout in rollouts]
+    saves = {asyncio.create_task(save(r)): r for r in _live(trace_ids)}
     try:
         late = (await asyncio.wait(saves, timeout=timeout))[1] if saves else set()
     except BaseException:
         # The caller never gets the saves done so far: nobody would release their
         # rollouts or delete their snapshots, so both go back to the rollouts.
-        for rollout, task in zip(rollouts, saves):
+        for task, rollout in saves.items():
             if not task.done():
                 task.cancel()
-            elif (
-                not task.cancelled()
-                and task.exception() is None
-                and (point := task.result()) is not None
-            ):
-                rollout.disown(point)
+            elif not task.cancelled() and task.exception() is None:
+                _disown_late(rollout, task)
         raise
     points = []
-    for rollout, task in zip(rollouts, saves):
+    for task, rollout in saves.items():
         if task in late:
             task.add_done_callback(functools.partial(_disown_late, rollout))
             if skipped is not None:
@@ -702,7 +625,7 @@ async def save_all(
     logger.info(
         "Saved %d of %d running rollouts in %.1fs",
         len(points),
-        len(rollouts),
+        len(saves),
         time.monotonic() - started,
     )
     if hold and watchdog:

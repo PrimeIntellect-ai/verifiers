@@ -411,19 +411,8 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         if self.data.verifier is None or self.data.verifier_image is None:
             owner = ""
             if runtime.backend.SUPPORTS_USER_SWITCHING:
-                identity = await runtime.run(["sh", "-c", "id -u; id -g"], {})
-                ids = identity.stdout.split()
-                if (
-                    identity.exit_code
-                    or len(ids) != 2
-                    or not all(value.isdigit() for value in ids)
-                ):
-                    raise TaskError(
-                        f"staging tests failed: could not resolve staging user "
-                        f"(exit {identity.exit_code}): "
-                        f"{(identity.stderr or identity.stdout).strip()[-500:]}"
-                    )
-                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx /tests"
+                uid, gid = await runtime.user_ids()
+                owner = f" && chown {uid}:{gid} /tests && chmod u+rwx /tests"
             # The packaged tests must be all that is in /tests: in a shared box the
             # agent may have left a conftest.py or pytest.ini there, which the tests
             # would load. An existing directory is emptied in place using POSIX sh

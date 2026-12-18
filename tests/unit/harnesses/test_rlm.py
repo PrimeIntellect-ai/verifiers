@@ -1,8 +1,11 @@
 """The rlm harness's runtime contract and stop-reason mapping."""
 
+from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_prompt_transport import RecordingRuntime, make_exec_env
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
@@ -57,63 +60,108 @@ def test_rlm_stop_reason_survives_completion_and_serialization(reason, condition
     assert restored.is_format_violation is (condition == "format_violation")
 
 
-def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
-    runtime = SimpleNamespace(config=runtime_config, env={})
-    metadata = RLMHarness(config)._runtime_metadata(
-        SimpleNamespace(model="m"), _trace(), runtime, "http://endpoint", "s", None
+async def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
+    workspace = RecordingRuntime()
+    workspace.config = runtime_config
+    env = make_exec_env(RecordingRuntime(), workspace=workspace)
+    acp = await RLMHarness(config).prepare_acp(env)
+    return acp.session_meta[RLM_RUNTIME_METADATA_KEY]
+
+
+async def test_rlm_skills_use_the_baked_agent(tmp_path):
+    skill = tmp_path / "sample"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("Use sample()")
+    (skill / "pyproject.toml").write_text('[project]\nname = "rlm-skill-sample"')
+    runtime, workspace = RecordingRuntime(), RecordingRuntime()
+    env = make_exec_env(runtime, workspace=workspace)
+    harness = RLMHarness(RLMHarnessConfig(id="rlm", skills=[skill]))
+
+    config = await harness.prepare_acp(env)
+    path = f"{config.env['RLM_HOME']}/skills/sample/SKILL.md"
+    assert runtime.files[path] == workspace.files[path] == b"Use sample()"
+    assert (
+        config.command
+        == (await RLMHarness(RLMHarnessConfig()).prepare_acp(env)).command
     )
-    return metadata[RLM_RUNTIME_METADATA_KEY]
+    assert not runtime.argvs  # No builds or package discovery in the harness.
 
 
-def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
-    return _sent_contract(config, runtime_config)["policy"]
-
-
-@pytest.mark.parametrize("max_retries", [0, 30])
-def test_rlm_sends_provider_max_retries_when_set(max_retries):
+@pytest.mark.parametrize("max_retries", [None, 0, 30])
+async def test_rlm_sends_provider_max_retries_when_set(max_retries):
     config = RLMHarnessConfig(id="rlm", provider_max_retries=max_retries)
-    provider = _sent_contract(config, DockerConfig())["provider"]
-    assert provider["max_retries"] == max_retries
-
-
-def test_rlm_leaves_provider_max_retries_to_nano_rlm_by_default():
-    provider = _sent_contract(RLMHarnessConfig(id="rlm"), DockerConfig())["provider"]
-    assert "max_retries" not in provider
+    provider = (await _sent_contract(config, DockerConfig()))["provider"]
+    if max_retries is None:
+        assert "max_retries" not in provider
+    else:
+        assert provider["max_retries"] == max_retries
 
 
 @pytest.mark.parametrize(
-    "runtime_config",
+    ("runtime_config", "default"),
     [
-        DockerConfig(allow=[]),
-        DockerConfig().with_task_network_policy(NetworkPolicyConfig(allow=[])),
+        (DockerConfig(allow=[]), False),
+        (DockerConfig().with_task_network_policy(NetworkPolicyConfig(allow=[])), False),
+        (DockerConfig(), None),
+        (DockerConfig(allow=["pypi.org"]), None),
+        (SimpleNamespace(type="local"), None),
     ],
 )
-def test_rlm_drops_network_guidance_for_boxes_with_no_network(runtime_config):
-    policy = _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
-    assert policy["network_guidance"] is False
+@pytest.mark.parametrize("override", [None, True, False])
+async def test_network_guidance(runtime_config, default, override):
+    config = RLMHarnessConfig(id="rlm", network_guidance=override)
+    policy = (await _sent_contract(config, runtime_config))["policy"]
+    expected = default if override is None else override
+    if expected is None:
+        assert "network_guidance" not in policy
+    else:
+        assert policy["network_guidance"] is expected
 
 
-@pytest.mark.parametrize(
-    "runtime_config",
-    [DockerConfig(), DockerConfig(allow=["pypi.org"]), SimpleNamespace(type="local")],
-)
-def test_rlm_leaves_network_guidance_to_nano_rlm_when_network_reachable(
-    runtime_config,
-):
-    policy = _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
-    assert "network_guidance" not in policy
-
-
-@pytest.mark.parametrize("value", [True, False])
-def test_rlm_explicit_network_guidance_overrides_runtime_policy(value):
-    config = RLMHarnessConfig(id="rlm", network_guidance=value)
-    for runtime_config in (DockerConfig(allow=[]), DockerConfig()):
-        assert _sent_policy(config, runtime_config)["network_guidance"] is value
-
-
-def test_rlm_image_input_is_opt_in():
-    assert "vision" not in _sent_policy(RLMHarnessConfig(id="rlm"), DockerConfig())
-    assert (
-        _sent_policy(RLMHarnessConfig(id="rlm", vision=True), DockerConfig())["vision"]
-        is True
+async def test_rlm_policy_preserves_explicit_overrides():
+    default = await _sent_contract(RLMHarnessConfig(id="rlm"), DockerConfig())
+    enabled = await _sent_contract(
+        RLMHarnessConfig(
+            id="rlm", vision=True, compaction={"max_attempts": 2}, max_total_tokens=0
+        ),
+        DockerConfig(),
     )
+    assert "vision" not in default["policy"]
+    assert enabled["policy"] == {
+        "vision": True,
+        "compaction": True,
+        "max_compaction_attempts": 2,
+        "max_total_tokens": None,
+    }
+
+
+async def test_runtime_skills_leave_the_shared_worker_unchanged(tmp_path, monkeypatch):
+    from verifiers.v1.harnesses.rlm import harness
+    from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+
+    bundle = tmp_path / "cached"
+    tools = bundle / "venv/bin"
+    tools.mkdir(parents=True)
+    (bundle / "py").mkdir()
+    for name, script in {
+        "uv": 'touch "$(dirname "$0")/installed"',
+        "python": "echo sample",
+    }.items():
+        tool = tools / name
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+
+    async def install(*args, **kwargs):
+        return ["sh", "-ec", 'exec "$0/bin/python" "$@"', str(bundle / "venv")]
+
+    monkeypatch.setattr(harness, "install_python_worker_bundle", install)
+    monkeypatch.setattr(harness, "EXECUTOR_DIR", str(bundle))
+    agent = RLMHarness(RLMHarnessConfig(id="rlm", skills=[{"runtime": "skill"}]))
+    async with provision_runtime(SubprocessConfig()) as workspace:
+        await workspace.write("skill/pyproject.toml", b"")
+        async with aclosing(vf.ExecutionConnection(workspace)) as bridge:
+            await agent.setup_worker(bridge)
+            home = Path(bridge.worker_home)
+            assert (home / "venv/bin/installed").is_file()
+            assert not (tools / "installed").exists()
+        assert not home.exists()

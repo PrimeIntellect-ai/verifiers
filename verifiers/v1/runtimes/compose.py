@@ -14,14 +14,13 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
+from typing import Any
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
-from verifiers.v1.runtimes.backends.docker import cli
+from verifiers.v1.runtimes.backends.docker import cli, image_workdir
 from verifiers.v1.runtimes.base import SERVICE_PORT
-from verifiers.v1.runtimes.native_config import resolve_native
 from verifiers.v1.utils.aio import run_shielded
-from verifiers.v1.utils.compose import load_compose
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -140,26 +139,17 @@ class ComposeProject:
 
 def _defaults(config, spec: ComposeSpec, services: dict, directory: Path) -> dict:
     """Supply Harbor's workspace when the authored file only defines sidecars."""
-    workspace: dict = {
-        "command": [
-            "sh",
-            "-c",
-            "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done",
-        ]
-    }
+    idle = "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"
+    workspace: dict = {"command": ["sh", "-c", idle]}
     main = services.get(spec.workspace, {})
     if spec.image_override and isinstance(config, PrimeConfig):
         # Skip required substitutions belonging to a replaced image or build.
-        services[spec.workspace] = {
+        main = services[spec.workspace] = {
             k: v for k, v in main.items() if k not in {"image", "build", "pull_policy"}
         }
-        workspace["image"] = config.image
-    elif not ({"image", "build"} & main.keys()):
-        if (
-            spec.build_dockerfile
-            and not spec.image_override
-            and (directory / "Dockerfile").is_file()
-        ):
+    if not ({"image", "build"} & main.keys()):
+        build = spec.build_dockerfile and not spec.image_override
+        if build and (directory / "Dockerfile").is_file():
             workspace["build"] = {"context": ".", "dockerfile": "Dockerfile"}
         else:
             workspace["image"] = config.image
@@ -196,6 +186,10 @@ async def compose_project(
     config: DockerConfig | PrimeConfig, spec: ComposeSpec, environment: dict[str, str]
 ) -> AsyncIterator[ComposeProject]:
     """Resolve a task and own any local containers for the duration of the attempt."""
+    # Harness images use deployment types but don't parse Compose or ship PyYAML.
+    from verifiers.v1.runtimes.native_config import resolve_native
+    from verifiers.v1.utils.compose import load_compose
+
     if config.mounts:
         raise ValueError("Runtime mounts are not supported for Compose tasks")
     async with AsyncExitStack() as stack:
@@ -239,11 +233,8 @@ async def compose_project(
             project.add_file("base.json", base)
             project.options.extend(["-f", str(path)])
             # Values added by the caller must survive Compose interpolation verbatim.
-            project.add_file(
-                "env.json",
-                {"services": {spec.workspace: {"environment": environment}}},
-                literal=True,
-            )
+            env = {spec.workspace: {"environment": environment}}
+            project.add_file("env.json", {"services": env}, literal=True)
             project.config = json.loads(await project.run("config", "--format", "json"))
         yield project
 
@@ -256,6 +247,7 @@ async def compose_services(
     *,
     trust_compose: bool = False,
     setup_timeout: float | None = None,
+    workspace_volume: str | None = None,
 ) -> AsyncIterator[tuple[dict[str, DockerBackend], Callable[[], Awaitable[str]]]]:
     """Own one Compose attempt and lend its services until the context exits."""
     if not isinstance(config, DockerConfig):
@@ -283,54 +275,62 @@ async def compose_services(
             for service in services.values():
                 if service.get("network_mode") == "host":
                     raise SandboxError("Compose requires an isolated service network")
-                if service.get("gpus") or (
-                    service.get("deploy", {})
-                    .get("resources", {})
-                    .get("reservations", {})
-                    .get("devices")
-                ):
+                deploy = service.get("deploy", {})
+                reservations = deploy.get("resources", {}).get("reservations", {})
+                if service.get("gpus") or reservations.get("devices"):
                     raise SandboxError("Compose currently supports CPU tasks")
-                if service.get("scale", 1) != 1 or (
-                    service.get("deploy", {}).get("replicas", 1) != 1
-                ):
+                if service.get("scale", 1) != 1 or deploy.get("replicas", 1) != 1:
                     raise SandboxError("Compose requires one container per service")
-                if any(
-                    port.get("published") not in (None, "", 0, "0")
-                    for port in service.get("ports", [])
-                ):
-                    raise SandboxError(
-                        "Compose ports must use dynamically assigned host ports"
-                    )
+                for port in service.get("ports", []):
+                    if port.get("published") not in (None, "", 0, "0"):
+                        raise SandboxError(
+                            "Compose ports must use dynamically assigned host ports"
+                        )
             # Compose rejects cycles, so this ends at the owner of main's network.
-            owner = spec.workspace
-            while (mode := services[owner].get("network_mode", "")).startswith(
-                "service:"
-            ):
+            owner = workspace = spec.workspace
+            mode = services[owner].get("network_mode", "")
+            while mode.startswith("service:"):
                 owner = mode.removeprefix("service:")
+                mode = services[owner].get("network_mode", "")
 
-            main = config.model_dump(
-                include={"image", "workdir"}, exclude_defaults=True, exclude_none=True
-            )
+            main = config.model_dump(include={"image"}, exclude_defaults=True)
             if spec.image_override:
                 main["image"] = config.image
             elif project.implicit_build:
                 main.pop("image", None)
-            if "workdir" in main:
-                main["working_dir"] = main.pop("workdir")
-            overlay = {"services": {spec.workspace: main}}
-            # Port publication belongs to the service that owns main's network.
-            publish = overlay["services"].setdefault(owner, {})
+            if config.workdir is not None:
+                main["working_dir"] = config.workdir
+            overlay: dict[str, Any] = {"services": {workspace: main}}
+            if workspace_volume:
+                service = services[workspace]
+                workdir = config.workdir or service.get("working_dir")
+                if not workdir:
+                    image = main.get("image") or service.get("image")
+                    if "build" in service and not spec.image_override:
+                        await compose("build", workspace)
+                        image = image or f"{project.config['name']}-{workspace}"
+                    workdir = await image_workdir(image)
+                mounts = {m["target"] for m in service.get("volumes", [])}
+                if workdir == "/" or workdir in mounts:
+                    raise SandboxError(
+                        "Compose workspace volume requires a non-root workdir without another mount"
+                    )
+                volume = {
+                    "type": "volume",
+                    "source": workspace_volume,
+                    "target": workdir,
+                }
+                main.update(working_dir=workdir, volumes=[volume])
+                overlay["volumes"] = {workspace_volume: {"name": workspace_volume}}
+            limits = {}
             if config.cpu is not None:
-                main["cpus"] = config.cpu
+                main["cpus"] = limits["cpus"] = config.cpu
             if config.memory is not None:
-                main["mem_limit"] = f"{config.memory}g"
-            limits = {
-                key: main[field]
-                for key, field in (("cpus", "cpus"), ("memory", "mem_limit"))
-                if field in main
-            }
+                main["mem_limit"] = limits["memory"] = f"{config.memory}g"
             if limits:
                 main["deploy"] = {"resources": {"limits": limits}}
+            # Port publication belongs to the service that owns main's network.
+            publish = overlay["services"].setdefault(owner, {})
             publish["ports"] = [f"127.0.0.1::{SERVICE_PORT}"]
             if sys.platform != "linux":
                 publish["extra_hosts"] = {"host.docker.internal": "host-gateway"}
@@ -342,28 +342,20 @@ async def compose_services(
                 "ps", "--all", "--format", "{{.ID}} {{.Service}}"
             )
             published = await compose("port", owner, str(SERVICE_PORT))
-            service_url = "http://" + next(
-                address
-                for address in published.splitlines()
-                if address.startswith("127.0.0.1:")
+            addresses = published.splitlines()
+            service_url = next(
+                f"http://{a}" for a in addresses if a.startswith("127.0.0.1:")
             )
             backends: dict[str, DockerBackend] = {}
             for line in containers.splitlines():
                 container, service = line.split()
+                url = service_url if service == workspace else None
                 backends[service] = await stack.enter_async_context(
-                    DockerBackend.attach(
-                        config,
-                        container,
-                        service_url=service_url if service == spec.workspace else None,
-                    )
+                    DockerBackend.attach(config, container, service_url=url)
                 )
-            if spec.workspace not in backends:
-                raise SandboxError(
-                    f"Compose requires workspace service {spec.workspace!r}"
-                )
-        yield (
-            backends,
-            partial(compose, "stop", spec.workspace, timeout=60),
-        )
+            if workspace not in backends:
+                raise SandboxError(f"Compose requires workspace service {workspace!r}")
+            backends[workspace]._workspace_volume = workspace_volume
+        yield backends, partial(compose, "stop", workspace, timeout=60)
     finally:
         await run_shielded(stack.aclose())

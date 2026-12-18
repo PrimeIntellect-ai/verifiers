@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from anyio import CancelScope
 
@@ -32,16 +32,13 @@ async def mcp_client(spec: dict[str, Any]) -> AsyncIterator["Client"]:
 
     stack = AsyncExitStack()
     try:
-        http_client = await stack.enter_async_context(
-            create_mcp_http_client(
-                headers=spec.get("headers") or None,
-                timeout=httpx2.Timeout(
-                    spec.get("timeout", MCP_TIMEOUT),
-                    connect=spec.get("connect_timeout", 5.0),
-                ),
-            )
+        timeout = httpx2.Timeout(
+            spec.get("timeout", MCP_TIMEOUT), connect=spec.get("connect_timeout", 5.0)
         )
-        transport = streamable_http_client(spec["url"], http_client=http_client)
+        headers = spec.get("headers") or None
+        client = create_mcp_http_client(headers=headers, timeout=timeout)
+        http = await stack.enter_async_context(client)
+        transport = streamable_http_client(spec["url"], http_client=http)
         yield await stack.enter_async_context(Client(transport))
     finally:
         with suppress(Exception):
@@ -57,11 +54,12 @@ class MCPConnection:
     call is cancelled by another task.
     """
 
-    def __init__(self, spec: dict[str, Any]):
+    def __init__(self, spec: dict[str, Any], *, connect=mcp_client):
         # Bundled programs without MCP should not import the retry machinery.
         from tenacity import AsyncRetrying, stop_after_attempt, wait_exponential_jitter
 
         self.spec = spec
+        self.connect = connect
         self.task: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[Client] | None = None
         self.cancel_scope: CancelScope | None = None
@@ -77,7 +75,7 @@ class MCPConnection:
         stack = AsyncExitStack()
         try:
             stack.enter_context(cancel_scope)
-            client = await stack.enter_async_context(mcp_client(self.spec))
+            client = await stack.enter_async_context(self.connect(self.spec))
             ready.set_result(client)
             await asyncio.Future()
         except asyncio.CancelledError:
@@ -92,17 +90,18 @@ class MCPConnection:
             with suppress(asyncio.CancelledError):
                 await stack.aclose()
 
+    async def client(self) -> "Client":
+        """Connect on first use and retain the session until the owner closes."""
+        if self.task is None or self.task.done():
+            self.ready = asyncio.get_running_loop().create_future()
+            self.cancel_scope = CancelScope()
+            self.task = asyncio.create_task(self.serve(self.ready, self.cancel_scope))
+        assert self.ready is not None
+        return await asyncio.shield(self.ready)
+
     async def _run(self, operation: Callable[["Client"], Awaitable[T]]) -> T:
         try:
-            if self.task is None or self.task.done():
-                self.ready = asyncio.get_running_loop().create_future()
-                self.cancel_scope = CancelScope()
-                self.task = asyncio.create_task(
-                    self.serve(self.ready, self.cancel_scope)
-                )
-            assert self.ready is not None
-            client = await self.ready
-            return await operation(client)
+            return await operation(await self.client())
         except BaseException as error:
             await self.aclose(abort=isinstance(error, asyncio.CancelledError))
             raise
@@ -141,7 +140,7 @@ async def connect_mcp(
     dispatch: dict[str, tuple[str, str]] = {}
     servers: dict[str, MCPConnection] = {}
     reserved = reserved or set()
-    for name, spec in config.get("mcpServers", {}).items():
+    for name, spec in config.items():
         server = servers[name] = MCPConnection(spec)
         stack.push_async_callback(server.aclose)
         result = await server.run(lambda client: client.list_tools())
@@ -151,37 +150,30 @@ async def connect_mcp(
                 raise ValueError(
                     f"duplicate tool name {full!r}; keep MCP tool names qualified"
                 )
-            tool_schemas.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": full,
-                        "description": tool.description or "",
-                        "parameters": tool.input_schema,
-                    },
-                }
-            )
+            function = {
+                "name": full,
+                "description": tool.description or "",
+                "parameters": tool.input_schema,
+            }
+            tool_schemas.append({"type": "function", "function": function})
             dispatch[full] = (name, tool.name)
     return tool_schemas, dispatch, servers
 
 
-def mcp_content_to_chat_content(
-    blocks: Sequence[Any],
-) -> str | list[dict[str, Any]]:
+def mcp_content_to_chat_content(blocks: Sequence[Any]) -> str | list[dict[str, Any]]:
     """Convert MCP content blocks to OpenAI chat tool-result content."""
-    parts = []
+    parts: list[dict[str, Any]] = []
     for block in blocks:
-        if block.type == "text":
-            parts.append({"type": "text", "text": block.text})
-        elif block.type == "image":
+        if block.type == "image":
             url = f"data:{block.mime_type};base64,{block.data}"
             parts.append({"type": "image_url", "image_url": {"url": url}})
         else:
-            parts.append({"type": "text", "text": str(block)})
+            text = block.text if block.type == "text" else str(block)
+            parts.append({"type": "text", "text": text})
     if not parts:
         return str(blocks)
     if all(part["type"] == "text" for part in parts):
-        return "\n".join(cast(str, part["text"]) for part in parts)
+        return "\n".join(part["text"] for part in parts)
     return parts
 
 
@@ -193,8 +185,6 @@ async def call_mcp(
 ) -> str | list[dict[str, Any]]:
     """Reuse the rollout's client, reconnecting before retrying a failed call."""
     server_name, raw = dispatch[name]
-
-    result = await servers[server_name].run(
-        lambda client: client.call_tool(raw, arguments)
-    )
+    server = servers[server_name]
+    result = await server.run(lambda client: client.call_tool(raw, arguments))
     return mcp_content_to_chat_content(result.content)

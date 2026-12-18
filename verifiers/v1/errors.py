@@ -87,8 +87,7 @@ class TunnelError(InterceptionError):
 
 
 class RelayError(InterceptionError):
-    """The relay in the box between the harness and the host interception server failed:
-    it did not start, gave up on a request, or exited."""
+    """The harness session server failed to start, connect to the gateway, or resume."""
 
 
 @contextlib.asynccontextmanager

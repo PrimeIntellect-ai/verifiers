@@ -54,6 +54,23 @@ def test_every_lazy_name_resolves():
     assert sorted(resolved) == sorted(vf.__all__)
 
 
+def test_harbor_mcp_starts_without_evaluator_dependencies():
+    # The harness VM serves the adapter but never parses task manifests or Compose.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules.update(yaml=None, harbor=None)
+from verifiers.v1.tasksets.harbor.toolset import HarborMCPAdapter
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
+
+
 def test_config_tree_imports_without_the_runtime():
     result = subprocess.run(
         [sys.executable, "-c", IMPORT_CONFIG_TREE],

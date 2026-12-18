@@ -3,7 +3,7 @@ these per run, on the task the agent actually receives."""
 
 from collections.abc import Collection
 
-from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
 from verifiers.v1.harness import Harness
 from verifiers.v1.runtimes import (
     RuntimeConfig,
@@ -99,11 +99,24 @@ def validate_pairing(
             "`skills` is set. Run them with a harness whose program discovers "
             "skills (e.g. --env.agent.harness.id claude-code)."
         )
+    if isinstance(runtime_config, DockerConfig) and harness.needs_workspace_fs:
+        from verifiers.v1.harnesses.bash import BashHarness
+
+        # The built-in editor checks the file descriptor after opening it.
+        # External programs reopen paths that a volume writer can still change.
+        if (
+            not isinstance(harness, BashHarness)
+            and not runtime_config.trust_workspace_files
+        ):
+            raise ValueError(
+                "Docker native file tools share a mutable volume. Use Prime for untrusted "
+                "workspaces or set runtime.trust_workspace_files=true for a trusted task."
+            )
     container = backend_cls(runtime_config).SUPPORTS_TASK_IMAGES
-    if harness.NEEDS_CONTAINER and not container:
+    if harness.EXECUTES_CODE and not container:
         raise ValueError(
             f"Harness {harness.config.id!r} needs a container runtime "
-            f"(NEEDS_CONTAINER), but this run resolves to the {runtime_config.type} "
+            f"(EXECUTES_CODE), but this run resolves to the {runtime_config.type} "
             "runtime; use a supported runtime."
         )
     if task_cls.NEEDS_CONTAINER and not container:

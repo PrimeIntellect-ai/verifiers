@@ -30,6 +30,7 @@ from verifiers.v1.utils.artifacts import MAX_ARTIFACT_BYTES, Artifact
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
+    score_metrics,
     seed,
     unseed,
 )
@@ -195,7 +196,6 @@ class Task(Generic[DataT, StateT, ConfigT]):
 
     def deployment_spec(self) -> ComposeSpec | ServicesSpec | None:
         """Optional service composition for each independent attempt."""
-        return
 
     @property
     def scoring(self) -> ScoringConfig:
@@ -210,7 +210,6 @@ class Task(Generic[DataT, StateT, ConfigT]):
         self, trace: Trace, targets: dict[str, Runtime]
     ) -> None:
         """Collect isolated-grading evidence after the workspace has stopped."""
-        return
 
     async def setup(self, trace: Trace, runtime: Runtime) -> None:
         return None
@@ -225,7 +224,6 @@ class Task(Generic[DataT, StateT, ConfigT]):
 
     async def stage_verifier(self, trace: Trace, runtime: Runtime) -> None:
         """Prepare trusted verifier-only inputs after artifacts are restored."""
-        return
 
     async def validate(self, runtime: Runtime) -> bool | None:
         """Check the ground truth, or return None when no model-free check exists.
@@ -268,90 +266,49 @@ class Task(Generic[DataT, StateT, ConfigT]):
         if self.scoring_deferred or trace.is_format_violation:
             return
 
-        def requires_unavailable_resource(fn) -> bool:
-            parameters = inspect.signature(fn).parameters
-            return any(
-                value is None
-                and (param := parameters.get(name)) is not None
-                and param.default is inspect.Parameter.empty
-                for name, value in (
-                    ("runtime", runtime),
-                    ("deployment", deployment),
-                )
-            )
-
-        judges = self.plugged_judges()
         available = {"task": self.data, "trace": trace}
         if runtime is not None:
             available["runtime"] = runtime
         if deployment is not None:
             available["deployment"] = deployment
+        missing = {"runtime", "deployment"} - available.keys()
+
+        def ready(fn: Callable) -> bool:
+            if not missing:
+                return True
+            params = inspect.signature(fn).parameters
+            for resource in missing.intersection(params):
+                if params[resource].default is inspect.Parameter.empty:
+                    logger.debug("Skipping %s without %s", fn.__name__, resource)
+                    return False
+            return True
 
         async with boundary(TaskError, f"task {type(self).__name__} scoring"):
-            metrics = self.hooks("metric")
-            rewards = self.hooks("reward")
-            if runtime is None or deployment is None:
-                skipped = [
-                    fn.__name__
-                    for fn in (*metrics, *rewards)
-                    if requires_unavailable_resource(fn)
-                ] + [
-                    judge.reward_name
-                    for judge in judges
-                    if requires_unavailable_resource(judge.score)
-                ]
-                if skipped:
-                    logger.debug(
-                        "Skipped signals that need an unavailable runtime or deployment "
-                        "signals=%s",
-                        skipped,
-                    )
-                metrics = [
-                    fn for fn in metrics if not requires_unavailable_resource(fn)
-                ]
-                rewards = [
-                    fn for fn in rewards if not requires_unavailable_resource(fn)
-                ]
-                judges = [
-                    judge
-                    for judge in judges
-                    if not requires_unavailable_resource(judge.score)
-                ]
-
-            seed(trace.metrics, (fn.__name__ for fn in metrics))
-            seed(trace.rewards, (fn.__name__ for fn in rewards))
-            seed(trace.rewards, (judge.reward_name for judge in judges))
-
-            metric_results = await invoke_all(metrics, available)
-            for fn, result in zip(metrics, metric_results):
-                if isinstance(result, Mapping):
-                    unseed(trace.metrics, fn.__name__)
-                    trace.record_metrics(result)
-                else:
-                    trace.record_metric(fn.__name__, result)
-            reward_results = await invoke_all(rewards, available)
-            for fn, result in zip(rewards, reward_results):
-                weight = getattr(fn, "_vf_weight", 1.0)
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, fn.__name__)
-                    items = result.items()
-                else:
-                    items = [(fn.__name__, result)]
-                for key, value in items:
-                    if value is not None:
-                        trace.record_reward(key, value, weight)
-            judge_results = await invoke_all(
-                [judge.score for judge in judges], available
-            )
-            for judge, result in zip(judges, judge_results):
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, judge.reward_name)
-                    items = result.items()
-                else:
-                    items = [(judge.reward_name, result)]
-                for key, value in items:
-                    if value is not None:
-                        trace.record_reward(key, value, judge.config.weight)
+            metrics = [fn for fn in self.hooks("metric") if ready(fn)]
+            rewards = [
+                (fn.__name__, fn, getattr(fn, "_vf_weight", 1.0))
+                for fn in self.hooks("reward")
+                if ready(fn)
+            ]
+            judges = [
+                (judge.reward_name, judge.score, judge.config.weight)
+                for judge in self.plugged_judges()
+                if ready(judge.score)
+            ]
+            # Seed both groups before any hook can fail. Judges run after rewards.
+            seed(trace.rewards, (name for name, _, _ in (*rewards, *judges)))
+            await score_metrics(metrics, available)
+            for group in (rewards, judges):
+                results = await invoke_all([fn for _, fn, _ in group], available)
+                for (name, _, weight), result in zip(group, results, strict=True):
+                    if isinstance(result, Mapping):
+                        unseed(trace.rewards, name)
+                        items = result.items()
+                    else:
+                        items = [(name, result)]
+                    for key, value in items:
+                        if value is not None:
+                            trace.record_reward(key, value, weight)
 
     @classmethod
     def data_type(cls) -> type[TaskData]:
@@ -382,9 +339,10 @@ class Task(Generic[DataT, StateT, ConfigT]):
             name: load_plugged_fn(name, spec, attr, decorated=merged.get(name))
             for name, spec in plugged.items()
         }
-        fns = list(merged.values())
-        fns.sort(key=lambda fn: (-getattr(fn, f"{attr}_priority", 0), fn.__name__))
-        return fns
+        priority = f"{attr}_priority"
+        return sorted(
+            merged.values(), key=lambda fn: (-getattr(fn, priority, 0), fn.__name__)
+        )
 
     @classmethod
     def toolsets(cls, config: ConfigT) -> list[Toolset]:
