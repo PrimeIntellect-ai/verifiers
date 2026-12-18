@@ -6,7 +6,7 @@ input + cached input + output tokens/sec) from tool execution latency (hybrid
 modeled latency per tool kind vs. checkpoint-freeze-adjusted wall-clock gap).
 """
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from pydantic import Field, PositiveFloat, field_validator
 from pydantic_config import BaseConfig
@@ -131,6 +131,6 @@ class ModeledClockConfig(BaseConfig):
         if isinstance(self.start_at, datetime):
             dt = self.start_at
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt.timestamp()
         return float(self.start_at)

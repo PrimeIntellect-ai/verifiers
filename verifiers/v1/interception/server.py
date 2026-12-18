@@ -26,7 +26,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from typing import NoReturn
 
@@ -1446,7 +1446,7 @@ class InterceptionServer(Interception):
                 "max_seconds": None,
                 "start_epoch": start,
                 "now_epoch": now,
-                "now_iso": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+                "now_iso": datetime.fromtimestamp(now, tz=UTC).isoformat(),
                 "exceeded": False,
             }
         )

@@ -12,7 +12,7 @@ import asyncio
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from verifiers.v1.configs.clock import ModeledClockConfig
@@ -173,7 +173,7 @@ class VirtualClock:
 
     def now(self) -> datetime:
         """Current virtual UTC datetime."""
-        return datetime.fromtimestamp(self.now_epoch(), tz=timezone.utc)
+        return datetime.fromtimestamp(self.now_epoch(), tz=UTC)
 
     def register_listener(self, listener: ClockListener) -> None:
         """Register a sync or async callback invoked as `listener(now_epoch, snapshot)`."""
