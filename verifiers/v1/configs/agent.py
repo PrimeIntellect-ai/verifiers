@@ -65,6 +65,14 @@ class RolloutCheckpointConfig(BaseConfig):
     """Capture a pinned between-segment checkpoint when the agent completes cleanly
     (before scoring) with ``session["fork_tag"] = "end_of_rollout"`` on
     ``trace.checkpoints`` for rollout prefix replay."""
+    pre_compaction: bool = False
+    """Capture a pinned memory checkpoint immediately before a context compaction
+    summary model call with ``session["fork_tag"] = "pre_compaction"`` on
+    ``trace.checkpoints`` for rollout prefix replay."""
+    post_compaction: bool = False
+    """Capture a pinned memory checkpoint immediately before the first post-compaction
+    model call with ``session["fork_tag"] = "post_compaction"`` on
+    ``trace.checkpoints`` for rollout prefix replay."""
 
 
 class AgentConfig(BaseConfig):

@@ -329,8 +329,9 @@ class Rollout:
         it takes them."""
         self.save_skipped: str | None = None
         """Why the last `save` returned nothing."""
-        self.end_of_rollout_checkpoint: Checkpoint | None = None
-        """The pinned between-segment checkpoint taken by `save_end_of_rollout`, if any."""
+        self.fork_checkpoints: list[Checkpoint] = []
+        """Pinned fork-point checkpoints captured by this attempt (`end_of_rollout`,
+        `pre_compaction`, `post_compaction`), kept pinned only on a final `trace.ok`."""
         self._state_unsaved: str | None = None
         """Why the newest snapshot could not record the task state, if it could not."""
         self._tools_busy = False
@@ -645,6 +646,15 @@ class Rollout:
                     else None
                 )
                 self._memory = self.unsaveable is None and self._relay is not None
+                if (
+                    self._memory
+                    and self._checkpointing is not None
+                    and (
+                        self._checkpointing.pre_compaction
+                        or self._checkpointing.post_compaction
+                    )
+                ):
+                    self._session.on_before_turn = self._on_before_turn
                 if restored and not self._memory:
                     raise SandboxError(
                         "the rollout cannot continue from its memory snapshot"
@@ -1181,7 +1191,7 @@ class Rollout:
             ):
                 return None
             checkpoint.session["fork_tag"] = "end_of_rollout"
-            self.end_of_rollout_checkpoint = checkpoint
+            self.fork_checkpoints.append(checkpoint)
             return checkpoint
         if (
             self.harness.EXECUTES_CODE
@@ -1217,8 +1227,70 @@ class Rollout:
             pinned=True,
         )
         self.trace.checkpoints.append(checkpoint)
-        self.end_of_rollout_checkpoint = checkpoint
+        self.fork_checkpoints.append(checkpoint)
         return checkpoint
+
+    async def _on_before_turn(
+        self,
+        messages: Messages,
+        keys: tuple[str, ...],
+        agent_session_id: str | None = None,
+    ) -> None:
+        """Capture a pinned memory checkpoint at `pre_compaction` or `post_compaction`
+        boundaries immediately before upstream model sampling."""
+        boundary = self.harness.compaction_boundary(messages)
+        scope = agent_session_id or ""
+        if boundary != "pre_compaction":
+            self._session.compaction_cycles.discard(scope)
+        if (
+            boundary is None
+            or self._closed
+            or not self._memory
+            or self._checkpointing is None
+        ):
+            return
+        if boundary == "pre_compaction" and not self._checkpointing.pre_compaction:
+            return
+        if boundary == "post_compaction" and not self._checkpointing.post_compaction:
+            return
+        async with self._snapshot_request:
+            if self._closed:
+                return
+            if (
+                boundary == "pre_compaction"
+                and scope in self._session.compaction_cycles
+            ):
+                return
+            if any(k in self._session.fork_captured_keys for k in keys):
+                return
+            added_keys = [k for k in keys if k not in self._session.fork_captured_keys]
+            self._session.fork_captured_keys.update(added_keys)
+            entered_cycle = False
+            if boundary == "pre_compaction":
+                self._session.compaction_cycles.add(scope)
+                entered_cycle = True
+            try:
+                checkpoint = await self._take_snapshot(pinned=True, wait_capture=True)
+            except Exception:
+                logger.warning(
+                    "rollout %s skipped %s fork point: snapshot failed",
+                    self.trace.id,
+                    boundary,
+                    exc_info=True,
+                )
+                checkpoint = None
+            if (
+                checkpoint is None
+                or checkpoint not in self.trace.checkpoints
+                or checkpoint.session is None
+            ):
+                for key in added_keys:
+                    self._session.fork_captured_keys.discard(key)
+                if entered_cycle:
+                    self._session.compaction_cycles.discard(scope)
+                return
+            checkpoint.session["fork_tag"] = boundary
+            self.fork_checkpoints.append(checkpoint)
 
     def _live(self, key: str) -> Any:
         """What continues the restored box (`Checkpoint.session`'s `live`)."""
@@ -1846,6 +1918,7 @@ class Rollout:
             return
         self._closed = True
         self._closing.set()
+        self._session.on_before_turn = None
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
         if self._harness_session is not None:
@@ -1982,6 +2055,7 @@ class Rollout:
             return self.trace
         self._closed = True
         self._closing.set()
+        self._session.on_before_turn = None
         LIVE.discard(self)
         trace = self.trace
         skip = self._scoring_skip()

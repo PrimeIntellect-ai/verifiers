@@ -893,7 +893,7 @@ class Agent:
                 if on_trace is not None:
                     on_trace(trace)
         snapshots: dict[str, Snapshot] = {}  # every box snapshot any attempt took
-        end_of_rollout_ckpts: list[Checkpoint] = []
+        fork_ckpts: list[Checkpoint] = []
         finished = False
         deleted: set[str] = set()
         failed_restores: set[str] = set()
@@ -937,10 +937,7 @@ class Agent:
                         end_of_rollout=end_of_rollout,
                     )
                     trace = run.trace
-                    if (
-                        eor := getattr(run, "end_of_rollout_checkpoint", None)
-                    ) is not None:
-                        end_of_rollout_ckpts.append(eor)
+                    fork_ckpts.extend(getattr(run, "fork_checkpoints", ()))
                     snapshots.update((s.id, s) for s in run.rewound_snapshots)
                     # An owner's snapshots (`save_all`) are the owner's to delete.
                     snapshots.update(
@@ -1047,10 +1044,10 @@ class Agent:
                     attempt += 1
                 finished = True
             finally:
-                # End-of-rollout checkpoints only stay pinned when durable on a final
-                # ok trace returned to the caller; failed, retried, cancelled, or
-                # partial uploads are unpinned and discarded here.
-                for ckpt in end_of_rollout_ckpts:
+                # Fork-point checkpoints only stay pinned when durable on a final
+                # ok trace returned to the caller; failed, retried, rewound, cancelled,
+                # or partial uploads are unpinned and discarded here.
+                for ckpt in fork_ckpts:
                     keep_pinned = (
                         finished
                         and trace is not None
@@ -1183,10 +1180,10 @@ class Agent:
                     run.trace.stop("agent_completed")
             await run.close()
         except BaseException:
-            if (eor := getattr(run, "end_of_rollout_checkpoint", None)) is not None:
-                eor.pinned = False
-                if eor not in run.trace.checkpoints:
-                    run.rewound_snapshots.extend(eor.snapshots.values())
+            for ckpt in getattr(run, "fork_checkpoints", ()):
+                ckpt.pinned = False
+                if ckpt not in run.trace.checkpoints:
+                    run.rewound_snapshots.extend(ckpt.snapshots.values())
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise

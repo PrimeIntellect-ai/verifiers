@@ -176,7 +176,7 @@ def _make_idle_memory_rollout(
     run._capturing = asyncio.Lock()
     run._state_unsaved = None
     run._tools_busy = False
-    run.end_of_rollout_checkpoint = None
+    run.fork_checkpoints = []
     run.deployment = SimpleNamespace(tool_vms={}, spec=None)  # type: ignore[assignment]
     run._shared_tools = {}
     run._urls = {}
@@ -197,7 +197,7 @@ async def test_save_end_of_rollout_memory_snapshot_and_idle_restore():
 
     ckpt = await run.save_end_of_rollout()
     assert ckpt is not None
-    assert run.end_of_rollout_checkpoint is ckpt
+    assert run.fork_checkpoints == [ckpt]
     assert backend.snapshots_taken == 1
     assert ckpt.pinned is True
     assert ckpt.session is not None
@@ -521,7 +521,7 @@ async def test_agent_run_stateless_capture_restore_and_snapshot_cleanup(monkeypa
             self.rewound_snapshots = []
             self.deleted_snapshots: set[str] = set()
             self.restored_turns = 1 if restore is not None else None
-            self.end_of_rollout_checkpoint: Checkpoint | None = None
+            self.fork_checkpoints: list[Checkpoint] = []
             self._restore = restore
             self._mode = mode
 
@@ -556,7 +556,7 @@ async def test_agent_run_stateless_capture_restore_and_snapshot_cleanup(monkeypa
                 pinned=True,
             )
             self.trace.checkpoints.append(ckpt)
-            self.end_of_rollout_checkpoint = ckpt
+            self.fork_checkpoints.append(ckpt)
             return ckpt
 
         async def close(self) -> vf.Trace:
@@ -650,3 +650,514 @@ async def test_agent_run_stateless_capture_restore_and_snapshot_cleanup(monkeypa
     assert retried.ok
     assert discarded == ["snap-1"]
     assert [c.id for c in retried.checkpoints if c.pinned] == ["ck-eor-2"]
+
+
+def test_compaction_boundary_classification():
+    from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
+    from verifiers.v1.harnesses.null.harness import NullHarness, NullHarnessConfig
+    from verifiers.v1.harnesses.rlm.harness import (
+        _RLM_POST_COMPACTION_PREFIX,
+        _RLM_PRE_COMPACTION_PREFIX,
+        RLMHarness,
+        RLMHarnessConfig,
+    )
+    from verifiers.v1.harnesses.utils.compaction import (
+        CHECKPOINT_COMPACTION_PROMPT,
+        POST_COMPACTION_FRAMING,
+    )
+    from verifiers.v1.types import SystemMessage, TextContentPart
+
+    sys_msg = SystemMessage(content="system")
+    task_msg = UserMessage(content="solve task")
+    reply_msg = AssistantMessage(content="working on it")
+
+    for harness in (
+        BashHarness(BashHarnessConfig()),
+        NullHarness(NullHarnessConfig()),
+    ):
+        # Normal initial turn and mid-rollout turn -> None
+        assert harness.compaction_boundary([sys_msg, task_msg]) is None
+        assert (
+            harness.compaction_boundary(
+                [sys_msg, task_msg, reply_msg, UserMessage(content="keep going")]
+            )
+            is None
+        )
+        # Pre-compaction prompt after an assistant turn -> "pre_compaction"
+        assert (
+            harness.compaction_boundary(
+                [
+                    sys_msg,
+                    task_msg,
+                    reply_msg,
+                    UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+                ]
+            )
+            == "pre_compaction"
+        )
+        # Multimodal TextContentPart pre-compaction also matches
+        assert (
+            harness.compaction_boundary(
+                [
+                    sys_msg,
+                    task_msg,
+                    reply_msg,
+                    UserMessage(
+                        content=[TextContentPart(text=CHECKPOINT_COMPACTION_PROMPT)]
+                    ),
+                ]
+            )
+            == "pre_compaction"
+        )
+        # Initial user message matching pre_prefix without assistant turn -> None
+        assert (
+            harness.compaction_boundary(
+                [sys_msg, UserMessage(content=CHECKPOINT_COMPACTION_PROMPT)]
+            )
+            is None
+        )
+        # First post-compaction turn -> "post_compaction"
+        framed = UserMessage(content=POST_COMPACTION_FRAMING + "\n\nSummary text.")
+        assert harness.compaction_boundary([sys_msg, framed]) == "post_compaction"
+        # Second post-compaction turn (now has AssistantMessage) -> None
+        assert (
+            harness.compaction_boundary(
+                [sys_msg, framed, AssistantMessage(content="next step")]
+            )
+            is None
+        )
+
+    rlm = RLMHarness(RLMHarnessConfig())
+    assert rlm.compaction_boundary([sys_msg, task_msg]) is None
+    assert (
+        rlm.compaction_boundary(
+            [
+                sys_msg,
+                task_msg,
+                reply_msg,
+                UserMessage(content=_RLM_PRE_COMPACTION_PREFIX + "\nmore notes"),
+            ]
+        )
+        == "pre_compaction"
+    )
+    rlm_post = UserMessage(content=_RLM_POST_COMPACTION_PREFIX + "\n\nsummary body")
+    assert (
+        rlm.compaction_boundary(
+            [sys_msg, rlm_post, UserMessage(content="runtime notice")]
+        )
+        == "post_compaction"
+    )
+    assert (
+        rlm.compaction_boundary([sys_msg, rlm_post, AssistantMessage(content="ok")])
+        is None
+    )
+
+    # Default Harness returns None.
+    assert (
+        _StatelessHarness(_StatelessHarnessConfig()).compaction_boundary(
+            [
+                sys_msg,
+                task_msg,
+                reply_msg,
+                UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+            ]
+        )
+        is None
+    )
+
+
+async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
+    from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
+    from verifiers.v1.harnesses.utils.compaction import (
+        CHECKPOINT_COMPACTION_PROMPT,
+        POST_COMPACTION_FRAMING,
+    )
+    from verifiers.v1.types import SystemMessage
+
+    run, backend, hs = _make_idle_memory_rollout(memory=True)
+    run.harness = BashHarness(BashHarnessConfig())
+    run._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    # Simulate an active in-segment program (compaction happens mid-segment).
+    hs._program = {"pid": 123}
+    hs.memory_state = lambda: hs._program  # type: ignore[method-assign]
+
+    sys_msg = SystemMessage(content="system")
+    task_msg = UserMessage(content="solve task")
+    reply_msg = AssistantMessage(content="step 1")
+
+    pre_msgs = [
+        sys_msg,
+        task_msg,
+        reply_msg,
+        UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+    ]
+    pre_keys = ("explicit:req-pre-1", "retry:/v1/chat/completions:pre1")
+
+    # 1. Pre-compaction captures a pinned memory checkpoint at node 1.
+    await run._on_before_turn(pre_msgs, pre_keys, None)
+    assert backend.snapshots_taken == 1
+    assert len(run.fork_checkpoints) == 1
+    pre_ckpt = run.fork_checkpoints[0]
+    assert pre_ckpt.pinned is True
+    assert pre_ckpt.node == 1
+    assert pre_ckpt.session is not None
+    assert pre_ckpt.session["fork_tag"] == "pre_compaction"
+    assert pre_ckpt.session["live"]["program"] == {"pid": 123}
+    assert "retry:/v1/chat/completions:pre1" in pre_ckpt.session["fork_captured_keys"]
+    assert "" in pre_ckpt.session["compaction_cycles"]
+
+    # 2. Retry attempt 2 of the same compaction cycle (even with trimmed messages /
+    #    different keys) does NOT capture a duplicate pre_compaction checkpoint.
+    await run._on_before_turn(
+        pre_msgs,
+        ("explicit:req-pre-retry", "retry:/v1/chat/completions:pre1-trim"),
+        None,
+    )
+    assert backend.snapshots_taken == 1
+    assert len(run.fork_checkpoints) == 1
+
+    # 3. A restored child from pre_ckpt does NOT re-snapshot the replayed pre_compaction
+    #    request, even if replayed with a fresh explicit key.
+    child_pre, child_pre_backend, child_pre_hs = _make_idle_memory_rollout(memory=True)
+    child_pre.harness = BashHarness(BashHarnessConfig())
+    child_pre._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    child_pre_hs._program = {"pid": 456}
+    child_pre_hs.memory_state = lambda: child_pre_hs._program  # type: ignore[method-assign]
+    child_pre._session.restore(pre_ckpt.session)
+    await child_pre._on_before_turn(
+        pre_msgs, ("explicit:replay-new-id", "retry:/v1/chat/completions:pre1"), None
+    )
+    assert child_pre_backend.snapshots_taken == 0
+
+    # 4. Parent commits the compaction summary (node 2 & 3), then sends first
+    #    post-compaction turn -> captures post_compaction at node 3 and clears cycle.
+    run.trace.nodes.append(
+        MessageNode(parent=1, message=UserMessage(content=CHECKPOINT_COMPACTION_PROMPT))
+    )
+    run.trace.nodes.append(
+        MessageNode(
+            parent=2, message=AssistantMessage(content="handoff summary"), sampled=True
+        )
+    )
+    post_msgs = [
+        sys_msg,
+        UserMessage(content=POST_COMPACTION_FRAMING + "\n\nhandoff summary"),
+    ]
+    post_keys = ("explicit:req-post-1", "retry:/v1/chat/completions:post1")
+    await run._on_before_turn(post_msgs, post_keys, None)
+    assert backend.snapshots_taken == 2
+    assert len(run.fork_checkpoints) == 2
+    post_ckpt = run.fork_checkpoints[1]
+    assert post_ckpt.pinned is True
+    assert post_ckpt.node == 3
+    assert post_ckpt.session is not None
+    assert post_ckpt.session["fork_tag"] == "post_compaction"
+    assert "" not in post_ckpt.session["compaction_cycles"]
+    assert "retry:/v1/chat/completions:post1" in post_ckpt.session["fork_captured_keys"]
+
+    # 5. Restored child from post_ckpt skips re-snapshotting the replayed post_compaction
+    #    request, then captures a fresh pre_compaction on a second compaction later!
+    child_post, child_post_backend, child_post_hs = _make_idle_memory_rollout(
+        memory=True
+    )
+    child_post.harness = BashHarness(BashHarnessConfig())
+    child_post._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    child_post_hs._program = {"pid": 789}
+    child_post_hs.memory_state = lambda: child_post_hs._program  # type: ignore[method-assign]
+    child_post._session.restore(post_ckpt.session)
+    await child_post._on_before_turn(
+        post_msgs,
+        ("explicit:replay-post-new", "retry:/v1/chat/completions:post1"),
+        None,
+    )
+    assert child_post_backend.snapshots_taken == 0
+
+    # Normal turn + second compaction in the restored child captures a new pre_compaction!
+    pre2_msgs = [
+        sys_msg,
+        UserMessage(content=POST_COMPACTION_FRAMING + "\n\nhandoff summary"),
+        AssistantMessage(content="did more work"),
+        UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+    ]
+    await child_post._on_before_turn(
+        pre2_msgs, ("explicit:req-pre-2", "retry:/v1/chat/completions:pre2"), None
+    )
+    assert child_post_backend.snapshots_taken == 1
+    assert len(child_post.fork_checkpoints) == 1
+    assert child_post.fork_checkpoints[0].session is not None
+    assert child_post.fork_checkpoints[0].session["fork_tag"] == "pre_compaction"
+
+
+async def test_compaction_fork_points_snapshot_failure_is_non_fatal_and_rolls_back():
+    from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
+    from verifiers.v1.harnesses.utils.compaction import CHECKPOINT_COMPACTION_PROMPT
+    from verifiers.v1.types import SystemMessage
+
+    run, _, hs = _make_idle_memory_rollout(memory=True)
+    run.harness = BashHarness(BashHarnessConfig())
+    run._checkpointing = RolloutCheckpointConfig(pre_compaction=True)
+    hs._program = {"pid": 123}
+    hs.memory_state = lambda: hs._program  # type: ignore[method-assign]
+
+    async def _fail_snapshot(*args, **kwargs):
+        raise RuntimeError("snapshot backend unavailable")
+
+    run._take_snapshot = _fail_snapshot  # type: ignore[method-assign]
+    msgs = [
+        SystemMessage(content="system"),
+        UserMessage(content="task"),
+        AssistantMessage(content="step"),
+        UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+    ]
+    keys = ("explicit:req-1", "retry:/v1/chat/completions:d1")
+    await run._on_before_turn(msgs, keys, None)
+    assert run.fork_checkpoints == []
+    assert run._session.fork_captured_keys == set()
+    assert run._session.compaction_cycles == set()
+
+
+async def test_compaction_fork_points_respect_config_flags_and_memory_gate():
+    from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
+    from verifiers.v1.harnesses.utils.compaction import (
+        CHECKPOINT_COMPACTION_PROMPT,
+        POST_COMPACTION_FRAMING,
+    )
+    from verifiers.v1.types import SystemMessage
+
+    sys_msg = SystemMessage(content="system")
+    pre_msgs = [
+        sys_msg,
+        UserMessage(content="task"),
+        AssistantMessage(content="step"),
+        UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+    ]
+    post_msgs = [sys_msg, UserMessage(content=POST_COMPACTION_FRAMING + "\n\nsummary")]
+
+    # Only post_compaction enabled -> pre_compaction skipped, post_compaction captured.
+    run, backend, hs = _make_idle_memory_rollout(memory=True)
+    run.harness = BashHarness(BashHarnessConfig())
+    run._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=False, post_compaction=True
+    )
+    hs._program = {"pid": 123}
+    hs.memory_state = lambda: hs._program  # type: ignore[method-assign]
+    await run._on_before_turn(pre_msgs, ("retry:pre",), None)
+    assert backend.snapshots_taken == 0
+    await run._on_before_turn(post_msgs, ("retry:post",), None)
+    assert backend.snapshots_taken == 1
+    assert run.fork_checkpoints[0].session is not None
+    assert run.fork_checkpoints[0].session["fork_tag"] == "post_compaction"
+
+    # Stateless / non-memory rollout -> neither fires.
+    stateless, stateless_backend, _ = _make_idle_memory_rollout(memory=False)
+    stateless.harness = BashHarness(BashHarnessConfig())
+    stateless._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    await stateless._on_before_turn(pre_msgs, ("retry:pre",), None)
+    await stateless._on_before_turn(post_msgs, ("retry:post",), None)
+    assert stateless_backend.snapshots_taken == 0
+    assert stateless.fork_checkpoints == []
+
+
+async def test_interception_server_invokes_on_before_turn_before_upstream():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from verifiers.v1.interception.server import InterceptionServer
+
+    events: list[tuple[str, Any]] = []
+    trace = _make_trace()
+    session = RolloutSession(
+        route=ModelRoute(ModelContext(model="test-model", client=EvalClientConfig())),
+        trace=trace,
+    )
+
+    async def on_before_turn(messages, keys, agent_session_id):
+        events.append(("before_turn", len(messages), keys, agent_session_id))
+
+    session.on_before_turn = on_before_turn
+
+    class _StubClient:
+        async def order_request(self, dialect, body, sampling):
+            return body
+
+        async def get_response(
+            self,
+            dialect,
+            body,
+            sampling=None,
+            *,
+            turn=None,
+            headers=None,
+            session_id=None,
+        ):
+            events.append(("upstream", len(body["messages"])))
+            raw = {
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "summary"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                },
+            }
+            parsed = dialect.parse_response(dialect.validate_response(raw))
+            parsed.raw = raw
+            return parsed
+
+    server = InterceptionServer()
+    server._client = lambda config: _StubClient()  # type: ignore[method-assign]
+    secret = "test-secret"
+    server.sessions[secret] = session
+
+    from aiohttp import web
+
+    from verifiers.v1.dialects import DIALECTS
+
+    app = web.Application()
+    for dialect in DIALECTS:
+        for route in dialect.routes:
+            app.router.add_post(route, server._handler_for(dialect))
+
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "Idempotency-Key": "k-1",
+                "X-ACP-Model-Request-ID": "req-1",
+                "X-ACP-Agent-Session-ID": "sess-root",
+            },
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "solve 2+2"},
+                    {"role": "assistant", "content": "4"},
+                    {"role": "user", "content": "next"},
+                ],
+            },
+        )
+        assert resp.status == 200
+
+    assert len(events) == 2
+    assert events[0][0] == "before_turn"
+    assert events[0][1] == 3
+    assert "explicit:k-1" in events[0][2]
+    assert events[0][3] == "sess-root"
+    assert events[1] == ("upstream", 3)
+
+
+async def test_compaction_cycles_are_scoped_per_agent_session_and_cleaned_on_cancel(
+    monkeypatch,
+):
+    from verifiers.v1 import agent as agent_module
+    from verifiers.v1.configs.retries import RetryConfig
+    from verifiers.v1.harnesses.rlm.harness import (
+        _RLM_PRE_COMPACTION_PREFIX,
+        RLMHarness,
+        RLMHarnessConfig,
+    )
+    from verifiers.v1.types import SystemMessage
+
+    run, backend, hs = _make_idle_memory_rollout(memory=True)
+    run.harness = RLMHarness(RLMHarnessConfig())
+    run._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    hs._program = {"pid": 321}
+    hs.memory_state = lambda: hs._program  # type: ignore[method-assign]
+
+    sys_msg = SystemMessage(content="system")
+    pre_msgs = [
+        sys_msg,
+        UserMessage(content="task"),
+        AssistantMessage(content="step"),
+        UserMessage(content=_RLM_PRE_COMPACTION_PREFIX),
+    ]
+    normal_msgs = [sys_msg, UserMessage(content="subagent task")]
+
+    # Root enters compaction cycle.
+    await run._on_before_turn(pre_msgs, ("retry:root-pre-1",), "root-session")
+    assert backend.snapshots_taken == 1
+    assert "root-session" in run._session.compaction_cycles
+
+    # Sub-agent normal turn does NOT clear root's active compaction cycle.
+    await run._on_before_turn(normal_msgs, ("retry:child-1",), "child-session")
+    assert "root-session" in run._session.compaction_cycles
+
+    # Root compaction retry attempt 2 is still deduped.
+    await run._on_before_turn(pre_msgs, ("retry:root-pre-retry",), "root-session")
+    assert backend.snapshots_taken == 1
+
+    # Cancellation during Agent._run_once unpins mid-rollout compaction fork checkpoints
+    # before run.abort() discards unpinned snapshots.
+    aborted_pinned: list[bool] = []
+
+    class _CancellingRollout:
+        def __init__(self, **kwargs):
+            self.trace = _make_trace()
+            self.harness = _StatelessHarness(_StatelessHarnessConfig())
+            self.runtime = SimpleNamespace(
+                backend=SimpleNamespace(discard_snapshots=lambda snaps: [])
+            )
+            self.resumes_scoring = False
+            self._agent_time_remaining = None
+            self._agent_time_spent = 0.0
+            self.ok = True
+            self.rewound_snapshots: list[vf.Snapshot] = []
+            self.deleted_snapshots: set[str] = set()
+            self.restored_turns = None
+            self.fork_checkpoints: list[Checkpoint] = []
+
+        async def open(self) -> bool:
+            return True
+
+        async def step(self, messages=None) -> bool:
+            ckpt = Checkpoint(
+                id="ck-pre-cancel",
+                node=1,
+                session={"fork_tag": "pre_compaction", "state": {}, "info": {}},
+                snapshots={"workspace": vf.Snapshot(id="snap-pre-cancel")},
+                time=TimeSpan(start=1.0, end=2.0),
+                captured=1.0,
+                pinned=True,
+            )
+            self.trace.checkpoints.append(ckpt)
+            self.fork_checkpoints.append(ckpt)
+            raise asyncio.CancelledError
+
+        async def abort(self) -> None:
+            aborted_pinned.extend(c.pinned for c in self.trace.checkpoints)
+
+    agent = vf.Agent.__new__(vf.Agent)
+    agent._closed = False
+    agent._log_name = "test-agent"
+    agent.config = vf.AgentConfig(
+        runtime=vf.SubprocessConfig(),
+        checkpoint=RolloutCheckpointConfig(pre_compaction=True),
+        retries=RetryConfig(max_retries=0, rules=[]),
+    )
+    agent.ctx = ModelContext(model="m", client=EvalClientConfig())
+    agent.harness = _StatelessHarness(_StatelessHarnessConfig())
+    agent._rollout_params = lambda *args, **kwargs: {
+        "runtime_config": vf.SubprocessConfig()
+    }
+    monkeypatch.setattr(agent_module, "Rollout", _CancellingRollout)
+    with contextlib.suppress(asyncio.CancelledError):
+        await agent.run(vf.Task(vf.TaskData(idx=0, prompt="hi")))
+    assert aborted_pinned == [False]
