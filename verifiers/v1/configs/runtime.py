@@ -219,6 +219,8 @@ class PrimeConfig(NetworkPolicyConfig):
     holds the memory of, instead of booting from its disk."""
     idle_timeout: float | None = 3600
     """Seconds of inactivity before the sandbox self-deletes (None disables)."""
+    min_nofile: int | None = Field(None, gt=0)
+    """Minimum soft open-file limit per command. The sandbox hard limit still applies."""
     creates_per_min: int | None = None
     """Pace sandbox creation to this many per minute, enforced run-wide across every
     process of the run (None/<= 0 disables it). (Tunnel creation is limited separately
