@@ -266,6 +266,35 @@ class VirtualClock:
             cur = nodes[cur].parent
         return None
 
+    def _semantic_ready_time(
+        self, trace: Trace, parent_node: int | None, child_node: int
+    ) -> float:
+        """Latest modeled end time across `semantic_parents` on `child_node` and its segment.
+
+        Handles ACP compaction (fresh physical root linked to pre-compaction turn),
+        `subagent_spawn` (subagent starting after spawner turn), and `subagent_return`
+        (parent turn joining after subagent completion).
+        """
+        nodes = trace.nodes
+        if child_node < 0 or child_node >= len(nodes):
+            return 0.0
+        ready = 0.0
+        cur: int | None = child_node
+        while cur is not None and cur != parent_node:
+            if cur < 0 or cur >= len(nodes):
+                break
+            for link in nodes[cur].semantic_parents:
+                target = link.node
+                call_node = (
+                    target
+                    if target in self._node_state
+                    else self._structural_parent(trace, target)
+                )
+                if call_node is not None and call_node in self._node_state:
+                    ready = max(ready, self._node_state[call_node][0])
+            cur = nodes[cur].parent
+        return ready
+
     def observe_call(self, trace: Trace, call: ModelCall) -> dict[str, Any]:
         """Incorporate one `ModelCall` into the critical-path clock and stamp `trace.info`.
 
@@ -353,7 +382,8 @@ class VirtualClock:
                 tool_gap = min(adjusted, cap) if cap is not None else adjusted
 
         if call.node is not None:
-            turn_start = max(parent_end + tool_gap, awaited_ready)
+            semantic_ready = self._semantic_ready_time(trace, parent_node, call.node)
+            turn_start = max(parent_end + tool_gap, awaited_ready, semantic_ready)
             turn_end = turn_start + model_latency
             wall_end = call.time.end if call.time is not None else None
             self._node_state[call.node] = (
@@ -361,7 +391,9 @@ class VirtualClock:
                 max(0, prompt_tokens) + max(0, completion_tokens),
                 wall_end,
             )
-            effective_tool_delta = max(0.0, turn_start - parent_end)
+            effective_tool_delta = max(
+                0.0, turn_start - max(parent_end, semantic_ready)
+            )
         else:
             # Node-less call (e.g. provider error before committing a turn): advance
             # monotonically from the current critical-path frontier.
