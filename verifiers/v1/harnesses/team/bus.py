@@ -491,7 +491,11 @@ class TeamBus:
     def summary(self) -> dict[str, Any]:
         """Return structured collaboration telemetry for `trace.info['team']`."""
         size = len(self.peer_ids)
-        silent_peers = [pid for pid, st in self.peers.items() if st.sent_count == 0]
+        silent_peers = (
+            [pid for pid, st in self.peers.items() if st.sent_count == 0]
+            if size > 1
+            else []
+        )
         messages_sent = sum(st.sent_count for st in self.peers.values())
         return {
             "size": size,
@@ -500,8 +504,8 @@ class TeamBus:
             "broadcasts": self.broadcasts,
             "notes": self.notes,
             "silent_peers": silent_peers,
-            "silent_peer_rate": len(silent_peers) / size if size else 0.0,
-            "silent_team": messages_sent == 0,
+            "silent_peer_rate": len(silent_peers) / size if size > 1 else 0.0,
+            "silent_team": messages_sent == 0 if size > 1 else False,
             "wake_ups": sum(st.wake_ups for st in self.peers.values()),
             "peer_turns": {pid: st.turns for pid, st in self.peers.items()},
             "peer_roots": {
@@ -701,6 +705,34 @@ class TeamMCPServer:
                 peer_id = path[len("/mcp/") :]
                 if peer_id not in bus.peers:
                     resp = PlainTextResponse("unknown team peer", status_code=404)
+                    await resp(scope, receive, send)
+                    return
+                query_bytes = scope.get("query_string") or b""
+                if scope.get(
+                    "method"
+                ) == "POST" and b"drain_inbox=1" in query_bytes.split(b"&"):
+                    if bus.closed or bus.turn_paused:
+                        resp = PlainTextResponse("", status_code=204)
+                        await resp(scope, receive, send)
+                        return
+                    unread = bus.drain_unread(peer_id, record_delivery=False)
+                    if not unread:
+                        resp = PlainTextResponse("", status_code=204)
+                        await resp(scope, receive, send)
+                        return
+                    rendered, included, _ = format_messages_bounded(
+                        unread,
+                        max_bytes=bus.max_response_bytes,
+                        preview_chars=bus.notification_preview_chars,
+                    )
+                    bus.mark_delivered(peer_id, included)
+                    if len(included) < len(unread):
+                        bus.requeue_unread(peer_id, unread[len(included) :])
+                    resp = PlainTextResponse(
+                        rendered,
+                        status_code=200,
+                        headers={"X-VF-Team-Inbox": "1"},
+                    )
                     await resp(scope, receive, send)
                     return
                 rewritten = {**scope, "path": "/mcp", "raw_path": b"/mcp"}

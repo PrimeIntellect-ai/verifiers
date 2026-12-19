@@ -549,9 +549,9 @@ class TeamHarnessSession(HarnessSession):
             "dms": 0,
             "broadcasts": 0,
             "notes": 0,
-            "silent_peers": ["peer_0"],
-            "silent_peer_rate": 1.0,
-            "silent_team": True,
+            "silent_peers": [],
+            "silent_peer_rate": 0.0,
+            "silent_team": False,
             "wake_ups": 0,
         }
 

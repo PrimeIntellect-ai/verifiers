@@ -523,6 +523,9 @@ async def test_team_harness_size_one_solo_fast_path() -> None:
         assert rollout.trace.last_reply == "solo ok"
         assert seen_tools == [[]]
         assert "Team Coordination" not in seen_prompts[0]
+        assert rollout.trace.info["team"]["silent_peers"] == []
+        assert rollout.trace.info["team"]["silent_peer_rate"] == 0.0
+        assert rollout.trace.info["team"]["silent_team"] is False
     finally:
         await interception.stop()
         await runner.cleanup()
@@ -1629,3 +1632,119 @@ async def test_team_harness_cancelled_resumable_peer_stays_on_resume_for_subsequ
     assert "wake 1" in resume_calls[0]
     assert "wake 2" in resume_calls[1]
     assert "peer_1" in sess._resumed_stateless_peers
+
+
+@pytest.mark.asyncio
+async def test_team_harness_bash_mid_turn_inbox_delivery() -> None:
+    """A `BashHarness` peer running shell tools receives incoming team messages on the very next turn
+    via `TeamMCPServer`'s `?drain_inbox=1` hook without calling `team_wait_messages` or `team_read_messages`."""
+    peer_turns: dict[str, int] = {"peer_0": 0, "peer_1": 0}
+    peer_1_sent = asyncio.Event()
+    peer_0_saw_msg = False
+
+    async def handle_chat(request: web.Request) -> web.Response:
+        nonlocal peer_0_saw_msg
+        body = await request.json()
+        stream = bool(body.get("stream"))
+        full_text = "\n".join(str(m.get("content", "")) for m in body["messages"])
+        peer = "peer_0" if "You are `peer_0`" in full_text else "peer_1"
+        turn_idx = peer_turns[peer]
+        peer_turns[peer] += 1
+
+        if peer == "peer_1":
+            if turn_idx == 0:
+                return _chat_completion_response(
+                    tool_calls=[
+                        {
+                            "id": "tc_p1_send",
+                            "type": "function",
+                            "function": {
+                                "name": "team_send_message",
+                                "arguments": json.dumps(
+                                    {
+                                        "to": "peer_0",
+                                        "text": "URGENT_PLAN_OVERRIDE_TOKEN",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                    stream=stream,
+                )
+            peer_1_sent.set()
+            return _chat_completion_response(content="peer_1 done", stream=stream)
+
+        # peer_0 never calls team_wait_messages or team_read_messages — only bash!
+        if turn_idx == 0:
+            # Wait for peer_1 to send its message before peer_0's bash call completes.
+            await asyncio.wait_for(peer_1_sent.wait(), timeout=5.0)
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "tc_p0_bash",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json.dumps({"command": "echo working"}),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        if "URGENT_PLAN_OVERRIDE_TOKEN" in full_text:
+            peer_0_saw_msg = True
+        return _chat_completion_response(content="peer_0 done", stream=stream)
+
+    mock_app = web.Application()
+    mock_app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(mock_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    mock_port = site._server.sockets[0].getsockname()[1]
+
+    interception = InterceptionServer()
+    await interception.start()
+    try:
+        harness_cfg = TeamHarnessConfig(
+            size=2,
+            harness=BashHarnessConfig(id="bash", edit=False),
+            peer_transcripts=False,
+        )
+        rollout = Rollout(
+            task=_SimpleTask(TaskData(prompt="Test mid-turn inbox drain.")),
+            harness=load_harness(harness_cfg),
+            route=ModelRoute(
+                ctx=ModelContext(
+                    model="mock-model",
+                    client=EvalClientConfig(
+                        base_url=f"http://127.0.0.1:{mock_port}/v1",
+                        api_key_var="EMPTY",
+                    ),
+                    sampling=SamplingConfig(max_tokens=128),
+                )
+            ),
+            runtime_config=SubprocessConfig(),
+            agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
+            interception=interception,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open()
+        await rollout.step()
+        trace = await rollout.close()
+
+        assert peer_0_saw_msg, (
+            "peer_0 did not receive peer_1's message on the turn right after bash"
+        )
+        # Verify the causal agent_message edge was stamped onto peer_0's turn 1 node.
+        agent_edges = [
+            (idx, pl.node)
+            for idx, node in enumerate(trace.nodes)
+            for pl in node.semantic_parents
+            if pl.type == "agent_message"
+        ]
+        assert agent_edges, "expected agent_message edge from drained inbox delivery"
+    finally:
+        await interception.stop()
+        await runner.cleanup()
