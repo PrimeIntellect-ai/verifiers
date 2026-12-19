@@ -5,8 +5,8 @@ the codeword across turns and, on the final turn, outputs the whole thing. Turn 
 seeded in the task's `prompt` (a `Messages` prompt carrying images); the later turns come
 from a scripted user — the env's `run()` drives an interaction, sending each reveal as
 the next user turn and closing the exchange once every turn is answered. Reward is an exact match of
-the final codeword; a partial-match metric tracks per-position accuracy. Images carry through
-the v1 message graph as `mm_kwargs` for training.
+the final codeword. A partial-match metric tracks per-position accuracy. Image content
+travels in the messages of the trace graph.
 """
 
 import random

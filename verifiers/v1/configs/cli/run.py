@@ -44,7 +44,7 @@ class RunConfig(BaseConfig):
 
     @property
     def id(self) -> str:
-        """Stamped on every trace and exported as `$VF_RUN_ID`."""
+        """The episode run ID. `vf-run` sets `VF_RUN_ID` to it if the variable is absent."""
         return self._id
 
 

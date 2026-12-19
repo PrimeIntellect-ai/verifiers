@@ -307,7 +307,6 @@ class VersionInfo(BaseModel):
 
 
 def _current_build() -> VersionInfo:
-    # Lazy: `verifiers/__init__` (and its v0 surface) must not load with this module.
     from verifiers import __version__
     from verifiers.v1.utils.version import verifiers_commit
 
@@ -334,7 +333,7 @@ class TraceTask(BaseModel, Generic[DataT]):
     type: str
     """The Task class name (`type(task).__name__`)."""
     data: DataT
-    """The (immutable) row being solved."""
+    """Task data shared with the task. Treat nested values as read-only."""
     key: str | None = None
     """Stable task identity (``Task.key``); defaults to a hash of data excluding ``idx``."""
     hash: str | None = None
@@ -991,7 +990,8 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     @computed_field
     @property
     def is_truncated(self) -> bool:
-        """True for framework limits, failed compaction, or a length-finished response."""
+        """True for framework limits, failed compaction, or a length finish on
+        the last error-free model call."""
         if self.stop_condition in (
             "max_turns",
             "max_input_tokens",

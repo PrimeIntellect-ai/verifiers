@@ -1,10 +1,10 @@
-"""proposer_solver: a proposer invents a verified math problem; n solvers race it.
+"""A proposer supplies a math problem and n solvers race to solve it.
 
 The task-generation recipe env. The "proposer" seat plays the dataset (a topic
-seed), uses its tools to CONSTRUCT and verify a hard integer-answer problem, and
+seed) and is asked to construct and check a hard integer-answer problem. It
 ends with a JSON contract. The env mints a typed `SolveTask` from that trace and
 fans it out to `--env.n` independent runs of the "solver" seat. Each solve is judged by the minted
-task's own reward (exact final integer, against the proposer's verified answer);
+task's own reward (exact final integer against the proposer's answer). In turn,
 the proposer is judged by what its problem DOES to the solvers — `learnability`
 peaks when half of them crack it (4p(1-p), the automatic-curriculum signal) — plus
 a `solve_rate` metric.
@@ -51,7 +51,7 @@ class ProposeTask(vf.Task[SeedData]):
 
 class SolveData(vf.TaskData):
     answer: str
-    """The proposer's verified answer — the minted task's ground truth."""
+    """The reference supplied by the proposer. Its correctness is unchecked."""
 
 
 def _loads_contract(chunk: str) -> object:
@@ -77,9 +77,9 @@ def _loads_contract(chunk: str) -> object:
 class SolveTask(vf.Task[SolveData]):
     @classmethod
     def from_trace(cls, proposer: vf.Trace) -> "SolveTask":
-        """trace -> Task: the proposer's JSON contract becomes the solvers' task.
-        Off-contract output raises — the episode fails (retryable) instead of
-        scoring solvers against garbage."""
+        """Read the problem and reference from the proposer's JSON contract.
+
+        Reject malformed input. A well-formed answer may still be incorrect."""
         reply = proposer.last_reply
         greedy = re.search(r"\{.*\}", reply, re.DOTALL)
         chunks = [line.strip() for line in reversed(reply.splitlines())]

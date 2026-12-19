@@ -47,8 +47,8 @@ class CompactionConfig(BaseConfig):
     """Context compaction policy for the shared chat program."""
 
     summarize_at_tokens: PositiveInt | None = None
-    """Compact at this token count. When unset, compact when 16k tokens remain below the
-    model context window when the provider advertises it."""
+    """Compact at this token count. For an advertised window W the default is
+    max(W - 16_384, W // 2)."""
     max_attempts: PositiveInt | None = None
     """Summary attempts within one compaction; `None` = the chat program's default (3). A
     summary must be a complete, tool-free text reply, or it is resampled. When no attempt
