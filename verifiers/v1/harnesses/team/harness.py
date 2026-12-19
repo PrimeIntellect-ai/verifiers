@@ -346,7 +346,14 @@ class TeamHarnessSession(HarnessSession):
                     buf = self._transcript_buffers.setdefault(peer_id, bytearray())
                     buf.extend(line.encode("utf-8"))
                     await self.runtime.write(tmp_path, bytes(buf))
-                    await self.runtime.run(["mv", "-f", tmp_path, path], {})
+                    res = await self.runtime.run(["mv", "-f", tmp_path, path], {})
+                    if res.exit_code != 0:
+                        logger.warning(
+                            "TeamHarness transcript publish failed for %s (exit=%s): %s",
+                            peer_id,
+                            res.exit_code,
+                            (res.stderr or res.stdout).strip()[:200],
+                        )
 
         task = asyncio.create_task(_write())
         self._transcript_tasks.add(task)
@@ -639,6 +646,7 @@ class TeamHarnessSession(HarnessSession):
         bus.resume_turn()
 
         lead_done = asyncio.Event()
+        cancelling_teammates = False
 
         async def _finish_lead(pid: str) -> None:
             if bus.peers[pid].last_node is not None:
@@ -810,6 +818,8 @@ class TeamHarnessSession(HarnessSession):
                 if self.trace.stop_condition is not None:
                     bus.close()
                     return
+                if cancelling_teammates and not is_lead:
+                    return
                 bus.close()
                 raise
 
@@ -850,6 +860,7 @@ class TeamHarnessSession(HarnessSession):
                     # the bus, MCP server, and peer sessions alive for follow-up outer turns.
                     bus.pause_turn()
                     if pending:
+                        cancelling_teammates = True
                         for other in pending:
                             other.cancel()
                         results = await asyncio.gather(*pending, return_exceptions=True)

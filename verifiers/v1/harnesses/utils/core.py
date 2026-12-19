@@ -917,7 +917,14 @@ async def run_chat_loop(
                     "\n\n[Incoming team message(s) received while executing tools:]\n"
                     f"{inbox_text}"
                 )
-                messages[-1]["content"] = f"{messages[-1]['content']}{notice}"
+                existing = messages[-1].get("content")
+                if isinstance(existing, list):
+                    messages[-1]["content"] = [
+                        *existing,
+                        {"type": "text", "text": notice},
+                    ]
+                else:
+                    messages[-1]["content"] = f"{existing or ''}{notice}"
                 tool_result_tokens += estimated_tokens(notice)
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)

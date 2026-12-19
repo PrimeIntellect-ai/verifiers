@@ -725,6 +725,20 @@ class TeamMCPServer:
                         max_bytes=bus.max_response_bytes,
                         preview_chars=bus.notification_preview_chars,
                     )
+                    peer_state = bus.peers[peer_id]
+                    added_seqs = {
+                        m.seq
+                        for m in included
+                        if m.seq not in peer_state.delivered_seqs
+                    }
+                    added_senders = {
+                        m.sender_node
+                        for m in included
+                        if m.seq in added_seqs
+                        and m.sender != peer_id
+                        and m.sender_node is not None
+                        and m.sender_node not in peer_state.delivered_senders
+                    }
                     bus.mark_delivered(peer_id, included)
                     if len(included) < len(unread):
                         bus.requeue_unread(peer_id, unread[len(included) :])
@@ -733,7 +747,13 @@ class TeamMCPServer:
                         status_code=200,
                         headers={"X-VF-Team-Inbox": "1"},
                     )
-                    await resp(scope, receive, send)
+                    try:
+                        await resp(scope, receive, send)
+                    except BaseException:
+                        peer_state.delivered_seqs.difference_update(added_seqs)
+                        peer_state.delivered_senders.difference_update(added_senders)
+                        bus.requeue_unread(peer_id, included)
+                        raise
                     return
                 rewritten = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
                 idem_key: str | None = None
@@ -769,11 +789,15 @@ class TeamMCPServer:
         server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._server = server
         self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
-        while not server.started:
-            if self._serve_task.done():
-                exc = self._serve_task.exception()
-                raise RuntimeError(f"TeamMCPServer failed to start: {exc}") from exc
-            await asyncio.sleep(0.01)
+        try:
+            while not server.started:
+                if self._serve_task.done():
+                    exc = self._serve_task.exception()
+                    raise RuntimeError(f"TeamMCPServer failed to start: {exc}") from exc
+                await asyncio.sleep(0.01)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._server is not None:
