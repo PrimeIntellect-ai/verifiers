@@ -32,8 +32,14 @@ SYSTEM_PROMPT = (
 
 
 def _latest_feedback(observation: str) -> str:
-    """Drop repeated game history before sending the next user turn."""
-    latest = observation.split("[GAME]")[-1].strip()
+    """Send the game's messages for the last move without repeating history."""
+    _, player_marker, turn = observation.rpartition("\n[Player] ")
+    if player_marker:
+        messages = turn.split("\n[GAME] ")[1:]
+        return "\n\n".join(message.strip() for message in messages)
+
+    # Wordle logs the player's move under [GAME] and reports feedback in one block.
+    latest = observation.rsplit("[GAME]", 1)[-1].strip()
     return latest.split("Feedback:")[-1].strip() if "Feedback:" in latest else latest
 
 
