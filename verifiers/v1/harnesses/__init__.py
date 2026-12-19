@@ -32,6 +32,7 @@ from verifiers.v1.harnesses.prime_agent import (
 )
 from verifiers.v1.harnesses.rlm import RLMHarness, RLMHarnessConfig
 from verifiers.v1.harnesses.stirrup import StirrupHarness, StirrupHarnessConfig
+from verifiers.v1.harnesses.team import TeamHarness, TeamHarnessConfig
 
 __all__ = [
     "AntigravityHarness",
@@ -66,4 +67,6 @@ __all__ = [
     "RLMHarnessConfig",
     "StirrupHarness",
     "StirrupHarnessConfig",
+    "TeamHarness",
+    "TeamHarnessConfig",
 ]

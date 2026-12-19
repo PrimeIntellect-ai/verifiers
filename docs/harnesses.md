@@ -1,6 +1,6 @@
 # Harnesses
 
-verifiers ships with a range of harnesses out of the box, including Claude Code, Codex, Pi, Prime-Agent, the tool-enabled `bash` harness, the CDP-driven `browser-use` harness, and the minimal `null` harness (which has no built-in shell tools of its own, though it can still call task MCP tools). Most third-party CLI harnesses must run inside a container runtime, and individual harnesses vary in which optional features they support (such as MCP tools, follow-up messages, image input, and skills).
+verifiers ships with a range of harnesses out of the box, including Claude Code, Codex, Pi, Prime-Agent, the tool-enabled `bash` harness, the CDP-driven `browser-use` harness, the minimal `null` harness (which has no built-in shell tools of its own, though it can still call task MCP tools), and the multi-agent `team` meta-harness (which runs a team of peers over any other harness). Most third-party CLI harnesses must run inside a container runtime, and individual harnesses vary in which optional features they support (such as MCP tools, follow-up messages, image input, and skills).
 
 ## Bash harness
 
@@ -15,6 +15,83 @@ compaction = { summarize_at_tokens = 100000 }
 ```
 
 Web search is disabled by default; setting `search = true` enables it and requires `SERPER_API_KEY` on the evaluator host.
+
+## Team harness (multi-agent)
+
+The built-in `team` meta-harness (`id = "team"`) runs a team of `N` concurrent peers (`peer_0` as lead/finalizer, `peer_1..peer_{N-1}` as teammates) inside **one rollout, one runtime, and one multi-branch `Trace`**, wrapping any inner v1 harness that supports MCP (`bash`, `null`, `claude-code`, `codex`, `pi`, `opencode`, `prime-agent`, etc.).
+
+```toml
+[env.agent]
+max_turns = 120                     # shared team-wide turn budget
+
+[env.agent.harness]
+id = "team"
+size = 4                            # number of peers (1 = solo fast path)
+harness = { id = "bash" }           # any MCP-capable v1 harness
+```
+
+Or on the CLI:
+
+```bash
+vf-eval my-env \
+  --env.agent.harness.id team \
+  --env.agent.harness.size 4 \
+  --env.agent.harness.harness.id bash
+```
+
+When `size = 1`, `team` delegates directly to the inner harness with zero team MCP or prompt overhead while still recording `team_size = 1.0`.
+
+### How a team rollout works
+
+```text
+                    ┌─ peer_0 (lead)      ──▶ /team/peer_0/v1 ─┐
+  1 Runtime         ├─ peer_1 (teammate)  ──▶ /team/peer_1/v1 ─┼─▶ Interception Server ─▶ 1 Trace
+  (shared /workspace│                          ...              │   (continuation + agent_message DAG)
+   isolated $HOME)  └─ peer_{N-1}         ──▶ /team/peer_k/v1 ─┘
+                           │
+                           ▼  MCP server "team" (/mcp/{peer_id}, proxied via session)
+                      TeamBus (DMs, broadcasts, silent blackboard notes, wake-on-DM)
+```
+
+1. **Roles & prompt**: All peers launch concurrently with the shared task prompt plus a short role addendum appended at the end (preserving KV-cache prefix sharing across peers). `peer_0` is the lead/finalizer; when `peer_0` completes without tool calls, its reply becomes `trace.root_reply` and the team turn ends.
+2. **Shared workspace, isolated `$HOME`**: Every peer sees the same workspace files, while getting its own `$HOME`, `$XDG_*`, and `$TMPDIR` under a rollout temp directory (`isolated_home = true`). When `peer_transcripts = true`, each peer's committed turns are mirrored to read-only `<temp>/team_transcripts/<peer_id>.jsonl` files outside the workspace so peers can inspect teammates' tool outputs without polluting `git diff`.
+3. **Idle parking & wake-on-DM**: When a teammate finishes an assignment, its reply is automatically delivered to `peer_0` and the teammate parks idle at zero inference cost (`wake_idle_peers = true`). Any later DM or broadcast wakes that teammate on its own trace branch with its prior conversation intact.
+4. **Shared limits & clean failure**: `RolloutLimits` (`max_turns`, `max_total_tokens`, etc.) apply across the whole team trace. Any peer infra/provider error aborts the entire team attempt cleanly.
+
+### Tools available to every peer
+
+Every peer keeps **all tools from the inner harness** (e.g. `bash` shell/file tools) and **all task MCP tools**, plus a peer-scoped **`team`** MCP server exposing three coordination tools:
+
+| Tool | Parameters | What it does |
+| --- | --- | --- |
+| `send_message` | `to: str`, `text: str` | Send a DM (`"peer_0"`, `"peer_1"`, ...), a broadcast (`"all"`), or a silent shared blackboard note (`"board"` — appends a `kind="note"` entry without pushing notices or waking idle peers). Returns a JSON delivery receipt plus previews of any unread messages waiting for the caller. Supports retry deduplication via the `X-Idempotency-Key` HTTP header. |
+| `wait_messages` | `timeout_s: float = 60.0` | Block until a new message arrives for this peer. Returns immediately if unread messages are already queued, or unblocks immediately (`status: "quiescent"`) if all other peers are idle/waiting/done to prevent deadlocks. |
+| `read_messages` | `after: int = 0`, `limit: int = 50`, `offset_chars: int = 0`, `query: str \| None`, `sender: str \| None`, `kind: str \| None` | Read or search visible messages (your DMs, broadcasts, and `"board"` notes) with sequence number `seq > after`. Filter by substring `query`, `sender` (`"peer_k"`), or `kind` (`"message"`, `"note"`, `"final-response"`). Use `offset_chars` to paginate through long messages that were preview-truncated. |
+
+Messages are rendered to peers as XML blocks carrying sequence numbers so peers can paginate or reference them unambiguously:
+
+```xml
+<peer-message seq="4" from="peer_1" type="message">
+Tests in tests/test_parser.py fail on empty input; patch ready in src/parser.py.
+</peer-message>
+```
+
+**How messages are delivered**:
+- **Push notices**: When the inner harness supports live steering (`HarnessSession.steer`), incoming DMs and broadcasts push directly into active peers without waiting for a poll.
+- **Piggybacked unreads**: Calling `send_message` also returns any unread messages waiting for the caller.
+- **Blocking wait & wake-on-DM**: Active peers can call `wait_messages`; idle teammates wake automatically on their own branch as soon as a DM or broadcast arrives.
+- **Bounded payloads**: Push notices, piggybacked unreads, `wait_messages`, and wake turns cap each message preview at `notification_preview_chars` (default `1000`) and cap every response at `max_response_bytes` (default `12000`), printing an exact `read_messages(after=..., offset_chars=...)` continuation hint when truncated and requeuing any overflow messages without loss.
+
+### Logged metrics
+
+At scoring time `TeamHarness` records collaboration telemetry on the trace (`trace.info["team"]` and `trace.metrics`):
+
+- `team_size`: resolved number of peers for the rollout
+- `team_messages_sent`: total DMs, broadcasts, and blackboard notes sent
+- `team_notes`: count of silent `to="board"` notes
+- `team_silent_peer_rate`: fraction of peers that sent zero messages
+- `team_silent_team`: `1.0` if no peer sent any message, else `0.0`
+- `team_wake_ups`: number of times parked teammates were woken by follow-up messages
 
 ## A minimal harness implementation
 

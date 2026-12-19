@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -193,8 +194,11 @@ async def call_mcp(
 ) -> str | list[dict[str, Any]]:
     """Reuse the rollout's client, reconnecting before retrying a failed call."""
     server_name, raw = dispatch[name]
+    idempotency_key = uuid.uuid4().hex
 
     result = await servers[server_name].run(
-        lambda client: client.call_tool(raw, arguments)
+        lambda client: client.call_tool(
+            raw, arguments, meta={"idempotency_key": idempotency_key}
+        )
     )
     return mcp_content_to_chat_content(result.content)
