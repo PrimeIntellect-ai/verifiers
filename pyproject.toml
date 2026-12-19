@@ -265,5 +265,6 @@ unknown-argument = "warn"
 redundant-cast = "ignore"
 
 [tool.ty.src]
+# Style checks v1 separately against the PR base with scripts/check_v1_types.py.
 exclude = ["environments", "verifiers/v1"]
 
