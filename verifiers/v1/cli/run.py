@@ -7,6 +7,8 @@ it directly. For full evaluations, use prime-rl's `uv run eval`.
 import asyncio
 import os
 import sys
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, overload
 
@@ -34,6 +36,21 @@ logger = get_logger(__name__)
 USAGE = "usage: uv run vf-run [<taskset-id>] [--env.id <id>] [-m <model>] [-n <tasks>] [-r <rollouts>] [options] [@ file.toml]"
 
 
+@dataclass
+class _Rewards:
+    total: float = 0.0
+    count: int = 0
+    dropped: int = 0
+
+    @property
+    def mean(self) -> float | None:
+        return self.total / self.count if self.count else None
+
+
+def _display(mean: float | None) -> str:
+    return f"{mean:.3f}" if mean is not None else "n/a"
+
+
 def ensure_fresh(out: Path) -> None:
     """Refuse a run directory that already holds episodes: a new run would truncate them."""
     traces_file = out / TRACES_FILE
@@ -52,14 +69,15 @@ async def run_episodes(
 @overload
 async def run_episodes(
     config: RunnerConfig, *, collect: Literal[False]
-) -> tuple[int, int, float]: ...
+) -> tuple[int, int, float | None]: ...
 
 
 async def run_episodes(
     config: RunnerConfig, *, collect: bool = True
-) -> list[Episode] | tuple[int, int, float]:
+) -> list[Episode] | tuple[int, int, float | None]:
     """Run `num_rollouts` episodes per selected task and append each to `traces.jsonl`
-    as it completes. With `collect=False`, stream-aggregate `(ok, episodes, mean_reward)`
+    as it completes. With `collect=False`, return `(ok, episodes, mean_reward)`
+    over all kept traces across agents (None when there are no kept traces)
     and drop each finished episode immediately instead of keeping them all in memory."""
     env = load_environment(config.env)
     taskset = env.taskset.select(config.select)
@@ -77,17 +95,24 @@ async def run_episodes(
         asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
     )
     write_lock = asyncio.Lock()
-    ok = episodes = traces = 0
-    reward_sum = 0.0
+    ok = episodes = 0
+    rewards: dict[str, _Rewards] = defaultdict(_Rewards)
 
     async def on_complete(episode: Episode) -> None:
-        nonlocal ok, episodes, traces, reward_sum
+        nonlocal ok, episodes
         episode.record_run(EvalRunInfo(id=config.run.id, name=config.run.name))
         await append_episode(out, episode, write_lock)
+        if collect:
+            return
         episodes += 1
         ok += int(episode.ok)
-        traces += len(episode.traces)
-        reward_sum += sum(trace.reward for trace in episode.traces)
+        for trace in episode.traces:
+            seat = rewards[trace.agent.name]
+            if trace.is_dropped:
+                seat.dropped += 1
+            else:
+                seat.total += trace.reward
+                seat.count += 1
 
     async def run_one(slot) -> Episode | None:
         episode = await env.run_slot(slot, ctx, semaphore, on_complete)
@@ -113,7 +138,18 @@ async def run_episodes(
             raise
     if collect:
         return [episode for episode in results if episode is not None]
-    return ok, episodes, reward_sum / traces if traces else 0.0
+    for name, seat in sorted(rewards.items()):
+        logger.info(
+            "agent %s mean reward %s (sum %g, %d kept, %d dropped)",
+            name,
+            _display(seat.mean),
+            seat.total,
+            seat.count,
+            seat.dropped,
+        )
+    count = sum(seat.count for seat in rewards.values())
+    total = sum(seat.total for seat in rewards.values())
+    return ok, episodes, total / count if count else None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -153,6 +189,8 @@ def main(argv: list[str] | None = None) -> None:
         ok, total, reward = asyncio.run(run_episodes(config, collect=False))
     except KeyboardInterrupt:
         raise SystemExit(130)
-    print(f"{ok}/{total} episodes ok, mean reward {reward:.3f}: {out}")
+    print(
+        f"{ok}/{total} episodes ok, mean reward per kept trace {_display(reward)}: {out}"
+    )
     if ok < total:
         raise SystemExit(1)
