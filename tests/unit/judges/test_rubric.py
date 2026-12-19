@@ -6,6 +6,7 @@ import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.judge import Judge, JudgeResponse
+from verifiers.v1.judges.rubric import load_criteria, weighted_score
 
 RUBRIC_TOML = """
 [[criteria]]
@@ -92,6 +93,35 @@ def test_rubric_rejects_bad_files(tmp_path):
         _ = rubric_judge(
             tmp_path, weights={"mentions_paris": 1e308, "is_polite": 1e308}
         ).criteria
+
+
+@pytest.mark.parametrize(
+    ("weight", "values", "expected"),
+    [
+        (1e308, [2.0], 2.0),
+        (1.0, [1e308, 1e308], 1e308),
+        (1e-200, [1e-200], 1e-200),
+        (2.0, [1e308, -1e308], 0.0),
+        (1.0, [1e16, 1.0, -1e16], 1 / 3),
+        (1.0, [1e16, -1e16, 1.0], 1 / 3),
+    ],
+)
+def test_rubric_finite_weighted_mean(tmp_path, weight, values, expected):
+    items = [
+        {
+            "name": str(i),
+            "text": "Check the answer.",
+            "weight": weight,
+            "choices": {"yes": value, "no": 0.0},
+        }
+        for i, value in enumerate(values)
+    ]
+    items.append({"name": "ignored", "text": "Unscored.", "weight": 0.0})
+    path = tmp_path / "rubric.json"
+    path.write_text(json.dumps(items))
+    criteria = load_criteria(path)
+    scores = {c.name: c.score("yes") for c in criteria if c.weight}
+    assert weighted_score(scores, criteria) == expected
 
 
 async def test_rubric_score(tmp_path, fake_judge_model, make_trace):
