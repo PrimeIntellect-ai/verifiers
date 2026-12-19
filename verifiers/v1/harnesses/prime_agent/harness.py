@@ -22,10 +22,10 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
-    "e955fba0803be8450ade01644e3d8082052ae763"
+PRIME_AGENT_COMMIT: Literal["821925f705ce9f20ac8a9d5a0ff1ec834d89d01c"] = (
+    "821925f705ce9f20ac8a9d5a0ff1ec834d89d01c"
 )
-PRIME_AGENT_VERSION = "0.10.7"
+PRIME_AGENT_VERSION = "0.10.8"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
@@ -41,10 +41,10 @@ prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
 if [ ! -x "$prefix/bin/prime-agent" ]; then
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;;
-        Darwin-x86_64) platform=darwin-x64; sha=81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76 ;;
-        Darwin-arm64) platform=darwin-arm64; sha=704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64 ;;
+        Linux-x86_64) platform=linux-x64; sha=4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56 ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=e056bb9087de7bfcea778fce9aed29c527e9a3d9cfa917356aafa867fc6560c9 ;;
+        Darwin-x86_64) platform=darwin-x64; sha=0c3296105f5deb00a081968543798128072f9ece0a71133f06a99688981d658e ;;
+        Darwin-arm64) platform=darwin-arm64; sha=3091c720f4bb32bcc61f501496fb08dc4470b1aaf0e2bffa3dc3016db23d4e58 ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
     command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } || apk add --no-cache curl ca-certificates
@@ -79,7 +79,7 @@ touch "$prefix/.ready"
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
+    commit: Literal["821925f705ce9f20ac8a9d5a0ff1ec834d89d01c"] = PRIME_AGENT_COMMIT
     """Prime Agent release commit to install."""
 
     autonomous: bool = False
@@ -97,7 +97,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     # Its chat-completions provider drops whitespace-only assistant text on replay. Recheck on bumps:
-    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.7/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
+    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.8/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
