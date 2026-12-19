@@ -718,9 +718,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         request_filter = GeminiGenerateContentRequestFilter(policy)
         capabilities = request_filter.capabilities
 
-        for key in ("cachedContent", "cached_content"):
-            if mediated.pop(key, None) is not None:
-                capabilities.append(key)
+        request_filter.remove_fields(mediated, "cachedContent", "cached_content")
 
         for sys_key in ("systemInstruction", "system_instruction"):
             system = mediated.get(sys_key)
@@ -731,9 +729,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
             if isinstance(item, dict) and isinstance(item.get("parts"), list):
                 request_filter.content(item, "parts", f"contents[{idx}].parts")
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         allowed_names = {
             decl.get("name")
