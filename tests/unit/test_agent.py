@@ -5,7 +5,6 @@ import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
-import httpx
 import pytest
 
 import verifiers.v1 as vf
@@ -16,12 +15,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.anthropic import AnthropicDialect
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.harnesses.utils.compaction import (
-    CODEX_COMPACTION_PROMPT,
-    POST_COMPACTION_FRAMING,
-)
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
-from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.types import AssistantMessage
@@ -221,29 +215,20 @@ async def propose_tools(
     calls,
     *,
     label="go",
-    content=None,
     messages=None,
-    live=False,
-    request_kind=None,
     dialect="responses",
     thread=None,
     result="Script completed\nWall time 0.1 seconds\nOutput:\n",
 ):
     prompt = [vf.UserMessage(content=label)] if messages is None else list(messages)
-    assistant = AssistantMessage(content=content, tool_calls=calls)
+    assistant = AssistantMessage(tool_calls=calls)
     turn = graph.prepare_turn(session.trace, prompt, dialect=dialect)
     node = turn.commit(
         vf.Response(
             id="", created=0, model="test", message=assistant, finish_reason="stop"
         )
     )
-    stopped = await session.gate_tool_calls(
-        node,
-        dialect,
-        prompt if live else None,
-        codex_thread_id=thread,
-        codex_request_kind=request_kind,
-    )
+    stopped = await session.gate_tool_calls(node, dialect, codex_thread_id=thread)
     receipt = vf.Request(
         messages=[
             *prompt,
@@ -284,167 +269,6 @@ async def test_nested_gate_ignores_compaction_summary(version):
     await propose_tools(session, [other], messages=[root])
     with pytest.raises(HarnessError, match="2 candidate turns"):
         await session.decide_tool("ambiguous", "Bash", {})
-
-
-@pytest.mark.parametrize("location", ["header", "client_metadata"])
-async def test_codex_compaction_metadata_excludes_unexecuted_proposals(
-    monkeypatch, location
-):
-    session = code_mode_session("0.172.0")
-    call = vf.ToolCall(id="blocked", name="exec", type="custom", arguments="run()")
-
-    async def sample(*args, **kwargs):
-        return vf.Response(
-            id="summary",
-            created=0,
-            model="test",
-            finish_reason="tool_calls",
-            message=AssistantMessage(tool_calls=[call]),
-            raw={},
-        )
-
-    async with InterceptionServer() as server, httpx.AsyncClient() as client:
-        secret, state = server.register(session)
-        monkeypatch.setattr(session.client, "get_response", sample)
-        headers = {"Authorization": f"Bearer {secret}"}
-        metadata = {"x-codex-turn-metadata": '{"request_kind":"compaction"}'}
-        body = {"model": "test", "input": "custom checkpoint prompt"}
-        if location == "header":
-            headers.update(metadata)
-        else:
-            body["client_metadata"] = metadata
-        response = await client.post(
-            f"{server.base_url}/v1/responses", headers=headers, json=body
-        )
-        assert response.status_code == 200, response.text
-        assert session.trace.nodes[-1].message.tool_calls == [call]
-        assert not session.tool_decisions
-        assert not session.open_legacy_execs
-
-        await propose_tools(session, [call.model_copy(update={"id": "resumed"})])
-        response = await client.post(
-            f"{server.base_url}/tool",
-            headers=headers,
-            json={"tool_call_id": "blocked", "name": "Bash", "arguments": {}},
-        )
-        assert response.status_code == 200, response.text
-        assert response.json()["action"] == "deny"
-        assert session.trace.request_rewrites[-1].node == len(session.trace.nodes) - 1
-        server.unregister(secret, state)
-
-
-@pytest.mark.parametrize(
-    "version,thread", [(None, None), ("0.172.0", None), ("0.172.0", "main")]
-)
-async def test_nested_gate_replays_tool_bearing_codex_compactions(version, thread):
-    session = code_mode_session(version)
-    root = vf.UserMessage(content="task")
-    history = [root]
-    call = vf.ToolCall(id="outer", name="exec", type="custom", arguments="run()")
-    summaries = []
-    for i in range(2):
-        # Codex copies only the assistant text into the next prompt. The exec
-        # accompanying that text has no result and remains a physical leaf.
-        text = f"checkpoint {i}"
-        await propose_tools(
-            session,
-            [call.model_copy(update={"id": f"summary-{i}"})],
-            messages=[*history, vf.UserMessage(content=CODEX_COMPACTION_PROMPT)],
-            content=text,
-            thread=thread,
-        )
-        summaries.append(len(session.trace.nodes) - 1)
-        _, receipt = await propose_tools(
-            session,
-            [call.model_copy(update={"id": f"exec-{i}"})],
-            messages=[
-                root,
-                vf.UserMessage(content=f"{POST_COMPACTION_FRAMING}\n{text}"),
-            ],
-            thread=thread,
-            result=running_result(f"cell-{i}"),
-        )
-        active = len(session.trace.nodes) - 1
-        assert graph.leaves(session.trace) == [*summaries, active]
-        verdict = await session.decide_tool(
-            "blocked", "Bash", {}, codex_thread_id=thread
-        )
-        assert verdict["action"] == "deny"
-        assert session.trace.request_rewrites[-1].node == active
-        assert not any(origin in summaries for origin, _ in session.open_legacy_execs)
-        await session.rewrite_request(receipt, dialect="responses")
-        history = receipt.messages
-
-    if version:
-        restored = code_mode_session(version)
-        restored.trace = session.trace
-        restored.restore(session.checkpoint())
-        wait = vf.ToolCall(id="poll", name="wait", arguments='{"cell_id":"cell-1"}')
-        await propose_tools(restored, [wait], messages=history, thread=thread)
-        verdict = await restored.decide_tool(
-            "blocked", "Bash", {}, codex_thread_id=thread
-        )
-        assert verdict["action"] == "deny"
-        assert restored.trace.request_rewrites[-1].node == active
-
-
-@pytest.mark.parametrize("source_kind,resumed_kind", [(None, "turn"), ("turn", None)])
-async def test_codex_handoff_uses_source_request_kind(source_kind, resumed_kind):
-    session = code_mode_session("0.172.0")
-    call = vf.ToolCall(id="first", name="exec", type="custom", arguments="run()")
-    await propose_tools(
-        session,
-        [call],
-        label=CODEX_COMPACTION_PROMPT,
-        content="summary",
-        live=True,
-        request_kind=source_kind,
-    )
-    restored = code_mode_session("0.172.0")
-    restored.trace = session.trace
-    restored.restore(session.checkpoint())
-    await propose_tools(
-        restored,
-        [call.model_copy(update={"id": "second"})],
-        label=f"{POST_COMPACTION_FRAMING}\nsummary",
-        live=True,
-        request_kind=resumed_kind,
-    )
-    if source_kind == "turn":
-        with pytest.raises(HarnessError, match="2 candidate turns"):
-            await restored.decide_tool("blocked", "Bash", {})
-    else:
-        assert (await restored.decide_tool("blocked", "Bash", {}))["action"] == "deny"
-        assert restored.trace.request_rewrites[-1].node == len(restored.trace.nodes) - 1
-        assert list(restored.open_legacy_execs) == [
-            (len(restored.trace.nodes) - 1, "second")
-        ]
-
-
-@pytest.mark.parametrize(
-    "version,prompt,summary,thread",
-    [
-        ("0.172.0", "ordinary request", "handoff", "main"),
-        ("0.172.0", CODEX_COMPACTION_PROMPT, "different summary", "main"),
-        ("0.172.0", CODEX_COMPACTION_PROMPT, "handoff", "other"),
-        (None, CODEX_COMPACTION_PROMPT, "handoff", "main"),
-    ],
-)
-async def test_unrelated_branches_remain_ambiguous(version, prompt, summary, thread):
-    session = code_mode_session(version)
-    call = vf.ToolCall(id="first", name="exec", type="custom", arguments="run()")
-    await propose_tools(
-        session, [call], label=prompt, content="handoff", thread=thread, live=True
-    )
-    await propose_tools(
-        session,
-        [call.model_copy(update={"id": "second"})],
-        label=f"{POST_COMPACTION_FRAMING}\n{summary}",
-        thread="main",
-        live=True,
-    )
-    with pytest.raises(HarnessError, match="2 candidate turns"):
-        await session.decide_tool("nested", "Bash", {})
 
 
 @pytest.mark.parametrize("namespace", [None, "", "functions"])
