@@ -33,10 +33,14 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel
 
+from verifiers.v1.configs.scoring import ScoringConfig, resolve_scoring
+from verifiers.v1.graph import same_tokens
 from verifiers.v1.state import state_cls
+from verifiers.v1.task import task_key
 from verifiers.v1.trace import WORKSPACE, Checkpoint, Trace
+from verifiers.v1.types import encode_ndarray
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -62,10 +66,28 @@ class ReplayDiverged(Exception):
     program took another path than in the saved episode."""
 
 
-def fingerprint(task: Task) -> str:
-    """What an agent call was asked to do, to tell that a replayed call is the saved one."""
+def fingerprint(task: Task, scoring: ScoringConfig | None = None) -> str:
+    """Bind episode replay to the task and its effective grading policy."""
+    policy = resolve_scoring(task.scoring, scoring or ScoringConfig())
+    return "v2:" + task_key(
+        {
+            "type": f"{type(task).__module__}.{type(task).__qualname__}",
+            "data": task.data.model_dump(mode="json", exclude_none=True),
+            "config": task.config.model_dump(mode="json"),
+            "scoring": policy.model_dump(mode="json"),
+        }
+    )
+
+
+def _matches_legacy(saved: str, task: Task) -> bool:
+    """Older episode points only stored the task name and wire data digest."""
+    if saved.startswith("v2:"):
+        return False
     data = task.data.model_dump_json(exclude_none=True)
-    return hashlib.sha256(f"{type(task).__qualname__}:{data}".encode()).hexdigest()
+    return (
+        hashlib.sha256(f"{type(task).__qualname__}:{data}".encode()).hexdigest()
+        == saved
+    )
 
 
 @dataclass
@@ -139,6 +161,7 @@ class EpisodeCalls:
         interaction: bool = False,
         borrowed: bool = False,
         replay: bool = True,
+        scoring: ScoringConfig | None = None,
     ) -> tuple[CallKey, dict[str, Any] | None]:
         """Key a new call of `seat` and return what the restore point holds for it.
         Raises `ReplayDiverged` when the saved call was asked to do something else. An
@@ -151,7 +174,7 @@ class EpisodeCalls:
         call = _Call(
             seat,
             key[1],
-            fingerprint(task),
+            fingerprint(task, scoring),
             parent,
             interaction=interaction,
             borrowed=borrowed,
@@ -173,6 +196,7 @@ class EpisodeCalls:
         if (
             saved["fingerprint"] is not None
             and saved["fingerprint"] != call.fingerprint
+            and not _matches_legacy(saved["fingerprint"], task)
         ):
             self.diverged = (
                 f"{seat} call {key[1]} was asked for another task than at the save"
@@ -331,6 +355,24 @@ def _finished_trace(saved: dict[str, Any], state: type) -> Trace:
     return trace
 
 
+def _running_trace(
+    trace: Trace, checkpoint: Checkpoint | None = None
+) -> dict[str, Any]:
+    # A fork must never retry from or delete another rollout's snapshots.
+    # Keep only the requested checkpoint before serializing the trace.
+    keep = []
+    if checkpoint is not None:
+        keep.append(next(c for c in trace.checkpoints if c.id == checkpoint.id))
+    if len(keep) != len(trace.checkpoints):
+        trace = trace.model_copy(update={"checkpoints": keep})
+    data = trace.model_dump(context={"token_arrays": True})
+    # A full restart creates a new trace. The live owner still holds earlier
+    # errors separately until the run finishes, so include them in the handoff.
+    if trace._earlier_errors:
+        data["errors"][:0] = [error.model_dump() for error in trace._earlier_errors]
+    return data
+
+
 def scoring_point(
     trace: Trace, snapshot: dict[str, Any], *, own_box: bool
 ) -> dict[str, Any]:
@@ -339,7 +381,7 @@ def scoring_point(
     its scoring took while it ran there. That box is the rollout's own (`own_box`,
     shared scoring) or the box its grading made (isolated scoring). The restored
     rollout scores again, without running its agent (`Rollout.resumes_scoring`)."""
-    data = trace.model_dump(context={"token_arrays": True})
+    data = _running_trace(trace)
     session = {
         "stage": "scoring",
         "box": "own" if own_box else "grading",
@@ -350,7 +392,7 @@ def scoring_point(
         "grading_task": {},
         "finalized": bool(trace.timing.finalize.end),
         "stop": [trace.stop_condition, trace.stop_info],
-        "state": TypeAdapter(type(trace.state)).dump_python(trace.state, mode="json"),
+        "state": BaseModel.model_dump(trace.state, mode="json"),
         "info": copy.deepcopy(trace.info),
         "rewrites": (len(trace.request_rewrites), len(trace.response_rewrites)),
         "pins": [],
@@ -359,12 +401,12 @@ def scoring_point(
         "prepared": {},
         "replays": {},
     }
+    if trace._retry_usage:
+        session["retry_usage"] = trace._retry_usage.copy()
     from verifiers.v1.grading import grading_copy, staged_task_state
 
     if not own_box and (copy_ := grading_copy(trace)) is not None:
-        session["grading_state"] = TypeAdapter(type(copy_.state)).dump_python(
-            copy_.state, mode="json"
-        )
+        session["grading_state"] = BaseModel.model_dump(copy_.state, mode="json")
         session["grading_task"] = staged_task_state(trace)
     data["checkpoints"] = [
         {
@@ -494,9 +536,7 @@ def episode_restore_point(
             continue
         if call.finished:
             try:
-                state = TypeAdapter(type(trace.state)).dump_python(
-                    trace.state, mode="json"
-                )
+                state = BaseModel.model_dump(trace.state, mode="json")
             except Exception:  # noqa: BLE001 - the state's values decide it
                 return (
                     None,
@@ -562,12 +602,20 @@ def restorable(trace: Trace, checkpoint: Checkpoint) -> dict[str, Any]:
     with token arrays, and on the checkpoint's entry what the host held beside the trace
     (`Checkpoint.session`). Every value survives a pickle or a msgpack round trip with
     raw bytes and numpy arrays."""
-    data = trace.model_dump(context={"token_arrays": True})
-    # Only this snapshot is transferred. A fork must never retry from, or
-    # garbage-collect, another live rollout's private snapshots.
-    entry = next(c for c in data["checkpoints"] if c["id"] == checkpoint.id)
-    data["checkpoints"] = [entry]
+    data = _running_trace(trace, checkpoint)
+    # Only a continued rollout needs the renderer's pre-expansion token spans.
+    # Plain records omit them, and an unexpanded node already has them in token_ids.
+    for node, saved in zip(trace.nodes, data["nodes"], strict=True):
+        ids = node.renderer_token_ids
+        if ids is not None and not same_tokens(ids, node.token_ids):
+            saved["renderer_token_ids"] = encode_ndarray(ids)
+    entry = data["checkpoints"][0]
     entry["session"] = checkpoint.session
+    if checkpoint.session is not None and trace._retry_usage:
+        entry["session"] = {
+            **checkpoint.session,
+            "retry_usage": trace._retry_usage.copy(),
+        }
     return data
 
 

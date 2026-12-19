@@ -882,6 +882,8 @@ class Agent:
                 offered = target.id
                 trace_id = trace.id
                 first_attempt = trace.attempt
+                if target.session and "retry_usage" in target.session:
+                    retry_state.restore(target.session["retry_usage"])
                 if on_trace is not None:
                     on_trace(trace)
         snapshots: dict[str, Snapshot] = {}  # every box snapshot any attempt took
@@ -890,7 +892,8 @@ class Agent:
         run: Rollout | None = None
         # The `finally` also covers a cancellation between attempts, when no rollout is
         # open to delete them on abort.
-        budget = retry_state.max_retries
+        spent = retry_state.spent
+        budget = retry_state.max_retries - spent
         # Built once: every attempt runs the same harness instance, so per-run harness
         # state (RLM's skill home) is the one a restored box holds.
         params = self._rollout_params(task, runtime, dict(tools or {}), route)
@@ -920,6 +923,8 @@ class Agent:
                         handle,
                         trace_id=trace_id,
                         attempt=first_attempt + attempt + 1,
+                        retry_usage=retry_state.snapshot(),
+                        earlier_errors=tuple(history),
                         restore=restoring_from,
                         checkpoint=checkpointing,
                     )
@@ -1014,7 +1019,7 @@ class Agent:
                         history.extend(trace.errors)
                     if on_retry is not None:
                         on_retry(target is not None and target.id == offered)
-                    delay = backoff(attempt)
+                    delay = backoff(spent + attempt)
                     logger.warning(
                         "Retrying rollout in %s (attempt %d/%d) from %s - %s: %s",
                         format_time(delay),
@@ -1057,6 +1062,7 @@ class Agent:
             # The full history rides the final trace either way; success is the
             # `ok` stamp, never errors-emptiness.
             trace.errors = history + trace.errors
+            trace._earlier_errors = ()
         return trace
 
     async def _run_once(
@@ -1071,6 +1077,8 @@ class Agent:
         *,
         trace_id: str,
         attempt: int,
+        retry_usage: dict[str, int],
+        earlier_errors: tuple[Error, ...],
         restore: tuple[Trace, Checkpoint] | None = None,
         checkpoint: RolloutCheckpointConfig | None = None,
     ) -> Rollout:
@@ -1087,6 +1095,8 @@ class Agent:
             attempt=attempt,
             **params,
         )
+        run.trace._retry_usage = retry_usage
+        run.trace._earlier_errors = earlier_errors
         try:
             # A run that continues its scoring goes straight to it.
             if await run.open() and not run.resumes_scoring:
@@ -1414,6 +1424,7 @@ class _EpisodeAgent(Agent):
                 _scoring_call.get(),
                 borrowed=runtime is not None,
                 replay=restore is None,
+                scoring=self.config.scoring,
             )
             if self._calls is not None
             else (None, None)
