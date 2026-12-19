@@ -38,6 +38,7 @@ def _format_message_with_status(
     filters: Mapping[str, str] | None = None,
 ) -> tuple[str, int | None]:
     """Format one team message, returning `(rendered, next_offset_if_truncated)`."""
+    del filters  # Single-message continuation uses exact seq (`after=seq-1, limit=1`).
     scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
     total = len(msg.text)
     start = max(0, min(int(offset_chars), total))
@@ -49,7 +50,7 @@ def _format_message_with_status(
         next_offset = end
         body = body[:max_chars]
         read_call = _format_read_call(
-            after=msg.seq - 1, limit=1, offset_chars=end, filters=filters
+            after=msg.seq - 1, limit=1, offset_chars=end, filters=None
         )
         suffix = (
             f"\n[truncated: showing chars {start}..{end} of {total}; "
@@ -87,11 +88,10 @@ def _fit_single_message(
     max_bytes: int,
     preview_chars: int | None = None,
     offset_chars: int = 0,
-    filters: Mapping[str, str] | None = None,
 ) -> tuple[str, int | None]:
     """Render one message guaranteed to fit inside `max_bytes` UTF-8 bytes when possible."""
     rendered, next_offset = _format_message_with_status(
-        msg, max_chars=preview_chars, offset_chars=offset_chars, filters=filters
+        msg, max_chars=preview_chars, offset_chars=offset_chars
     )
     if len(rendered.encode("utf-8")) <= max_bytes:
         return rendered, next_offset
@@ -103,13 +103,11 @@ def _fit_single_message(
         else total - start
     )
     lo = 0
-    best = _format_message_with_status(
-        msg, max_chars=0, offset_chars=start, filters=filters
-    )
+    best = _format_message_with_status(msg, max_chars=0, offset_chars=start)
     while lo <= hi:
         mid = (lo + hi) // 2
         cand, cand_next = _format_message_with_status(
-            msg, max_chars=mid, offset_chars=start, filters=filters
+            msg, max_chars=mid, offset_chars=start
         )
         if len(cand.encode("utf-8")) <= max_bytes:
             best = (cand, cand_next)
@@ -117,6 +115,33 @@ def _fit_single_message(
         else:
             hi = mid - 1
     return best
+
+
+def _format_omitted_footer(
+    *,
+    remaining: int,
+    last_seq: int,
+    last_truncated_offset: int | None,
+    continuation_filters: Mapping[str, str] | None,
+    reapply_filters_note: bool = False,
+) -> str:
+    next_call = _format_read_call(after=last_seq, filters=continuation_filters)
+    filter_hint = " with the same filters" if reapply_filters_note else ""
+    if last_truncated_offset is not None:
+        finish_call = _format_read_call(
+            after=last_seq - 1,
+            limit=1,
+            offset_chars=last_truncated_offset,
+        )
+        return (
+            f"\n\n[{remaining} more message(s) omitted due to response budget; "
+            f"finish seq {last_seq} via {finish_call}, "
+            f"then call {next_call}{filter_hint} to continue]"
+        )
+    return (
+        f"\n\n[{remaining} more message(s) omitted due to response budget; "
+        f"call {next_call}{filter_hint} to continue]"
+    )
 
 
 def format_messages_bounded(
@@ -140,19 +165,49 @@ def format_messages_bounded(
     included: list[TeamMessage] = []
     last_truncated_offset: int | None = None
     used = 0
-    footer_reserve = 220
+
+    # Reserve exact UTF-8 byte space for the continuation footer so long filters
+    # never push the rendered response past `max_bytes` or starve the first message.
+    min_first_message_bytes = 256
+    effective_filters = continuation_filters
+    reapply_filters_note = False
+    if len(messages) > 1:
+        max_seq = max(m.seq for m in messages)
+        max_len = max(len(m.text) for m in messages)
+        worst_footer = _format_omitted_footer(
+            remaining=len(messages) - 1,
+            last_seq=max_seq,
+            last_truncated_offset=max_len,
+            continuation_filters=effective_filters,
+        )
+        footer_reserve = len(worst_footer.encode("utf-8"))
+        if effective_filters and budget - footer_reserve < min_first_message_bytes:
+            effective_filters = None
+            reapply_filters_note = True
+            worst_footer = _format_omitted_footer(
+                remaining=len(messages) - 1,
+                last_seq=max_seq,
+                last_truncated_offset=max_len,
+                continuation_filters=None,
+                reapply_filters_note=True,
+            )
+            footer_reserve = len(worst_footer.encode("utf-8"))
+    else:
+        footer_reserve = 0
 
     for idx, msg in enumerate(messages):
         msg_offset = offset_chars if idx == 0 else 0
         has_more_after = idx + 1 < len(messages)
         if idx == 0:
-            first_budget = max(256, budget - (footer_reserve if has_more_after else 0))
+            first_budget = max(
+                min_first_message_bytes,
+                budget - (footer_reserve if has_more_after else 0),
+            )
             chunk, next_off = _fit_single_message(
                 msg,
                 max_bytes=first_budget,
                 preview_chars=preview_chars,
                 offset_chars=msg_offset,
-                filters=continuation_filters,
             )
             chunks.append(chunk)
             included.append(msg)
@@ -160,12 +215,22 @@ def format_messages_bounded(
             used = len(chunk.encode("utf-8"))
             continue
 
-        chunk, next_off = _format_message_with_status(
-            msg, max_chars=preview_chars, filters=continuation_filters
-        )
+        chunk, next_off = _format_message_with_status(msg, max_chars=preview_chars)
         sep_bytes = 2  # "\n\n"
         chunk_bytes = len(chunk.encode("utf-8"))
-        reserve = footer_reserve if has_more_after else 0
+        reserve = (
+            len(
+                _format_omitted_footer(
+                    remaining=len(messages) - (idx + 1),
+                    last_seq=msg.seq,
+                    last_truncated_offset=next_off,
+                    continuation_filters=effective_filters,
+                    reapply_filters_note=reapply_filters_note,
+                ).encode("utf-8")
+            )
+            if has_more_after
+            else 0
+        )
         if used + sep_bytes + chunk_bytes + reserve > budget:
             break
         chunks.append(chunk)
@@ -176,24 +241,14 @@ def format_messages_bounded(
     remaining = len(messages) - len(included)
     body = "\n\n".join(chunks)
     if remaining > 0:
-        last_seq = included[-1].seq
-        next_call = _format_read_call(after=last_seq, filters=continuation_filters)
-        if last_truncated_offset is not None:
-            finish_call = _format_read_call(
-                after=last_seq - 1,
-                limit=1,
-                offset_chars=last_truncated_offset,
-                filters=continuation_filters,
-            )
-            body = (
-                f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
-                f"finish seq {last_seq} via {finish_call}, then call {next_call} to continue]"
-            )
-        else:
-            body = (
-                f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
-                f"call {next_call} to continue]"
-            )
+        footer = _format_omitted_footer(
+            remaining=remaining,
+            last_seq=included[-1].seq,
+            last_truncated_offset=last_truncated_offset,
+            continuation_filters=effective_filters,
+            reapply_filters_note=reapply_filters_note,
+        )
+        body = f"{body}{footer}"
     return body, included, remaining
 
 

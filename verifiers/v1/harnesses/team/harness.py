@@ -294,6 +294,7 @@ class TeamHarnessSession(HarnessSession):
         self._prev_hooks: tuple[Any, Any] | None = None
         self._can_steer: dict[str, bool] = {}
         self._cancelled_stateful_peers: set[str] = set()
+        self._resumed_stateless_peers: set[str] = set()
         self._transcript_tasks: set[asyncio.Task[Any]] = set()
         self._transcript_locks: dict[str, asyncio.Lock] = {}
         self._transcript_buffers: dict[str, bytearray] = {}
@@ -336,6 +337,7 @@ class TeamHarnessSession(HarnessSession):
             return
         line = format_turn_jsonl(node_idx, peer_id, self.trace.nodes[node_idx].message)
         path = f"{self._transcripts_dir}/{peer_id}.jsonl"
+        tmp_path = f"{self._transcripts_dir}/.{peer_id}.jsonl.tmp"
         lock = self._transcript_locks.setdefault(peer_id, asyncio.Lock())
 
         async def _write() -> None:
@@ -343,7 +345,8 @@ class TeamHarnessSession(HarnessSession):
                 with contextlib.suppress(Exception):
                     buf = self._transcript_buffers.setdefault(peer_id, bytearray())
                     buf.extend(line.encode("utf-8"))
-                    await self.runtime.write(path, bytes(buf))
+                    await self.runtime.write(tmp_path, bytes(buf))
+                    await self.runtime.run(["mv", "-f", tmp_path, path], {})
 
         task = asyncio.create_task(_write())
         self._transcript_tasks.add(task)
@@ -649,7 +652,10 @@ class TeamHarnessSession(HarnessSession):
         async def _run_peer(pid: str) -> None:
             sess = self._peer_sessions[pid]
             is_lead = pid == bus.lead_id
-            is_stateful = type(sess) is not HarnessSession
+            is_stateful = (
+                type(sess) is not HarnessSession
+                and pid not in self._resumed_stateless_peers
+            )
             can_wake = (
                 not is_lead
                 and cfg.wake_idle_peers
@@ -748,6 +754,14 @@ class TeamHarnessSession(HarnessSession):
                         if pid in self._cancelled_stateful_peers:
                             self._cancelled_stateful_peers.discard(pid)
                             if self.inner.SUPPORTS_RESUME:
+                                # Permanently retire the cancelled stateful session so
+                                # this wake and all subsequent wakes continue on the
+                                # resumed branch via `resume` instead of touching the
+                                # dead session again.
+                                with contextlib.suppress(Exception):
+                                    await sess.close()
+                                self._resumed_stateless_peers.add(pid)
+                                is_stateful = False
                                 await self._run_stateless_branch_turn(
                                     pid,
                                     bus,
@@ -796,8 +810,6 @@ class TeamHarnessSession(HarnessSession):
                 if self.trace.stop_condition is not None:
                     bus.close()
                     return
-                if lead_done.is_set():
-                    return
                 bus.close()
                 raise
 
@@ -812,15 +824,27 @@ class TeamHarnessSession(HarnessSession):
                 done, pending = await asyncio.wait(
                     pending, return_when=asyncio.FIRST_COMPLETED
                 )
+                # Always inspect every completed task before accepting lead completion so
+                # a teammate failure arriving in the same scheduling batch is never lost.
+                failed_exc: BaseException | None = None
                 if lead_task in done and not lead_task.cancelled():
-                    lead_exc = lead_task.exception()
-                    if lead_exc is not None:
-                        bus.close()
-                        for other in pending:
-                            other.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
-                        raise lead_exc
+                    failed_exc = lead_task.exception()
+                if failed_exc is None:
+                    for task in done:
+                        if task is lead_task or task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is not None:
+                            failed_exc = exc
+                            break
+                if failed_exc is not None:
+                    # Hydra rule: any peer infra/harness error aborts the whole team attempt.
+                    bus.close()
+                    for other in pending:
+                        other.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise failed_exc
                 if lead_done.is_set():
                     # Lead finished this outer turn: settle teammates cleanly while keeping
                     # the bus, MCP server, and peer sessions alive for follow-up outer turns.
@@ -828,20 +852,12 @@ class TeamHarnessSession(HarnessSession):
                     if pending:
                         for other in pending:
                             other.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
+                        results = await asyncio.gather(*pending, return_exceptions=True)
+                        for res in results:
+                            if isinstance(res, Exception):
+                                bus.close()
+                                raise res
                     break
-                for task in done:
-                    if task.cancelled():
-                        continue
-                    exc = task.exception()
-                    if exc is not None:
-                        # Hydra rule: any peer infra/harness error aborts the whole team attempt.
-                        bus.close()
-                        for other in pending:
-                            other.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
-                        raise exc
         finally:
             for task in tasks.values():
                 if not task.done():
@@ -891,8 +907,14 @@ class TeamHarness(Harness[TeamHarnessConfig]):
     SUPPORTS_RESUME = False
 
     @cached_property
-    def _inner_by_runtime(self) -> weakref.WeakKeyDictionary[Runtime, Harness]:
+    def _inner_by_backend(self) -> weakref.WeakKeyDictionary[Any, Harness]:
         return weakref.WeakKeyDictionary()
+
+    def _runtime_key(self, runtime: Runtime) -> Any:
+        # Derived `Runtime` views (`with_user` / `with_env`) share one backend, so keying
+        # by `backend` guarantees `setup(_agent_runtime)`, `session`, `score`, and
+        # `cleanup(base_runtime)` all resolve to the exact same inner harness instance.
+        return getattr(runtime, "backend", runtime)
 
     def _inner_config(self) -> HarnessConfig:
         merged_skills = _merge_skills(self.config.skills, self.config.harness.skills)
@@ -903,12 +925,13 @@ class TeamHarness(Harness[TeamHarnessConfig]):
     def _inner_for(self, runtime: Runtime) -> Harness:
         """Return a rollout/runtime-isolated inner harness so concurrent rollouts never share
         mutable setup state (such as RLM's `_skills_install_dir`)."""
-        inner = self._inner_by_runtime.get(runtime)
+        key = self._runtime_key(runtime)
+        inner = self._inner_by_backend.get(key)
         if inner is None:
             from verifiers.v1.utils.loaders import load_harness
 
             inner = load_harness(self._inner_config())
-            self._inner_by_runtime[runtime] = inner
+            self._inner_by_backend[key] = inner
         return inner
 
     @cached_property
@@ -948,7 +971,9 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         await self._inner_for(runtime).setup(runtime)
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        inner = self._inner_by_runtime.pop(runtime, None) or self.inner
+        inner = (
+            self._inner_by_backend.pop(self._runtime_key(runtime), None) or self.inner
+        )
         if self.config.size == 1:
             await inner.cleanup(trace, runtime)
             return

@@ -1335,7 +1335,8 @@ async def test_team_bus_edge_cases_idempotency_cancellation_and_wake_pause() -> 
     assert [m.text for m in woken] == ["wake now"]
     assert bus3.peers["peer_1"].status == "running"
 
-    # 6) Filtered pagination preserves filters and mentions truncated last message offset.
+    # 6) Filtered pagination preserves filters, omits filters on single-message continuation,
+    # and strictly respects max_bytes even with long filter strings.
     bus4 = TeamBus(["peer_0", "peer_1"])
     m1, _, _ = await bus4.send_message("peer_1", "board", "ALPHA " + ("x" * 600))
     m2, _, _ = await bus4.send_message("peer_1", "board", "ALPHA second " + ("y" * 300))
@@ -1346,14 +1347,90 @@ async def test_team_bus_edge_cases_idempotency_cancellation_and_wake_pause() -> 
         continuation_filters={"query": "ALPHA", "kind": "note"},
     )
     assert len(included) == 1 and remaining == 1
+    assert len(rendered.encode("utf-8")) <= 500
     assert 'query="ALPHA"' in rendered
     assert 'kind="note"' in rendered
     assert "finish seq 1 via read_messages(after=0, limit=1, offset_chars=" in rendered
     assert 'then call read_messages(after=1, query="ALPHA", kind="note")' in rendered
 
+    # Long query (200 chars): exact footer reservation keeps response <= max_bytes and advances preview.
+    long_query = "q" * 200
+    rendered_long, inc_long, rem_long = format_messages_bounded(
+        [m1, m2],
+        max_bytes=800,
+        continuation_filters={"query": long_query, "kind": "note"},
+    )
+    assert len(inc_long) == 1 and rem_long == 1
+    assert len(rendered_long.encode("utf-8")) <= 800
+    assert "offset_chars=0)" not in rendered_long  # preview actually advanced past 0
+    assert f'query="{long_query}"' in rendered_long
 
-def test_team_harness_forwards_skills_and_isolates_per_runtime_inner() -> None:
-    """Task/team skills merge onto inner harness and concurrent runtimes get isolated instances."""
+    # Extremely long query (> max_bytes): falls back to filter-free footer and still fits budget.
+    huge_query = "z" * 1200
+    rendered_huge, inc_huge, rem_huge = format_messages_bounded(
+        [m1, m2],
+        max_bytes=500,
+        continuation_filters={"query": huge_query},
+    )
+    assert len(inc_huge) == 1 and rem_huge == 1
+    assert len(rendered_huge.encode("utf-8")) <= 500
+    assert "offset_chars=0)" not in rendered_huge
+    assert "with the same filters" in rendered_huge
+
+    # 7) Concurrent overlapping send_message retries with the same idempotency key deduplicate in-flight.
+    push_gate = asyncio.Event()
+    push_started = asyncio.Event()
+    push_calls = 0
+
+    async def gated_push(_peer_id: str, _msg: Any) -> bool:
+        nonlocal push_calls
+        push_calls += 1
+        push_started.set()
+        await push_gate.wait()
+        return True
+
+    bus5 = TeamBus(["peer_0", "peer_1"])
+    bus5.set_status("peer_0", "idle")
+    await bus5.send_message("peer_1", "peer_0", "pending piggyback")
+    bus5.set_status("peer_1", "running")
+    bus5.set_push_hook(gated_push)
+    srv5 = TeamMCPServer(bus5)
+    t1 = asyncio.create_task(
+        srv5._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "peer_1", "text": "once only", "idempotency_key": "race-1"},
+        )
+    )
+    await push_started.wait()
+    t2 = asyncio.create_task(
+        srv5._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "peer_1", "text": "once only", "idempotency_key": "race-1"},
+        )
+    )
+    await asyncio.sleep(0.01)
+    push_gate.set()
+    resp1, resp2 = await asyncio.gather(t1, t2)
+    assert resp1 == resp2
+    assert "pending piggyback" in resp1
+    assert push_calls == 1
+    assert sum(1 for m in bus5.history if m.text == "once only") == 1
+
+
+def _make_dummy_trace() -> Any:
+    from verifiers.v1.trace import AgentInfo, Trace, TraceTask
+
+    return Trace(
+        task=TraceTask(type="Task", data=TaskData(prompt="go")),
+        agent=AgentInfo(config=AgentConfig()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_team_harness_forwards_skills_and_isolates_per_runtime_inner() -> None:
+    """Task/team skills merge onto inner harness, isolate per backend, and match derived runtime views on cleanup."""
     from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
 
     cfg = TeamHarnessConfig(
@@ -1365,9 +1442,190 @@ def test_team_harness_forwards_skills_and_isolates_per_runtime_inner() -> None:
     assert [str(p) for p in team.inner.config.skills] == ["outer-skill", "inner-skill"]
 
     rt1 = SubprocessBackend(SubprocessConfig()).bind()
+    rt1_view = rt1.with_env({"FOO": "bar"})
     rt2 = SubprocessBackend(SubprocessConfig()).bind()
-    inner1 = team._inner_for(rt1)
+    inner1 = team._inner_for(rt1_view)
     inner2 = team._inner_for(rt2)
     assert inner1 is not inner2
     assert inner1 is team._inner_for(rt1)
     assert [str(p) for p in inner1.config.skills] == ["outer-skill", "inner-skill"]
+
+    cleaned: list[Any] = []
+
+    async def fake_cleanup(trace: Any, runtime: Any) -> None:
+        cleaned.append((inner1, runtime))
+
+    inner1.cleanup = fake_cleanup  # type: ignore[method-assign]
+    await team.cleanup(_make_dummy_trace(), rt1)
+    assert len(cleaned) == 2
+    assert team._runtime_key(rt1) not in team._inner_by_backend
+
+
+@pytest.mark.asyncio
+async def test_team_harness_same_batch_lead_completion_does_not_hide_peer_error() -> (
+    None
+):
+    """A teammate failure in the same scheduling window as lead completion must still fail the turn."""
+    from verifiers.v1.harness import HarnessSession
+    from verifiers.v1.harnesses.team.harness import TeamHarnessSession
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    class _FakeStatefulSession(HarnessSession):
+        def __init__(self, peer_id: str, gate: asyncio.Event) -> None:
+            self.peer_id = peer_id
+            self.gate = gate
+
+        async def turn(self, messages: Any = None) -> None:
+            await self.gate.wait()
+            if self.peer_id == "peer_1":
+                raise RuntimeError("teammate boom")
+
+        async def close(self) -> None:
+            return None
+
+    cfg = TeamHarnessConfig(size=2, peer_transcripts=False, harness=BashHarnessConfig())
+    team = load_harness(cfg)
+    rt = SubprocessBackend(SubprocessConfig()).bind()
+    trace = _make_dummy_trace()
+    gate = asyncio.Event()
+    sess = TeamHarnessSession(
+        team,
+        team.inner,
+        None,
+        ModelContext(model="test-model", client=None),  # type: ignore[arg-type]
+        trace,
+        rt,
+        "http://127.0.0.1:1/v1",
+        "secret",
+        {},
+        TaskData(prompt="go"),
+    )
+    bus = TeamBus(["peer_0", "peer_1"])
+    sess._bus = bus
+    sess._peer_runtimes = {"peer_0": rt, "peer_1": rt}
+    sess._peer_data = {"peer_0": TaskData(prompt="go"), "peer_1": TaskData(prompt="go")}
+    sess._peer_team_mcp_urls = {
+        "peer_0": "http://127.0.0.1:1/mcp/peer_0",
+        "peer_1": "http://127.0.0.1:1/mcp/peer_1",
+    }
+    sess._peer_sessions = {
+        "peer_0": _FakeStatefulSession("peer_0", gate),
+        "peer_1": _FakeStatefulSession("peer_1", gate),
+    }
+
+    async def _release() -> None:
+        await asyncio.sleep(0.01)
+        gate.set()
+
+    releaser = asyncio.create_task(_release())
+    try:
+        with pytest.raises(RuntimeError, match="teammate boom"):
+            await sess.turn()
+    finally:
+        await releaser
+        await sess.close()
+
+
+@pytest.mark.asyncio
+async def test_team_harness_cancelled_resumable_peer_stays_on_resume_for_subsequent_wakes() -> (
+    None
+):
+    """After a cancelled stateful peer falls back to `resume`, later wakes must not touch the dead session."""
+    from verifiers.v1.harness import HarnessSession
+    from verifiers.v1.harnesses.team.harness import TeamHarnessSession
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    resume_calls: list[str] = []
+    dead_session_turns = 0
+    dead_session_closed = False
+
+    class _LeadSession(HarnessSession):
+        def __init__(self, bus: TeamBus, resume_events: list[asyncio.Event]) -> None:
+            self.bus = bus
+            self.resume_events = resume_events
+
+        async def turn(self, messages: Any = None) -> None:
+            await self.bus.send_message("peer_0", "peer_1", "wake 1")
+            await asyncio.wait_for(self.resume_events[0].wait(), timeout=2.0)
+            await self.bus.send_message("peer_0", "peer_1", "wake 2")
+            await asyncio.wait_for(self.resume_events[1].wait(), timeout=2.0)
+
+        async def close(self) -> None:
+            return None
+
+    class _CancelledPeerSession(HarnessSession):
+        def __init__(self) -> None:
+            pass
+
+        async def turn(self, messages: Any = None) -> None:
+            nonlocal dead_session_turns
+            dead_session_turns += 1
+            raise AssertionError("dead cancelled session must not be reused")
+
+        async def close(self) -> None:
+            nonlocal dead_session_closed
+            dead_session_closed = True
+
+    class _ResumableInner:
+        SUPPORTS_RESUME = True
+        EXECUTES_CODE = False
+
+    cfg = TeamHarnessConfig(size=2, peer_transcripts=False, harness=BashHarnessConfig())
+    team = load_harness(cfg)
+    rt = SubprocessBackend(SubprocessConfig()).bind()
+    trace = _make_dummy_trace()
+    bus = TeamBus(["peer_0", "peer_1"])
+    resume_events = [asyncio.Event(), asyncio.Event()]
+    sess = TeamHarnessSession(
+        team,
+        _ResumableInner(),  # type: ignore[arg-type]
+        None,
+        ModelContext(model="test-model", client=None),  # type: ignore[arg-type]
+        trace,
+        rt,
+        "http://127.0.0.1:1/v1",
+        "secret",
+        {},
+        TaskData(prompt="go"),
+    )
+    sess._bus = bus
+    sess._turn_count = (
+        1  # Simulate follow-up outer turn after peer_1 was cancelled mid-turn.
+    )
+    sess._cancelled_stateful_peers.add("peer_1")
+    sess._peer_runtimes = {"peer_0": rt, "peer_1": rt}
+    sess._peer_data = {"peer_0": TaskData(prompt="go"), "peer_1": TaskData(prompt="go")}
+    sess._peer_team_mcp_urls = {
+        "peer_0": "http://127.0.0.1:1/mcp/peer_0",
+        "peer_1": "http://127.0.0.1:1/mcp/peer_1",
+    }
+    sess._peer_sessions = {
+        "peer_0": _LeadSession(bus, resume_events),
+        "peer_1": _CancelledPeerSession(),
+    }
+
+    async def _fake_stateless_turn(
+        pid: str,
+        _bus: Any,
+        _rt: Any,
+        _endpoint: str,
+        _mcp: dict[str, str],
+        _data: Any,
+        _tool_url: str | None,
+        messages: Any,
+    ) -> None:
+        resume_calls.append(str(messages))
+        resume_events[len(resume_calls) - 1].set()
+
+    sess._run_stateless_branch_turn = _fake_stateless_turn  # type: ignore[method-assign]
+    try:
+        await sess.turn()
+    finally:
+        await sess.close()
+
+    assert dead_session_closed
+    assert dead_session_turns == 0
+    assert len(resume_calls) == 2
+    assert "wake 1" in resume_calls[0]
+    assert "wake 2" in resume_calls[1]
+    assert "peer_1" in sess._resumed_stateless_peers

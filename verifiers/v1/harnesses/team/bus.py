@@ -108,6 +108,14 @@ class TeamBus:
             tuple[str, str],
             tuple[str, str, TeamMessage, list[str], list[TeamMessage]],
         ] = {}
+        self._inflight_idempotency: dict[
+            tuple[str, str],
+            tuple[
+                str,
+                str,
+                asyncio.Future[tuple[TeamMessage, list[str], list[TeamMessage]]],
+            ],
+        ] = {}
 
     def set_push_hook(self, hook: PushHook | None) -> None:
         self._push_hook = hook
@@ -262,6 +270,15 @@ class TeamBus:
                         f"idempotency key {idempotency_key!r} reused with different payload"
                     )
                 return prev_msg, list(prev_recipients), list(prev_piggyback)
+            inflight = self._inflight_idempotency.get((sender, idempotency_key))
+            if inflight is not None:
+                prev_to, prev_text, fut = inflight
+                if prev_to != to or prev_text != text:
+                    raise ValueError(
+                        f"idempotency key {idempotency_key!r} reused with different payload"
+                    )
+                prev_msg, prev_recipients, prev_piggyback = await asyncio.shield(fut)
+                return prev_msg, list(prev_recipients), list(prev_piggyback)
 
         effective_kind: MessageKind = kind
         if to == "board":
@@ -280,6 +297,17 @@ class TeamBus:
             recipients = [to]
             if kind == "message":
                 self.dms += 1
+
+        inflight_fut: (
+            asyncio.Future[tuple[TeamMessage, list[str], list[TeamMessage]]] | None
+        ) = None
+        if idempotency_key:
+            inflight_fut = asyncio.get_running_loop().create_future()
+            self._inflight_idempotency[(sender, idempotency_key)] = (
+                to,
+                text,
+                inflight_fut,
+            )
 
         self._seq += 1
         resolved_sender_node = (
@@ -329,6 +357,9 @@ class TeamBus:
                     list(recipients),
                     [],
                 )
+                self._inflight_idempotency.pop((sender, idempotency_key), None)
+                if inflight_fut is not None and not inflight_fut.done():
+                    inflight_fut.set_result((msg, list(recipients), []))
             raise
 
         # Piggyback unread messages for the sender on normal send_message calls so
@@ -346,6 +377,9 @@ class TeamBus:
                 list(recipients),
                 list(piggyback),
             )
+            self._inflight_idempotency.pop((sender, idempotency_key), None)
+            if inflight_fut is not None and not inflight_fut.done():
+                inflight_fut.set_result((msg, list(recipients), list(piggyback)))
         return msg, recipients, piggyback
 
     async def wait_messages(
@@ -478,6 +512,10 @@ class TeamBus:
         }
 
 
+class _RetryIdempotentDispatch(Exception):
+    """Internal signal telling an overlapping retry to re-run after caller 1 was cancelled."""
+
+
 class TeamMCPServer:
     """In-process Streamable HTTP MCP server serving peer-scoped `/mcp/{peer_id}` routes."""
 
@@ -487,7 +525,10 @@ class TeamMCPServer:
         self._server: uvicorn.Server | None = None
         self._serve_task: asyncio.Task | None = None
         self.port: int = 0
-        self._idempotent_responses: dict[tuple[str, str], str] = {}
+        self._idempotent_responses: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self._inflight_responses: dict[
+            tuple[str, str], tuple[str, str, asyncio.Future[str]]
+        ] = {}
 
     @property
     def base_url(self) -> str:
@@ -721,40 +762,86 @@ class TeamMCPServer:
             text = str(args.get("text", ""))
             idem_raw = args.get("idempotency_key")
             idem_key = str(idem_raw) if idem_raw else None
-            msg, recipients, piggyback = await self.bus.send_message(
-                peer_id, to, text, record_delivery=False, idempotency_key=idem_key
-            )
             if idem_key is not None:
-                cached_resp = self._idempotent_responses.get((peer_id, idem_key))
-                if cached_resp is not None:
-                    return cached_resp
-            receipt = json.dumps(
-                {
-                    "ok": True,
-                    "seq": msg.seq,
-                    "to": "board" if msg.to == "board" else recipients,
-                    "kind": msg.kind,
-                    "delivered": len(recipients),
-                }
-            )
-            if piggyback:
-                remaining_budget = max(
-                    512, self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2
-                )
-                rendered, included, _ = format_messages_bounded(
-                    piggyback,
-                    max_bytes=remaining_budget,
-                    preview_chars=self.bus.notification_preview_chars,
-                )
-                self.bus.mark_delivered(peer_id, included)
-                if len(included) < len(piggyback):
-                    self.bus.requeue_unread(peer_id, piggyback[len(included) :])
-                response = f"{receipt}\n\n{rendered}"
-            else:
-                response = receipt
+                while True:
+                    cached = self._idempotent_responses.get((peer_id, idem_key))
+                    if cached is not None:
+                        prev_to, prev_text, cached_resp = cached
+                        if prev_to == to and prev_text == text:
+                            return cached_resp
+                        raise ValueError(
+                            f"idempotency key {idem_key!r} reused with different payload"
+                        )
+                    inflight = self._inflight_responses.get((peer_id, idem_key))
+                    if inflight is None:
+                        break
+                    prev_to, prev_text, fut = inflight
+                    if prev_to != to or prev_text != text:
+                        raise ValueError(
+                            f"idempotency key {idem_key!r} reused with different payload"
+                        )
+                    try:
+                        return await asyncio.shield(fut)
+                    except _RetryIdempotentDispatch:
+                        continue
+
+            resp_fut: asyncio.Future[str] | None = None
             if idem_key is not None:
-                self._idempotent_responses[(peer_id, idem_key)] = response
-            return response
+                resp_fut = asyncio.get_running_loop().create_future()
+                self._inflight_responses[(peer_id, idem_key)] = (to, text, resp_fut)
+            try:
+                msg, recipients, piggyback = await self.bus.send_message(
+                    peer_id, to, text, record_delivery=False, idempotency_key=idem_key
+                )
+                receipt = json.dumps(
+                    {
+                        "ok": True,
+                        "seq": msg.seq,
+                        "to": "board" if msg.to == "board" else recipients,
+                        "kind": msg.kind,
+                        "delivered": len(recipients),
+                    }
+                )
+                if piggyback:
+                    remaining_budget = max(
+                        512,
+                        self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2,
+                    )
+                    rendered, included, _ = format_messages_bounded(
+                        piggyback,
+                        max_bytes=remaining_budget,
+                        preview_chars=self.bus.notification_preview_chars,
+                    )
+                    self.bus.mark_delivered(peer_id, included)
+                    if len(included) < len(piggyback):
+                        self.bus.requeue_unread(peer_id, piggyback[len(included) :])
+                    response = f"{receipt}\n\n{rendered}"
+                else:
+                    response = receipt
+                if idem_key is not None:
+                    self._idempotent_responses[(peer_id, idem_key)] = (
+                        to,
+                        text,
+                        response,
+                    )
+                    self._inflight_responses.pop((peer_id, idem_key), None)
+                    if resp_fut is not None and not resp_fut.done():
+                        resp_fut.set_result(response)
+                return response
+            except asyncio.CancelledError:
+                if idem_key is not None:
+                    self._inflight_responses.pop((peer_id, idem_key), None)
+                    if resp_fut is not None and not resp_fut.done():
+                        resp_fut.set_exception(_RetryIdempotentDispatch())
+                        resp_fut.exception()
+                raise
+            except BaseException as exc:
+                if idem_key is not None:
+                    self._inflight_responses.pop((peer_id, idem_key), None)
+                    if resp_fut is not None and not resp_fut.done():
+                        resp_fut.set_exception(exc)
+                        resp_fut.exception()
+                raise
 
         if name == "wait_messages":
             timeout_raw = args.get("timeout_s")
