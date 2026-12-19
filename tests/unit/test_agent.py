@@ -224,6 +224,7 @@ async def propose_tools(
     content=None,
     messages=None,
     live=False,
+    request_kind=None,
     dialect="responses",
     thread=None,
     result="Script completed\nWall time 0.1 seconds\nOutput:\n",
@@ -237,7 +238,11 @@ async def propose_tools(
         )
     )
     stopped = await session.gate_tool_calls(
-        node, dialect, prompt if live else None, codex_thread_id=thread
+        node,
+        dialect,
+        prompt if live else None,
+        codex_thread_id=thread,
+        codex_request_kind=request_kind,
     )
     receipt = vf.Request(
         messages=[
@@ -381,6 +386,39 @@ async def test_nested_gate_replays_tool_bearing_codex_compactions(version, threa
         )
         assert verdict["action"] == "deny"
         assert restored.trace.request_rewrites[-1].node == active
+
+
+@pytest.mark.parametrize("source_kind,resumed_kind", [(None, "turn"), ("turn", None)])
+async def test_codex_handoff_uses_source_request_kind(source_kind, resumed_kind):
+    session = code_mode_session("0.172.0")
+    call = vf.ToolCall(id="first", name="exec", type="custom", arguments="run()")
+    await propose_tools(
+        session,
+        [call],
+        label=CODEX_COMPACTION_PROMPT,
+        content="summary",
+        live=True,
+        request_kind=source_kind,
+    )
+    restored = code_mode_session("0.172.0")
+    restored.trace = session.trace
+    restored.restore(session.checkpoint())
+    await propose_tools(
+        restored,
+        [call.model_copy(update={"id": "second"})],
+        label=f"{POST_COMPACTION_FRAMING}\nsummary",
+        live=True,
+        request_kind=resumed_kind,
+    )
+    if source_kind == "turn":
+        with pytest.raises(HarnessError, match="2 candidate turns"):
+            await restored.decide_tool("blocked", "Bash", {})
+    else:
+        assert (await restored.decide_tool("blocked", "Bash", {}))["action"] == "deny"
+        assert restored.trace.request_rewrites[-1].node == len(restored.trace.nodes) - 1
+        assert list(restored.open_legacy_execs) == [
+            (len(restored.trace.nodes) - 1, "second")
+        ]
 
 
 @pytest.mark.parametrize(

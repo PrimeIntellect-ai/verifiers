@@ -449,6 +449,8 @@ class RolloutSession:
     """Native Codex thread IDs for matching hook events to sampled branches."""
     codex_compactions: dict[int, int | None] = field(default_factory=dict)
     """Compaction replies, mapped to the resumed user message once observed."""
+    codex_non_compactions: set[int] = field(default_factory=set)
+    """Replies explicitly identified as another request kind, ineligible for inference."""
     delegated_denials: set[ToolResultKey] = field(default_factory=set)
     """Legacy exec calls whose nested tool was denied on their behalf."""
     open_legacy_execs: dict[tuple[int, str], str | None] = field(default_factory=dict)
@@ -558,6 +560,7 @@ class RolloutSession:
             "gated": sorted(self.gated_tools),
             "codex_threads": list(self.codex_threads.items()),
             "codex_compactions": list(self.codex_compactions.items()),
+            "codex_non_compactions": sorted(self.codex_non_compactions),
             "delegated_denials": sorted(self.delegated_denials),
             "open_legacy_execs": [
                 (node, call, cell)
@@ -606,6 +609,7 @@ class RolloutSession:
         self.gated_tools.update((prefix, call_id) for prefix, call_id in data["gated"])
         self.codex_threads.update(data.get("codex_threads", []))
         self.codex_compactions.update(data.get("codex_compactions", []))
+        self.codex_non_compactions.update(data.get("codex_non_compactions", []))
         self.delegated_denials.update(
             (node, call_id) for node, call_id in data.get("delegated_denials", [])
         )
@@ -697,7 +701,7 @@ class RolloutSession:
         # Unknown releases and custom builds must consult the gate for the original ID.
         return self.codex_version in {"0.170.0", "0.171.0", "0.172.0"}
 
-    def _link_codex_handoff(self, node: int, *, infer: bool) -> None:
+    def _link_codex_handoff(self, node: int) -> None:
         """Connect a resumed prompt to the checkpoint whose text Codex copied."""
         handoff = self.trace.nodes[node].parent
         if handoff is None or not isinstance(
@@ -723,9 +727,13 @@ class RolloutSession:
             ):
                 continue
             if leaf not in self.codex_compactions:
-                # Saved traces lack request metadata. Require both the exact
-                # checkpoint request and its matching handoff on a new branch.
-                if not infer or not turn.sampled or turn.parent is None:
+                # Only infer a checkpoint when the original request lacked
+                # metadata, regardless of how the resumed request was tagged.
+                if (
+                    leaf in self.codex_non_compactions
+                    or not turn.sampled
+                    or turn.parent is None
+                ):
                     continue
                 request = self.trace.nodes[turn.parent].message
                 if (
@@ -1314,7 +1322,9 @@ class RolloutSession:
                 # an exec. Keep the sample on the trace without opening a cell.
                 self.codex_compactions[node] = None
                 return None
-            self._link_codex_handoff(node, infer=codex_request_kind is None)
+            if codex_request_kind is not None:
+                self.codex_non_compactions.add(node)
+            self._link_codex_handoff(node)
         if not isinstance(assistant, AssistantMessage) or not assistant.tool_calls:
             return None
         known_path = graph.path_node_ids(self.trace, node)
