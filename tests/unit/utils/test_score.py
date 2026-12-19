@@ -27,6 +27,22 @@ def test_parse_pytest_outcomes_strips_xfail_xpass_reasons() -> None:
     }
 
 
+def test_parse_pytest_outcomes_ignores_log_lines() -> None:
+    output = (
+        "PASSED tests/test_a.py::test_ok\n"
+        "PASSED all migrations\n"
+        "ERROR Connection refused while starting fixture server\n"
+        "FAILED tests/test_a.py::test_bad - assert 1 == 2\n"
+        "ERROR tests/test_b.py - ModuleNotFoundError: No module named 'missing'"
+    )
+
+    assert vf.parse_pytest_outcomes(output) == {
+        "tests/test_a.py::test_ok": "PASSED",
+        "tests/test_a.py::test_bad": "FAILED",
+        "tests/test_b.py": "ERROR",
+    }
+
+
 def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice(

@@ -173,5 +173,10 @@ def parse_pytest_outcomes(output: str | None) -> dict[str, str]:
                 if node_id.count("[") == node_id.count("]"):
                     test_id = node_id
                     break
+
+        # Node ids start with a .py path; log lines like "ERROR Connection refused" do not.
+        node_path = test_id.split("::", 1)[0].split("[", 1)[0].rstrip()
+        if not node_path.endswith(".py"):
+            continue
         outcomes[test_id.rstrip()] = outcome
     return outcomes
