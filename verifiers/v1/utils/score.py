@@ -57,7 +57,11 @@ def parse_judge_choice(
     text = content.rsplit("</think>", 1)[-1].strip()
     text_upper = text.upper()
     choices_by_upper = {choice.upper(): choice for choice in choices}
-    allowed = "|".join(re.escape(choice) for choice in choices_by_upper)
+    # Sort longest-first because Python's `|` alternation is leftmost-first, so
+    # shorter prefix labels like "0" or "A" would otherwise shadow "0.5" or "A+".
+    allowed = "|".join(
+        re.escape(choice) for choice in sorted(choices_by_upper, key=len, reverse=True)
+    )
     choice_re = rf"(?<!\w)({allowed})(?!\w)"
     horizontal_space = r"[^\S\n]"
     final_choices = re.findall(

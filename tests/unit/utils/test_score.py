@@ -63,3 +63,17 @@ def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice("Draft: \\boxed{A}\nAnswer: B", choices=("A", "B")) == "A"
     )
+
+
+def test_parse_judge_choice_matches_longest_prefix_choice() -> None:
+    assert vf.parse_judge_choice("0.5", choices=("0", "0.5", "1")) == "0.5"
+    assert (
+        vf.parse_judge_choice("Final Verdict: 0.5", choices=("0", "0.5", "1")) == "0.5"
+    )
+    assert vf.parse_judge_choice("Final Judgment: A+", choices=("A", "A+", "B")) == "A+"
+    assert (
+        vf.parse_judge_choice(
+            "Final Verdict: no answer", choices=("no", "no answer", "yes")
+        )
+        == "no answer"
+    )
