@@ -28,6 +28,9 @@ from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 ACP_SOURCE = (Path(__file__).resolve().parent / "runner.py").read_text()
 MAX_PACKET_BYTES = 128 * 1024 * 1024
@@ -367,7 +370,7 @@ class ACPHarnessSession(HarnessSession):
                 result = await self.runtime.attach(state["job"], program=self.program)
                 response = await self._reply(result, state["reply"])
             except BaseException:
-                await run_shielded(self._stop(graceful=False))
+                await run_shielded(self._abort_stop())
                 raise
             finally:
                 self._prompt = None
@@ -464,7 +467,7 @@ class ACPHarnessSession(HarnessSession):
             try:
                 response = await self._request("prompt", config=config)
             except BaseException:
-                await run_shielded(self._stop(graceful=False))
+                await run_shielded(self._abort_stop())
                 raise
         return self._finish(response, calls_before)
 
@@ -526,6 +529,7 @@ class ACPHarnessSession(HarnessSession):
         if process is None:
             return {}
         response_metadata: dict[str, Any] = {}
+        shutdown_ok = False
         try:
             if graceful:
                 with contextlib.suppress(BaseException):
@@ -534,11 +538,12 @@ class ACPHarnessSession(HarnessSession):
                     )
                     result = response.get("result")
                     if response.get("ok") and isinstance(result, dict):
+                        shutdown_ok = True
                         metadata = result.get("response_metadata")
                         if isinstance(metadata, dict):
                             response_metadata = metadata
             for timeout, stop in (
-                (10 if graceful else 0.1, None),
+                (10 if shutdown_ok else 0.1, None),
                 (5, process.terminate),
                 (5, process.kill),
             ):
@@ -565,6 +570,26 @@ class ACPHarnessSession(HarnessSession):
                     await stderr_task
         return response_metadata
 
+    def _consume_close_metadata(self, response_metadata: dict[str, Any]) -> None:
+        if not response_metadata:
+            return
+        harness = cast(ACPHarness, self.harness)
+        harness._consume_protocol_metadata(self.trace, response_metadata)
+        harness.acp_close_result(self.trace, response_metadata)
+
+    async def _abort_stop(self) -> None:
+        response_metadata = await self._stop(graceful=True)
+        if not response_metadata:
+            return
+        try:
+            self._consume_close_metadata(response_metadata)
+        except Exception as error:  # noqa: BLE001 - preserve the original cancellation or failure
+            logger.warning(
+                "Failed to consume ACP shutdown metadata - %s: %s",
+                type(error).__name__,
+                error,
+            )
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -576,9 +601,6 @@ class ACPHarnessSession(HarnessSession):
         async def close_process() -> None:
             async with self._lock:
                 response_metadata = await self._stop(graceful=True)
-                if response_metadata:
-                    harness = cast(ACPHarness, self.harness)
-                    harness._consume_protocol_metadata(self.trace, response_metadata)
-                    harness.acp_close_result(self.trace, response_metadata)
+                self._consume_close_metadata(response_metadata)
 
         await run_shielded(close_process())
