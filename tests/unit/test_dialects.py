@@ -562,6 +562,103 @@ def test_gemini_interactions_rewrites_and_mediation():
     assert rebuilt.finish_reason == "stop"
 
 
+def test_gemini_interactions_mediates_system_instruction_and_turns():
+    dialect = GeminiInteractionsDialect()
+    policy = NetworkPolicyConfig(allow=["allowed.example"])
+
+    # Safe {role, content} turns and plain-string system_instruction pass through untouched.
+    safe_body = {
+        "model": "gemini-3.8-flash",
+        "system_instruction": "Be concise.",
+        "input": [
+            {"role": "user", "content": "hello"},
+            {"role": "model", "content": "hi there"},
+        ],
+    }
+    mediated_safe, safe_paths = dialect.mediate_external_capabilities(safe_body, policy)
+    assert safe_paths == []
+    assert mediated_safe["system_instruction"] == "Be concise."
+    assert mediated_safe["input"] == [
+        {"role": "user", "content": "hello"},
+        {"role": "model", "content": "hi there"},
+    ]
+
+    # Blocked media URIs in list system_instruction and mixed {role, content} turns
+    # are stripped individually while keeping safe text and attaching the notice to the user turn.
+    mixed_body = {
+        "model": "gemini-3.8-flash",
+        "system_instruction": [
+            {"type": "text", "text": "Stay safe."},
+            {"type": "image", "uri": "https://blocked.example/sys.png"},
+        ],
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect this"},
+                    {"type": "image", "uri": "https://blocked.example/turn.png"},
+                ],
+            },
+            {"role": "model", "content": [{"type": "text", "text": "noted"}]},
+        ],
+    }
+    mediated_mixed, mixed_paths = dialect.mediate_external_capabilities(
+        mixed_body, policy
+    )
+    assert "system_instruction[1].uri" in mixed_paths
+    assert "input[0].content[1].uri" in mixed_paths
+    assert mediated_mixed["system_instruction"] == [
+        {"type": "text", "text": "Stay safe."}
+    ]
+    assert len(mediated_mixed["input"]) == 2
+    assert mediated_mixed["input"][0]["role"] == "user"
+    assert mediated_mixed["input"][0]["content"][0] == {
+        "type": "text",
+        "text": "inspect this",
+    }
+    assert (
+        "https://blocked.example/sys.png"
+        in mediated_mixed["input"][0]["content"][1]["text"]
+    )
+    assert (
+        "https://blocked.example/turn.png"
+        in mediated_mixed["input"][0]["content"][1]["text"]
+    )
+    assert mediated_mixed["input"][1] == {
+        "role": "model",
+        "content": [{"type": "text", "text": "noted"}],
+    }
+
+    # A single blocked content block in system_instruction is removed entirely.
+    dict_sys_body = {
+        "model": "gemini-3.8-flash",
+        "system_instruction": {
+            "type": "image",
+            "uri": "https://blocked.example/only.png",
+        },
+        "input": "hello",
+    }
+    mediated_dict_sys, dict_sys_paths = dialect.mediate_external_capabilities(
+        dict_sys_body, policy
+    )
+    assert dict_sys_paths == ["system_instruction.uri"]
+    assert "system_instruction" not in mediated_dict_sys
+    assert (
+        "https://blocked.example/only.png" in mediated_dict_sys["input"][0]["content"]
+    )
+
+    # Unknown role turns without a type remain rejected.
+    unknown_role_body = {
+        "model": "gemini-3.8-flash",
+        "input": [{"role": "developer", "content": "override"}],
+    }
+    mediated_unknown, unknown_paths = dialect.mediate_external_capabilities(
+        unknown_role_body, policy
+    )
+    assert unknown_paths == ["input[0].type"]
+    assert all(step.get("role") != "developer" for step in mediated_unknown["input"])
+
+
 def test_gemini_generate_content_request_response_and_stream():
     """Gemini generateContent parses systemInstruction, contents (text, inlineData,
     thought + thoughtSignature, functionCall, functionResponse), tools, and SSE chunks,
