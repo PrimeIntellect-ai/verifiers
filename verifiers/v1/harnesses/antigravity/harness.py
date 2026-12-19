@@ -10,7 +10,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import InterceptionError
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import RELEASE, ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -42,7 +42,9 @@ TRANSPORT_ERROR_MARKER = "⚠ There was a network issue connecting to the server
 HERE = Path(__file__).resolve().parent
 GATE_HOOK = (HERE / "gate.py").read_text()
 
-INSTALL = r"""
+INSTALL = (
+    RELEASE
+    + r"""
 set -e
 prefix="$AGENT_AGY_DIR/$AGENT_AGY_RELEASE"
 rm -f "$prefix/.ready"
@@ -90,21 +92,12 @@ if [ ! -x "$prefix/bin/agy" ]; then
             ;;
         *) echo "unsupported antigravity platform: ${os}_${arch}${musl}" >&2; exit 1 ;;
     esac
-    command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; } || apk add --no-cache curl ca-certificates >/dev/null
-    url="$AGENT_AGY_RELEASE_BASE/$AGENT_AGY_RELEASE/$relpath"
-    download_dir="$(mktemp -d "$AGENT_AGY_DIR/install.XXXXXX")"
-    trap 'rm -rf "$download_dir"' EXIT
-    curl -fsSL --retry 5 --retry-all-errors "$url" -o "$download_dir/agy.tar.gz"
+    download_release "$AGENT_AGY_DIR" agy.tar.gz --retry-all-errors "$AGENT_AGY_RELEASE_BASE/$AGENT_AGY_RELEASE/$relpath"
     if [ "$AGENT_AGY_RELEASE" = "$AGENT_AGY_DEFAULT_RELEASE" ]; then
-        printf '%s  %s\n' "$sha" "agy.tar.gz" > "$download_dir/SHA512SUMS"
-        if command -v sha512sum >/dev/null; then
-            (cd "$download_dir" && sha512sum -c SHA512SUMS >/dev/null)
-        else
-            (cd "$download_dir" && shasum -a 512 -c SHA512SUMS >/dev/null)
-        fi
+        verify_release 512 "$sha" >/dev/null
     fi
     mkdir -p "$download_dir/bin"
-    tar -xzf "$download_dir/agy.tar.gz" -C "$download_dir/bin" antigravity
+    tar -xzf "$download" -C "$download_dir/bin" antigravity
     mv "$download_dir/bin/antigravity" "$download_dir/bin/agy"
     chmod +x "$download_dir/bin/agy"
     mkdir -p "$prefix"
@@ -112,6 +105,7 @@ if [ ! -x "$prefix/bin/agy" ]; then
 fi
 touch "$prefix/.ready"
 """
+)
 
 
 class AntigravityHarnessConfig(HarnessConfig):
