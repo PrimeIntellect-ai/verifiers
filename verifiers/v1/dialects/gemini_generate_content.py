@@ -26,6 +26,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     parse_sse_event,
+    terminal_sse_payload,
 )
 from verifiers.v1.errors import ProviderError, model_error
 from verifiers.v1.types import (
@@ -98,11 +99,6 @@ _TERMINAL_FINISH_REASONS = (
     "MISSING_THOUGHT_SIGNATURE",
     "MALFORMED_RESPONSE",
 )
-_TERMINAL_MARKERS = tuple(
-    marker.encode()
-    for reason in _TERMINAL_FINISH_REASONS
-    for marker in (f'"finishReason":"{reason}"', f'"finishReason": "{reason}"')
-) + (b'"blockReason":', b'"blockReason" :')
 _SAMPLING_CONFIG_KEYS = frozenset(
     {
         "temperature",
@@ -687,7 +683,16 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         return {k: v for k, v in body.items() if k != "model"}
 
     def is_terminal_event(self, chunk: bytes) -> bool:
-        return any(marker in chunk for marker in _TERMINAL_MARKERS)
+        event = terminal_sse_payload(chunk, (b"finishReason", b"blockReason"))
+        feedback = event.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            return True
+        candidates = event.get("candidates")
+        return isinstance(candidates, list) and any(
+            isinstance(candidate, dict)
+            and candidate.get("finishReason") in _TERMINAL_FINISH_REASONS
+            for candidate in candidates
+        )
 
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
         return {

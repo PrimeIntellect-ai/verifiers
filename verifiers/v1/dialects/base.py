@@ -253,6 +253,19 @@ def parse_sse_event(raw: bytes) -> dict | None:
         return json.loads(data.decode("utf-8", errors="replace"))
 
 
+def terminal_sse_payload(raw: bytes, markers: tuple[bytes, ...]) -> dict:
+    """Skip ordinary deltas cheaply. The caller checks the parsed field and its path."""
+    # JSON can spell a field or value with Unicode escapes, even in ASCII keys.
+    if b"\\u" not in raw and not any(marker in raw for marker in markers):
+        return {}
+    try:
+        event = parse_sse_event(raw)
+    except ValueError:
+        # The stream parser owns malformed-event diagnostics.
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
 class StreamParser(ABC):
     """Incrementally assemble one native SSE stream into a vf response."""
 
