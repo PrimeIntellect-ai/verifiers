@@ -18,12 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import verifiers.v1 as vf
 from verifiers.v1.envs.agentic_judge.env import (
-    HIDDEN_REASONING,
     HINT_SECTION,
     VERDICT_FILE,
     JudgeTaskConfig,
     ScoreConfig,
     TextSource,
+    clear_judge_files,
+    judge_record,
 )
 from verifiers.v1.envs.best_of_n import BestOfNEnv, BestOfNEnvConfig
 from verifiers.v1.runtimes import backend_cls
@@ -126,10 +127,7 @@ class RankTask(vf.Task):
 
     @staticmethod
     def record(attempt: vf.Trace) -> bytes:
-        # This snapshot is evidence for verification, not its final outcome.
-        return attempt.to_json(
-            exclude={"ok": True, "nodes": {"__all__": {"message": HIDDEN_REASONING}}}
-        )
+        return judge_record(attempt)
 
     async def setup(self, trace: vf.Trace, runtime: vf.Runtime) -> None:
         # Archive bytes are the attempts': confine every member to its declared
@@ -137,7 +135,7 @@ class RankTask(vf.Task):
         for attempt in self.labels.values():
             for source, archive in attempt.state.artifacts.items():
                 _validate_restore(source, archive)
-        await runtime.run(["rm", "-rf", ATTEMPTS_DIR, VERDICT_FILE], env={})
+        await clear_judge_files(runtime, ATTEMPTS_DIR, recursive=True)
         for label, attempt in self.labels.items():
             root = f"{ATTEMPTS_DIR}/{label}"
             await runtime.write(f"{root}/trace.json", self.record(attempt))
