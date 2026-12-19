@@ -58,6 +58,8 @@ class ScoringConfig(BaseConfig):
     """Route a packaged grader's inference through the host; None leaves it unmanaged."""
     retries: RetryConfig = RetryConfig(max_retries=2)
     """Retry rules for fresh isolated scoring attempts; shared scoring is not retried."""
+    max_output_chars: int = Field(1024 * 1024, ge=0)
+    """Trailing characters kept from each scoring command's stdout and stderr in `trace.info["scoring_diagnostics"]`."""
     network: NetworkPolicyConfig | None = None
     """The task's network policy while scoring runs, in place of `TaskData.network` and
     combined with the runtime's own rules the same way. None keeps the default: isolated
