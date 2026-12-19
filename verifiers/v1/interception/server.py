@@ -1215,6 +1215,16 @@ class InterceptionServer(Interception):
             started = time.time()
             try:
                 try:
+                    if session.on_before_turn is not None:
+                        await session.on_before_turn(
+                            model_request.messages,
+                            keys,
+                            acp.agent_session_id if acp is not None else None,
+                        )
+                        if session.released:
+                            return _error_response(
+                                dialect, "rollout concluded", status=409
+                            )
                     call_response, events = await call_upstream(body, turn)
                     usage = call_response.usage
                     logger.debug(
