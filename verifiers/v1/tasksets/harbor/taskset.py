@@ -478,6 +478,11 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 f"{(result.stderr or result.stdout).strip()[-500:]}"
             )
 
+    def passed(self, trace: Trace) -> bool:
+        # Harbor verifiers write 1 for a solved task; a partial score passes only at full credit.
+        reward = trace.rewards.get(self.config.reward_key)
+        return reward is not None and reward.score >= 1.0
+
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime, trace: Trace) -> float | dict[str, float]:
         if self.data.verifier is not None:

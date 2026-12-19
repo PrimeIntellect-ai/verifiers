@@ -23,7 +23,7 @@ from verifiers.v1.configs.agent import (
 )
 from verifiers.v1.configs.env import EnvConfig, default_agent_harness
 from verifiers.v1.episode import EnvInfo, Episode
-from verifiers.v1.errors import EnvError, boundary
+from verifiers.v1.errors import EnvError, TaskError, boundary
 from verifiers.v1.harness import Harness, HarnessConfig
 from verifiers.v1.interception import (
     Interception,
@@ -302,6 +302,16 @@ class Env(ABC, Generic[ConfigT]):
                     f"{self.config.timeout.finalize:g}s deadline (--env.timeout.finalize)"
                 )
                 episode.is_timeout = True
+            episode.errors.append(_as_error(e))
+            return episode
+        # Rewards are final only after `finalize()`; a verdict the env set stands.
+        try:
+            for trace in episode.traces:
+                if trace.ok and trace.passed is None:
+                    judge = trace._task or task
+                    async with boundary(TaskError, f"{type(judge).__name__}.passed()"):
+                        trace.passed = judge.passed(trace)
+        except Exception as e:  # noqa: BLE001 - a verdict hook that raises fails the episode
             episode.errors.append(_as_error(e))
             return episode
         # Both hooks and every trace concluded — stamp the attempt's verdict

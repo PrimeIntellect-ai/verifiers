@@ -122,6 +122,21 @@ Both decorators accept `trace`, `runtime`, or `task` by parameter name (where `t
 
 For software engineering tasks, call `await vf.capture_patch(trace, runtime, base_commit=...)` in `finalize` so the agent's git diff is saved to `trace.info["patch"]` before your grading script modifies the working tree or checks out test files. Pass a dataset base commit (or record `await vf.resolve_head(runtime)` during `setup`) so commits created by the agent are included in the diff. If the container image already has untracked files before the agent starts, snapshot them in `setup` with `verifiers.v1.utils.git.snapshot_untracked(runtime)` and pass that list as `ignore=...` so they aren't swept into the agent's patch.
 
+Rewards may take any finite value, so `trace.reward` alone does not say whether the agent solved the task. `Task.passed(trace)` decides that, and its verdict is stored as `trace.passed` once the episode is scored. Trainers use it for solve rates and pass@k, and to tell groups where every rollout solved the task (or none did) apart from groups that carry signal. The default returns `None`: the task gives no verdict, and a trainer may infer one only where the answer is unambiguous, such as rewards of exactly 0 or 1. Override it whenever your reward gives partial credit, has another range, or includes auxiliary rewards:
+
+```python
+class MyTask(vf.Task[MyData]):
+    @vf.reward
+    async def correct(self, trace: vf.Trace) -> float: ...
+
+    @vf.reward(weight=-0.1)
+    async def tool_errors(self, trace: vf.Trace) -> float: ...
+
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("correct")
+        return reward is not None and reward.score == 1.0
+```
+
 When a task has a known reference solution or gold check that can be verified without calling a model, implement `async def validate(self, runtime: vf.Runtime) -> bool | None` on the task; see [Debugging](debugging.md) for running validation checks from the CLI.
 
 ### File answers and shared scoring inputs
