@@ -813,8 +813,8 @@ async def drain_team_inbox(
             and response.headers.get("x-vf-team-inbox") == "1"
         ):
             return response.text.strip()
-    except Exception:
-        pass
+    except httpx.HTTPError:
+        return ""
     return ""
 
 
