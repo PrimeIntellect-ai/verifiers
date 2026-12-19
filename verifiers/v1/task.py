@@ -329,29 +329,36 @@ class Task(Generic[DataT, StateT, ConfigT]):
                     trace.record_metrics(result)
                 else:
                     trace.record_metric(fn.__name__, result)
+            # A handler may return keys unrelated to its name. Track actual writes
+            # in this pass only, so a rescore can replace an earlier result.
+            sources: dict[str, str] = {}
+
+            def record(name: str, result: Any, weight: float, source: str) -> None:
+                if isinstance(result, Mapping):
+                    unseed(trace.rewards, name)
+                    items = result.items()
+                else:
+                    items = [(name, result)]
+                for key, value in items:
+                    if value is None:
+                        continue
+                    if key in sources:
+                        raise ValueError(
+                            f"{sources[key]} and {source} both returned reward key {key!r}"
+                        )
+                    trace.record_reward(key, value, weight)
+                    sources[key] = source
+
             reward_results = await invoke_all(rewards, available)
             for fn, result in zip(rewards, reward_results):
                 weight = getattr(fn, "_vf_weight", 1.0)
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, fn.__name__)
-                    items = result.items()
-                else:
-                    items = [(fn.__name__, result)]
-                for key, value in items:
-                    if value is not None:
-                        trace.record_reward(key, value, weight)
+                record(fn.__name__, result, weight, f"@reward {fn.__name__!r}")
             judge_results = await invoke_all(
                 [judge.score for judge in judges], available
             )
             for judge, result in zip(judges, judge_results):
-                if isinstance(result, Mapping):
-                    unseed(trace.rewards, judge.reward_name)
-                    items = result.items()
-                else:
-                    items = [(judge.reward_name, result)]
-                for key, value in items:
-                    if value is not None:
-                        trace.record_reward(key, value, judge.config.weight)
+                name = judge.reward_name
+                record(name, result, judge.config.weight, f"judge {name!r}")
 
     @classmethod
     def data_type(cls) -> type[TaskData]:
