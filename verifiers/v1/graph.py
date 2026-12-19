@@ -1128,7 +1128,11 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
             logprobs=np.asarray(
                 tokens.completion_logprobs if tokens else (), dtype=np.float32
             ),
-            weight_versions=tokens.weight_versions if tokens else None,
+            weight_versions=(
+                tokens.weight_versions
+                if tokens is not None
+                else response.weight_versions
+            ),
         )
     )
     assistant_id = len(trace.nodes) - 1

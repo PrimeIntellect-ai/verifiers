@@ -79,6 +79,9 @@ class EvalClientConfig(BaseClientConfig):
     cache_retention: Literal["none", "short", "long"] | None = None
     """Anthropic prompt-cache lifetime. ``None`` follows ``PI_CACHE_RETENTION``
     (short by default); ``long`` emits ``ttl: "1h"``; ``none`` disables markers."""
+    return_weight_versions: bool = False
+    """Ask the endpoint to label each choice with the weight-version spans that sampled its
+    tokens (a vLLM extension). Leave off for endpoints that reject unknown request fields."""
 
 
 class TrainClientConfig(BaseClientConfig):

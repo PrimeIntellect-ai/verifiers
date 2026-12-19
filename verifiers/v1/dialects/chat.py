@@ -40,6 +40,7 @@ from verifiers.v1.types import (
     ToolMessage,
     Usage,
     UserMessage,
+    WeightVersionSpan,
     content_to_parts,
 )
 
@@ -247,6 +248,13 @@ def message_to_wire(message: Message) -> dict:
     return {"role": message.role, "content": _content_to_wire(message.content)}
 
 
+def _weight_versions(choice: Choice) -> list[WeightVersionSpan] | None:
+    """The engine's weight-version spans of the choice's tokens, when the endpoint reports
+    them (a vLLM extension: request `return_weight_versions`)."""
+    spans = getattr(choice, "weight_versions", None)
+    return [WeightVersionSpan.model_validate(span) for span in spans] if spans else None
+
+
 def response_from_wire(completion: ChatCompletion) -> Response:
     """An OpenAI chat.completion -> a vf `Response` (the one place raw provider objects cross
     into our typed `Response`). No token ids: training tokens come from the renderer client."""
@@ -264,6 +272,7 @@ def response_from_wire(completion: ChatCompletion) -> Response:
         message=message,
         finish_reason=finish,
         usage=usage,
+        weight_versions=_weight_versions(choice),
     )
 
 
@@ -284,6 +293,7 @@ class ChatStreamParser(StreamParser):
     finish_reason: str | None = None
     usage: dict | None = None
     head: dict | None = None
+    weight_versions: list | None = None
 
     def feed(self, raw: bytes) -> None:
         chunk = parse_sse_event(raw)
@@ -305,6 +315,8 @@ class ChatStreamParser(StreamParser):
             if choice.get("index", 0) != 0:
                 continue
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
+            # vLLM reports the weight-version spans once, on the choice's final chunk.
+            self.weight_versions = choice.get("weight_versions") or self.weight_versions
             delta = choice.get("delta") or {}
             for key in ("content", "reasoning_content", "reasoning"):
                 if delta.get(key) is not None:
@@ -392,6 +404,7 @@ class ChatStreamParser(StreamParser):
                     "index": 0,
                     "message": self.message,
                     "finish_reason": self.finish_reason or "stop",
+                    "weight_versions": self.weight_versions,
                 }
             ],
             "usage": self.usage,

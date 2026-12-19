@@ -6,7 +6,7 @@ import pytest
 import verifiers.v1 as vf
 from verifiers.v1 import graph
 from verifiers.v1.harnesses.utils.replay import drop_blank_text, strip_text
-from verifiers.v1.types import TurnTokens
+from verifiers.v1.types import TurnTokens, WeightVersionSpan
 
 
 def _response(message: vf.AssistantMessage) -> vf.Response:
@@ -759,3 +759,25 @@ def test_prompt_supplied_assistant_messages_are_not_sampled_turns():
     assert [n.sampled for n in trace.nodes] == [False, False, False, True]
     assert trace.num_turns == 1
     assert trace.assistant_messages == [response]
+
+
+def test_tokenless_turn_attributed_with_the_engines_weight_versions():
+    """A tokenless (chat) response carrying weight-version spans attributes them to its
+    assistant node, so an eval can check which policy version sampled its tokens."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    graph.prepare_turn(trace, [vf.UserMessage(content="u1")]).commit(
+        vf.Response(
+            id="a",
+            created=0,
+            model="t",
+            message=vf.AssistantMessage(content="a1"),
+            finish_reason="stop",
+            weight_versions=[WeightVersionSpan(version="1:4", start=0, end=2)],
+        )
+    )
+    assert trace.nodes[-1].weight_versions == [
+        WeightVersionSpan(version="1:4", start=0, end=2)
+    ]

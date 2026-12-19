@@ -74,6 +74,7 @@ class EvalClient(Client):
         self.base_url = config.base_url
         self.api_key = resolve_api_key(config)
         self.cache_retention = getattr(config, "cache_retention", None)
+        self.return_weight_versions = getattr(config, "return_weight_versions", False)
         # Keep endpoint headers separate so they can override intercepted request headers before
         # the dialect's provider authentication is applied.
         self.headers = resolve_headers(config)
@@ -91,6 +92,8 @@ class EvalClient(Client):
         body = maybe_add_prompt_cache_control(
             dialect, body, self.base_url, self.cache_retention
         )
+        if self.return_weight_versions:
+            body = {**body, "return_weight_versions": True}
         model = body.get("model") or ""
         path = dialect.resolve_upstream_path(str(model), streaming=False)
         resp = await self._request(
@@ -188,6 +191,8 @@ class EvalClient(Client):
         body = maybe_add_prompt_cache_control(
             dialect, body, self.base_url, self.cache_retention
         )
+        if self.return_weight_versions:
+            body = {**body, "return_weight_versions": True}
         model = body.get("model") or ""
         path = dialect.resolve_upstream_path(str(model), streaming=True)
         resp = await self._request(

@@ -28,6 +28,7 @@ from verifiers.v1.types import (
     ToolCall,
     ToolMessage,
     UserMessage,
+    WeightVersionSpan,
 )
 
 SAMPLING = SamplingConfig(temperature=0.3, top_p=0.9, reasoning_effort="low")
@@ -269,6 +270,49 @@ def test_chat_stream_failure_fails_the_turn(failure):
     with pytest.raises(ProviderError, match="provider disconnected") as raised:
         parser.feed(sse(failure))
     assert raised.value.status_code == 502
+
+
+def test_chat_response_carries_the_engines_weight_versions():
+    """A chat completion whose choice carries weight-version spans (a vLLM extension, asked for
+    with `return_weight_versions`) keeps them on the response, both parsed directly and
+    reassembled from a stream, so a turn's commit can attribute them to its assistant node."""
+    spans = [{"version": "1:4", "start": 0, "end": 2}]
+    raw = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop",
+                "weight_versions": spans,
+            }
+        ],
+    }
+    dialect = ChatDialect()
+    non_streamed = dialect.parse_response(dialect.validate_response(raw))
+    assert non_streamed.weight_versions == [WeightVersionSpan(version="1:4", start=0, end=2)]
+
+    parser = dialect.stream_parser()
+    parser.feed(sse({"id": "c", "choices": [{"index": 0, "delta": {"content": "hi"}}]}))
+    parser.feed(
+        sse(
+            {
+                "id": "c",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop",
+                        "weight_versions": spans,
+                    }
+                ],
+            }
+        )
+    )
+    assert parser.finish().weight_versions == [WeightVersionSpan(version="1:4", start=0, end=2)]
 
 
 def test_gemini_interactions_request_response_and_stream():

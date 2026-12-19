@@ -345,3 +345,7 @@ class Response(BaseModel):
     tokens: TurnTokens | None = None
     raw: dict | None = Field(default=None, exclude=True, repr=False)
     """Full native response object returned to the program; excluded from traces."""
+    weight_versions: list[WeightVersionSpan] | None = Field(default=None, exclude=True)
+    """Transient carrier (excluded): the engine's weight-version spans over the completion,
+    attributed to the assistant node by the turn's `commit`, then dropped. Chat-completions
+    clients whose endpoint labels each choice set it; renderer turns carry theirs on `tokens`."""
