@@ -254,7 +254,7 @@ def load_plugged_fn(
     """Build a task hook from a config entry: the imported function — or, with
     no `fn`, the task's `decorated` method it overrides — wrapped under the plugged
     `name`, tagged like its `@vf.<attr>` equivalent. Unset metadata fields keep the
-    wrapped function's tags."""
+    replaced method's tags, else the wrapped function's."""
     if config.fn:
         fn = plugged_fn(config.fn)
     elif decorated is not None:
@@ -269,21 +269,24 @@ def load_plugged_fn(
     def plugged(*args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
 
+    def hook_tag(key: str, default: Any) -> Any:
+        return getattr(decorated, key, getattr(fn, key, default))
+
     plugged.__name__ = name
     setattr(plugged, attr, True)
     priority = config.priority
     if priority is None:
-        priority = getattr(fn, f"{attr}_priority", 0)
+        priority = hook_tag(f"{attr}_priority", 0)
     setattr(plugged, f"{attr}_priority", priority)
     if isinstance(config, RewardFunctionConfig):
         weight = config.weight
         if weight is None:
-            weight = getattr(fn, "_vf_weight", 1.0)
+            weight = hook_tag("_vf_weight", 1.0)
         plugged._vf_weight = weight
     if isinstance(config, StopFunctionConfig):
         skip_scoring = config.skip_scoring
         if skip_scoring is None:
-            skip_scoring = getattr(fn, "stop_skip_scoring", False)
+            skip_scoring = hook_tag("stop_skip_scoring", False)
         plugged.stop_skip_scoring = skip_scoring
     return plugged
 
