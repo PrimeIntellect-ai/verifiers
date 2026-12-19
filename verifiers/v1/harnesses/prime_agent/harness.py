@@ -156,6 +156,8 @@ class PrimeAgentHarnessConfig(HarnessConfig):
     """Maximum subagent recursion depth written to `settings.json` (`rlmMaxDepth`; 0 disables subagents)."""
     subagent_effort: Literal["off", "low", "medium", "high"] | None = None
     """Subagent delegation effort passed via `--subagent-effort`."""
+    context_window: int | None = Field(None, gt=0)
+    """Optional `contextWindow` written to `models.json` to control auto-compaction trigger length."""
     compaction: dict[str, Any] | None = None
     """Compaction settings written to `settings.json` (`compaction`, e.g. `{"enabled": True, "reserveTokens": 16384}`)."""
     settings: dict[str, Any] = Field(default_factory=dict)
@@ -334,6 +336,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                             "id": model,
                             "reasoning": reasoning,
                             "input": ["text", "image"],
+                            **(
+                                {"contextWindow": self.config.context_window}
+                                if self.config.context_window is not None
+                                else {}
+                            ),
                         }
                     ],
                 }

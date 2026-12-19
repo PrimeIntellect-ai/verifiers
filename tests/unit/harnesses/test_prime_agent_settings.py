@@ -108,3 +108,75 @@ def test_prime_agent_multi_version_resolution():
             version="0.9.8",
             commit=PRIME_AGENT_RELEASES["0.10.8"][0],
         )
+
+
+async def test_prime_agent_and_pi_write_context_window_and_pi_compaction():
+    from verifiers.v1.harnesses.pi.harness import PiHarness, PiHarnessConfig
+
+    ctx = ModelContext(
+        model="openai/gpt-4.1-mini",
+        client=EvalClientConfig(),
+        sampling=SamplingConfig(),
+    )
+
+    pa_rt = FakeRuntime()
+    await PrimeAgentHarness(
+        PrimeAgentHarnessConfig(
+            version="0.10.8",
+            context_window=80384,
+            compaction={"enabled": True, "reserveTokens": 16384},
+        )
+    ).prepare_acp(
+        ctx=ctx,
+        trace=SimpleNamespace(id="trace-pa"),  # type: ignore[arg-type]
+        runtime=pa_rt,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:8000/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(prompt="hi"),
+    )
+    pa_models = json.loads(pa_rt.files[next(k for k in pa_rt.files if k.endswith("/models.json"))])
+    assert pa_models["providers"]["openai"]["models"][0]["contextWindow"] == 80384
+
+    pi_rt = FakeRuntime()
+    await PiHarness(
+        PiHarnessConfig(
+            context_window=144384,
+            compaction={"enabled": True, "reserveTokens": 16384},
+            settings={"compaction": {"keepRecentTokens": 12000}},
+        )
+    ).prepare_acp(
+        ctx=ctx,
+        trace=SimpleNamespace(id="trace-pi"),  # type: ignore[arg-type]
+        runtime=pi_rt,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:8000/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(prompt="hi"),
+    )
+    pi_models = json.loads(pi_rt.files[next(k for k in pi_rt.files if k.endswith("/models.json"))])
+    assert pi_models["providers"]["openai"]["models"][0]["contextWindow"] == 144384
+    pi_settings = json.loads(pi_rt.files[next(k for k in pi_rt.files if k.endswith("/settings.json"))])
+    assert pi_settings == {
+        "compaction": {
+            "keepRecentTokens": 12000,
+            "enabled": True,
+            "reserveTokens": 16384,
+        }
+    }
+
+    pi_default_rt = FakeRuntime()
+    await PiHarness(PiHarnessConfig()).prepare_acp(
+        ctx=ctx,
+        trace=SimpleNamespace(id="trace-pi-default"),  # type: ignore[arg-type]
+        runtime=pi_default_rt,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:8000/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(prompt="hi"),
+    )
+    assert not any(k.endswith("/settings.json") for k in pi_default_rt.files)
+    pi_def_models = json.loads(
+        pi_default_rt.files[next(k for k in pi_default_rt.files if k.endswith("/models.json"))]
+    )
+    assert "contextWindow" not in pi_def_models["providers"]["openai"]["models"][0]
