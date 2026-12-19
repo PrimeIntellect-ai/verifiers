@@ -1,5 +1,7 @@
 """Scoring helpers: stdout comparison, pytest outcome parsing, and judge-choice parsing."""
 
+import pytest
+
 import verifiers.v1 as vf
 
 
@@ -63,3 +65,21 @@ def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice("Draft: \\boxed{A}\nAnswer: B", choices=("A", "B")) == "A"
     )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "I choose B because it gives a better answer.",
+        "B - this is a clear failure",
+        "The response is wrong (B). It is not a match.",
+        "Verdict: a close call, but B",
+    ],
+)
+def test_parse_judge_choice_ignores_the_article_a(content: str) -> None:
+    assert vf.parse_judge_choice(content) == "B"
+
+
+@pytest.mark.parametrize("content", ["a", "(a).", "Answer: a", "Verdict: **a**"])
+def test_parse_judge_choice_accepts_lowercase_a(content: str) -> None:
+    assert vf.parse_judge_choice(content) == "A"
