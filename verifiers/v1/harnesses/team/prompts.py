@@ -2,11 +2,64 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from verifiers.v1.harnesses.team.bus import TeamMessage
+
+
+def _format_read_call(
+    *,
+    after: int,
+    limit: int | None = None,
+    offset_chars: int | None = None,
+    filters: Mapping[str, str] | None = None,
+) -> str:
+    parts = [f"after={after}"]
+    if limit is not None:
+        parts.append(f"limit={limit}")
+    if offset_chars is not None:
+        parts.append(f"offset_chars={offset_chars}")
+    if filters:
+        for key in ("query", "sender", "kind"):
+            val = filters.get(key)
+            if val is not None:
+                parts.append(f"{key}={json.dumps(val)}")
+    return f"read_messages({', '.join(parts)})"
+
+
+def _format_message_with_status(
+    msg: TeamMessage,
+    *,
+    max_chars: int | None = None,
+    offset_chars: int = 0,
+    filters: Mapping[str, str] | None = None,
+) -> tuple[str, int | None]:
+    """Format one team message, returning `(rendered, next_offset_if_truncated)`."""
+    scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
+    total = len(msg.text)
+    start = max(0, min(int(offset_chars), total))
+    body = msg.text[start:]
+    suffix = ""
+    next_offset: int | None = None
+    if max_chars is not None and len(body) > max_chars:
+        end = start + max_chars
+        next_offset = end
+        body = body[:max_chars]
+        read_call = _format_read_call(
+            after=msg.seq - 1, limit=1, offset_chars=end, filters=filters
+        )
+        suffix = (
+            f"\n[truncated: showing chars {start}..{end} of {total}; "
+            f"call {read_call} for more]"
+        )
+    rendered = (
+        f'<peer-message seq="{msg.seq}" from="{msg.sender}"{scope} '
+        f'type="{msg.kind}">\n{body}{suffix}\n</peer-message>'
+    )
+    return rendered, next_offset
 
 
 def format_message(
@@ -14,24 +67,13 @@ def format_message(
     *,
     max_chars: int | None = None,
     offset_chars: int = 0,
+    filters: Mapping[str, str] | None = None,
 ) -> str:
     """Format one team message as an XML-tagged block, optionally sliced/preview-bounded."""
-    scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
-    total = len(msg.text)
-    start = max(0, min(int(offset_chars), total))
-    body = msg.text[start:]
-    suffix = ""
-    if max_chars is not None and len(body) > max_chars:
-        end = start + max_chars
-        body = body[:max_chars]
-        suffix = (
-            f"\n[truncated: showing chars {start}..{end} of {total}; "
-            f"call read_messages(after={msg.seq - 1}, limit=1, offset_chars={end}) for more]"
-        )
-    return (
-        f'<peer-message seq="{msg.seq}" from="{msg.sender}"{scope} '
-        f'type="{msg.kind}">\n{body}{suffix}\n</peer-message>'
+    rendered, _ = _format_message_with_status(
+        msg, max_chars=max_chars, offset_chars=offset_chars, filters=filters
     )
+    return rendered
 
 
 def format_messages(messages: Sequence[TeamMessage]) -> str:
@@ -45,11 +87,14 @@ def _fit_single_message(
     max_bytes: int,
     preview_chars: int | None = None,
     offset_chars: int = 0,
-) -> str:
+    filters: Mapping[str, str] | None = None,
+) -> tuple[str, int | None]:
     """Render one message guaranteed to fit inside `max_bytes` UTF-8 bytes when possible."""
-    rendered = format_message(msg, max_chars=preview_chars, offset_chars=offset_chars)
+    rendered, next_offset = _format_message_with_status(
+        msg, max_chars=preview_chars, offset_chars=offset_chars, filters=filters
+    )
     if len(rendered.encode("utf-8")) <= max_bytes:
-        return rendered
+        return rendered, next_offset
     total = len(msg.text)
     start = max(0, min(int(offset_chars), total))
     hi = (
@@ -58,12 +103,16 @@ def _fit_single_message(
         else total - start
     )
     lo = 0
-    best = format_message(msg, max_chars=0, offset_chars=start)
+    best = _format_message_with_status(
+        msg, max_chars=0, offset_chars=start, filters=filters
+    )
     while lo <= hi:
         mid = (lo + hi) // 2
-        cand = format_message(msg, max_chars=mid, offset_chars=start)
+        cand, cand_next = _format_message_with_status(
+            msg, max_chars=mid, offset_chars=start, filters=filters
+        )
         if len(cand.encode("utf-8")) <= max_bytes:
-            best = cand
+            best = (cand, cand_next)
             lo = mid + 1
         else:
             hi = mid - 1
@@ -76,6 +125,7 @@ def format_messages_bounded(
     max_bytes: int,
     preview_chars: int | None = None,
     offset_chars: int = 0,
+    continuation_filters: Mapping[str, str] | None = None,
 ) -> tuple[str, list[TeamMessage], int]:
     """Render a prefix of `messages` fitting within `max_bytes` UTF-8 bytes.
 
@@ -88,26 +138,31 @@ def format_messages_bounded(
     budget = max(256, int(max_bytes))
     chunks: list[str] = []
     included: list[TeamMessage] = []
+    last_truncated_offset: int | None = None
     used = 0
-    footer_reserve = 128
+    footer_reserve = 220
 
     for idx, msg in enumerate(messages):
         msg_offset = offset_chars if idx == 0 else 0
         has_more_after = idx + 1 < len(messages)
         if idx == 0:
             first_budget = max(256, budget - (footer_reserve if has_more_after else 0))
-            chunk = _fit_single_message(
+            chunk, next_off = _fit_single_message(
                 msg,
                 max_bytes=first_budget,
                 preview_chars=preview_chars,
                 offset_chars=msg_offset,
+                filters=continuation_filters,
             )
             chunks.append(chunk)
             included.append(msg)
+            last_truncated_offset = next_off
             used = len(chunk.encode("utf-8"))
             continue
 
-        chunk = format_message(msg, max_chars=preview_chars)
+        chunk, next_off = _format_message_with_status(
+            msg, max_chars=preview_chars, filters=continuation_filters
+        )
         sep_bytes = 2  # "\n\n"
         chunk_bytes = len(chunk.encode("utf-8"))
         reserve = footer_reserve if has_more_after else 0
@@ -115,16 +170,30 @@ def format_messages_bounded(
             break
         chunks.append(chunk)
         included.append(msg)
+        last_truncated_offset = next_off
         used += sep_bytes + chunk_bytes
 
     remaining = len(messages) - len(included)
     body = "\n\n".join(chunks)
     if remaining > 0:
         last_seq = included[-1].seq
-        body = (
-            f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
-            f"call read_messages(after={last_seq}) to continue]"
-        )
+        next_call = _format_read_call(after=last_seq, filters=continuation_filters)
+        if last_truncated_offset is not None:
+            finish_call = _format_read_call(
+                after=last_seq - 1,
+                limit=1,
+                offset_chars=last_truncated_offset,
+                filters=continuation_filters,
+            )
+            body = (
+                f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
+                f"finish seq {last_seq} via {finish_call}, then call {next_call} to continue]"
+            )
+        else:
+            body = (
+                f"{body}\n\n[{remaining} more message(s) omitted due to response budget; "
+                f"call {next_call} to continue]"
+            )
     return body, included, remaining
 
 

@@ -299,7 +299,7 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
                             "type": "function",
                             "function": {
                                 "name": "team_wait_messages",
-                                "arguments": json.dumps({"timeout_s": 5.0}),
+                                "arguments": json.dumps({"timeout_s": 20.0}),
                             },
                         }
                     ],
@@ -335,7 +335,7 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
                             "type": "function",
                             "function": {
                                 "name": "team_wait_messages",
-                                "arguments": json.dumps({"timeout_s": 5.0}),
+                                "arguments": json.dumps({"timeout_s": 20.0}),
                             },
                         }
                     ],
@@ -653,6 +653,19 @@ async def test_team_harness_bash_shared_workspace_and_transcripts() -> None:
         )
         assert await rollout.open()
         await rollout.step()
+        # Verify peer JSONL transcript files were actually written before teardown removes tmpdir.
+        transcripts_dir = rollout._harness_session._transcripts_dir
+        assert transcripts_dir is not None
+        p0_log = (
+            await rollout.runtime.read(f"{transcripts_dir}/peer_0.jsonl")
+        ).decode()
+        p1_log = (
+            await rollout.runtime.read(f"{transcripts_dir}/peer_1.jsonl")
+        ).decode()
+        p0_rows = [json.loads(line) for line in p0_log.splitlines() if line.strip()]
+        p1_rows = [json.loads(line) for line in p1_log.splitlines() if line.strip()]
+        assert len(p0_rows) >= 1 and all(r["peer"] == "peer_0" for r in p0_rows)
+        assert len(p1_rows) >= 1 and all(r["peer"] == "peer_1" for r in p1_rows)
         await rollout.close()
 
         trace = rollout.trace
@@ -672,14 +685,20 @@ async def test_team_harness_bash_shared_workspace_and_transcripts() -> None:
 @pytest.mark.asyncio
 async def test_team_harness_peer_error_aborts_whole_team() -> None:
     """Hydra rule: an infra/provider failure on any peer marks the entire team trace errored."""
+    peer1_failed = asyncio.Event()
 
     async def handle_chat(request: web.Request) -> web.Response:
         body = await request.json()
         full_text = "\n".join(str(m.get("content", "")) for m in body["messages"])
         if "You are `peer_1`" in full_text:
+            peer1_failed.set()
             return web.json_response({"error": "bad request"}, status=400)
-        # peer_0 waits briefly so peer_1's error lands first
-        await asyncio.sleep(0.2)
+        # Hold peer_0 open until peer_1's error lands and aborts the team (avoid timing flake).
+        try:
+            await asyncio.wait_for(peer1_failed.wait(), timeout=15.0)
+            await asyncio.sleep(5.0)
+        except TimeoutError:
+            pass
         return _chat_completion_response(
             content="lead finished", stream=bool(body.get("stream"))
         )
@@ -1023,7 +1042,7 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
                             "type": "function",
                             "function": {
                                 "name": "team_wait_messages",
-                                "arguments": json.dumps({"timeout_s": 5.0}),
+                                "arguments": json.dumps({"timeout_s": 20.0}),
                             },
                         }
                     ],
@@ -1057,7 +1076,7 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
                         "type": "function",
                         "function": {
                             "name": "team_wait_messages",
-                            "arguments": json.dumps({"timeout_s": 5.0}),
+                            "arguments": json.dumps({"timeout_s": 20.0}),
                         },
                     }
                 ],
@@ -1222,3 +1241,133 @@ async def test_team_harness_isolates_prime_agent_acp_peers() -> None:
 
     assert not os.path.exists(dir0)
     assert not os.path.exists(dir1)
+
+
+@pytest.mark.asyncio
+async def test_team_bus_edge_cases_idempotency_cancellation_and_wake_pause() -> None:
+    """Verify history read edge dedup, idempotent piggyback/cancellation, MCP _meta,
+    filtered pagination hints, and wait_for_wake pause/status semantics."""
+    from verifiers.v1.harnesses.team.prompts import format_messages_bounded
+    from verifiers.v1.harnesses.utils.mcp import mcp_client
+
+    # 1) Historical read_messages must NOT restamp already-delivered causal edges.
+    bus = TeamBus(["peer_0", "peer_1", "peer_2"])
+    bus.record_turn_committed("peer_1", 10)
+    await bus.send_message("peer_1", "peer_0", "first update", sender_node=10)
+    msgs, _ = await bus.wait_messages("peer_0", timeout_s=1.0)
+    assert len(msgs) == 1
+    assert bus.snapshot_delivered_senders("peer_0") == {10}
+    bus.ack_delivered_senders("peer_0", {10})
+    assert bus.snapshot_delivered_senders("peer_0") == set()
+    # Re-reading history must not re-add node 10 to delivered_senders.
+    hist = bus.read_messages("peer_0", after=0)
+    assert len(hist) == 1
+    assert bus.snapshot_delivered_senders("peer_0") == set()
+
+    # 2) Idempotent retry preserves piggybacked unread messages without double-requeue.
+    bus.record_turn_committed("peer_2", 20)
+    await bus.send_message("peer_2", "peer_0", "piggyback payload", sender_node=20)
+    server = TeamMCPServer(bus)
+    await server.start()
+    try:
+        r1 = await server._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "peer_1", "text": "hello", "idempotency_key": "idem-pb-1"},
+        )
+        assert "piggyback payload" in r1
+        r2 = await server._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "peer_1", "text": "hello", "idempotency_key": "idem-pb-1"},
+        )
+        assert r2 == r1
+
+        # 3) MCP _meta.idempotency_key deduplicates retries over Streamable HTTP.
+        async with mcp_client({"url": server.peer_url("peer_0")}) as c0:
+            res_a = await c0.call_tool(
+                "send_message",
+                {"to": "board", "text": "mcp-idem-note"},
+                meta={"idempotency_key": "mcp-key-42"},
+            )
+            res_b = await c0.call_tool(
+                "send_message",
+                {"to": "board", "text": "mcp-idem-note"},
+                meta={"idempotency_key": "mcp-key-42"},
+            )
+            assert (
+                json.loads(res_a.content[0].text)["seq"]
+                == json.loads(res_b.content[0].text)["seq"]
+            )
+    finally:
+        await server.stop()
+
+    # 4) Cancellation mid-_push_hook delivers to remaining recipients before propagating.
+    push_entered = asyncio.Event()
+
+    async def slow_push(peer_id: str, _msg: Any) -> bool:
+        push_entered.set()
+        await asyncio.sleep(10.0)
+        return True
+
+    bus2 = TeamBus(["peer_0", "peer_1", "peer_2"], push_hook=slow_push)
+    send_task = asyncio.create_task(
+        bus2.send_message(
+            "peer_0", "all", "broadcast under cancel", idempotency_key="k-c"
+        )
+    )
+    await push_entered.wait()
+    send_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await send_task
+    assert [m.text for m in bus2.peers["peer_1"].unread] == ["broadcast under cancel"]
+    assert [m.text for m in bus2.peers["peer_2"].unread] == ["broadcast under cancel"]
+
+    # 5) wait_for_wake sets status="running" on immediate return and preserves unread when paused.
+    bus3 = TeamBus(["peer_0", "peer_1"])
+    bus3.set_status("peer_1", "done")
+    await bus3.send_message("peer_0", "peer_1", "wake now")
+    bus3.pause_turn()
+    assert await bus3.wait_for_wake("peer_1") == []
+    assert len(bus3.peers["peer_1"].unread) == 1
+    bus3.resume_turn()
+    woken = await bus3.wait_for_wake("peer_1")
+    assert [m.text for m in woken] == ["wake now"]
+    assert bus3.peers["peer_1"].status == "running"
+
+    # 6) Filtered pagination preserves filters and mentions truncated last message offset.
+    bus4 = TeamBus(["peer_0", "peer_1"])
+    m1, _, _ = await bus4.send_message("peer_1", "board", "ALPHA " + ("x" * 600))
+    m2, _, _ = await bus4.send_message("peer_1", "board", "ALPHA second " + ("y" * 300))
+    rendered, included, remaining = format_messages_bounded(
+        [m1, m2],
+        max_bytes=500,
+        preview_chars=100,
+        continuation_filters={"query": "ALPHA", "kind": "note"},
+    )
+    assert len(included) == 1 and remaining == 1
+    assert 'query="ALPHA"' in rendered
+    assert 'kind="note"' in rendered
+    assert "finish seq 1 via read_messages(after=0, limit=1, offset_chars=" in rendered
+    assert 'then call read_messages(after=1, query="ALPHA", kind="note")' in rendered
+
+
+def test_team_harness_forwards_skills_and_isolates_per_runtime_inner() -> None:
+    """Task/team skills merge onto inner harness and concurrent runtimes get isolated instances."""
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    cfg = TeamHarnessConfig(
+        size=2,
+        skills=["outer-skill"],
+        harness=BashHarnessConfig(id="bash", skills=["inner-skill", "outer-skill"]),
+    )
+    team = load_harness(cfg)
+    assert [str(p) for p in team.inner.config.skills] == ["outer-skill", "inner-skill"]
+
+    rt1 = SubprocessBackend(SubprocessConfig()).bind()
+    rt2 = SubprocessBackend(SubprocessConfig()).bind()
+    inner1 = team._inner_for(rt1)
+    inner2 = team._inner_for(rt2)
+    assert inner1 is not inner2
+    assert inner1 is team._inner_for(rt1)
+    assert [str(p) for p in inner1.config.skills] == ["outer-skill", "inner-skill"]

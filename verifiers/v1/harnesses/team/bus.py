@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.responses import PlainTextResponse
@@ -62,6 +62,9 @@ class PeerState:
     delivered_senders: set[int] = dataclasses.field(default_factory=set)
     """Sender `MessageNode` indices whose messages were shown to this peer since its last
     model request; snapshotted before upstream inference to attach `agent_message` links."""
+    delivered_seqs: set[int] = dataclasses.field(default_factory=set)
+    """Sequence numbers already delivered to this peer so historical `read_messages` calls
+    do not restamp causal edges for already-acknowledged messages."""
     wake_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     """Set whenever new unread messages arrive, all other peers become inactive, or shutdown."""
     last_node: int | None = None
@@ -102,7 +105,8 @@ class TeamBus:
         self.broadcasts = 0
         self.notes = 0
         self._idempotency: dict[
-            tuple[str, str], tuple[str, str, TeamMessage, list[str]]
+            tuple[str, str],
+            tuple[str, str, TeamMessage, list[str], list[TeamMessage]],
         ] = {}
 
     def set_push_hook(self, hook: PushHook | None) -> None:
@@ -182,7 +186,11 @@ class TeamBus:
         if not messages:
             return
         state = self._require_peer(peer_id)
-        state.unread = [*messages, *state.unread]
+        existing_seqs = {m.seq for m in state.unread}
+        to_prepend = [m for m in messages if m.seq not in existing_seqs]
+        if not to_prepend:
+            return
+        state.unread = [*to_prepend, *state.unread]
         state.wake_event.set()
 
     def mark_delivered(self, peer_id: str, messages: list[TeamMessage]) -> None:
@@ -194,6 +202,9 @@ class TeamBus:
         if state.unread:
             state.unread = [m for m in state.unread if m.seq not in seen_seqs]
         for msg in messages:
+            if msg.seq in state.delivered_seqs:
+                continue
+            state.delivered_seqs.add(msg.seq)
             if msg.sender != peer_id and msg.sender_node is not None:
                 state.delivered_senders.add(msg.sender_node)
 
@@ -245,12 +256,12 @@ class TeamBus:
         if idempotency_key:
             cached = self._idempotency.get((sender, idempotency_key))
             if cached is not None:
-                prev_to, prev_text, prev_msg, prev_recipients = cached
+                prev_to, prev_text, prev_msg, prev_recipients, prev_piggyback = cached
                 if prev_to != to or prev_text != text:
                     raise ValueError(
                         f"idempotency key {idempotency_key!r} reused with different payload"
                     )
-                return prev_msg, list(prev_recipients), []
+                return prev_msg, list(prev_recipients), list(prev_piggyback)
 
         effective_kind: MessageKind = kind
         if to == "board":
@@ -285,26 +296,40 @@ class TeamBus:
         self.history.append(msg)
         if effective_kind in ("message", "note"):
             sender_state.sent_count += 1
-        if idempotency_key:
-            self._idempotency[(sender, idempotency_key)] = (
-                to,
-                text,
-                msg,
-                list(recipients),
-            )
 
-        for recipient_id in recipients:
-            target = self.peers[recipient_id]
-            pushed = False
-            if self._push_hook is not None and target.status == "running":
-                with contextlib.suppress(Exception):
-                    pushed = await self._push_hook(recipient_id, msg)
-            if pushed:
-                if msg.sender_node is not None:
-                    target.delivered_senders.add(msg.sender_node)
-            else:
-                target.unread.append(msg)
-                target.wake_event.set()
+        delivered_idx = 0
+        try:
+            for idx, recipient_id in enumerate(recipients):
+                delivered_idx = idx
+                target = self.peers[recipient_id]
+                pushed = False
+                if self._push_hook is not None and target.status == "running":
+                    with contextlib.suppress(Exception):
+                        pushed = await self._push_hook(recipient_id, msg)
+                if pushed:
+                    target.delivered_seqs.add(msg.seq)
+                    if msg.sender_node is not None:
+                        target.delivered_senders.add(msg.sender_node)
+                else:
+                    target.unread.append(msg)
+                    target.wake_event.set()
+                delivered_idx = idx + 1
+        except BaseException:
+            # Never leave a posted message partially routed if cancelled mid-push:
+            # queue it synchronously for any remaining recipients before propagating.
+            for rem_id in recipients[delivered_idx:]:
+                rem_target = self.peers[rem_id]
+                rem_target.unread.append(msg)
+                rem_target.wake_event.set()
+            if idempotency_key:
+                self._idempotency[(sender, idempotency_key)] = (
+                    to,
+                    text,
+                    msg,
+                    list(recipients),
+                    [],
+                )
+            raise
 
         # Piggyback unread messages for the sender on normal send_message calls so
         # active peers receive teammate updates without burning extra polling turns.
@@ -313,6 +338,14 @@ class TeamBus:
             if kind == "message"
             else []
         )
+        if idempotency_key:
+            self._idempotency[(sender, idempotency_key)] = (
+                to,
+                text,
+                msg,
+                list(recipients),
+                list(piggyback),
+            )
         return msg, recipients, piggyback
 
     async def wait_messages(
@@ -371,12 +404,13 @@ class TeamBus:
     ) -> list[TeamMessage]:
         """Park an idle teammate until a message arrives for it, the turn pauses, or the team closes."""
         state = self._require_peer(peer_id)
-        batch = self.drain_unread(peer_id, record_delivery=record_delivery)
-        if batch:
-            state.wake_ups += 1
-            return batch
         if self.closed or self.turn_paused:
             return []
+        batch = self.drain_unread(peer_id, record_delivery=record_delivery)
+        if batch:
+            state.status = "running"
+            state.wake_ups += 1
+            return batch
         state.status = "idle"
         state.wake_event.clear()
         self._notify_quiescent_waiters()
@@ -453,6 +487,7 @@ class TeamMCPServer:
         self._server: uvicorn.Server | None = None
         self._serve_task: asyncio.Task | None = None
         self.port: int = 0
+        self._idempotent_responses: dict[tuple[str, str], str] = {}
 
     @property
     def base_url(self) -> str:
@@ -494,17 +529,25 @@ class TeamMCPServer:
                     )
                 ),
             ],
+            ctx: Context,
         ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
                 raise ValueError("missing peer identity")
+            idem_key = _CURRENT_IDEMPOTENCY_KEY.get()
+            if idem_key is None:
+                meta = getattr(ctx.request_context, "meta", None)
+                if isinstance(meta, dict):
+                    raw_key = meta.get("idempotency_key")
+                    if isinstance(raw_key, str) and raw_key.strip():
+                        idem_key = raw_key.strip()
             return await self._dispatch(
                 peer_id,
                 "send_message",
                 {
                     "to": to,
                     "text": text,
-                    "idempotency_key": _CURRENT_IDEMPOTENCY_KEY.get(),
+                    "idempotency_key": idem_key,
                 },
             )
 
@@ -595,6 +638,8 @@ class TeamMCPServer:
         async def _health(_request: Any) -> PlainTextResponse:
             return PlainTextResponse("ok", headers={"Connection": "close"})
 
+        # Reached via localhost, proxy_mcp, or sandbox tunnel (never a browser);
+        # matches `verifiers/v1/mcp/server.py`.
         inner_app = mcp.streamable_http_app(
             streamable_http_path="/mcp",
             json_response=True,
@@ -679,6 +724,10 @@ class TeamMCPServer:
             msg, recipients, piggyback = await self.bus.send_message(
                 peer_id, to, text, record_delivery=False, idempotency_key=idem_key
             )
+            if idem_key is not None:
+                cached_resp = self._idempotent_responses.get((peer_id, idem_key))
+                if cached_resp is not None:
+                    return cached_resp
             receipt = json.dumps(
                 {
                     "ok": True,
@@ -700,8 +749,12 @@ class TeamMCPServer:
                 self.bus.mark_delivered(peer_id, included)
                 if len(included) < len(piggyback):
                     self.bus.requeue_unread(peer_id, piggyback[len(included) :])
-                return f"{receipt}\n\n{rendered}"
-            return receipt
+                response = f"{receipt}\n\n{rendered}"
+            else:
+                response = receipt
+            if idem_key is not None:
+                self._idempotent_responses[(peer_id, idem_key)] = response
+            return response
 
         if name == "wait_messages":
             timeout_raw = args.get("timeout_s")
@@ -743,10 +796,16 @@ class TeamMCPServer:
             )
             if not messages:
                 return f"No matching messages after seq {after}."
+            filters = {
+                k: v
+                for k, v in (("query", query), ("sender", sender), ("kind", kind))
+                if v is not None
+            }
             rendered, included, _ = format_messages_bounded(
                 messages,
                 max_bytes=self.bus.max_response_bytes,
                 offset_chars=offset_chars,
+                continuation_filters=filters or None,
             )
             self.bus.mark_delivered(peer_id, included)
             return rendered

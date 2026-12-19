@@ -1130,6 +1130,11 @@ class InterceptionServer(Interception):
 
             return await respond(sample_judge())
 
+        peer_token = (
+            session.on_peer_request(peer)
+            if session.on_peer_request is not None
+            else None
+        )
         try:
             refused = await session.refused()
             if refused is not None:
@@ -1200,12 +1205,6 @@ class InterceptionServer(Interception):
         if session.on_turn_input is not None:
             on_input, session.on_turn_input = session.on_turn_input, None
             on_input()
-
-        peer_token = (
-            session.on_peer_request(peer)
-            if session.on_peer_request is not None
-            else None
-        )
 
         async def sample() -> web.Response:
             session.error = None
