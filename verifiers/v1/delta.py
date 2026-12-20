@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Self
 
+import numpy as np
 from pydantic import BaseModel
 
 from verifiers.v1.trace import TRAINING_ARRAY_FIELDS, Trace
@@ -50,6 +51,64 @@ SCALAR_FIELDS = tuple(
 def dump(model: BaseModel, **kwargs: Any) -> dict:
     # Dump the runtime type, so subclassed task data and agent configs keep their own fields.
     return model.model_dump(mode="python", serialize_as_any=True, **kwargs)
+
+
+def _snapshot(value: Any, *, cursor: bool = False) -> Any:
+    if isinstance(value, np.ndarray):
+        copied = value.copy()
+        if copied.dtype.hasobject:
+            for index in np.ndindex(copied.shape):
+                copied[index] = _snapshot(copied[index], cursor=cursor)
+        return _ArraySnapshot(copied) if cursor else copied
+    if isinstance(value, dict):
+        return {key: _snapshot(item, cursor=cursor) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot(item, cursor=cursor) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot(item, cursor=cursor) for item in value)
+    if isinstance(value, bytearray):
+        return value.copy()
+    return value
+
+
+def _same(left: Any, right: Any) -> bool:
+    if isinstance(left, _ArraySnapshot):
+        left = left.value
+    if isinstance(right, _ArraySnapshot):
+        right = right.value
+    if left is right:
+        return True
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        if not isinstance(left, np.ndarray) or not isinstance(right, np.ndarray):
+            return False
+        if left.shape != right.shape or left.dtype != right.dtype:
+            return False
+        if left.dtype.hasobject:
+            return all(_same(a, b) for a, b in zip(left.flat, right.flat, strict=True))
+        if left.dtype.kind == "c":
+            return _same(left.real, right.real) and _same(left.imag, right.imag)
+        return bool(np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)) and type(left) is type(right):
+        return len(left) == len(right) and all(
+            _same(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+class _ArraySnapshot:
+    """Cursor-only array value with scalar equality inside ordinary metadata dicts."""
+
+    def __init__(self, value: np.ndarray) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _ArraySnapshot):
+            other = other.value
+        return _same(self.value, other)
 
 
 class TraceCursor:
@@ -242,8 +301,8 @@ class DeltaStreamer:
                 if not same:
                     changed[field] = value
             if changed:
-                cursor.scalars.update(changed)
-                delta["set"] = changed
+                cursor.scalars.update(_snapshot(changed, cursor=True))
+                delta["set"] = _snapshot(changed)
             pending = [dump(message) for message in trace.pending]
             if pending != cursor.pending:
                 cursor.pending = delta["pending"] = pending
