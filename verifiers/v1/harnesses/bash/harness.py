@@ -39,9 +39,10 @@ class BashHarnessConfig(HarnessConfig):
 
     search: bool = False
     """Offer a `search` tool (Google web results via serper.dev). Requires `SERPER_API_KEY` in the
-    eval environment; the key is staged to a transient file that the program reads and deletes at
-    startup, keeping it out of both argv and the environment inherited by `bash` subprocesses.
-    Results matching the runtime's network blocklist are excluded."""
+    eval environment; the key is handed to the program through an inherited in-memory file
+    descriptor that startup reads and closes before the chat loop runs, keeping it off disk, off
+    argv, and out of `/proc/<pid>/environ` and `bash` subprocesses. Results matching the runtime's
+    network blocklist are excluded."""
 
     compaction: CompactionConfig | None = CompactionConfig()
     """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
@@ -99,15 +100,15 @@ class BashHarness(Harness[BashHarnessConfig]):
             args.append("--edit")
         serper_key: str | None = None
         if self.config.search:
-            # Resolve the key and keep it OUT of both the program env and argv: launch_chat_program
-            # stages it to a mode-0600 file that the program reads and unlinks at startup, so the
-            # agent's `bash` subprocesses can't read it via $SERPER_API_KEY, /proc/*/environ, or
-            # /proc/*/cmdline. Prefer a key set in the harness env (harness config env /
-            # forward_env); fall back to the host env only when the key is *absent* (None), not
-            # present-but-empty — a rollout setting SERPER_API_KEY="" is deliberately masking the
-            # host secret, so honor that (the check below then fails loudly rather than leaking the
-            # host key). The pop is scoped to search=true, so an unrelated key forwarded for the
-            # agent's own bash-side use is left untouched.
+            # Resolve the key and keep it OUT of the program's final env, argv, and `/tmp`:
+            # launch_chat_program hands it off via a short-lived bootstrap that moves it into an
+            # inherited in-memory fd and `exec`s the chat program without the env var, then core.py
+            # reads and closes the fd before the chat loop runs. Prefer a key set in the harness
+            # env (harness config env / forward_env); fall back to the host env only when the key
+            # is *absent* (None), not present-but-empty — a rollout setting SERPER_API_KEY="" is
+            # deliberately masking the host secret, so honor that (the check below then fails loudly
+            # rather than leaking the host key). The pop is scoped to search=true, so an unrelated
+            # key forwarded for the agent's own bash-side use is left untouched.
             serper_key = env.pop("SERPER_API_KEY", None)
             if serper_key is None:
                 serper_key = os.environ.get("SERPER_API_KEY")

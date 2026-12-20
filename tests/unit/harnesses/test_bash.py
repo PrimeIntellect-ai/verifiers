@@ -220,19 +220,20 @@ def test_foreground_output_and_order_are_unchanged():
     assert elapsed < 0.4
 
 
-def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
-    """Startup reads and unlinks `--serper-key-file` before the chat loop runs, so `search`
-    receives the key while `bash` subprocesses see it in neither env nor `/proc/<ppid>/cmdline`."""
+def test_serper_key_fd_bootstrap_keeps_key_out_of_bash_proc_and_disk(tmp_path):
+    """The fd bootstrap moves `SERPER_API_KEY` into an inherited in-memory fd and execs the
+    chat program without the env var, and startup closes the fd before the chat loop runs.
+    `search` receives the key while `bash` subprocesses see it in neither env, `/proc/$PPID/cmdline`,
+    `/proc/$PPID/environ`, `/proc/$PPID/fd`, nor `tmp_path`."""
     import http.server
     import json
 
-    serper_key = "VF_SERPER_KEY_TEST_42"
-    key_file = tmp_path / "serper-key.txt"
-    key_file.write_text(serper_key)
-    key_file.chmod(0o600)
+    from verifiers.v1.harnesses.utils.launch import (
+        _SERPER_FD_BOOTSTRAP,
+        _SERPER_KEY_BOOTSTRAP_ENV,
+    )
 
-    # Launch the real bundled chat program as a subprocess so `/proc/$PPID/cmdline` is the
-    # program's real argv, and serve scripted model + Serper replies over local HTTP.
+    serper_key = "VF_SERPER_KEY_TEST_42"
     state: dict[str, object] = {"step": 0}
     program = tmp_path / "chat_program.py"
     program.write_text(
@@ -273,7 +274,6 @@ def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
             step = int(state["step"])  # type: ignore[arg-type]
             state["step"] = step + 1
             if step == 0:
-                state["exists_on_first_turn"] = key_file.exists()
                 chunk = {
                     "id": "c1",
                     "object": "chat.completion.chunk",
@@ -306,6 +306,10 @@ def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
                                                 {
                                                     "command": (
                                                         'tr "\\0" "\\n" < /proc/$PPID/cmdline; '
+                                                        "echo ---ENVIRON---; "
+                                                        'tr "\\0" "\\n" < /proc/$PPID/environ; '
+                                                        "echo ---FD---; "
+                                                        "ls -la /proc/$PPID/fd; "
                                                         "echo ---ENV---; env"
                                                     )
                                                 }
@@ -349,8 +353,15 @@ def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
     try:
         env = {k: v for k, v in os.environ.items() if k != "SERPER_API_KEY"}
         env["TEST_SERPER_URL"] = f"http://127.0.0.1:{port}/serper"
+        env["TMPDIR"] = str(tmp_path)
+        env[_SERPER_KEY_BOOTSTRAP_ENV] = serper_key
         result = subprocess.run(
             [
+                sys.executable,
+                "-S",
+                "-c",
+                _SERPER_FD_BOOTSTRAP,
+                _SERPER_KEY_BOOTSTRAP_ENV,
                 sys.executable,
                 str(program),
                 f"--base-url=http://127.0.0.1:{port}/v1",
@@ -358,9 +369,9 @@ def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
                 "--model=test-model",
                 "--bash",
                 "--search",
-                f"--serper-key-file={key_file}",
             ],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -371,12 +382,74 @@ def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
         server.server_close()
 
     assert result.returncode == 0, result.stderr
-    assert state["exists_on_first_turn"] is False
-    assert not key_file.exists()
     assert state["serper_header"] == serper_key
     assert state["serper_query"] == "verifiers"
     tool_outputs = state["tool_outputs"]
     assert isinstance(tool_outputs, list) and len(tool_outputs) == 2
     assert "Result 1: Example" in tool_outputs[0]
-    assert f"--serper-key-file={key_file}" in tool_outputs[1]
+    assert "--serper-key-fd=" in tool_outputs[1]
     assert serper_key not in tool_outputs[1]
+    assert _SERPER_KEY_BOOTSTRAP_ENV not in tool_outputs[1]
+    assert "memfd:serper-key" not in tool_outputs[1]
+    # No credential file was created in TMPDIR.
+    assert [p.name for p in tmp_path.iterdir()] == ["chat_program.py"]
+
+
+def test_serper_key_fd_bootstrap_pipe_fallback_and_activate_wrapper(tmp_path):
+    """The fd bootstrap works through `activate=True`'s `sh -c ... exec "$@"` wrapper and
+    falls back cleanly to an anonymous pipe when `os.memfd_create` is unavailable."""
+    from verifiers.v1.harnesses.utils.launch import (
+        _SERPER_FD_BOOTSTRAP,
+        _SERPER_KEY_BOOTSTRAP_ENV,
+        _wrap_with_serper_fd_bootstrap,
+    )
+
+    serper_key = "VF_SERPER_PIPE_FALLBACK_99"
+    reader = tmp_path / "reader.py"
+    reader.write_text(
+        "import os, sys\n"
+        "fd = int(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--serper-key-fd=')))\n"
+        "val = os.fdopen(fd, 'rb').read().decode()\n"
+        "env_blob = open('/proc/self/environ', 'rb').read().decode(errors='replace')\n"
+        "print(f'VAL={val}')\n"
+        "print(f'IN_ENV={sys.argv[1] in os.environ}')\n"
+        "print(f'IN_PROC_ENV={sys.argv[1] in env_blob}')\n"
+        "print(f'SECRET_IN_PROC_ENV={val in env_blob}')\n"
+    )
+    # Match `prepare_uv_script(..., activate=True)`'s `[sh, -c, ..., interpreter, script]` shape.
+    program = [
+        "sh",
+        "-c",
+        'shift; exec "$@"',
+        "uv-script",
+        "/fake/venv",
+        sys.executable,
+        str(reader),
+    ]
+    run_argv, run_env = _wrap_with_serper_fd_bootstrap(
+        program,
+        [_SERPER_KEY_BOOTSTRAP_ENV],
+        {k: v for k, v in os.environ.items() if k != "SERPER_API_KEY"},
+        serper_key,
+    )
+    assert run_argv[0] == sys.executable
+    # Force the anonymous pipe fallback by removing `memfd_create` inside the bootstrap.
+    run_argv[3] = "import os; del os.memfd_create\n" + _SERPER_FD_BOOTSTRAP
+
+    result = subprocess.run(
+        run_argv,
+        env=run_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = dict(
+        line.split("=", 1) for line in result.stdout.strip().splitlines() if "=" in line
+    )
+    assert lines["VAL"] == serper_key
+    assert lines["IN_ENV"] == "False"
+    assert lines["IN_PROC_ENV"] == "False"
+    assert lines["SECRET_IN_PROC_ENV"] == "False"

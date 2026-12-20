@@ -67,6 +67,69 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
     return args
 
 
+# Bootstrap that moves a one-shot credential from an env var into an inherited in-memory fd
+# (memfd on Linux, anonymous pipe otherwise) and replaces itself via `execvp`, so the chat
+# program starts with the key absent from disk, argv, and `/proc/<pid>/environ`.
+_SERPER_KEY_BOOTSTRAP_ENV = "_VERIFIERS_SERPER_KEY_INIT"
+_SERPER_FD_BOOTSTRAP = """\
+import os, sys, tempfile
+data = os.environ.pop(sys.argv[1]).encode()
+fd = -1
+if hasattr(os, "memfd_create"):
+    try:
+        fd = os.memfd_create("serper-key", 0)
+    except OSError:
+        fd = -1
+if fd >= 0:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    os.lseek(fd, 0, os.SEEK_SET)
+elif len(data) <= 4096:
+    fd, w = os.pipe()
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(w, view):]
+    finally:
+        os.close(w)
+else:
+    tmp = tempfile.TemporaryFile()
+    try:
+        tmp.write(data)
+        tmp.seek(0)
+        fd = os.dup(tmp.fileno())
+    finally:
+        tmp.close()
+os.set_inheritable(fd, True)
+os.execvp(sys.argv[2], [*sys.argv[2:], f"--serper-key-fd={fd}"])
+"""
+
+
+def _wrap_with_serper_fd_bootstrap(
+    program: Sequence[str],
+    args: Sequence[str],
+    process_env: dict[str, str],
+    serper_key: str,
+) -> tuple[list[str], dict[str, str]]:
+    """Wrap `program` + `args` so `serper_key` arrives via an inherited fd, never disk or env."""
+    # `prepare_uv_script` returns `[interpreter, script]` (activate=False) or
+    # `[..., interpreter, script]` (activate=True), so `program[-2]` is always
+    # the resolved Python interpreter.
+    interpreter = program[-2]
+    run_argv = [
+        interpreter,
+        "-S",
+        "-c",
+        _SERPER_FD_BOOTSTRAP,
+        _SERPER_KEY_BOOTSTRAP_ENV,
+        *program,
+        *args,
+    ]
+    run_env = {**process_env, _SERPER_KEY_BOOTSTRAP_ENV: serper_key}
+    return run_argv, run_env
+
+
 async def stage_text(
     runtime: Runtime,
     trace: Trace,
@@ -74,35 +137,18 @@ async def stage_text(
     text: str,
     *,
     env: dict[str, str] | None = None,
-    mode: str | None = None,
 ) -> str:
     """Write `text` to a new file in `runtime` and return its path.
 
-    Prompt text and credentials reach programs by file, never on argv: an agent's
-    `pkill -f <word>` kills every process whose command line contains the word,
-    `/proc/<pid>/cmdline` exposes argv to subprocesses, and Linux caps one argument at
-    128 KiB. Each call gets its own path, so concurrent launches on one trace do not
-    collide. The program that reads the file deletes it."""
+    Prompt text reaches programs by file, never on argv: an agent's `pkill -f <word>`
+    kills every process whose command line contains the word, and Linux caps one
+    argument at 128 KiB. Each call gets its own path, so concurrent launches on one
+    trace do not collide. The program that reads the file deletes it."""
     stem, dot, suffix = name.partition(".")
     path = runtime.temp_path(
         f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
     )
     await runtime.write(path, text.encode())
-    if mode is not None:
-        result = await runtime.run(["chmod", mode, path], {})
-        if result.exit_code != 0:
-            try:
-                await remove_dir(runtime, path, "staged file")
-            except Exception as error:
-                logger.warning(
-                    "Failed to clean up staged file - %s: %s",
-                    type(error).__name__,
-                    clip(str(error)),
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-            raise RuntimeError(
-                f"failed to chmod staged file {path!r}: {result.stderr.strip()[-500:]}"
-            )
     return path
 
 
@@ -131,13 +177,13 @@ async def launch_chat_program(
         *extra_args,
     ]
     process_env = env if env is not None else {**config.resolved_env}
-    staged_files = []
+    prompt_files = []
     try:
         if system_prompt:
             path = await stage_text(
                 runtime, trace, "system-prompt.txt", system_prompt, env=process_env
             )
-            staged_files.append(path)
+            prompt_files.append(path)
             args.append(f"--system-prompt-file={path}")
         if mcp_urls:
             mcp_headers = config.resolve_mcp_headers(mcp_urls)
@@ -168,34 +214,27 @@ async def launch_chat_program(
                 json.dumps(initial),
                 env=process_env,
             )
-            staged_files.append(path)
+            prompt_files.append(path)
             args.append(f"--initial-messages-file={path}")
-        if serper_key:
-            path = await stage_text(
-                runtime,
-                trace,
-                "serper-key.txt",
-                serper_key,
-                env=process_env,
-                mode="600",
-            )
-            staged_files.append(path)
-            args.append(f"--serper-key-file={path}")
         program = await runtime.prepare_uv_script(
             source, config.resolved_env, activate=activate
         )
-        return await runtime.run(
-            [*program, *args], process_env, program=current_program.get()
-        )
+        run_argv = [*program, *args]
+        run_env = process_env
+        if serper_key:
+            run_argv, run_env = _wrap_with_serper_fd_bootstrap(
+                program, args, process_env, serper_key
+            )
+        return await runtime.run(run_argv, run_env, program=current_program.get())
     finally:
-        for path in staged_files:
+        for path in prompt_files:
             try:
-                await remove_dir(runtime, path, "staged file")
+                await remove_dir(runtime, path, "prompt file")
             except Exception as error:
                 # Teardown is the backstop if the runtime is gone or the agent
                 # changed permissions. Preserve the result or original failure.
                 logger.warning(
-                    "Failed to clean up staged file - %s: %s",
+                    "Failed to clean up prompt file - %s: %s",
                     type(error).__name__,
                     clip(str(error)),
                     exc_info=logger.isEnabledFor(logging.DEBUG),

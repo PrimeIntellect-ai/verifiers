@@ -162,10 +162,11 @@ def run_search(
 ) -> str:
     """Serper Google web search -> formatted organic results.
 
-    The key arrives from a staged file that startup reads and unlinks (never from argv or
-    `$SERPER_API_KEY`), so the agent's `bash` subprocesses cannot read it from `/proc` or the
-    environment. The whole call is wrapped so a bad query or malformed payload becomes a tool
-    error rather than raising out of the chat loop and killing the rollout."""
+    The key arrives from an inherited file descriptor that startup reads and closes (never from
+    disk, argv, or `$SERPER_API_KEY`), so the agent's `bash` subprocesses cannot read it from
+    `/tmp`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, or their environment. The whole call is
+    wrapped so a bad query or malformed payload becomes a tool error rather than raising out of
+    the chat loop and killing the rollout."""
     if not api_key:
         return "Error: no Serper API key (SERPER_API_KEY was not set in the eval environment)"
     # num_results comes straight from model tool JSON, so it may be a non-int (e.g. "ten"); coerce
@@ -896,6 +897,14 @@ def read_staged(path: str) -> bytes:
     return data
 
 
+def read_secret_fd(fd: int | None) -> str:
+    """Read and close an inherited credential file descriptor; empty when unset."""
+    if fd is None:
+        return ""
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read().decode()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", required=True)
@@ -912,13 +921,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
-    parser.add_argument("--serper-key-file", default="")
+    parser.add_argument("--serper-key-fd", type=int, default=None)
     return parser.parse_args()
 
 
 async def main() -> None:
     args = parse_args()
-    serper_key = read_staged(args.serper_key_file).decode()
+    serper_key = read_secret_fd(args.serper_key_fd)
     system_prompt = read_staged(args.system_prompt_file).decode()
     initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
     # Minimal task images may lack a system CA bundle.
