@@ -37,12 +37,13 @@ async def _http_server(
         yield server.sockets[0].getsockname()[1], seen
 
 
-async def _send_raw(proxy_port: int, request: str) -> bytes:
+async def _send_raw(proxy_port: int, request: str, *, head_only: bool = False) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
     try:
         writer.write(request.encode("ascii"))
         await writer.drain()
-        return await asyncio.wait_for(reader.read(4096), 2)
+        read = reader.readuntil(b"\r\n\r\n") if head_only else reader.read()
+        return await asyncio.wait_for(read, 2)
     finally:
         writer.close()
 
@@ -86,7 +87,9 @@ async def test_open_proxy_blocks_host_loopback_and_unspecified_targets(
                     f"GET http://{host}:{upstream_port}/ HTTP/1.1\r\n"
                     f"Host: {host}:{upstream_port}\r\n\r\n"
                 )
-            response = await _send_raw(proxy.port, request)
+            response = await _send_raw(
+                proxy.port, request, head_only=method == "CONNECT"
+            )
         finally:
             await proxy.stop()
 
@@ -143,7 +146,9 @@ async def test_open_proxy_blocks_dns_resolving_to_loopback_or_unspecified(
                     f"GET http://rebind.example:{upstream_port}/ HTTP/1.1\r\n"
                     f"Host: rebind.example:{upstream_port}\r\n\r\n"
                 )
-            response = await _send_raw(proxy.port, request)
+            response = await _send_raw(
+                proxy.port, request, head_only=method == "CONNECT"
+            )
         finally:
             await proxy.stop()
 
@@ -258,7 +263,9 @@ async def test_open_proxy_blocks_multi_record_dns_containing_loopback(
                     f"GET http://mixed.example:{upstream_port}/ HTTP/1.1\r\n"
                     f"Host: mixed.example:{upstream_port}\r\n\r\n"
                 )
-            response = await _send_raw(proxy.port, request)
+            response = await _send_raw(
+                proxy.port, request, head_only=method == "CONNECT"
+            )
         finally:
             await proxy.stop()
 
