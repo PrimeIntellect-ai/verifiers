@@ -354,7 +354,22 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
             )
 
-        if agent_settings := self.config.resolved_settings():
+        agent_settings = dict(self.config.resolved_settings())
+        if mcp_urls:
+            mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+            agent_settings["mcpServers"] = {
+                name: {
+                    "type": "http",
+                    "url": url,
+                    **(
+                        {"headers": mcp_headers[name]}
+                        if mcp_headers.get(name)
+                        else {}
+                    ),
+                }
+                for name, url in mcp_urls.items()
+            }
+        if agent_settings:
             await runtime.write(
                 f"{agent_dir}/settings.json",
                 json.dumps(agent_settings).encode(),
