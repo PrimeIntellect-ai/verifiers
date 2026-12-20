@@ -50,16 +50,9 @@ _PROTOCOL_RELATIVE_RE = re.compile(r"[\x00-\x20]*/[\t\r\n]*/")
 
 def _is_raw_base64(value: str) -> bool:
     try:
-        raw = value.encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    compact = (
-        b"".join(raw.split()) if any(ch in value for ch in " \t\r\n\x0b\x0c") else raw
-    )
-    try:
-        base64.b64decode(compact, validate=True)
+        base64.b64decode(value.encode("ascii"), validate=True)
         return True
-    except ValueError:
+    except (ValueError, UnicodeEncodeError):
         return False
 
 

@@ -1057,6 +1057,8 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
         ("http://blocked.example/doc.pdf", True, "http://blocked.example/doc.pdf"),
         ("file:///etc/passwd", True, None),
         ("//blocked.example/doc.pdf", True, None),
+        (" //5oAGkA", True, None),
+        ("/\n/5oAGkA", True, None),
         ("//[::1", True, None),
         ("https://[::1", True, None),
         (123, True, None),
