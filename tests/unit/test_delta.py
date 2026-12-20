@@ -284,3 +284,80 @@ async def test_a_flush_diffs_only_the_traces_that_notified():
         sent.clear()
         second.record_reward("match", 1.0)
     assert sent == [second.id], "the exit flushes what no notify announced"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "values", [[0.0, 1.0], [float("nan"), 1.0], ["first", "second"]]
+)
+async def test_inplace_info_array_changes_are_streamed_once(values):
+    trace = make_trace(info={"nested": [{"array": np.array(values)}]})
+    streamer, sent = recorder([trace])
+    await streamer.flush(everything=True)
+    await streamer.flush(everything=True)
+    assert len(sent) == 1
+    array = trace.info["nested"][0]["array"]
+    array[1] = "changed" if array.dtype.kind in "US" else 9.0
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    actual = assemble(sent).traces[trace.id]["info"]["nested"][0]["array"]
+    np.testing.assert_equal(actual, array)
+    assert sent[0]["set"]["info"]["nested"][0]["array"][1] == values[1]
+
+
+@pytest.mark.asyncio
+async def test_outgoing_info_arrays_are_detached_from_the_live_trace():
+    trace = make_trace(info={"array": np.array([1, 2])})
+    sent = []
+
+    async def send(delta):
+        sent.append(delta)
+
+    streamer = DeltaStreamer(lambda: [trace], send)
+    await streamer.flush(everything=True)
+    trace.info["array"][0] = 7
+    assert sent[0]["set"]["info"]["array"].tolist() == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_failed_array_send_retries_the_current_snapshot():
+    trace = make_trace(info={"array": np.array([1, 2])})
+    sent = []
+    fail = False
+
+    async def send(delta):
+        if fail:
+            raise RuntimeError("delivery failed")
+        sent.append(copy.deepcopy(delta))
+
+    streamer = DeltaStreamer(lambda: [trace], send)
+    await streamer.flush(everything=True)
+    trace.info["array"][0] = 7
+    fail = True
+    await streamer.flush(everything=True)
+    assert len(sent) == 1
+    trace.info["array"][0] = 9
+    fail = False
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    assert assemble(sent).traces[trace.id]["info"]["array"].tolist() == [9, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts", [[1], np.array([1, 2])])
+async def test_nested_object_array_metadata_has_independent_snapshots(counts):
+    array = np.empty(1, dtype=object)
+    array[0] = {"counts": counts}
+    trace = make_trace(info={"array": array})
+    streamer, sent = recorder([trace])
+    await streamer.flush(everything=True)
+    array[0]["counts"][0] = 7
+    await streamer.flush(everything=True)
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    assert sent[0]["set"]["info"]["array"][0]["counts"][0] == 1
+    assert assemble(sent).traces[trace.id]["info"]["array"][0]["counts"][0] == 7
