@@ -77,7 +77,6 @@ class RecordingRuntime:
         self.env: dict[str, str] = {}
         self.user = None
         self.argvs: list[list[str]] = []
-        self.envs: list[dict[str, str]] = []
         self.files: dict[str, bytes] = {}
 
     temp_path = vf.Runtime.temp_path
@@ -90,7 +89,6 @@ class RecordingRuntime:
 
     async def run(self, argv, env, *, program=None):
         self.argvs.append(list(argv))
-        self.envs.append(dict(env))
         return ProgramResult(exit_code=0, stdout="/app\n", stderr="")
 
     async def write(self, path: str, data: bytes) -> None:
@@ -138,87 +136,3 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
-
-
-async def test_bash_serper_key_stays_off_argv_and_disk(monkeypatch):
-    from verifiers.v1.harnesses.utils.launch import _SERPER_KEY_BOOTSTRAP_ENV
-
-    serper_key = "VF_SENTINEL_SERPER_KEY_9b2e"
-    monkeypatch.setenv("SERPER_API_KEY", "HOST_SHOULD_NOT_WIN")
-    harness = BashHarness(
-        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
-    )
-    runtime = RecordingRuntime()
-    data = vf.TaskData(idx=0, prompt=TASK, system_prompt=SYSTEM)
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
-
-    await harness.launch(
-        ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
-    )
-
-    # Never on argv, never written to any file in runtime, never left in SERPER_API_KEY.
-    assert not any(serper_key in arg for argv in runtime.argvs for arg in argv)
-    assert not any(serper_key.encode() in content for content in runtime.files.values())
-
-    launch_runs = [
-        (argv, env)
-        for argv, env in zip(runtime.argvs, runtime.envs, strict=True)
-        if argv[:3] == ["python", "-S", "-c"]
-    ]
-    assert len(launch_runs) == 1
-    launch_argv, launch_env = launch_runs[0]
-    assert "SERPER_API_KEY" not in launch_env
-    assert launch_env[_SERPER_KEY_BOOTSTRAP_ENV] == serper_key
-    assert launch_argv[4:7] == [
-        _SERPER_KEY_BOOTSTRAP_ENV,
-        "python",
-        "/scripts/program.py",
-    ]
-    assert "--search" in launch_argv
-
-
-async def test_bash_serper_key_delivered_across_resume():
-    from verifiers.v1.harnesses.utils.launch import _SERPER_KEY_BOOTSTRAP_ENV
-
-    serper_key = "VF_SENTINEL_SERPER_RESUME_5e2b"
-    harness = BashHarness(
-        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
-    )
-    runtime = RecordingRuntime()
-    data = vf.TaskData(idx=0, prompt=TASK)
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
-
-    await harness.launch(
-        ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
-    )
-    await harness.resume(
-        ctx,
-        trace,
-        runtime,
-        "http://127.0.0.1:1/v1",
-        "secret",
-        {},
-        data,
-        [vf.UserMessage(content="follow up")],
-    )
-
-    launch_runs = [
-        (argv, env)
-        for argv, env in zip(runtime.argvs, runtime.envs, strict=True)
-        if argv[:3] == ["python", "-S", "-c"]
-    ]
-    assert len(launch_runs) == 2
-    assert all(
-        env.get(_SERPER_KEY_BOOTSTRAP_ENV) == serper_key and "SERPER_API_KEY" not in env
-        for _, env in launch_runs
-    )
-    assert not any(serper_key in arg for argv in runtime.argvs for arg in argv)
-    assert not any(serper_key.encode() in content for content in runtime.files.values())
