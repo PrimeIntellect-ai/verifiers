@@ -63,3 +63,14 @@ def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice("Draft: \\boxed{A}\nAnswer: B", choices=("A", "B")) == "A"
     )
+
+
+def test_compare_stdout_results_rejects_numeric_overflow() -> None:
+    assert not vf.compare_stdout_results("1e1000000", "0")
+    assert not vf.compare_stdout_results("-1e1000000", "0")
+    assert not vf.compare_stdout_results("1e1000000", "2e1000000")
+
+
+def test_compare_stdout_results_preserves_large_equal_numbers() -> None:
+    assert vf.compare_stdout_results("1e1000000", "1e1000000")
+    assert vf.compare_stdout_results("1e1000000", "10e999999")
