@@ -78,6 +78,7 @@ Tests in tests/test_parser.py fail on empty input; patch ready in src/parser.py.
 
 **How messages are delivered**:
 - **Push notices**: When the inner harness supports live steering (`HarnessSession.steer`), incoming DMs and broadcasts push directly into active peers without waiting for a poll.
+- **Mid-turn inbox drain**: Built-in chat harnesses without `steer` (`bash`, `null`) automatically drain unread messages from the peer-scoped team MCP endpoint after each tool-calling turn and append them to the tool result, so active peers receive teammate updates on their very next turn without polling.
 - **Piggybacked unreads**: Calling `send_message` also returns any unread messages waiting for the caller.
 - **Blocking wait & wake-on-DM**: Active peers can call `wait_messages`; idle teammates wake automatically on their own branch as soon as a DM or broadcast arrives.
 - **Bounded payloads**: Push notices, piggybacked unreads, `wait_messages`, and wake turns cap each message preview at `notification_preview_chars` (default `1000`) and cap every response at `max_response_bytes` (default `12000`), printing an exact `read_messages(after=..., offset_chars=...)` continuation hint when truncated and requeuing any overflow messages without loss.

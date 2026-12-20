@@ -35,10 +35,8 @@ def _format_message_with_status(
     *,
     max_chars: int | None = None,
     offset_chars: int = 0,
-    filters: Mapping[str, str] | None = None,
 ) -> tuple[str, int | None]:
     """Format one team message, returning `(rendered, next_offset_if_truncated)`."""
-    del filters  # Single-message continuation uses exact seq (`after=seq-1, limit=1`).
     scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
     total = len(msg.text)
     start = max(0, min(int(offset_chars), total))
@@ -68,18 +66,12 @@ def format_message(
     *,
     max_chars: int | None = None,
     offset_chars: int = 0,
-    filters: Mapping[str, str] | None = None,
 ) -> str:
     """Format one team message as an XML-tagged block, optionally sliced/preview-bounded."""
     rendered, _ = _format_message_with_status(
-        msg, max_chars=max_chars, offset_chars=offset_chars, filters=filters
+        msg, max_chars=max_chars, offset_chars=offset_chars
     )
     return rendered
-
-
-def format_messages(messages: Sequence[TeamMessage]) -> str:
-    """Render one or more team messages in sequence order."""
-    return "\n\n".join(format_message(m) for m in messages)
 
 
 def _fit_single_message(

@@ -7,7 +7,9 @@ multi-branch `Trace`:
 - Each peer connects to the interception server at `{endpoint}/team/{peer_id}/v1` and gets
   a peer-scoped `team` MCP tool server (`send_message`, `wait_messages`, `read_messages`).
 - Incoming messages push directly into active peers via `steer("notice:...")` when the inner
-  harness supports steering, and also piggyback on `send_message` / unblock `wait_messages`.
+  harness supports steering, drain automatically after each tool turn via `?drain_inbox=1`
+  for built-in chat harnesses (`bash`, `null`), and piggyback on `send_message` / unblock
+  `wait_messages`.
 - Teammates that finish a subtask automatically deliver their reply to `peer_0` and park
   idle at zero inference cost; if messaged again before `peer_0` finishes, they wake on
   their own trace branch with full conversation history intact.
@@ -144,26 +146,6 @@ def _rewrite_proxy_origin(proxied_url: str, harness_base: str) -> str:
 
 def _append_role_prompt(inner: Harness, data: TaskData, role_block: str) -> TaskData:
     """Append the short peer role block at the end of the prompt to maximize KV-cache sharing."""
-    if isinstance(data.prompt, str):
-        if inner.APPENDS_SYSTEM_PROMPT:
-            system = (
-                f"{data.system_prompt}\n\n{role_block}"
-                if data.system_prompt
-                else role_block
-            )
-            return data.model_copy(update={"system_prompt": system})
-        return data.model_copy(update={"prompt": f"{data.prompt}\n\n{role_block}"})
-    if isinstance(data.prompt, list):
-        if inner.APPENDS_SYSTEM_PROMPT:
-            system = (
-                f"{data.system_prompt}\n\n{role_block}"
-                if data.system_prompt
-                else role_block
-            )
-            return data.model_copy(update={"system_prompt": system})
-        return data.model_copy(
-            update={"prompt": [*data.prompt, UserMessage(content=role_block)]}
-        )
     if inner.APPENDS_SYSTEM_PROMPT:
         system = (
             f"{data.system_prompt}\n\n{role_block}"
@@ -171,6 +153,12 @@ def _append_role_prompt(inner: Harness, data: TaskData, role_block: str) -> Task
             else role_block
         )
         return data.model_copy(update={"system_prompt": system})
+    if isinstance(data.prompt, str):
+        return data.model_copy(update={"prompt": f"{data.prompt}\n\n{role_block}"})
+    if isinstance(data.prompt, list):
+        return data.model_copy(
+            update={"prompt": [*data.prompt, UserMessage(content=role_block)]}
+        )
     return data
 
 
