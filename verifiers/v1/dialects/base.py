@@ -11,13 +11,14 @@ A dialect is therefore mostly wire -> vf (`parse_request`/`parse_response`/`stre
 exception is `apply_overrides` (impose the eval's model + sampling in this format's shape).
 """
 
+import base64
 import json
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from glob import has_magic
 from ipaddress import ip_address
 from typing import Any, ClassVar, Generic, TypeVar
-from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, BaseModel, ValidationError
 from pydantic_core import from_json
@@ -43,6 +44,23 @@ CAPABILITY_NOTICE = (
     "blocked by the network policy or cannot enforce it."
 )
 OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+_URL_SCHEME_RE = re.compile(r"[\x00-\x20]*[A-Za-z][A-Za-z0-9+.\t\r\n-]*:")
+_PROTOCOL_RELATIVE_RE = re.compile(r"[\x00-\x20]*/[\t\r\n]*/")
+
+
+def _is_raw_base64(value: str) -> bool:
+    try:
+        raw = value.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    compact = (
+        b"".join(raw.split()) if any(ch in value for ch in " \t\r\n\x0b\x0c") else raw
+    )
+    try:
+        base64.b64decode(compact, validate=True)
+        return True
+    except ValueError:
+        return False
 
 
 class RequestFilter:
@@ -73,11 +91,13 @@ class RequestFilter:
         """Whether an inline file_data value is invalid or carries a blocked URL."""
         if not isinstance(value, str):
             return True
-        try:
-            parsed = urlsplit(value)
-        except ValueError:
-            return True
-        return bool(parsed.scheme or parsed.netloc) and self.blocked_url(value)
+        if value.lower().startswith("data:"):
+            return False
+        if ":" in value and _URL_SCHEME_RE.match(value):
+            return self.blocked_url(value)
+        if _PROTOCOL_RELATIVE_RE.match(value):
+            return not _is_raw_base64(value)
+        return False
 
     def blocked(self, value, path: str) -> str | None:
         """Find the first forbidden part, treating nested content as one unit."""

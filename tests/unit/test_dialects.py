@@ -3,6 +3,7 @@ harness's own values, and parses the same shape back for the trace."""
 
 import json
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import httpx
 import openai
@@ -1049,11 +1050,14 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
     [
         ("data:application/pdf;base64,JVBERi0=", False, None),
         ("JVBERi0xLjQ=", False, None),
+        ("//5oAGkA", False, None),
+        ("///8", False, None),
         ("https://allowed.example/doc.pdf", False, None),
         ("https://blocked.example/doc.pdf", True, "https://blocked.example/doc.pdf"),
         ("http://blocked.example/doc.pdf", True, "http://blocked.example/doc.pdf"),
         ("file:///etc/passwd", True, None),
         ("//blocked.example/doc.pdf", True, None),
+        ("//[::1", True, None),
         ("https://[::1", True, None),
         (123, True, None),
         (None, True, None),
@@ -1128,10 +1132,12 @@ def test_responses_input_file_blocks_file_data_even_with_allowed_file_url():
     [
         ("data:application/pdf;base64,JVBERi0=", False),
         ("JVBERi0xLjQ=", False),
+        ("//5oAGkA", False),
         ("https://allowed.example/doc.pdf", False),
         ("https://blocked.example/doc.pdf", True),
         ("file:///etc/passwd", True),
         ("//blocked.example/doc.pdf", True),
+        ("//[::1", True),
         ("https://[::1", True),
         (123, True),
     ],
@@ -1178,3 +1184,28 @@ def test_gemini_generate_content_blocks_mixed_case_file_data_uris(part):
         body, NetworkPolicyConfig(allow=["allowed.example"])
     )
     assert paths == ["contents[0].parts[1].fileData.fileUri"]
+
+
+def test_file_data_mediation_does_not_cache_inline_payloads_in_urlsplit():
+    dialect = ResponsesDialect()
+    policy = NetworkPolicyConfig(allow=[])
+    urlsplit.cache_clear()
+    payloads = [
+        "data:application/pdf;base64," + "A" * 4096,
+        "B" * 4096,
+        "//5oAGkA" + "C" * 4096,
+    ]
+    for payload in payloads:
+        body = {
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_data": payload}],
+                }
+            ],
+        }
+        _, paths = dialect.mediate_external_capabilities(body, policy)
+        assert paths == []
+    assert urlsplit.cache_info().currsize == 0
