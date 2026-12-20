@@ -82,8 +82,10 @@ _SAMPLING_CONFIG_KEYS = frozenset(
     {"temperature", "top_p", "max_output_tokens", "thinking_level"}
 )
 _CONTENT_TYPES = frozenset({"text", "image", "audio", "video", "document"})
-_MODEL_STEP_TYPES = frozenset(
+_STEP_TYPES = frozenset(
     {
+        "user_input",
+        "function_result",
         "model_output",
         "thought",
         "function_call",
@@ -103,10 +105,6 @@ _MODEL_STEP_TYPES = frozenset(
         "processing_result",
     }
 )
-_SAFE_STEP_TYPES = frozenset(
-    {"user_input", "model_output", "thought", "function_call", "function_result"}
-)
-_CLIENT_TOOL_TYPES = frozenset({"function"})
 
 
 def _error_code(status_code: int) -> str:
@@ -251,11 +249,7 @@ def _append_interactions_notice(steps: list, *, blocked_urls: list[str]) -> list
 
 class GeminiInteractionsRequestFilter(RequestFilter):
     def tool(self, value, path: str) -> dict | None:
-        if (
-            isinstance(value, dict)
-            and isinstance(kind := value.get("type"), str)
-            and kind in _CLIENT_TOOL_TYPES
-        ):
+        if isinstance(value, dict) and value.get("type") == "function":
             return value
         self.capabilities.append(f"{path}.type")
         return None
@@ -345,17 +339,12 @@ def fold_assistant(steps: list[dict] | None) -> AssistantMessage:
 
 
 def _is_step_list(items: list) -> bool:
-    return any(
-        isinstance(item, dict)
-        and (
-            (
-                isinstance(kind := item.get("type"), str)
-                and kind in (_SAFE_STEP_TYPES | _MODEL_STEP_TYPES)
-            )
-            or "role" in item
-        )
-        for item in items
-    )
+    for item in items:
+        if isinstance(item, dict):
+            kind = item.get("type")
+            if "role" in item or isinstance(kind, str) and kind in _STEP_TYPES:
+                return True
+    return False
 
 
 def _step_from_turn_or_step(item: dict) -> list[dict]:
@@ -364,7 +353,7 @@ def _step_from_turn_or_step(item: dict) -> list[dict]:
         return [item]
     role = item.get("role")
     content = item.get("content")
-    if role == "model" or role == "assistant":
+    if role in ("model", "assistant"):
         if isinstance(content, list) and _is_step_list(content):
             return content
         parts = (
@@ -376,11 +365,12 @@ def _step_from_turn_or_step(item: dict) -> list[dict]:
 
 def _is_model_step(step: dict) -> bool:
     kind = step.get("type")
-    if not isinstance(kind, str):
-        return False
-    if kind in ("user_input", "function_result"):
-        return False
-    return kind in _MODEL_STEP_TYPES or kind not in _CONTENT_TYPES
+    # Unknown step types are retained as provider state on the assistant.
+    return (
+        isinstance(kind, str)
+        and kind not in ("user_input", "function_result")
+        and kind not in _CONTENT_TYPES
+    )
 
 
 def parse_messages(body: dict) -> Messages:
@@ -681,7 +671,8 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         request_filter = GeminiInteractionsRequestFilter(policy)
         capabilities = request_filter.capabilities
 
-        for field_name in (
+        request_filter.remove_fields(
+            mediated,
             "previous_interaction_id",
             "agent",
             "agent_config",
@@ -689,9 +680,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             "environment",
             "environment_id",
             "webhook_config",
-        ):
-            if mediated.pop(field_name, None) is not None:
-                capabilities.append(field_name)
+        )
 
         raw_input = mediated.get("input")
         if isinstance(raw_input, list):
@@ -707,16 +696,14 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
                         step.get("content"), list
                     ):
                         request_filter.content(step, "content", f"{step_path}.content")
-                        safe_steps.append(step)
                     elif kind == "function_result" and isinstance(
                         step.get("result"), list
                     ):
                         request_filter.content(step, "result", f"{step_path}.result")
-                        safe_steps.append(step)
                     elif blocked := request_filter.blocked(step, step_path):
                         capabilities.append(blocked)
-                    else:
-                        safe_steps.append(step)
+                        continue
+                    safe_steps.append(step)
                 mediated["input"] = safe_steps
             else:
                 request_filter.content(mediated, "input", "input")
@@ -726,9 +713,7 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             capabilities.append(blocked)
             mediated["input"] = []
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         gen_config = mediated.get("generation_config")
         if isinstance(gen_config, dict) and "tool_choice" in gen_config:

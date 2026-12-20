@@ -22,10 +22,7 @@ from pydantic import AnyHttpUrl, BaseModel, ValidationError
 from pydantic_core import from_json
 
 from verifiers.v1.configs.harness import DialectName
-from verifiers.v1.configs.runtime import (
-    NetworkPolicyConfig,
-    intersect_network_hosts,
-)
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.types import Request, Response
 from verifiers.v1.utils.logging import get_logger
@@ -54,10 +51,15 @@ class RequestFilter:
         self.blocked_urls: list[str] = []
         self.capabilities: list[str] = []
 
+    @staticmethod
+    def is_data_url(value: str) -> bool:
+        # Inline images and files can be megabytes long.
+        return value[:5].lower() == "data:"
+
     def blocked_url(self, value: object) -> bool:
         if not isinstance(value, str):
             return True
-        if value.lower().startswith("data:"):
+        if self.is_data_url(value):
             return False
         try:
             url = AnyHttpUrl(value)
@@ -87,34 +89,55 @@ class RequestFilter:
     def blocked_part(self, value: dict, path: str) -> str | None:
         raise NotImplementedError
 
-    def mediate(self, value, path: str):
-        """Remove forbidden parts while retaining supported wrapper blocks."""
+    def mediate(self, value, path: str, *, copy: bool = True):
+        """Filter parts. Callers keeping unchanged fields can skip the list copy."""
         if not isinstance(value, list):
             if blocked := self.blocked(value, path):
                 self.capabilities.append(blocked)
                 return ""
             return value
-        mediated = []
+        before = len(self.capabilities)
+        mediated = [] if copy else None
+        wrappers = self.wrappers
         for index, block in enumerate(value):
             item_path = f"{path}[{index}]"
-            wrapper = isinstance(block, dict) and block.get("type") in self.wrappers
+            wrapper = (
+                wrappers and isinstance(block, dict) and block.get("type") in wrappers
+            )
             scan = {**block, "content": []} if wrapper else block
-            if blocked := self.blocked(scan, item_path):
+            blocked = self.blocked(scan, item_path)
+            if blocked:
                 self.capabilities.append(blocked)
-                continue
-            if wrapper:
+            elif wrapper:
                 self.content(block, "content", f"{item_path}.content")
-            mediated.append(block)
-        return mediated
+            if mediated is None and len(self.capabilities) != before:
+                mediated = value[:index]
+            if mediated is not None and not blocked:
+                mediated.append(block)
+        return value if mediated is None else mediated
 
     def content(self, parent: dict, key: str, path: str) -> bool:
         """Rewrite a content field only when filtering removes something."""
         before = len(self.capabilities)
-        content = self.mediate(parent.get(key), path)
+        content = self.mediate(parent.get(key), path, copy=False)
         changed = len(self.capabilities) != before
         if changed:
             parent[key] = content or ""
         return changed
+
+    def remove_fields(self, body: RawRequest, *fields: str) -> None:
+        """Drop provider features and report every non-null setting in order."""
+        for field in fields:
+            if body.pop(field, None) is not None:
+                self.capabilities.append(field)
+
+    def filter_tools(self, body: RawRequest) -> list[dict]:
+        """Filter the top-level tools without adding an absent field."""
+        if "tools" not in body:
+            return []
+        tools = self.tools(body["tools"])
+        body["tools"] = tools
+        return tools
 
     def tools(self, value, path: str = "tools") -> list[dict]:
         if value is not None and not isinstance(value, list):
@@ -175,12 +198,17 @@ def provider_domains(
         return domains
     if policy.block:
         return list(dict.fromkeys([*domains, *requested_domains]))
-    intersection = []
+    # Both sides are validated literal domains with subdomain scope. Keep the
+    # narrower one at a label boundary, in the order of the first matching pair.
+    intersection: dict[str, None] = {}
     for allowed in domains:
-        for requested_domain in requested_domains:
-            if host := intersect_network_hosts(f"*.{allowed}", f"*.{requested_domain}"):
-                intersection.append(host.removeprefix("*."))
-    return list(dict.fromkeys(intersection))
+        suffix = f".{allowed}"
+        for domain in requested_domains:
+            if domain == allowed or domain.endswith(suffix):
+                intersection[domain] = None
+            elif allowed.endswith(f".{domain}"):
+                intersection[allowed] = None
+    return list(intersection)
 
 
 def append_user_notice(
