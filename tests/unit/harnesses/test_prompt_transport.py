@@ -77,6 +77,7 @@ class RecordingRuntime:
         self.env: dict[str, str] = {}
         self.user = None
         self.argvs: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
         self.files: dict[str, bytes] = {}
 
     temp_path = vf.Runtime.temp_path
@@ -89,6 +90,7 @@ class RecordingRuntime:
 
     async def run(self, argv, env, *, program=None):
         self.argvs.append(list(argv))
+        self.envs.append(dict(env))
         return ProgramResult(exit_code=0, stdout="/app\n", stderr="")
 
     async def write(self, path: str, data: bytes) -> None:
@@ -136,3 +138,151 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
+
+
+async def test_bash_serper_key_stays_off_argv_and_env(monkeypatch):
+    serper_key = "VF_SENTINEL_SERPER_KEY_9b2e"
+    monkeypatch.setenv("SERPER_API_KEY", "HOST_SHOULD_NOT_WIN")
+    harness = BashHarness(
+        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
+    )
+    runtime = RecordingRuntime()
+    data = vf.TaskData(idx=0, prompt=TASK, system_prompt=SYSTEM)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+
+    await harness.launch(
+        ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+    )
+
+    # Never on argv or in the launched process environment.
+    assert not any(serper_key in arg for argv in runtime.argvs for arg in argv)
+    assert not any(
+        "SERPER_API_KEY" in env or serper_key in env.values() for env in runtime.envs
+    )
+
+    program_argv = next(
+        argv for argv in runtime.argvs if argv[:2] == ["python", "/scripts/program.py"]
+    )
+    key_flags = [arg for arg in program_argv if arg.startswith("--serper-key-file=")]
+    assert len(key_flags) == 1
+    key_path = key_flags[0].split("=", 1)[1]
+    assert runtime.files[key_path] == serper_key.encode()
+    assert ["chmod", "600", key_path] in runtime.argvs
+    assert ["rm", "-rf", key_path] in runtime.argvs
+
+
+async def test_bash_serper_key_cleaned_up_on_prepare_failure():
+    serper_key = "VF_SENTINEL_SERPER_FAIL_3c1a"
+    harness = BashHarness(
+        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
+    )
+
+    class FailingPrepareRuntime(RecordingRuntime):
+        async def prepare_uv_script(self, script, env=None, *, activate=True):
+            raise RuntimeError("uv prepare failed")
+
+    runtime = FailingPrepareRuntime()
+    data = vf.TaskData(idx=0, prompt=TASK)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+
+    with pytest.raises(RuntimeError, match="uv prepare failed"):
+        await harness.launch(
+            ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+        )
+
+    key_paths = [
+        path
+        for path, content in runtime.files.items()
+        if content == serper_key.encode()
+    ]
+    assert len(key_paths) == 1
+    assert ["chmod", "600", key_paths[0]] in runtime.argvs
+    assert ["rm", "-rf", key_paths[0]] in runtime.argvs
+
+
+async def test_bash_serper_key_cleaned_up_on_chmod_failure():
+    serper_key = "VF_SENTINEL_SERPER_CHMOD_8d4f"
+    harness = BashHarness(
+        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
+    )
+
+    class FailingChmodRuntime(RecordingRuntime):
+        async def run(self, argv, env, *, program=None):
+            self.argvs.append(list(argv))
+            self.envs.append(dict(env))
+            if argv[:1] == ["chmod"]:
+                return ProgramResult(
+                    exit_code=1, stdout="", stderr="operation not permitted"
+                )
+            return ProgramResult(exit_code=0, stdout="", stderr="")
+
+    runtime = FailingChmodRuntime()
+    data = vf.TaskData(idx=0, prompt=TASK)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+
+    with pytest.raises(RuntimeError, match="failed to chmod staged file"):
+        await harness.launch(
+            ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+        )
+
+    key_paths = [
+        path
+        for path, content in runtime.files.items()
+        if content == serper_key.encode()
+    ]
+    assert len(key_paths) == 1
+    assert ["rm", "-rf", key_paths[0]] in runtime.argvs
+
+
+async def test_bash_serper_key_restaged_across_resume():
+    serper_key = "VF_SENTINEL_SERPER_RESUME_5e2b"
+    harness = BashHarness(
+        BashHarnessConfig(search=True, env={"SERPER_API_KEY": serper_key})
+    )
+    runtime = RecordingRuntime()
+    data = vf.TaskData(idx=0, prompt=TASK)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+
+    await harness.launch(
+        ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+    )
+    await harness.resume(
+        ctx,
+        trace,
+        runtime,
+        "http://127.0.0.1:1/v1",
+        "secret",
+        {},
+        data,
+        [vf.UserMessage(content="follow up")],
+    )
+
+    program_argvs = [
+        argv for argv in runtime.argvs if argv[:2] == ["python", "/scripts/program.py"]
+    ]
+    assert len(program_argvs) == 2
+    staged_paths = [
+        next(
+            arg.split("=", 1)[1] for arg in argv if arg.startswith("--serper-key-file=")
+        )
+        for argv in program_argvs
+    ]
+    assert staged_paths[0] != staged_paths[1]
+    assert all(runtime.files[path] == serper_key.encode() for path in staged_paths)
+    assert not any(serper_key in arg for argv in runtime.argvs for arg in argv)

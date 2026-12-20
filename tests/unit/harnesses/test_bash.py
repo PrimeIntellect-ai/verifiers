@@ -218,3 +218,165 @@ def test_foreground_output_and_order_are_unchanged():
     elapsed, out = timed("echo a; echo b >&2; echo c")
     assert out == "a\nc\nb\n"
     assert elapsed < 0.4
+
+
+def test_serper_key_file_is_read_unlinked_and_absent_from_bash_proc(tmp_path):
+    """Startup reads and unlinks `--serper-key-file` before the chat loop runs, so `search`
+    receives the key while `bash` subprocesses see it in neither env nor `/proc/<ppid>/cmdline`."""
+    import http.server
+    import json
+
+    serper_key = "VF_SERPER_KEY_TEST_42"
+    key_file = tmp_path / "serper-key.txt"
+    key_file.write_text(serper_key)
+    key_file.chmod(0o600)
+
+    # Launch the real bundled chat program as a subprocess so `/proc/$PPID/cmdline` is the
+    # program's real argv, and serve scripted model + Serper replies over local HTTP.
+    state: dict[str, object] = {"step": 0}
+    program = tmp_path / "chat_program.py"
+    program.write_text(
+        CHAT_PROGRAM_SOURCE.replace(
+            'SERPER_URL = "https://google.serper.dev/search"',
+            'SERPER_URL = os.environ["TEST_SERPER_URL"]',
+        )
+    )
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            if self.path == "/serper":
+                state["serper_header"] = self.headers.get("X-API-KEY")
+                state["serper_query"] = body.get("q")
+                payload = json.dumps(
+                    {
+                        "organic": [
+                            {
+                                "title": "Example",
+                                "link": "https://example.com",
+                                "snippet": "snippet",
+                            }
+                        ]
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            step = int(state["step"])  # type: ignore[arg-type]
+            state["step"] = step + 1
+            if step == 0:
+                state["exists_on_first_turn"] = key_file.exists()
+                chunk = {
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_search",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search",
+                                            "arguments": json.dumps(
+                                                {"query": "verifiers"}
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_bash",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "bash",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "command": (
+                                                        'tr "\\0" "\\n" < /proc/$PPID/cmdline; '
+                                                        "echo ---ENV---; env"
+                                                    )
+                                                }
+                                            ),
+                                        },
+                                    },
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            else:
+                state["tool_outputs"] = [
+                    m["content"] for m in body["messages"] if m.get("role") == "tool"
+                ]
+                chunk = {
+                    "id": "c2",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "done"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            payload = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = {k: v for k, v in os.environ.items() if k != "SERPER_API_KEY"}
+        env["TEST_SERPER_URL"] = f"http://127.0.0.1:{port}/serper"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(program),
+                f"--base-url=http://127.0.0.1:{port}/v1",
+                "--api-key=rollout-secret",
+                "--model=test-model",
+                "--bash",
+                "--search",
+                f"--serper-key-file={key_file}",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.returncode == 0, result.stderr
+    assert state["exists_on_first_turn"] is False
+    assert not key_file.exists()
+    assert state["serper_header"] == serper_key
+    assert state["serper_query"] == "verifiers"
+    tool_outputs = state["tool_outputs"]
+    assert isinstance(tool_outputs, list) and len(tool_outputs) == 2
+    assert "Result 1: Example" in tool_outputs[0]
+    assert f"--serper-key-file={key_file}" in tool_outputs[1]
+    assert serper_key not in tool_outputs[1]

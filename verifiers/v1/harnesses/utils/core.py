@@ -162,10 +162,10 @@ def run_search(
 ) -> str:
     """Serper Google web search -> formatted organic results.
 
-    The key arrives as an argument (handed in by the harness over argv, like the interception
-    secret) instead of from `$SERPER_API_KEY`, so the agent's `bash` subprocesses never inherit it.
-    The whole call is wrapped so a bad query or malformed payload becomes a tool error rather than
-    raising out of the chat loop and killing the rollout."""
+    The key arrives from a staged file that startup reads and unlinks (never from argv or
+    `$SERPER_API_KEY`), so the agent's `bash` subprocesses cannot read it from `/proc` or the
+    environment. The whole call is wrapped so a bad query or malformed payload becomes a tool
+    error rather than raising out of the chat loop and killing the rollout."""
     if not api_key:
         return "Error: no Serper API key (SERPER_API_KEY was not set in the eval environment)"
     # num_results comes straight from model tool JSON, so it may be a non-int (e.g. "ten"); coerce
@@ -807,6 +807,7 @@ async def run_chat_loop(
     dispatch: dict,
     servers: dict,
     tool_client: httpx.AsyncClient | None,
+    serper_key: str = "",
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
     while True:
@@ -871,7 +872,7 @@ async def run_chat_loop(
                     content = await asyncio.to_thread(
                         run_search,
                         tool_args.get("query", ""),
-                        args.serper_key,
+                        serper_key,
                         tool_args.get("num_results", 5),
                         args.search_block,
                     )
@@ -911,12 +912,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
-    parser.add_argument("--serper-key", default="")
+    parser.add_argument("--serper-key-file", default="")
     return parser.parse_args()
 
 
 async def main() -> None:
     args = parse_args()
+    serper_key = read_staged(args.serper_key_file).decode()
     system_prompt = read_staged(args.system_prompt_file).decode()
     initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
     # Minimal task images may lack a system CA bundle.
@@ -968,7 +970,7 @@ async def main() -> None:
         compactor.note_good(messages)
         try:
             await run_chat_loop(
-                args, compactor, messages, dispatch, servers, tool_client
+                args, compactor, messages, dispatch, servers, tool_client, serper_key
             )
         except CompactionFormatViolation as error:
             traceback.print_exc()
