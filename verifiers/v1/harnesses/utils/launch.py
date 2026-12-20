@@ -72,7 +72,7 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
 # program starts with the key absent from disk, argv, and `/proc/<pid>/environ`.
 _SERPER_KEY_BOOTSTRAP_ENV = "_VERIFIERS_SERPER_KEY_INIT"
 _SERPER_FD_BOOTSTRAP = """\
-import os, sys, tempfile
+import os, sys
 data = os.environ.pop(sys.argv[1]).encode()
 fd = -1
 if hasattr(os, "memfd_create"):
@@ -94,6 +94,7 @@ elif len(data) <= 4096:
     finally:
         os.close(w)
 else:
+    import tempfile
     tmp = tempfile.TemporaryFile()
     try:
         tmp.write(data)
@@ -115,10 +116,13 @@ def _wrap_with_serper_fd_bootstrap(
     """Wrap `program` + `args` so `serper_key` arrives via an inherited fd, never disk or env."""
     # `prepare_uv_script` returns `[interpreter, script]` (activate=False) or
     # `[..., interpreter, script]` (activate=True), so `program[-2]` is always
-    # the resolved Python interpreter.
+    # the resolved Python interpreter. `-I` keeps CWD, `PYTHONPATH`, and user
+    # site off `sys.path` while `-S` skips `site`/`sitecustomize`, preventing
+    # workspace files from hijacking bootstrap imports before the env var is popped.
     interpreter = program[-2]
     run_argv = [
         interpreter,
+        "-I",
         "-S",
         "-c",
         _SERPER_FD_BOOTSTRAP,
