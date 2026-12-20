@@ -103,10 +103,34 @@ def concrete_type(
     cls: type, bound: type[T], *, origin: type | None = None
 ) -> type[T] | None:
     """Find a concrete bounded type through `cls`'s MRO, most-derived first."""
+    if origin is not None:
+
+        def resolve(base, bindings: dict) -> type[T] | None:
+            parent = get_origin(base) or base
+            if not isinstance(parent, type) or not issubclass(parent, origin):
+                return None
+            args = tuple(bindings.get(arg, arg) for arg in get_args(base))
+            if parent is origin:
+                return next(
+                    (
+                        arg
+                        for arg in args
+                        if isinstance(arg, type) and issubclass(arg, bound)
+                    ),
+                    None,
+                )
+            bindings = {
+                **bindings,
+                **dict(zip(getattr(parent, "__parameters__", ()), args)),
+            }
+            for ancestor in parent.__dict__.get("__orig_bases__", parent.__bases__):
+                if concrete := resolve(ancestor, bindings):
+                    return concrete
+            return None
+
+        return resolve(cls, {})
     for klass in cls.__mro__:
         for base in getattr(klass, "__orig_bases__", ()):
-            if origin is not None and get_origin(base) is not origin:
-                continue
             for arg in get_args(base):
                 if isinstance(arg, type) and issubclass(arg, bound):
                     return arg

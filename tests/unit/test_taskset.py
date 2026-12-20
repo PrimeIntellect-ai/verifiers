@@ -226,3 +226,59 @@ def test_select_bounds_an_infinite_taskset() -> None:
     # The shuffle comes before the limit, so the limit cannot bound it.
     with pytest.raises(ValueError, match="infinite"):
         infinite().select(vf.SelectConfig(shuffle=True, limit=5))
+
+
+def test_task_type_resolves_generic_intermediate_specializations() -> None:
+    from typing import Generic, TypeVar
+
+    TaskT = TypeVar("TaskT", bound=vf.Task)
+    OtherT = TypeVar("OtherT", bound=vf.Task)
+
+    class Template(vf.Taskset[TaskT], Generic[TaskT]):
+        def load(self):
+            return []
+
+    class Specialized(Template[CountTask]):
+        pass
+
+    class Rebound(Template[OtherT], Generic[OtherT]):
+        pass
+
+    class Chained(Rebound[CountTask]):
+        pass
+
+    class Inherited(Specialized):
+        pass
+
+    assert Specialized.task_type() is CountTask
+    assert Chained.task_type() is CountTask
+    assert Inherited.task_type() is CountTask
+    assert Template.task_type() is vf.Task
+    assert Rebound.task_type() is vf.Task
+
+
+def test_task_type_ignores_unrelated_generic_arguments() -> None:
+    from typing import Generic, TypeVar
+
+    MetadataT = TypeVar("MetadataT")
+
+    class OtherTask(vf.Task):
+        pass
+
+    class Metadata(Generic[MetadataT]):
+        pass
+
+    class Mixed(Metadata[OtherTask], vf.Taskset[CountTask]):
+        def load(self):
+            return []
+
+    class Fixed(vf.Taskset[CountTask], Generic[MetadataT]):
+        def load(self):
+            return []
+
+    class Specialized(Fixed[OtherTask]):
+        pass
+
+    assert Mixed.task_type() is CountTask
+    assert Specialized.task_type() is CountTask
+    assert FiniteTaskset.task_type() is CountTask
