@@ -282,3 +282,14 @@ def test_task_type_ignores_unrelated_generic_arguments() -> None:
     assert Mixed.task_type() is CountTask
     assert Specialized.task_type() is CountTask
     assert FiniteTaskset.task_type() is CountTask
+
+
+def test_direct_task_declaration_overrides_an_inherited_declaration() -> None:
+    class OtherTask(vf.Task):
+        pass
+
+    class Overridden(FiniteTaskset, vf.Taskset[OtherTask]):
+        def load(self):
+            return [OtherTask(vf.TaskData(idx=0))]
+
+    assert Overridden.task_type() is OtherTask

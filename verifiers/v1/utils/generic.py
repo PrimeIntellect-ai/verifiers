@@ -123,7 +123,11 @@ def concrete_type(
                 **bindings,
                 **dict(zip(getattr(parent, "__parameters__", ()), args)),
             }
-            for ancestor in parent.__dict__.get("__orig_bases__", parent.__bases__):
+            ancestors = parent.__dict__.get("__orig_bases__", parent.__bases__)
+            # A direct declaration overrides the declarations inherited from other bases.
+            for ancestor in sorted(
+                ancestors, key=lambda base: get_origin(base) is not origin
+            ):
                 if concrete := resolve(ancestor, bindings):
                     return concrete
             return None
