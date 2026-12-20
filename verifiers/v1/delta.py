@@ -85,7 +85,9 @@ def _same(left: Any, right: Any) -> bool:
             return False
         if left.dtype.hasobject:
             return all(_same(a, b) for a, b in zip(left.flat, right.flat, strict=True))
-        return bool(np.array_equal(left, right, equal_nan=left.dtype.kind in "fc"))
+        if left.dtype.kind == "c":
+            return _same(left.real, right.real) and _same(left.imag, right.imag)
+        return bool(np.array_equal(left, right, equal_nan=left.dtype.kind == "f"))
     if isinstance(left, dict) and isinstance(right, dict):
         return left.keys() == right.keys() and all(
             _same(left[key], right[key]) for key in left

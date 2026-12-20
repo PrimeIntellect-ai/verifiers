@@ -361,3 +361,28 @@ async def test_nested_object_array_metadata_has_independent_snapshots(counts):
     assert len(sent) == 2
     assert sent[0]["set"]["info"]["array"][0]["counts"][0] == 1
     assert assemble(sent).traces[trace.id]["info"]["array"][0]["counts"][0] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (complex(float("nan"), 1), complex(float("nan"), 2)),
+        (complex(1, float("nan")), complex(2, float("nan"))),
+        (complex(float("nan"), 1), complex(1, float("nan"))),
+    ],
+)
+async def test_complex_array_nan_does_not_hide_component_changes(before, after):
+    trace = make_trace(info={"array": np.array([before])})
+    streamer, sent = recorder([trace])
+    await streamer.flush(everything=True)
+    await streamer.flush(everything=True)
+    assert len(sent) == 1
+    trace.info["array"][0] = after
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    await streamer.flush(everything=True)
+    assert len(sent) == 2
+    actual = assemble(sent).traces[trace.id]["info"]["array"]
+    np.testing.assert_equal(actual.real, np.array([after]).real)
+    np.testing.assert_equal(actual.imag, np.array([after]).imag)
