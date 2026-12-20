@@ -110,15 +110,6 @@ class ModeledClockConfig(BaseConfig):
     Useful when sandbox code talks to clock-skew-sensitive external services (TLS,
     AWS SigV4, OAuth/JWTs). Leaves `VirtualClock` itself unclamped and exact.
     """
-    freeze_background_jobs: bool = False
-    """If True, freeze sandbox execution while an LLM request exceeds its modeled
-    latency budget, and resume on completion. On Prime microVMs, prefers hypervisor
-    VM `hold()`/`release()` (stopping processes and guest clocks cleanly) and falls
-    back to in-guest cgroup v2 / SIGSTOP freezing when hold is unavailable (404/409)."""
-    catch_up_background_jobs: bool = True
-    """When `freeze_background_jobs=True` and background jobs are running, let them
-    run up to the turn's exact modeled latency `T_mod` before returning the LLM reply
-    (exiting early if all background jobs finish)."""
 
     def clamp_sync_epoch(self, epoch_seconds: float, *, real_now: float) -> float:
         """Clamp `epoch_seconds` within `±max_clock_skew_seconds` of `real_now` when set."""

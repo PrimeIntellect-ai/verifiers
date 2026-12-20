@@ -9,16 +9,14 @@ in-rollout time budgets observe the exact same clock.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from verifiers.v1.configs.clock import ModelClockConfig, ModeledClockConfig
+from verifiers.v1.configs.clock import ModeledClockConfig
 from verifiers.v1.types import AssistantMessage, ToolMessage
-from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -152,43 +150,6 @@ class VirtualClock:
         self._job_ready_at: dict[str, float] = {}
         # Track last prefix tokens for direct `record_model_turn` usage
         self._direct_prev_total_tokens: int = 0
-
-    def estimate_prefill_seconds(
-        self,
-        trace: Trace,
-        parent_node: int | None,
-        model_name: str | None,
-        *,
-        prompt_tokens_est: int,
-        safety_factor: float = 0.8,
-    ) -> float:
-        """Conservative lower-bound prefill budget before a model call finishes.
-
-        Used to arm background-job freezing before actual `usage` is known:
-        slightly under-estimating avoids overshoot, and `BackgroundJobGuard.finish`
-        tops up any exact remainder (`T_mod - t_ran`) once the reply arrives.
-        """
-        model_cfg = self.config.resolve_model(model_name)
-        prev_total_tokens = 0
-        if parent_node is not None:
-            resolved = (
-                parent_node
-                if parent_node in self._node_state
-                else self._structural_parent(trace, parent_node)
-            )
-            if resolved is not None and resolved in self._node_state:
-                prev_total_tokens = self._node_state[resolved][1]
-        est_tokens = max(0, int(prompt_tokens_est))
-        cached = min(est_tokens, prev_total_tokens)
-        uncached = max(0, est_tokens - cached)
-        prefill = model_cfg.latency(
-            uncached_input_tokens=uncached,
-            cached_input_tokens=cached,
-            output_tokens=0,
-        )
-        # Keep fixed overhead intact and scale only the estimated prefill term.
-        extra = max(0.0, prefill - model_cfg.overhead_seconds)
-        return model_cfg.overhead_seconds + extra * max(0.0, min(1.0, safety_factor))
 
     @property
     def max_seconds(self) -> float | None:
@@ -492,173 +453,3 @@ class VirtualClock:
                     logger.warning("VirtualClock listener failed", exc_info=True)
             return
         loop.create_task(self.notify_listeners())
-
-
-class BackgroundJobGuard:
-    """Per-LLM-call guard that freezes background sandbox jobs past modeled latency
-    and optionally lets them catch up to exact `T_mod` on fast inference."""
-
-    def __init__(
-        self,
-        controller: BackgroundJobController,
-        initial_budget_seconds: float,
-        *,
-        model_cfg: ModelClockConfig | None = None,
-    ) -> None:
-        self._controller = controller
-        self._model_cfg = model_cfg
-        self._started_at = controller.monotonic()
-        self.deadline = self._started_at + max(0.0, initial_budget_seconds)
-        self.did_freeze = False
-        self._frozen_at: float | None = None
-        self._closed = False
-        self._timer_task: asyncio.Task[None] | None = asyncio.create_task(
-            self._watch_budget()
-        )
-
-    def extend_tokens(self, delta_tokens: int = 1) -> None:
-        """Advance the freeze deadline as streamed output tokens arrive."""
-        if (
-            self._closed
-            or self.did_freeze
-            or delta_tokens <= 0
-            or self._model_cfg is None
-            or self._model_cfg.output_tokens_per_second is None
-        ):
-            return
-        self.deadline += delta_tokens / self._model_cfg.output_tokens_per_second
-
-    @property
-    def unfrozen_seconds(self) -> float:
-        """Real wall seconds background jobs were unfrozen during this LLM call."""
-        end = (
-            self._frozen_at
-            if self._frozen_at is not None
-            else self._controller.monotonic()
-        )
-        return max(0.0, end - self._started_at)
-
-    async def _watch_budget(self) -> None:
-        try:
-            while not self._closed:
-                remaining = self.deadline - self._controller.monotonic()
-                if remaining > 0.0:
-                    await self._controller.sleep(remaining)
-                    continue
-                count = await self._controller.request_freeze()
-                if count > 0:
-                    self.did_freeze = True
-                    self._frozen_at = self._controller.monotonic()
-                return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("Background job freeze watcher failed", exc_info=True)
-
-    async def _stop_timer(self) -> None:
-        task, self._timer_task = self._timer_task, None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-
-    async def finish(self, exact_model_latency_seconds: float) -> None:
-        """Unfreeze and (when configured) top up background jobs to exact `T_mod`."""
-        if self._closed:
-            return
-        self._closed = True
-        await self._stop_timer()
-        ran = self.unfrozen_seconds
-        if self._controller.is_frozen:
-            await run_shielded(self._controller.request_unfreeze())
-        if not self._controller.catch_up:
-            return
-        remaining = max(0.0, exact_model_latency_seconds - ran)
-        if remaining <= 0.02:
-            return
-        if await self._controller.count_jobs() <= 0:
-            return
-        target_end = self._controller.monotonic() + remaining
-        while True:
-            rem = target_end - self._controller.monotonic()
-            if rem <= 0.02:
-                break
-            await self._controller.sleep(min(rem, self._controller.poll_interval))
-            if target_end - self._controller.monotonic() <= 0.02:
-                break
-            if await self._controller.count_jobs() <= 0:
-                break
-
-    async def abort(self) -> None:
-        """Cancel timer and guarantee unfreeze on error, timeout, or cancellation."""
-        if self._closed:
-            return
-        self._closed = True
-        await self._stop_timer()
-        if self._controller.is_frozen or self.did_freeze:
-            await run_shielded(self._controller.request_unfreeze(force=True))
-
-
-class BackgroundJobController:
-    """Rollout-scoped coordinator for freezing/unfreezing runtime background jobs."""
-
-    def __init__(
-        self,
-        *,
-        freeze_fn: Callable[[], Awaitable[int]],
-        unfreeze_fn: Callable[[], Awaitable[bool]],
-        count_fn: Callable[[], Awaitable[int]],
-        catch_up: bool = True,
-        poll_interval: float = 0.25,
-        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-        monotonic_fn: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._freeze_fn = freeze_fn
-        self._unfreeze_fn = unfreeze_fn
-        self._count_fn = count_fn
-        self.catch_up = catch_up
-        self.poll_interval = max(0.01, poll_interval)
-        self.sleep = sleep_fn
-        self.monotonic = monotonic_fn
-        self._lock = asyncio.Lock()
-        self.is_frozen = False
-        self.ever_frozen = False
-
-    def start_turn(
-        self,
-        initial_budget_seconds: float,
-        *,
-        model_cfg: ModelClockConfig | None = None,
-    ) -> BackgroundJobGuard:
-        """Begin watching one in-flight LLM request against its modeled budget."""
-        return BackgroundJobGuard(self, initial_budget_seconds, model_cfg=model_cfg)
-
-    async def request_freeze(self) -> int:
-        """Freeze background processes if not already frozen; returns frozen process count."""
-        async with self._lock:
-            count = await self._freeze_fn()
-            if count > 0:
-                self.is_frozen = True
-                self.ever_frozen = True
-            return count
-
-    async def request_unfreeze(self, *, force: bool = False) -> bool:
-        """Unfreeze background processes immediately (safe under parallel subagents)."""
-        async with self._lock:
-            if not self.is_frozen and not force:
-                return True
-            ok = await self._unfreeze_fn()
-            self.is_frozen = False
-            return ok
-
-    async def count_jobs(self) -> int:
-        """Return live count of non-protected background workload processes."""
-        try:
-            return max(0, int(await self._count_fn()))
-        except Exception:  # noqa: BLE001 - best-effort check
-            return 0
-
-    async def ensure_unfrozen(self) -> None:
-        """Rollout teardown safety net: never leave a sandbox frozen for grading."""
-        if self.is_frozen or self.ever_frozen:
-            await run_shielded(self.request_unfreeze(force=True))

@@ -11,7 +11,7 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -397,30 +397,6 @@ class RuntimeBackend(ABC):
         Returns True if the backend applied the timestamp, False if unsupported.
         """
         return False
-
-    async def freeze_processes(
-        self, *, exclude_pids: Sequence[int] | None = None
-    ) -> int:
-        """Freeze background workload processes inside the runtime.
-
-        Returns the number of frozen background processes (`0` if none are running
-        or the backend does not support process freezing).
-        """
-        return 0
-
-    async def unfreeze_processes(self) -> bool:
-        """Resume processes previously frozen by `freeze_processes`."""
-        return False
-
-    async def count_background_processes(
-        self, *, exclude_pids: Sequence[int] | None = None
-    ) -> int:
-        """Return count of live non-protected background workload processes."""
-        return 0
-
-    async def snapshot_process_ids(self) -> list[int]:
-        """Return baseline user-space PIDs currently running in the runtime."""
-        return []
 
     @abstractmethod
     async def exec(

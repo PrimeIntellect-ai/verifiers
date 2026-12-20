@@ -12,11 +12,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 from verifiers.v1.clients import ModelRoute
-from verifiers.v1.clock import (
-    MODELED_TIME_INFO_KEY,
-    BackgroundJobController,
-    VirtualClock,
-)
+from verifiers.v1.clock import MODELED_TIME_INFO_KEY, VirtualClock
 from verifiers.v1.configs.agent import AgentConfig, RolloutCheckpointConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import resolve_scoring
@@ -630,19 +626,6 @@ class Rollout:
                     # A restored box still runs the harness.
                     if not restored:
                         await self.harness.setup(self._agent_runtime)
-                    if (
-                        self._session.clock is not None
-                        and self._session.clock.config.freeze_background_jobs
-                    ):
-                        await runtime.snapshot_process_ids()
-                        bg_controller = BackgroundJobController(
-                            freeze_fn=runtime.freeze_processes,
-                            unfreeze_fn=runtime.unfreeze_processes,
-                            count_fn=runtime.count_background_processes,
-                            catch_up=self._session.clock.config.catch_up_background_jobs,
-                        )
-                        self._session.bg_jobs = bg_controller
-                        self._stack.push_async_callback(bg_controller.ensure_unfrozen)
                 self.unsaveable = unsaveable(self.trace.agent.config, self.harness) or (
                     # Only `Agent.run` continues a rollout from a checkpoint.
                     "it is an interaction, which no checkpoint can continue"

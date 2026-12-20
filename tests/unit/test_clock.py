@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
 
 import httpx
 import pytest
@@ -14,7 +13,6 @@ from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.clock import (
     MODELED_TIME_INFO_KEY,
     TOOL_EVENTS_INFO_KEY,
-    BackgroundJobController,
     VirtualClock,
 )
 from verifiers.v1.configs.agent import AgentConfig
@@ -426,7 +424,7 @@ async def test_interception_server_clock_endpoint_and_stop_enforcement() -> None
 
 
 @pytest.mark.asyncio
-async def test_prime_backend_sync_clock_monotonic_and_waits_for_unheld() -> None:
+async def test_prime_backend_sync_clock_monotonic_and_waits_for_awake() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -443,8 +441,6 @@ async def test_prime_backend_sync_clock_monotonic_and_waits_for_unheld() -> None
     backend._latest_clock_epoch = None
     backend._awake = asyncio.Event()
     backend._awake.set()
-    backend._unheld = asyncio.Event()
-    backend._unheld.set()
 
     # Applies root clock_settime and ignores stale lower epochs monotonically.
     assert await backend.sync_clock(1_800_000_020.5) is True
@@ -455,13 +451,13 @@ async def test_prime_backend_sync_clock_monotonic_and_waits_for_unheld() -> None
     assert "time.clock_settime(time.CLOCK_REALTIME, 1800000020.500000)" in args[1]
     assert kwargs["user"] == "root"
 
-    # Blocks while a VM hold is active, then proceeds once released.
-    backend._unheld.clear()
+    # Blocks while a VM memory-snapshot pause is active, then proceeds once resumed.
+    backend._awake.clear()
     sync_task = asyncio.create_task(backend.sync_clock(1_800_000_030.0))
     await asyncio.sleep(0.02)
     assert not sync_task.done()
     assert client.execute_command.await_count == 1
-    backend._unheld.set()
+    backend._awake.set()
     assert await sync_task is True
     assert client.execute_command.await_count == 2
 
@@ -551,359 +547,3 @@ def test_clamp_sync_epoch_respects_max_clock_skew() -> None:
     assert clamped.clamp_sync_epoch(2_000.0, real_now=1_000.0) == pytest.approx(1_240.0)
     assert clamped.clamp_sync_epoch(500.0, real_now=1_000.0) == pytest.approx(760.0)
     assert clamped.clamp_sync_epoch(1_100.0, real_now=1_000.0) == pytest.approx(1_100.0)
-
-
-@pytest.mark.asyncio
-async def test_background_job_controller_freezes_slow_llm_and_catches_up() -> None:
-    events: list[str] = []
-    job_count = 2
-
-    async def freeze_fn() -> int:
-        events.append("freeze")
-        return job_count
-
-    async def unfreeze_fn() -> bool:
-        events.append("unfreeze")
-        return True
-
-    async def count_fn() -> int:
-        return job_count
-
-    controller = BackgroundJobController(
-        freeze_fn=freeze_fn,
-        unfreeze_fn=unfreeze_fn,
-        count_fn=count_fn,
-        catch_up=True,
-        poll_interval=0.02,
-    )
-    # Slow LLM: budget=0.03s, real LLM waits 0.12s -> freezes at ~0.03s.
-    # Exact T_mod = 0.09s -> after unfreeze, tops up ~0.06s.
-    guard = controller.start_turn(0.03)
-    await asyncio.sleep(0.10)
-    assert guard.did_freeze is True
-    assert controller.is_frozen is True
-    assert events == ["freeze"]
-
-    t_before_finish = asyncio.get_running_loop().time()
-    await guard.finish(0.09)
-    finish_elapsed = asyncio.get_running_loop().time() - t_before_finish
-
-    assert controller.is_frozen is False
-    assert events == ["freeze", "unfreeze"]
-    assert finish_elapsed >= 0.03  # caught up remaining T_mod - t_ran
-
-
-@pytest.mark.asyncio
-async def test_background_job_controller_fast_llm_exits_early_when_job_finishes() -> (
-    None
-):
-    calls = {"freeze": 0, "unfreeze": 0, "count": 0}
-    job_alive = True
-
-    async def freeze_fn() -> int:
-        calls["freeze"] += 1
-        return 1 if job_alive else 0
-
-    async def unfreeze_fn() -> bool:
-        calls["unfreeze"] += 1
-        return True
-
-    async def count_fn() -> int:
-        calls["count"] += 1
-        return 1 if job_alive else 0
-
-    controller = BackgroundJobController(
-        freeze_fn=freeze_fn,
-        unfreeze_fn=unfreeze_fn,
-        count_fn=count_fn,
-        catch_up=True,
-        poll_interval=0.02,
-    )
-    guard = controller.start_turn(5.0)  # Fast LLM finishes well before budget
-
-    async def stop_job_soon() -> None:
-        nonlocal job_alive
-        await asyncio.sleep(0.04)
-        job_alive = False
-
-    stopper = asyncio.create_task(stop_job_soon())
-    t0 = asyncio.get_running_loop().time()
-    await guard.finish(2.0)  # Would wait 2s if job stayed alive, but exits early!
-    elapsed = asyncio.get_running_loop().time() - t0
-    await stopper
-
-    assert calls["freeze"] == 0
-    assert calls["unfreeze"] == 0
-    assert elapsed < 0.5
-
-
-@pytest.mark.asyncio
-async def test_background_job_controller_noop_when_no_jobs() -> None:
-    calls = {"freeze": 0, "unfreeze": 0}
-
-    async def freeze_fn() -> int:
-        calls["freeze"] += 1
-        return 0  # No background jobs running
-
-    async def unfreeze_fn() -> bool:
-        calls["unfreeze"] += 1
-        return True
-
-    async def count_fn() -> int:
-        return 0
-
-    controller = BackgroundJobController(
-        freeze_fn=freeze_fn,
-        unfreeze_fn=unfreeze_fn,
-        count_fn=count_fn,
-        catch_up=True,
-    )
-    guard = controller.start_turn(0.02)
-    await asyncio.sleep(0.06)
-    assert guard.did_freeze is False
-    assert controller.is_frozen is False
-
-    t0 = asyncio.get_running_loop().time()
-    await guard.finish(2.0)
-    assert asyncio.get_running_loop().time() - t0 < 0.2
-    assert calls["freeze"] == 1
-    assert calls["unfreeze"] == 0
-
-
-@pytest.mark.asyncio
-async def test_background_job_controller_streaming_extends_deadline() -> None:
-    frozen = False
-
-    async def freeze_fn() -> int:
-        nonlocal frozen
-        frozen = True
-        return 1
-
-    async def unfreeze_fn() -> bool:
-        return True
-
-    async def count_fn() -> int:
-        return 0
-
-    controller = BackgroundJobController(
-        freeze_fn=freeze_fn,
-        unfreeze_fn=unfreeze_fn,
-        count_fn=count_fn,
-        catch_up=False,
-    )
-    model_cfg = ModelClockConfig(output_tokens_per_second=20.0)  # 0.05s / token
-    guard = controller.start_turn(0.04, model_cfg=model_cfg)
-    for _ in range(4):
-        await asyncio.sleep(0.02)
-        guard.extend_tokens(1)
-    await guard.finish(0.24)
-    assert frozen is False
-    assert guard.did_freeze is False
-
-
-@pytest.mark.asyncio
-async def test_background_job_controller_abort_and_parallel_subagent_unfreeze() -> None:
-    events: list[str] = []
-
-    async def freeze_fn() -> int:
-        events.append("freeze")
-        return 1
-
-    async def unfreeze_fn() -> bool:
-        events.append("unfreeze")
-        return True
-
-    async def count_fn() -> int:
-        return 0
-
-    controller = BackgroundJobController(
-        freeze_fn=freeze_fn,
-        unfreeze_fn=unfreeze_fn,
-        count_fn=count_fn,
-        catch_up=False,
-    )
-    # Parallel subagents: A freezes, B finishes first -> immediately unfreezes so B can run tools.
-    guard_a = controller.start_turn(0.02)
-    guard_b = controller.start_turn(5.0)
-    await asyncio.sleep(0.05)
-    assert controller.is_frozen is True
-
-    await guard_b.finish(0.05)
-    assert controller.is_frozen is False
-    assert events == ["freeze", "unfreeze"]
-
-    # Abort path (error/cancel) + teardown safety net
-    await guard_a.abort()
-    await controller.ensure_unfrozen()
-    assert controller.is_frozen is False
-
-
-@pytest.mark.asyncio
-async def test_prime_backend_hold_release_renew_and_fallbacks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from verifiers.v1.configs.runtime import PrimeConfig
-    from verifiers.v1.runtimes.backends import prime as prime_mod
-    from verifiers.v1.runtimes.backends.prime import PrimeBackend
-
-    class _FakeAPIError(Exception):
-        def __init__(self, message: str, *, status_code: int, code: str = "") -> None:
-            super().__init__(message)
-            self.status_code = status_code
-            self.code = code
-
-    def _new_backend(sbx_id: str, client: Any) -> PrimeBackend:
-        backend = PrimeBackend(PrimeConfig())
-        backend.info.id = sbx_id
-        backend._client = client
-        return backend
-
-    # 1) Happy path: uses prime-sandboxes hold()/release() with caller-generated lease_id,
-    #    re-entrant freeze is a no-op, and long holds renew before TTL expires.
-    monkeypatch.setattr(prime_mod, "_HOLD_RENEW_INTERVAL_SECONDS", 0.02)
-    hold_calls: list[dict[str, Any]] = []
-    release_calls: list[tuple[str, str]] = []
-
-    async def fake_hold(
-        sandbox_id: str, *, ttl_seconds: int = 60, lease_id: str | None = None
-    ) -> Any:
-        hold_calls.append(
-            {"sandbox_id": sandbox_id, "ttl_seconds": ttl_seconds, "lease_id": lease_id}
-        )
-        return SimpleNamespace(
-            sandbox_id=sandbox_id,
-            lease_id=lease_id,
-            held=True,
-            held_total_ms=500,
-            cap_ms=240_000,
-        )
-
-    async def fake_release(sandbox_id: str, lease_id: str) -> Any:
-        release_calls.append((sandbox_id, lease_id))
-        return SimpleNamespace(
-            sandbox_id=sandbox_id,
-            lease_id=lease_id,
-            held=False,
-            held_total_ms=500,
-            cap_ms=240_000,
-        )
-
-    backend = _new_backend(
-        "sbx-hold-1",
-        SimpleNamespace(hold=fake_hold, release=fake_release),
-    )
-    assert await backend.freeze_processes() == 1
-    assert not backend._unheld.is_set()
-    # Re-entrant freeze does not open a conflicting second lease.
-    assert await backend.freeze_processes() == 1
-    first_lease = hold_calls[0]["lease_id"]
-    assert first_lease is not None
-    assert len(hold_calls) == 1
-    # Wait for at least one renewal with the same lease_id.
-    await asyncio.sleep(0.05)
-    assert len(hold_calls) >= 2
-    assert all(call["lease_id"] == first_lease for call in hold_calls)
-    assert await backend.unfreeze_processes() is True
-    assert backend._unheld.is_set()
-    assert release_calls == [("sbx-hold-1", first_lease)]
-
-    # 2) 409 cap/GPU/disabled disables hold for this sandbox launch and falls back to in-guest freeze.
-    exec_mock = AsyncMock(
-        side_effect=[
-            SimpleNamespace(
-                exit_code=0,
-                stdout='{"frozen": true, "process_count": 2}\n',
-                stderr="",
-            ),
-            SimpleNamespace(
-                exit_code=0,
-                stdout='{"frozen": false, "process_count": 2}\n',
-                stderr="",
-            ),
-            SimpleNamespace(
-                exit_code=0,
-                stdout='{"frozen": true, "process_count": 1}\n',
-                stderr="",
-            ),
-        ]
-    )
-    hold_409 = AsyncMock(
-        side_effect=_FakeAPIError(
-            "hold cap reached", status_code=409, code="HOLD_CAP_EXCEEDED"
-        )
-    )
-    backend_cap = _new_backend(
-        "sbx-hold-cap",
-        SimpleNamespace(hold=hold_409, release=AsyncMock(), execute_command=exec_mock),
-    )
-    assert await backend_cap.freeze_processes() == 2
-    assert backend_cap._hold_disabled is True
-    assert backend_cap._unheld.is_set()
-    assert await backend_cap.unfreeze_processes() is True
-    # Subsequent turn skips hold() and goes straight to in-guest fallback.
-    assert await backend_cap.freeze_processes() == 1
-    assert hold_409.await_count == 1
-    assert backend_cap._client.release.await_count == 0
-
-    # 3) Mid-flight cancellation during hold() runs shielded idempotent release with the same lease_id.
-    hold_started = asyncio.Event()
-    cancel_releases: list[tuple[str, str]] = []
-
-    async def slow_hold(
-        sandbox_id: str, *, ttl_seconds: int = 60, lease_id: str | None = None
-    ) -> Any:
-        hold_started.set()
-        await asyncio.sleep(10.0)
-        return SimpleNamespace(held=True, lease_id=lease_id)
-
-    async def track_release(sandbox_id: str, lease_id: str) -> Any:
-        cancel_releases.append((sandbox_id, lease_id))
-        return SimpleNamespace(held=False, lease_id=lease_id)
-
-    backend_cancel = _new_backend(
-        "sbx-hold-cancel",
-        SimpleNamespace(hold=slow_hold, release=track_release),
-    )
-    task = asyncio.create_task(backend_cancel.freeze_processes())
-    await hold_started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert len(cancel_releases) == 1
-    assert cancel_releases[0][0] == "sbx-hold-cancel"
-    assert backend_cancel._hold_lease_id is None
-    assert backend_cancel._unheld.is_set()
-
-    # 4) Fallback execute_command path on older prime-sandboxes SDK without hold().
-    backend_legacy = _new_backend(
-        "sbx-frz-legacy",
-        SimpleNamespace(
-            execute_command=AsyncMock(
-                side_effect=[
-                    SimpleNamespace(
-                        exit_code=0, stdout='{"pids": [1, 50]}\n', stderr=""
-                    ),
-                    SimpleNamespace(
-                        exit_code=0,
-                        stdout='{"frozen": true, "process_count": 3}\n',
-                        stderr="",
-                    ),
-                    SimpleNamespace(
-                        exit_code=0,
-                        stdout='{"frozen": false, "process_count": 3}\n',
-                        stderr="",
-                    ),
-                ]
-            )
-        ),
-    )
-    assert await backend_legacy.snapshot_process_ids() == [1, 50]
-    assert await backend_legacy.freeze_processes() == 3
-    assert await backend_legacy.unfreeze_processes() is True
-    assert all(
-        call.kwargs["user"] == "root"
-        for call in backend_legacy._client.execute_command.await_args_list
-    )

@@ -291,23 +291,3 @@ class Runtime:
     async def sync_clock(self, epoch_seconds: float) -> bool:
         """Forward virtual-clock synchronization to the underlying backend."""
         return await self.backend.sync_clock(epoch_seconds)
-
-    async def freeze_processes(
-        self, *, exclude_pids: Sequence[int] | None = None
-    ) -> int:
-        """Freeze background workload processes in the underlying backend."""
-        return await self.backend.freeze_processes(exclude_pids=exclude_pids)
-
-    async def unfreeze_processes(self) -> bool:
-        """Unfreeze previously frozen processes in the underlying backend."""
-        return await self.backend.unfreeze_processes()
-
-    async def count_background_processes(
-        self, *, exclude_pids: Sequence[int] | None = None
-    ) -> int:
-        """Return count of live non-protected background workload processes."""
-        return await self.backend.count_background_processes(exclude_pids=exclude_pids)
-
-    async def snapshot_process_ids(self) -> list[int]:
-        """Return baseline user-space PIDs currently running in the runtime."""
-        return await self.backend.snapshot_process_ids()
