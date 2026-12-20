@@ -24,7 +24,7 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PrimeAgentVersion = Literal["0.9.8", "0.10.2", "0.10.5", "0.10.7", "0.10.8"]
+PrimeAgentVersion = Literal["0.9.8", "0.10.2", "0.10.5", "0.10.7", "0.10.10"]
 
 PRIME_AGENT_RELEASES: dict[str, tuple[str, dict[str, str]]] = {
     "0.9.8": (
@@ -63,18 +63,18 @@ PRIME_AGENT_RELEASES: dict[str, tuple[str, dict[str, str]]] = {
             "darwin-arm64": "704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64",
         },
     ),
-    "0.10.8": (
-        "821925f705ce9f20ac8a9d5a0ff1ec834d89d01c",
+    "0.10.10": (
+        "f607828c5d60fb5d49470f638a214855f30857ff",
         {
-            "linux-x64": "4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56",
-            "linux-arm64": "e056bb9087de7bfcea778fce9aed29c527e9a3d9cfa917356aafa867fc6560c9",
-            "darwin-x64": "0c3296105f5deb00a081968543798128072f9ece0a71133f06a99688981d658e",
-            "darwin-arm64": "3091c720f4bb32bcc61f501496fb08dc4470b1aaf0e2bffa3dc3016db23d4e58",
+            "linux-x64": "e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2",
+            "linux-arm64": "b4e87d833e01f18b890d3d49a8f5a1ba2b69a3ddd5b1591b19b9873a60f85527",
+            "darwin-x64": "46b12867414923178c72f5d5f328c2e53648efe40bd09085b356ba7d8e48080d",
+            "darwin-arm64": "ded8f71d6498a5e7bad968da1db99bf4d7b11447f2104fab5772426fdcd7a0a5",
         },
     ),
 }
 _COMMIT_TO_VERSION = {commit: ver for ver, (commit, _) in PRIME_AGENT_RELEASES.items()}
-PRIME_AGENT_VERSION: PrimeAgentVersion = "0.10.8"
+PRIME_AGENT_VERSION: PrimeAgentVersion = "0.10.10"
 PRIME_AGENT_COMMIT = PRIME_AGENT_RELEASES[PRIME_AGENT_VERSION][0]
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"

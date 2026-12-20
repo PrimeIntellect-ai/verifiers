@@ -106,7 +106,7 @@ def test_prime_agent_multi_version_resolution():
     with pytest.raises(ValueError, match="does not match"):
         PrimeAgentHarnessConfig(
             version="0.9.8",
-            commit=PRIME_AGENT_RELEASES["0.10.8"][0],
+            commit=PRIME_AGENT_RELEASES["0.10.10"][0],
         )
 
 
@@ -122,7 +122,7 @@ async def test_prime_agent_and_pi_write_context_window_and_pi_compaction():
     pa_rt = FakeRuntime()
     await PrimeAgentHarness(
         PrimeAgentHarnessConfig(
-            version="0.10.8",
+            version="0.10.10",
             context_window=80384,
             compaction={"enabled": True, "reserveTokens": 16384},
         )
