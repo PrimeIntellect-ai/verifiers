@@ -304,3 +304,58 @@ def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
         assert downloads.count("/tmp/missing") == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "config_kwargs,boot_offline,expected_allow,expected_deny",
+    [
+        # Restricted memory restores carry their egress policy in CreateSandboxRequest so
+        # resumed processes never inherit an open or stale policy from the source sandbox.
+        ({"checkpoint": "ck1", "restore_memory": True, "allow": []}, False, [], None),
+        (
+            {"checkpoint": "ck1", "restore_memory": True, "allow": ["pypi.org"]},
+            False,
+            ["pypi.org"],
+            None,
+        ),
+        (
+            {"checkpoint": "ck1", "restore_memory": True, "block": ["evil.com"]},
+            False,
+            None,
+            ["evil.com"],
+        ),
+        (
+            {"checkpoint": "ck1", "restore_memory": True, "block": ["*"]},
+            False,
+            [],
+            None,
+        ),
+        # boot_offline overrides any allowlist/denylist to deny-all.
+        (
+            {"checkpoint": "ck1", "restore_memory": True, "allow": ["pypi.org"]},
+            True,
+            [],
+            None,
+        ),
+        # Unrestricted memory restores omit both lists.
+        ({"checkpoint": "ck1", "restore_memory": True}, False, None, None),
+        # Fresh boots and disk-only restores stay open for trusted task setup.
+        ({"allow": []}, False, None, None),
+        (
+            {"checkpoint": "ck1", "restore_memory": False, "allow": []},
+            False,
+            None,
+            None,
+        ),
+        ({"allow": []}, True, [], None),
+    ],
+)
+def test_create_request_sets_egress_policy_on_restricted_memory_restores(
+    monkeypatch, config_kwargs, boot_offline, expected_allow, expected_deny
+):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    backend = PrimeBackend(PrimeConfig(**config_kwargs))
+    backend.boot_offline = boot_offline
+    request = backend._create_request("scope")
+    assert request.network_allowlist == expected_allow
+    assert request.network_denylist == expected_deny

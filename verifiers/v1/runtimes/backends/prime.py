@@ -278,6 +278,16 @@ class PrimeBackend(RuntimeBackend):
             options["lan_network_id"], options["lan_tags"] = self.lan
         if self.boot_offline:
             options["network_allowlist"] = []
+        elif memory and self.network_restricted:
+            # A memory restore resumes the paused processes immediately, and the platform
+            # otherwise inherits the source sandbox's current persisted egress policy,
+            # which may have changed after the snapshot (for example, opened during
+            # shared scoring). Enforce this config's egress policy from boot before
+            # `prepare_execution()` adds this rollout's framework routes.
+            if self.config.allow == ["*"]:
+                options["network_denylist"] = list(self.config.block)
+            else:
+                options["network_allowlist"] = list(self.config.allow)
         labels = [*BASE_LABELS, *self.config.labels, scope]
         return CreateSandboxRequest(
             name=self.name,
