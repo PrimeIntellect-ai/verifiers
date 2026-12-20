@@ -1042,3 +1042,139 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
     )
     trace.calls.append(vf.ModelCall(finish_reason=response.finish_reason))
     assert trace.is_truncated
+
+
+@pytest.mark.parametrize(
+    "file_data,expected_blocked,expected_notice_url",
+    [
+        ("data:application/pdf;base64,JVBERi0=", False, None),
+        ("JVBERi0xLjQ=", False, None),
+        ("https://allowed.example/doc.pdf", False, None),
+        ("https://blocked.example/doc.pdf", True, "https://blocked.example/doc.pdf"),
+        ("http://blocked.example/doc.pdf", True, "http://blocked.example/doc.pdf"),
+        ("file:///etc/passwd", True, None),
+        ("//blocked.example/doc.pdf", True, None),
+        ("https://[::1", True, None),
+        (123, True, None),
+        (None, True, None),
+    ],
+)
+def test_responses_input_file_data_mediation(
+    file_data, expected_blocked, expected_notice_url
+):
+    dialect = ResponsesDialect()
+    part = {"type": "input_file"}
+    if file_data is not None:
+        part["file_data"] = file_data
+    body = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "read this"},
+                    part,
+                ],
+            }
+        ],
+    }
+    mediated, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    if expected_blocked:
+        assert paths == ["input[0].content[1].file_data"]
+        assert not any(
+            item.get("type") == "input_file" for item in mediated["input"][0]["content"]
+        )
+        if expected_notice_url is not None:
+            notice = mediated["input"][0]["content"][-1]["text"]
+            assert expected_notice_url in notice
+    else:
+        assert paths == []
+        assert mediated["input"][0]["content"][1] == part
+
+
+def test_responses_input_file_blocks_file_data_even_with_allowed_file_url():
+    dialect = ResponsesDialect()
+    body = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_url": "https://allowed.example/ok.pdf",
+                        "file_data": "https://blocked.example/secret.pdf",
+                    }
+                ],
+            }
+        ],
+    }
+    mediated, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    assert paths == ["input[0].content[0].file_data"]
+    assert not any(
+        isinstance(item, dict) and item.get("type") == "input_file"
+        for item in mediated["input"][0]["content"]
+    )
+
+
+@pytest.mark.parametrize(
+    "file_data,expected_blocked",
+    [
+        ("data:application/pdf;base64,JVBERi0=", False),
+        ("JVBERi0xLjQ=", False),
+        ("https://allowed.example/doc.pdf", False),
+        ("https://blocked.example/doc.pdf", True),
+        ("file:///etc/passwd", True),
+        ("//blocked.example/doc.pdf", True),
+        ("https://[::1", True),
+        (123, True),
+    ],
+)
+def test_chat_file_data_mediation(file_data, expected_blocked):
+    dialect = ChatDialect()
+    body = {
+        "model": "gpt-5",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "read this"},
+                    {"type": "file", "file": {"file_data": file_data}},
+                ],
+            }
+        ],
+    }
+    _, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    assert paths == (
+        ["messages[0].content[1].file.file_data"] if expected_blocked else []
+    )
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"fileData": {}, "file_data": {"file_uri": "https://blocked.example/a.pdf"}},
+        {"fileData": None, "file_data": {"file_uri": "https://blocked.example/a.pdf"}},
+        {
+            "fileData": {
+                "fileUri": "https://allowed.example/ok.pdf",
+                "file_uri": "https://blocked.example/a.pdf",
+            }
+        },
+    ],
+)
+def test_gemini_generate_content_blocks_mixed_case_file_data_uris(part):
+    dialect = GeminiGenerateContentDialect()
+    body = {"contents": [{"role": "user", "parts": [{"text": "hi"}, part]}]}
+    _, paths = dialect.mediate_external_capabilities(
+        body, NetworkPolicyConfig(allow=["allowed.example"])
+    )
+    assert paths == ["contents[0].parts[1].fileData.fileUri"]

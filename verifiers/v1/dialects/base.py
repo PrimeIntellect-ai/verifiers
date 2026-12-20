@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from glob import has_magic
 from ipaddress import ip_address
 from typing import Any, ClassVar, Generic, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, BaseModel, ValidationError
 from pydantic_core import from_json
@@ -67,6 +68,16 @@ class RequestFilter:
         if blocked:
             self.blocked_urls.append(value)
         return blocked
+
+    def blocked_file_data(self, value: object) -> bool:
+        """Whether an inline file_data value is invalid or carries a blocked URL."""
+        if not isinstance(value, str):
+            return True
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return True
+        return bool(parsed.scheme or parsed.netloc) and self.blocked_url(value)
 
     def blocked(self, value, path: str) -> str | None:
         """Find the first forbidden part, treating nested content as one unit."""
