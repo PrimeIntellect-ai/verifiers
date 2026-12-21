@@ -197,8 +197,13 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
-      - name: Enable Linux workspace worker builds
-        run: rustup target add x86_64-unknown-linux-musl
+      # MCP packages the checkout as a wheel for both architectures during setup.
+      # Compile before the rollouts start counting down their timeouts.
+      - name: Build Linux workspace workers
+        working-directory: native/vf-worker
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
 
       - name: Resolve wiki-search corpus revision
         if: matrix.behavior == 'Examples'
