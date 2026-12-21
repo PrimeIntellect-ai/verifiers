@@ -220,6 +220,8 @@ Because `shuffle` (seeded by `select.seed`, which defaults to `0`) runs before `
 
 `load()` can be a generator that yields tasks one at a time instead of returning a list. Because consumers iterate the taskset lazily, `-n 5` only builds five tasks (unless filtering skips items or `shuffle` needs to materialize the candidate pool), which pays off whenever constructing a task is expensive.
 
+A single `load()` result can be a one-shot iterator. Iterate the taskset itself for another pass. Materialize a bounded view with `list(taskset.take(n))` if you need indexing.
+
 A procedural taskset can also yield tasks forever. Declare `INFINITE = True` on the class so consumers know the stream has no end — infinity is a property of the taskset, while how many tasks a run takes (`-n`) is up to the caller:
 
 ```python
@@ -242,6 +244,8 @@ Two rules follow from an infinite stream:
 
 1. Every run must bound the taskset with `take` (`-n` / `--select.limit` on the CLI) or an `include` consisting only of closed `idx` ranges; omitting both raises an error.
 2. `shuffle` needs a finite bound _before_ it runs, since you cannot shuffle an infinite stream. Because `select` applies `limit` after `shuffle`, shuffling an infinite taskset from the CLI requires a closed `include.idx` range first (for example, `--select.include.idx 0:1000 -s -n 50`); in Python, `taskset.take(1000).shuffle()` works as well.
+
+A limit counts matches. If you exclude both `::2` and `1::2`, no future position can match, so even `take(1)` would wait forever. Verifiers rejects such combinations on unbounded streams when it can prove the repeating pattern is empty. This check considers periods up to 65,536 positions. For more complex strides or filters by identity, set a read limit first, for example `taskset.take(1000).exclude(names=["skip"]).take(5)` in Python, or a closed `--select.include.idx 0:1000` on the CLI.
 
 The generator runs once on the client (`vf-run` or the prime-rl orchestrator pulls tasks from `load()` and sends each task's `TaskData` to the environment worker), so workers never need to reproduce the generator sequence. Keep `load()` deterministic if you want `--resume` to regenerate the same first `n` tasks across runs (see `alphabet_sort`, `color_codeword`, or the built-in `textarena` taskset).
 
