@@ -7,17 +7,22 @@ import socket
 import ssl
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
+from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import h11
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.network import network_rule_matches
+
+logger = get_logger(__name__)
 
 HOST_ALIAS = "vf.host.internal"
 _CALLBACK_PREFIX = "/.vf-host/"
 _HEADER_TIMEOUT = 10
 _IO_TIMEOUT = 300
+_MAX_BLOCKED_EVENTS = 256
 
 
 def is_loopback_host(host: str) -> bool:
@@ -130,8 +135,47 @@ class EgressProxy:
         self._callbacks: dict[str, _Callback] = {}
         self._callback_tokens: dict[_Callback, str] = {}
         self._handlers: set[asyncio.Task] = set()
+        self._blocked_events: list[dict[str, Any]] = []
+        self.blocked_count: int = 0
         self.server: asyncio.Server | None = None
         self.port = 0
+
+    def _record_blocked(
+        self,
+        *,
+        method: str,
+        scheme: str,
+        host: str,
+        port: int,
+        reason: str,
+        sni: str | None = None,
+    ) -> None:
+        self.blocked_count += 1
+        event: dict[str, Any] = {
+            "kind": "egress_blocked",
+            "method": method,
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "reason": reason,
+        }
+        if sni is not None:
+            event["sni"] = sni
+        if len(self._blocked_events) < _MAX_BLOCKED_EVENTS:
+            self._blocked_events.append(event)
+        logger.debug(
+            "Blocked egress request method=%s scheme=%s host=%s port=%d reason=%s",
+            method,
+            scheme,
+            host,
+            port,
+            reason,
+        )
+
+    def drain_security_events(self) -> list[dict[str, Any]]:
+        events = list(self._blocked_events)
+        self._blocked_events.clear()
+        return events
 
     def callback_url(self, url: str, host_alias: str = HOST_ALIAS) -> str:
         """Route one framework-owned host-loopback HTTP(S)/WebSocket origin."""
@@ -234,6 +278,7 @@ class EgressProxy:
                 (connect or scheme == "http")
                 and self.policy.permits(scheme, host, port, connect=connect)
             )
+            block_reason = "policy" if not permitted else None
             addresses = []
             if permitted:
                 framework = any(
@@ -257,17 +302,25 @@ class EgressProxy:
                         target_address = (
                             getattr(resolved, "ipv4_mapped", None) or resolved
                         )
+                        if target_address.is_loopback or target_address.is_unspecified:
+                            permitted = False
+                            block_reason = "loopback_ip"
+                            break
                         if (
-                            target_address.is_loopback
-                            or target_address.is_unspecified
-                            or (
-                                not self.policy.allow_non_global
-                                and not target_address.is_global
-                            )
+                            not self.policy.allow_non_global
+                            and not target_address.is_global
                         ):
                             permitted = False
+                            block_reason = "non_global_ip"
                             break
             if not permitted:
+                self._record_blocked(
+                    method=method,
+                    scheme=scheme,
+                    host=host,
+                    port=port,
+                    reason=block_reason or "policy",
+                )
                 response_started = True
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 await _drain(writer)
@@ -304,6 +357,14 @@ class EgressProxy:
                     if server_name is None or not self.policy.permits(
                         "https", server_name, port, connect=True
                     ):
+                        self._record_blocked(
+                            method=method,
+                            scheme="https",
+                            host=host,
+                            port=port,
+                            reason="sni_mismatch",
+                            sni=server_name,
+                        )
                         return
                     upstream_writer.write(client_hello)
                     await _drain(upstream_writer)

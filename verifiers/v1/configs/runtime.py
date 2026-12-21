@@ -172,6 +172,10 @@ class DockerConfig(NetworkPolicyConfig):
     disk: float | None = None
     """Advisory disk request in GB. Docker has no portable per-container size limit, so this is accepted (so a task can declare it without a warning) but not
     enforced."""
+    pids_limit: int | None = Field(default=1024, ge=1)
+    """Maximum number of processes/threads in the container (`--pids-limit`). None disables."""
+    oci_runtime: str | None = None
+    """Optional Docker OCI runtime passed to `--runtime` (for example `"runsc"` for gVisor)."""
 
     mounts: dict[str, BindMount] = Field(default_factory=dict)
     """Guest paths mapped to host paths, attached before task setup.
@@ -227,6 +231,9 @@ class PrimeConfig(NetworkPolicyConfig):
     """Pace memory snapshots (a pause and a resume each) to this many per minute,
     run-wide like ``creates_per_min`` (None/<= 0 disables it). An owner that saves
     every running rollout at once (`save_all`) then spreads its pauses out."""
+    boot_offline: bool = False
+    """Boot the sandbox with `network_allowlist=[]` from creation so even setup has no
+    external internet egress. Requires a restricted network policy."""
 
     mounts: dict[str, PrimeVolume] = Field(default_factory=dict)
     """Guest paths mapped to Prime volumes, created if missing before the VM.
@@ -240,6 +247,8 @@ class PrimeConfig(NetworkPolicyConfig):
 
     @model_validator(mode="after")
     def _validate_egress(self) -> Self:
+        if self.boot_offline and not self.network_restricted:
+            raise ValueError("boot_offline requires a restricted network policy")
         if not self.network_restricted:
             return self
         if not self.allow:

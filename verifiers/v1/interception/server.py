@@ -63,7 +63,13 @@ from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.semantic import ACPInfo, extract_acp_info, routing_session_id
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
-from verifiers.v1.trace import Error, ModelCall, PolicyEvent, TimeSpan
+from verifiers.v1.trace import (
+    Error,
+    ModelCall,
+    PolicyEvent,
+    TimeSpan,
+    record_security_event,
+)
 from verifiers.v1.types import FinishReason, Response, ToolMessage, Usage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.format import format_time
@@ -96,6 +102,21 @@ not reach it (`relay/server.py`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
 IDEMPOTENCY_CACHE_MAX_COMPLETED = 16
+MODELS_CACHE_TTL_SECONDS = 60.0
+MODELS_CACHE_MAX_ENTRIES = 64
+MAX_MODELS_REQUESTS_PER_SESSION = 64
+MAX_AUX_REQUESTS_PER_SESSION = 512
+MAX_AUX_IN_FLIGHT_PER_SESSION = 8
+MAX_MCP_IN_FLIGHT_PER_ROUTE = 32
+_AUX_ALLOWED_HEADERS = frozenset(
+    {
+        "accept",
+        "anthropic-beta",
+        "anthropic-version",
+        "openai-beta",
+        "x-goog-api-client",
+    }
+)
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -107,6 +128,13 @@ _HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+
+
+@dataclass
+class _SessionQuota:
+    models_requests: int = 0
+    aux_requests: int = 0
+    aux_in_flight: int = 0
 
 
 @dataclass
@@ -407,6 +435,9 @@ class InterceptionServer(Interception):
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
         self.mcp_routes: dict[str, _MCPRoute] = {}
+        self._quotas: dict[int, _SessionQuota] = {}
+        self._models_cache: dict[tuple[str, str], tuple[float, int, bytes]] = {}
+        self._models_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.state_service_secrets = frozenset(state_service_secrets)
         self.config = config or InterceptionServerConfig()
         self.tunnel: Tunnel | None = (
@@ -535,6 +566,7 @@ class InterceptionServer(Interception):
         model_secret = secrets.token_urlsafe(16)
         state_secret = secrets.token_urlsafe(16)
         self.sessions[model_secret] = session
+        self._quotas[id(session)] = _SessionQuota()
         if not session.judge_only:
             self.state_sessions[state_secret] = session
             self.state_routes[session.trace.id] = session
@@ -545,6 +577,7 @@ class InterceptionServer(Interception):
         session = self.sessions.pop(model_secret, None)
         self.state_sessions.pop(state_secret, None)
         if session is not None:
+            self._quotas.pop(id(session), None)
             if not session.judge_only:
                 session.proxy_mcp = None
                 self.state_routes.pop(session.trace.id, None)
@@ -578,7 +611,10 @@ class InterceptionServer(Interception):
         # No redirects, environment proxies, cookies from other routes, or retries.
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(None, connect=5.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=8),
+            limits=httpx.Limits(
+                max_connections=MAX_MCP_IN_FLIGHT_PER_ROUTE,
+                max_keepalive_connections=8,
+            ),
             trust_env=False,
         ) as client:
             route = _MCPRoute(session, url, client)
@@ -596,6 +632,11 @@ class InterceptionServer(Interception):
         route = self.mcp_routes.get(request.match_info["capability"])
         if route is None or route.session.released:
             return web.json_response({"error": "unauthorized"}, status=401)
+        if len(route.handlers) >= MAX_MCP_IN_FLIGHT_PER_ROUTE:
+            record_security_event(route.session.trace, "mcp_rate_limited")
+            return web.json_response(
+                {"error": "too many concurrent MCP requests"}, status=429
+            )
         handler = asyncio.current_task()
         assert handler is not None
         route.session.adopt(handler)
@@ -804,6 +845,12 @@ class InterceptionServer(Interception):
                 "blocks or cannot enforce paths=%s",
                 ",".join(capabilities),
             )
+            if not session.released:
+                record_security_event(
+                    session.trace,
+                    "capability_mediated",
+                    paths=capabilities,
+                )
         return mediated, capabilities
 
     async def handle_tool(self, request: web.Request) -> web.Response:
@@ -1371,6 +1418,17 @@ class InterceptionServer(Interception):
 
         return await respond(answer())
 
+    def _quota(self, session: RolloutSession) -> _SessionQuota:
+        return self._quotas.setdefault(id(session), _SessionQuota())
+
+    def _models_http_client(self) -> httpx.AsyncClient:
+        if self._models is None:
+            # Bound threshold discovery so a hung provider can't stall the rollout.
+            self._models = shared_httpx(
+                self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
+            )
+        return self._models
+
     async def handle_aux(
         self, request: web.Request, dialect: Dialect, route: str
     ) -> web.Response:
@@ -1379,7 +1437,18 @@ class InterceptionServer(Interception):
         session = self.sessions.get(dialect.secret(request.headers))
         if session is None:
             return _error_response(dialect, "unauthorized", status=401)
+        if session.released:
+            return _error_response(dialect, "rollout concluded", status=409)
         session.adopt(asyncio.current_task())
+        quota = self._quota(session)
+        if (
+            quota.aux_requests >= MAX_AUX_REQUESTS_PER_SESSION
+            or quota.aux_in_flight >= MAX_AUX_IN_FLIGHT_PER_SESSION
+        ):
+            record_security_event(session.trace, "aux_rate_limited", route=route)
+            return _error_response(dialect, "too many auxiliary requests", status=429)
+        quota.aux_requests += 1
+        quota.aux_in_flight += 1
         logger.debug("Received %s request", route)
         try:
             body = await request.json()
@@ -1388,11 +1457,16 @@ class InterceptionServer(Interception):
             if ctx.model:
                 body["model"] = ctx.model
             body = self.mediate_capabilities(session, dialect, body)[0]
+            forwarded_headers = {
+                name: value
+                for name, value in request.headers.items()
+                if name.lower() in _AUX_ALLOWED_HEADERS
+            }
             result = await self._client(ctx.client).relay_aux(
                 dialect,
                 dialect.resolve_upstream_path(model, route=route),
                 body,
-                headers=request.headers,
+                headers=forwarded_headers,
             )
         except RolloutError as e:
             # An aux call isn't a model turn, so don't clobber a pending turn error.
@@ -1404,39 +1478,79 @@ class InterceptionServer(Interception):
         except Exception as e:  # noqa: BLE001 - surface auxiliary relay failures
             logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
             return _error_response(dialect, str(e), status=502)
+        finally:
+            quota.aux_in_flight -= 1
         return web.json_response(result)
 
     async def handle_models(self, request: web.Request) -> web.Response:
         """`GET /v1/models`: relay the upstream model listing so agent loops can read a
         provider context-window extension (e.g. vLLM's `max_model_len`). The path is shared
         by every dialect; only the auth carrier differs, so the bearer is tried per dialect.
-        A pure relay from the session's endpoint config — never recorded on the trace, and a
-        failure never fails the rollout."""
+        Responses are cached per endpoint config (TTL) and rate-limited per session so an
+        agent cannot flood the upstream cluster outside `max_turns`."""
         for dialect in DIALECTS:
             session = self.sessions.get(dialect.secret(request.headers))
             if session is not None:
                 break
         else:
             return web.json_response({"error": "unauthorized"}, status=401)
+        if session.released:
+            return _error_response(dialect, "rollout concluded", status=409)
         session.adopt(asyncio.current_task())
+        quota = self._quota(session)
+        if quota.models_requests >= MAX_MODELS_REQUESTS_PER_SESSION:
+            record_security_event(session.trace, "models_rate_limited")
+            return _error_response(dialect, "too many /v1/models requests", status=429)
+        quota.models_requests += 1
         logger.debug("Received /v1/models request")
         config = session.ctx.client
-        headers = httpx.Headers(resolve_headers(config))
-        headers.update(dialect.auth_headers(resolve_api_key(config)))
-        try:
-            if self._models is None:
-                # Bound threshold discovery so a hung provider can't stall the rollout.
-                self._models = shared_httpx(
-                    self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
+        cache_key = (config.model_dump_json(), dialect.name)
+        now = time.monotonic()
+        cached = self._models_cache.get(cache_key)
+        if cached is not None and now - cached[0] < MODELS_CACHE_TTL_SECONDS:
+            return web.Response(
+                body=cached[2],
+                status=cached[1],
+                content_type="application/json",
+            )
+        lock = self._models_locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            cached = self._models_cache.get(cache_key)
+            if cached is not None and now - cached[0] < MODELS_CACHE_TTL_SECONDS:
+                return web.Response(
+                    body=cached[2],
+                    status=cached[1],
+                    content_type="application/json",
                 )
-            upstream = await self._models.get(
-                join_url(config.base_url, "/v1/models"), headers=headers
-            )
-        except httpx.HTTPError as e:
-            logger.warning(
-                "Models call failed - %s: %s", type(e).__name__, clip(str(e))
-            )
-            return _error_response(dialect, str(e), status=502)
+            headers = httpx.Headers(resolve_headers(config))
+            headers.update(dialect.auth_headers(resolve_api_key(config)))
+            try:
+                upstream = await self._models_http_client().get(
+                    join_url(config.base_url, "/v1/models"), headers=headers
+                )
+            except httpx.HTTPError as e:
+                logger.warning(
+                    "Models call failed - %s: %s", type(e).__name__, clip(str(e))
+                )
+                return _error_response(dialect, str(e), status=502)
+            if 200 <= upstream.status_code < 300:
+                if (
+                    cache_key not in self._models_cache
+                    and len(self._models_cache) >= MODELS_CACHE_MAX_ENTRIES
+                ):
+                    oldest = min(
+                        self._models_cache, key=lambda key: self._models_cache[key][0]
+                    )
+                    self._models_cache.pop(oldest, None)
+                    old_lock = self._models_locks.get(oldest)
+                    if old_lock is not None and not old_lock.locked():
+                        self._models_locks.pop(oldest, None)
+                self._models_cache[cache_key] = (
+                    time.monotonic(),
+                    upstream.status_code,
+                    upstream.content,
+                )
         return web.Response(
             body=upstream.content,
             status=upstream.status_code,

@@ -29,7 +29,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
-from typing import ClassVar
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
@@ -309,20 +309,38 @@ class DockerBackend(RuntimeBackend):
             await _ensure_network_image()
         # Engine names are global; cleanup must never target a caller's existing container.
         self._container = f"vf-{uuid.uuid4().hex}"
-        options = ["--network", "bridge", "--publish", f"127.0.0.1::{SERVICE_PORT}"]
+        options = [
+            "--network",
+            "bridge",
+            "--publish",
+            f"127.0.0.1::{SERVICE_PORT}",
+            # Baseline container hardening applied unconditionally (not only when
+            # network_restricted=True): prevent privilege escalation, raw packet
+            # crafting, device node creation, and capability tampering.
+            "--cap-drop",
+            "NET_ADMIN",
+            "--cap-drop",
+            "NET_RAW",
+            "--cap-drop",
+            "MKNOD",
+            "--cap-drop",
+            "AUDIT_WRITE",
+            "--cap-drop",
+            "SETPCAP",
+            "--security-opt",
+            "no-new-privileges",
+        ]
         if not _LINUX:
             options += ["--add-host", f"{_HOST_ALIAS}:host-gateway"]
         if self._restricted:
             options += [
-                "--cap-drop",
-                "NET_ADMIN",
-                "--cap-drop",
-                "NET_RAW",
-                "--security-opt",
-                "no-new-privileges",
                 "--sysctl",
                 "net.ipv6.conf.all.disable_ipv6=1",
             ]
+        if self.config.pids_limit is not None:
+            options += ["--pids-limit", str(self.config.pids_limit)]
+        if self.config.oci_runtime is not None:
+            options += ["--runtime", self.config.oci_runtime]
         if self.config.cpu is not None:
             options += ["--cpus", str(self.config.cpu)]
         if self.config.memory is not None:
@@ -618,6 +636,11 @@ class DockerBackend(RuntimeBackend):
             raise SandboxError(
                 f"docker network {action} failed: {result.stderr.strip()}"
             )
+
+    def drain_security_events(self) -> list[dict[str, Any]]:
+        if self._proxy is None:
+            return []
+        return self._proxy.drain_security_events()
 
     async def teardown(self) -> None:
         if self._proxy is not None:

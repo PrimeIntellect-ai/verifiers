@@ -59,6 +59,7 @@ from verifiers.v1.trace import (
     TimeSpan,
     Trace,
     TraceTask,
+    record_security_event,
     tool_snapshot_key,
 )
 from verifiers.v1.types import Messages, Request, Response, SystemMessage, UserMessage
@@ -1870,6 +1871,11 @@ class Rollout:
             if not self._agent_finished():
                 await self._close_harness()
             self._session.flush_rewrites()
+            if self.deployment is not None:
+                for event in self.deployment.drain_security_events():
+                    kind = str(event.get("kind", "security_event"))
+                    details = {k: v for k, v in event.items() if k != "kind"}
+                    record_security_event(trace, kind, **details)
             trace.notify()
             if not self._failed and self._opened:
                 assert runtime is not None
