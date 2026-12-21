@@ -561,6 +561,15 @@ class Checkpoint(BaseModel):
     `RolloutCheckpointConfig.keep`, or once the run is final): it can no longer be
     restored."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_snapshot(cls, data: Any) -> Any:
+        # TODO: remove once restore files from before `snapshots` (2026-12) are gone.
+        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
+            data = {**data, "snapshots": {WORKSPACE: data["snapshot"]}}
+            del data["snapshot"]
+        return data
+
     @property
     def workspace(self) -> Snapshot:
         """The box's snapshot."""

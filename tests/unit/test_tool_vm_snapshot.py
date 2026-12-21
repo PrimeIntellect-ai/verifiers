@@ -251,12 +251,13 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
     assert named == [snapshots]
 
 
-def test_checkpoint_snapshots_round_trip_by_role():
-    solo = Checkpoint(id="s-box", snapshots={"workspace": Snapshot(id="s-box")})
+def test_a_checkpoint_from_before_snapshots_loads_as_the_box_alone():
+    checkpoint = Checkpoint.model_validate({"id": "s-box", "snapshot": {"id": "s-box"}})
+    assert checkpoint.snapshots == {"workspace": Snapshot(id="s-box")}
     assert (
-        solo.workspace == Snapshot(id="s-box")
-        and solo.harness is None
-        and solo.tool_snapshots() == {}
+        checkpoint.workspace == Snapshot(id="s-box")
+        and checkpoint.harness is None
+        and checkpoint.tool_snapshots() == {}
     )
     split = Checkpoint(
         id="s-box",
