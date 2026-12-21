@@ -20,7 +20,7 @@ from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-ACP_VERSION = "2.7.0"
+ACP_VERSION = "2.16.1"
 
 GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 GATE_HANDLER = {
@@ -33,9 +33,9 @@ GATE_HANDLER = {
 
 class CodexHarnessConfig(HarnessConfig):
     # Codex accepts no other wire API:
-    # https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/model-provider-info/src/lib.rs#L119
+    # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/model-provider-info/src/lib.rs#L122
     dialect: Literal["responses"] = "responses"
-    version: PinnedVersion = "0.170.0"
+    version: PinnedVersion = "0.179.0"
     """Codex release to install, pinned for reproducibility."""
     code_mode: bool = False
     """Enable Code Mode when the model's metadata does not select its tool mode."""

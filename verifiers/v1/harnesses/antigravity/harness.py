@@ -21,7 +21,7 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 ANTIGRAVITY_DIR = "/var/tmp/vf-antigravity"
-ANTIGRAVITY_RELEASE = "1.5.23-4790387785728000"
+ANTIGRAVITY_RELEASE = "1.6.2-4793453788397568"
 RELEASE_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli"
 # Gateway model IDs matching Antigravity's built-in Gemini family receive a 1M-token
 # context window and 65536 max output tokens; unrecognized IDs fall back to a small
@@ -68,27 +68,27 @@ if [ ! -x "$prefix/bin/agy" ]; then
     case "${os}_${arch}${musl}" in
         linux_amd64)
             relpath="linux-x64/cli_linux_x64.tar.gz"
-            sha="cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397"
+            sha="12aa870b1774d590c5ab26fb688b8b7b660aa18d2bdb8682b52c8a1ca9a0d553c5ca4410ab28974e16a1a98b987b81e5526a337210dc9d0d94703a753390a7f0"
             ;;
         linux_arm64)
             relpath="linux-arm/cli_linux_arm64.tar.gz"
-            sha="88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3"
+            sha="659275ca323c8c7925179032e7cf364cb7574a6e400dfb7a7e470fd6e87185ca26a7f2ca46061497e743632676ebff918f1e37ac87793326eceb101086cc851a"
             ;;
         linux_amd64_musl)
             relpath="linux-x64-musl/cli_linux_x64_musl.tar.gz"
-            sha="3961d85550a72b5f4a38b095fdcb13fd6ca3a407e2e7bed3b7096be8c32d545a751af2f729f990db9eb5b57946c67b7496f33596759b7d26ef4d158c10abeeb0"
+            sha="aab962bedc63d73d1cdee29cab8c00763e21e59a8eeb1a355a07bd8f614b07d01f2b244a1fe3167eced63f527c01b2b615918f86cc5af19aced3c662a1436bb7"
             ;;
         linux_arm64_musl)
             relpath="linux-arm-musl/cli_linux_arm64_musl.tar.gz"
-            sha="9445fbd6c82a7a8f3e3caaae802ce70f85aa297475fcacbc7133f904ec44fd3ff53a9309bb1dd1db0aa9361e0b751968d646269e59da6b97a23c83db0f0c1925"
+            sha="a05c4bdaab114cb349b2e689d26726c1fa3e29f7dd9c9ab0ee2943bb8187b66ad03dbf9420acf3fdc7ceea757f2d68fcc4d460e4a37073c0a9dc7853e791c6b6"
             ;;
         darwin_amd64)
             relpath="darwin-x64/cli_mac_x64.tar.gz"
-            sha="ad6fe054c3a8023e2d6faed5bc40b493a86173bfe5ea8e93fcfd4c64c620da8201dd2acef128ef49f11379080852d16188d6d587a0a8ce37f0d39b4de4b64dcf"
+            sha="3b950cbb1a6a29add1edf4c13842f029c9a8cf6878b232e374de1395198194bb4fc4b724e800ba14d2f7a911facc963ee2e6d8b7b9b4d450adbf852375adafee"
             ;;
         darwin_arm64)
             relpath="darwin-arm/cli_mac_arm64.tar.gz"
-            sha="cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad537c15b4633aa3fb33fbd41f3414f59e14d7d637582a9186e817d901cf0e1ff90"
+            sha="391e2da0c8c346da3fc2d4e8e72ce2c93d502a6782ad1d4cce3cf96e12dfd82dd6e0440cd1c5abb02c6ccf955f60d63ffd29fdaad64ffada451ebd3c566cefb8"
             ;;
         *) echo "unsupported antigravity platform: ${os}_${arch}${musl}" >&2; exit 1 ;;
     esac
@@ -246,10 +246,15 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
             "GOOGLE_API_KEY": "",
             "VF_AGY_STATE_DIR": state_dir,
         }
+        antigravity_meta: JsonObject = {}
+        if system_prompt:
+            antigravity_meta["systemPrompt"] = {"append": system_prompt}
+        if mcp_urls:
+            # Since 1.5.26 `agy acp` hides client MCP tools behind `call_mcp_tool`
+            # unless their server is listed here; advertise task tools directly.
+            antigravity_meta["eagerMcpServers"] = list(mcp_urls)
         session_meta: JsonObject | None = (
-            {"antigravity": {"systemPrompt": {"append": system_prompt}}}
-            if system_prompt
-            else None
+            {"antigravity": antigravity_meta} if antigravity_meta else None
         )
         return ACPConfig(
             env=env,

@@ -23,7 +23,7 @@ KIMI_HOME = ".vf-kimi-code"
 
 
 class KimiCodeHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "2.6.3"
+    version: PinnedVersion = "2.10.2"
     """Kimi Code release to install, pinned for reproducibility."""
     dialect: Literal[
         "chat_completions",
@@ -41,8 +41,8 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
 
     # Kimi Code drops whitespace-only assistant text when it stores a step, so every
     # transport replays it without. Recheck on version bumps:
-    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.6.3/packages/agent-core-v2/src/human/llm/policy/settle.ts#L26
-    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.6.3/packages/agent-core-v2/src/human/llm/message.ts#L162-L169
+    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.10.2/packages/core/src/llm/policy/settle.ts#L30
+    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.10.2/packages/core/src/llm/message.ts#L390-L396
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
@@ -86,6 +86,11 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         )
         config = {
             "extra_skill_dirs": [skills_dir] if self.config.skills else [],
+            # Kimi waits 2 s for MCP servers by default. It only announces tools from
+            # later servers, and models without dynamic tool loading cannot call them.
+            # Wait up to Kimi's 30 s connect timeout instead. Recheck on version bumps:
+            # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.10.2/packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts#L185-L189
+            "mcp": {"startup_wait_ms": 30_000},
             **(
                 {
                     "permission": {

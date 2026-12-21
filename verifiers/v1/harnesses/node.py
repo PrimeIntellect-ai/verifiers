@@ -6,7 +6,7 @@ from verifiers.v1.runtimes import Runtime
 
 NODE_DIR = "/var/tmp/vf-node"
 NODE_BIN_DIR = f"{NODE_DIR}/bin"
-NODE_VERSION = "24.22.3"
+NODE_VERSION = "24.24.0"
 
 INSTALL = r"""
 set -e

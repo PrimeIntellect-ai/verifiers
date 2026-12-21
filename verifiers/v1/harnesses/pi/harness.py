@@ -28,13 +28,13 @@ logger = get_logger(__name__)
 KEY_VAR = "PI_INTERCEPT_KEY"
 
 STATE_ROOT = "/tmp/vf-pi-runs"
-ACP_VERSION = "0.0.34"
+ACP_VERSION = "0.0.36"
 
 GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 
 
 class PiHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "1.5.2"
+    version: PinnedVersion = "1.10.0"
     """Pi release to install, pinned for reproducibility."""
     dialect: Literal[
         "chat_completions",
@@ -54,8 +54,8 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
     # Anthropic messages, not over Responses. Recheck on version bumps:
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/openai-completions.ts#L1295
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/anthropic-messages.ts#L1704
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/openai-completions.ts#L1222
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/anthropic-messages.ts#L1621
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         if dialect in ("chat_completions", "anthropic_messages"):
             return drop_blank_text(message)
@@ -168,7 +168,6 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             KEY_VAR: secret,
             "PI_CODING_AGENT_DIR": agent_dir,
             "PI_OFFLINE": "1",
-            "PI_TELEMETRY": "0",
         }
         skill_args = [
             arg
