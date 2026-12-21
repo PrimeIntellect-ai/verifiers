@@ -159,3 +159,39 @@ async def test_a_failed_attempt_skips_judging(make_trace):
     await env.run(vf.Task(vf.TaskData(prompt="go")), agents)
     assert judge.tasks == []
     assert all("judge" not in t.rewards for t in attempts)
+
+
+@pytest.mark.parametrize("kept", [0, 1, 2, 3])
+async def test_dropped_attempts_do_not_shape_retained_rewards(make_trace, kept):
+    env = make_env(threshold=2.0)
+    attempts = [attempt(make_trace, score) for score in (0.75, 0.25, 3.0)]
+    for trace in attempts[kept:]:
+        trace.drop("grader could not score this attempt")
+    judge = OracleJudge()
+    agents = SimpleNamespace(agent=ReplayAgent(attempts), judge=judge)
+    task = vf.Task(vf.TaskData(prompt="go"))
+
+    await env.run(task, agents)
+    await env.finalize(task, vf.Episode(task=attempts[0].task, traces=attempts))
+
+    expected_labels = {t.id for t in attempts[:kept]}
+    assert [{t.id for t in rank_task.labels.values()} for rank_task in judge.tasks] == (
+        [expected_labels] if kept >= 2 else []
+    )
+    expected_ranking_rewards = {
+        0: [None, None, None],
+        1: [None, None, None],
+        2: [1.0, 0.0, None],
+        3: [0.5, 0.0, 1.0],
+    }
+    assert [
+        reward.score if (reward := t.rewards.get("judge")) else None for t in attempts
+    ] == expected_ranking_rewards[kept]
+    expected_best = {
+        0: [0.0, 0.0, 0.0],
+        1: [1.0, 0.0, 0.0],
+        2: [1.0, 0.0, 0.0],
+        3: [0.0, 0.0, 1.0],
+    }
+    assert [t.metrics["best"] for t in attempts] == expected_best[kept]
+    assert [t.metrics["pass_at_n"] for t in attempts] == [float(kept == 3)] * 3
