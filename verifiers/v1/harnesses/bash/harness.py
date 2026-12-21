@@ -29,6 +29,10 @@ SEARCH_PROMPT = (
     "You also have a search tool that returns Google results (title, URL, snippet) for a query; "
     "use it to research, and use bash (e.g. curl) to read result pages in full when needed."
 )
+OFFLINE_SEARCH_PROMPT = (
+    "You also have a search tool backed by an offline web snapshot (title, URL, snippet) for a query; "
+    "live internet access is disabled, so refine your queries if a result is missing."
+)
 
 
 class BashHarnessConfig(HarnessConfig):
@@ -38,10 +42,17 @@ class BashHarnessConfig(HarnessConfig):
     `bash`. On by default; set `--env.agent.harness.edit false` for a bash-only agent."""
 
     search: bool = False
-    """Offer a `search` tool (Google web results via serper.dev). Requires `SERPER_API_KEY` in the
-    eval environment; the key is handed to the program over argv (like the interception secret) so
-    the agent's `bash` subprocesses don't inherit it. Results matching the runtime's
-    network blocklist are excluded."""
+    """Offer a `search` tool. With `search_backend="live"` (default), uses Google web results via
+    serper.dev (`SERPER_API_KEY` required). With `search_backend="offline"`, queries an offline-web
+    HTTP daemon (`offline_search_url` or `OFFLINE_WEB_URL`) with no live internet dependency."""
+
+    search_backend: Literal["live", "offline"] = "live"
+    """Which backend serves the `search` tool when `search=True`: `"live"` (Serper) or
+    `"offline"` (offline-web daemon)."""
+
+    offline_search_url: str | None = None
+    """HTTP base URL of the offline-web daemon when `search_backend="offline"` (falls back to
+    `OFFLINE_WEB_URL` in the harness or host environment)."""
 
     compaction: CompactionConfig | None = CompactionConfig()
     """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
@@ -64,7 +75,11 @@ class BashHarness(Harness[BashHarnessConfig]):
         if self.config.edit:
             fragments.append(EDIT_SYSTEM_PROMPT)
         if self.config.search:
-            fragments.append(SEARCH_PROMPT)
+            fragments.append(
+                OFFLINE_SEARCH_PROMPT
+                if self.config.search_backend == "offline"
+                else SEARCH_PROMPT
+            )
         return "\n\n".join(p for p in (" ".join(fragments), system) if p)
 
     async def launch(
@@ -88,23 +103,40 @@ class BashHarness(Harness[BashHarnessConfig]):
         if self.config.edit:
             args.append("--edit")
         if self.config.search:
-            # Resolve the key and keep it OUT of the program env: it's handed to the program over
-            # argv (--serper-key), so popping it here stops the agent's `bash` subprocesses from
-            # inheriting it via $SERPER_API_KEY / /proc/self/environ. Prefer a key set in the harness
-            # env (harness config env / forward_env); fall back to the host env only when the key is
-            # *absent* (None), not present-but-empty — a rollout setting SERPER_API_KEY="" is
-            # deliberately masking the host secret, so honor that (the check below then fails loudly
-            # rather than leaking the host key). The pop is scoped to search=true, so an unrelated
-            # key forwarded for the agent's own bash-side use is left untouched.
-            serper_key = env.pop("SERPER_API_KEY", None)
-            if serper_key is None:
-                serper_key = os.environ.get("SERPER_API_KEY")
-            if not serper_key:
-                raise ValueError(
-                    "bash search=true requires SERPER_API_KEY in the eval environment "
-                    "(the host env or the harness config's env)"
+            if self.config.search_backend == "offline":
+                offline_url = (
+                    self.config.offline_search_url
+                    or env.get("OFFLINE_WEB_URL")
+                    or os.environ.get("OFFLINE_WEB_URL")
                 )
-            args += ["--search", f"--serper-key={serper_key}"]
+                if not offline_url:
+                    raise ValueError(
+                        "bash search=true with search_backend='offline' requires "
+                        "offline_search_url or OFFLINE_WEB_URL in the environment"
+                    )
+                args += [
+                    "--search",
+                    "--search-backend=offline",
+                    f"--offline-search-url={runtime.host_url(offline_url.rstrip('/'))}",
+                ]
+            else:
+                # Resolve the key and keep it OUT of the program env: it's handed to the program over
+                # argv (--serper-key), so popping it here stops the agent's `bash` subprocesses from
+                # inheriting it via $SERPER_API_KEY / /proc/self/environ. Prefer a key set in the harness
+                # env (harness config env / forward_env); fall back to the host env only when the key is
+                # *absent* (None), not present-but-empty — a rollout setting SERPER_API_KEY="" is
+                # deliberately masking the host secret, so honor that (the check below then fails loudly
+                # rather than leaking the host key). The pop is scoped to search=true, so an unrelated
+                # key forwarded for the agent's own bash-side use is left untouched.
+                serper_key = env.pop("SERPER_API_KEY", None)
+                if serper_key is None:
+                    serper_key = os.environ.get("SERPER_API_KEY")
+                if not serper_key:
+                    raise ValueError(
+                        "bash search=true requires SERPER_API_KEY in the eval environment "
+                        "(the host env or the harness config's env)"
+                    )
+                args += ["--search", f"--serper-key={serper_key}"]
             if isinstance(runtime.config, NetworkPolicyConfig) and runtime.config.block:
                 args.append(f"--search-block={json.dumps(runtime.config.block)}")
         return await launch_chat_program(

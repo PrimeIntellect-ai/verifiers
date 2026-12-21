@@ -159,15 +159,15 @@ def run_search(
     api_key: str,
     num_results: int = 5,
     network_block: list[str] | None = None,
+    backend: str = "live",
+    offline_url: str = "",
 ) -> str:
-    """Serper Google web search -> formatted organic results.
+    """Web search -> formatted results via Serper (live) or offline-web daemon (offline).
 
-    The key arrives as an argument (handed in by the harness over argv, like the interception
-    secret) instead of from `$SERPER_API_KEY`, so the agent's `bash` subprocesses never inherit it.
-    The whole call is wrapped so a bad query or malformed payload becomes a tool error rather than
-    raising out of the chat loop and killing the rollout."""
-    if not api_key:
-        return "Error: no Serper API key (SERPER_API_KEY was not set in the eval environment)"
+    The key/endpoint arrives as an argument (handed in by the harness over argv, like the
+    interception secret) instead of from `$SERPER_API_KEY`, so the agent's `bash` subprocesses
+    never inherit it. The whole call is wrapped so a bad query or malformed payload becomes a
+    tool error rather than raising out of the chat loop and killing the rollout."""
     # num_results comes straight from model tool JSON, so it may be a non-int (e.g. "ten"); coerce
     # defensively — `organic[:num_results]` would otherwise raise on a bad slice.
     try:
@@ -175,14 +175,35 @@ def run_search(
     except (TypeError, ValueError):
         num_results = 5
     try:
-        response = httpx.post(
-            SERPER_URL,
-            json={"q": query},
-            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-            timeout=45,
-        )
-        response.raise_for_status()
-        organic = response.json().get("organic") or []
+        if backend == "offline":
+            if not offline_url:
+                return "Error: no offline search URL (--offline-search-url was not configured)"
+            response = httpx.post(
+                f"{offline_url.rstrip('/')}/search",
+                json={"query": query, "num_results": num_results},
+                timeout=30,
+            )
+            response.raise_for_status()
+            raw_results = response.json().get("results") or []
+            organic = [
+                {
+                    "title": r.get("title", ""),
+                    "link": r.get("url", ""),
+                    "snippet": r.get("snippet", ""),
+                }
+                for r in raw_results
+            ]
+        else:
+            if not api_key:
+                return "Error: no Serper API key (SERPER_API_KEY was not set in the eval environment)"
+            response = httpx.post(
+                SERPER_URL,
+                json={"q": query},
+                headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                timeout=45,
+            )
+            response.raise_for_status()
+            organic = response.json().get("organic") or []
         if network_block:
             filtered = []
             for result in organic:
@@ -874,6 +895,8 @@ async def run_chat_loop(
                         args.serper_key,
                         tool_args.get("num_results", 5),
                         args.search_block,
+                        args.search_backend,
+                        args.offline_search_url,
                     )
                 else:
                     content = f"error: unknown tool {name!r}"
@@ -910,6 +933,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
+    parser.add_argument("--search-backend", choices=("live", "offline"), default="live")
+    parser.add_argument("--offline-search-url", default="")
     parser.add_argument("--search-block", type=json.loads, default=[])
     parser.add_argument("--serper-key", default="")
     return parser.parse_args()
