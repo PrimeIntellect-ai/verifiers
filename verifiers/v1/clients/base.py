@@ -45,13 +45,19 @@ def shared_httpx(
 
 
 def build_async_openai(config: BaseClientConfig) -> AsyncOpenAI:
+    return openai_from_httpx(config, build_async_httpx(config))
+
+
+def openai_from_httpx(
+    config: BaseClientConfig, client: httpx.AsyncClient
+) -> AsyncOpenAI:
     # The SDK adopts the http client's timeout, so it is configured in one place.
     return AsyncOpenAI(
         base_url=config.base_url,
         api_key=resolve_api_key(config),
         default_headers=resolve_headers(config) or None,
         max_retries=MAX_RETRIES,
-        http_client=build_async_httpx(config),
+        http_client=client,
     )
 
 
