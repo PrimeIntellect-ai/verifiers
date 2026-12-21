@@ -31,7 +31,7 @@ from functools import cached_property
 from itertools import chain
 from typing import Any, TypeVar, get_origin, get_type_hints
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, ModelContext, ModelRoute
@@ -537,9 +537,7 @@ class RolloutSession:
         `Trace.rewind` takes the trace's part and `restore` the session's."""
         now = time.monotonic()
         return {
-            "state": TypeAdapter(type(self.trace.state)).dump_python(
-                self.trace.state, mode="json"
-            ),
+            "state": BaseModel.model_dump(self.trace.state, mode="json"),
             "info": copy.deepcopy(self.trace.info),
             "rewrites": (
                 len(self.trace.request_rewrites),
