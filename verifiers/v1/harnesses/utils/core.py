@@ -262,9 +262,11 @@ async def execute_tool(
     if action in ("deny", "result"):
         return decision["message"]
     edit = name == "edit" and args.edit_root
-    if action != "allow" or not (edit or name in dispatch):
+    if action != "allow":
         raise RuntimeError("remote tool gate allowed local execution")
-    if not isinstance(arguments, dict):
+    if not edit and name not in dispatch:
+        content = f"error: unknown tool {name!r}"
+    elif not isinstance(arguments, dict):
         content = "error: tool arguments must be a JSON object; resend with valid JSON"
     elif edit:
         content = await asyncio.to_thread(edit_file, edit, arguments)

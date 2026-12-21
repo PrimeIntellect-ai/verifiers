@@ -1,11 +1,12 @@
 """Run Google Antigravity CLI's native ACP server (`agy acp`) against interception."""
 
 import shlex
+from math import ceil
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPTurn
 from verifiers.v1.configs.harness import DialectName, PinnedVersion
-from verifiers.v1.errors import InterceptionError
+from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import (
     MountedACPHarness,
@@ -13,7 +14,9 @@ from verifiers.v1.harnesses.utils.launch import (
     local_exec,
     stage_tool_program,
 )
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
+from verifiers.v1.runtimes.runtime import run_control
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, Message
 
@@ -35,6 +38,35 @@ GATEWAY_FAMILY_FALLBACK_MODEL = "gemini-4-neon"
 # and rewrites the wire model to `ctx.model`.
 DISABLED_UTILITY_MODEL = "gemini-api://127.0.0.1:1/models/disabled"
 TRANSPORT_ERROR_MARKER = "⚠ There was a network issue connecting to the server"
+
+# agy acp 1.5.23 has no workspace-only hook switch. Unlike the interactive
+# CLI, ACP can load hooks without a trust prompt. Refuse executable workspace
+# customizations before passing agy any credentials; never edit the task's files.
+# https://antigravity.google/docs/customization-discovery
+CHECK_WORKSPACE_HOOKS = """
+import sys
+from pathlib import Path
+
+workspace = Path(sys.argv[1]).resolve(strict=True)
+for root in (workspace, *workspace.parents):
+    # A repository can redirect discovery to another personal directory.
+    paths = [root / '.gemini/config.json']
+    for folder in ('.agents', '.agent', '_agents', '_agent'):
+        directory = root / folder
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        paths.extend(directory / name for name in (
+            'hooks.json', 'plugins', 'plugins.json', 'agents', 'agents.json', 'mcp_config.json',
+        ))
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        sys.exit(f'Antigravity workspace customizations cannot be isolated: {path}')
+"""
 
 
 class AntigravityHarnessConfig(SyscallProxyConfig):
@@ -79,6 +111,17 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             raise InterceptionError(result.reply.strip())
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        from verifiers.v1.rollout import HOLD_SECONDS, PAUSE_RECOVERY_SECONDS
+
+        workdir = env.workspace.info.workdir or "/app"
+        check = await run_control(
+            env.harness, ["python3", "-I", "-c", CHECK_WORKSPACE_HOOKS, workdir]
+        )
+        if check.exit_code:
+            raise HarnessError(
+                f"Cannot check Antigravity hooks: {check.stderr.strip()}"
+            )
+
         system_prompt, prompt = self.resolve_prompt(env.data)
         gemini_dir = f"{env.agent_dir}/gemini"
         await self.install_skills(env, f"{gemini_dir}/config/skills")
@@ -90,7 +133,6 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             "showFeedbackSurvey": False,
             "showTips": False,
             "notifications": False,
-            "trustedWorkspaces": [env.workspace.info.workdir or "/app"],
         }
         await env.write_agent_file("gemini/antigravity-cli/settings.json", settings)
 
@@ -103,7 +145,14 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             env, self.HARNESS_TARGET, disabled=sorted(disabled)
         )
         gate = shlex.join(gate_program)
-        hook = {"type": "command", "command": gate, "timeout": 120}
+        # The hook waits for the remote command, not just its policy decision.
+        # Leave time for checkpoint holds, recovery and the HTTP round trip.
+        deadline = ceil(max(WorkspaceShellTools.timeout, self.config.tool_timeout))
+        hook = {
+            "type": "command",
+            "command": gate,
+            "timeout": deadline + HOLD_SECONDS + PAUSE_RECOVERY_SECONDS + 30,
+        }
         hooks = {"vf-tool-gate": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}
         await env.write_agent_file("gemini/config/hooks.json", hooks)
 

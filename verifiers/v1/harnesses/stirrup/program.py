@@ -2,11 +2,11 @@
 
 import asyncio
 import json
+import os
+import signal
 import sys
 from contextlib import redirect_stdout, suppress
 from contextvars import ContextVar
-from copy import copy
-from pathlib import Path
 
 from acp import PROTOCOL_VERSION, RequestError, run_agent, stdio_streams
 from acp.schema import (
@@ -24,6 +24,7 @@ from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
 from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
+from stirrup.tools.code_backends import CommandResult
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
 from verifiers.v1.harnesses.utils.gate_client import ToolGate, workspace_file
@@ -37,8 +38,23 @@ class RuntimeCodeExecutionParams(BaseModel):
     cmd: str = Field(description="Shell command to execute (bash syntax).")
 
 
+async def _stop_command(launch):
+    try:
+        process = await launch
+    except (OSError, ValueError):
+        return  # Startup failed concurrently; preserve the cancellation.
+    # TERM lets the syscall relay release its workspace worker before ACP
+    # acknowledges cancellation. Also kill any remaining group members.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
+        if process.returncode is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(process.communicate(), 5)
+
+
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
-    """Expose Stirrup's `code_exec` schema; execution is routed over `/tool`."""
+    """Run approved commands in the workspace via `/tool` or the syscall proxy."""
 
     async def __aenter__(self):
         # Stirrup uploads skills to the provider on entry. Keep that copy in
@@ -57,12 +73,48 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
             raise RuntimeError(
                 "Stirrup code_exec must execute through the remote tool gate"
             )
-        # Keep the provider's disposable upload directory separate: its exit
-        # hook recursively deletes that directory, never the mounted cwd.
-        backend = copy(self)
-        backend._temp_dir = Path.cwd()
-        return await LocalCodeExecToolProvider.run_command(
-            backend, cmd, timeout=timeout
+        # The proxy routes this exec from the mounted cwd into the workspace.
+        # Stirrup's local-only path checks and upload directory don't apply.
+        argv, rejection = self._prepare_command(cmd)
+        if rejection is not None:
+            return rejection
+        if timeout is None:
+            timeout = self._shell_timeout
+        launch = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *(argv or ["bash", "-c", cmd]),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        )
+        try:
+            async with asyncio.timeout(timeout):
+                try:
+                    process = await asyncio.shield(launch)
+                    stdout, stderr = await process.communicate()
+                except asyncio.CancelledError:
+                    # Cancellation can race startup or repeat during cleanup.
+                    cleanup = asyncio.create_task(_stop_command(launch))
+                    while not cleanup.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.shield(cleanup)
+                    cleanup.result()
+                    raise
+        except TimeoutError:
+            return CommandResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"Command timed out after {timeout} seconds",
+                error_kind="timeout",
+            )
+        except (OSError, ValueError) as error:
+            return CommandResult(1, "", str(error), error_kind="execution_error")
+        return CommandResult(
+            exit_code=process.returncode,
+            stdout=stdout.decode(errors="replace"),
+            stderr=stderr.decode(errors="replace"),
         )
 
 
@@ -119,12 +171,12 @@ class RuntimeSessionAgent(SessionAgent):
 
     async def run_tool(self, tool_call, run_metadata):
         name = tool_call.name
-        if name in ("code_exec", "fetch_web_page"):
+        if name in ("code_exec", "fetch_web_page", "finish"):
             args, call_id = tool_call.arguments, tool_call.tool_call_id
             with suppress(json.JSONDecodeError):
                 args = json.loads(args)
             decision = await asyncio.to_thread(gate, name, args, call_id)
-            if decision["action"] in ("result", "deny"):
+            if decision["action"] != "allow":
                 content = decision["message"]["content"]
                 return ToolMessage(
                     content=content
@@ -132,7 +184,9 @@ class RuntimeSessionAgent(SessionAgent):
                     else json.dumps(content),
                     tool_call_id=call_id,
                     name=name,
-                    success=decision["action"] == "result",
+                    # Stirrup ends the run on any successful finish message,
+                    # even if the gate supplied it instead of the executor.
+                    success=decision["action"] == "result" and name != "finish",
                 )
         return await super().run_tool(tool_call, run_metadata)
 

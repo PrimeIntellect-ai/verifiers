@@ -60,7 +60,7 @@ class ChatMessage:
             if call_id := parts.pop("id", None):
                 if trace or "id" not in slot:
                     slot["id"] = call_id
-                elif slot["id"] != call_id:
+                else:
                     _merge(slot, {"id": call_id})
             kind = parts.pop("type", None) or next(
                 (k for k in CLIENT_TOOL_TYPES if parts.get(k) is not None),

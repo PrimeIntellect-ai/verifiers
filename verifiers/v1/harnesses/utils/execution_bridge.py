@@ -227,15 +227,17 @@ class Bridge:
         return await mcp.describe_tool(server, data["tool"])
 
     async def prime_reply(self, message: dict) -> None:
+        reply = {"type": "host_reply", "id": message["id"]}
         try:
             data = message.get("data") or {}
             async with asyncio.timeout(630):
                 result = await self.mcp_request(data.get("type", ""), data)
-            response = {"status": "ok", "result": result}
+            if hasattr(result, "model_dump"):
+                result = result.model_dump(mode="json", by_alias=True)
+            packet = _pack({**reply, "data": {"status": "ok", "result": result}})
         except Exception as exc:  # noqa: BLE001 - send the kernel a failed call
-            response = {"status": "error", "error": str(exc)}
-        reply = {"type": "host_reply", "id": message["id"], "data": response}
-        await self.write(_pack(reply))
+            packet = _pack({**reply, "data": {"status": "error", "error": str(exc)}})
+        await self.write(packet)
 
     async def stdout(self) -> None:
         framed = self.protocol == "rlm"

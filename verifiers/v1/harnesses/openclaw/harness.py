@@ -27,6 +27,7 @@ GATE_MANIFEST = {
 # OpenClaw exceeds the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
 OPENCLAW_BIN = f"{OPENCLAW_DIR}/node_modules/.bin/openclaw"
+OPENCLAW_PACKAGE = f"{OPENCLAW_DIR}/node_modules/openclaw"
 
 # OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
 # it in a scratch config a check for whether its catalog knows the model.
@@ -115,7 +116,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
         node = "/usr/local/bin/node"
         cli = process_env["VF_OPENCLAW_BIN"]
         ready = f"http://127.0.0.1:{process_env['OPENCLAW_GATEWAY_PORT']}/readyz"
-        dist = f"{OPENCLAW_DIR.format(version=self.config.version)}/node_modules/openclaw/dist"
+        dist = f"{OPENCLAW_PACKAGE.format(version=self.config.version)}/dist"
         script = f"import {{CLI_PARENT_BOUND_PRELOAD as data}} from '{dist}/../cli-parent-lifetime.mjs'; console.log(data)"
         preload = await env.harness.run([node, "--input-type=module", "-e", script], {})
         if preload.exit_code:
@@ -221,9 +222,13 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
         }
         if self.config.skills:
             config["skills"] = {"load": {"extraDirs": [f"{env.agent_dir}/skills"]}}
-        if not self.config.use_bundled_skill:
-            # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
-            config.setdefault("skills", {})["allowBundled"] = ["__none__"]
+        if self.config.use_bundled_skill:
+            # OpenClaw's npm install resolves bundled skills at <package>/skills.
+            # The host gate permits reads here, just as for uploaded skills.
+            package = OPENCLAW_PACKAGE.format(version=self.config.version)
+            self.skill_roots = (*self.skill_roots, f"{package}/skills")
+        else:
+            config.setdefault("skills", {})["allowBundled"] = []
         plugin = Path(__file__).with_name("gate.mjs")
         await asyncio.gather(
             stage_node_gate(env, gate_dir, plugin, shell=self.HARNESS_TARGET),
