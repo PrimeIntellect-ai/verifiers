@@ -1,27 +1,83 @@
-"""Task-declared Harbor MCP tools served through the standard VF toolset lifecycle."""
+"""Adapt Harbor's task-declared MCP servers to the harness's HTTP transport."""
 
 import os
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from typing import Any, cast
+from urllib.parse import urlparse, urlunparse
 
 from mcp import Client
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, Tool
+from pydantic_config import BaseConfig
 
-from verifiers.v1.mcp import Toolset, ToolsetConfig
+from verifiers.v1.mcp import Toolset
+from verifiers.v1.mcp.launch import serve_in_runtime
+from verifiers.v1.runtimes import Runtime
 
 
-class HarborMCPConfig(ToolsetConfig):
+class HarborMCPConfig(BaseConfig):
     server: dict[str, Any]
     """One declaration already validated by Harbor's task parser."""
 
 
-class HarborMCPToolset(Toolset[HarborMCPConfig]):
+class HarborMCPAdapter(Toolset[HarborMCPConfig]):
     @property
     def server_name(self) -> str:
         return self.config.server["name"]
+
+    @asynccontextmanager
+    async def serve(
+        self,
+        runtime: Runtime,
+        *,
+        services: Mapping[str, Runtime] | None = None,
+        hosts: Mapping[str, str] | None = None,
+        **kwargs,
+    ) -> AsyncIterator[str]:
+        # A service-backed declaration dials its LAN hostname, not the compose-era
+        # service name: the adapter runs in the harness runtime, where only the
+        # deployment's private-network name for the service VM resolves. The rewrite
+        # must ride the config, because serve_in_runtime hands the child process
+        # this adapter's config verbatim — an instance attribute would never reach it.
+        original = self.config
+        upstream = original.server.get("url")
+        try:
+            if upstream:
+                parsed = urlparse(upstream)
+                # urlparse lowercases .hostname, so a mixed-case service name in the
+                # URL still matches the deployment's hosts mapping; matching on the
+                # raw text would miss it. Rebuilding from parts — instead of a
+                # substring replace — keeps the scheme, credentials, and port intact
+                # even when a service is named like the scheme (for example "http").
+                lan = (hosts or {}).get(parsed.hostname or "")
+                if lan:
+                    netloc = lan
+                    if parsed.port is not None:
+                        netloc = f"{netloc}:{parsed.port}"
+                    if parsed.username is not None:
+                        cred = parsed.username
+                        if parsed.password is not None:
+                            cred = f"{cred}:{parsed.password}"
+                        netloc = f"{cred}@{netloc}"
+                    self.config = original.model_copy(
+                        update={
+                            "server": {
+                                **original.server,
+                                "url": urlunparse(parsed._replace(netloc=netloc)),
+                            }
+                        }
+                    )
+            # Harbor commands and task-local URLs belong to the task environment.
+            port = await serve_in_runtime(self, runtime, exposed=False)
+            host = "localhost" if runtime.network_restricted else "127.0.0.1"
+            yield f"http://{host}:{port}/mcp"
+        finally:
+            self.config = original
 
     async def setup(self) -> None:
         spec = self.config.server
@@ -79,8 +135,12 @@ class HarborMCPToolset(Toolset[HarborMCPConfig]):
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None
     ) -> CallToolResult:
+        if name not in {tool.name for tool in await self.list_tools()}:
+            raise ToolError(
+                f"MCP tool {name!r} is not listed by server {self.server_name!r}"
+            )
         return await self.client.call_tool(name, arguments)
 
 
 if __name__ == "__main__":
-    HarborMCPToolset.run()
+    HarborMCPAdapter.run()

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+requires = ["hatchling==1.33.0", "hatch-vcs==0.5.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -33,11 +33,9 @@ dependencies = [
     "math-verify>=0.8.0",
     "openai>=2.54.0,<3.0.0",
     "prime-tunnel>=0.1.17",
-    "prime-sandboxes>=0.5.7",
+    "prime-sandboxes>=0.5.20",
     "pydantic>=2.12.3",
     "tenacity>=8.5.0",
-    "gepa>=0.0.6",
-    "orjson>=3.10.0",
     "httpx>=0.27.0",
     "httpx2>=2.12.0",
     "h11>=0.16.0",
@@ -46,7 +44,7 @@ dependencies = [
     "prime-pydantic-config[toml]>=0.4.3",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
-    "renderers[multimodal]>=0.2.0",
+    "renderers[multimodal]>=0.4.1",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",
 ]
@@ -60,9 +58,7 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-xdist>=3.8.0",
 ]
-# V1 examples and support packages, resolved from their local sources below.
-# Installed by default (tool.uv.default-groups) so the v1 CLIs (eval <id>, validate) run straight
-# from this repo. The built-in tasksets/harnesses ship inside verifiers (verifiers/v1/...).
+# Install local tasksets by default for vf-run, vf-validate and vf-debug.
 examples = [
     "compact",
     "gsm8k",
@@ -97,7 +93,9 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
-constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0"]
+constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "transformers>=5.22.2"]
+# gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
+override-dependencies = ["pillow>=13.0.0"]
 preview = true
 required-version = ">=0.11.1"
 exclude-newer = "7 days"
@@ -150,7 +148,6 @@ renderers = false
 vf-run = "verifiers.v1.cli.run:main"
 vf-validate = "verifiers.v1.cli.validate:main"
 vf-debug = "verifiers.v1.cli.debug:main"
-vf-gepa = "verifiers.v1.cli.gepa:main"
 
 # hatchling configuration
 [tool.hatch.version]
@@ -197,6 +194,19 @@ Documentation = "https://github.com/primeintellect-ai/verifiers"
 Repository = "https://github.com/primeintellect-ai/verifiers.git"
 Issues = "https://github.com/primeintellect-ai/verifiers/issues"
 
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"logging.getLogger".msg = "Use verifiers.v1.utils.logging.get_logger(__name__) so logs carry episode/trace scope prefixes."
+
+[tool.ruff.lint.per-file-ignores]
+"verifiers/v1/__init__.py" = ["TID251"]
+"verifiers/v1/utils/logging.py" = ["TID251"]
+"verifiers/v1/interception/tunnel/prime.py" = ["TID251"]
+"verifiers/v1/harnesses/utils/core.py" = ["TID251"]
+"tests/**" = ["TID251"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["verifiers"]
 
@@ -219,13 +229,15 @@ markers = [
     "subprocess: integration cells touching the subprocess (host) runtime",
     "docker: integration cells touching the docker runtime",
     "prime: integration cells touching the prime runtime (real sandbox + tunnel)",
-    "colocated: integration cells with a tool server colocated in the harness runtime",
     "service: integration cells with a tool server in a Compose service beside the harness",
     "null: integration cells on the null harness",
+    "antigravity: integration cells on the Antigravity harness",
     "bash: integration cells on the bash harness",
     "claude_code: integration cells on the claude-code harness",
     "openclaw: integration cells on the OpenClaw harness",
+    "opencode: integration cells on the OpenCode harness",
     "hermes_agent: integration cells on the hermes-agent harness",
+    "stirrup: integration cells on the Stirrup harness",
     "deepseek: integration cells on the DeepSeek minimal harness",
     "rlm: integration cells on the rlm harness",
     "kimi_code: integration cells on the kimi-code harness",
@@ -253,6 +265,6 @@ unknown-argument = "warn"
 redundant-cast = "ignore"
 
 [tool.ty.src]
-# verifiers/v1 is vendored (heavily typed upstream for a different checker); it is not part
-# of verifiers' ty gate. environments/ are user-authored envs, also out of scope.
+# Style checks v1 separately against the PR base with scripts/check_v1_types.py.
 exclude = ["environments", "verifiers/v1"]
+

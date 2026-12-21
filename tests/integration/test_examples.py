@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import CI_DECISION_JUDGE, CI_MODEL, CI_REASONING_EFFORT
+from conftest import CI_DECISION_JUDGE, CI_MODEL, CI_REASONING_EFFORT, CI_RETRIES
 from grid import agent_seats
 
 import verifiers.v1 as vf
@@ -22,6 +22,7 @@ ENVIRONMENTS = Path(__file__).parent.parent.parent / "environments"
 
 SKIP_EVAL = {
     "nemo_gym_weather": "not part of the default CI install",
+    "web_search_interception": "needs native web search, which the CI model does not serve",
     # TODO: drop once the CI model's proposer reliably finishes within the caps.
     "proposer_solver": "the CI model's proposer reasons past the token cap",
 }
@@ -83,16 +84,25 @@ def test_eval(taskset: str, tmp_path: Path):
     else:
         pytest.skip("no model API key configured")
 
+    retries_rules_json = json.dumps(
+        [rule.model_dump(exclude_defaults=True) for rule in CI_RETRIES.rules]
+    )
     caps = [
         flag
         for seat in agent_seats(taskset)
-        for flag in (f"--env.{seat}.max-turns", "16")
+        for flag in (
+            f"--env.{seat}.max-turns",
+            "16",
+            f"--env.{seat}.retries.rules",
+            retries_rules_json,
+        )
     ]
     num_tasks = "4" if taskset == "interception" else "1"
     cmd = [
         "uv", "run", "--no-sync", "vf-run", taskset,
         *model,
         "-n", num_tasks, "-r", "1", *caps,
+        "--env.retries.rules", retries_rules_json,
         "--sampling.max-tokens", "4096",
         "--output-dir", str(tmp_path), "--run.dir", "run",
         # Recipe envs run their seats one at a time by default; in parallel, a

@@ -1,8 +1,6 @@
 """Task x agent fit: what refuses before any work happens. `Agent.run` applies
-these per run, on the task the agent actually receives; `SingleAgentEnv` applies
-them at construction where the pairing is statically decidable."""
+these per run, on the task the agent actually receives."""
 
-import logging
 from collections.abc import Collection
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -13,8 +11,9 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.task import Task
 from verifiers.v1.utils.artifacts import validate_artifact_mounts
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def resolve_runtime_config(
@@ -22,9 +21,8 @@ def resolve_runtime_config(
 ) -> RuntimeConfig:
     """Resolve a task's runtime config from `base`: inject the task's `image` (an
     image needs a container — refuse subprocess), apply its network policy, `workdir`,
-    and requested `resources` where the runtime supports them. Precedence: cli/toml >
-    task > default except that restrictions compose; an unsupported resource warns once
-    (deduped via `warned`)."""
+    and requested `resources` where the runtime supports them. A task image overrides the
+    runtime image. Workdir and resource requests only replace default values."""
     config = base
     updates: dict = {}
     if task.data.image is not None:
@@ -65,15 +63,12 @@ def resolve_runtime_config(
             if warned is not None and key not in warned:
                 warned.add(key)
                 logger.warning(
-                    "runtime %r doesn't support resource %r; ignoring it",
-                    config.type,
+                    "Ignoring resource %s - the %s runtime does not support it",
                     resource,
+                    config.type,
                 )
-        elif (
-            getattr(config, resource) == spec.default
-        ):  # still the default → task may set it
+        elif getattr(config, resource) == spec.default:
             updates[resource] = value
-        # else: cli/toml changed it from the default → it wins over the task
     config = config.model_copy(update=updates) if updates else config
     validate_artifact_mounts(config, (a.source for a in task.data.artifacts))
     return config

@@ -11,7 +11,8 @@ the code.
 
 A harness without a capability the behavior needs is collected as a skip with its
 reason (`Harness.EXECUTES_CODE`, `SUPPORTS_MCP`, `SUPPORTS_SKILLS`, resume support via
-`SUPPORTS_RESUME` or a native session).
+`SUPPORTS_RESUME` or a native session). A `memory` need asks the runtime for
+`SUPPORTS_MEMORY_SNAPSHOTS` and the harness for `Harness.SUPPORTS_MEMORY_RESTORE`.
 
 A runtime without a feature the behavior needs (`RuntimeBackend.SUPPORTS_*`, or a
 `NetworkPolicyConfig` for a network policy) skips the cell the same way. That a runtime
@@ -23,8 +24,8 @@ Every cell carries its axes' marks, so `-m` selects subsets:
     uv run pytest tests/integration -n 8 -m "prime and codex"
     uv run pytest tests/integration -n 8 -m prime
 
-`terminus-2` (drives the host tmux) and `browser-use` (needs its Playwright image, which
-prime cannot pull) stay outside the grid.
+`browser-use` (needs its Playwright image, which prime cannot pull) stays outside the
+grid.
 """
 
 from collections.abc import Sequence
@@ -43,11 +44,15 @@ HARNESSES: list[str | dict] = [
     "null",
     "bash",
     "rlm",
-    "codex",
+    "antigravity",
+    # CI's self-hosted Dynamo endpoint rejects the Responses `web_search` tool.
+    {"id": "codex", "web_search": "disabled"},
     "claude-code",
     "hermes-agent",
+    "stirrup",
     "deepseek",
-    "kimi-code",
+    # Prime rejects the `prompt_cache_key` Kimi sends on chat completions.
+    {"id": "kimi-code", "dialect": "responses"},
     "pi",
     "openclaw",
     "opencode",
@@ -62,27 +67,44 @@ RUNTIME_FEATURES = {
     "container": "task images",
     "user": "running as another user",
     "network": "network policies",
-    "expose": "port exposure",
     "compose": "Compose services",
     "services": "native service VMs",
+    "memory": "memory snapshots",
 }
+
 
 # Harness dialects that cannot run against the CI model yet.
 # TODO: drop each entry once its fix lands.
 CI_MODEL_GAPS = {
+    (
+        "antigravity",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
     ("kimi-code", "chat_completions"): "Prime rejects Kimi chat prompt_cache_key",
+    (
+        "kimi-code",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("opencode", "gemini_interactions"): "CI model does not serve Gemini Interactions",
+    (
+        "opencode",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
+    ("pi", "gemini_generate_content"): "CI model does not serve Gemini generateContent",
 }
 
 
 # Harnesses whose program rewrites earlier turns by design, so a rollout can record
 # several branches. Each test names the ones it lets fork. Recheck on version bumps.
 FORKS = {
+    # OpenAI gateway converter drops assistant reasoning_content/reasoning on replay.
+    "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
-    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",
-    # Drops historical runtime-context messages and can relocate the current
-    # prompt's context around user turns.
-    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.10.9/src/agents/internal-runtime-context.ts#L403-L513",
+    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L92-L103",
+    # Rewrites a replayed Responses call id that lacks the `call_` prefix and drops
+    # its paired item id, so the replayed tool call differs from the sampled one.
+    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.12.17/packages/ai/src/transports/openai-responses-tool-call-id-shape.ts#L21-L51",
 }
 
 
@@ -93,8 +115,27 @@ def assert_one_branch(
     assert set(forks) <= FORKS.keys(), (
         f"no FORKS reason for {set(forks) - FORKS.keys()}"
     )
-    if harness.id not in forks:
-        assert trace.num_branches == 1, f"{trace.num_branches} branches"
+    if harness.id in forks or trace.num_branches == 1:
+        return
+    first_child: dict[int | None, int] = {}
+    errors = [f"{error.type}: {error.message[:500]}" for error in trace.errors]
+    for i, node in enumerate(trace.nodes):
+        first = first_child.setdefault(node.parent, i)
+        if first != i:
+            sibling = trace.nodes[first]
+            a, b = sibling.message, node.message
+            fields = type(a).model_fields.keys() | type(b).model_fields.keys()
+            changed = sorted(
+                k for k in fields if getattr(a, k, None) != getattr(b, k, None)
+            )
+            if sibling.tools != node.tools:
+                changed.append("tools")
+            pytest.fail(
+                f"{trace.num_branches} branches at parent {node.parent}, "
+                f"nodes {first} ({a.role}) and {i} ({b.role}), differing fields {changed}, "
+                f"errors {errors}"
+            )
+    pytest.fail(f"{trace.num_branches} branches, errors {errors}")
 
 
 def agent_seats(taskset: str, env_id: str = "") -> list[str]:
@@ -142,8 +183,8 @@ def supports(runtime: str, feature: str) -> bool:
     flag = {
         "container": "SUPPORTS_TASK_IMAGES",
         "user": "SUPPORTS_USER_SWITCHING",
-        "expose": "SUPPORTS_PORT_EXPOSURE",
         "compose": "SUPPORTS_COMPOSE",
+        "memory": "SUPPORTS_MEMORY_SNAPSHOTS",
     }[feature]
     return getattr(runtime_cls(runtime), flag)
 
@@ -173,6 +214,8 @@ def unsupported(
         return f"{name} has no native skill support"
     if "resume" in needs and not resumes(cls):
         return f"{name} cannot resume an exchange"
+    if "memory" in needs and not cls.SUPPORTS_MEMORY_RESTORE:
+        return f"{name} cannot continue from a memory snapshot"
     runtime_needs = (*(("container",) if cls.NEEDS_CONTAINER else ()), *needs)
     for feature in runtime_needs:
         if feature in RUNTIME_FEATURES and not supports(runtime, feature):
@@ -277,15 +320,15 @@ def skip_harness(cells: list, harness: str, reason: str) -> list:
 
 def placements(
     harness_runtimes: tuple[str, ...] = ("prime",),
-    tool_runtimes: tuple[str, ...] = ("colocated", "subprocess", "prime"),
+    tool_runtimes: tuple[str, ...] = ("subprocess", "prime"),
     *,
     shared: bool = False,
 ) -> list:
-    """`(harness_runtime, tool_runtime)` cells for a tool server placed colocated in the
-    harness's box, in a native service VM beside it (`service`), or in its own runtime
+    """`(harness_runtime, tool_runtime)` cells for a tool server placed in a native
+    service VM beside the harness (`service`), or in its own runtime
     (on Prime beside a Prime harness, a VM on the rollout's private network). A
     `subprocess` tool runtime is a server on the host, reached from the sandbox through
-    the tunnel. A `shared` server runs once per eval, so it joins no rollout's network."""
+    the tunnel. A `shared` Prime server runs once per eval on its own LAN."""
     cells = []
     for harness_runtime in harness_runtimes:
         for tool_runtime in tool_runtimes:
@@ -293,11 +336,8 @@ def placements(
             reason = None
             if tool_runtime == "service":
                 reason = unsupported("null", harness_runtime, ("services",))
-            # Beside a Prime harness, a rollout's Prime server joins its private network.
-            elif tool_runtime != "colocated" and not (
-                not shared and tool_runtime == harness_runtime == "prime"
-            ):
-                reason = unsupported("null", tool_runtime, ("expose",))
+            elif tool_runtime == "prime" and harness_runtime != "prime":
+                reason = "a Prime tool server requires a Prime consumer"
             if reason:
                 marks.append(pytest.mark.skip(reason=reason))
             cells.append(
@@ -305,12 +345,7 @@ def placements(
                     harness_runtime,
                     tool_runtime,
                     marks=marks,
-                    id=f"harness-in-{harness_runtime}-with-tool-"
-                    + (
-                        "colocated"
-                        if tool_runtime == "colocated"
-                        else f"in-{tool_runtime}"
-                    ),
+                    id=f"harness-in-{harness_runtime}-with-tool-in-{tool_runtime}",
                 )
             )
     return cells

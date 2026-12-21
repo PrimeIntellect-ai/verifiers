@@ -32,20 +32,22 @@ def requires_tunnel(
     """Whether the interception must be exposed via a tunnel — some consumer is off the
     host network: the harness itself, a live `shared` server in a remote runtime, or a
     tool server config placing one there (each reaches the `/state` channel from
-    its own runtime). Skipped as non-consumers: a `colocated` server (shares the
-    harness's runtime, covered by `harness_is_local`), a config-`url` server (external —
+    its own runtime). Task-format adapters share the harness's locality. Skipped as
+    non-consumers: a config-`url` server (external —
     it connects out), and an `external` shared server (outside the state machinery
     entirely). False means every consumer reaches the server at localhost."""
+    from verifiers.v1.mcp.toolset import BaseToolsetConfig
+
     if not harness_is_local:
         return True
     if any(not s.external and not s.local for s in shared):
         return True
-    for config in server_configs:
-        if getattr(config, "url", None) or config.colocated:
-            continue
-        if not runtime_is_local(config.runtime):
-            return True
-    return False
+    return any(
+        isinstance(config, BaseToolsetConfig)
+        and not config.url
+        and not runtime_is_local(config.runtime)
+        for config in server_configs
+    )
 
 
 def make_interception(
@@ -75,7 +77,8 @@ async def serve_interception(
     """A slot on the shared interception when one was injected (its owner keeps the
     lifecycle), else on a per-rollout `InterceptionServer` owned — brought up and torn
     down — by the caller's context."""
-    if interception is not None:
+    # A remote runtime cannot reach a loopback-only shared interception.
+    if interception is not None and (runtime.is_local or interception.requires_tunnel):
         async with interception.acquire(session) as slot:
             yield slot
         return

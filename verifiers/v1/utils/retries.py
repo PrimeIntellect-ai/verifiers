@@ -13,7 +13,8 @@ both off by default.
 from __future__ import annotations
 
 import asyncio
-import logging
+import hashlib
+import json
 import random
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -29,17 +30,20 @@ from tenacity import (
 )
 
 from verifiers.v1.configs.retries import RetryConfig, RetryRule
+from verifiers.v1.utils.format import format_time
+from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.episode import Episode
     from verifiers.v1.trace import Error
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def backoff(attempt: int) -> float:
-    """Exponential backoff with full jitter (same curve as `retrying()`'s)."""
-    return min(0.5 * 2**attempt, 30.0) * (0.5 + random.random())
+    """Multiply the capped exponential delay (up to 30 s) by a factor in [0.5, 1.5)."""
+    delay = 30.0 if attempt >= 6 else 0.5 * 2**attempt
+    return delay * (0.5 + random.random())
 
 
 def retrying(
@@ -57,12 +61,12 @@ def retrying(
     def _log(state: RetryCallState) -> None:
         exc = state.outcome.exception()
         logger.warning(
-            "retrying %s (retry %d/%d) after error: %s: %s",  # name too — some errors stringify empty
+            "Retrying %s (attempt %d/%d) - %s: %s",
             label or getattr(state.fn, "__name__", "call"),
-            state.attempt_number,
-            retries,
-            type(exc).__name__,
-            exc,
+            state.attempt_number + 1,
+            retries + 1,
+            type(exc).__name__,  # some errors stringify empty
+            clip(str(exc)),
         )
 
     return AsyncRetrying(
@@ -82,10 +86,47 @@ class RetryState:
         # Each retry consumes one finite budget, so their sum bounds the run.
         self.max_retries = sum(rule.max_retries for rule in self.rules)
         self.used = [0] * len(self.rules)
+        self._inactive: dict[str, int] = {}
         self.patterns = [
             re.compile(rule.message) if rule.message is not None else None
             for rule in self.rules
         ]
+
+    def _key(self, index: int) -> str:
+        # Keep counters attached to their matchers across rule reordering and
+        # budget changes. Do not copy message patterns into checkpoint metadata.
+        if index == len(self.rules) - 1:
+            return "default"
+        rule = self.rules[index]
+        statuses = (
+            sorted(set(rule.status_code), key=str)
+            if rule.status_code is not None
+            else None
+        )
+        data = json.dumps((rule.type, statuses, rule.message))
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def snapshot(self) -> dict[str, int]:
+        """Counters for the retry rules that admitted another attempt."""
+        return self._inactive | {self._key(i): n for i, n in enumerate(self.used) if n}
+
+    def restore(self, usage: dict[str, int]) -> None:
+        for key, count in usage.items():
+            if key != "default" and not re.fullmatch("[a-f0-9]{64}", key):
+                raise ValueError("invalid saved retry rule")
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid saved retry count")
+        # Keep history even if a rule is disabled or removed temporarily.
+        # Only the first of two identical matchers can admit a retry.
+        self._inactive = usage.copy()
+        self.used = [
+            self._inactive.pop(self._key(i), 0) for i in range(len(self.rules))
+        ]
+
+    @property
+    def spent(self) -> int:
+        """Count only the current budget consumed by each rule."""
+        return sum(min(n, rule.max_retries) for n, rule in zip(self.used, self.rules))
 
     def next_error(self, errors: Iterable[Error]) -> Error | None:
         """Consume one retry for the first eligible error in capture order.
@@ -122,9 +163,8 @@ async def run_episode_with_retry(
     retry: RetryConfig,
 ) -> Episode:
     """Run one episode (each attempt builds a fresh one under the same id),
-    retrying while it ends with a retryable error. When the final attempt fails
-    too, the earlier attempts' errors are prepended so the episode shows the full
-    history; a final good attempt returns clean."""
+    retrying while it ends with a retryable error. Earlier attempts' errors are
+    prepended onto the final episode so it carries the full history."""
     history: list = []
     state = RetryState(retry)
     for attempt in range(state.max_retries + 1):
@@ -142,12 +182,12 @@ async def run_episode_with_retry(
             history.extend(trace.errors)
         delay = backoff(attempt)
         logger.warning(
-            "retrying episode %s (retry %d/%d) in %.1fs after error: %s",
-            final.id,
-            attempt + 1,
-            state.max_retries,
-            delay,
+            "Retrying episode in %s (attempt %d/%d) - %s: %s",
+            format_time(delay),
+            attempt + 2,
+            state.max_retries + 1,
             cause.type,
+            clip(cause.message),
         )
         await asyncio.sleep(delay)
     if history:

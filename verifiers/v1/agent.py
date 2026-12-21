@@ -10,11 +10,12 @@ server; un-entered, each run brings its own."""
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Generic, Literal, Self, cast
+from functools import partial
+from typing import Any, Generic, Literal, Self, cast
 from weakref import WeakValueDictionary
 
 from typing_extensions import TypeVar
@@ -22,29 +23,34 @@ from typing_extensions import TypeVar
 from verifiers.v1.clients import (
     EvalClientConfig,
     ModelContext,
+    ModelRoute,
 )
 from verifiers.v1.configs.agent import (
     AgentConfig,
+    RolloutCheckpointConfig,
     TimeoutConfig,
     agent_config_fields,
     resolve_agent,
 )
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects import parse_message
+from verifiers.v1.errors import RolloutError, TaskError, boundary
 from verifiers.v1.harness import Harness
 from verifiers.v1.interception import Interception, InterceptionServer
 from verifiers.v1.mcp import SharedToolServer
+from verifiers.v1.restore import CallKey, EpisodeCalls, open_restore, unsaveable
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.runtimes import (
     Runtime,
     RuntimeConfig,
+    Snapshot,
     backend_cls,
     provision_backend,
     runtime_is_local,
 )
 from verifiers.v1.session import RolloutLimits
 from verifiers.v1.task import Task
-from verifiers.v1.trace import Trace
+from verifiers.v1.trace import Checkpoint, Error, Trace
 from verifiers.v1.types import (
     AssistantMessage,
     Messages,
@@ -57,16 +63,29 @@ from verifiers.v1.utils.compile import (
     resolve_runtime_config,
     validate_pairing,
 )
+from verifiers.v1.utils.decorators import invoke
+from verifiers.v1.utils.format import format_time
+from verifiers.v1.utils.logging import (
+    clip,
+    get_logger,
+    scope,
+    short_id,
+)
 from verifiers.v1.utils.retries import RetryState, backoff
 
 __all__ = ["Agent", "AgentConfig", "Agents", "TimeoutConfig", "make_agent"]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+# (harness id, runtime type) pairs already warned that they take no checkpoints.
+_checkpointing_warned: set[tuple[str, str]] = set()
 
 # Only nested runs in this scoring attempt participate in its rollback.
 _scoring_runs: ContextVar[list[tuple["_EpisodeAgent", Trace]] | None] = ContextVar(
     "scoring_runs", default=None
 )
+# The episode call whose scoring runs now, for the calls it makes.
+_scoring_call: ContextVar[CallKey | None] = ContextVar("scoring_call", default=None)
 
 
 def resolve_rollout_timeouts(timeout: TimeoutConfig, task: Task) -> RolloutTimeouts:
@@ -87,6 +106,16 @@ def resolve_rollout_timeouts(timeout: TimeoutConfig, task: Task) -> RolloutTimeo
             else task.data.timeout.scoring
         ),
     )
+
+
+def _check_artifact_runtime(runtime_config: RuntimeConfig) -> None:
+    """Artifact collection reads the task's paths out of the box, so the box needs a
+    filesystem of its own."""
+    if not backend_cls(runtime_config).SUPPORTS_TASK_IMAGES:
+        raise TypeError(
+            "artifact collection requires a runtime with its own filesystem; the "
+            f"{runtime_config.type} runtime cannot run images"
+        )
 
 
 def _check_borrowed_placement(
@@ -138,11 +167,11 @@ def _check_borrowed_placement(
     box_image = getattr(runtime.config, "image", None)
     if box_image != task.data.image:
         logger.warning(
-            "task %r requires image %r, but borrowed box %r runs %r; a borrowed box "
-            "is never re-provisioned, so the run proceeds in the box's world",
+            "Running task %s in borrowed box %s on its image - the task requires %s "
+            "but the box runs %s, and a borrowed box is never re-provisioned",
             task.data.idx,
-            task.data.image,
             runtime.name,
+            task.data.image,
             box_image,
         )
 
@@ -175,6 +204,14 @@ class Segment:
         return ""
 
 
+def _as_messages(message: str | Messages) -> Messages:
+    if isinstance(message, str):
+        return [UserMessage(content=message)]
+    # A turn's messages may arrive typed or as wire dicts (env code naturally
+    # writes `{"role": "user", ...}`); the trace speaks typed, so normalize.
+    return [parse_message(m) if isinstance(m, dict) else m for m in message]
+
+
 @dataclass
 class _PendingMessage:
     text: str
@@ -182,6 +219,63 @@ class _PendingMessage:
     receipt: dict | None = None
     error: BaseException | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class AgentRun:
+    """One execution scheduled by Agent.start(), including its retry attempts."""
+
+    def __init__(self, execute: Callable[[Self], Coroutine[Any, Any, Trace]]) -> None:
+        self._active: Rollout | None = None
+        self._taken: dict[str, tuple[str, dict]] = {}
+        self._lock = asyncio.Lock()
+        self._deliveries: set[asyncio.Task[dict]] = set()
+        self._task = asyncio.create_task(execute(self))
+
+    async def wait(self) -> Trace:
+        """Wait for the final trace. Cancelling this wait also cancels the run."""
+        return await self._task
+
+    async def steer(self, message: str, *, message_id: str | None = None) -> dict:
+        """Send input to the current attempt. Accepted receipts identify the attempt."""
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("delivery requires a nonempty user message")
+        # Capture the attempt before waiting for other deliveries.
+        delivery = asyncio.create_task(self._deliver(self._active, message, message_id))
+        self._deliveries.add(delivery)
+        delivery.add_done_callback(self._delivery_done)
+        return dict(await asyncio.shield(delivery))
+
+    def _delivery_done(self, delivery: asyncio.Task[dict]) -> None:
+        self._deliveries.discard(delivery)
+        if not delivery.cancelled():
+            delivery.exception()  # The caller may have cancelled its wait for this receipt.
+
+    async def _deliver(
+        self, run: Rollout | None, message: str, message_id: str | None
+    ) -> dict:
+        async with self._lock:
+            if message_id is not None and message_id in self._taken:
+                previous, receipt = self._taken[message_id]
+                if previous != message:
+                    raise ValueError(
+                        "steering message ID reused with different content"
+                    )
+                return receipt
+            if run is None or run is not self._active:
+                return {"outcome": "promptRequired", "reason": "noRunningTurn"}
+            try:
+                receipt = await run.steer(message, message_id=message_id)
+            except NotImplementedError:
+                raise
+            except RuntimeError:
+                if run.closed or not run.ok:
+                    return {"outcome": "promptRequired", "reason": "noRunningTurn"}
+                raise
+            if receipt.get("outcome") == "injected":
+                receipt = {**receipt, "attempt": run.trace.attempt}
+                if message_id is not None:
+                    self._taken[message_id] = (message, receipt)
+            return receipt
 
 
 class Interaction:
@@ -494,13 +588,9 @@ class Interaction:
                 "a bare turn() before answering (or hand the interaction a task "
                 "with `prompt=None` to open the conversation yourself)"
             )
-        messages: Messages | None = None
-        if isinstance(message, str):
-            messages = [UserMessage(content=message)]
-        elif message is not None:
-            # A turn's messages may arrive typed or as wire dicts (env code naturally
-            # writes `{"role": "user", ...}`); the trace speaks typed, so normalize.
-            messages = [parse_message(m) if isinstance(m, dict) else m for m in message]
+        messages: Messages | None = (
+            _as_messages(message) if message is not None else None
+        )
         self._started = True
         turns_before = self.trace.num_turns
         nodes_before = len(self.trace.nodes)
@@ -537,8 +627,8 @@ class Agent:
     """A configured harness + model + runtime policy, runnable on any task.
 
     Built from an `AgentConfig` alone; `interception=` injects a live resource to
-    borrow — its owner keeps the lifecycle. The endpoint stays config: each rollout
-    builds and closes its own `Client`, so an agent holds no transport. The config's
+    borrow — its owner keeps the lifecycle. The endpoint stays config: the interception
+    server owns the `Client`, so an agent holds no transport. The config's
     `runtime` is a *policy*: each `run` provisions a fresh box from it, resolved
     per task; `run(runtime=...)` places the run into an existing box instead
     (borrowed boxes are never started or torn down by the run)."""
@@ -571,6 +661,8 @@ class Agent:
             sampling=config.sampling,
         )
         self._closed = False
+        # The name in this agent's log prefix; an episode names it after its role.
+        self._log_name: str | None = None
         self.runtime_config: RuntimeConfig = config.runtime
         self.interception = interception
         self.limits = RolloutLimits(
@@ -641,6 +733,25 @@ class Agent:
             return self._server
         return None
 
+    def _checkpointing(self) -> RolloutCheckpointConfig | None:
+        """The checkpoint config when this harness on this runtime can take and restore
+        checkpoints; otherwise None, with a warning once per harness and runtime."""
+        config = self.config.checkpoint
+        if config is None:
+            return None
+        reason = unsaveable(self.config, self.harness)
+        if reason is None:
+            return config
+        key = (self.harness.config.id, self.config.runtime.type)
+        if key not in _checkpointing_warned:
+            _checkpointing_warned.add(key)
+            logger.warning(
+                "rollout checkpointing is off: %s; a failed rollout retries from the "
+                "start",
+                reason,
+            )
+        return None
+
     def _check_resume_support(self) -> None:
         # Multi-turn capability is derived: a harness needs transcript replay, a
         # native resume implementation, or a rollout-scoped session implementation.
@@ -667,6 +778,8 @@ class Agent:
         on_trace: Callable[[Trace], None] | None = None,
         collect_artifacts: bool = False,
         on_score: Callable[[Trace, Runtime], Awaitable[None]] | None = None,
+        route: ModelRoute | None = None,
+        restore: dict[str, Any] | None = None,
     ) -> Trace:
         """Run this agent on `task` once and return the trace: one segment — the
         program runs on the task's prompt until it exits (a multi-turn exchange
@@ -675,98 +788,373 @@ class Agent:
         owner, counted in the pairing check; `on_trace` observes the trace the
         moment it's minted, before any I/O. `collect_artifacts` captures the task's
         declared artifacts after its finalizer while its container runtime is still
-        alive. Retries whole while the trace ends with a retryable error
-        (`config.retries`) — never into a borrowed box; every attempt's trace keeps
-        the run's id with its own `attempt`, and the final trace keeps earlier
-        attempts' errors. `on_score(trace, runtime)` runs after task scoring in
-        the selected verifier workspace, inside its timeout and retry boundary."""
+        alive. Retries while the trace ends with a retryable error (`config.retries`)
+        — never into a borrowed box. A retry restores the failed attempt's newest
+        restorable checkpoint when it has one (`config.checkpoint`, on a runtime and a
+        harness that support it), keeping that trace and its turns up to there; a
+        checkpoint whose restore failed is skipped, and without one the retry starts
+        over. Every attempt's trace keeps the run's id with its own `attempt`, and the
+        final trace keeps every attempt's errors. `on_score(trace, runtime)` runs after
+        task scoring in the selected verifier workspace, inside its timeout and retry
+        boundary. `route` is where its model turns go, from the agent's model, client
+        and sampling unless given; the caller may change it while the rollout runs
+        (`ModelRoute.update`), and a retry takes it as it is then. `restore` continues
+        a rollout another process saved (`save_all`) instead of starting one: its
+        trace, in a new box from its memory checkpoint; the episode's saved trace
+        (`RunSlot.restore`) is taken the same way."""
+        return await self._run(
+            None,
+            task,
+            runtime=runtime,
+            tools=tools,
+            on_trace=on_trace,
+            collect_artifacts=collect_artifacts,
+            on_score=on_score,
+            route=route,
+            restore=restore,
+        )
+
+    def start(
+        self,
+        task: Task,
+        *,
+        runtime: Runtime | None = None,
+        tools: Mapping[str, SharedToolServer] | None = None,
+        on_trace: Callable[[Trace], None] | None = None,
+        collect_artifacts: bool = False,
+        on_score: Callable[[Trace, Runtime], Awaitable[None]] | None = None,
+        route: ModelRoute | None = None,
+        restore: dict[str, Any] | None = None,
+    ) -> AgentRun:
+        """Schedule a rollout and return the object used to steer it and await its trace."""
+        return AgentRun(
+            partial(
+                self._run,
+                task=task,
+                runtime=runtime,
+                tools=tools,
+                on_trace=on_trace,
+                collect_artifacts=collect_artifacts,
+                on_score=on_score,
+                route=route,
+                restore=restore,
+            )
+        )
+
+    async def _run(
+        self,
+        handle: AgentRun | None,
+        task: Task,
+        *,
+        runtime: Runtime | None = None,
+        tools: Mapping[str, SharedToolServer] | None = None,
+        on_trace: Callable[[Trace], None] | None = None,
+        collect_artifacts: bool = False,
+        on_score: Callable[[Trace, Runtime], Awaitable[None]] | None = None,
+        route: ModelRoute | None = None,
+        restore: dict[str, Any] | None = None,
+        on_retry: Callable[[bool], None] | None = None,
+        on_lost: Callable[[], None] | None = None,
+    ) -> Trace:
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
+        route = route or ModelRoute(self.ctx)
         retry = self.config.retries
         retry_state = RetryState(retry)
-        history: list = []
-        trace_id = uuid.uuid4().hex
-        for attempt in range(retry_state.max_retries + 1):
-            trace = await self._run_once(
-                task,
-                runtime,
-                tools,
-                on_trace,
-                collect_artifacts,
-                on_score,
-                trace_id=trace_id,
-                attempt=attempt + 1,
-            )
-            if attempt == retry_state.max_retries or trace.ok:
-                break
-            if runtime is not None:
+        checkpointing = self._checkpointing()
+        trace_id = uuid.uuid4().hex  # one id for the run across its attempts
+        history: list[Error] = []  # errors of the attempts started over from
+        trace: Trace | None = None
+        target: Checkpoint | None = None  # the checkpoint the next attempt restores
+        first_attempt = 0  # the attempts the trace made before this run
+        offered: str | None = None  # the checkpoint of the owner's saved trace
+        if restore is not None:
+            if checkpointing is None:
                 logger.warning(
-                    "not retrying the rollout on a borrowed box (its state is no "
-                    "longer the task's start state); the error stands"
+                    "Starting rollout %s over: this agent takes no checkpoints, so it "
+                    "cannot continue from its saved trace",
+                    restore.get("id"),
                 )
-                break
-            cause = retry_state.next_error(trace.errors)
-            if cause is None:
-                break
-            history.extend(trace.errors)
-            delay = backoff(attempt)
-            logger.warning(
-                "retrying agent rollout (retry %d/%d) in %.1fs after error: %s",
-                attempt + 1,
-                retry_state.max_retries,
-                delay,
-                cause.type,
-            )
-            await asyncio.sleep(delay)
+                if on_retry is not None:
+                    on_retry(False)
+            else:
+                trace, target = open_restore(restore, task)
+                offered = target.id
+                trace_id = trace.id
+                first_attempt = trace.attempt
+                if target.session and "retry_usage" in target.session:
+                    retry_state.restore(target.session["retry_usage"])
+                if on_trace is not None:
+                    on_trace(trace)
+        snapshots: dict[str, Snapshot] = {}  # every box snapshot any attempt took
+        deleted: set[str] = set()
+        failed_restores: set[str] = set()
+        run: Rollout | None = None
+        # The `finally` also covers a cancellation between attempts, when no rollout is
+        # open to delete them on abort.
+        spent = retry_state.spent
+        budget = retry_state.max_retries - spent
+        # Built once: every attempt runs the same harness instance, so per-run harness
+        # state (RLM's skill home) is the one a restored box holds.
+        params = self._rollout_params(task, runtime, dict(tools or {}), route)
+        attempt = 0
+        with scope(trace=short_id(trace_id), agent=self._log_name):
+            try:
+                while True:
+                    restoring_from = (
+                        (trace, target)
+                        if trace is not None and target is not None
+                        else None
+                    )
+                    # This attempt's own errors decide — a restored trace still carries
+                    # the earlier attempts'.
+                    seen = (
+                        len(restoring_from[0].errors)
+                        if restoring_from is not None
+                        else 0
+                    )
+                    run = await self._run_once(
+                        task,
+                        params,
+                        on_trace,
+                        collect_artifacts,
+                        on_score,
+                        handle,
+                        trace_id=trace_id,
+                        attempt=first_attempt + attempt + 1,
+                        retry_usage=retry_state.snapshot(),
+                        earlier_errors=tuple(history),
+                        restore=restoring_from,
+                        checkpoint=checkpointing,
+                    )
+                    trace = run.trace
+                    snapshots.update((s.id, s) for s in run.rewound_snapshots)
+                    # An owner's snapshots (`save_all`) are the owner's to delete.
+                    snapshots.update(
+                        (s.id, s)
+                        for c in trace.checkpoints
+                        if not c.pinned
+                        for s in c.snapshots.values()
+                    )
+                    for c in trace.checkpoints:
+                        if c.pinned:
+                            for s in c.snapshots.values():
+                                snapshots.pop(s.id, None)
+                    deleted.update(run.deleted_snapshots)
+                    # A run that continues its scoring makes no turns: only a box that
+                    # never came back means its restore led nowhere.
+                    if target is not None and (
+                        any(error.stage == "setup" for error in trace.errors[seen:])
+                        or (
+                            not trace.ok
+                            and not run.resumes_scoring
+                            and run.restored_turns is not None
+                            and trace.num_turns <= run.restored_turns
+                        )
+                    ):
+                        # The restore led nowhere: the box never ran from it, or the
+                        # attempt failed before its first new turn. The next retry
+                        # steps back to an older snapshot, or starts over.
+                        failed_restores.add(target.id)
+                    if trace.ok:
+                        break
+                    if (
+                        target is not None
+                        and target.id == offered
+                        and target.id in failed_restores
+                    ):
+                        if runtime is not None:
+                            # A borrowed box holds what the lost attempt did: a run
+                            # that starts over there would build on it. The owner
+                            # starts over instead (`on_lost`).
+                            logger.warning(
+                                "Not starting rollout over on a borrowed box: saved "
+                                "trace %s led nowhere",
+                                target.id,
+                            )
+                            if on_lost is not None:
+                                on_lost()
+                            break
+                        # The owner's saved trace is an offer, not an attempt of
+                        # this run: without it the rollout would have started over,
+                        # so it does that now and keeps its retries.
+                        logger.warning(
+                            "Starting rollout over: saved trace %s led nowhere - %s",
+                            target.id,
+                            clip(trace.errors[-1].message) if trace.errors else "",
+                        )
+                        history.extend(trace.errors)
+                        target = None
+                        attempt += 1
+                        budget += 1
+                        if on_retry is not None:
+                            on_retry(False)
+                        continue
+                    if attempt >= budget:
+                        break
+                    if runtime is not None:
+                        logger.warning(
+                            "Not retrying rollout on a borrowed box - its state is no "
+                            "longer the task's start state"
+                        )
+                        break
+                    cause = retry_state.next_error(trace.errors[seen:])
+                    if cause is None:
+                        break
+                    target = next(
+                        (
+                            c
+                            for c in reversed(trace.checkpoints)
+                            if c.time.end
+                            and not c.deleted
+                            # An owner's snapshot is the owner's to delete at any
+                            # time, except the one it offered this run.
+                            and (not c.pinned or c.id == offered)
+                            and c.id not in failed_restores
+                        ),
+                        None,
+                    )
+                    if target is None:
+                        history.extend(trace.errors)
+                    if on_retry is not None:
+                        on_retry(target is not None and target.id == offered)
+                    delay = backoff(spent + attempt)
+                    logger.warning(
+                        "Retrying rollout in %s (attempt %d/%d) from %s - %s: %s",
+                        format_time(delay),
+                        attempt + 2,
+                        budget + 1,
+                        f"checkpoint {target.id}"
+                        if target is not None
+                        else "the start",
+                        cause.type,
+                        clip(cause.message),
+                    )
+                    await asyncio.sleep(delay)
+                    attempt += 1
+            finally:
+                # The run is final (or cancelled): delete every snapshot left. Every box
+                # is gone by now, so the platform refuses none of them.
+                drop = [
+                    snapshot
+                    for snapshot_id, snapshot in sorted(snapshots.items())
+                    if snapshot_id not in deleted
+                ]
+                if drop and run is not None and run.runtime is not None:
+                    try:
+                        run.record_deleted(
+                            await run_shielded(
+                                run.runtime.backend.discard_snapshots(drop)
+                            )
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to discard snapshots - %s: %s",
+                            type(e).__name__,
+                            e,
+                            exc_info=logger.isEnabledFor(logging.DEBUG),
+                        )
+        assert trace is not None and run is not None
+        for node in trace.nodes:
+            node.renderer_token_ids = None
         if history:
             # The full history rides the final trace either way; success is the
             # `ok` stamp, never errors-emptiness.
             trace.errors = history + trace.errors
+            trace._earlier_errors = ()
         return trace
 
     async def _run_once(
         self,
         task: Task,
-        runtime: Runtime | None,
-        shared_tools: Mapping[str, SharedToolServer] | None,
+        params: dict[str, Any],
         on_trace: Callable[[Trace], None] | None,
         collect_artifacts: bool,
         on_score: Callable[[Trace, Runtime], Awaitable[None]] | None,
+        handle: AgentRun | None,
         *,
         trace_id: str,
         attempt: int,
-    ) -> Trace:
-        params = self._rollout_params(task, runtime, dict(shared_tools or {}))
-        if (
-            collect_artifacts
-            and not backend_cls(params["runtime_config"]).SUPPORTS_TASK_IMAGES
-        ):
-            raise TypeError(
-                "artifact collection requires a runtime with its own filesystem; the "
-                f"{params['runtime_config'].type} runtime cannot run images"
-            )
+        retry_usage: dict[str, int],
+        earlier_errors: tuple[Error, ...],
+        restore: tuple[Trace, Checkpoint] | None = None,
+        checkpoint: RolloutCheckpointConfig | None = None,
+    ) -> Rollout:
+        if collect_artifacts:
+            _check_artifact_runtime(params["runtime_config"])
         run = Rollout(
             task=task,
             on_trace=on_trace,
             collect_artifacts=collect_artifacts,
             on_score=on_score,
             trace_id=trace_id,
+            restore=restore,
+            checkpoint=checkpoint,
             attempt=attempt,
             **params,
         )
+        run.trace._retry_usage = retry_usage
+        run.trace._earlier_errors = earlier_errors
         try:
-            if await run.open():
-                await run.step()
+            # A run that continues its scoring goes straight to it.
+            if await run.open() and not run.resumes_scoring:
+                if handle is not None:
+                    handle._active = run
+                try:
+                    continuable = (
+                        await run.restore() if restore is not None else await run.step()
+                    )
+                    while continuable and run.runtime is not None:
+                        loop = asyncio.get_running_loop()
+                        budget = run._agent_time_remaining
+                        started = loop.time()
+                        deadline = asyncio.timeout(
+                            max(0.0, budget) if budget is not None else None
+                        )
+                        try:
+                            async with (
+                                deadline,
+                                boundary(TaskError, "task nudge"),
+                            ):
+                                nudge = await invoke(
+                                    task.nudge,
+                                    {
+                                        "trace": run.trace,
+                                        "runtime": run.runtime,
+                                        "deployment": run.deployment,
+                                    },
+                                )
+                                messages = (
+                                    _as_messages(nudge) if nudge is not None else None
+                                )
+                        except TimeoutError as exc:
+                            if deadline.expired():
+                                run.timeout("agent")
+                            else:
+                                run.fail(exc, stage="agent")
+                            break
+                        except RolloutError as exc:
+                            run.fail(exc, stage="agent")
+                            break
+                        finally:
+                            elapsed = max(0.0, loop.time() - started)
+                            run._agent_time_spent += elapsed
+                            if budget is not None:
+                                run._agent_time_remaining = max(0.0, budget - elapsed)
+                        if messages is None:
+                            break
+                        continuable = await run.step(messages)
+                finally:
+                    if handle is not None:
+                        handle._active = None
                 if run.ok:
                     run.trace.stop("agent_completed")
-            trace = await run.close()
+            await run.close()
         except BaseException:
             # Finish cleanup even if another cancellation arrives during abort().
             await run_shielded(run.abort())
             raise
-        if trace.agent.runtime is not None:
-            trace.agent.runtime.borrowed = runtime is not None
-        return trace
+        return run
 
     @asynccontextmanager
     async def interaction(
@@ -776,6 +1164,8 @@ class Agent:
         runtime: Runtime | None = None,
         tools: Mapping[str, SharedToolServer] | None = None,
         on_trace: Callable[[Trace], None] | None = None,
+        collect_artifacts: bool = False,
+        route: ModelRoute | None = None,
     ) -> AsyncIterator[Interaction]:
         """Interact with this agent turn-by-turn: a full rollout of `task` where
         the CALLER is the run's user — the one exchange surface. Yields an
@@ -791,7 +1181,8 @@ class Agent:
         caller's to hide: hand the interaction a task whose `data.prompt` is None
         and keep the scenario on a scoring-side field (the user-sim env's contract).
 
-        `runtime` and `tools` borrow live resources from their owners, just as
+        `runtime` and `tools` borrow live resources from their owners, and
+        `collect_artifacts` captures the task's declared artifacts at close, just as
         they do for `run()`; an env supplies its taskset's shared tools
         automatically for tasks loaded from that taskset.
 
@@ -801,41 +1192,50 @@ class Agent:
         included. A failure while opening the rollout raises before the context
         is entered (the failed trace is still completed and reported through
         `on_trace`). An exchange is caller-driven, so `config.retries` does not
-        apply here."""
+        apply here. `route` is where its model turns go, as for `run()`."""
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
         self._check_resume_support()
-        params = self._rollout_params(task, runtime, dict(tools or {}))
-        run = Rollout(
-            task=task,
-            has_user=True,
-            on_trace=on_trace,
-            **params,
-        )
-        interaction = Interaction(run, gate=self._gate)
-        async with self._gate or nullcontext():
-            opened = await run.open()
-            if not opened and (failure := run.failure) is not None:
-                trace = await run.close()
-                if trace.agent.runtime is not None:
-                    trace.agent.runtime.borrowed = runtime is not None
-                raise failure
-        try:
-            yield interaction
-        except Exception as e:
-            run.fail(e)
-            raise
-        except BaseException:
-            await interaction._cancel_deliveries()
-            await run.abort()
-            raise
-        finally:
-            trace = run.trace if run.closed else await interaction.close()
-            if trace.agent.runtime is not None:
-                trace.agent.runtime.borrowed = runtime is not None
+        trace_id = uuid.uuid4().hex
+        with scope(trace=short_id(trace_id), agent=self._log_name):
+            params = self._rollout_params(
+                task, runtime, dict(tools or {}), route or ModelRoute(self.ctx)
+            )
+            if collect_artifacts:
+                _check_artifact_runtime(params["runtime_config"])
+            run = Rollout(
+                task=task,
+                has_user=True,
+                on_trace=on_trace,
+                collect_artifacts=collect_artifacts,
+                trace_id=trace_id,
+                **params,
+            )
+            interaction = Interaction(run, gate=self._gate)
+            async with self._gate or nullcontext():
+                opened = await run.open()
+                if not opened and (failure := run.failure) is not None:
+                    await run.close()
+                    raise failure
+            try:
+                yield interaction
+            except Exception as e:
+                run.fail(e)
+                raise
+            except BaseException:
+                await interaction._cancel_deliveries()
+                await run_shielded(run.abort())
+                raise
+            finally:
+                if not run.closed:
+                    await interaction.close()
 
     def _rollout_params(
-        self, task: Task, runtime: Runtime | None, shared_tools: dict
+        self,
+        task: Task,
+        runtime: Runtime | None,
+        shared_tools: dict,
+        route: ModelRoute,
     ) -> dict:
         """Resolve one run's runtime config, pairing checks, timeouts,
         interception — shared by `run` and `interaction`."""
@@ -865,7 +1265,7 @@ class Agent:
         return {
             "agent_config": self.config,
             "harness": harness,
-            "ctx": self.ctx,
+            "route": route,
             "runtime_config": runtime_config,
             "timeouts": timeouts,
             "limits": self.limits,
@@ -911,6 +1311,7 @@ class _EpisodeAgent(Agent):
         on_trace: Callable[[Trace], None] | None,
         on_discard: Callable[[Trace], None] | None,
         warned_resources: set,
+        calls: EpisodeCalls | None = None,
     ) -> None:
         super().__init__(config, interception=interception)
         # Resource warnings dedupe env-wide, not per episode.
@@ -922,6 +1323,9 @@ class _EpisodeAgent(Agent):
         self._completed = completed
         self._on_trace = on_trace
         self._on_discard = on_discard
+        self._log_name = name
+        # Shared by every copy of this agent, as an env's per-call view of a seat.
+        self._calls = calls
 
     def _shared_for(self, task: Task) -> Mapping[str, SharedToolServer]:
         return self._shared_tools if isinstance(task, self._task_cls) else {}
@@ -933,9 +1337,8 @@ class _EpisodeAgent(Agent):
 
         def watch(trace: Trace) -> None:
             nonlocal last
-            if trace.agent is not None:
-                trace.agent.name = self._name
-                trace.agent.trainable = self.trainable
+            trace.agent.name = self._name
+            trace.agent.trainable = self.trainable
             # A per-agent retry replaces the trace under the same id: the abandoned
             # attempt must leave live views (only the final one joins the episode).
             if last is not None and self._on_discard is not None:
@@ -950,7 +1353,7 @@ class _EpisodeAgent(Agent):
 
         return watch
 
-    def _scoring_callback(self, callback):
+    def _scoring_callback(self, callback, key: CallKey | None = None):
         if callback is None:
             return None
 
@@ -958,6 +1361,7 @@ class _EpisodeAgent(Agent):
             parent_runs = _scoring_runs.get()
             runs = []
             token = _scoring_runs.set(runs)
+            call_token = _scoring_call.set(key)
             # The solver is idle while an Env runs a judge. Release its permit
             # so a one-agent episode can enter the nested judge rollout.
             if self._gate is not None:
@@ -966,6 +1370,7 @@ class _EpisodeAgent(Agent):
                 try:
                     await callback(trace, runtime)
                 finally:
+                    _scoring_call.reset(call_token)
                     _scoring_runs.reset(token)
                     if self._gate is not None:
                         await run_shielded(self._gate.acquire())
@@ -984,10 +1389,14 @@ class _EpisodeAgent(Agent):
                 if parent_runs is not None:
                     parent_runs.extend(runs)
 
+        if self._calls is not None and key is not None:
+            calls = self._calls
+            score.retry_saved = lambda: calls.retry_nested(key, from_saved=True)
         return score
 
-    async def run(
+    async def _run(
         self,
+        handle: AgentRun | None,
         task: Task,
         *,
         runtime: Runtime | None = None,
@@ -995,16 +1404,72 @@ class _EpisodeAgent(Agent):
         on_trace: Callable[[Trace], None] | None = None,
         collect_artifacts: bool = False,
         on_score: Callable[[Trace, Runtime], Awaitable[None]] | None = None,
+        route: ModelRoute | None = None,
+        restore: dict[str, Any] | None = None,
     ) -> Trace:
+        # Keyed before the first await: calls started together keep their order.
+        # A trace the caller hands over is continued as given, not replayed.
+        key, saved = (
+            self._calls.start(
+                self._name,
+                task,
+                _scoring_call.get(),
+                borrowed=runtime is not None,
+                replay=restore is None,
+                scoring=self.config.scoring,
+            )
+            if self._calls is not None
+            else (None, None)
+        )
+        watch = self._watch(on_trace)
+        if saved is not None and saved["state"] == "finished":
+            assert self._calls is not None and key is not None
+            trace, nested = self._calls.replay(key, saved, task)
+            # The calls its scoring made join the episode before it, as they did.
+            for child in nested:
+                # A scoring that runs this call rolls its calls back if it fails.
+                if (runs := _scoring_runs.get()) is not None:
+                    runs.append((self, child))
+                self._completed.append(child)
+                if self._on_trace is not None:
+                    self._on_trace(child)
+            watch(trace)
+            self._completed.append(trace)
+            return trace
+
+        def record(trace: Trace) -> None:
+            if key is not None:
+                assert self._calls is not None
+                self._calls.minted(key, trace)
+            watch(trace)
+
         async with self._gate or nullcontext():
-            trace = await super().run(
+            trace = await super()._run(
+                handle,
                 task,
                 runtime=runtime,
                 tools=tools if tools is not None else self._shared_for(task),
-                on_trace=self._watch(on_trace),
+                on_trace=record,
                 collect_artifacts=collect_artifacts,
-                on_score=self._scoring_callback(on_score),
+                on_score=self._scoring_callback(on_score, key),
+                route=route,
+                restore=saved["trace"] if saved is not None else restore,
+                # The calls of its scoring continue with its saved snapshot, or
+                # run fresh when it starts over.
+                on_retry=(
+                    (lambda from_saved: self._calls.retry_nested(key, from_saved))
+                    if self._calls is not None and key is not None
+                    else None
+                ),
+                on_lost=(
+                    (lambda: self._calls.lost(key))
+                    if self._calls is not None and key is not None
+                    else None
+                ),
             )
+        if key is not None:
+            assert self._calls is not None
+            self._calls.finished(key, trace)
         self._completed.append(trace)
         return trace
 
@@ -1016,6 +1481,8 @@ class _EpisodeAgent(Agent):
         runtime: Runtime | None = None,
         tools: Mapping[str, SharedToolServer] | None = None,
         on_trace: Callable[[Trace], None] | None = None,
+        collect_artifacts: bool = False,
+        route: ModelRoute | None = None,
     ) -> AsyncIterator[Interaction]:
         """The agent's `interaction`, with every trace stamped with its standing
         at mint and captured in `completed` at close — an interaction driven from
@@ -1024,10 +1491,20 @@ class _EpisodeAgent(Agent):
         its caller, so peer interactions still interleave where an episode plays one
         agent at a time."""
         trace: Trace | None = None
+        key = (
+            self._calls.start(self._name, task, _scoring_call.get(), interaction=True)[
+                0
+            ]
+            if self._calls is not None
+            else None
+        )
 
         def remember(current: Trace) -> None:
             nonlocal trace
             trace = current
+            if key is not None:
+                assert self._calls is not None
+                self._calls.minted(key, current)
             if on_trace is not None:
                 on_trace(current)
 
@@ -1037,6 +1514,8 @@ class _EpisodeAgent(Agent):
                 runtime=runtime,
                 tools=tools if tools is not None else self._shared_for(task),
                 on_trace=self._watch(remember),
+                collect_artifacts=collect_artifacts,
+                route=route,
             ) as interaction:
                 yield interaction
         finally:

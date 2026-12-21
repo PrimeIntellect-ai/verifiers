@@ -4,6 +4,46 @@ import shlex
 
 from verifiers.v1.runtimes import Runtime
 
+# Run under the install lock with set -e. Give curl a file it can rewind on
+# retry. Only unpack or execute complete downloads, and stage beside the cache
+# so large releases stay off the runtime's small /tmp.
+DOWNLOAD = r"""
+download_release() {
+    command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; } || apk add --no-cache curl ca-certificates >/dev/null
+    download_dir="$(mktemp -d "$1/install.XXXXXX")"
+    trap 'rm -rf "$download_dir"' EXIT
+    download="$download_dir/$2"
+    shift 2
+    if [ "$1" != --retry-all-errors ]; then
+        curl -fsSL --retry 5 -o "$download" "$@"
+        return
+    fi
+    # Task images may have curl older than 7.71. Retry all errors in the shell.
+    shift
+    for attempt in 1 2 3 4 5 6; do
+        curl -fsSL "$@" -o "$download" && return 0
+        [ "$attempt" -lt 6 ] || return 1
+        echo "Retrying ${download##*/} download in ${attempt}s (attempt $((attempt + 1))/6)" >&2
+        sleep "$attempt"
+    done
+}
+"""
+
+
+RELEASE = (
+    DOWNLOAD
+    + r"""
+verify_release() (
+    cd "$download_dir"
+    printf '%s  %s\n' "$2" "${download##*/}" | if command -v "sha${1}sum" >/dev/null; then
+        "sha${1}sum" -c -
+    else
+        shasum -a "$1" -c -
+    fi
+)
+"""
+)
+
 
 async def ensure_installed(
     runtime: Runtime,
@@ -37,6 +77,7 @@ async def ensure_installed(
         '| cut -d" " -f20) && [ -n "$s" ]; then echo "$1:$s"; else echo "$1"; fi; }; '
         "me=$(ident $$); "
     )
+    unlock = f'[ "$(readlink {lock} 2>/dev/null)" != "$me" ] || rm -f {lock}'
     spinlock = (
         f"{ident}"
         f'until ln -s "$me" {lock} 2>/dev/null; do owner=$(readlink {lock} 2>/dev/null); '
@@ -44,18 +85,23 @@ async def ensure_installed(
         f'|| [ "$(ident "$pid")" != "$owner" ]; then '
         f'[ "$(readlink {lock} 2>/dev/null)" != "$owner" ] || rm -f {lock}; fi; '
         f"sleep 0.1; done; "
-        f'trap \'[ "$(readlink {lock} 2>/dev/null)" != "$me" ] || rm -f {lock}\' EXIT; {run}'
+        f'trap {shlex.quote(unlock)} EXIT; "$@"'
     )
+    # Both lock paths run the same command. Include the installer script only once.
     guarded = (
+        f"set -- {run}; "
         f'mkdir -p "$(dirname {lock})" && '
-        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} {run}; else {spinlock}; fi'
+        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} "$@"; else {spinlock}; fi'
     )
     if runtime.user is None:
         result = await runtime.run(["sh", "-c", guarded], env)
     else:
         # Install as root (system packages), keeping uv's Python in `directory`, then
         # open it to the agent user: some installers leave it private.
-        python_dir = {"UV_PYTHON_INSTALL_DIR": f"{directory}/python"}
+        python_dir = {
+            "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
+            "UV_CACHE_DIR": f"{directory}/uv-cache",
+        }
         shareable = f"{guarded} && chmod -R a+rX {shlex.quote(directory)}"
         result = await runtime.with_user(None).run(
             ["sh", "-c", shareable], {**python_dir, **env}

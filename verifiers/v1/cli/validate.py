@@ -3,12 +3,10 @@
 import asyncio
 import contextlib
 import json
-import logging
 import os
 import shutil
 import sys
 import time
-import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -19,7 +17,7 @@ from pydantic_config import cli
 from pydantic_core import from_json
 
 import verifiers.v1 as vf
-from verifiers.v1.cli.output import write_config
+from verifiers.v1.cli.output import output_path, write_config
 from verifiers.v1.cli.resolve import (
     extract_id,
     narrow_taskset_config,
@@ -27,28 +25,29 @@ from verifiers.v1.cli.resolve import (
     references_config_file,
     with_positional_taskset,
 )
-from verifiers.v1.cli.resume import distribute
 from verifiers.v1.configs.cli.validate import ValidateConfig
 from verifiers.v1.errors import TaskError, boundary
 from verifiers.v1.grading import (
-    bind_scoring_env,
     grade_task,
-    scoring_network,
+    score_shared,
     verifier_runtime,
 )
 from verifiers.v1.runtimes import make_backend
 from verifiers.v1.runtimes.deployment import Deployment
+from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.state import state_cls
-from verifiers.v1.task import Task
+from verifiers.v1.task import Task, task_key
 from verifiers.v1.trace import Trace, TraceTask
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import collect
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
-from verifiers.v1.utils.interrupt import install_interrupt
-from verifiers.v1.utils.logging import setup_logging
+from verifiers.v1.utils.format import format_time
+from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
+from verifiers.v1.utils.logging import get_logger, setup_logging
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 RESULTS_FILE = "results.jsonl"
 SUMMARY_FILE = "summary.json"
@@ -64,7 +63,7 @@ ResultRow = dict[str, Any]
 USAGE = (
     "usage: uv run vf-validate [<taskset-id>] [--only-setup | --only-gold | --only-noop] "
     "[-o <output-dir>] [--runtime.type subprocess] [options] [@ file.toml]\n"
-    "       uv run vf-validate @ <run-dir>/configs/validate.json --resume   (re-run missing/errored/timed-out tasks)\n"
+    "       uv run vf-validate @ <run-dir>/configs/resolved/validate.json --resume   (re-run missing/errored/timed-out tasks)\n"
     "       runs persisted gold and noop (untouched scoring) checks per task (no agent)"
 )
 
@@ -86,13 +85,6 @@ def validation_mode(config: ValidateConfig) -> str:
     return "all"
 
 
-def output_path(config: ValidateConfig) -> Path:
-    """Where this run writes: `output_dir / run.dir` — the same grouping convention as
-    eval and training."""
-    assert config.run.dir is not None
-    return config.output_dir / config.run.dir
-
-
 def _write_rows(path: Path, rows: Sequence[ResultRow]) -> None:
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     with tmp.open("w", encoding="utf-8") as f:
@@ -107,28 +99,84 @@ def append_result(results_dir: Path, row: ResultRow) -> None:
         f.write(data + b"\n")
 
 
-def _is_final(row: object, key: str, mode: str) -> bool:
-    if not isinstance(row, dict):
-        return False
+class _ResumePolicyError(ValueError):
+    """The saved checks belong to an incompatible or unknown policy."""
+
+
+def _validation_keys(
+    tasks: Sequence[Task], config: ValidateConfig, mode: str
+) -> list[str]:
+    """Digest the scoring policy separately from each task's wire data."""
+    if not tasks:
+        return []
+    shared = {
+        "version": 1,
+        "mode": mode,
+        "taskset": config.taskset.id,
+        "runtime": config.runtime.model_dump(mode="json"),
+        "deployment": config.deployment.model_dump(mode="json"),
+        "solved": SOLVED,
+    }
+    keys = []
+    previous = marker = None
+    for task in tasks:
+        policy = {
+            "task": f"{type(task).__module__}.{type(task).__qualname__}",
+            "scoring": task.scoring.model_dump(mode="json"),
+            "config": task.config.model_dump(mode="json"),
+        }
+        # Adjacent tasks often share one policy. Compare JSON because Python
+        # treats True, 1 and 1.0 as equal but their saved digests differ.
+        if policy == previous:
+            if marker is None:
+                marker = json.dumps(previous)
+            if json.dumps(policy) == marker:
+                keys.append(keys[-1])
+                continue
+        keys.append(task_key({**shared, **policy}))
+        previous, marker = policy, None
+    return keys
+
+
+def _is_final(row: ResultRow, mode: str) -> bool:
     reason = row.get("reason")
+    if (
+        row.get("mode") != mode
+        or not isinstance(reason, str)
+        or reason not in FINAL_VALUES
+        or "valid" not in row
+        or row["valid"] is not FINAL_VALUES[reason]
+    ):
+        return False
+    if mode == "all":
+        gold, noop = row.get("gold"), row.get("noop")
+        return (
+            isinstance(gold, dict)
+            and isinstance(noop, dict)
+            and _is_final(gold, "gold")
+            and _is_final(noop, "noop")
+            and reason == _all_reason([gold, noop])
+        )
     # A noop check records its untouched scoring; a row without it never scored.
-    noop = row.get("noop") if mode == "all" else row
-    return (
-        row.get("task_key") == key
-        and row.get("mode") == mode
-        and reason in FINAL_VALUES
-        and row.get("valid") is FINAL_VALUES[reason]
-        and (mode in ("gold", "setup") or isinstance(noop, dict) and "rewards" in noop)
-    )
+    return mode != "noop" or isinstance(row.get("rewards"), dict)
 
 
 def load_results(
-    results_dir: Path, selected_keys: list[str], mode: str
-) -> tuple[list[ResultRow], dict[str, int]]:
-    """Keep final rows by eval task-content key; return counts owed per key."""
+    results_dir: Path,
+    selected_keys: list[str],
+    mode: str,
+    *,
+    policies: list[str] | None = None,
+) -> list[ResultRow]:
+    """Assign one final row per selected occurrence, returning rows in selection order."""
     path = results_dir / RESULTS_FILE
-    targets = Counter(selected_keys)
-    good: dict[str, list[ResultRow]] = defaultdict(list)
+    selected = set(selected_keys)
+    keys = [
+        (key, policies[i] if policies is not None else None)
+        for i, key in enumerate(selected_keys)
+    ]
+    remaining = Counter(keys)
+    good: dict[tuple[str, str | None], list[ResultRow]] = defaultdict(list)
     if path.exists():
         with path.open("rb") as f:
             for line in f:
@@ -140,65 +188,74 @@ def load_results(
                     continue
                 if not isinstance(row, dict):
                     continue
-                key = row.get("task_key")
-                if (
-                    isinstance(key, str)
-                    and key in targets
-                    and len(good[key]) < targets[key]
-                    and _is_final(row, key, mode)
-                ):
+                task_hash = row.get("task_key")
+                if not isinstance(task_hash, str) or task_hash not in selected:
+                    continue
+                policy = row.get("validation_key") if policies is not None else None
+                key = (task_hash, policy if isinstance(policy, str) else None)
+                if key not in remaining:
+                    if row.get("reason") not in REASONS:
+                        continue  # Ignore malformed rows, including a damaged tail.
+                    raise _ResumePolicyError(
+                        f"cannot resume {path}: missing or incompatible validation policy "
+                        "- use the original configuration or start a new run with --run.dir"
+                    )
+                if len(good[key]) < remaining[key] and _is_final(row, mode):
                     good[key].append(row)
 
-    owed = {
-        key: target - len(good.get(key, []))
-        for key, target in targets.items()
-        if len(good.get(key, [])) < target
-    }
-    # Eval spreads debt over content-identical selected tasks in order. Assign the
-    # interchangeable kept rows to the remaining positions so reporting positions
-    # stay unique even when duplicate task content exists.
-    counts = distribute(selected_keys, owed, 1)
+    # Reserve the earliest occurrences for retries when selected tasks share a hash.
     rows = []
-    used = Counter()
-    for position, (key, count) in enumerate(zip(selected_keys, counts)):
-        if count:
-            continue
-        row = good[key][used[key]]
-        used[key] += 1
-        rows.append({**row, "task_position": position})
+    for position, key in enumerate(keys):
+        saved = good.get(key)
+        if saved and len(saved) >= remaining[key]:
+            row = saved[len(saved) - remaining[key]]
+            row["task_position"] = position
+            rows.append(row)
+        remaining[key] -= 1
     _write_rows(path, rows)
-    return rows, owed
+    return rows
 
 
 def summarize(rows: Sequence[ResultRow], total: int, mode: str) -> dict[str, Any]:
-    counts = Counter(row.get("reason") for row in rows)
-    missing = max(0, total - len(rows))
-    outcomes = {reason: counts[reason] for reason in REASONS}
-    outcomes["missing"] = missing
-    checked = outcomes["valid"] + outcomes["invalid"]
-    rate_total = total - outcomes["unchecked"]
-    terminal = checked + outcomes["unchecked"]
+    """Seed the running summary from the rows retained on resume."""
+    outcomes = dict.fromkeys(REASONS, 0)
+    outcomes["missing"] = total
     summary: dict[str, Any] = {
         "mode": mode,
         "total": total,
-        "recorded": len(rows),
-        "terminal": terminal,
-        "owed": missing + outcomes["error"] + outcomes["timeout"],
+        "recorded": 0,
+        "terminal": 0,
+        "owed": total,
         "outcomes": outcomes,
-        "valid_rate": round(outcomes["valid"] / rate_total, 6) if checked else None,
+        "valid_rate": None,
     }
     if mode == "all":
-        checks: dict[str, dict[str, int]] = {}
-        for check in ("gold", "noop"):
-            check_counts = Counter(
-                row.get(check, {}).get("reason")
-                for row in rows
-                if isinstance(row.get(check), dict)
-            )
-            checks[check] = {reason: check_counts[reason] for reason in REASONS}
-            checks[check]["missing"] = missing
-        summary["checks"] = checks
+        summary["checks"] = {check: outcomes.copy() for check in ("gold", "noop")}
+    for row in rows:
+        _add_result(summary, row)
     return summary
+
+
+def _add_result(summary: dict[str, Any], row: ResultRow) -> None:
+    """Count one persisted result without scanning the previous rows."""
+    summary["recorded"] += 1
+    missing = max(0, summary["total"] - summary["recorded"])
+    outcomes = summary["outcomes"]
+    outcomes["missing"] = missing
+    if (reason := row.get("reason")) in REASONS:
+        outcomes[reason] += 1
+    for check, counts in summary.get("checks", {}).items():
+        counts["missing"] = missing
+        result = row.get(check)
+        if isinstance(result, dict) and (reason := result.get("reason")) in REASONS:
+            counts[reason] += 1
+    checked = outcomes["valid"] + outcomes["invalid"]
+    summary["terminal"] = checked + outcomes["unchecked"]
+    summary["owed"] = missing + outcomes["error"] + outcomes["timeout"]
+    if checked:
+        summary["valid_rate"] = round(
+            outcomes["valid"] / (summary["total"] - outcomes["unchecked"]), 6
+        )
 
 
 def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
@@ -206,12 +263,6 @@ def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     tmp.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     tmp.replace(path)
-
-
-def save_run(config: ValidateConfig, results_dir: Path, total: int) -> None:
-    write_config(config, results_dir, "validate.json")
-    (results_dir / RESULTS_FILE).write_text("")
-    write_summary(results_dir, summarize([], total, validation_mode(config)))
 
 
 def _classify(valid: bool | None, exc: BaseException | None) -> str:
@@ -241,7 +292,7 @@ def _row(
     }
 
 
-async def _setup_only(task: Task, trace: Trace, runtime) -> bool:
+async def _setup_only() -> bool:
     """Setup completing is the whole check."""
     return True
 
@@ -290,13 +341,9 @@ async def _score_untouched(
         await grade_task(grader, trace, grading_config, timeouts, policy, deployment)
     else:
         async with asyncio.timeout(task.data.timeout.scoring):
-            runtime = bind_scoring_env(runtime, policy)
-            await invoke(grader.stage_verifier, {"trace": trace, "runtime": runtime})
-            if policy.network is not None:
-                await runtime.set_network(
-                    scoring_network(config.runtime, policy.network)
-                )
-            await grader.score(trace, runtime, deployment)
+            await score_shared(
+                grader, trace, runtime, config.runtime, policy, deployment
+            )
     if not trace.rewards:
         return None
     return trace.reward < SOLVED
@@ -322,15 +369,15 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
     trace: Trace | None = None
     deployment: Deployment | None = None
     try:
+        toolsets = task.toolsets(task.config)
         deployment = backend.deploy(
             spec=task.deployment_spec(),
+            tool_vms=tool_vms(toolsets, backend.config, borrowed=False),
             env=task.runtime_env(),
             config=config.deployment,
         )
         trace = Trace(
-            task=TraceTask(
-                type=type(task).__name__, data=task.data, key=task.key, hash=task.hash
-            ),
+            task=TraceTask.from_task(task),
             state=state_cls(type(task))(),
             # No agent runs here — the info only records the runtime policy.
             agent=vf.AgentInfo(
@@ -442,12 +489,13 @@ async def _validate_task(task: Task, config: ValidateConfig) -> ResultRow:
 
 
 async def run_validate(config: ValidateConfig) -> list[dict]:
-    taskset = vf.load_taskset(config.taskset).select(config.select)
-    if not taskset.bounded:
-        raise ValueError(
-            f"{type(taskset).__name__} is infinite - bound the run with -n"
-        )
-    tasks = list(taskset)
+    with preparing_taskset():
+        taskset = vf.load_taskset(config.taskset).select(config.select)
+        if not taskset.bounded:
+            raise ValueError(
+                f"{type(taskset).__name__} is infinite - bound the run with -n"
+            )
+        tasks = list(taskset)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):
@@ -458,18 +506,20 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     checks = "gold+noop" if mode == "all" else mode
     out = output_path(config)
     selected_keys = [task.hash for task in tasks]
-    if not config.resume:
-        save_run(config, out, len(tasks))
-        rows: list[ResultRow] = []
-        counts = [1] * len(tasks)
+    policies = _validation_keys(tasks, config, mode)
+    if config.resume:
+        rows = load_results(out, selected_keys, mode, policies=policies)
     else:
-        rows, owed = load_results(out, selected_keys, mode)
-        counts = distribute(selected_keys, owed, 1)
-        write_summary(out, summarize(rows, len(tasks), mode))
+        write_config(config, out, "validate.json")
+        (out / RESULTS_FILE).write_text("")
+        rows = []
+    summary = summarize(rows, len(tasks), mode)
+    write_summary(out, summary)
+    completed = {row["task_position"] for row in rows}
     plan = [
         (position, task, key)
-        for position, (task, key, count) in enumerate(zip(tasks, selected_keys, counts))
-        if count
+        for position, (task, key) in enumerate(zip(tasks, selected_keys))
+        if position not in completed
     ]
     logger.info(
         "%s %d/%d task(s) from %s on the %s runtime (%s)",
@@ -485,46 +535,45 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     sem = asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
     write_lock = asyncio.Lock()
 
-    async def _one(position: int, task: Task, key: str) -> ResultRow:
+    async def _one(position: int, task: Task, key: str) -> None:
         async with sem or contextlib.nullcontext():
             row = await _validate_task(task, config)
         row["task_position"] = position
         row["task_key"] = key
+        row["validation_key"] = policies[position]
+
+        def flush() -> None:
+            append_result(out, row)
+            rows.append(row)
+            _add_result(summary, row)
+            write_summary(out, summary)
 
         async def persist() -> None:
             async with write_lock:
-                await asyncio.to_thread(append_result, out, row)
-                rows.append(row)
-                await asyncio.to_thread(
-                    write_summary,
-                    out,
-                    summarize(rows, len(tasks), mode),
-                )
+                await asyncio.to_thread(flush)
 
         await run_shielded(persist())
         detail = f" - {note}" if (note := _describe(row)) else ""
         logger.info(
-            "idx=%s valid=%s reason=%s (%.1fs)%s",
+            "idx=%s valid=%s reason=%s (%s)%s",
             row["index"],
             row["valid"],
             row["reason"],
-            row["elapsed"],
+            format_time(row["elapsed"]),
             detail,
         )
-        return row
 
     if not plan:
         logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
         return rows
-    await asyncio.gather(*(_one(position, task, key) for position, task, key in plan))
+    await gather_owned(_one(position, task, key) for position, task, key in plan)
     rows.sort(key=lambda row: row["task_position"])
-    write_summary(out, summarize(rows, len(tasks), mode))
     return rows
 
 
 def main(argv: list[str] | None = None) -> None:
     # The run identity: every process this run spawns inherits it.
-    os.environ.setdefault("VF_RUN_ID", uuid.uuid4().hex)
+    os.environ.setdefault("VF_RUN_ID", uuid4().hex)
     argv = with_positional_taskset(
         list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
     )
@@ -563,14 +612,13 @@ def main(argv: list[str] | None = None) -> None:
             "its missing/errored tasks, overwrite it with --clean, or pick another --run.name"
         )
     setup_logging("DEBUG" if config.verbose else "INFO", log_file=str(out / LOG_FILE))
-    # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`
-    # (containers/sandboxes); a second is swallowed so it can't orphan them mid-cleanup.
-    install_interrupt()
     try:
-        asyncio.run(run_validate(config))
+        run_interruptible(run_validate(config))
     except KeyboardInterrupt:
         print(f"interrupted; partial results: {out}", file=sys.stderr)
         raise SystemExit(130)
+    except _ResumePolicyError as error:
+        raise SystemExit(str(error)) from error
     summary = json.loads((out / SUMMARY_FILE).read_text())
     print(f"results: {out}")
     print(json.dumps(summary, indent=2, sort_keys=True))

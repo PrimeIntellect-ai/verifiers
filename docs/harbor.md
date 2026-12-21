@@ -27,6 +27,8 @@ class TerminalBench2Taskset(
 
 `dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
 
+Verifiers caches the downloaded export by the full dataset reference and registry settings under `~/.cache/harbor/verifiers-v2`. The first load after upgrading downloads a new copy. Older cache directories are left untouched. Pin a revision or digest if you need a reproducible export.
+
 Export the taskset in your package's `__init__.py` and install the package before running it by taskset ID:
 
 ```python
@@ -85,7 +87,7 @@ Set `ignore_dockerfile = true` when loading tasks that only ship a Dockerfile so
 
 ## Timeouts and resources
 
-**By default, each task's declared agent and verifier timeouts are ignored** (`ignore_timeouts = true`): Harbor task timeouts are authored against Harbor's own runtime, so enforcing them directly can confound model capability with the speed of your inference stack. Set `ignore_timeouts = false` (or pass `--no-env.taskset.ignore-timeouts`) to enforce the task's agent and verifier time limits, for example when running a direct comparison against Harbor.
+**By default, each task's declared agent timeout is ignored while its verifier timeout is preserved** (`ignore_timeouts = true`): Harbor agent timeouts are authored against Harbor's own runtime, so enforcing them directly can confound model capability with the speed of your inference stack, whereas verifier test suites do not call the model and still need their declared `[verifier].timeout_sec` bound so hung tests fail instead of stalling a run. Set `ignore_timeouts = false` (or pass `--no-env.taskset.ignore-timeouts`) to enforce each task's agent timeout as well, for example when running a direct comparison against Harbor. Override either limit at the run level with `--env.<agent>.timeout.rollout` or `--env.<agent>.timeout.scoring`.
 
 You can also scale task timeouts and resource requests across a Harbor taskset with `timeout_multiplier` and `resource_multiplier`:
 
@@ -97,7 +99,7 @@ timeout_multiplier = 2.0
 resource_multiplier = 2.0
 ```
 
-`timeout_multiplier` scales both the agent and verifier timeouts whenever `ignore_timeouts = false`, while `resource_multiplier` scales the task's CPU, memory, and disk requests regardless of the timeout setting. Both are useful when tasks specify tight resource bounds or when you are evaluating a slower model or harness.
+`timeout_multiplier` scales the task's verifier timeout (and its agent timeout whenever `ignore_timeouts = false`), while `resource_multiplier` scales the task's CPU, memory, and disk requests regardless of the timeout setting. Both are useful when tasks specify tight resource bounds or when you are evaluating a slower model or harness.
 
 ## Network policies
 
@@ -117,9 +119,31 @@ When both the task and the runtime specify allowlists, only destinations permitt
 
 Because provider-hosted web tools execute outside the sandbox, verifiers translates supported host allowlists into provider domain rules for OpenAI Responses web search and Anthropic web search/fetch, disabling those tools whenever a policy cannot be translated without widening access; all other hosted tools and provider-held resources remain disabled under network restrictions. This prevents [certain reward hacks](https://www.primeintellect.ai/blog/universal-offline-sandbox-escape).
 
+## Packaged LLM graders
+
+Set `scoring.judge = vf.ScoringJudgeConfig(...)` on a task, or configure the agent's scoring defaults, to route a packaged grader's model calls through host inference:
+
+```toml
+[env.agent.scoring.network]
+allow = []
+
+[env.agent.scoring.judge]
+base_url = "https://api.pinference.ai/api/v1"
+api_key_var = "PRIME_API_KEY"
+
+[env.agent.scoring.judge.sampling]
+reasoning_effort = "low"
+```
+
+During scoring, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, and `OPENAI_API_KEY` point to a temporary inference endpoint and token. Provider credentials and configured `headers` / `headers_from_env` stay on the host. These variables are blank during verifier setup, and the token is revoked when scoring finishes or fails. The endpoint is a framework connection, so it works with `allow = []` without allowing public internet access. Shared scoring, separate verifier environments, and `vf-validate`'s noop check use the same lifecycle.
+
+The grader keeps its requested model unless `scoring.judge.model` is set. Only explicitly configured sampling fields override its requests; structured outputs, tool calls, and streaming responses retain the provider's format. Judge calls appear in `trace.info["judge_calls"]` and `trace.extra_usage`, separately from the solver's turns and token limits. Call failures and network-policy changes are recorded under `trace.info["scoring_diagnostics"]["judge"]`.
+
+For a grader with different variable names, map them to `base_url` or `api_key` under `scoring.judge.env`. Its SDK must honor those variables and use a supported API dialect (Chat Completions, Responses, or Anthropic Messages). Configure any grader-specific model or provider prefix through `scoring.env`; the proxy does not rewrite the grader's implementation.
+
 ## Task-declared MCP servers
 
-When a Harbor task declares `mcp_servers` in `task.toml`, verifiers exposes them through a tool server inside the task runtime and passes an HTTP MCP endpoint to the harness (which requires a harness that supports MCP).
+When a Harbor task declares `mcp_servers` in `task.toml`, a Harbor-specific adapter exposes them inside the task runtime and passes an HTTP MCP endpoint to the harness (which requires a harness that supports MCP).
 
 The bridge supports `stdio`, `sse`, and `streamable-http` servers, forwarding their tools and schemas automatically without any task-specific wrapper code. For `stdio` servers, make sure the server command and its dependencies are installed in the image or during task `setup`; URL-based entries connect to an existing service rather than launching one.
 

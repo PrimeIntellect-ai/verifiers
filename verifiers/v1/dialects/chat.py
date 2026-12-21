@@ -1,9 +1,8 @@
 """The OpenAI chat-completions dialect.
 
 Translates the OpenAI chat-completions wire format into vf types: requests (`parse_request`)
-and responses (`parse_response`). Reasoning extraction mirrors the v0 chat client's
-`parse_reasoning_content` — providers expose the model's reasoning under different keys, so
-read them in the same precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
+and responses (`parse_response`). Providers expose the model's reasoning under different keys,
+read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
 import json
@@ -12,13 +11,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any
-from urllib.parse import urlsplit
 
 from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion import Choice
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.configs.sampling import Sampling, SamplingConfig
+from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
     Dialect,
     RawRequest,
@@ -27,6 +25,7 @@ from verifiers.v1.dialects.base import (
     append_user_notice,
     parse_sse_event,
 )
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
     FinishReason,
@@ -92,22 +91,13 @@ class ChatRequestFilter(RequestFilter):
             if file.get("file_id"):
                 return f"{path}.file.file_id"
             data = file.get("file_data")
-            if data is None:
-                return None
-            if not isinstance(data, str):
-                return f"{path}.file.file_data"
-            try:
-                parsed = urlsplit(data)
-            except ValueError:
-                return f"{path}.file.file_data"
-            if (parsed.scheme or parsed.netloc) and self.blocked_url(data):
+            if data is not None and self.blocked_file_data(data):
                 return f"{path}.file.file_data"
         return None
 
 
-# Providers name the model's reasoning differently; read them in the v0 client's precedence.
-# `reasoning` (vLLM / Together / OpenRouter), `reasoning_content` (DeepSeek / Qwen / SGLang /
-# Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
+# Providers name the model's reasoning differently: `reasoning` (vLLM / Together / OpenRouter),
+# `reasoning_content` (DeepSeek / Qwen / SGLang / Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
 REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
@@ -197,9 +187,7 @@ def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
     return tools or None
 
 
-# --- vf -> chat wire ----------------------------------------------------------
-# `message_to_wire` (chat-only): used by the bash harness (a Messages prompt) and the train
-# client (its generate request). The proxy preserves its parsed native JSON independently and
+# `message_to_wire` (chat-only): the proxy preserves its parsed native JSON independently and
 # does not use this serializer.
 
 
@@ -292,6 +280,15 @@ class ChatStreamParser(StreamParser):
         chunk = parse_sse_event(raw)
         if chunk is None:
             return
+        # A provider fails a stream mid-way with a chunk carrying `error` (which the OpenAI
+        # SDK raises on) and/or finishing with "error": fail the turn, not a partial reply.
+        error = chunk.get("error")
+        if error or any(
+            choice.get("finish_reason") == "error"
+            for choice in chunk.get("choices") or []
+        ):
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ProviderError(f"upstream stream failed: {message or 'unknown error'}")
         if self.head is None:
             self.head = chunk
         self.usage = chunk.get("usage") or self.usage
@@ -422,7 +419,7 @@ class ChatDialect(Dialect[ChatCompletion]):
             "extra_body",
         }
     )
-    routes = ("/v1/chat/completions",)
+    routes = ("/v1/chat/completions", "/chat/completions")
     upstream_path = "/chat/completions"
     response_type = ModdedChatCompletion
 
@@ -509,12 +506,25 @@ class ChatDialect(Dialect[ChatCompletion]):
             )
         return mediated, capabilities
 
-    def parse_request(self, body: RawRequest) -> Request:
+    def parse_request(
+        self, body: RawRequest, last: tuple[list, Messages] = ((), [])
+    ) -> Request:
+        """`last`: an earlier request's raw messages and their parse; the messages this one
+        begins with that are equal to its, as sent, are taken from it."""
         if body.get("n", 1) != 1:
             raise ValueError("chat completions require n=1")
         messages: Messages = []
         tool_names: dict[str, str] = {}
-        for raw in body.get("messages", []):
+        before, parsed = last
+        for index, raw in enumerate(body.get("messages", [])):
+            if index < len(before) and raw == before[index]:
+                message = parsed[index]
+                messages.append(message)
+                if isinstance(message, AssistantMessage):
+                    for call in message.tool_calls or []:
+                        tool_names[call.id] = call.name
+                continue
+            before = ()
             message = parse_message(raw)
             if isinstance(message, ToolMessage) and message.name is None:
                 name = tool_names.get(message.tool_call_id)
@@ -526,13 +536,13 @@ class ChatDialect(Dialect[ChatCompletion]):
                     tool_names[call.id] = call.name
         return Request(messages=messages, tools=parse_tools(body.get("tools")))
 
-    def parse_sampling(self, body: RawRequest) -> Sampling:
+    def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
         # Canonicalize the max-tokens alias; when both ride the wire (an eval override
         # on top of a harness's `max_completion_tokens`), the override wins.
         if (mct := settings.pop("max_completion_tokens", None)) is not None:
             settings.setdefault("max_tokens", mct)
-        return Sampling.model_validate(settings)
+        return SamplingConfig.model_validate(settings)
 
     def parse_response(self, response: ChatCompletion) -> Response:
         return response_from_wire(response)
@@ -581,7 +591,12 @@ class ChatDialect(Dialect[ChatCompletion]):
         return ChatStreamParser()
 
     def apply_overrides(
-        self, body: RawRequest, model: str, sampling: SamplingConfig
+        self,
+        body: RawRequest,
+        model: str,
+        sampling: SamplingConfig,
+        *,
+        authoritative: bool = True,
     ) -> RawRequest:
         # Preserve the program's native fields, overlaying only what the eval owns: the model and
         # the sampling knobs it set. The selected model is authoritative even if a permissive
@@ -594,4 +609,12 @@ class ChatDialect(Dialect[ChatCompletion]):
             for k, v in body.items()
             if not max_tokens_overridden or k not in max_token_keys
         }
+        # The eval owns the limit, the program owns the field: OpenAI reasoning models reject
+        # `max_tokens`, and some other providers accept only `max_tokens`.
+        if (
+            "max_tokens" in overrides
+            and "max_completion_tokens" in body
+            and "max_tokens" not in body
+        ):
+            overrides["max_completion_tokens"] = overrides.pop("max_tokens")
         return {**steered, **overrides, "model": model}

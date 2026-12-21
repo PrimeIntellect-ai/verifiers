@@ -1,6 +1,6 @@
 """An eval-wide shared writable tool (scratchpad) isolates state across concurrent
 rollouts, across the runtime x runtime grid. Shared servers
-always run in their own runtime (colocation is per-rollout, shared is eval-level)."""
+run once per eval in their own runtime."""
 
 import pytest
 from grid import placements
@@ -22,7 +22,9 @@ async def test_shared_tool(run, harness_runtime, tool_runtime):
         taskset_overrides={"tools": tool_runtime},
     )
     traces = [trace for episode in episodes for trace in episode.traces]
-    assert all(trace.num_branches == 1 for trace in traces)
+    assert all(trace.num_branches == 1 for trace in traces), [
+        f"{error.type}: {error.message[:500]}" for t in traces for error in t.errors
+    ]
     assert len(traces) == 2
     for trace in traces:
         assert trace.ok, [error.message for error in trace.errors]

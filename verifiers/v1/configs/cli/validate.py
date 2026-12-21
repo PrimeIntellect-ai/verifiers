@@ -43,21 +43,21 @@ class ValidateConfig(BaseConfig):
     untouched task (no reference answer, no agent). Scoring is the task's full rewards,
     configured judges included. Invalid when it already passes."""
     max_concurrent: int | None = Field(
-        128, validation_alias=AliasChoices("max_concurrent", "c")
+        128, ge=1, validation_alias=AliasChoices("max_concurrent", "c")
     )
-    """Max tasks validated in flight at once (and, for a container runtime, live sandboxes)."""
+    """Maximum simultaneous checks and live sandboxes. Use None for no limit."""
     verbose: bool = Field(False, validation_alias=AliasChoices("verbose", "v"))
     """Log at debug level instead of the default info."""
     output_dir: Path = Field(
         Path("outputs"), validation_alias=AliasChoices("output_dir", "o")
     )
-    """Directory that groups related runs. The run (`configs/validate.json`,
+    """Directory that groups related runs. The run (`configs/resolved/validate.json`,
     `results.jsonl`, `summary.json`, `logs/validate.log`) writes to
     `output_dir / run.dir`."""
     resume: bool = Field(False, exclude=True)
     """Re-run the run's missing, errored, and timed-out tasks in place. The run dir comes
     from the resolved config (`output_dir / run.dir`), so resume with the run's own
-    config — e.g. `uv run vf-validate @ <run-dir>/configs/validate.json --resume`.
+    config — e.g. `uv run vf-validate @ <run-dir>/configs/resolved/validate.json --resume`.
     Excluded from the saved config."""
     clean: bool = Field(False, exclude=True)
     """Delete the run directory (`output_dir / run.dir`) before running, overwriting a

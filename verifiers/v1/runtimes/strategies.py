@@ -1,7 +1,6 @@
 """Colocated execution, local Compose, and native Prime service VMs."""
 
-import asyncio
-import logging
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 
@@ -9,8 +8,10 @@ from verifiers.v1.runtimes import PrimeBackend, PrimeConfig
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
 from verifiers.v1.runtimes.private_network import lan_host, private_network
+from verifiers.v1.utils.concurrency import gather_owned
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class _ColocatedDeployment(_DeploymentStrategy):
@@ -30,7 +31,9 @@ class _ColocatedDeployment(_DeploymentStrategy):
             try:
                 await deployment.execution_backend.stop()
             except Exception:
-                logger.warning("solver teardown failed before grading", exc_info=True)
+                logger.warning(
+                    "Failed to tear down the solver before grading", exc_info=True
+                )
 
 
 class _ContainerDeployment(_DeploymentStrategy):
@@ -55,13 +58,15 @@ class _ContainerDeployment(_DeploymentStrategy):
             await self._services.aclose()
         except Exception:
             logger.warning(
-                "solver services teardown failed before grading", exc_info=True
+                "Failed to tear down the solver services before grading",
+                exc_info=True,
             )
 
 
 class _PrivateNetworkDeployment(_DeploymentStrategy):
-    _networks: dict[str, list[str]] | None = None
+    _networks: Mapping[str, Sequence[str]] | None = None
     _internal: frozenset[str] = frozenset()
+    _apply_internal_at_start: bool = True
 
     async def start(self, d):
         if d.borrowed_runtime is not None:
@@ -71,7 +76,14 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             )
         d.backend.env = d.env
         native = isinstance(d.spec, ServicesSpec)
-        members = d.spec.services if native else d.tool_vms
+        services = d.spec.services if native else {}
+        if native:
+            self._networks = d.spec.networks
+            self._internal = frozenset(d.spec.internal)
+        if overlap := services.keys() & d.tool_vms.keys():
+            names = ", ".join(sorted(overlap))
+            raise ValueError(f"tool server VM name collides with task service: {names}")
+        members = {**services, **d.tool_vms}
         self._services = await d.enter(AsyncExitStack())
         vms = await self._services.enter_async_context(
             private_network(
@@ -80,6 +92,9 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 partial(d.own, d.backend),
                 interconnect=native,
                 networks=self._networks,
+                workspace_only=d.tool_vms,
+                boot_offline=self._internal,
+                own_workspace=partial(d.own, d.backend, start=False),
             )
         )
         d.target_backends = {"main": d.backend, **vms}
@@ -87,6 +102,12 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
         if native:
             d.hosts["main"] = lan_host(d.backend)
         d.execution_backend = d.harness_backend = d.backend
+        if self._apply_internal_at_start and self._internal:
+            await gather_owned(
+                d.target_backends[name].prepare_execution([])
+                for name in self._internal
+                if name in d.target_backends
+            )
 
     async def prepare_execution(self, d, routes, state_route=None):
         # Each VM enforces its own policy. A tool server's VM keeps only its state
@@ -98,11 +119,9 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 return []
             return [backend.host_url(state_route)] if state_route else []
 
-        await asyncio.gather(
-            *(
-                backend.prepare_execution(own(name, backend))
-                for name, backend in d.target_backends.items()
-            ),
+        await gather_owned(
+            backend.prepare_execution(own(name, backend))
+            for name, backend in d.target_backends.items()
         )
 
     async def stop_execution(self, d):
@@ -121,11 +140,14 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             try:
                 await release()
             except Exception:
-                logger.warning("%s teardown failed before grading", what, exc_info=True)
+                logger.warning(
+                    "Failed to tear down %s before grading", what, exc_info=True
+                )
 
 
 class _NativeComposeDeployment(_PrivateNetworkDeployment):
     _processes = None
+    _apply_internal_at_start = False
 
     @asynccontextmanager
     async def verifier(self, deployment, config, env):
@@ -154,23 +176,27 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
         for field, value in main.config.model_dump().items():
             setattr(d.backend.info, field, value)
         d.env = main.env
-        self._networks = {}
+        networks_by_name: dict[str, list[str]] = {}
         for name, service in services.items():
             # Default-bridge peers share IP connectivity without Compose aliases.
             networks = [
                 f"project:{network}" for network in service.definition["networks"]
             ]
             for network in networks or ["bridge"]:
-                self._networks.setdefault(network, []).append(name)
-        self._internal = frozenset(
-            name for name, service in services.items() if service.internal
+                networks_by_name.setdefault(network, []).append(name)
+        internal = frozenset(
+            name
+            for name, service in services.items()
+            if service.internal and name != "main"
         )
         d.spec = ServicesSpec(
             {
                 name: service.config
                 for name, service in services.items()
                 if name != "main"
-            }
+            },
+            networks=networks_by_name,
+            internal=internal,
         )
         await super().start(d)
         self._processes = NativeProcesses(services)
@@ -191,18 +217,10 @@ class _NativeComposeDeployment(_PrivateNetworkDeployment):
             )
 
 
-def _deployment_strategy(config, backend, spec, tool_vms=None):
+def _deployment_strategy(backend, spec, tool_vms=None):
     if isinstance(spec, ServicesSpec):
         if not isinstance(backend, PrimeBackend):
             raise TypeError("Native service VMs require a Prime workspace")
-        if "main" in spec.services:
-            raise ValueError(
-                "'main' is the task workspace; name its services separately"
-            )
-        if any(
-            not isinstance(runtime, PrimeConfig) for runtime in spec.services.values()
-        ):
-            raise ValueError("Native services require PrimeConfig runtimes")
         return _PrivateNetworkDeployment()
     if spec is not None:
         if isinstance(backend, PrimeBackend):

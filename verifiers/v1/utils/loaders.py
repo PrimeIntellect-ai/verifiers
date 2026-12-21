@@ -197,7 +197,7 @@ def environment_class(taskset_id: str, env_id: str = "") -> type[Env]:
 
 
 def load_environment(config: EnvConfig) -> Env:
-    """Construct the env for `config`. Every construction site (eval, serve, gepa)
+    """Construct the env for `config`. Every construction site (eval, serve)
     goes through here so subclass envs load everywhere."""
     return environment_class(config.taskset.id, config.id)(config)
 
@@ -228,15 +228,12 @@ def file_module(path: str) -> ModuleType:
 
 
 def plugged_fn(path: str) -> Callable[..., Any]:
-    """Resolve a plugged function's import path: `pkg.module.function`,
-    `pkg.module:function`, or `path/to/file.py:function`."""
+    """Resolve a plugged function's import path: `pkg.module:function` or
+    `path/to/file.py:function`."""
     module_path, _, attr = path.rpartition(":")
-    if not module_path:
-        module_path, _, attr = path.rpartition(".")
     if not module_path or not attr:
         raise ValueError(
-            f"fn {path!r} must be `pkg.module.function`, `pkg.module:function`, "
-            "or `path/to/file.py:function`"
+            f"fn {path!r} must be `pkg.module:function` or `path/to/file.py:function`"
         )
     if module_path.endswith(".py"):
         module = file_module(module_path)
@@ -254,7 +251,7 @@ def load_plugged_fn(
     attr: str,
     decorated: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    """Build a task hook from a config entry: the imported async function — or, with
+    """Build a task hook from a config entry: the imported function — or, with
     no `fn`, the task's `decorated` method it overrides — wrapped under the plugged
     `name`, tagged like its `@vf.<attr>` equivalent. Unset metadata fields keep the
     wrapped function's tags."""

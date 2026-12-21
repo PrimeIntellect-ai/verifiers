@@ -17,18 +17,19 @@ from verifiers.v1.types import Message
 OPENCODE_DIR = "/var/tmp/vf-opencode"
 STATE_ROOT = "/tmp/vf-opencode-runs"
 KEY_VAR = "VF_OPENCODE_API_KEY"
-MCP_READY = (Path(__file__).resolve().parent / "mcp-ready.js").read_bytes()
+HERE = Path(__file__).resolve().parent
+MCP_READY = (HERE / "mcp-ready.js").read_bytes()
 
 INSTALL = r"""
 set -e
 export PATH="/var/tmp/vf-node/bin:$PATH"
-npm install --prefix "$VF_OPENCODE_DIR" --no-audit --no-fund --omit=dev \
-    "@opencode/cli@$VF_OPENCODE_VERSION" >/dev/null
+npm install --prefix "$AGENT_OPENCODE_DIR" --no-audit --no-fund --omit=dev \
+    "@opencode/cli@$AGENT_OPENCODE_VERSION" >/dev/null
 """
 
 
 class OpenCodeHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "2.2.5"
+    version: PinnedVersion = "2.6.6"
     """OpenCode 2 release to install, pinned for reproducibility."""
     dialect: DialectName = "chat_completions"
     disabled_tools: list[str] | None = None
@@ -42,7 +43,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
 
     # OpenCode drops whitespace-only assistant text on replay over Anthropic messages.
     # Recheck on version bumps:
-    # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/protocols/anthropic-messages.ts#L961
+    # https://github.com/anomalyco/opencode/blob/v2.6.6/packages/ai/src/protocols/anthropic-messages.ts#L828
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         if dialect == "anthropic_messages":
             return drop_blank_text(message)
@@ -58,8 +59,8 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             install=INSTALL,
             env={
                 **self.config.resolved_env,
-                "VF_OPENCODE_DIR": directory,
-                "VF_OPENCODE_VERSION": self.config.version,
+                "AGENT_OPENCODE_DIR": directory,
+                "AGENT_OPENCODE_VERSION": self.config.version,
             },
             label="OpenCode",
         )
@@ -86,20 +87,39 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "chat_completions": "openai-compatible",
             "responses": "openai-compatible/responses",
             "anthropic_messages": "anthropic-compatible",
+            "gemini_interactions": "google/interactions",
+            "gemini_generate_content": "google",
         }[self.config.dialect]
+        base_url = (
+            endpoint.removesuffix("/v1")
+            if self.config.dialect in ("gemini_interactions", "gemini_generate_content")
+            else endpoint
+        )
         settings = {
             "model": "intercept/model",
             "providers": {
                 "intercept": {
                     "env": [KEY_VAR],
                     "package": f"@opencode/ai/providers/{package}",
-                    "settings": {"baseURL": endpoint},
-                    "models": {"model": {"modelID": ctx.model}},
+                    "settings": {"baseURL": base_url},
+                    "models": {
+                        "model": {
+                            "modelID": ctx.model,
+                            # OpenCode drops thinking blocks with an empty signature on
+                            # replay over Anthropic messages unless the model opts out of
+                            # requiring one. Non-Claude models behind interception (e.g.
+                            # DeepSeek) return unsigned thinking. Recheck on version bumps:
+                            # https://github.com/anomalyco/opencode/blob/v2.6.6/packages/ai/src/protocols/anthropic-messages.ts#L658-L679
+                            "compatibility": {"requireSignature": False},
+                        }
+                    },
                 }
             },
             "default_agent": "build",
-            # Auxiliary title/summary model calls must not become rollout turns.
+            # Auxiliary title/summary model calls and scheduled automation prompts
+            # must not become rollout turns.
             "agents": {"title": {"disabled": True}, "summary": {"disabled": True}},
+            "automations": False,
             "permissions": [
                 {"action": "*", "resource": "*", "effect": "allow"},
                 *(

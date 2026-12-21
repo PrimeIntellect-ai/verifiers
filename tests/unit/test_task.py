@@ -1,9 +1,13 @@
 """`Task` hooks: config-plugged functions merge with decorated ones, and scoring can be deferred."""
 
+from types import SimpleNamespace
+
 import pytest
 
 import verifiers.v1 as vf
+from verifiers.v1.configs.scoring import ScoringConfig
 from verifiers.v1.graph import MessageNode
+from verifiers.v1.rollout import Rollout
 from verifiers.v1.types import AssistantMessage, UserMessage
 
 PLUGGED_FNS_PY = """
@@ -144,6 +148,17 @@ def test_plugged_stops_set_skip_scoring(tmp_path) -> None:
     )
 
 
+def test_skip_scoring_takes_a_reward(tmp_path) -> None:
+    fns = tmp_path / "fns.py"
+    fns.write_text(PLUGGED_FNS_PY)
+    config = vf.TaskConfig(stops={"no_reply": vf.StopFunctionConfig(skip_scoring=-1)})
+    stops = HookTask(HookData(idx=0, prompt="abc"), config).hooks("stop")
+    assert {fn.__name__: fn.stop_skip_scoring for fn in stops}["no_reply"] == -1.0
+    assert vf.StopFunctionConfig(skip_scoring=True).skip_scoring is True
+    with pytest.raises(ValueError, match="must be finite"):
+        vf.stop(skip_scoring=float("nan"))
+
+
 def test_a_nan_reward_is_an_error() -> None:
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
@@ -164,3 +179,28 @@ def test_failed_scoring_rolls_back_its_drop() -> None:
         trace.drop("judge: outcome=task_defect")
         raise RuntimeError("the judge failed")
     assert not trace.is_dropped
+
+
+@pytest.mark.parametrize(
+    "stop,skip,expected",
+    [
+        ("max_turn_tokens", {"max_turn_tokens": -1.0}, ("max_turn_tokens", -1.0)),
+        (
+            "max_turn_tokens",
+            {"max_turn_tokens": -1.0, "truncated": 0.0},
+            ("max_turn_tokens", -1.0),
+        ),
+        ("max_turns", {"max_turn_tokens": -1.0, "truncated": 0.0}, ("truncated", 0.0)),
+        ("max_turns", {"max_turn_tokens": -1.0}, None),
+    ],
+)
+def test_skip_reason_per_limit(stop, skip, expected) -> None:
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt=None)),
+    )
+    trace.stop(stop)
+    rollout = SimpleNamespace(
+        trace=trace, _scoring_policy=ScoringConfig(skip=skip), _skip_scoring_stops={}
+    )
+    assert Rollout._scoring_skip(rollout) == expected

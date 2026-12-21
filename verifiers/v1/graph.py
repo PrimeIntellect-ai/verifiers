@@ -1,8 +1,8 @@
 """Message-graph trajectory: store each message once, recover branches by walking.
 
-A rollout is a graph of `MessageNode`s — one per distinct message, each linked to its
-predecessor. A conversation is a path from a root to a leaf; prompt divergence from
-compaction, subagents, or other history rewrites produces multiple leaves, so branching
+A rollout appends each `MessageNode` after its physical parent. A conversation is
+a path from a root to a leaf. Prompt divergence from compaction, subagents,
+or other history rewrites produces multiple leaves, so branching
 falls out of the walk. A branch often corresponds to one harness context window, but it is
 a physical, exact-prefix training view rather than a semantic context identity: a prefix
 break can split one context and prefix reuse can preserve an ancestral path. Each node
@@ -24,7 +24,10 @@ import binascii
 import hashlib
 import json
 import time
+import weakref
+from collections import defaultdict
 from dataclasses import dataclass, fields
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,7 +36,6 @@ from pydantic import (
     ConfigDict,
     Field,
     FieldSerializationInfo,
-    ValidationInfo,
     field_serializer,
     field_validator,
 )
@@ -49,11 +51,10 @@ from verifiers.v1.types import (
     IntStream,
     Message,
     Response,
-    SamplingMask,
+    SamplerSupport,
     TextContentPart,
     Tool,
     ToolMessage,
-    TopLogprobs,
     WeightVersionSpan,
     as_list,
     decode_ndarray,
@@ -199,24 +200,21 @@ class MessageNode(BaseModel):
     loss_weights: dict[str, FloatStream] | None = None
     """Named loss-weight streams aligned to `token_ids`, consumer-stamped."""
     routed_experts: SkipJsonSchema[np.ndarray | None] = None
-    """This node's slice of the MoE expert-routing array — uint8 `[len(token_ids), layers,
-    top_k]`, the expert ids inference selected for exactly this node's tokens. Attributed from
+    """This node's slice of the MoE expert-routing array (`[len(token_ids), layers,
+    top_k]`), the expert ids inference selected for exactly this node's tokens. Attributed from
     the turn's `generate` payload by `_attribute_routed_experts`; `Branch.routed_experts`
     concatenates these along the path into the trainer's router-replay input. Rides the wire as
-    a raw-bytes `__nd__` dict; kept off disk by the dump-site `exclude` in prime-rl."""
-    sampling_mask: SkipJsonSchema[SamplingMask | None] = None
-    """Sampling masks for this node's sampled tokens.
-
-    `ids` stores the flat token ids and `counts` stores each token's row size. Assistant
+    a raw-bytes `__nd__` dict; kept off disk (`trace_store.RECORD_EXCLUDE`, and prime-rl's own
+    dump-site `exclude`)."""
+    sampler_support: SkipJsonSchema[SamplerSupport | None] = None
+    """The sampler's support for this node's sampled tokens, one row each: the replayed
+    sampling mask of truncated sampling or a head of the sampler's distribution. Assistant
     nodes only. The arrays serialize as raw-byte `__nd__` dictionaries.
     """
     weight_versions: list[WeightVersionSpan] | None = None
     """Engine weight-version spans over this node's sampled tokens (indexes into the
     completion, as vLLM returns them). Assistant nodes only; None when the engine labels
     none."""
-
-    top_logprobs: SkipJsonSchema[TopLogprobs | None] = None
-    """Sampler top-k probabilities for sampled tokens; unnormalized over the head."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -281,28 +279,26 @@ class MessageNode(BaseModel):
             return decode_ndarray(value)
         raise TypeError(f"cannot build ndarray field from {type(value).__name__}")
 
-    @field_serializer("sampling_mask", "top_logprobs")
-    def serialize_sampling_arrays(
-        self, payload: SamplingMask | TopLogprobs | None
-    ) -> dict | None:
-        if payload is None:
+    @field_serializer("sampler_support")
+    def serialize_sampler_support(self, support: SamplerSupport | None) -> dict | None:
+        if support is None:
             return None
         return {
-            field.name: encode_ndarray(getattr(payload, field.name))
-            for field in fields(payload)
+            field.name: encode_ndarray(array)
+            for field in fields(support)
+            if (array := getattr(support, field.name)) is not None
         }
 
-    @field_validator("sampling_mask", "top_logprobs", mode="before")
+    @field_validator("sampler_support", mode="before")
     @classmethod
-    def deserialize_sampling_arrays(
-        cls, value: Any, info: ValidationInfo
-    ) -> SamplingMask | TopLogprobs | None:
-        kind = SamplingMask if info.field_name == "sampling_mask" else TopLogprobs
-        if value is None or isinstance(value, kind):
+    def deserialize_sampler_support(cls, value: Any) -> SamplerSupport | None:
+        if value is None or isinstance(value, SamplerSupport):
             return value
         if isinstance(value, dict):
-            return kind(**{key: decode_ndarray(array) for key, array in value.items()})
-        raise TypeError(f"cannot build {kind.__name__} from {type(value).__name__}")
+            return SamplerSupport(
+                **{key: decode_ndarray(array) for key, array in value.items()}
+            )
+        raise TypeError(f"cannot build SamplerSupport from {type(value).__name__}")
 
 
 def _canonical_tool_arguments(arguments: str) -> str:
@@ -317,7 +313,27 @@ def _canonical_tool_arguments(arguments: str) -> str:
 _PROVIDER_STATE_FIELDS = frozenset({"encrypted_content", "signature", "data", "phase"})
 
 
+_HASHES: dict[int, tuple[weakref.ref, str]] = {}
+"""Cache hashes across replays. A message change must create a new object."""
+
+
 def message_hash(message: Message) -> str:
+    """`_message_hash`, kept with the message while it lives."""
+    kept = _HASHES.get(id(message))
+    if kept is not None and kept[0]() is message:
+        return kept[1]
+    digest = _message_hash(message)
+    key = id(message)
+
+    def forget(ref: weakref.ref) -> None:
+        if (entry := _HASHES.get(key)) is not None and entry[0] is ref:
+            del _HASHES[key]
+
+    _HASHES[key] = weakref.ref(message, forget), digest
+    return digest
+
+
+def _message_hash(message: Message) -> str:
     """Stable content hash on the fields that round-trip through a prompt — role, content
     (None and "" equal), assistant reasoning content when present, assistant tool calls,
     opaque continuation state, tool call id. Two messages hash equal iff they're the same
@@ -400,7 +416,9 @@ def _tools_hash(tools: list[Tool] | None) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _message_key(trace: Trace, message: Message, dialect: DialectName | None) -> str:
+def replay_message_hash(
+    trace: Trace, message: Message, dialect: DialectName | None
+) -> str:
     """`message_hash` of the message as the trace's harness replays it over `dialect`,
     so a turn the harness re-sends with cosmetic rewrites still matches the node it
     came from."""
@@ -419,23 +437,24 @@ def _node_key(
     return (
         parent,
         _tools_hash(tools) if parent is None else None,
-        _message_key(trace, message, dialect),
+        replay_message_hash(trace, message, dialect),
     )
 
 
 def _head_index(
     trace: Trace, dialect: DialectName | None
-) -> dict[tuple[int | None, str | None, str], int]:
-    """Physical node key -> id under `dialect`'s replay view, built lazily per dialect
-    (and after deserialization)."""
+) -> dict[tuple[int | None, str | None, str], list[int]]:
+    """Group physical variants by replay key, oldest first. A renderer can give
+    the same message under the same parent different token spans."""
     index = trace._head_index.get(dialect)
     if index is None:
-        index = trace._head_index[dialect] = {
-            _node_key(
+        index = defaultdict(list)
+        for nid, node in enumerate(trace.nodes):
+            key = _node_key(
                 trace, node.parent, node.message, node.tools, dialect=dialect
-            ): nid
-            for nid, node in enumerate(trace.nodes)
-        }
+            )
+            index[key].append(nid)
+        trace._head_index[dialect] = index
     return index
 
 
@@ -444,7 +463,7 @@ def _index_node(trace: Trace, node_id: int) -> None:
     node = trace.nodes[node_id]
     for dialect, index in trace._head_index.items():
         key = _node_key(trace, node.parent, node.message, node.tools, dialect=dialect)
-        index[key] = node_id
+        index[key].append(node_id)
 
 
 def message_prefix_len(
@@ -458,12 +477,12 @@ def message_prefix_len(
     parents: list[int | None] = [None]
     matched = 0
     for message in prompt:
-        key = _message_key(trace, message, dialect)
+        key = replay_message_hash(trace, message, dialect)
         parents = [
             node_id
             for parent in parents
             for node_id in children.get(parent, [])
-            if _message_key(trace, trace.nodes[node_id].message, dialect) == key
+            if replay_message_hash(trace, trace.nodes[node_id].message, dialect) == key
         ]
         if not parents:
             break
@@ -475,45 +494,19 @@ def _matching_node(
     trace: Trace,
     parent: int | None,
     message: Message,
-    token_ids: list[int] | None = None,
-    renderer_token_ids: list[int] | None = None,
+    token_ids: np.ndarray | None = None,
+    renderer_token_ids: np.ndarray | None = None,
     tools: list[Tool] | None = None,
     *,
     dialect: DialectName | None,
 ) -> int | None:
-    """Find an existing child, optionally requiring its exact token spans.
-
-    The head index deliberately points at only the latest content-equivalent child. Token-level
-    prefix breaks can leave older physical variants under the same key, so a token mismatch falls
-    back to a reverse scan rather than materializing a duplicate of an already-existing variant.
-    """
+    """Find the newest matching child, optionally requiring exact token spans."""
     key = _node_key(trace, parent, message, tools, dialect=dialect)
-    indexed = _head_index(trace, dialect).get(key)
-    if (
-        indexed is not None
-        and (
-            token_ids is None or same_tokens(trace.nodes[indexed].token_ids, token_ids)
-        )
-        and (
-            renderer_token_ids is None
-            or same_tokens(trace.nodes[indexed].logical_ids, renderer_token_ids)
-        )
-    ):
-        return indexed
-    if token_ids is None and renderer_token_ids is None:
-        return indexed
-    for node_id in range(len(trace.nodes) - 1, -1, -1):
-        if node_id == indexed:
-            continue
+    for node_id in reversed(_head_index(trace, dialect).get(key, ())):
         node = trace.nodes[node_id]
-        if (
-            (token_ids is None or same_tokens(node.token_ids, token_ids))
-            and (
-                renderer_token_ids is None
-                or same_tokens(node.logical_ids, renderer_token_ids)
-            )
-            and _node_key(trace, node.parent, node.message, node.tools, dialect=dialect)
-            == key
+        if (token_ids is None or same_tokens(node.token_ids, token_ids)) and (
+            renderer_token_ids is None
+            or same_tokens(node.logical_ids, renderer_token_ids)
         ):
             return node_id
     return None
@@ -523,10 +516,10 @@ def _matching_prefix_node(
     trace: Trace,
     parent: int | None,
     message: Message,
-    prompt_ids: list[int],
+    prompt_ids: np.ndarray,
     start: int,
     stop: int,
-    renderer_prompt_ids: list[int],
+    renderer_prompt_ids: np.ndarray,
     renderer_start: int,
     renderer_stop: int,
     tools: list[Tool] | None = None,
@@ -541,42 +534,23 @@ def _matching_prefix_node(
     a sampled variant must never consume tokens that the renderer assigned to that message.
     """
     key = _node_key(trace, parent, message, tools, dialect=dialect)
-    indexed = _head_index(trace, dialect).get(key)
-    candidates: list[int] = []
-    if indexed is not None:
-        candidates.append(indexed)
-    candidates.extend(
-        node_id
-        for node_id in range(len(trace.nodes) - 1, -1, -1)
-        if node_id != indexed
-        and _node_key(
-            trace,
-            trace.nodes[node_id].parent,
-            trace.nodes[node_id].message,
-            trace.nodes[node_id].tools,
-            dialect=dialect,
-        )
-        == key
-    )
-    matches = [
-        node_id
-        for node_id in candidates
-        if start + len(trace.nodes[node_id].token_ids) <= stop
-        and same_tokens(
-            prompt_ids[start : start + len(trace.nodes[node_id].token_ids)],
-            trace.nodes[node_id].token_ids,
-        )
-        and renderer_start + len(trace.nodes[node_id].logical_ids) <= renderer_stop
-        and same_tokens(
-            renderer_prompt_ids[
-                renderer_start : renderer_start + len(trace.nodes[node_id].logical_ids)
-            ],
-            trace.nodes[node_id].logical_ids,
-        )
-    ]
-    return max(
-        matches, key=lambda node_id: len(trace.nodes[node_id].token_ids), default=None
-    )
+    best = None
+    best_length = -1
+    for node_id in reversed(_head_index(trace, dialect).get(key, ())):
+        node = trace.nodes[node_id]
+        length = len(node.token_ids)
+        renderer_end = renderer_start + len(node.logical_ids)
+        if (
+            length > best_length
+            and start + length <= stop
+            and renderer_end <= renderer_stop
+            and same_tokens(prompt_ids[start : start + length], node.token_ids)
+            and same_tokens(
+                renderer_prompt_ids[renderer_start:renderer_end], node.logical_ids
+            )
+        ):
+            best, best_length = node_id, length
+    return best
 
 
 @dataclass(frozen=True)
@@ -632,15 +606,14 @@ class PendingTurn:
     ) -> list[tuple[int, int] | None]:
         """Convert bridge-tail attribution into full-prompt message spans."""
         # Reused bridge tokens are unattributed, so scan only the newly rendered tail.
+        offset = self.renderer_path_len
         tail_spans = RenderedTokens(
-            message_indices=tail_attribution.message_indices[self.renderer_path_len :],
+            message_indices=tail_attribution.message_indices[offset:],
             message_roles=tail_attribution.message_roles,
         ).message_token_spans()
         # Tail spans are slice-relative; restore their full-prompt token offsets.
         return [None] * self.tail_start + [
-            None
-            if span is None
-            else (span[0] + self.renderer_path_len, span[1] + self.renderer_path_len)
+            None if span is None else (span[0] + offset, span[1] + offset)
             for span in tail_spans
         ]
 
@@ -653,24 +626,27 @@ class PendingTurn:
     def commit(self, response: Response) -> int:
         """Add this turn to the graph; returns the committed assistant node's id."""
         assistant_id = _commit_turn(self, response)
+        self._finish_commit()
+        return assistant_id
+
+    def _finish_commit(self) -> None:
         if self.tools:
             self.trace.tools = list(
                 {
                     (tool.namespace, tool.name, tool.type): tool
-                    for tool in [*self.trace.tools, *self.tools]
+                    for tool in chain(self.trace.tools, self.tools)
                 }.values()
             )
         self.trace.clear_preview(self)
-        return assistant_id
 
     def abandon(self) -> None:
         """The request failed or was cancelled before a commit: its preview goes."""
         self.trace.clear_preview(self)
 
-    def commit_prompt(self) -> None:
-        """Record an input that terminated before model inference."""
+    def commit_prompt(self) -> int | None:
+        """Record an input that terminated before model inference; returns the last
+        prompt node's id, or None when the prompt was empty."""
         parent = self.prefix_node_ids[-1] if self.prefix_node_ids else None
-        _head_index(self.trace, self.dialect)
         for message in self.tail:
             existing = _matching_node(
                 self.trace, parent, message, tools=self.tools, dialect=self.dialect
@@ -687,14 +663,8 @@ class PendingTurn:
             )
             parent = len(self.trace.nodes) - 1
             _index_node(self.trace, parent)
-        if self.tools:
-            self.trace.tools = list(
-                {
-                    (tool.namespace, tool.name, tool.type): tool
-                    for tool in [*self.trace.tools, *self.tools]
-                }.values()
-            )
-        self.trace.clear_preview(self)
+        self._finish_commit()
+        return parent
 
 
 def prepare_turn(
@@ -719,8 +689,8 @@ def prepare_turn(
             and any(part.type == "image_url" for part in msg.content)
         ):
             children = [
-                node_id
-                for (node_parent, node_tools_hash, _), node_id in idx.items()
+                variants[-1]
+                for (node_parent, node_tools_hash, _), variants in idx.items()
                 if node_parent == parent
                 and (parent is not None or node_tools_hash == tools_hash)
             ]
@@ -729,10 +699,12 @@ def prepare_turn(
             if len(children) == 1 and trace.nodes[children[0]].message == msg:
                 existing = children[0]
         if existing is None:
-            message_key = _message_key(trace, msg, dialect)
-            existing = idx.get(
+            message_key = replay_message_hash(trace, msg, dialect)
+            variants = idx.get(
                 (parent, tools_hash if parent is None else None, message_key)
             )
+            if variants:
+                existing = variants[-1]
         if existing is None:
             break
         prefix_node_ids.append(existing)
@@ -819,18 +791,16 @@ def _attribute_routed_experts(
         off = end
 
 
-def _attribute_sampling_mask(
-    trace: Trace, assistant_id: int, payload: SamplingMask | None
-) -> None:
-    """Attach a completion-aligned sampling mask to the assistant node."""
-    if payload is None:
-        return
-    node = trace.nodes[assistant_id]
-    if len(payload.counts) != np.count_nonzero(node.mask) or int(
-        payload.counts.sum()
-    ) != len(payload.ids):
-        return
-    node.sampling_mask = payload
+def _check_sampler_support(support: SamplerSupport, num_sampled: int) -> None:
+    """A sampler support must hold one row per sampled token."""
+    if (
+        len(support.counts) != num_sampled
+        or len(support.replayed) != num_sampled
+        or (support.counts < 0).any()
+        or int(support.counts.sum()) != len(support.ids)
+        or (support.logprobs is not None and len(support.logprobs) != len(support.ids))
+    ):
+        raise ValueError("Sampler support must align with every sampled token")
 
 
 def _project_prompt_attribution(
@@ -854,11 +824,12 @@ def _project_prompt_attribution(
     # Each logical token covers one prompt token, or one placeholder's whole range.
     is_mm = np.isin(renderer_prompt_ids, list(mm_token_type_id_map))
     placeholders = np.asarray(mm_placeholders, dtype=np.int64).reshape(-1, 2)
-    if np.count_nonzero(is_mm) > len(placeholders):
+    marker_count = np.count_nonzero(is_mm)
+    if marker_count > len(placeholders):
         raise ValueError(
             "vLLM multimodal placeholders do not align with renderer prompt"
         )
-    if np.count_nonzero(is_mm) < len(placeholders):
+    if marker_count < len(placeholders):
         raise ValueError("renderer prompt does not align with vLLM prompt tokens")
     lengths = np.ones(len(renderer_prompt_ids), dtype=np.int64)
     lengths[is_mm] = placeholders[:, 1]
@@ -896,27 +867,31 @@ def _project_prompt_attribution(
     return projected_spans, projected_is_content
 
 
-def _attribute_top_logprobs(
-    trace: Trace, assistant_id: int, payload: TopLogprobs | None
-) -> None:
-    """Attach a completion-aligned top-k sampling head to the assistant node."""
-    if payload is None:
-        return
-    node = trace.nodes[assistant_id]
-    if (
-        len(payload.counts) != np.count_nonzero(node.mask)
-        or (payload.counts < 0).any()
-        or int(payload.counts.sum()) != len(payload.ids)
-        or len(payload.ids) != len(payload.logprobs)
-    ):
-        raise ValueError("Top logprobs must align with every sampled node token")
-    node.top_logprobs = payload
+def _check_span_order(spans: list[tuple[int, int] | None] | None) -> None:
+    """Nodes chain each message's tokens after the previous message's. A template that
+    renders messages out of order needs the request in its order (`Client.order_request`)."""
+    end = 0
+    for span in spans or ():
+        if span is None:
+            continue
+        if span[0] < end:
+            raise ValueError("renderer message spans are not in prompt order")
+        end = span[1]
+
+
+def _span_at(
+    spans: list[tuple[int, int] | None] | None, index: int
+) -> tuple[int, int] | None:
+    return spans[index] if spans and index < len(spans) else None
 
 
 def _commit_turn(turn: PendingTurn, response: Response) -> int:
     trace = turn.trace
     prompt = turn.prompt
     tokens = response.tokens
+    # Checked before the turn writes any node, so a rejected response leaves the graph as it was.
+    if tokens is not None and tokens.sampler_support is not None:
+        _check_sampler_support(tokens.sampler_support, len(tokens.completion_ids))
     # Constant per renderer, so re-stamping every turn is idempotent.
     if tokens is not None and tokens.mm_token_type_id_map:
         trace.mm_token_type_id_map = tokens.mm_token_type_id_map
@@ -935,11 +910,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         if tokens and tokens.is_content is not None
         else None
     )
-    _head_index(trace, turn.dialect)
-
-    prefix = turn.prefix_node_ids
+    prefix = turn.prefix_node_ids.copy()
     path_len = turn.path_len
-    renderer_path_len = turn.renderer_path_len
+    renderer_path_len = 0
     if tokens is not None and prefix:
         keep = 0
         off = 0
@@ -949,7 +922,11 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
             node_renderer_ids = node.logical_ids
             if not same_tokens(
                 prompt_ids[off : off + len(node.token_ids)], node.token_ids
-            ) or not same_tokens(
+            ):
+                break
+            if (
+                expanded or node.renderer_token_ids is not None or renderer_off != off
+            ) and not same_tokens(
                 renderer_prompt_ids[
                     renderer_off : renderer_off + len(node_renderer_ids)
                 ],
@@ -963,7 +940,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
             raise ValueError(
                 "vLLM prompt tokens do not exactly extend the stored rollout prefix"
             )
-        prefix = prefix[:keep]
+        del prefix[keep:]
         path_len = off
         renderer_path_len = renderer_off
     spans, is_content = _project_prompt_attribution(
@@ -974,6 +951,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         renderer_spans,
         renderer_is_content,
     )
+    _check_span_order(renderer_spans)
+    if spans is not renderer_spans:
+        _check_span_order(spans)
     has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved
@@ -981,45 +961,34 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     # time. Exact token-span equality preserves intentional renderer-level forks; tokenless relay
     # turns use message identity. Because commit is synchronous, once this loop stops the rest of
     # the tail can be appended without another request interleaving.
-    prefix = list(prefix)
+    boundary = 0
     while len(prefix) < len(prompt):
         i = len(prefix)
-        span = spans[i] if spans and i < len(spans) else None
+        span = _span_at(spans, i)
         end = span[1] if span else path_len
-        renderer_span = (
-            renderer_spans[i] if renderer_spans and i < len(renderer_spans) else None
-        )
+        renderer_span = _span_at(renderer_spans, i)
         renderer_end = renderer_span[1] if renderer_span else renderer_path_len
         parent = prefix[-1] if prefix else None
         if tokens is not None and span is None:
-            next_start = next(
-                (
-                    later_span[0]
-                    for later_span in (spans[i + 1 :] if spans else [])
-                    if later_span is not None
-                ),
-                len(prompt_ids),
-            )
-            next_renderer_start = next(
-                (
-                    later_span[0]
-                    for later_span in (
-                        renderer_spans[i + 1 :] if renderer_spans else []
-                    )
-                    if later_span is not None
-                ),
-                len(renderer_prompt_ids),
-            )
+            # Projection preserves message positions. Consecutive unattributed
+            # messages share the same next boundary in both token streams.
+            boundary = max(boundary, i + 1)
+            while spans and boundary < len(spans) and spans[boundary] is None:
+                boundary += 1
+            next_span = _span_at(spans, boundary)
+            next_renderer_span = _span_at(renderer_spans, boundary)
             existing = _matching_prefix_node(
                 trace,
                 parent,
                 prompt[i],
                 prompt_ids,
                 path_len,
-                next_start,
+                next_span[0] if next_span else len(prompt_ids),
                 renderer_prompt_ids,
                 renderer_path_len,
-                next_renderer_start,
+                next_renderer_span[0]
+                if next_renderer_span
+                else len(renderer_prompt_ids),
                 tools=turn.tools,
                 dialect=turn.dialect,
             )
@@ -1027,14 +996,14 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
                 end += len(trace.nodes[existing].token_ids)
                 renderer_end += len(trace.nodes[existing].logical_ids)
         else:
-            node_tokens = prompt_ids[path_len:end]
-            renderer_node_tokens = renderer_prompt_ids[renderer_path_len:renderer_end]
             existing = _matching_node(
                 trace,
                 parent,
                 prompt[i],
-                node_tokens if tokens is not None else None,
-                renderer_node_tokens if tokens is not None else None,
+                prompt_ids[path_len:end] if tokens is not None else None,
+                renderer_prompt_ids[renderer_path_len:renderer_end]
+                if tokens is not None
+                else None,
                 tools=turn.tools,
                 dialect=turn.dialect,
             )
@@ -1046,28 +1015,22 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
 
     num_reused = len(prefix)
     parent = prefix[-1] if prefix else None
-    cursor: int | None = None
-    renderer_cursor: int | None = None
+    start = path_len
+    renderer_start = renderer_path_len
     # Track new nodes separately so routed-expert attribution needs only node ids, not this path.
     new_node_ids: list[int] = []
-    for i, msg in enumerate(prompt[num_reused:], start=num_reused):
-        start = path_len if cursor is None else cursor
-        span = spans[i] if spans and i < len(spans) else None
+    for i in range(num_reused, len(prompt)):
+        span = _span_at(spans, i)
         end = span[1] if span else start
         # Each node copies its slice: a view would retain the turn's full-context array.
         node_tokens = prompt_ids[start:end].copy()
-        renderer_start = (
-            renderer_path_len if renderer_cursor is None else renderer_cursor
-        )
-        renderer_span = (
-            renderer_spans[i] if renderer_spans and i < len(renderer_spans) else None
-        )
+        renderer_span = _span_at(renderer_spans, i)
         renderer_end = renderer_span[1] if renderer_span else renderer_start
         trace.nodes.append(
             MessageNode.model_construct(
                 parent=parent,
                 tools=turn.tools if parent is None else [],
-                message=msg,
+                message=prompt[i],
                 token_ids=node_tokens,
                 renderer_token_ids=renderer_prompt_ids[
                     renderer_start:renderer_end
@@ -1083,17 +1046,13 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         parent = len(trace.nodes) - 1
         _index_node(trace, parent)
         new_node_ids.append(parent)
-        cursor = end
-        renderer_cursor = renderer_end
+        start = end
+        renderer_start = renderer_end
 
     comp_ids = np.asarray(tokens.completion_ids if tokens else (), dtype=np.int32)
-    gen_start = path_len if cursor is None else cursor
-    gen_prompt = prompt_ids[gen_start:]
-    renderer_gen_start = (
-        renderer_path_len if renderer_cursor is None else renderer_cursor
-    )
-    renderer_gen_prompt = renderer_prompt_ids[renderer_gen_start:]
-    sampled = np.arange(len(gen_prompt) + len(comp_ids)) >= len(gen_prompt)
+    gen_prompt = prompt_ids[start:]
+    sampled = np.zeros(len(gen_prompt) + len(comp_ids), dtype=np.bool_)
+    sampled[len(gen_prompt) :] = True
     trace.nodes.append(
         MessageNode.model_construct(
             parent=parent,
@@ -1101,7 +1060,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
             message=response.message,
             sampled=True,
             token_ids=np.concatenate([gen_prompt, comp_ids]),
-            renderer_token_ids=np.concatenate([renderer_gen_prompt, comp_ids])
+            renderer_token_ids=np.concatenate(
+                [renderer_prompt_ids[renderer_start:], comp_ids]
+            )
             if expanded
             else None,
             mask=sampled,
@@ -1125,13 +1086,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         trace, prefix, new_node_ids, path_len, tokens.routed_experts if tokens else None
     )
 
-    # Sampling masks are completion-aligned, so only the sampled node carries them.
-    _attribute_sampling_mask(
-        trace, assistant_id, tokens.sampling_mask if tokens else None
-    )
-    _attribute_top_logprobs(
-        trace, assistant_id, tokens.top_logprobs if tokens else None
-    )
+    # The sampler support is completion-aligned, so only the sampled node carries it.
+    if tokens is not None:
+        trace.nodes[assistant_id].sampler_support = tokens.sampler_support
 
     return assistant_id
 
@@ -1139,19 +1096,24 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
 # --- walking the graph (views) ---------------------------------------------------------
 
 
-def leaves(trace: Trace) -> list[int]:
+def leaves(trace: Trace[Any, Any, Any]) -> list[int]:
     """Node ids that are no node's parent — one per branch (the last node of each). The
     `Trace.branches` view walks each leaf's parents back to its root to build the branch."""
     has_child = {n.parent for n in trace.nodes if n.parent is not None}
     return [i for i in range(len(trace.nodes)) if i not in has_child]
 
 
-def path(trace: Trace, node: int) -> list[Message]:
-    """The conversation ending at `node`: its root-to-node messages."""
-    messages: list[Message] = []
+def path_node_ids(trace: Trace[Any, Any, Any], node: int) -> list[int]:
+    """The physical ancestry from the root through the given node."""
+    nodes: list[int] = []
     current: int | None = node
     while current is not None:
-        messages.append(trace.nodes[current].message)
+        nodes.append(current)
         current = trace.nodes[current].parent
-    messages.reverse()
-    return messages
+    nodes.reverse()
+    return nodes
+
+
+def path(trace: Trace[Any, Any, Any], node: int) -> list[Message]:
+    """The conversation ending at `node`: its root-to-node messages."""
+    return [trace.nodes[i].message for i in path_node_ids(trace, node)]

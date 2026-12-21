@@ -34,7 +34,7 @@ A trace records the message graph, rewards, metrics, errors, and one per-call re
 
 ## Documentation
 
-- [Getting started](getting_started.md) — Installation, CLI commands, and skills
+- [Getting started](getting_started.md) — Installation and CLI commands
 - [Architecture](architecture.md) — How verifiers works behind-the-scenes
 - [Building environments](building-environments.md) — Build a package and separate agent execution from grading
 - [Tasksets](tasksets.md) — How to create tasksets
@@ -44,4 +44,3 @@ A trace records the message graph, rewards, metrics, errors, and one per-call re
 - [Harnesses](harnesses.md) — How to build custom harnesses
 - [Agent](agent.md) — How to run standalone agents
 - [Env](env.md) — How to build multi-agent environments
-- [GEPA](gepa.md) — Optimize a taskset's system prompt

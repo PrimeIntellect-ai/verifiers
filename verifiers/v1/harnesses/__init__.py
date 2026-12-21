@@ -1,3 +1,7 @@
+from verifiers.v1.harnesses.antigravity import (
+    AntigravityHarness,
+    AntigravityHarnessConfig,
+)
 from verifiers.v1.harnesses.bash import BashHarness, BashHarnessConfig
 from verifiers.v1.harnesses.browser_use import (
     BrowserUseHarness,
@@ -27,9 +31,11 @@ from verifiers.v1.harnesses.prime_agent import (
     PrimeAgentHarnessConfig,
 )
 from verifiers.v1.harnesses.rlm import RLMHarness, RLMHarnessConfig
-from verifiers.v1.harnesses.terminus_2 import Terminus2Harness, Terminus2HarnessConfig
+from verifiers.v1.harnesses.stirrup import StirrupHarness, StirrupHarnessConfig
 
 __all__ = [
+    "AntigravityHarness",
+    "AntigravityHarnessConfig",
     "BashHarness",
     "BashHarnessConfig",
     "BrowserUseHarness",
@@ -58,6 +64,6 @@ __all__ = [
     "PrimeAgentHarnessConfig",
     "RLMHarness",
     "RLMHarnessConfig",
-    "Terminus2Harness",
-    "Terminus2HarnessConfig",
+    "StirrupHarness",
+    "StirrupHarnessConfig",
 ]

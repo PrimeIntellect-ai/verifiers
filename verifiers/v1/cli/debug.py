@@ -2,12 +2,10 @@
 
 import asyncio
 import contextlib
-import logging
 import os
 import shlex
 import sys
 import time
-import traceback
 import uuid
 from collections.abc import Awaitable
 from pathlib import Path
@@ -31,12 +29,13 @@ from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
 from verifiers.v1.trace import AgentInfo, Error, Trace, TraceTask
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
-from verifiers.v1.utils.interrupt import install_interrupt
-from verifiers.v1.utils.logging import setup_logging
+from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
+from verifiers.v1.utils.logging import get_logger, setup_logging
 from verifiers.v1.utils.trace_store import append_trace
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 USAGE = (
     "usage: uv run vf-debug [<taskset-id>] (--command <cmd> | --script-path <path>) "
@@ -108,13 +107,7 @@ def capture_trace_error(trace: Trace, error: BaseException) -> None:
     if isinstance(error, Exception):
         trace.record_error(error)
         return
-    trace.errors.append(
-        Error(
-            type=type(error).__name__,
-            message=str(error),
-            traceback=traceback.format_exc(),
-        )
-    )
+    trace.errors.append(Error.from_exception(error))
     trace.stop("error")
 
 
@@ -196,9 +189,7 @@ async def run_action(runtime: Runtime, config: DebugConfig) -> dict[str, Any]:
 
 async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
     trace = Trace(
-        task=TraceTask(
-            type=type(task).__name__, data=task.data, key=task.key, hash=task.hash
-        ),
+        task=TraceTask.from_task(task),
         state=state_cls(type(task))(),
         # No agent plays here (no model, no harness): the seat records the
         # runtime policy, and the provisioned box lands on it below (id, resolved
@@ -270,12 +261,13 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
 
 
 async def run_debug(config: DebugConfig) -> list[Trace]:
-    taskset = vf.load_taskset(config.taskset).select(config.select)
-    if not taskset.bounded:
-        raise ValueError(
-            f"{type(taskset).__name__} is infinite - bound the run with -n"
-        )
-    tasks = list(taskset)
+    with preparing_taskset():
+        taskset = vf.load_taskset(config.taskset).select(config.select)
+        if not taskset.bounded:
+            raise ValueError(
+                f"{type(taskset).__name__} is infinite - bound the run with -n"
+            )
+        tasks = list(taskset)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):
@@ -313,7 +305,7 @@ async def run_debug(config: DebugConfig) -> list[Trace]:
             raise asyncio.CancelledError
         return trace
 
-    return await asyncio.gather(*(one(task) for task in tasks))
+    return await gather_owned(one(task) for task in tasks)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -337,10 +329,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.argv = [sys.argv[0], *argv]
         config = cli(config_type)
     setup_logging("DEBUG" if config.verbose else "INFO")
-    # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`;
-    # a second is swallowed so it can't orphan containers/sandboxes mid-cleanup.
-    install_interrupt()
-    asyncio.run(run_debug(config))
+    try:
+        run_interruptible(run_debug(config))
+    except KeyboardInterrupt:
+        raise SystemExit(130)
 
 
 if __name__ == "__main__":

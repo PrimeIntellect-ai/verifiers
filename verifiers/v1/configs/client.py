@@ -67,7 +67,8 @@ class BaseClientConfig(BaseConfig):
             "base_url" not in self.model_fields_set
             and self.base_url == DEFAULT_PRIME_INFERENCE_URL
         ):
-            self.base_url = prime_base_url
+            # A discovered default must not become an explicit endpoint override.
+            object.__setattr__(self, "base_url", prime_base_url)
         return self
 
 
@@ -75,6 +76,9 @@ class EvalClientConfig(BaseClientConfig):
     """The default (eval): forward each request to a matching endpoint via `EvalClient`."""
 
     type: Literal["eval"] = "eval"
+    cache_retention: Literal["none", "short", "long"] | None = None
+    """Anthropic prompt-cache lifetime. ``None`` follows ``PI_CACHE_RETENTION``
+    (short by default); ``long`` emits ``ttl: "1h"``; ``none`` disables markers."""
 
 
 class TrainClientConfig(BaseClientConfig):

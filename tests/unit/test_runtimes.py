@@ -57,7 +57,6 @@ RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
 SUPPORTED = {
     "task_images": {"docker", "prime"},
     "user_switching": {"docker", "prime"},
-    "port_exposure": {"subprocess", "docker", "prime"},
     "compose": {"docker", "prime"},
     "network_policies": {"docker", "prime"},
 }
@@ -164,7 +163,6 @@ def test_built_in_runtime_declares_its_features(name) -> None:
     declared = {
         "task_images": cls.SUPPORTS_TASK_IMAGES,
         "user_switching": cls.SUPPORTS_USER_SWITCHING,
-        "port_exposure": cls.SUPPORTS_PORT_EXPOSURE,
         "compose": cls.SUPPORTS_COMPOSE,
         "network_policies": isinstance(config, NetworkPolicyConfig),
     }
@@ -174,12 +172,31 @@ def test_built_in_runtime_declares_its_features(name) -> None:
 async def test_run(runtime) -> None:
     async with provisioned(runtime) as view:
         result = await view.run(
-            ["sh", "-c", 'echo "$GREETING"; exit 3'], {"GREETING": "hi"}
+            ["sh", "-c", 'echo "$GREETING"; echo diagnostic >&2; exit 3'],
+            {"GREETING": "hi"},
         )
         assert result.exit_code == 3, result
         assert result.stdout.strip() == "hi", result
+        assert result.stderr.strip() == "diagnostic", result
         stdin = await view.run(["cat"], {})
         assert stdin.exit_code == 0 and stdin.stdout == "", "run must close stdin"
+        if runtime.type == "prime":
+            cleanup = """
+import pathlib, shutil, sys
+for root in ('/tmp', '/var/tmp', '/dev/shm'):
+    for path in pathlib.Path(root).iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+print('cleaned scratch')
+print('still attached', file=sys.stderr)
+sys.exit(7)
+"""
+            result = await view.run([*PYTHON, "-c", cleanup], {})
+            assert result.exit_code == 7, result
+            assert result.stdout.strip() == "cleaned scratch", result
+            assert result.stderr.strip() == "still attached", result
 
 
 async def test_exec(runtime) -> None:
@@ -248,17 +265,17 @@ async def test_user_switching(runtime) -> None:
         assert result.stdout.strip() == "nobody", result
 
 
-async def test_port_exposure(runtime, monkeypatch) -> None:
-    if not backend_cls(runtime).SUPPORTS_PORT_EXPOSURE:
+async def test_local_service_url(runtime, monkeypatch) -> None:
+    if not backend_cls(runtime).is_local:
 
         def provision(*args, **kwargs):
-            raise AssertionError("an undeclared feature must be refused first")
+            raise AssertionError("an unsupported runtime must be refused first")
 
         monkeypatch.setattr(launch, "provision_backend", provision)
         server = SimpleNamespace(
             config=ToolsetConfig(runtime=runtime), server_name="tools"
         )
-        with refused(runtime, ToolsetError, "cannot expose a port"):
+        with refused(runtime, ToolsetError, "has no host-local service URL"):
             async with launch.serve(server):
                 pass
         return
@@ -272,7 +289,7 @@ async def test_port_exposure(runtime, monkeypatch) -> None:
         await view.run_background(
             [*PYTHON, "-m", "http.server", str(port), "-d", "vf-www"], {}, "http.log"
         )
-        url = await view.expose(port)
+        url = view.local_service_url(port)
 
         async def serving() -> bool:
             with contextlib.suppress(aiohttp.ClientError):
@@ -290,11 +307,9 @@ async def test_compose(runtime, tmp_path) -> None:
     if not backend_cls(runtime).SUPPORTS_COMPOSE:
         backend = SimpleNamespace(type=runtime.type, SUPPORTS_COMPOSE=False)
         with refused(runtime, ValueError, "cannot run Compose services"):
-            _deployment_strategy(None, backend, ComposeSpec(directory="."))
+            _deployment_strategy(backend, ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
-    if not docker_available():
-        pytest.skip("Compose image preparation needs a reachable Docker daemon")
     (tmp_path / "docker-compose.yaml").write_text(
         "services:\n"
         "  main: {}\n"
