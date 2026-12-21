@@ -24,6 +24,8 @@ import httpx
 from verifiers.v1.harnesses.utils.execution_bridge import Bridge
 from verifiers.v1.runtimes.session_client import SessionClient
 
+_STDIN_WINDOW = 16 * 1024 * 1024
+
 
 def _read_outputs(directory: int) -> dict[str, bytes]:
     remaining = 16 * 1024 * 1024
@@ -48,19 +50,24 @@ def _read_outputs(directory: int) -> dict[str, bytes]:
 
 
 def workspace_file(fd: int, root: Path) -> dict:
-    """Non-FUSE fallback for tools that explicitly reference a read-only input."""
+    """Non-FUSE fallback for stdin and explicitly referenced read-only inputs."""
     path = Path(os.readlink(f"/proc/self/fd/{fd}"))
     info = os.fstat(fd)
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    access = flags & os.O_ACCMODE
     if (
         not path.is_relative_to(root)
         or not stat.S_ISREG(info.st_mode)
-        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        or flags & os.O_PATH
+        # A readable temporary file can supply stdin. Its snapshot is still
+        # read-only; don't silently downgrade writable descriptors in argv.
+        or (access != os.O_RDONLY and not (fd == 0 and access == os.O_RDWR))
     ):
         raise ValueError("expected a read-only workspace file")
     return {"fd": fd, "size": info.st_size, "offset": os.lseek(fd, 0, os.SEEK_CUR)}
 
 
-def _workspace_files(root: Path, argv: list[str]) -> dict:
+def _workspace_files(root: Path, argv: list[str], *, stdin_file: bool = False) -> dict:
     referenced = {
         int(match[1])
         for arg in argv
@@ -79,13 +86,16 @@ def _workspace_files(root: Path, argv: list[str]) -> dict:
         None,
     )
     if device is None:
+        # Inherited control input and private harness files must stay local.
+        if stdin_file and Path(os.readlink("/proc/self/fd/0")).is_relative_to(root):
+            referenced.add(0)
         return {"files": [workspace_file(fd, root) for fd in referenced]}
     # Only examine files inherited across exec. The relay's own descriptors
     # (session, zipapp, event loop) are close-on-exec.
     handles = []
     for fd in map(int, os.listdir("/proc/self/fd")):
         try:
-            if not os.get_inheritable(fd):
+            if (fd == 0 and not stdin_file) or not os.get_inheritable(fd):
                 continue
         except OSError:  # listdir's own descriptor has already closed.
             continue
@@ -148,9 +158,10 @@ async def _events(bridge: Bridge) -> AsyncIterator[dict]:
         raise ValueError("incomplete workspace event")
 
 
-async def _input(bridge: Bridge) -> None:
+async def _input(bridge: Bridge, drained: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
+    remaining = _STDIN_WINDOW
     while True:
         ready.clear()
         loop.add_reader(0, ready.set)
@@ -160,18 +171,26 @@ async def _input(bridge: Bridge) -> None:
             # Cancel queued callbacks before consuming the bytes. A stale
             # wakeup would block the whole relay on a second read.
             loop.remove_reader(0)
-        data = os.read(0, 65536)
+        data = os.read(0, min(65536, remaining))
         if not data:
             await bridge.write(b'{"eof":true}\n')
             return
         await bridge.write(b'{"stdin":"' + base64.b64encode(data) + b'"}\n')
+        remaining -= len(data)
+        if not remaining:
+            # Backpressure the producer, not the shared control channel. A
+            # resize can still pass while the command is not reading stdin.
+            await bridge.write(b'{"drain":true}\n')
+            await drained.wait()
+            drained.clear()
+            remaining = _STDIN_WINDOW
 
 
-async def _resize(bridge: Bridge, changed: asyncio.Event) -> None:
+async def _resize(bridge: Bridge, changed: asyncio.Event, fd: int) -> None:
     while True:
         await changed.wait()
         changed.clear()
-        size = os.get_terminal_size(0)
+        size = os.get_terminal_size(fd)
         await bridge.write(
             json.dumps({"resize": [size.lines, size.columns]}).encode() + b"\n"
         )
@@ -218,8 +237,10 @@ async def run_process(
     client: SessionClient, launch: dict, *, root: Path, stdin: bool = False
 ) -> tuple[int, dict[str, bytes]]:
     """The caller, never the worker, decides where to materialize returned files."""
-    launch = {**launch, **_workspace_files(root, launch["argv"])}
+    stdin_file = stdin and stat.S_ISREG(os.fstat(0).st_mode)
+    launch = {**launch, **_workspace_files(root, launch["argv"], stdin_file=stdin_file)}
     handles = launch.get("handles", [])
+    cursors = handles or [item for item in launch.get("files", []) if item["fd"] == 0]
     token = launch.get("token")
     bridge = Bridge(client, "raw", {})
     loop = asyncio.get_running_loop()
@@ -227,16 +248,29 @@ async def run_process(
     remaining = 16 * 1024 * 1024
     status = None
     changed = asyncio.Event()
+    drained = asyncio.Event()
+    pty_fds = [stdin and os.isatty(0), os.isatty(1), os.isatty(2)]
+    terminal = pty_fds.index(True) if any(pty_fds) else None
+    echo = None
     original = None
     try:
-        if stdin and os.isatty(0):
-            size = os.get_terminal_size(0)
+        if terminal is not None:
+            size = os.get_terminal_size(terminal)
             launch["pty"] = [size.lines, size.columns]
+            launch["pty_fds"] = pty_fds
             loop.add_signal_handler(signal.SIGWINCH, changed.set)
             # Only the workspace PTY should echo, translate CR/LF or apply the
             # canonical line limit. Do not flush already queued keystrokes.
-            original = termios.tcgetattr(0)
-            tty.setraw(0, termios.TCSANOW)
+            original = termios.tcgetattr(terminal)
+            if terminal == 0:
+                tty.setraw(0, termios.TCSANOW)
+                if not any(pty_fds[1:]):
+                    fd = os.open("/proc/self/fd/0", os.O_WRONLY | os.O_NOCTTY)
+                    echo = os.fdopen(fd, "wb", buffering=0)
+            else:
+                attrs = original.copy()
+                attrs[1] &= ~termios.OPOST
+                termios.tcsetattr(terminal, termios.TCSANOW, attrs)
         await bridge.rpc("open", worker="process")
         async with asyncio.TaskGroup() as tasks:
             # Native timeouts can SIGKILL this proxy. Establish the lifetime
@@ -244,20 +278,25 @@ async def run_process(
             connected = asyncio.Event()
             tasks.create_task(bridge.stderr(connected))
             await connected.wait()
-            await _launch(bridge, launch, stdin)
+            stream_stdin = stdin and not stdin_file
+            await _launch(
+                bridge, launch, stream_stdin or any(f["fd"] == 0 for f in cursors)
+            )
             sources = []
-            if stdin:
-                sources.append(tasks.create_task(_input(bridge)))
-            if launch.get("pty"):
-                sources.append(tasks.create_task(_resize(bridge, changed)))
+            if stream_stdin:
+                sources.append(tasks.create_task(_input(bridge, drained)))
+            if terminal is not None:
+                sources.append(tasks.create_task(_resize(bridge, changed, terminal)))
             async for event in _events(bridge):
                 if "handoff" in event and token:
                     await asyncio.to_thread(_handoff, handles, token)
                     token = None
+                elif "drained" in event:
+                    drained.set()
                 elif "offsets" in event:
-                    # FUSE uses positional I/O. Advance the parent's shared
+                    # FUSE and snapshots use positional I/O. Advance the shared
                     # cursor on return unless it moved independently.
-                    for item, offset in zip(handles, event["offsets"], strict=True):
+                    for item, offset in zip(cursors, event["offsets"], strict=True):
                         fd = item["fd"]
                         if os.lseek(fd, 0, os.SEEK_CUR) == item["offset"]:
                             os.lseek(fd, offset, os.SEEK_SET)
@@ -272,6 +311,9 @@ async def run_process(
                     if remaining < 0 or len(files) >= 128:
                         raise ValueError("workspace output files exceeded limit")
                     files[os.fsdecode(event["path"].encode("latin1"))] = data
+                elif "tty" in event and echo is not None:
+                    data = base64.b64decode(event["tty"], validate=True)
+                    await asyncio.to_thread(echo.write, data)
                 else:
                     name = "stdout" if "stdout" in event else "stderr"
                     stream = sys.stdout if name == "stdout" else sys.stderr
@@ -283,10 +325,12 @@ async def run_process(
             raise RuntimeError("workspace exited without reporting status")
         return status, files
     finally:
-        if original is not None:
+        if echo is not None:
+            echo.close()
+        if terminal is not None and original is not None:
             loop.remove_signal_handler(signal.SIGWINCH)
             with contextlib.suppress(termios.error):  # master already closed
-                termios.tcsetattr(0, termios.TCSANOW, original)
+                termios.tcsetattr(terminal, termios.TCSANOW, original)
         with contextlib.suppress(httpx.HTTPError, TimeoutError):
             await asyncio.wait_for(bridge.rpc("release"), 5)
 
@@ -294,13 +338,14 @@ async def run_process(
 async def relay_exec(client: SessionClient, root: Path, args: list[str]) -> int:
     metadata, executable, *argv = args
     control, settings = json.loads(metadata)
-    # Don't consume ACP frames on inherited stdin. A dedicated pipe, socket
-    # or PTY belongs to the tool. In particular /dev/null isn't pollable.
+    # Don't consume ACP frames on inherited stdin. Dedicated regular files
+    # need a workspace descriptor, not a pollable stream like a pipe or PTY.
     stdin = False
     if sys.stdin is not None:
         source = os.fstat(0)
         stdin = control != [source.st_dev, source.st_ino] and (
-            stat.S_ISFIFO(source.st_mode)
+            stat.S_ISREG(source.st_mode)
+            or stat.S_ISFIFO(source.st_mode)
             or stat.S_ISSOCK(source.st_mode)
             or os.isatty(0)
         )

@@ -42,11 +42,6 @@ _MAX_FS_REPLY_BYTES = 16 * 1024 * 1024
 _FS_CONCURRENCY = 16
 _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
-# The worker sends these in metadata order rather than repeating the names per file.
-_STAT_FIELDS = tuple(
-    f"st_{name}"
-    for name in ("mode", "size", "nlink", "uid", "gid", "atime", "mtime", "ctime")
-)
 FUSE_OP_TIMEOUT = 5.0
 _RETRYABLE_READS = {"stat", "fstat", "statfs", "readdir", "readlink", "read"}
 _NO_CACHE_CHANGE = _RETRYABLE_READS | {"fsync", "release"}
@@ -65,15 +60,25 @@ def _time_left(expires: float | None) -> float:
     return min(FUSE_OP_TIMEOUT, expires - time.time())
 
 
-def _to_fuse_stat(values: list[int]) -> dict[str, int]:
-    result = dict(zip(_STAT_FIELDS, values, strict=True))
-    result["st_blocks"] = (result["st_size"] + 511) // 512
+def _to_fuse_stat(values: list[int], *, use_ns: bool = False) -> dict[str, int | float]:
+    # The worker always sends integer nanoseconds. fusepy defaults to seconds.
+    mode, size, nlink, uid, gid, atime_ns, mtime_ns, ctime_ns = values
     # Linux opens a FIFO inside the harness without ever calling FUSE.open.
     # Keep the name visible but route opens through the workspace's regular-file
     # check, which rejects the pipe instead of waiting for a local writer.
-    if stat_mod.S_ISFIFO(result["st_mode"]):
-        result["st_mode"] = stat_mod.S_IFREG
-    return result
+    if stat_mod.S_ISFIFO(mode):
+        mode = stat_mod.S_IFREG
+    return {
+        "st_mode": mode,
+        "st_size": size,
+        "st_blocks": (size + 511) // 512,
+        "st_nlink": nlink,
+        "st_uid": uid,
+        "st_gid": gid,
+        "st_atime": atime_ns if use_ns else atime_ns / 1_000_000_000,
+        "st_mtime": mtime_ns if use_ns else mtime_ns / 1_000_000_000,
+        "st_ctime": ctime_ns if use_ns else ctime_ns / 1_000_000_000,
+    }
 
 
 def _packet(op: str, **fields: Any) -> bytes:
@@ -371,6 +376,8 @@ def _make_fuse_ops(
     mount_root = posixpath.normpath(mountpoint or "/workspace")
 
     class _WorkspaceFuseOps(Operations):
+        use_ns = False
+
         def __init__(self) -> None:
             self._seen_invalidate_ns = 0
             self._cache_epoch = 0
@@ -458,14 +465,14 @@ def _make_fuse_ops(
                         if not group or group.expires_at <= now:
                             continue
                         if st := group.value.get(name):
-                            return _to_fuse_stat(st)
+                            return st
                 cached = cache.get(rel)
                 if cached and cached.expires_at > now:
                     return cached.value
             reply = self._rpc(op, rel)
             if directory and "names" in reply:
                 return reply["names"]
-            value = reply["entries"] if directory else _to_fuse_stat(reply["st"])
+            value = reply["entries" if directory else "st"]
             self._check_invalidation()
             with self._cache_lock:
                 if epoch != self._cache_epoch or (
@@ -490,10 +497,12 @@ def _make_fuse_ops(
                         self._peers = {parent: _CacheEntry(reply["peers"], now + 0.5)}
             return value
 
-        def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
+        def getattr(self, path: str, fi: Any = None) -> dict[str, int | float]:
             if fi and fi.fh:
-                return _to_fuse_stat(self._rpc("fstat", fh=fi.fh)["st"])
-            return self._cached("stat", path)
+                st = self._rpc("fstat", fh=fi.fh)["st"]
+            else:
+                st = self._cached("stat", path)
+            return _to_fuse_stat(st, use_ns=self.use_ns)
 
         def access(self, path: str, amode: int) -> int:
             if path != "/":
@@ -587,7 +596,9 @@ def _make_fuse_ops(
             return self._update("symlink", target, target=source)
 
         def utimens(self, path: str, times: Any = None) -> int:
-            return self._update("utimens", path, times=times)
+            if times is not None and not self.use_ns:
+                times = [round(t * 1_000_000_000) for t in times]
+            return self._update("utimens", path, times_ns=times)
 
         def getxattr(self, path: str, name: str, position: int = 0) -> bytes:
             raise FuseOSError(errno.ENODATA)
@@ -791,6 +802,8 @@ def _main() -> None:
 
     with contextlib.closing(_FuseClient(path)) as client:
         ops = _make_fuse_ops(client, mountpoint=mountpoint, invalidate_file=path)
+        # Opt into fusepy's integer timespec API so even 1 ns edits survive.
+        ops.use_ns = True
         FUSE(
             ops,
             mountpoint,

@@ -6,7 +6,7 @@ use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat, renameat};
 use nix::sys::socket::{
     AddressFamily, ControlMessage, MsgFlags, SockFlag, SockType, UnixAddr, sendmsg, socket,
 };
-use nix::sys::stat::{FileStat, Mode, UtimensatFlags, fstat, fstatat, mkdirat, utimensat};
+use nix::sys::stat::{FileStat, Mode, UtimensatFlags, fstat, fstatat, mkdirat, umask, utimensat};
 use nix::sys::statvfs::fstatvfs;
 use nix::sys::time::{TimeSpec, TimeValLike};
 use nix::sys::uio::{pread, pwrite};
@@ -44,7 +44,7 @@ struct Request {
     data: String,
     datasync: Value,
     token: String,
-    times: Option<[f64; 2]>,
+    times_ns: Option<[i64; 2]>,
     expires: f64,
 }
 
@@ -65,9 +65,9 @@ fn metadata(st: FileStat) -> [i64; 8] {
         st.st_nlink as i64,
         st.st_uid.into(),
         st.st_gid.into(),
-        st.st_atime,
-        st.st_mtime,
-        st.st_ctime,
+        TimeSpec::new(st.st_atime, st.st_atime_nsec).num_nanoseconds(),
+        TimeSpec::new(st.st_mtime, st.st_mtime_nsec).num_nanoseconds(),
+        TimeSpec::new(st.st_ctime, st.st_ctime_nsec).num_nanoseconds(),
     ]
 }
 
@@ -314,8 +314,8 @@ impl Worker {
             )?,
             "utimens" => {
                 let [a, m] = q
-                    .times
-                    .map(|times| times.map(|t| TimeSpec::nanoseconds((t * 1e9) as i64)))
+                    .times_ns
+                    .map(|times| times.map(TimeSpec::nanoseconds))
                     .unwrap_or([TimeSpec::new(0, libc::UTIME_NOW); 2]);
                 utimensat(dir, base, &a, &m, UtimensatFlags::NoFollowSymlink)?;
             }
@@ -371,6 +371,8 @@ impl Worker {
 }
 
 pub fn run(root: &str, children: usize, limit: usize) -> anyhow::Result<()> {
+    // The FUSE kernel client already applied the caller's umask to creation modes.
+    umask(Mode::empty());
     let root = std::fs::canonicalize(root)?;
     let fd = open(
         &root,

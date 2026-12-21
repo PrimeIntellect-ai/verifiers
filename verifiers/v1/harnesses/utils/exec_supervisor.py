@@ -11,9 +11,9 @@ import sys
 from pathlib import Path
 
 libc = c.CDLL(None, use_errno=True)
-TRACEME, CONT, GETREGS, SETREGS = 0, 7, 12, 13
-SETOPTIONS, GETEVENTMSG = 0x4200, 0x4201
-FORK, VFORK, CLONE, EXEC, SECCOMP = 1, 2, 3, 4, 7
+CONT, GETREGS, SETREGS = 7, 12, 13
+GETEVENTMSG, SEIZE, LISTEN = 0x4201, 0x4206, 0x4208
+FORK, VFORK, CLONE, EXEC, SECCOMP, STOP = 1, 2, 3, 4, 7, 128
 EXITKILL = 1 << 20
 EXECVE, EXECVEAT = 59, 322
 
@@ -33,8 +33,6 @@ def ptrace(op, pid, data=0):
 
 
 def start(command):
-    ptrace(TRACEME, 0)
-    os.kill(os.getpid(), signal.SIGSTOP)
     # Classic BPF over seccomp_data. The slim harness images lack libseccomp.
     insns = [
         (0x20, 0, 0, 4),  # arch
@@ -113,19 +111,26 @@ def redirect(mem, regs, relay, path, pointers):
 def intercept(pid, role, policy):
     regs = Registers()
     ptrace(GETREGS, pid, c.byref(regs))
+
+    def reject(error):
+        regs.orig_rax, regs.rax = -1, -error
+        ptrace(SETREGS, pid, c.byref(regs))
+        return role
+
     at = regs.orig_rax == EXECVEAT
     with open(f"/proc/{pid}/mem", "r+b", buffering=0) as memory:
         mem = memory.fileno()
-        path = string(mem, regs.rsi if at else regs.rdi)
-        pointers = list(argv_at(mem, regs.rdx if at else regs.rsi))
-        argv = [string(mem, p) for p in pointers]
+        try:
+            path = string(mem, regs.rsi if at else regs.rdi)
+            pointers = list(argv_at(mem, regs.rdx if at else regs.rsi))
+            argv = [string(mem, p) for p in pointers]
+        except ValueError:
+            return reject(errno.E2BIG)
         if at and (
             regs.r8 or (not path.startswith("/") and c.c_int(regs.rdi).value != -100)
         ):
             # We cannot transport a directory fd or AT_EMPTY_PATH.
-            regs.orig_rax, regs.rax = -1, -errno.ENOTSUP
-            ptrace(SETREGS, pid, c.byref(regs))
-            return role
+            return reject(errno.ENOTSUP)
         for src, exe, args, dest in policy["edges"]:
             if role != src:
                 continue
@@ -140,9 +145,7 @@ def intercept(pid, role, policy):
             if argv and argv[0] == os.path.basename(exe) == os.path.basename(path):
                 # Let execvp continue to the pinned local path. Never launch
                 # the hook in the workspace on an earlier PATH candidate.
-                regs.orig_rax, regs.rax = -1, -errno.ENOENT
-                ptrace(SETREGS, pid, c.byref(regs))
-                return role
+                return reject(errno.ENOENT)
         # execvp tries one execve per PATH component. Resolve tool names in
         # the workspace, including programs absent from the harness image.
         if (
@@ -151,7 +154,10 @@ def intercept(pid, role, policy):
             and os.path.dirname(path) in os.get_exec_path()
         ):
             path = argv[0]
-        settings = terminal_settings(pid, mem, regs.r10 if at else regs.rdx)
+        try:
+            settings = terminal_settings(pid, mem, regs.r10 if at else regs.rdx)
+        except ValueError:
+            return reject(errno.E2BIG)
         metadata = json.dumps([policy["control"], settings])
         redirect(mem, regs, [*policy["relay"], metadata], path, pointers)
         ptrace(SETREGS, pid, c.byref(regs))
@@ -159,20 +165,26 @@ def intercept(pid, role, policy):
 
 
 def supervise(command, policy):
+    # LISTEN requires SEIZE. Keep the child blocked until tracing is active;
+    # EOF without a byte means the supervisor failed to attach.
+    reader, writer = os.pipe()
     root = os.fork()
     if not root:
+        os.close(writer)
+        if not os.read(reader, 1):
+            os._exit(1)
+        os.close(reader)
         start(command)
-    _, status = os.waitpid(root, 0)
-    if not os.WIFSTOPPED(status):
-        raise RuntimeError("cannot trace the harness child")
+    os.close(reader)
+    with os.fdopen(writer, "wb") as ready:
+        options = EXITKILL | sum(1 << i for i in (FORK, VFORK, CLONE, EXEC, SECCOMP))
+        ptrace(SEIZE, root, options)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda s, _: os.kill(root, s))
+        ready.write(b"1")
     roles = {root: "init"}
     pending = {}
     newborn = set()
-    options = EXITKILL | sum(1 << i for i in (FORK, VFORK, CLONE, EXEC, SECCOMP))
-    ptrace(SETOPTIONS, root, options)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda s, _: os.kill(root, s))
-    ptrace(CONT, root)
     while True:
         pid, status = os.waitpid(-1, 0)
         if not os.WIFSTOPPED(status):
@@ -180,15 +192,22 @@ def supervise(command, policy):
                 return os.waitstatus_to_exitcode(status)
             roles.pop(pid, None)
             pending.pop(pid, None)
+            newborn.discard(pid)
             continue
         event = status >> 16
         sig = 0
         try:
-            # A new thread's stop can arrive before its parent's clone event.
-            if pid not in roles and os.WSTOPSIG(status) == signal.SIGSTOP:
-                newborn.add(pid)
-                continue
-            if event in (FORK, VFORK, CLONE, EXEC):
+            if event == STOP:
+                # Seized tracees report attach and wakeup as SIGTRAP. Keep
+                # actual group stops suspended until SIGCONT wakes them.
+                if os.WSTOPSIG(status) != signal.SIGTRAP:
+                    ptrace(LISTEN, pid)
+                    continue
+                # A new thread's stop can arrive before its parent's clone event.
+                if pid not in roles:
+                    newborn.add(pid)
+                    continue
+            elif event in (FORK, VFORK, CLONE, EXEC):
                 child = c.c_ulong()
                 ptrace(GETEVENTMSG, pid, c.byref(child))
                 if event == EXEC:
@@ -200,7 +219,7 @@ def supervise(command, policy):
                         ptrace(CONT, child.value)
             elif event == SECCOMP:
                 pending[pid] = intercept(pid, roles[pid], policy)
-            elif os.WSTOPSIG(status) != signal.SIGSTOP:
+            else:
                 sig = os.WSTOPSIG(status)
             ptrace(CONT, pid, sig)
         except ProcessLookupError:

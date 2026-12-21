@@ -37,7 +37,7 @@ from verifiers.v1.errors import (
     boundary,
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
-from verifiers.v1.runtimes.base import require_separate_harness
+from verifiers.v1.runtimes.base import collect_process, require_separate_harness
 from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
 from verifiers.v1.utils.decorators import discover_decorated, score_metrics
@@ -80,7 +80,9 @@ async def _skill_files(
     from verifiers.v1.runtimes.worker_install import workspace_worker
 
     worker = await workspace_worker(workspace)
-    result = await workspace.run([worker, "skills", source["runtime"], dest], {})
+    # Prime's run() keeps only the last 10 MiB. Every JSONL record is required.
+    process = await workspace.exec([worker, "skills", source["runtime"], dest], {})
+    result = await collect_process(process)
     if result.exit_code:
         raise RuntimeError(
             f"installing runtime skills from {source['runtime']!r} failed: {result.stderr}"

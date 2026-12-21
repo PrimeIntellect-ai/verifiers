@@ -29,6 +29,8 @@ use std::time::Duration;
 
 const LIMIT: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 65536;
+// A full input window, base64 encoded, plus the JSON envelope.
+const FRAME_LIMIT: usize = LIMIT.div_ceil(3) * 4 + 1024;
 
 #[derive(Deserialize)]
 struct Launch {
@@ -36,6 +38,7 @@ struct Launch {
     executable: Option<String>,
     cwd: PathBuf,
     pty: Option<[u16; 2]>,
+    pty_fds: Option<[bool; 3]>,
     #[serde(default)]
     terminal_settings: HashMap<String, String>,
     #[serde(default)]
@@ -60,6 +63,8 @@ struct Control {
     stdin: Option<String>,
     #[serde(default)]
     eof: bool,
+    #[serde(default)]
+    drain: bool,
     resize: Option<[u16; 2]>,
     signal: Option<i32>,
 }
@@ -112,6 +117,7 @@ fn receive(socket: &UnixDatagram, proof: &[u8], item: &Descriptor) -> Result<Own
 fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
     let handoff = !launch.handles.is_empty();
     let items = if handoff {
+        ensure!(launch.files.is_empty(), "conflicting workspace inputs");
         &launch.handles
     } else {
         &launch.files
@@ -122,7 +128,7 @@ fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
     for item in items {
         let fd = item.fd;
         ensure!(
-            fd >= 3 || (handoff && fd >= 0),
+            fd >= 0 && (handoff || !matches!(fd, 1 | 2)),
             "invalid file descriptor: {fd}"
         );
         if fd >= 3 {
@@ -181,7 +187,12 @@ fn winsize([ws_row, ws_col]: [u16; 2]) -> Winsize {
     }
 }
 
-fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Option<OwnedFd>)> {
+struct Terminal {
+    master: OwnedFd,
+    fds: [bool; 3],
+}
+
+fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Option<Terminal>)> {
     let argv0 = launch.argv.first().context("empty workspace command")?;
     let mut cmd = Command::new(launch.executable.as_ref().unwrap_or(argv0));
     cmd.arg0(argv0)
@@ -195,27 +206,36 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     } else {
         None
     };
-    let stdio = |fd| -> io::Result<Stdio> {
-        match files.get(&fd).or_else(|| pty.as_ref().map(|p| &p.slave)) {
+    let mut fds = launch.pty_fds.unwrap_or([true; 3]);
+    for (fd, attached) in fds.iter_mut().enumerate() {
+        *attached &= pty.is_some() && !files.contains_key(&(fd as RawFd));
+    }
+    let stdio = |fd: RawFd| -> io::Result<Stdio> {
+        let slave = pty.as_ref().filter(|_| fds[fd as usize]).map(|p| &p.slave);
+        match files.get(&fd).or(slave) {
             Some(file) => Ok(file.try_clone()?.into()),
             None => Ok(Stdio::piped()),
         }
     };
     cmd.stdin(stdio(0)?).stdout(stdio(1)?).stderr(stdio(2)?);
-    let master = pty.map(|p| p.master); // Drop the original slave before fork.
-    let terminal = master.is_some();
+    // Drop the original slave before fork.
+    let terminal = pty.map(|p| Terminal {
+        master: p.master,
+        fds,
+    });
+    let controlling = fds.iter().position(|&attached| attached);
     // Only async-signal-safe operations between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
             signals.thread_unblock()?;
             setsid()?;
-            if terminal {
-                Errno::result(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+            if let Some(fd) = controlling {
+                Errno::result(libc::ioctl(fd as RawFd, libc::TIOCSCTTY, 0))?;
             }
             Ok(())
         });
     }
-    Ok((cmd.spawn()?, master))
+    Ok((cmd.spawn()?, terminal))
 }
 
 fn send(fd: impl AsFd, data: &mut VecDeque<u8>) -> nix::Result<()> {
@@ -231,17 +251,32 @@ fn send(fd: impl AsFd, data: &mut VecDeque<u8>) -> nix::Result<()> {
     Ok(())
 }
 
+fn signal_group(pid: Pid, signal: Signal) -> Result<()> {
+    match killpg(pid, signal) {
+        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[derive(Default)]
 struct Input {
     writer: Option<OwnedFd>,
     pty: bool,
     eof: bool,
+    drain: bool,
+    cancelled: bool,
     line: Vec<u8>,
+    deferred: Option<String>,
     pending: VecDeque<u8>,
 }
 
 impl Input {
-    fn transfer(&mut self, requests: &mut StdinLock<'_>, pid: Pid) -> Result<bool> {
+    fn transfer(
+        &mut self,
+        requests: &mut StdinLock<'_>,
+        pid: Pid,
+        master: Option<&OwnedFd>,
+    ) -> Result<bool> {
         // Free space before reading: a control frame already buffered by
         // StdinLock won't wake poll when we drop below the input limit.
         if let Some(fd) = &self.writer {
@@ -249,16 +284,31 @@ impl Input {
                 Ok(()) => (),
                 Err(Errno::EIO | Errno::EPIPE) => {
                     self.pending.clear();
+                    self.deferred = None;
                     self.writer = None;
                 }
                 Err(err) => return Err(err.into()),
             }
         }
-        while self.pending.len() < LIMIT {
-            // read_until preserves a partial line across WouldBlock, including
-            // bytes read ahead while parsing the launch or a file snapshot.
-            match requests.read_until(b'\n', &mut self.line) {
-                Ok(_) if !self.line.ends_with(b"\n") => return Ok(false), // Disconnect, not command EOF.
+        // The proxy waits for a drain acknowledgement between input windows.
+        // For an unwindowed sender, backpressure only the first excess data
+        // frame, never the signal, resize or EOF following a full window.
+        while self.deferred.is_none() || self.pending.len() < LIMIT {
+            if let Some(data) = self.deferred.take() {
+                let data = STANDARD.decode(data)?;
+                ensure!(data.len() <= LIMIT, "oversized workspace stdin");
+                self.pending.extend(data);
+            }
+            // read_until preserves a partial frame across WouldBlock.
+            let room = FRAME_LIMIT - self.line.len();
+            match requests.take(room as u64).read_until(b'\n', &mut self.line) {
+                Ok(_) if !self.line.ends_with(b"\n") => {
+                    ensure!(
+                        self.line.len() < FRAME_LIMIT,
+                        "oversized workspace input frame"
+                    );
+                    return Ok(false); // Disconnect, not command EOF.
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 result => result?,
             };
@@ -266,16 +316,17 @@ impl Input {
             self.line.clear();
             if let Some(data) = msg.stdin {
                 if !self.eof && self.writer.is_some() {
-                    self.pending.extend(STANDARD.decode(data)?);
+                    self.deferred = Some(data);
                 }
             } else if msg.eof && !self.eof {
                 self.eof = true;
-                if self.pty {
+                if self.pty && self.writer.is_some() {
                     self.pending.extend([4, 4]); // Flush a partial line, then EOF.
                 }
+            } else if msg.drain {
+                self.drain = true;
             } else if let Some(size) = msg.resize
-                && self.pty
-                && let Some(fd) = &self.writer
+                && let Some(fd) = master
             {
                 Errno::result(unsafe {
                     libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize(size))
@@ -283,10 +334,8 @@ impl Input {
             } else if let Some(sig @ (Signal::SIGTERM | Signal::SIGKILL)) =
                 msg.signal.and_then(|n| Signal::try_from(n).ok())
             {
-                match killpg(pid, sig) {
-                    Ok(()) | Err(Errno::ESRCH) => (),
-                    Err(e) => return Err(e.into()),
-                }
+                self.cancelled = true;
+                signal_group(pid, sig)?;
             }
         }
         if self.eof && !self.pty && self.pending.is_empty() {
@@ -329,26 +378,33 @@ fn output(
 
 fn relay(
     child: &mut Child,
-    master: Option<OwnedFd>,
+    terminal: Option<Terminal>,
     requests: &mut StdinLock<'_>,
     stop: &SignalFd,
     child_events: &SignalFd,
 ) -> Result<Option<i32>> {
-    let pty = master.is_some();
+    let [stdin, stdout, stderr] = terminal.as_ref().map_or([false; 3], |t| t.fds);
     let mut input = Input {
-        writer: match &master {
-            Some(fd) => Some(fd.try_clone()?),
-            None => child.stdin.take().map(OwnedFd::from),
+        writer: match &terminal {
+            Some(t) if stdin => Some(t.master.try_clone()?),
+            _ => child.stdin.take().map(OwnedFd::from),
         },
-        pty,
+        pty: stdin,
         ..Input::default()
     };
+    // If only stdin is a terminal, its echo belongs on the terminal, not
+    // either of the two redirected outputs.
+    let tty_name = if stdout {
+        "stdout"
+    } else if stderr {
+        "stderr"
+    } else {
+        "tty"
+    };
     let mut streams = [
-        (
-            "stdout",
-            master.or_else(|| child.stdout.take().map(OwnedFd::from)),
-        ),
-        ("stderr", child.stderr.take().map(OwnedFd::from)),
+        ("stdout", child.stdout.take().map(OwnedFd::from), false),
+        ("stderr", child.stderr.take().map(OwnedFd::from), false),
+        (tty_name, terminal.map(|t| t.master), true),
     ];
     let transport = io::stdout();
     fcntl(&*requests, F_SETFL(OFlag::O_NONBLOCK))?;
@@ -356,7 +412,7 @@ fn relay(
     for fd in input
         .writer
         .iter()
-        .chain(streams.iter().filter_map(|(_, fd)| fd.as_ref()))
+        .chain(streams.iter().filter_map(|(_, fd, _)| fd.as_ref()))
     {
         fcntl(fd, F_SETFL(OFlag::O_NONBLOCK))?;
     }
@@ -367,13 +423,18 @@ fn relay(
         let status = child.try_wait()?;
         if status.is_some() {
             input.writer = None;
-        } else if !input.transfer(requests, pid)? {
+            // TERM can stop the leader without stopping its children. Do not
+            // wait for a backpressured output stream to finish group cleanup.
+            if std::mem::take(&mut input.cancelled) {
+                signal_group(pid, Signal::SIGKILL)?;
+            }
+        } else if !input.transfer(requests, pid, streams[2].1.as_ref())? {
             return Ok(None);
         }
         if events.is_empty() || status.is_some() {
-            for (name, stream) in &mut streams {
+            for (name, stream, pty) in &mut streams {
                 if let Some(fd) = stream
-                    && !output(fd, name, &mut events, status.is_some(), pty)?
+                    && !output(fd, name, &mut events, status.is_some(), *pty)?
                 {
                     *stream = None;
                 }
@@ -391,12 +452,16 @@ fn relay(
                 status.code().unwrap_or_else(|| -status.signal().unwrap()),
             ));
         }
+        if input.drain && input.writer.is_some() && input.pending.is_empty() && events.is_empty() {
+            events.extend(b"{\"drained\":true}\n");
+            input.drain = false;
+        }
 
         // Keep servicing control messages even when output is backpressured.
         let mut receive = PollFlags::empty();
         receive.set(
             PollFlags::POLLIN,
-            status.is_none() && input.pending.len() < LIMIT,
+            status.is_none() && input.deferred.is_none(),
         );
         let mut transmit = PollFlags::empty();
         transmit.set(PollFlags::POLLOUT, !events.is_empty());
@@ -407,7 +472,7 @@ fn relay(
             PollFd::new(child_events.as_fd(), PollFlags::POLLIN),
         ];
         if events.is_empty() {
-            for fd in streams.iter().filter_map(|(_, fd)| fd.as_ref()) {
+            for fd in streams.iter().filter_map(|(_, fd, _)| fd.as_ref()) {
                 watch.push(PollFd::new(fd.as_fd(), PollFlags::POLLIN));
             }
         }
@@ -485,9 +550,9 @@ fn execute(
     let flags = SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK;
     let stop = SignalFd::with_flags(&cancel, flags)?;
     let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
-    let (mut child, master) = spawn(launch, files, signals)?;
-    let result = relay(&mut child, master, requests, &stop, &child_events);
-    if child.try_wait()?.is_none() {
+    let (mut child, terminal) = spawn(launch, files, signals)?;
+    let result = relay(&mut child, terminal, requests, &stop, &child_events);
+    if !matches!(result, Ok(Some(_))) {
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
         child.wait()?;
     }
@@ -503,8 +568,9 @@ fn execute(
 pub fn run() -> Result<()> {
     let mut requests = io::stdin().lock();
     let mut line = String::new();
-    requests.read_line(&mut line)?;
+    requests.by_ref().take(LIMIT as u64).read_line(&mut line)?;
     if !line.ends_with('\n') {
+        ensure!(line.len() < LIMIT, "oversized workspace launch");
         return Ok(());
     }
     let launch: Launch = serde_json::from_str(&line)?;
@@ -525,12 +591,13 @@ pub fn run() -> Result<()> {
     for event in events {
         writeln!(io::stdout(), "{event}")?;
     }
-    if !launch.handles.is_empty() {
-        let offsets: Vec<_> = launch
-            .handles
-            .iter()
-            .map(|item| lseek(&files[&item.fd], 0, Whence::SeekCur))
-            .collect::<nix::Result<_>>()?;
+    let offsets: Vec<_> = launch
+        .handles
+        .iter()
+        .chain(launch.files.iter().filter(|item| item.fd == 0))
+        .map(|item| lseek(&files[&item.fd], 0, Whence::SeekCur))
+        .collect::<nix::Result<_>>()?;
+    if !offsets.is_empty() {
         writeln!(io::stdout(), "{}", json!({"offsets": offsets}))?;
     }
     writeln!(io::stdout(), "{}", json!({"exit": status}))?;
