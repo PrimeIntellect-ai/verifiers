@@ -118,5 +118,8 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
     def remote_tools(self, connection: ExecutionConnection) -> _BrowserRemoteTools:
         return _BrowserRemoteTools(connection)
 
+    def _launch_system_prompt(self, system: str | None) -> str:
+        return "\n\n".join(p for p in (BROWSER_SYSTEM_PROMPT, system) if p)
+
     def _chat_options(self):
-        return BROWSER_SYSTEM_PROMPT, ["browser"], None
+        return None, ["browser"], None

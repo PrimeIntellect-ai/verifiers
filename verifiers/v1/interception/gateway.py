@@ -88,10 +88,20 @@ def _apply_outcome_to_trace(session: RolloutSession, payload: dict[str, Any]) ->
     if msg is not None:
         if node is None:
             raise ValueError("missing response node")
-        # Preserve the sampled node's training tokens and routed_experts intact.
-        trace.nodes[node].message = msg
-        # A replay of the rewritten prompt must resolve to this same sampled node.
-        trace._head_index.clear()
+        sampled = trace.nodes[node]
+        if msg != sampled.message:
+            # A finish-only edit keeps the sample intact. Replacement text
+            # cannot inherit any of its token, logprob or routing streams.
+            trace.nodes[node] = graph.MessageNode(
+                parent=sampled.parent,
+                tools=sampled.tools,
+                semantic_parents=sampled.semantic_parents,
+                message=msg,
+                sampled=sampled.sampled,
+                timestamp=sampled.timestamp,
+            )
+            # A replay of the rewritten prompt must resolve to this same node.
+            trace._head_index.clear()
     trace.response_rewrites.extend(responses)
     trace.request_rewrites.extend(requests)
     for name, value in metrics:

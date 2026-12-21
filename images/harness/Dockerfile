@@ -39,7 +39,9 @@ RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
  && npm install --prefix "$dir/packages" --no-audit --no-fund --omit=dev \
       "@anthropic-ai/claude-code@${VERSION}" \
       "@agentclientprotocol/claude-agent-acp@${ACP_VERSION}" \
- && test -x "$dir/packages/node_modules/.bin/claude" && test -x "$dir/packages/node_modules/.bin/claude-agent-acp" \
+ && bin="$dir/packages/node_modules/.bin" \
+ && test -f "$bin/claude" && test -x "$bin/claude" \
+ && test -f "$bin/claude-agent-acp" && test -x "$bin/claude-agent-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -53,7 +55,8 @@ RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
  && npm install --ignore-scripts --no-audit --no-fund --omit=dev \
       "@agentclientprotocol/codex-acp@${ACP_VERSION}" \
       "@openai/codex@${VERSION}" \
- && test -x node_modules/.bin/codex && test -x node_modules/.bin/codex-acp \
+ && test -f node_modules/.bin/codex && test -x node_modules/.bin/codex \
+ && test -f node_modules/.bin/codex-acp && test -x node_modules/.bin/codex-acp \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -69,8 +72,9 @@ FROM base AS hermes-agent
 ARG VERSION=v0.23.2
 RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && mkdir -p "$dir" \
- && curl -fsSL "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/${VERSION}" \
-    | tar -xz --strip-components=1 -C "$dir" \
+ && curl -fsSL --retry 5 --retry-max-time 60 "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/${VERSION}" -o /tmp/hermes.tar.gz \
+ && tar -xzf /tmp/hermes.tar.gz --strip-components=1 -C "$dir" \
+ && rm -f /tmp/hermes.tar.gz \
  && sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\    (frozenset({RC, RD}), frozenset({"custom"}), ()),' \
       "$dir/agent/message_sanitization.py" \
  && grep -qF '(frozenset({RC, RD}), frozenset({"custom"}), ()),' "$dir/agent/message_sanitization.py" \
@@ -99,7 +103,7 @@ ARG VERSION=2.6.3
 RUN dir="/var/tmp/vf-kimi-code" \
  && npm install --prefix "$dir" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@moonshot-ai/kimi-code@${VERSION}" \
- && test -x "$dir/node_modules/.bin/kimi" \
+ && test -f "$dir/node_modules/.bin/kimi" && test -x "$dir/node_modules/.bin/kimi" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
 
@@ -155,27 +159,30 @@ RUN packages="/var/tmp/vf-pi/mcp" \
  && npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@earendil-works/pi-coding-agent@${VERSION}" \
       "pi-acp@${ACP_VERSION}" \
- && test -x "$packages/node_modules/.bin/pi" && test -x "$packages/node_modules/.bin/pi-acp" \
+ && bin="$packages/node_modules/.bin" \
+ && test -f "$bin/pi" && test -x "$bin/pi" \
+ && test -f "$bin/pi-acp" && test -x "$bin/pi-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "/var/tmp/vf-pi"
 
 FROM base AS prime-agent
-ARG VERSION=e955fba0803be8450ade01644e3d8082052ae763
-ARG RELEASE_VERSION=0.10.7
+ARG VERSION=f607828c5d60fb5d49470f638a214855f30857ff
+ARG RELEASE_VERSION=0.10.10
 RUN dir="/var/tmp/vf-prime-agent" \
  && prefix="$dir/$VERSION" \
  && case "$(uname -m)" in \
-      x86_64) platform=linux-x64; sha=a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600 ;; \
-      aarch64|arm64) platform=linux-arm64; sha=2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167 ;; \
+      x86_64) platform=linux-x64; sha=e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2 ;; \
+      aarch64|arm64) platform=linux-arm64; sha=b4e87d833e01f18b890d3d49a8f5a1ba2b69a3ddd5b1591b19b9873a60f85527 ;; \
       *) exit 1 ;; \
     esac \
  && mkdir -p "$prefix/bin" \
- && curl -fsSL "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/v${RELEASE_VERSION}/prime-agent-${RELEASE_VERSION}-${platform}.tar.gz" -o /tmp/pa.tgz \
+ && curl -fsSL --retry 5 --retry-all-errors "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/v${RELEASE_VERSION}/prime-agent-${RELEASE_VERSION}-${platform}.tar.gz" -o /tmp/pa.tgz \
  && echo "$sha  /tmp/pa.tgz" | sha256sum -c - \
  && tar -xzf /tmp/pa.tgz -C "$prefix/bin" \
  && rm -f /tmp/pa.tgz \
  && test -f "$prefix/bin/prime-agent-runtime/src/rlm/mcp.py" \
  && test -x "$prefix/bin/prime-agent" \
+ && test "$("$prefix/bin/prime-agent" --version)" = "$RELEASE_VERSION" \
  && chmod -R a+rX "$dir"
 
 FROM base AS rlm
@@ -183,8 +190,9 @@ ARG VERSION=b0e934c3262c84682667293c31f4978d7bc4d51e
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
  && mkdir -p "$dir/checkout" \
- && curl -fsSL "https://codeload.github.com/PrimeIntellect-ai/nano-rlm/tar.gz/${VERSION}" \
-    | tar -xz --strip-components=1 -C "$dir/checkout" \
+ && curl -fsSL --retry 5 --retry-max-time 60 "https://codeload.github.com/PrimeIntellect-ai/nano-rlm/tar.gz/${VERSION}" -o /tmp/rlm.tar.gz \
+ && tar -xzf /tmp/rlm.tar.gz --strip-components=1 -C "$dir/checkout" \
+ && rm -f /tmp/rlm.tar.gz \
  && UV_CACHE_DIR=/tmp/uv-cache UV_TOOL_BIN_DIR="$dir/bin" UV_TOOL_DIR="$dir/tools" \
       uv tool install --python /usr/local/bin/python3 --editable "$dir/checkout" --with "mcp~=1.28" \
  && rm -rf /tmp/uv-cache \

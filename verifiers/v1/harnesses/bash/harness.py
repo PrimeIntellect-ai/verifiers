@@ -42,11 +42,12 @@ class BashHarness(ChatHarness[BashHarnessConfig]):
             connection.runtime, "bash", tuple(self.config.disabled_tools or ())
         )
 
-    def _chat_options(self):
+    def _launch_system_prompt(self, system: str | None) -> str:
+        preamble = BASH_SYSTEM_PROMPT
         if self.needs_workspace_fs:
-            return (
-                f"{BASH_SYSTEM_PROMPT} {EDIT_SYSTEM_PROMPT}",
-                ["bash", "edit"],
-                self.config.compaction,
-            )
-        return BASH_SYSTEM_PROMPT, ["bash"], self.config.compaction
+            preamble = f"{preamble} {EDIT_SYSTEM_PROMPT}"
+        return "\n\n".join(p for p in (preamble, system) if p)
+
+    def _chat_options(self):
+        tools = ["bash", "edit"] if self.needs_workspace_fs else ["bash"]
+        return None, tools, self.config.compaction

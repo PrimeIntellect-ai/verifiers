@@ -2,11 +2,12 @@
 
 import json
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import Any, TypeVar, cast
 
+from openai import AsyncOpenAI
 from pydantic import Field
 
-from verifiers.v1.clients.base import build_async_openai
 from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import (
@@ -15,6 +16,7 @@ from verifiers.v1.judge import (
     JudgeResponse,
     JudgeResult,
     JudgeView,
+    build_async_openai,
     judge_question,
     judge_response,
 )
@@ -49,11 +51,10 @@ class DecisionJudgeConfig(JudgeConfig):
     view: JudgeView = "last_reply"
 
 
-async def _post_evaluation(request: JudgeRequest) -> JudgeResult:
-    async with build_async_openai(request.config) as client:
-        raw = await client.post(
-            request.config.base_url, cast_to=dict[str, Any], body=request.body
-        )
+async def _post_evaluation(request: JudgeRequest, client: AsyncOpenAI) -> JudgeResult:
+    raw = await client.post(
+        request.config.base_url, cast_to=dict[str, Any], body=request.body
+    )
     result = raw.get("result", raw)  # Workers AI wraps the response.
     answers = result.get("answers") if isinstance(result, dict) else None
     # Some providers echo the input state and image data in the response.
@@ -108,17 +109,19 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         if isinstance(questions, str):
             raise TypeError("evaluate_batch expects a sequence of question prompts")
         scores = []
-        for start in range(0, len(questions), _MAX_QUESTIONS):
-            batch = {
-                f"criterion_{i}": prompt
-                for i, prompt in enumerate(
-                    questions[start : start + _MAX_QUESTIONS], start
+        count = len(questions)
+        async with self._share_client() if count > _MAX_QUESTIONS else nullcontext():
+            for start in range(0, count, _MAX_QUESTIONS):
+                batch = {
+                    f"criterion_{i}": prompt
+                    for i, prompt in enumerate(
+                        questions[start : start + _MAX_QUESTIONS], start
+                    )
+                }
+                result = await self._evaluate_questions(
+                    batch, fields, images, trace, trace_state, list
                 )
-            }
-            result = await self._evaluate_questions(
-                batch, fields, images, trace, trace_state, list
-            )
-            scores.extend(cast(list[float], result.parsed))
+                scores.extend(cast(list[float], result.parsed))
         return scores
 
     async def _evaluate_questions(
@@ -152,7 +155,7 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
             decision=True,
             trace_state=trace_state,
         )
-        result = await request.run()
+        result = await request.run(self, build_async_openai)
         response = result.response
         try:
             maximum = len(self.config.levels) - 1
@@ -160,7 +163,11 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
             for key in questions:
                 grade = result.answers.get(key) if result.answers else None
                 score = grade.get("score") if isinstance(grade, dict) else None
-                if type(score) not in (int, float) or not 0 <= score <= maximum:
+                if (
+                    not isinstance(score, (int, float))
+                    or isinstance(score, bool)
+                    or not 0 <= score <= maximum
+                ):
                     raise DecisionScoreError(
                         f"invalid decision judge score for {key}: {score!r}"
                     )

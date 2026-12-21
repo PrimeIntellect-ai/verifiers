@@ -9,12 +9,11 @@ import sys
 import sysconfig
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from importlib.metadata import PathDistribution, distribution, packages_distributions
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig, PrimeConfig
@@ -37,7 +36,7 @@ from verifiers.v1.runtimes.private_network import (
     shared_tool_network,
 )
 from verifiers.v1.state import State
-from verifiers.v1.utils.aio import run_concurrently, run_shielded
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -49,9 +48,41 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _PACKAGE_BUILD_TIMEOUT_SECONDS = 300
-_PACKAGE_BUILDS: dict[
-    tuple[Path, asyncio.AbstractEventLoop], asyncio.Task[tuple[str, bytes]]
-] = {}
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+def _cached_worker(fn: Callable[[_K], _V]) -> Callable[[_K], Awaitable[_V]]:
+    """Cache successful package work per process and share in-flight work per loop."""
+    results: dict[_K, _V] = {}
+    pending: dict[tuple[asyncio.AbstractEventLoop, _K], asyncio.Task[_V]] = {}
+
+    async def load(key: _K) -> _V:
+        value = await asyncio.to_thread(fn, key)
+        results[key] = value
+        return value
+
+    async def get(key: _K) -> _V:
+        if key in results:
+            return results[key]
+        slot = (asyncio.get_running_loop(), key)
+        task = pending.get(slot)
+        if task is not None and not task.done():
+            return await asyncio.shield(task)
+        # A cancelled owner still drains its worker before a retry can start.
+        task = asyncio.create_task(load(key))
+        pending[slot] = task
+        try:
+            return await run_shielded(task)
+        finally:
+            # A retry can replace a failed task before its owner resumes.
+            if pending.get(slot) is task:
+                del pending[slot]
+
+    return get
+
+
 _PURE_WHEEL_SUFFIXES = ("-py3-none-any.whl", "-py2.py3-none-any.whl")
 # A repacked wheel must not carry the old signatures or local install metadata.
 _INSTALL_METADATA = {
@@ -65,29 +96,52 @@ _INSTALL_METADATA = {
 }
 
 
-@cache
-def _package_dir(cls: Callable) -> str:
-    module = sys.modules.get(cls.__module__)
-    path = getattr(module, "__file__", None)
-    if path:
-        path = Path(path).resolve()
+_Module = tuple[str, str | None]
+
+
+def _module(cls: Callable) -> _Module:
+    name = cls.__module__
+    return name, getattr(sys.modules.get(name), "__file__", None)
+
+
+def _module_dir(module: _Module, packages: Mapping[str, list[str]]) -> str:
+    module_name, filename = module
+    if filename:
+        path = Path(filename).resolve()
         # An installed wheel owns its recorded files, even when its venv lives
         # inside an unrelated source checkout with a pyproject.toml above it.
-        for name in packages_distributions().get(cls.__module__.split(".")[0], []):
+        for name in packages.get(module_name.partition(".")[0], []):
             files = distribution(name).files or []
-            if any(Path(file.locate()).resolve() == path for file in files):
-                for file in files:
-                    if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
-                        return str(Path(file.locate()).parent)
+            # A normal wheel records this exact path. Only resolve the rest of
+            # RECORD when a symlink or a noncanonical path could be involved.
+            if not any(
+                file.name == path.name and file.locate() == path for file in files
+            ) and not any(Path(file.locate()).resolve() == path for file in files):
+                continue
+            for file in files:
+                if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
+                    return str(Path(file.locate()).parent.resolve())
         for parent in path.parents:
             if parent.name in {"site-packages", "dist-packages"}:
                 break
             if (parent / "pyproject.toml").exists():
                 return str(parent)
     raise ToolsetError(
-        f"cannot package {cls.__module__!r} for a sandbox: "
+        f"cannot package {module_name!r} for a sandbox: "
         "no installed wheel or source project found"
     )
+
+
+@_cached_worker
+def _package_sources(modules: tuple[_Module, ...]) -> tuple[str, ...]:
+    # One metadata scan covers both the framework and the tool server. Key the
+    # result by module and file so generated server classes can be collected.
+    packages = packages_distributions()
+    return tuple(dict.fromkeys(_module_dir(module, packages) for module in modules))
+
+
+def runtime_sources(cls: Callable) -> Awaitable[tuple[str, ...]]:
+    return _package_sources((_module(ServerBase), _module(cls)))
 
 
 def _distribution(src: Path, out: Path, *args: str) -> Path:
@@ -111,8 +165,14 @@ def _distribution(src: Path, out: Path, *args: str) -> Path:
             f"package build timed out after {_PACKAGE_BUILD_TIMEOUT_SECONDS}s for {src}"
         ) from error
     except subprocess.CalledProcessError as error:
-        detail = (error.stdout + "\n" + error.stderr).strip()[-2000:]
-        raise ToolsetError(f"package build failed for {src}: {detail}") from error
+        detail = "\n".join(
+            text[-2000:]
+            for part in (error.stdout, error.stderr)
+            if (text := part.strip())
+        )
+        raise ToolsetError(
+            f"package build failed for {src}: {detail[-2000:]}"
+        ) from error
     artifacts = [path for path in out.iterdir() if path.is_file()]
     if len(artifacts) != 1:
         names = ", ".join(sorted(path.name for path in artifacts)) or "none"
@@ -141,7 +201,6 @@ def _source_distribution(src: Path, out: Path) -> Path:
     return build("sdist")
 
 
-@cache
 def _build_package(src: Path) -> tuple[str, bytes]:
     """Transfer installed wheel files or build a source project's pure wheel or sdist."""
     with tempfile.TemporaryDirectory(prefix="vf-package-") as directory:
@@ -159,13 +218,16 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 for entry in dist.entry_points
                 if entry.group in {"console_scripts", "gui_scripts"}
             }
+            script_dir = (
+                Path(sysconfig.get_path("scripts")).resolve() if scripts else None
+            )
+            directories = set()
             for file in files:
                 # Installers regenerate entry-point scripts for the target Python.
                 if ".." in file.parts or file.is_absolute():
                     if (
                         file.name in scripts
-                        and Path(file.locate()).parent.resolve()
-                        == Path(sysconfig.get_path("scripts")).resolve()
+                        and Path(file.locate()).parent.resolve() == script_dir
                     ):
                         continue
                     raise ToolsetError(
@@ -176,7 +238,10 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 ):
                     continue
                 target = package / file
-                target.parent.mkdir(parents=True, exist_ok=True)
+                parent = target.parent
+                if parent not in directories:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    directories.add(parent)
                 shutil.copy2(file.locate(), target)
             pack = ["tool", "run", "--from", "wheel==0.48.0", "wheel", "pack"]
             artifact = _distribution(
@@ -185,15 +250,7 @@ def _build_package(src: Path) -> tuple[str, bytes]:
         return artifact.name, artifact.read_bytes()
 
 
-async def _cached_package(src: Path) -> tuple[str, bytes]:
-    """Share the in-flight build as well as the cached artifact."""
-    key = (src.resolve(), asyncio.get_running_loop())
-    if (build := _PACKAGE_BUILDS.get(key)) is None:
-        build = _PACKAGE_BUILDS[key] = asyncio.create_task(
-            asyncio.to_thread(_build_package, key[0])
-        )
-        build.add_done_callback(lambda _: _PACKAGE_BUILDS.pop(key))
-    return await run_shielded(build)
+_cached_package = _cached_worker(_build_package)
 
 
 # Check the image interpreter directly. uv deliberately ignores inherited
@@ -208,7 +265,7 @@ if [ ! -x .vf-venv/bin/python ] || grep -q '^include-system-site-packages = true
     if base=$(uv python find --system --no-python-downloads) &&
        uv pip install --python "$base" --dry-run --offline --no-cache --no-index --no-build "$@"; then
         [ -x .vf-venv/bin/python ] || uv venv --python "$base" --system-site-packages --allow-existing .vf-venv
-        exec uv pip install --python .vf-venv --no-deps --reinstall "$@"
+        uv pip install --python .vf-venv --no-deps --reinstall "$@" && exit 0
     fi
     uv venv --allow-existing --python '>=3.11,<3.15' .vf-venv
 fi
@@ -231,6 +288,7 @@ async def install_in_runtime(
         return sys.executable
     runtime = agent_runtime.backend.bind(env=agent_runtime.env).with_user(None)
     cache = runtime.backend.cache
+    sources = await runtime_sources(cls)
     async with cache.mcp_lock:
         # Prime uses tmpfs for /tmp. Keep packages local to the VM and off FUSE.
         if cache.mcp_workdir is None:
@@ -253,18 +311,25 @@ async def install_in_runtime(
                 detail = (result.stderr or result.stdout).strip()[-2000:]
                 raise ToolsetError(f"{label} install failed in runtime: {detail}")
 
-        sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(cls)))
         pending = [src for src in sources if src not in cache.mcp_sources]
         if pending:
             packages = await asyncio.gather(
                 *(_cached_package(Path(src)) for src in pending)
             )
-            files, writes = [], []
-            for name, data in packages:
-                path = f"{base}/.vf-src/{name}"
-                files.append(path)
-                writes.append(runtime.write(path, data))
-            await run_shielded(run_concurrently(*writes))
+            files = [f"{base}/.vf-src/{name}" for name, _ in packages]
+            # Drain all remote writes before cancellation or failure releases the lock.
+            write_results = await run_shielded(
+                asyncio.gather(
+                    *(
+                        runtime.write(path, data)
+                        for path, (_, data) in zip(files, packages)
+                    ),
+                    return_exceptions=True,
+                )
+            )
+            for write_result in write_results:
+                if isinstance(write_result, BaseException):
+                    raise write_result
             # Recheck all local wheels together when adding a second toolset.
             cache.mcp_shared = False
             bootstrap = "" if cache.mcp_sources else _ENSURE_UV

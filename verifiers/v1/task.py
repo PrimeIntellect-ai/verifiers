@@ -279,7 +279,9 @@ class Task(Generic[DataT, StateT, ConfigT]):
             params = inspect.signature(fn).parameters
             for resource in missing.intersection(params):
                 if params[resource].default is inspect.Parameter.empty:
-                    logger.debug("Skipping %s without %s", fn.__name__, resource)
+                    logger.debug(
+                        "Skipping %s without %s", getattr(fn, "__name__", fn), resource
+                    )
                     return False
             return True
 

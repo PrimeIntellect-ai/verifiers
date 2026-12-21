@@ -114,13 +114,29 @@ async def _release_client(client: Any) -> None:
 
 
 async def _wait_durable(client: Any, checkpoint_id: str) -> Any:
-    """Only a DURABLE checkpoint can be restored on another node."""
-    try:
-        return await client.wait_for_checkpoint(
-            checkpoint_id, timeout_seconds=_CHECKPOINT_DURABLE_SECONDS
-        )
-    except Exception as e:
-        raise SandboxError(f"prime checkpoint {checkpoint_id}: {e}") from e
+    """Wait for an upload to finish before teardown or a cross-node restore."""
+    remaining = float(_CHECKPOINT_DURABLE_SECONDS)
+    deadline = time.monotonic() + remaining
+    for delay in (0.5, 1.0, None):
+        try:
+            return await client.wait_for_checkpoint(
+                checkpoint_id, timeout_seconds=remaining
+            )
+        except Exception as error:
+            # The SDK retries 502–504, but a 500 on a status read can end the
+            # wait while a snapshot is still uploading. Keep retries of the
+            # same failed batch together so the SDK can combine them again.
+            if (
+                delay is not None
+                and isinstance(error, prime.APIError)
+                and str(error).startswith("HTTP 500:")
+                and time.monotonic() + delay < deadline
+            ):
+                await asyncio.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    continue
+            raise SandboxError(f"prime checkpoint {checkpoint_id}: {error}") from error
 
 
 @asynccontextmanager
@@ -352,8 +368,7 @@ async def _reserve(rate: int | None, name: str, scope: str, count: int = 1) -> N
     """Reserve one leaky-bucket slot per VM, including for a single gang request."""
     if limiter := creation_limiter((rate or 0) / 60, name, scope):
         for _ in range(count):
-            async with limiter:
-                pass
+            await limiter.wait()
 
 
 async def _delete(delete, resource_id: str, *, checkpoint: bool = False) -> bool:
@@ -469,7 +484,8 @@ class PrimeBackend(RuntimeBackend):
             options["checkpoint_id"] = cfg.checkpoint
         else:
             options.update(docker_image=cfg.image, disk_size_gb=cfg.disk)
-        if cfg.checkpoint and cfg.restore_memory:
+        memory = bool(cfg.checkpoint and cfg.restore_memory)
+        if memory:
             # Restored processes already own their resources and environment.
             options["restore_memory"] = True
         else:
@@ -491,6 +507,16 @@ class PrimeBackend(RuntimeBackend):
             options["lan_network_id"], options["lan_tags"] = self.lan
         if self.boot_offline:
             options["network_allowlist"] = []
+        elif memory and self.network_restricted:
+            # A memory restore resumes the paused processes immediately, and the platform
+            # otherwise inherits the source sandbox's current persisted egress policy,
+            # which may have changed after the snapshot (for example, opened during
+            # shared scoring). Enforce this config's egress policy from boot before
+            # `prepare_execution()` adds this rollout's framework routes.
+            if cfg.allow == ["*"]:
+                options["network_denylist"] = list(cfg.block)
+            else:
+                options["network_allowlist"] = list(cfg.allow)
         labels = [*BASE_LABELS, *self.config.labels, scope]
         return prime.CreateSandboxRequest(
             name=self.name,
@@ -580,14 +606,12 @@ class PrimeBackend(RuntimeBackend):
             if restore:
                 # A save returns before upload; another node needs a durable snapshot.
                 await _wait_durable(client, requests[0].checkpoint_id)
-            if gang:
-                await _ensure_volumes(client, vms)
             attempts = _FORK_ATTEMPTS if restore else 1
             for attempt in range(1, attempts + 1):
+                # Volume setup can block. Reserve slots only after it finishes.
+                await _ensure_volumes(client, vms)
                 for vm in vms:
                     await _reserve(vm.config.creates_per_min, "prime-sandbox", scope)
-                if not gang:
-                    await _ensure_volumes(client, vms)
                 boxes = await run_shielded(create())
                 for vm, box in zip(vms, boxes, strict=True):
                     vm._gang_scheduled = gang

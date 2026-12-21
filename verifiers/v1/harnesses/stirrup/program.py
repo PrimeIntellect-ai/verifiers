@@ -7,6 +7,7 @@ import signal
 import sys
 from contextlib import redirect_stdout, suppress
 from contextvars import ContextVar
+from importlib import import_module
 
 from acp import PROTOCOL_VERSION, RequestError, run_agent, stdio_streams
 from acp.schema import (
@@ -24,11 +25,11 @@ from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
 from stirrup.core.models import ToolMessage, UserMessage
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
-from stirrup.tools.code_backends import CommandResult
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
 from verifiers.v1.harnesses.utils.gate_client import ToolGate, workspace_file
 
+CommandResult = import_module("stirrup.tools.code_backends").CommandResult
 gate = ToolGate()
 
 

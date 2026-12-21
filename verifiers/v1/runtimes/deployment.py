@@ -248,7 +248,16 @@ class Deployment:
             finally:
                 await self._strategy.stop_execution(self)
         else:
-            await asyncio.gather(harness.stop(), self._strategy.stop_execution(self))
+            results = await run_shielded(
+                asyncio.gather(
+                    harness.stop(),
+                    self._strategy.stop_execution(self),
+                    return_exceptions=True,
+                )
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
     async def prepare_execution(
         self,

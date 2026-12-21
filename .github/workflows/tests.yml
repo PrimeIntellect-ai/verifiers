@@ -11,6 +11,11 @@ on:
       - "**.py"
       - "pyproject.toml"
       - "native/vf-worker/**"
+      - "uv.lock"
+      - "verifiers/**"
+      - "environments/**"
+      - "!environments/**/README.md"
+      - "tests/**"
       - "packages/**"
       - "images/harness/**"
       - ".github/workflows/tests.yml"
@@ -20,6 +25,11 @@ on:
       - "**.py"
       - "pyproject.toml"
       - "native/vf-worker/**"
+      - "uv.lock"
+      - "verifiers/**"
+      - "environments/**"
+      - "!environments/**/README.md"
+      - "tests/**"
       - "packages/**"
       - "images/harness/**"
       - ".github/workflows/tests.yml"
@@ -124,6 +134,9 @@ jobs:
             tests: tests/integration/test_user_sim.py
           - behavior: Agent User
             tests: tests/integration/test_agent_user.py
+          - behavior: Relay
+            tests: tests/integration/test_relay.py
+            workers: 2
           - behavior: Network Policy
             tests: tests/integration/test_network_policy.py
           - behavior: Service VMs

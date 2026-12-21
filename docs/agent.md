@@ -113,10 +113,24 @@ Checkpointing requires a harness with `SUPPORTS_MEMORY_RESTORE` and a runtime wi
 
 Calls to dedicated tool VMs go through the harness session server on loopback. A capture waits up to 60 seconds for outstanding calls to finish and holds new calls until the VMs resume. Direct LAN traffic from shell commands bypasses that protection. A restore can change VM addresses and interrupt external connections. Check expiring tokens and make external writes safe to repeat. Restoring a VM cannot undo those writes.
 
-Set `--no-env.agent.checkpoint` to disable checkpointing. At the end of the run, verifiers deletes checkpoints that have no owner.
+Set `--no-env.agent.checkpoint` to disable checkpointing. When the run ends, the rollout deletes the snapshots it still owns.
 
-### Continuing in another process
+### Continuing a run in another process
 
-Use `verifiers.v1.restore.save_all()` to capture running rollouts. Store the returned traces and pass a saved trace to `RunSlot(task, id=..., restore=trace)` or `Agent.run(task, restore=trace)` in the next process. With `hold=True`, a save can claim a recent periodic snapshot and repeat work since that capture. Each snapshot has one owner. The owner must call `PrimeBackend.discard` on all of its VM snapshots when finished.
+Use explicit imports for checkpoints and artifacts. Loading `Agent` imports the checkpoint module, which can replace the artifact function at `vf.restore`.
 
-For episodes with multiple agent runs, build `point = episode_restore_point(slot, saved)` and use `RunSlot(task, id=..., restore=point)`. As the environment runs again, completed calls return saved traces, active calls resume, and new calls start fresh. An agentic judge resumes with its borrowed workspace and the parent reruns scoring. A changed task restarts the episode. Every active call must be saveable to produce an episode restore point.
+```python
+from verifiers.v1.restore import episode_restore_point, release_all, save_all
+from verifiers.v1.utils.artifacts import restore as restore_artifacts
+```
+
+`await save_all(skipped)` returns a list of saved traces for this process. Pass an empty dictionary as `skipped` to count omissions by reason. A rollout without an active harness segment or a usable snapshot can be missing from the list. With `timeout`, late saves return their snapshots to the rollout.
+
+- **One rollout.** Store its trace and pass it to `RunSlot(task, id=..., restore=trace)` or `Agent.run(task, restore=trace)`. The harness and workspace continue in new VMs.
+- **An episode.** Unpack `point, reason = episode_restore_point(slot, saved)`, where `saved` is the list from `save_all`. If `point` is `None`, `reason` explains why the episode must start over. Examples include an interaction or a running call that made turns but has no saved trace. Otherwise, use `RunSlot(task, id=..., restore=point)`. The environment replays its program. Finished calls return their saved traces, running calls resume, and calls that had yet to start run fresh. A saved agentic judge resumes in the box it borrowed and the parent resumes scoring there.
+
+With `hold=True`, saved rollouts wait for `release_all()` or the watchdog. A save can reuse a recent periodic snapshot within the configured interval, so resuming repeats work done since that capture. A fresh capture resets the periodic timer. The caller owns every snapshot it receives, including any the episode leaves out. Delete those snapshots with `PrimeBackend.discard` when they are no longer needed.
+
+A transferred rollout keeps the retries it has already spent. Retry counters follow the matching criteria of each rule, even if you reorder rules or adjust their limits. The default budget has its own counter. A failed restore of an offered snapshot still permits a fresh start in a new box.
+
+New episode restore points compare the task class, data, task configuration and effective scoring policy before replaying a call. A mismatch restarts the episode. Older points retain their original checks and lack retry counts. Start fresh if the grading policy changed since an older save.

@@ -162,12 +162,28 @@ class ACPSession(Client):
                 prompt = SystemPrompt(
                     mode="append", content=[TextContentBlock(text=system)]
                 )
-            session = await self.connection.new_session(
+            params = dict(
                 cwd=cwd,
                 mcp_servers=mcp_servers(config),
                 system_prompt=prompt,
                 **config["session_meta"],
             )
+            try:
+                session = await self.connection.new_session(**params)
+            except RequestError as error:
+                # In OpenCode 2.3.2 the catalog can time out waiting for plugins
+                # before creating a session. Give that same process one more try.
+                # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/cli/src/acp/service.ts#L155-L160
+                agent = init.agent_info
+                if not (
+                    agent
+                    and agent.name == "OpenCode"
+                    and agent.version == "2.3.2"
+                    and error.code == -32603
+                    and error.data == {"errorName": "ServiceUnavailableError"}
+                ):
+                    raise
+                session = await self.connection.new_session(**params)
             if title := config.get("session_title"):
                 await self.connection.set_session_title(
                     session_id=session.session_id, title=title

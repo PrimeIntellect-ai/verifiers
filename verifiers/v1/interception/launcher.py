@@ -77,12 +77,11 @@ async def _ensure_session_runtime(
     """Stage code overlays on top of the dependencies shipped in the harness image."""
     task_python = None
     if task_cls is not None and not task_cls.__module__.startswith("verifiers."):
-        from verifiers.v1.mcp.launch import _package_dir, install_in_runtime
-        from verifiers.v1.mcp.server import ServerBase
+        from verifiers.v1.mcp.launch import install_in_runtime, runtime_sources
 
         # Loose modules have no package metadata. Ship them with the source overlay.
         try:
-            packaged = _package_dir(task_cls) != _package_dir(ServerBase)
+            packaged = len(await runtime_sources(task_cls)) > 1
         except ToolsetError:
             packaged = False
         if packaged:

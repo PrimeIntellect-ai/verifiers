@@ -9,9 +9,13 @@ Passing `trace=` records billed calls in `trace.info["judge_calls"]` and
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from http.cookiejar import DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 from openai.lib._parsing import type_to_response_format_param
@@ -21,16 +25,23 @@ from openai.types.chat.completion_create_params import (
 from pydantic import BaseModel
 from typing_extensions import TypeVar
 
-from verifiers.v1.clients.base import build_async_openai
-from verifiers.v1.configs.client import BaseClientConfig
+from verifiers.v1.clients import base as clients
+from verifiers.v1.configs.client import (
+    BaseClientConfig,
+    resolve_api_key,
+    resolve_headers,
+)
 from verifiers.v1.configs.judge import JudgeConfig, judge_key
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.types import Messages, Usage
+from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.generic import concrete_type, merge_defaults
 from verifiers.v1.utils.score import parse_judge_choice
 
 if TYPE_CHECKING:
+    from openai import AsyncOpenAI
+
     from verifiers.v1.task import TaskData
     from verifiers.v1.trace import Trace
 
@@ -64,16 +75,23 @@ class JudgeRequest(BaseModel):
     decision: bool = False
     trace_state: dict[str, Any] | None = None
 
-    async def run(self) -> JudgeResult:
-        proxy = _judge_gateway_proxy.get()
-        return await proxy(self) if proxy else await self.fetch()
+    async def run(
+        self,
+        judge: Judge[Any, Any],
+        factory: Callable[[JudgeConfig], AsyncOpenAI] | None = None,
+    ) -> JudgeResult:
+        if proxy := _judge_gateway_proxy.get():
+            return await proxy(self)
+        return await self.fetch(judge._completion_client(factory))
 
-    async def fetch(self) -> JudgeResult:
-        if self.decision:
-            from verifiers.v1.judges.decision import _post_evaluation
+    async def fetch(
+        self, connection: AbstractAsyncContextManager[AsyncOpenAI] | None = None
+    ) -> JudgeResult:
+        async with connection or clients.build_async_openai(self.config) as client:
+            if self.decision:
+                from verifiers.v1.judges.decision import _post_evaluation
 
-            return await _post_evaluation(self)
-        async with build_async_openai(self.config) as client:
+                return await _post_evaluation(self, client)
             completion = await client.chat.completions.create(**self.body)
         choice = completion.choices[0]
         return JudgeResult(
@@ -115,6 +133,20 @@ def judge_question(task: TaskData, question_field: str) -> str:
     return str(question)
 
 
+def judge_answer(task: TaskData, field: str, judge: str) -> Any:
+    """Keep scalar answers intact and render alternatives one per line."""
+    answer = getattr(task, field, None)
+    if answer is None:
+        optional = " or leave it empty" if judge == "rubric" else ""
+        raise ValueError(
+            f"{judge} judge found no {field!r} field on the task; "
+            f"point `answer_field` at the task's reference-answer field{optional}"
+        )
+    if isinstance(answer, (list, tuple)):
+        return "\n".join(map(str, answer))
+    return answer
+
+
 def judge_response(trace: Trace, view: JudgeView) -> str:
     return trace.transcript if view == "full_trace" else trace.last_reply
 
@@ -135,6 +167,54 @@ def judge_config_cls(cls: type) -> type[JudgeConfig]:
     return concrete_type(cls, JudgeConfig) or JudgeConfig
 
 
+@dataclass(repr=False)
+class _BatchClient:
+    owner: Judge[Any, Any] | None
+    loop: asyncio.AbstractEventLoop | None
+    settings: tuple | None = None
+    client: AsyncOpenAI | None = None
+    active: int = 0
+    stack: AsyncExitStack | None = None
+
+    @asynccontextmanager
+    async def borrow(
+        self, first: AsyncOpenAI | None = None
+    ) -> AsyncIterator[AsyncOpenAI]:
+        self.active += 1
+        try:
+            if first is not None:
+                # Record ownership before awaiting the client. Cleanup must not
+                # depend on receiving the result of __aenter__.
+                self.stack = AsyncExitStack()
+                self.client = await self.stack.enter_async_context(first)
+            assert self.client is not None
+            yield self.client
+        finally:
+            self.active -= 1
+            await self.close_if_idle()
+
+    async def close_if_idle(self) -> None:
+        # A custom grade_batch may have a completion still waiting for a
+        # response when the score exits. Let the last such call close it.
+        if self.owner is None and not self.active and self.stack is not None:
+            stack, self.stack = self.stack, None
+            self.client = None
+            await run_shielded(stack.aclose())
+
+
+_batch: ContextVar[_BatchClient | None] = ContextVar("judge_batch", default=None)
+
+
+def build_async_openai(config: JudgeConfig) -> AsyncOpenAI:
+    batch = _batch.get()
+    if batch is None or batch.owner is None or batch.owner.config is not config:
+        return clients.build_async_openai(config)
+    # Reuse transport connections without accepting cookies for a later call.
+    http = clients.build_async_httpx(config)
+    http.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=()))
+    return clients.openai_from_httpx(config, http)
+
+
 class Judge(Generic[ParsedT, ConfigT]):
     prompt: str | None = None
     """Default prompt template, overridden by a config `prompt` file."""
@@ -147,10 +227,12 @@ class Judge(Generic[ParsedT, ConfigT]):
 
     @property
     def reward_name(self) -> str:
+        if key := judge_key(self.config):
+            return key
         fallback = re.sub(
             r"(?<!^)(?=[A-Z])", "_", type(self).__name__.removesuffix("Judge")
         ).lower()
-        return judge_key(self.config) or fallback or "judge"
+        return fallback or "judge"
 
     def build_messages(self, **fields: Any) -> str | Messages:
         template = self.prompt
@@ -175,6 +257,50 @@ class Judge(Generic[ParsedT, ConfigT]):
         if self.schema is not None:
             return cast(ParsedT, response.parsed)
         return cast(ParsedT, response.text)
+
+    @asynccontextmanager
+    async def _share_client(self) -> AsyncIterator[None]:
+        """Share one lazy client among this score's child tasks only."""
+        batch = _BatchClient(self, asyncio.get_running_loop())
+        token = _batch.set(batch)
+        try:
+            yield
+        finally:
+            _batch.reset(token)
+            # A custom hook can spawn a task that inherits this context and
+            # outlives the score. It must acquire a new client after exit.
+            batch.owner = batch.loop = batch.settings = None
+            await batch.close_if_idle()
+
+    def _completion_client(
+        self, factory: Callable[[JudgeConfig], AsyncOpenAI] | None = None
+    ) -> AbstractAsyncContextManager[AsyncOpenAI]:
+        factory = factory or build_async_openai
+        batch = _batch.get()
+        # A hook may copy this context to a worker thread. Only the scoring
+        # loop can own the shared transport, even on the first request.
+        if (
+            batch is None
+            or batch.owner is not self
+            or batch.loop is not asyncio.get_running_loop()
+        ):
+            return factory(self.config)
+        # Check resolved credentials too. A hook may change the endpoint or
+        # environment between batches even when the config object is the same.
+        settings = (
+            self.config.base_url,
+            resolve_api_key(self.config),
+            resolve_headers(self.config),
+            self.config.timeout.model_dump(),
+        )
+        if batch.settings is None:
+            first = factory(self.config)
+            batch.settings = settings
+            return batch.borrow(first)
+        # A second caller can arrive before the first client finishes opening.
+        if batch.client is None or batch.settings != settings:
+            return factory(self.config)
+        return batch.borrow()
 
     async def complete(
         self,
@@ -212,7 +338,7 @@ class Judge(Generic[ParsedT, ConfigT]):
         if schema is not None:
             kwargs["response_format"] = type_to_response_format_param(schema)
         request = JudgeRequest(config=self.config, name=self.reward_name, body=kwargs)
-        result = await request.run()
+        result = await request.run(self)
         response = result.response
         try:
             if schema is not None:

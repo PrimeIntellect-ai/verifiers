@@ -2,6 +2,8 @@
 
 import json
 import os
+from importlib import import_module
+from typing import Any
 
 from hermes_cli.models import detect_provider_for_model
 from hermes_cli.providers import determine_api_mode
@@ -17,8 +19,7 @@ gate = ToolGate()
 # Hermes' plugin pre-tool hooks intentionally fail open. Wrap its common native
 # dispatcher instead: both sequential and concurrent execution pass this point,
 # and a failed gate can never fall back to the local callable.
-from agent import tool_executor
-
+tool_executor: Any = import_module("agent.tool_executor")
 original_dispatch = tool_executor._dispatch_authorized_once
 
 
@@ -58,7 +59,7 @@ tool_executor._dispatch_authorized_once = gated_dispatch
 # The default ACP factory launches a separate gateway, which would not
 # inherit this dispatcher. Select its native in-process execution owner so
 # every sequential and concurrent call crosses the installed gate.
-from acp_adapter import server
+server: Any = import_module("acp_adapter.server")
 
 
 class GatedACPAgent(server.HermesACPAgent):

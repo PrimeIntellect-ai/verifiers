@@ -28,6 +28,7 @@ import uuid
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -370,11 +371,11 @@ def _make_fuse_ops(
     invalidate_file: str | None = None,
 ) -> Any:
     """Build a `fuse.Operations` instance lazily so host imports do not require libfuse."""
-    from fuse import FuseOSError, Operations
-
+    fuse = import_module("fuse")
+    FuseOSError = fuse.FuseOSError
     mount_root = posixpath.normpath(mountpoint or "/workspace")
 
-    class _WorkspaceFuseOps(Operations):
+    class _WorkspaceFuseOps(fuse.Operations):
         use_ns = True  # fusepy uses integer nanoseconds for getattr and utimens.
 
         def __init__(self) -> None:
@@ -496,9 +497,9 @@ def _make_fuse_ops(
                         self._peers = {parent: _CacheEntry(reply["peers"], now + 0.5)}
             return value
 
-        def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
-            if fi and fi.fh:
-                st = self._rpc("fstat", fh=fi.fh)["st"]
+        def getattr(self, path: str, fh: Any = None) -> dict[str, int]:
+            if fh and fh.fh:
+                st = self._rpc("fstat", fh=fh.fh)["st"]
             else:
                 st = self._cached("stat", path)
             return _to_fuse_stat(st)
@@ -511,49 +512,51 @@ def _make_fuse_ops(
         def readdir(self, path: str, fh: int) -> list[str]:
             return [".", "..", *self._cached("readdir", path)]
 
-        def open(self, path: str, fi: Any) -> int:
+        def open(self, path: str, flags: Any) -> int:
+            fi = flags  # raw_fi=True passes the file info instead of just its flags.
             fi.fh = self._rpc("open", path, flags=fi.flags, mode=0o666)["fh"]
             return 0
 
-        def create(self, path: str, mode: int, fi: Any) -> int:
+        def create(self, path: str, mode: int, fi: Any = None) -> int:
             # Reserve the name in the workspace before returning success to the kernel.
+            assert fi is not None
             flags = fi.flags | os.O_CREAT
             fi.fh = self._rpc("open", path, flags=flags, mode=mode)["fh"]
             return 0
 
-        def read(self, path: str, size: int, offset: int, fi: Any) -> bytes:
-            res = self._rpc("read", fh=fi.fh, offset=offset, size=size)
+        def read(self, path: str, size: int, offset: int, fh: Any) -> bytes:
+            res = self._rpc("read", fh=fh.fh, offset=offset, size=size)
             return base64.b64decode(res["data"])
 
-        def write(self, path: str, data: bytes, offset: int, fi: Any) -> int:
+        def write(self, path: str, data: bytes, offset: int, fh: Any) -> int:
             payload = base64.b64encode(data).decode("ascii")
-            return self._rpc("write", fh=fi.fh, offset=offset, data=payload)["written"]
+            return self._rpc("write", fh=fh.fh, offset=offset, data=payload)["written"]
 
         def _update(self, op: str, path: str = "", **fields: Any) -> int:
             self._rpc(op, path, **fields)
             return 0
 
-        def ioctl(self, path, cmd, arg, fi, flags, data):
+        def ioctl(self, path, cmd, arg, fip, flags, data):
             # _IOW('V', 1, char[36]): the kernel pins the original open file
             # for this call. The proxy supplies a rendezvous, never a handle ID.
             if cmd != 0x40245601 or not data or flags:
                 raise FuseOSError(errno.ENOTTY)
             token = ctypes.string_at(data, 36).hex()
-            return self._update("handoff", fh=fi.fh, token=token)
+            return self._update("handoff", fh=fip.fh, token=token)
 
-        def release(self, path: str, fi: Any) -> int:
-            return self._update("release", fh=fi.fh)
+        def release(self, path: str, fh: Any) -> int:
+            return self._update("release", fh=fh.fh)
 
-        def truncate(self, path: str, length: int, fi: Any = None) -> int:
-            if fi is None:
+        def truncate(self, path: str, length: int, fh: Any = None) -> int:
+            if fh is None:
                 return self._update("truncate", path, size=length)
-            return self._update("ftruncate", fh=fi.fh, size=length)
+            return self._update("ftruncate", fh=fh.fh, size=length)
 
         def chmod(self, path: str, mode: int) -> int:
             return self._update("chmod", path, mode=mode)
 
-        def fsync(self, path: str, datasync: int, fi: Any) -> int:
-            return self._update("fsync", fh=fi.fh, datasync=datasync)
+        def fsync(self, path: str, datasync: int, fh: Any) -> int:
+            return self._update("fsync", fh=fh.fh, datasync=datasync)
 
         def chown(self, path: str, uid: int, gid: int) -> int:
             return self._update("chown", path, uid=uid, gid=gid)
@@ -771,8 +774,6 @@ class WorkspaceFuseMount:
 def _main() -> None:
     import codecs
 
-    from fuse import FUSE
-
     # fusepy accepts a codec name but no error policy. Use the same lossless
     # filename conversion as os.listdir, only inside this isolated process.
     paths = codecs.CodecInfo(
@@ -801,7 +802,7 @@ def _main() -> None:
 
     with contextlib.closing(_FuseClient(path)) as client:
         ops = _make_fuse_ops(client, mountpoint=mountpoint, invalidate_file=path)
-        FUSE(
+        import_module("fuse").FUSE(
             ops,
             mountpoint,
             encoding=paths.name,

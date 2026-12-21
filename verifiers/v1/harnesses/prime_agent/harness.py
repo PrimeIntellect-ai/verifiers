@@ -23,10 +23,10 @@ from verifiers.v1.types import Message
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = (
-    "e955fba0803be8450ade01644e3d8082052ae763"
+PRIME_AGENT_COMMIT: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = (
+    "f607828c5d60fb5d49470f638a214855f30857ff"
 )
-PRIME_AGENT_VERSION = "0.10.7"
+PRIME_AGENT_VERSION = "0.10.10"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 EXECUTOR_DIR = "/var/tmp/agent-tools/prime-agent-worker-{commit}"
 WORKER_PYTHON_VERSION = "3.11"
@@ -34,7 +34,7 @@ WORKER_PYTHON_VERSION = "3.11"
 # `prime-agent-runtime` and bundled Python `skills/` when building the worker bundle.
 _RELEASE_SOURCE_TARBALL = f"prime-agent-{PRIME_AGENT_VERSION}-linux-x64.tar.gz"
 _RELEASE_SOURCE_SHA256 = (
-    "a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600"
+    "e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2"
 )
 _KERNEL_EXTRA_PACKAGES = (
     "dill",
@@ -74,7 +74,7 @@ _repl.main()
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["e955fba0803be8450ade01644e3d8082052ae763"] = PRIME_AGENT_COMMIT
+    commit: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = PRIME_AGENT_COMMIT
     """Prime Agent release commit used by the harness image."""
 
     autonomous: bool = False
@@ -93,7 +93,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     # Its chat-completions provider drops whitespace-only assistant text on replay. Recheck on bumps:
-    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.7/crates/pa-ai/src/providers/openai_completions/convert.rs#L106
+    # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.10/crates/pa-ai/src/providers/openai_completions/convert.rs#L112
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 

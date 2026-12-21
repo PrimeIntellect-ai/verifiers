@@ -15,7 +15,7 @@ from verifiers.v1.runtimes import (
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
 from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec, ServicesSpec
 from verifiers.v1.runtimes.private_network import keepalive, lan_host, private_network
-from verifiers.v1.utils.aio import run_concurrently
+from verifiers.v1.utils.concurrency import gather_owned
 
 _SYSTEM_DIRS = frozenset(
     ["bin", "dev", "etc", "lib", "lib64", "proc", "run", "sbin", "sys", "usr"]
@@ -92,7 +92,7 @@ class _DirectDeployment:
         d.harness_backend = _prepare_harness_backend(d, harness)
         if d.harness_backend is not None:
             pending.append(d.harness_backend)
-        await run_concurrently(*(d.own(backend) for backend in pending))
+        await gather_owned(d.own(backend) for backend in pending)
         if isinstance(d.harness_backend, PrimeBackend):
             await d.resources.enter_async_context(keepalive(d.harness_backend))
 
@@ -190,8 +190,8 @@ class _PrivateNetworkDeployment(_DirectDeployment):
         hosts = d.target_backends if d.spec is not None else vms
         d.hosts = {name: lan_host(vm) for name, vm in hosts.items()}
         if self._apply_internal_at_start and self._internal:
-            await run_concurrently(
-                *(vms[name].prepare_execution([]) for name in self._internal)
+            await gather_owned(
+                vms[name].prepare_execution([]) for name in self._internal
             )
 
     async def prepare_execution(self, d, routes, state_route=None, control_routes=None):
@@ -209,7 +209,7 @@ class _PrivateNetworkDeployment(_DirectDeployment):
                     [backend.host_url(state_route)] if state else []
                 )
             )
-        await run_concurrently(*calls)
+        await gather_owned(calls)
 
 
 class _NativeComposeDeployment(_PrivateNetworkDeployment):

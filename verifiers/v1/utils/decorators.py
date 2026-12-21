@@ -67,14 +67,15 @@ async def score_metrics(
 ) -> None:
     """Task and harness metrics accept the same scalar or named results."""
     trace = available["trace"]
-    seed(trace.metrics, (fn.__name__ for fn in metrics))
+    names = [getattr(fn, "__name__", type(fn).__name__) for fn in metrics]
+    seed(trace.metrics, names)
     results = await invoke_all(metrics, available)
-    for fn, result in zip(metrics, results, strict=True):
+    for name, result in zip(names, results, strict=True):
         if isinstance(result, Mapping):
-            unseed(trace.metrics, fn.__name__)
+            unseed(trace.metrics, name)
             trace.record_metrics(result)
         else:
-            trace.record_metric(fn.__name__, result)
+            trace.record_metric(name, result)
 
 
 def mark(attr: str, **extra: Any) -> Callable[[F], F]:

@@ -12,7 +12,7 @@ tool-calling reply is resampled."""
 TOOL_OUTPUT_MAX_BYTES = 20_000
 """Middle-out truncation budget for one tool result before it enters the conversation."""
 
-CHECKPOINT_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+CODEX_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
 Include:
 - Current progress and key decisions made
@@ -20,7 +20,9 @@ Include:
 - What remains to be done (clear next steps)
 - Any critical data, examples, or references needed to continue
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work."""
+
+CHECKPOINT_COMPACTION_PROMPT = f"""{CODEX_COMPACTION_PROMPT}
 
 Reply with the summary as plain text. Do not call any tools - summarize from the conversation as it stands."""
 
@@ -160,8 +162,7 @@ class Compactor:
         self.attempts = attempts
         self.compacted = False
         self.last_good = 0
-        """Message count of the newest state that passed a threshold check - by
-        definition a state with a full reserve of room, so a checkpoint over it fits."""
+        """Length of the fallback prefix. Adding a checkpoint can still overflow."""
 
     def reached(self, completion, extra_tokens: int = 0) -> bool:
         return (
@@ -194,8 +195,7 @@ class Compactor:
         else:
             choice = completion.choices[0]
             if not self.reached(completion):
-                # Usage-verified: this exact prompt was accepted with a full
-                # reserve of room, so it is a safe checkpoint fallback.
+                # This exact prompt was accepted below the threshold.
                 self.note_good(messages)
                 return completion, messages
             if choice.finish_reason != "length" or not compactable(messages):
@@ -205,7 +205,7 @@ class Compactor:
         try:
             completion = await self.chat(messages)
         except APIStatusError as error:
-            # The rebuilt conversation is sized to fit, so this is out of moves.
+            # A large tool response may still exceed the available space.
             if is_context_overflow(error):
                 raise CompactionFailed(
                     "the rebuilt conversation still overflows"
@@ -214,10 +214,8 @@ class Compactor:
         return completion, messages
 
     async def compact(self, messages: list[dict]) -> list[dict]:
-        # A rejected checkpoint falls back once to the last good snapshot (which has a
-        # full reserve of room, so it fits); an empty, cut-off or tool-calling reply is
-        # resampled, up to `attempts` replies. Reasoning is never part of the summary.
-        system = [message for message in messages if message.get("role") == "system"]
+        # Retry an overflowing checkpoint once on a shorter prefix. Only model
+        # replies count toward the reply budget.
         base = messages
         replies = 0
         while replies < self.attempts:
@@ -230,7 +228,7 @@ class Compactor:
             except APIStatusError as error:
                 if not is_context_overflow(error):
                     raise
-                if len(base) == self.last_good:
+                if not 0 < self.last_good < len(base):
                     raise CompactionFailed(
                         "the checkpoint over the last good snapshot still overflows"
                     ) from error
@@ -245,8 +243,14 @@ class Compactor:
             text = (message.content or "").strip()
             if choice.finish_reason == "stop" and not message.tool_calls and text:
                 framed = POST_COMPACTION_FRAMING + "\n\n" + text
-                rebuilt = [*system, {"role": "user", "content": framed}]
+                rebuilt = [
+                    message for message in base if message.get("role") == "system"
+                ]
+                rebuilt.append({"role": "user", "content": framed})
                 self.note_good(rebuilt)
+                # The summary cannot cover actions after the fallback prefix.
+                # Keep their calls and results together, with the original IDs.
+                rebuilt.extend(messages[len(base) :])
                 self.compacted = True
                 return rebuilt
         raise CompactionFormatViolation(

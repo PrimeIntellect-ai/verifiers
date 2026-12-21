@@ -14,14 +14,22 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import cached_property
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_origin, get_type_hints
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, ModelContext, ModelRoute
@@ -30,6 +38,8 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
 from verifiers.v1.errors import HarnessError, RolloutError, TaskError
 from verifiers.v1.harnesses.utils.compaction import (
+    CODEX_COMPACTION_PROMPT,
+    POST_COMPACTION_FRAMING,
     bound_tool_message,
     truncate_tool_output,
 )
@@ -390,6 +400,10 @@ class RolloutSession:
     """The actual Codex harness pin. Other harnesses always require their own receipts."""
     codex_threads: dict[int, str] = field(default_factory=dict)
     """Native Codex thread IDs for matching hook events to sampled branches."""
+    codex_compactions: dict[int, int | None] = field(default_factory=dict)
+    """Compaction replies, mapped to the resumed user message once observed."""
+    codex_non_compactions: set[int] = field(default_factory=set)
+    """Replies explicitly identified as another request kind, ineligible for inference."""
     delegated_denials: set[ToolResultKey] = field(default_factory=set)
     """Legacy exec calls whose nested tool was denied on their behalf."""
     open_legacy_execs: dict[tuple[int, str], str | None] = field(default_factory=dict)
@@ -514,8 +528,8 @@ class RolloutSession:
         pending calls, and hook state. Only gateway replies need replay here.
         """
         now = time.monotonic()
-        return {
-            "state": self.state_adapter.dump_python(self.trace.state, mode="json"),
+        data: dict[str, Any] = {
+            "state": BaseModel.model_dump(self.trace.state, mode="json"),
             "info": copy.deepcopy(self.trace.info),
             "rewrites": (
                 len(self.trace.request_rewrites),
@@ -536,10 +550,20 @@ class RolloutSession:
                 and (not request.sent or now - request.completed_at <= REPLAY_SECONDS)
             },
         }
+        # Only a session handling the harness directly has Codex branch metadata.
+        # On Prime it lives in the snapshotted daemon, not on the gateway.
+        if self.codex_threads or self.codex_compactions or self.codex_non_compactions:
+            data["codex_threads"] = list(self.codex_threads.items())
+            data["codex_compactions"] = list(self.codex_compactions.items())
+            data["codex_non_compactions"] = sorted(self.codex_non_compactions)
+        return data
 
     def restore(self, data: dict[str, Any]) -> None:
         """Rebuild the gateway replay window before the harness reconnects."""
         self.applied_outcome_ids.update(data.get("outcomes", ()))
+        self.codex_threads.update(data.get("codex_threads", ()))
+        self.codex_compactions.update(data.get("codex_compactions", ()))
+        self.codex_non_compactions.update(data.get("codex_non_compactions", ()))
         now = time.monotonic()
         for key, (path, digest, status, body, content_type) in data["replays"].items():
             self.idempotent_requests[key] = IdempotentRequest(
@@ -617,6 +641,68 @@ class RolloutSession:
         # Unknown releases and custom builds must consult the gate for the original ID.
         return self.codex_version in {"0.170.0", "0.171.0", "0.172.0"}
 
+    def _link_codex_handoff(self, node: int) -> None:
+        """Connect a resumed prompt to the checkpoint whose text Codex copied."""
+        handoff = self.trace.nodes[node].parent
+        if handoff is None or not isinstance(
+            message := self.trace.nodes[handoff].message, UserMessage
+        ):
+            return
+        prefix = POST_COMPACTION_FRAMING + "\n"
+        prompt = content_text(message.content)
+        if not prompt.startswith(prefix):
+            return
+        summary = prompt[len(prefix) :]
+        thread = self.codex_threads.get(node)
+        matches = []
+        for leaf in graph.leaves(self.trace):
+            if leaf >= handoff or self.codex_threads.get(leaf) != thread:
+                continue
+            if self.codex_compactions.get(leaf) is not None:
+                continue  # Already linked to an earlier handoff.
+            turn = self.trace.nodes[leaf]
+            if (
+                not isinstance(turn.message, AssistantMessage)
+                or content_text(turn.message.content) != summary
+            ):
+                continue
+            if leaf not in self.codex_compactions:
+                # Only infer a checkpoint when the original request lacked
+                # metadata, regardless of how the resumed request was tagged.
+                if (
+                    leaf in self.codex_non_compactions
+                    or not turn.sampled
+                    or turn.parent is None
+                ):
+                    continue
+                request = self.trace.nodes[turn.parent].message
+                if (
+                    not isinstance(request, UserMessage)
+                    or content_text(request.content).strip() != CODEX_COMPACTION_PROMPT
+                    or any(
+                        (leaf, c.id) in self.gated_tools
+                        for c in turn.message.tool_calls or []
+                    )
+                ):
+                    continue
+            matches.append(leaf)
+        if len(matches) != 1:
+            return
+        origin = matches[0]
+        self.codex_compactions[origin] = handoff
+        # Replay has already seen the discarded proposals as ordinary calls.
+        for key in list(self.open_legacy_execs):
+            if key[0] == origin:
+                del self.open_legacy_execs[key]
+
+    def _legacy_ancestors(self, node: int) -> set[int]:
+        """A yielded cell can survive one or more Codex context resets."""
+        ancestors = set(graph.path_node_ids(self.trace, node)[:-1])
+        for origin, handoff in reversed(self.codex_compactions.items()):
+            if handoff in ancestors:
+                ancestors.update(graph.path_node_ids(self.trace, origin)[:-1])
+        return ancestors
+
     def _observe_legacy_cells(
         self, request: Request, known_path: Sequence[int]
     ) -> None:
@@ -666,7 +752,7 @@ class RolloutSession:
             if not isinstance(cell, str):
                 continue
             thread_id = self.codex_threads.get(node)
-            ancestors = set(graph.path_node_ids(self.trace, node))
+            ancestors = self._legacy_ancestors(node)
             for origin, active in list(self.open_legacy_execs.items()):
                 origin_thread = self.codex_threads.get(origin[0])
                 same_thread = (
@@ -682,7 +768,7 @@ class RolloutSession:
     ) -> list[tuple[int, AssistantMessage]]:
         """Include yielded legacy cells that can still issue hooks on this thread."""
         leaf_ancestors = (
-            {anc for leaf, _ in leaves for anc in graph.path_node_ids(self.trace, leaf)}
+            {anc for leaf, _ in leaves for anc in self._legacy_ancestors(leaf)}
             if codex_thread_id is not None
             else set()
         )
@@ -723,7 +809,7 @@ class RolloutSession:
             kept_ancestors = {
                 anc
                 for origin in (*by_thread.values(), *threadless)
-                for anc in graph.path_node_ids(self.trace, origin)[:-1]
+                for anc in self._legacy_ancestors(origin)
             }
             origins = [
                 *by_thread.values(),
@@ -1129,12 +1215,26 @@ class RolloutSession:
         harness_history: Messages | None = None,
         *,
         codex_thread_id: str | None = None,
+        codex_request_kind: str | None = None,
     ) -> StopVerdict | None:
         """Probe each committed call with an empty result. A stop blocks the whole
         response; a rewrite denies that call and substitutes the rewritten result."""
         assistant = self.trace.nodes[node].message
         if dialect is not None:
             self.tool_dialects[node] = dialect
+        # Live calls supply harness_history. A trace-only replay can lack a
+        # version pin, so let it identify Codex by the paired handoff messages.
+        if dialect == "responses" and (self.codex_version or harness_history is None):
+            if self.codex_version and codex_thread_id:
+                self.codex_threads[node] = codex_thread_id
+            if self.codex_version and codex_request_kind == "compaction":
+                # Codex consumes only the text, even if the model also emitted
+                # an exec. Keep the sample on the trace without opening a cell.
+                self.codex_compactions[node] = None
+                return None
+            if codex_request_kind is not None:
+                self.codex_non_compactions.add(node)
+            self._link_codex_handoff(node)
         intercepted = bool(self.request_interceptors or self.request_stops)
         if not intercepted and not self.remote_tool_handler:
             return None
@@ -1142,8 +1242,6 @@ class RolloutSession:
             return None
         if self.remote_tool_handler is not None and not self.gates_tools:
             raise HarnessError("split tool execution requires a harness tool gate")
-        if self.codex_version and dialect == "responses" and codex_thread_id:
-            self.codex_threads[node] = codex_thread_id
         legacy = self._legacy_codex_gate and dialect == "responses"
         known_path = graph.path_node_ids(self.trace, node)
         branch = [self.trace.nodes[i].message for i in known_path]
@@ -1236,7 +1334,7 @@ class RolloutSession:
         self,
         leaf: int,
         call: ToolCall,
-        decide: Callable[[int, ToolCall], Awaitable[dict]],
+        decide: Callable[[int, ToolCall], Coroutine[Any, Any, dict]],
     ) -> dict:
         key = (leaf, call.id)
         if receipt := self._tool_receipts.get(key):
@@ -1265,13 +1363,13 @@ class RolloutSession:
         the nested tool gate."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
-        # Compaction leaves a completed summary on its own branch. Only turns
-        # with tool calls can issue a gate request, even when replaying a trace.
+        # A compaction reply stays a physical leaf even when Codex discarded its calls.
         all_leaves = graph.leaves(self.trace)
         leaves = [
             (leaf, message)
             for leaf in all_leaves
-            if isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
+            if leaf not in self.codex_compactions
+            and isinstance(message := self.trace.nodes[leaf].message, AssistantMessage)
             and message.tool_calls
         ]
         known_codex_thread = bool(
@@ -1388,8 +1486,8 @@ class RolloutSession:
         tools = (
             self.trace.nodes[known_path[0]].tools if known_path else self.trace.tools
         )
-        if branch and isinstance(branch[-1], AssistantMessage):
-            assistant = branch.pop()
+        if branch and isinstance(assistant := branch[-1], AssistantMessage):
+            branch.pop()
             known_path = known_path[:-1]
             siblings = [c for c in assistant.tool_calls or () if c.id != call.id]
             assistant = assistant.model_copy(update={"tool_calls": [*siblings, call]})

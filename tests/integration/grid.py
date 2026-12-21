@@ -214,6 +214,10 @@ def grid(
     harness or the runtime rules the behavior out."""
     cells = []
     for harness in harnesses:
+        # CI's self-hosted Dynamo endpoint rejects the Responses web_search tool.
+        if harness_id(harness) == "codex":
+            options = harness if isinstance(harness, dict) else {}
+            harness = {"id": "codex", "web_search": "disabled", **options}
         for runtime in runtimes:
             marks = [
                 mark(harness_id(harness)),

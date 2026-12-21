@@ -6,9 +6,10 @@ import contextlib
 import json
 import os
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -60,22 +61,33 @@ config, so it fires once per process, not once per rollout."""
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
+_UPLOAD_BATCH = 64
+
+
+def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[str]]:
+    """Stage the whole host folder before the first write, off the event loop."""
+    skill = skill.resolve()
+    if not skill.is_dir():
+        raise ValueError(f"skill {str(skill)!r} is not a folder")
+    root = PurePosixPath(skill_destination(skill, dest))
+    uploads: deque[tuple[str, bytes]] = deque()
+    scripts = []
+    for file in skill.rglob("*"):
+        if not file.is_file():
+            continue
+        target = str(root / file.relative_to(skill).as_posix())
+        uploads.append((target, file.read_bytes()))
+        if os.access(file, os.X_OK):
+            scripts.append(target)
+    return uploads, scripts
+
+
 async def _skill_files(
     workspace: Runtime, source: SkillSource, dest: str
-) -> dict[str, tuple[bytes, bool]]:
+) -> tuple[deque[tuple[str, bytes]], list[str]]:
     """Read a skill once, preserving executable files across both sandboxes."""
     if not isinstance(source, dict):
-        folder = source.resolve()
-        if not folder.is_dir():
-            raise ValueError(f"skill {str(folder)!r} is not a folder")
-        return {
-            file.relative_to(folder).as_posix(): (
-                file.read_bytes(),
-                os.access(file, os.X_OK),
-            )
-            for file in folder.rglob("*")
-            if file.is_file()
-        }
+        return await asyncio.to_thread(_read_skill, source, dest)
 
     from verifiers.v1.runtimes.worker_install import workspace_worker
 
@@ -87,15 +99,20 @@ async def _skill_files(
         raise RuntimeError(
             f"installing runtime skills from {source['runtime']!r} failed: {result.stderr}"
         )
-    files = {}
+    root = PurePosixPath(dest)
+    uploads: deque[tuple[str, bytes]] = deque()
+    scripts = []
     for line in result.stdout.encode().splitlines():
         rel, executable, content = json.loads(line)
         rel = os.fsdecode(rel.encode("latin1"))
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
             raise ValueError(f"invalid runtime skill path {rel!r}")
-        files[rel] = base64.b64decode(content, validate=True), executable is True
-    return files
+        target = str(root / path)
+        uploads.append((target, base64.b64decode(content, validate=True)))
+        if executable is True:
+            scripts.append(target)
+    return uploads, scripts
 
 
 @runtime_checkable
@@ -238,6 +255,10 @@ class Harness(ABC, Generic[ConfigT]):
         """Bind any directory-specific replay rules to this trace."""
         return self.replay_view
 
+    def _launch_system_prompt(self, system: str | None) -> str | None:
+        """The separate system message this harness prepends at launch, if any."""
+        return system if self.APPENDS_SYSTEM_PROMPT else None
+
     def resolve_prompt(
         self, task: TaskData
     ) -> tuple[str | None, str | Messages | None]:
@@ -250,7 +271,7 @@ class Harness(ABC, Generic[ConfigT]):
         prompt = task.prompt
         system = task.system_prompt
         if system is None or self.APPENDS_SYSTEM_PROMPT:
-            return system, prompt
+            return self._launch_system_prompt(system), prompt
         if not isinstance(prompt, str):
             raise TypeError(
                 f"Harness {self.config.id!r} cannot fold a system prompt into a "
@@ -293,24 +314,36 @@ class Harness(ABC, Generic[ConfigT]):
     async def install_skills(self, env: ExecutionEnv, dest: str | None = None) -> str:
         """Expose the same skill paths to the agent and workspace commands."""
         dest = dest or f"{env.agent_dir}/skills"
-        mounted = self.needs_workspace_fs and not PurePosixPath(dest).is_absolute()
+        root = PurePosixPath(dest)
+        mounted = self.needs_workspace_fs and not root.is_absolute()
         if self.config.skills and self.needs_workspace_fs and not mounted:
             self.skill_roots = (*self.skill_roots, dest)
         for skill in self.config.skills:
-            root = PurePosixPath(skill_destination(skill, dest))
             # A relative discovery directory on the shared mount needs only
             # one copy. Never copy a workspace skill over its own source.
             targets = [] if mounted else [env.harness]
             if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
                 targets.append(env.workspace)
-            files = await _skill_files(env.workspace, skill, dest)
-            writes, scripts = [], []
-            for name, (data, executable) in files.items():
-                path = str(root / name)
-                writes.extend(runtime.write(path, data) for runtime in targets)
-                if executable:
-                    scripts.append(path)
-            await asyncio.gather(*writes)
+            uploads, scripts = await _skill_files(env.workspace, skill, dest)
+            # Bound writes across both sandboxes (one process per file on Docker).
+            # Finish this source before the next one overwrites matching files.
+            failure = None
+            while targets and uploads:
+                count = min(len(uploads), _UPLOAD_BATCH // len(targets))
+                batch = (uploads.popleft() for _ in range(count))
+                results = await asyncio.gather(
+                    *(
+                        runtime.write(path, data)
+                        for path, data in batch
+                        for runtime in targets
+                    ),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if failure is None and isinstance(result, BaseException):
+                        failure = result
+            if failure is not None:
+                raise failure
             if scripts:
                 for runtime in targets:
                     result = await runtime.run(["chmod", "+x", "--", *scripts], {})
@@ -386,14 +419,18 @@ class Harness(ABC, Generic[ConfigT]):
         """Relaunch a stateless harness with the conversation so far."""
         if not self.SUPPORTS_RESUME:
             raise HarnessError(f"harness {self.config.id!r} cannot resume an exchange")
-        # resolve_prompt re-emits the system prompt, if present. Otherwise
-        # preserve explicit system messages from a Messages prompt.
-        conversation = [
-            m
-            for m in env.trace.messages
-            if m.role != "system" or env.data.system_prompt is None
-        ]
-        data = env.data.model_copy(update={"prompt": [*conversation, *messages]})
+        branch = env.trace.messages
+        # Launch regenerates just this leading message. Later system messages,
+        # including intentional duplicates, are part of the conversation.
+        prefix = self._launch_system_prompt(env.data.system_prompt)
+        if (
+            prefix
+            and branch
+            and branch[0].role == "system"
+            and branch[0].content == prefix
+        ):
+            branch = branch[1:]
+        data = env.data.model_copy(update={"prompt": [*branch, *messages]})
         return await self.launch(replace(env, data=data))
 
     @abstractmethod
