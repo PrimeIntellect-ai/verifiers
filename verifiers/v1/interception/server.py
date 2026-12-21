@@ -1250,6 +1250,7 @@ class InterceptionServer(Interception):
                     response_rewrites = []
                     stopped = None
                     if session.response_interceptors or session.response_stops:
+                        sampled = call_response
                         (
                             call_response,
                             response_rewrites,
@@ -1266,6 +1267,14 @@ class InterceptionServer(Interception):
                                 dialect.validate_response(raw_response)
                             )
                             call_response.raw = raw_response
+                            # Re-parsing the wire reply loses training streams. A
+                            # finish-only edit still delivers the sampled message.
+                            # Never attach the old tokens to replacement text.
+                            if (
+                                sampled.tokens is not None
+                                and call_response.message == sampled.message
+                            ):
+                                call_response.tokens = sampled.tokens
                     if session.stopped:
                         return _error_response(
                             dialect,
