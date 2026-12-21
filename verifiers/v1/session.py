@@ -92,11 +92,6 @@ def hook_boundary(handler: Callable, *, allow_trace: bool) -> type:
     raise TypeError(f"{_hook_name(handler)} must have exactly one {expected} parameter")
 
 
-async def call_hook(handler: Callable, available: dict[type, object]) -> object:
-    result = invoke(handler, available)
-    return await result if inspect.isawaitable(result) else result
-
-
 def unpack_hook(result: object, expected: type[HookT]) -> tuple[HookT, dict[str, Any]]:
     """Unpack `value` or `(value, metadata)` returned by an `@intercept` or `@stop` hook."""
     match result:
@@ -339,6 +334,7 @@ class RolloutSession:
     response_interceptors: list[Callable] = field(default_factory=list)
     request_stops: list[Callable] = field(default_factory=list)
     response_stops: list[Callable] = field(default_factory=list)
+    hook_state: Callable[[], contextlib.AbstractAsyncContextManager] | None = None
     on_turn_input: Callable[[], None] | None = None
     """One-shot acknowledgement when a resumed harness reaches model inference."""
     log_scope: LogScope = field(default_factory=current_scope)
@@ -459,6 +455,20 @@ class RolloutSession:
         self.tool_gate_can_deny = harness.can_gate_tool
         self.check_tool_call = harness.check_tool_call
         return skip_scoring
+
+    async def _call_hook(
+        self, handler: Callable, available: dict[str | type, Any]
+    ) -> object:
+        context = contextlib.nullcontext()
+        if self.hook_state and any(
+            (get_origin(t) or t) is Trace
+            for name, t in get_type_hints(handler).items()
+            if name != "return"
+        ):
+            context = self.hook_state()
+        async with context:
+            result = invoke(handler, available)
+            return await result if inspect.isawaitable(result) else result
 
     @contextlib.contextmanager
     def committing(self) -> Iterator[None]:
@@ -802,7 +812,7 @@ class RolloutSession:
         }
         records: list[PendingRewrite] = []
         for handler in self.request_interceptors:
-            raw = await call_hook(
+            raw = await self._call_hook(
                 handler, {Request: current.model_copy(deep=True), Trace: self.trace}
             )
             if raw is None:
@@ -829,7 +839,7 @@ class RolloutSession:
                 if isinstance(current, Response)
                 else current.model_copy(deep=True)
             )
-            raw = await call_hook(stop, {boundary: candidate, Trace: self.trace})
+            raw = await self._call_hook(stop, {boundary: candidate, Trace: self.trace})
             triggered, info = unpack_hook(raw, bool)
             if triggered:
                 return _hook_name(stop), info
@@ -1075,7 +1085,9 @@ class RolloutSession:
         try:
             for handler in self.response_interceptors:
                 candidate = _hook_copy(response)
-                raw = await call_hook(handler, {Response: candidate, Trace: self.trace})
+                raw = await self._call_hook(
+                    handler, {Response: candidate, Trace: self.trace}
+                )
                 if raw is None:
                     continue
                 result, info = unpack_hook(raw, Response)
@@ -1454,7 +1466,7 @@ class RolloutSession:
         for stop in self.trace_stops:
             try:
                 triggered, info = unpack_hook(
-                    await call_hook(stop, {Trace: self.trace}), bool
+                    await self._call_hook(stop, {Trace: self.trace}), bool
                 )
             except RolloutError:
                 raise

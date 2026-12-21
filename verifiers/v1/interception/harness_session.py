@@ -24,7 +24,7 @@ from pydantic_core import from_json
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import Dialect
-from verifiers.v1.errors import RolloutError, SandboxError
+from verifiers.v1.errors import RolloutError, SandboxError, TaskError
 from verifiers.v1.interception import server as proxy
 from verifiers.v1.interception.launcher import SESSION_PORT
 from verifiers.v1.interception.server import MAX_REQUEST_BODY, _error, _http_client
@@ -268,9 +268,13 @@ class HarnessSessionServer:
     def __post_init__(self) -> None:
         self._stack = contextlib.AsyncExitStack()
         self._stack.push_async_callback(self.gateway.close)
-        self._pending_outcomes: list[dict[str, Any]] = []
-        self._sent_rewrites = 0
-        self._initial_state_json = self.session.state_adapter.dump_python(
+        self._pending_outcomes: dict[str, dict[str, Any]] = {}
+        self._queued_metrics: dict[str, float] = {}
+        self._queued_rewrites: set[int] = set()
+        self._host_nodes: dict[int, int] = {}
+        self._state_lock = asyncio.Lock()
+        self.session.hook_state = self._hook_state
+        self._synced_state = self.session.state_adapter.dump_python(
             self.session.trace.state, mode="json"
         )
         self._shutdown_event = asyncio.Event()
@@ -354,25 +358,41 @@ class HarnessSessionServer:
             )
             if isinstance(turn, web.StreamResponse):
                 return turn
+            if turn.exchange.streaming:
+                return await proxy._buffered_stream(
+                    request, dialect, self._model_turn(turn)
+                )
             return await self._model_turn(turn)
         except RolloutError as error:
             session.abort(error)
             await self._report_stop(error=str(error))
             return _error(error, dialect=dialect)
 
+    async def _post_outcomes(
+        self, path: str, payload: dict[str, Any], *, idempotency_key: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        # Send a prefix in commit order. A concurrent request or checkpoint may
+        # deliver it too, but only a successful reply acknowledges these IDs.
+        pending = list(self._pending_outcomes.values())
+        status, body = await self.gateway.post_json(
+            path, {**payload, "prev_outcomes": pending}, idempotency_key=idempotency_key
+        )
+        if status < 400:
+            for prev in pending:
+                self._pending_outcomes.pop(prev["outcome_id"], None)
+        return status, body
+
     async def _model_turn(self, prepared: proxy._PreparedTurn) -> web.Response:
         exchange = prepared.exchange
         session, dialect = exchange.attempt.session, exchange.dialect
 
         # Piggyback prior outcomes on the next turn to save a gateway round trip.
-        prev_outcomes, self._pending_outcomes = self._pending_outcomes, []
         gw_payload: dict[str, Any] = {
             "dialect": dialect.name,
             "streaming": exchange.streaming,
             "body": prepared.body,
             "policy_paths": prepared.policy_paths,
             "upstream_headers": exchange.headers,
-            "prev_outcomes": prev_outcomes,
             "needs_raw": bool(session.response_interceptors or session.response_stops),
         }
         if exchange.acp is not None:
@@ -380,16 +400,14 @@ class HarnessSessionServer:
 
         status = 502
         try:
-            status, gw_resp = await self.gateway.post_json(
+            status, gw_resp = await self._post_outcomes(
                 "/gateway/turn", gw_payload, idempotency_key=uuid.uuid4().hex
             )
         except Exception as error:  # noqa: BLE001
             gw_resp = {"error": str(error)}
         finally:
             if status >= 400:
-                # An interrupted request must not lose earlier committed hook results.
                 prepared.turn.abandon()
-                self._pending_outcomes[:0] = prev_outcomes
         if status >= 400:
             return _error(
                 gw_resp.get("error") or f"gateway HTTP {status}", status, dialect
@@ -401,57 +419,83 @@ class HarnessSessionServer:
         call_response = Response.model_validate(gw_resp["response"])
         encoded = gw_resp.get("events")
         events = base64.b64decode(encoded) if encoded is not None else None
-        metrics_before = dict(session.trace.metrics)
         outcome: dict[str, Any] = {}
 
         def record(response, response_rewrites, stopped):
-            new_metrics = {
-                k: v
-                for k, v in session.trace.metrics.items()
-                if v is not None and metrics_before.get(k) != v
-            }
+            assert call.node is not None
+            self._host_nodes[call.node] = host_node
             if response_rewrites:
                 outcome["response_rewrites"] = [
                     r.model_dump(mode="json") for r in response_rewrites
                 ]
                 outcome["rewritten_message"] = response.message.model_dump(mode="json")
-            if rewrites := self._take_request_rewrites():
-                assert call.node is not None
-                outcome["request_rewrites"] = rewrites
-                outcome["path"] = graph.path_node_ids(session.trace, call.node)
-            if new_metrics:
-                outcome["metrics"] = new_metrics
+            if len(session.trace.request_rewrites) > len(self._queued_rewrites):
+                path = graph.path_node_ids(session.trace, call.node)
+                if rewrites := self._take_request_rewrites(path):
+                    outcome.update(request_rewrites=rewrites, path=path)
             if stopped is not None:
                 outcome["stop"] = {"condition": stopped[0], "info": stopped[1]}
-            if outcome:
-                outcome.update(node=host_node, outcome_id=uuid.uuid4().hex)
-                self._pending_outcomes.append(outcome)
+            self._queue_outcome(outcome, node=host_node)
 
-        reply = await prepared.commit(
-            call_response, events, call=call, on_commit=record
-        )
+        try:
+            reply = await prepared.commit(
+                call_response, events, call=call, on_commit=record
+            )
+        except RolloutError as error:
+            session.abort(error)
+            await self._report_stop(error=str(error))
+            return _error(error, dialect=dialect)
         # The checkpoint can collect this outcome while its gateway POST is pending.
         if "stop" in outcome:
-            status, _ = await self.gateway.post_json(
-                f"/gateway/turn/{host_node}/outcome", outcome
-            )
-            if status < 400 and outcome in self._pending_outcomes:
-                self._pending_outcomes.remove(outcome)
+            await self._post_outcomes("/gateway/stop", {})
         return await exchange.attempt.deliver(reply)
 
-    def _take_request_rewrites(self) -> list[dict]:
-        # Prepared users, tool gates and model hooks commit at different times.
-        # Only the committed records carry the corresponding trace node.
-        records = self.session.trace.request_rewrites
-        start, self._sent_rewrites = self._sent_rewrites, len(records)
-        return [record.model_dump(mode="json") for record in records[start:]]
+    def _take_request_rewrites(self, path: list[int] | None = None) -> list[dict]:
+        # A sibling branch can commit while this branch awaits its tool gate.
+        nodes = set(path) if path is not None else None
+        records = []
+        for i, record in enumerate(self.session.trace.request_rewrites):
+            if i in self._queued_rewrites:
+                continue
+            if (
+                nodes is not None
+                and record.node is not None
+                and record.node not in nodes
+            ):
+                continue
+            data = record.model_dump(mode="json")
+            if nodes is None and record.node is not None:
+                # Native tools can report a rewrite between turns, against their issuer.
+                data["node"] = self._host_nodes.get(record.node)
+            records.append(data)
+            self._queued_rewrites.add(i)
+        return records
+
+    def _queue_outcome(
+        self, outcome: dict[str, Any], *, node: int | None = None
+    ) -> None:
+        metrics = {
+            k: v
+            for k, v in self.session.trace.metrics.items()
+            if v is not None and self._queued_metrics.get(k) != v
+        }
+        if metrics:
+            outcome["metrics"] = metrics
+            self._queued_metrics.update(metrics)
+        if outcome:
+            key = uuid.uuid4().hex
+            outcome.update(node=node, outcome_id=key)
+            self._pending_outcomes[key] = outcome
 
     async def _report_stop(self, **payload: Any) -> None:
-        with contextlib.suppress(Exception):
-            await self.gateway.post_json(
-                "/gateway/stop",
-                {**payload, "request_rewrites": self._take_request_rewrites()},
+        outcome = payload if "error" in payload else {"stop": payload}
+        if (path := payload.pop("path", None)) is not None:
+            outcome.update(
+                path=path, request_rewrites=self._take_request_rewrites(path)
             )
+        self._queue_outcome(outcome)
+        with contextlib.suppress(Exception):
+            await self._post_outcomes("/gateway/stop", {})
 
     async def handle_tool_vm(self, request: web.Request) -> web.StreamResponse:
         """Proxy MCP traffic to a tool server VM on the private LAN, holding new
@@ -527,18 +571,41 @@ class HarnessSessionServer:
             }
         )
 
-    def _snapshot_state(self) -> dict[str, Any]:
-        state_json = self.session.state_adapter.dump_python(
+    def _state_updates(self) -> dict[str, Any]:
+        current = self.session.state_adapter.dump_python(
             self.session.trace.state, mode="json"
         )
-        outcomes, self._pending_outcomes = self._pending_outcomes, []
-        summary: dict[str, Any] = {
-            "pending_outcomes": outcomes,
-            "request_rewrites": self._take_request_rewrites(),
-        }
-        if state_json != self._initial_state_json:
-            summary["state"] = self._initial_state_json = state_json
-        return summary
+        updates = {k: v for k, v in current.items() if self._synced_state.get(k) != v}
+        self._synced_state = current
+        return updates
+
+    @contextlib.asynccontextmanager
+    async def _hook_state(self):
+        session = self.session
+        async with self._state_lock:
+            with session.committing():
+                status, state = await self._post_outcomes("/gateway/state", {})
+                if status >= 400:
+                    raise TaskError(f"failed to load hook state (HTTP {status})")
+                session.trace.state = session.state_adapter.validate_python(state)
+                self._synced_state = state
+                yield
+                if updates := self._state_updates():
+                    self._queue_outcome({"state_updates": updates})
+                    status, _ = await self._post_outcomes("/gateway/state", {})
+                    if status >= 400:
+                        raise TaskError(f"failed to save hook state (HTTP {status})")
+
+    def _snapshot_state(self) -> dict[str, Any]:
+        # A lost control reply is not an acknowledgement. The next turn can
+        # resend these same IDs; the evaluator checkpoints its deduplication set.
+        outcome = {}
+        if updates := self._state_updates():
+            outcome["state_updates"] = updates
+        if rewrites := self._take_request_rewrites():
+            outcome["request_rewrites"] = rewrites
+        self._queue_outcome(outcome)
+        return {"pending_outcomes": list(self._pending_outcomes.values())}
 
     async def control_quiesce(self, request: web.Request) -> web.Response:
         del request

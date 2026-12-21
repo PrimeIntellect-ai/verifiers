@@ -465,12 +465,14 @@ async def _prepare_request(
     turn = graph.prepare_turn(
         session.trace, request.messages, request.tools, dialect.name
     )
-    session.commit_rewrites(turn, turn.commit_prompt(), replay_key=replay_key)
+    node = turn.commit_prompt()
+    session.commit_rewrites(turn, node, replay_key=replay_key)
     session.trace.stop(condition, info=info)
     if report_stop:
         await report_stop(
             condition=condition,
             info=info,
+            path=graph.path_node_ids(session.trace, node) if node is not None else [],
             prompt=[m.model_dump(mode="json") for m in request.messages],
             tools=[t.model_dump(mode="json") for t in request.tools or ()],
             dialect=dialect.name,

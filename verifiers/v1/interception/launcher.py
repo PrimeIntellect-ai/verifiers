@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 # Each Prime harness owns its VM, including this loopback listener.
 SESSION_PORT = 17321
 
+# The daemon owns __main__. Import the rollout script without running its main guard.
+_SESSION_MAIN = "_vf_session_main"
+
 
 @lru_cache(maxsize=8)
 def _session_sources(modules: tuple[str, ...]) -> bytes:
@@ -36,7 +39,11 @@ def _session_sources(modules: tuple[str, ...]) -> bytes:
     files: dict[str, Path] = {}
     for name in modules:
         root = getattr(sys.modules.get(name.partition(".")[0]), "__file__", None)
-        if root and Path(root).name == "__init__.py":
+        if name == "__main__":
+            if not root or not Path(root).is_file():
+                raise RelayError("a harness session needs a source file for __main__")
+            files[f"{_SESSION_MAIN}.py"] = Path(root)
+        elif root and Path(root).name == "__init__.py":
             package = Path(root).resolve().parent
             for path in package.rglob("*" if name == "verifiers" else "*.py"):
                 if (
@@ -120,6 +127,14 @@ def _symbol_ref(obj: object) -> str:
     return f"{cls.__module__}:{cls.__qualname__}"
 
 
+def _session_ref(obj: object) -> str:
+    # Only the session daemon has the script overlay, not the MCP /task client.
+    cls = type(obj)
+    if cls.__module__ == "__main__":
+        return f"{_SESSION_MAIN}:{cls.__qualname__}"
+    return _symbol_ref(obj)
+
+
 class SessionRoutes(TypedDict):
     """Connections that change when a checkpoint moves to new VMs."""
 
@@ -187,8 +202,8 @@ class HarnessSessionHandle:
                 "direct_lan": getattr(self.runtime.backend, "lan", None) is not None,
             },
             "workers": bridge.commands,
-            "harness_cls": _symbol_ref(harness),
-            "harness_config_cls": _symbol_ref(harness.config),
+            "harness_cls": _session_ref(harness),
+            "harness_config_cls": _session_ref(harness.config),
             "harness_config": harness.config.model_dump(mode="json"),
             "model": session.ctx.model,
             "sampling": session.ctx.sampling.model_dump(exclude_none=True),
@@ -199,10 +214,10 @@ class HarnessSessionHandle:
         }
         if needs_task_pkg:
             boot.update(
-                task_cls=_symbol_ref(task),
-                task_data_cls=_symbol_ref(task.data),
+                task_cls=_session_ref(task),
+                task_data_cls=_session_ref(task.data),
                 task_data=task.data.model_dump(mode="json"),
-                task_config_cls=_symbol_ref(task.config),
+                task_config_cls=_session_ref(task.config),
                 task_config=task.config.model_dump(mode="json"),
                 state=session.state_adapter.dump_python(
                     session.trace.state, mode="json"
@@ -224,13 +239,27 @@ class HarnessSessionHandle:
         self._connected.set()
 
     async def _call(self, route: str, payload: dict[str, Any]) -> dict[str, Any]:
-        result = await post_control(self.runtime, self.control_socket, route, payload)
-        if result.exit_code != 0:
-            raise RelayError(
-                f"harness session control {route} failed: "
-                f"{clip((result.stdout or result.stderr).strip())}"
+        # Prime keeps only the last 10 MiB of stdout. Control calls can overlap.
+        reply = f"{self.dir}/{secrets.token_hex(16)}.reply"
+        try:
+            result = await post_control(
+                self.runtime, self.control_socket, route, payload, reply=reply
             )
-        return json.loads(result.stdout) if result.stdout.strip() else {}
+            if result.exit_code:
+                # curl writes HTTP error bodies to the file too, but a connection
+                # failure may not have created it.
+                detail = result.stdout or result.stderr
+                with contextlib.suppress(Exception):
+                    body = await self.runtime.read(reply)
+                    detail = body.decode(errors="replace").strip() or detail
+                raise RelayError(
+                    f"harness session control {route} failed: {clip(detail)}"
+                )
+            body = await self.runtime.read(reply)
+            return json.loads(body) if body.strip() else {}
+        finally:
+            with contextlib.suppress(Exception):
+                await run_control(self.runtime, ["rm", "-f", "--", reply])
 
     async def configure(
         self,

@@ -58,7 +58,6 @@ from verifiers.v1.trace import (
     WORKSPACE,
     AgentInfo,
     Checkpoint,
-    InterceptRecord,
     TimeSpan,
     Trace,
     TraceTask,
@@ -1576,16 +1575,7 @@ class Rollout:
         from verifiers.v1.interception.gateway import _apply_outcome_to_trace
 
         for outcome in summary.get("pending_outcomes", ()):
-            _apply_outcome_to_trace(self._session, int(outcome["node"]), outcome)
-        self.trace.request_rewrites.extend(
-            InterceptRecord.model_validate(record)
-            for record in summary.get("request_rewrites", ())
-        )
-        # Keep updates from host/tool-VM MCP servers if local hooks left state alone.
-        if "state" in summary:
-            self.trace.state = self._session.state_adapter.validate_python(
-                summary["state"]
-            )
+            _apply_outcome_to_trace(self._session, outcome)
 
     async def _finalize_remote_session(self) -> None:
         """Flush final semantic state/outcomes from the in-VM HarnessSessionServer."""

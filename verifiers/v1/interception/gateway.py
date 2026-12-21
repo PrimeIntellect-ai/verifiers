@@ -42,42 +42,52 @@ def _billable(handler) -> proxy.SessionHandler:
 def gateway_routes(server: proxy.InterceptionServer) -> dict[str, proxy.SessionHandler]:
     return {
         "/gateway/turn": _billable(partial(handle_gateway_turn, server)),
-        "/gateway/turn/{node}/outcome": handle_gateway_outcome,
-        "/gateway/stop": handle_gateway_stop,
+        "/gateway/stop": handle_gateway_sync,
+        "/gateway/state": partial(handle_gateway_sync, include_state=True),
         "/gateway/workspace-auth": handle_gateway_workspace_auth,
         "/gateway/judge": _billable(handle_gateway_judge),
     }
 
 
-def _apply_outcome_to_trace(
-    session: RolloutSession, node: int, payload: dict[str, Any]
-) -> None:
-    """Apply post-response hook rewrites, metrics, and stops to the host Trace."""
+def _apply_outcome_to_trace(session: RolloutSession, payload: dict[str, Any]) -> None:
+    """Apply a turn or a between-turn update once, even after restoring a checkpoint."""
     trace = session.trace
-    if not 0 <= node < len(trace.nodes):
+    node = payload.get("node")
+    if node is not None and not 0 <= node < len(trace.nodes):
         raise ValueError(f"unknown trace node {node}")
     outcome_id = payload.get("outcome_id")
     if isinstance(outcome_id, str) and outcome_id in session.applied_outcome_ids:
         return
-    # Validate all fields before mutating the trace. A retry may carry the same outcome.
     raw = payload.get("rewritten_message")
     msg = AssistantMessage.model_validate(raw) if raw else None
     responses = _rewrites(payload.get("response_rewrites") or [])
     requests = _rewrites(payload.get("request_rewrites") or [])
+    metrics = [(str(k), float(v)) for k, v in (payload.get("metrics") or {}).items()]
+    stop = payload.get("stop")
+    if stop and stop.get("prompt") is not None:
+        # A request stop has no sampled response. Commit its prompt only after
+        # the preceding outcomes have restored the rewritten conversation.
+        prompt = MESSAGES_ADAPTER.validate_python(stop["prompt"])
+        tools = _TOOLS_ADAPTER.validate_python(stop.get("tools") or [])
+        node = graph.prepare_turn(
+            trace, prompt, tools, stop.get("dialect")
+        ).commit_prompt()
     # Concurrent replies can commit in a different order on the two VMs.
     for rewrite in responses:
         rewrite.node = node
-    if requests:
+    if requests and node is not None:
         path = graph.path_node_ids(trace, node)
         nodes = dict(zip(payload["path"], path, strict=True))
         for rewrite in requests:
-            rewrite.node = nodes.get(rewrite.node, rewrite.node)
-    metrics = [(str(k), float(v)) for k, v in (payload.get("metrics") or {}).items()]
-    stop = payload.get("stop")
-    stop_tuple = (
-        (str(stop["condition"]), dict(stop.get("info") or {})) if stop else None
-    )
+            if rewrite.node is not None:
+                rewrite.node = nodes[rewrite.node]
+    if updates := payload.get("state_updates"):
+        adapter = session.state_adapter
+        current = adapter.dump_python(trace.state, mode="json")
+        trace.state = adapter.validate_python(current | updates)
     if msg is not None:
+        if node is None:
+            raise ValueError("missing response node")
         # Preserve the sampled node's training tokens and routed_experts intact.
         trace.nodes[node].message = msg
         # A replay of the rewritten prompt must resolve to this same sampled node.
@@ -86,8 +96,10 @@ def _apply_outcome_to_trace(
     trace.request_rewrites.extend(requests)
     for name, value in metrics:
         trace.record_metric(name, value)
-    if stop_tuple is not None:
-        trace.stop(stop_tuple[0], info=stop_tuple[1])
+    if stop:
+        trace.stop(stop["condition"], info=stop.get("info") or {})
+    if isinstance(error := payload.get("error"), str):
+        session.abort(TaskError(error))
     if isinstance(outcome_id, str) and outcome_id:
         session.applied_outcome_ids.add(outcome_id)
     trace.notify()
@@ -112,7 +124,7 @@ async def handle_gateway_turn(
     # Apply any piggybacked post-response outcomes from previous turns before sampling.
     for prev in payload.get("prev_outcomes") or ():
         try:
-            _apply_outcome_to_trace(session, int(prev["node"]), prev)
+            _apply_outcome_to_trace(session, prev)
         except (KeyError, TypeError, ValueError) as err:
             return _error(f"invalid prev_outcome: {err}")
     if session.stopped:
@@ -163,50 +175,25 @@ def gateway_reply(
     )
 
 
-async def handle_gateway_outcome(
-    request: web.Request, session: RolloutSession, body: dict
+async def handle_gateway_sync(
+    _request: web.Request,
+    session: RolloutSession,
+    body: dict,
+    *,
+    include_state: bool = False,
 ) -> web.Response:
-    """`POST /gateway/turn/{node}/outcome`: record post-response hook outcomes."""
-    try:
-        node = int(request.match_info["node"])
-    except ValueError:
-        return _error("invalid node")
+    """Flush outcomes immediately for a stop or a hook needing live MCP state."""
     await session.flowing.wait()
     try:
         with session.committing():
-            _apply_outcome_to_trace(session, node, body)
+            for prev in body["prev_outcomes"]:
+                _apply_outcome_to_trace(session, prev)
     except (KeyError, TypeError, ValueError) as err:
         return _error(err)
-    return web.json_response({"ok": True})
-
-
-async def handle_gateway_stop(
-    _request: web.Request, session: RolloutSession, body: dict
-) -> web.Response:
-    """`POST /gateway/stop`: record a limit, stop verdict or hook failure."""
-    if isinstance(error := body.get("error"), str):
-        # Hooks run inside the harness VM. Wake the host rollout with the
-        # original failure before the harness can retry or mask it.
-        session.abort(TaskError(error))
-        return web.json_response({"ok": True})
-    condition = body.get("condition")
-    if not isinstance(condition, str) or not condition:
-        return _error("condition is required")
-    await session.flowing.wait()
-    trace = session.trace
-    try:
-        with session.committing():
-            if body.get("prompt") is not None:
-                prompt = MESSAGES_ADAPTER.validate_python(body["prompt"])
-                tools = _TOOLS_ADAPTER.validate_python(body.get("tools") or [])
-                turn = graph.prepare_turn(trace, prompt, tools, body.get("dialect"))
-                turn.commit_prompt()
-            if records := body.get("request_rewrites"):
-                trace.request_rewrites.extend(_rewrites(records))
-            trace.stop(condition, info=dict(body.get("info") or {}))
-            trace.notify()
-    except ValueError as err:
-        return _error(err)
+    if include_state:
+        return web.json_response(
+            session.state_adapter.dump_python(session.trace.state, mode="json")
+        )
     return web.json_response({"ok": True})
 
 
