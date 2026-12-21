@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg::*, FdFlag, OFlag, fcntl};
-use nix::poll::{PollFd, PollFlags, poll};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::signal::{SigSet, Signal, killpg};
@@ -242,6 +242,18 @@ struct Input {
 
 impl Input {
     fn transfer(&mut self, requests: &mut StdinLock<'_>, pid: Pid) -> Result<bool> {
+        // Free space before reading: a control frame already buffered by
+        // StdinLock won't wake poll when we drop below the input limit.
+        if let Some(fd) = &self.writer {
+            match send(fd, &mut self.pending) {
+                Ok(()) => (),
+                Err(Errno::EIO | Errno::EPIPE) => {
+                    self.pending.clear();
+                    self.writer = None;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         while self.pending.len() < LIMIT {
             // read_until preserves a partial line across WouldBlock, including
             // bytes read ahead while parsing the launch or a file snapshot.
@@ -277,16 +289,8 @@ impl Input {
                 }
             }
         }
-        if let Some(fd) = &self.writer {
-            match send(fd, &mut self.pending) {
-                Ok(()) if self.eof && !self.pty && self.pending.is_empty() => self.writer = None,
-                Ok(()) => (),
-                Err(Errno::EIO | Errno::EPIPE) => {
-                    self.pending.clear();
-                    self.writer = None;
-                }
-                Err(err) => return Err(err.into()),
-            }
+        if self.eof && !self.pty && self.pending.is_empty() {
+            self.writer = None;
         }
         Ok(true)
     }
@@ -328,6 +332,7 @@ fn relay(
     master: Option<OwnedFd>,
     requests: &mut StdinLock<'_>,
     stop: &SignalFd,
+    child_events: &SignalFd,
 ) -> Result<Option<i32>> {
     let pty = master.is_some();
     let mut input = Input {
@@ -399,6 +404,7 @@ fn relay(
             PollFd::new(stop.as_fd(), PollFlags::POLLIN),
             PollFd::new(requests.as_fd(), receive),
             PollFd::new(transport.as_fd(), transmit),
+            PollFd::new(child_events.as_fd(), PollFlags::POLLIN),
         ];
         if events.is_empty() {
             for fd in streams.iter().filter_map(|(_, fd)| fd.as_ref()) {
@@ -410,7 +416,7 @@ fn relay(
         {
             watch.push(PollFd::new(fd.as_fd(), PollFlags::POLLOUT));
         }
-        poll(&mut watch, 50u16)?;
+        poll(&mut watch, PollTimeout::NONE)?;
         let disconnected = PollFlags::POLLERR | PollFlags::POLLHUP;
         if watch[0].any() == Some(true)
             || watch[1..3]
@@ -418,6 +424,9 @@ fn relay(
                 .any(|fd| fd.revents().unwrap().intersects(disconnected))
         {
             return Ok(None);
+        }
+        if watch[3].any() == Some(true) {
+            child_events.read_signal()?;
         }
     }
 }
@@ -469,9 +478,15 @@ fn execute(
                 .open(path)
         })
         .transpose()?;
-    let stop = SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC)?;
+    // A child can exit without waking either pipe. Consume only SIGCHLD,
+    // leaving cancellation pending until the command group is cleaned up.
+    let mut cancel = signals;
+    cancel.remove(Signal::SIGCHLD);
+    let flags = SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK;
+    let stop = SignalFd::with_flags(&cancel, flags)?;
+    let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
     let (mut child, master) = spawn(launch, files, signals)?;
-    let result = relay(&mut child, master, requests, &stop);
+    let result = relay(&mut child, master, requests, &stop, &child_events);
     if child.try_wait()?.is_none() {
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
         child.wait()?;
@@ -494,11 +509,7 @@ pub fn run() -> Result<()> {
     }
     let launch: Launch = serde_json::from_str(&line)?;
     let files = inputs(&launch, &mut requests)?;
-    // Poll cancellation alongside the pipes. Leave the signal pending until
-    // we've killed the command group, reaped its leader and cleaned up.
-    let mut signals = SigSet::empty();
-    signals.add(Signal::SIGTERM);
-    signals.add(Signal::SIGHUP);
+    let signals = Signal::SIGTERM | Signal::SIGHUP | Signal::SIGCHLD;
     signals.thread_block()?;
     if let Some(path) = &launch.output_dir {
         fs::DirBuilder::new().mode(0o700).create(path)?;

@@ -172,6 +172,14 @@ assert sys.stdin.buffer.read() == b'y' * 1048576
     assert b"".join(base64.b64decode(e["stdout"]) for e in events) == b"x" * 1048576
 
 
+async def test_cancel_buffered_at_stdin_limit(worker, tmp_path):
+    await _send(worker, argv=["sleep", "15"], cwd=str(tmp_path))
+    # Put the end of a full input queue and the signal in the same read.
+    worker.stdin.write(b'{"stdin":"' + base64.b64encode(bytes(16 * 1024 * 1024)))
+    worker.stdin.write(b'"}\n{"signal":15}\n')
+    assert await _finish(worker, -signal.SIGTERM) == []
+
+
 async def test_controlling_pty_resize_and_eof(worker, tmp_path):
     await _launch(
         worker,
