@@ -295,6 +295,10 @@ copy_failed=$(
             else:
                 trace.record_metric(fn.__name__, result)
 
+    def _launch_system_prompt(self, system: str | None) -> str | None:
+        """The separate system message this harness prepends at launch, if any."""
+        return system if self.APPENDS_SYSTEM_PROMPT else None
+
     async def resume(
         self,
         ctx: ModelContext,
@@ -321,17 +325,18 @@ copy_failed=$(
                 "overrides resume() nor supports a Messages prompt for the default "
                 "relaunch-on-the-conversation."
             )
-        # `resolve_prompt` re-emits `data.system_prompt`; only de-duplicate those
-        # system messages when it has something to re-emit. Explicit system
-        # messages in a Messages prompt must survive a resumed segment.
-        conversation = [
-            *(
-                m
-                for m in trace.messages
-                if m.role != "system" or data.system_prompt is None
-            ),
-            *messages,
-        ]
+        branch = trace.messages
+        # Launch regenerates just this leading message. Later system messages,
+        # including intentional duplicates, are part of the conversation.
+        prefix = self._launch_system_prompt(data.system_prompt)
+        if (
+            prefix
+            and branch
+            and branch[0].role == "system"
+            and branch[0].content == prefix
+        ):
+            branch = branch[1:]
+        conversation = [*branch, *messages]
         kwargs = (
             {"tool_interception_url": tool_interception_url}
             if self.SUPPORTS_TOOL_INTERCEPTION
