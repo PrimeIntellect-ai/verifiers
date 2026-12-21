@@ -128,6 +128,23 @@ def test_apply_overrides_keeps_other_reasoning_fields():
 
 
 @pytest.mark.parametrize(
+    ("body", "limit"),
+    [
+        ({"max_completion_tokens": 16384}, {"max_completion_tokens": 8192}),
+        ({"max_tokens": 16384}, {"max_tokens": 8192}),
+        ({"max_tokens": 16384, "max_completion_tokens": 16384}, {"max_tokens": 8192}),
+        ({}, {"max_tokens": 8192}),
+    ],
+    ids=["max_completion_tokens", "max_tokens", "both", "neither"],
+)
+def test_chat_apply_overrides_keeps_the_harness_max_tokens_field(body, limit):
+    sent = ChatDialect().apply_overrides(body, "m", SamplingConfig(max_tokens=8192))
+    keys = ("max_tokens", "max_completion_tokens")
+    assert {key: sent[key] for key in keys if key in sent} == limit
+    assert ChatDialect().parse_sampling(sent).max_tokens == 8192
+
+
+@pytest.mark.parametrize(
     ("model", "expects_reasoning"),
     [
         ("gpt-6-luna", True),

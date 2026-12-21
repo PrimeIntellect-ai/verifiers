@@ -14,7 +14,18 @@ download_release() {
     trap 'rm -rf "$download_dir"' EXIT
     download="$download_dir/$2"
     shift 2
-    curl -fsSL --retry 5 -o "$download" "$@"
+    if [ "$1" != --retry-all-errors ]; then
+        curl -fsSL --retry 5 -o "$download" "$@"
+        return
+    fi
+    # Task images may have curl older than 7.71. Retry all errors in the shell.
+    shift
+    for attempt in 1 2 3 4 5 6; do
+        curl -fsSL "$@" -o "$download" && return 0
+        [ "$attempt" -lt 6 ] || return 1
+        echo "Retrying ${download##*/} download in ${attempt}s (attempt $((attempt + 1))/6)" >&2
+        sleep "$attempt"
+    done
 }
 """
 

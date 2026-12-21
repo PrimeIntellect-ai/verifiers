@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any
-from urllib.parse import urlsplit
 
 from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion import Choice
@@ -92,15 +91,7 @@ class ChatRequestFilter(RequestFilter):
             if file.get("file_id"):
                 return f"{path}.file.file_id"
             data = file.get("file_data")
-            if data is None:
-                return None
-            if not isinstance(data, str):
-                return f"{path}.file.file_data"
-            try:
-                parsed = urlsplit(data)
-            except ValueError:
-                return f"{path}.file.file_data"
-            if (parsed.scheme or parsed.netloc) and self.blocked_url(data):
+            if data is not None and self.blocked_file_data(data):
                 return f"{path}.file.file_data"
         return None
 
@@ -618,4 +609,12 @@ class ChatDialect(Dialect[ChatCompletion]):
             for k, v in body.items()
             if not max_tokens_overridden or k not in max_token_keys
         }
+        # The eval owns the limit, the program owns the field: OpenAI reasoning models reject
+        # `max_tokens`, and some other providers accept only `max_tokens`.
+        if (
+            "max_tokens" in overrides
+            and "max_completion_tokens" in body
+            and "max_tokens" not in body
+        ):
+            overrides["max_completion_tokens"] = overrides.pop("max_tokens")
         return {**steered, **overrides, "model": model}

@@ -18,6 +18,8 @@ conversational happens here. Tools are handled out-of-band (run by the harness).
 import asyncio
 import contextlib
 import hashlib
+import io
+import itertools
 import json
 import secrets
 import time
@@ -34,7 +36,7 @@ from pydantic_core import PydanticSerializationError, from_json, to_json
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, resolve_client
-from verifiers.v1.clients.base import join_url
+from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
 from verifiers.v1.configs.client import (
     BaseClientConfig,
@@ -46,6 +48,7 @@ from verifiers.v1.configs.interception import InterceptionServerConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.dialects.base import (
     PROVIDER_CAPABILITY_POLICY_CODE,
+    has_sse_data,
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
@@ -112,6 +115,22 @@ class _MCPRoute:
     url: str
     client: httpx.AsyncClient
     handlers: set[asyncio.Task] = field(default_factory=set)
+
+
+def _codex_request_kind(headers: Mapping[str, str], body: dict) -> str | None:
+    """Codex sends the same JSON turn metadata in a header and client_metadata."""
+    key = "x-codex-turn-metadata"
+    raw = headers.get(key)
+    client_metadata = body.get("client_metadata")
+    if raw is None and isinstance(client_metadata, dict):
+        raw = client_metadata.get(key)
+    if not isinstance(raw, str):
+        return None
+    try:
+        metadata = from_json(raw)
+    except ValueError:
+        return None
+    return metadata.get("request_kind") if isinstance(metadata, dict) else None
 
 
 def is_retried_request(headers: Mapping[str, str]) -> bool:
@@ -226,7 +245,14 @@ def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
     ):
         return
     nodes = session.trace.nodes
-    parents = {node.parent for node in nodes}
+    # A committed reply can only have children appended after it. Restrict
+    # the walk to the suffix following the oldest cached reply.
+    oldest = min(
+        (r.node for r in requests.values() if r.node is not None),
+        default=len(nodes),
+    )
+    recent = itertools.islice(reversed(nodes), max(0, len(nodes) - oldest - 1))
+    parents = {node.parent for node in recent}
     expired = []
     completed = []
     for key, request in requests.items():
@@ -258,21 +284,21 @@ async def _collect_stream(
     """Read a relayed provider stream whole: the assembled response and the events to serve
     for it. Comment-only events (the provider's own keepalives) are dropped; the served
     stream sends its own."""
-    events = bytearray()
+    events = io.BytesIO()
     parser = dialect.stream_parser()
     saw_terminal = False
     try:
         async for chunk in reply.chunks:
-            if not any(line.startswith(b"data:") for line in chunk.splitlines()):
+            if not has_sse_data(chunk):
                 continue
-            events += chunk
+            events.write(chunk)
             saw_terminal |= dialect.is_terminal_event(chunk)
             if parser.on_done is not None and is_sse_done_event(chunk):
                 parser.on_done()
             parser.feed(chunk)
         if not saw_terminal:
             raise ProviderError("upstream stream ended before its terminal event")
-        return parser.finish(), bytes(events)
+        return parser.finish(), events.getvalue()
     except RolloutError:
         raise
     except Exception as e:  # a malformed provider stream
@@ -376,6 +402,8 @@ class InterceptionServer(Interception):
         super().__init__(requires_tunnel=requires_tunnel)
         self.sessions: dict[str, RolloutSession] = {}
         self.clients: dict[str, Client] = {}
+        self._client_stack = contextlib.AsyncExitStack()
+        self._models: httpx.AsyncClient | None = None
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
         self.mcp_routes: dict[str, _MCPRoute] = {}
@@ -477,7 +505,14 @@ class InterceptionServer(Interception):
             self._replacing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._replacing
-        await super().stop()
+        # Lazy clients can be created after the listener starts. Stop accepting
+        # requests and drain the handlers before closing their upstream pools.
+        try:
+            async with self._client_stack:
+                await super().stop()
+        finally:
+            self.clients.clear()
+            self._models = None
 
     def _client(self, config: BaseClientConfig) -> Client:
         """The server-owned client for `config` — one per distinct endpoint config, shared
@@ -488,7 +523,7 @@ class InterceptionServer(Interception):
         client = self.clients.get(key)
         if client is None:
             client = self.clients[key] = resolve_client(config)
-            self.stack.push_async_callback(client.close)
+            self._client_stack.push_async_callback(client.close)
         return client
 
     def register(self, session: RolloutSession) -> tuple[str, str]:
@@ -885,6 +920,11 @@ class InterceptionServer(Interception):
             body = from_json(raw)
         except ValueError:
             body = json.loads(raw)
+        codex_request_kind = (
+            _codex_request_kind(request.headers, body)
+            if session.codex_version and dialect.name == "responses"
+            else None
+        )
         # One context for the whole request: a route updated while it is in flight applies
         # from the next request, never to half of this one.
         ctx = session.ctx
@@ -1251,6 +1291,7 @@ class InterceptionServer(Interception):
                                 node,
                                 dialect.name,
                                 harness_history,
+                                codex_request_kind=codex_request_kind,
                                 codex_thread_id=(
                                     request.headers.get("thread-id")
                                     or request.headers.get("thread_id")
@@ -1374,14 +1415,14 @@ class InterceptionServer(Interception):
         headers = httpx.Headers(resolve_headers(config))
         headers.update(dialect.auth_headers(resolve_api_key(config)))
         try:
-            # Finite read timeout: a hung provider must not stall threshold discovery
-            # for the rollout's whole outer timeout - the loop falls back to no compaction.
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0, connect=5.0)
-            ) as client:
-                upstream = await client.get(
-                    join_url(config.base_url, "/v1/models"), headers=headers
+            if self._models is None:
+                # Bound threshold discovery so a hung provider can't stall the rollout.
+                self._models = shared_httpx(
+                    self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
                 )
+            upstream = await self._models.get(
+                join_url(config.base_url, "/v1/models"), headers=headers
+            )
         except httpx.HTTPError as e:
             logger.warning(
                 "Models call failed - %s: %s", type(e).__name__, clip(str(e))

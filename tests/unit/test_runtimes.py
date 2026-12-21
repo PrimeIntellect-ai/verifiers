@@ -310,8 +310,6 @@ async def test_compose(runtime, tmp_path) -> None:
             _deployment_strategy(backend, ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
-    if not docker_available():
-        pytest.skip("Compose image preparation needs a reachable Docker daemon")
     (tmp_path / "docker-compose.yaml").write_text(
         "services:\n"
         "  main: {}\n"

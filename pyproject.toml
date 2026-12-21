@@ -44,7 +44,7 @@ dependencies = [
     "prime-pydantic-config[toml]>=0.4.3",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
-    "renderers[multimodal]>=0.3.0",
+    "renderers[multimodal]>=0.4.0",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",
 ]
@@ -93,7 +93,7 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
-constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0"]
+constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "transformers>=5.22.2"]
 # gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
 override-dependencies = ["pillow>=13.0.0"]
 preview = true
@@ -266,3 +266,4 @@ redundant-cast = "ignore"
 
 [tool.ty.src]
 exclude = ["environments", "verifiers/v1"]
+

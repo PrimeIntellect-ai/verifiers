@@ -198,7 +198,13 @@ class ResponsesRequestFilter(RequestFilter):
             if kind != "input_file" or url_field in value:
                 if self.blocked_url(value.get(url_field)):
                     return f"{path}.{url_field}"
-            elif not isinstance(value.get("file_data"), str):
+                if (
+                    kind == "input_file"
+                    and value.get("file_data") is not None
+                    and self.blocked_file_data(value["file_data"])
+                ):
+                    return f"{path}.file_data"
+            elif self.blocked_file_data(value.get("file_data")):
                 return f"{path}.file_data"
 
         if (

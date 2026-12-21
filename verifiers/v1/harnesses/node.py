@@ -1,3 +1,6 @@
+import json
+import shlex
+
 from verifiers.v1.harnesses.utils.install import ensure_installed
 from verifiers.v1.runtimes import Runtime
 
@@ -9,21 +12,40 @@ INSTALL = r"""
 set -e
 node=/var/tmp/vf-node
 # Node bundles Brotli; a newer major alone does not prove CVE-2026-111497 is fixed.
-node_ok() { "$1" -e 'const [a,b,c]=process.versions.node.split(".").map(Number); const f={24:[22,1],26:[12,1]}[a]; process.exit(f && (b>f[0] || b===f[0] && c>=f[1]) ? 0 : 1)'; }
+node_version() {
+    "$1" -e '
+        const version = process.versions.node;
+        const [major, minor, patch] = version.split(".").map(Number);
+        const min = {24: [22, 1], 26: [12, 1]}[major];
+        const patched = min && (minor > min[0] || minor === min[0] && patch >= min[1]);
+        if (!patched) process.exit(1);
+        console.log(version);
+    '
+}
+
+# A reused runtime may already have its network restricted. Check the pin and
+# patch level together before installing curl or contacting package indexes.
+if [ -x "$node/bin/node" ] && [ -x "$node/bin/npm" ] \
+    && installed=$(node_version "$node/bin/node" 2>/dev/null) \
+    && [ "$installed" = "$AGENT_NODE_VERSION" ]; then
+    exit 0
+fi
 
 install_node() {
-    if [ -x "$node/bin/node" ] && [ -x "$node/bin/npm" ] \
-        && [ "$("$node/bin/node" --version 2>/dev/null)" = "v$AGENT_NODE_VERSION" ]; then
-        return
-    fi
     # Finish downloading, extracting and validating before replacing the shared installation.
     download_dir=$(mktemp -d "$node.XXXXXX")
     trap 'rm -rf "$download_dir"' EXIT
-    curl -fsSL --retry 5 --retry-all-errors "https://nodejs.org/dist/v$AGENT_NODE_VERSION/node-v$AGENT_NODE_VERSION-$1.tar.gz" \
-        -o "$download_dir/node.tar.gz"
+    # Retry in the shell: task images may have curl older than 7.71.
+    for attempt in 1 2 3 4 5 6; do
+        curl -fsSL "https://nodejs.org/dist/v$AGENT_NODE_VERSION/node-v$AGENT_NODE_VERSION-$1.tar.gz" \
+            -o "$download_dir/node.tar.gz" && break
+        [ "$attempt" -lt 6 ] || exit 1
+        echo "Retrying Node.js download in ${attempt}s (attempt $((attempt + 1))/6)" >&2
+        sleep "$attempt"
+    done
     mkdir "$download_dir/node"
     tar -xzf "$download_dir/node.tar.gz" -C "$download_dir/node" --strip-components=1
-    node_ok "$download_dir/node/bin/node"
+    node_version "$download_dir/node/bin/node" >/dev/null
     rm -rf "$node"
     mv "$download_dir/node" "$node"
 }
@@ -91,7 +113,7 @@ else
     case "$(uname -m)" in aarch64|arm64) node_arch=arm64 ;; *) node_arch=x64 ;; esac
     install_node "$node_os-$node_arch"
 fi
-node_ok "$node/bin/node" || { echo "ACP adapters require patched Node.js (24.22.1 or 26.12.1 minimum)" >&2; exit 1; }
+node_version "$node/bin/node" >/dev/null || { echo "ACP adapters require patched Node.js (24.22.1 or 26.12.1 minimum)" >&2; exit 1; }
 """
 
 
@@ -106,3 +128,70 @@ async def ensure_node(runtime: Runtime) -> None:
         env={"AGENT_NODE_VERSION": NODE_VERSION},
         label="Node.js",
     )
+
+
+class NodePackages:
+    """An adapter's version-specific install directory, shared by setup and launch."""
+
+    def __init__(self, directory: str, subdir: str = "") -> None:
+        self.directory = directory
+        self.prefix = f"{directory}/{subdir}" if subdir else directory
+
+    def binary(self, name: str) -> str:
+        return f"{self.prefix}/node_modules/.bin/{name}"
+
+    def command(self, name: str, *args: str) -> list[str]:
+        return [f"{NODE_BIN_DIR}/node", self.binary(name), *args]
+
+    async def install(
+        self,
+        runtime: Runtime,
+        packages: dict[str, str],
+        *,
+        label: str,
+        env: dict[str, str] | None = None,
+        scripts: bool = False,
+        overrides: dict | None = None,
+    ) -> None:
+        """Install pinned npm specs, keyed by the executable each provides."""
+        await ensure_node(runtime)
+        ready = shlex.quote(f"{self.directory}/.ready")
+        binaries = " && ".join(
+            f"[ -f {path} ] && [ -x {path} ]"
+            for path in (shlex.quote(self.binary(name)) for name in packages)
+        )
+        command = ["npm", "install"]
+        setup = ""
+        if overrides:
+            spec = shlex.quote(json.dumps({"overrides": overrides}))
+            path = shlex.quote(self.prefix)
+            setup = f"mkdir -p {path}\ncd {path}\nprintf '%s\\n' {spec} > package.json"
+        else:
+            command.extend(["--prefix", self.prefix])
+        flags = ["--no-audit", "--no-fund", "--omit=dev"]
+        if not scripts:
+            flags.insert(0, "--ignore-scripts")
+        command.extend(flags)
+        command.extend(packages.values())
+        repair = shlex.join(["npm", "ci", "--prefix", self.prefix, *flags])
+        await ensure_installed(
+            runtime,
+            directory=self.directory,
+            ready=f"[ -f {ready} ] && {binaries}",
+            install=f"""
+set -e
+export PATH="{NODE_BIN_DIR}:$PATH"
+rm -f {ready}
+{setup}
+{shlex.join(command)} >/dev/null
+# npm install can skip damaged files inside a package it considers current.
+# Reinstall from the lockfile only if the expected programs are still missing.
+if ! ( {binaries} ); then
+    {repair} >/dev/null
+    {binaries} || {{ echo "missing npm executable after reinstall" >&2; exit 1; }}
+fi
+touch {ready}
+""",
+            env=env or {},
+            label=label,
+        )

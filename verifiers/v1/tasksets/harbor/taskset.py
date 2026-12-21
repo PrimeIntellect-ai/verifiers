@@ -93,12 +93,13 @@ class HarborConfig(TasksetConfig):
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
-    """Drop each task's declared agent and verifier timeouts so rollouts use only the
-    configured `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task
+    """Drop each task's declared agent timeout so rollouts use only the configured
+    `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task agent
     timeouts are authored against Harbor's runtime and confound model capability with inference
-    speed; set False to apply them anyway."""
+    speed; set False to apply them anyway. Verifier timeouts (`[verifier].timeout_sec`) are
+    always preserved unless overridden by `--env.<agent>.timeout.scoring`."""
     timeout_multiplier: float = Field(1.0, gt=0)
-    """Scale each task's agent and verifier timeouts. Only applies with
+    """Scale each task's declared verifier timeout, and its agent timeout when
     `ignore_timeouts=False`."""
     resource_multiplier: float = Field(1.0, gt=0)
     """Scale each task's CPU, memory, and disk requests. GPU requests are unchanged."""
@@ -780,9 +781,9 @@ def resolve_image(
         return image
     compose = task_dir / "environment" / "docker-compose.yaml"
     if not verifier and compose.is_file():
-        import yaml
+        from verifiers.v1.utils.compose import load_compose
 
-        main = yaml.safe_load(compose.read_text())["services"].get("main", {})
+        main = load_compose(compose.read_bytes())["services"].get("main", {})
         if (
             main.get("image")
             or "build" in main
@@ -868,19 +869,20 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         if task
         else []
     )
-    if harbor_config.ignore_timeouts:
-        agent_timeout = scoring_timeout = None
-    else:
-        agent_timeout = (
+    agent_timeout = (
+        None
+        if harbor_config.ignore_timeouts
+        else (
             parsed.agent.timeout_sec
             if "timeout_sec" in parsed.agent.model_fields_set
             else None
         )
-        scoring_timeout = (
-            parsed.verifier.timeout_sec
-            if "timeout_sec" in parsed.verifier.model_fields_set
-            else None
-        )
+    )
+    scoring_timeout = (
+        parsed.verifier.timeout_sec
+        if "timeout_sec" in parsed.verifier.model_fields_set
+        else None
+    )
     return HarborData(
         idx=idx,
         scoring=ScoringConfig(
@@ -973,9 +975,9 @@ def parse_verifier_extras(
         compose = task_dir / "environment" / "docker-compose.yaml"
         declared: set[str] = set()
         if compose.is_file():
-            import yaml
+            from verifiers.v1.utils.compose import load_compose
 
-            declared = set(yaml.safe_load(compose.read_text())["services"])
+            declared = set(load_compose(compose.read_bytes())["services"])
         if missing := services - declared:
             raise ValueError(
                 f"{task_dir.name}: artifacts or collect hooks target services "
