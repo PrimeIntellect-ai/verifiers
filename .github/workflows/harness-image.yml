@@ -68,21 +68,46 @@ jobs:
   publish-prime:
     needs: [targets, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      packages: read
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJson(needs.targets.outputs.matrix) }}
     steps:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-      - name: Publish VM images to Prime registry
+      - name: Publish VM image to Prime registry
         env:
-          MATRIX: ${{ needs.targets.outputs.matrix }}
+          SOURCE: ${{ matrix.image }}
+          IMAGE: ${{ matrix.prime_image }}
           PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
           PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
+          PRIME_REGISTRY_USERNAME: ${{ github.actor }}
+          PRIME_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -z "${PRIME_API_KEY:-}" ]; then
             echo "PRIME_API_KEY not set; skipping Prime image publish"
             exit 0
           fi
-          manifest="$(mktemp --suffix=.jsonl)"
-          jq -c '.include[] | {source: .image, image: .prime_image}' <<< "$MATRIX" > "$manifest"
-          uvx --from prime prime images push-bulk \
-            --manifest "$manifest" \
-            --public \
-            --plain
+          # push-bulk cannot authenticate to private GHCR packages. Keep the job
+          # alive until Prime finishes pulling: its GHCR token expires on exit.
+          uv run --no-project --with prime-sandboxes==0.5.25 python - <<'PY'
+          import os, time
+          from prime_sandboxes.images import ImageClient
+          from prime_sandboxes.models import ImageVisibility, RegistryAuth
+
+          name, tag = os.environ['IMAGE'].rsplit(':', 1)
+          client = ImageClient()
+          build = client.transfer_image(
+              os.environ['SOURCE'], image_name=name, image_tag=tag,
+              team_id=os.environ['PRIME_TEAM_ID'] or None, visibility=ImageVisibility.PUBLIC,
+              registry_auth=RegistryAuth(server='ghcr.io', username=os.environ['PRIME_REGISTRY_USERNAME'],
+                                         password=os.environ['PRIME_REGISTRY_PASSWORD']),
+          )
+          print(f'Building {build.full_image_path} ({build.build_id})', flush=True)
+          while (status := client.get_build_status(build.build_id)['status']) != 'COMPLETED':
+              if status in {'FAILED', 'CANCELLED'}:
+                  raise SystemExit(f'Prime image build {build.build_id}: {status}')
+              time.sleep(10)
+          PY
