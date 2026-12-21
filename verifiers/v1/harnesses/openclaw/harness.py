@@ -130,7 +130,9 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
         ]
         broker = f"{dist}/process/spawn-broker/worker.js"
         anchor = f"{dist}/process/supervisor/service-child-group-anchor.js"
+        limited_anchor = ["/usr/bin/prlimit", "--core=0:0", "--", node, anchor]
         state = f"{dist}/state/openclaw-state-ownership.worker.js"
+        schema = f"{dist}/state/openclaw-agent-schema-inspection.worker.js"
         database = f"{env.agent_dir}/state/openclaw.sqlite"
         readonly = f"{dist}/infra/sqlite-readonly-location.worker.js"
         probe = ["curl", "-fs", "--noproxy", "*", "--max-time", "2", ready]
@@ -141,11 +143,16 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             local_exec("acp", "bridge", node, *flags, cli, *acp),
             local_exec("gateway", "broker", node, broker),
             local_exec("broker", "anchor", node, anchor),
+            local_exec("gateway", "prlimit", *limited_anchor),
+            local_exec("prlimit", "anchor", node, anchor),
             local_exec("gateway", "state", node, state, database),
+            local_exec("gateway", "schema", node, schema),
+            local_exec("gateway", "schema", node, schema, "--preload-state-schema"),
         ]
-        for src in ("gateway", "broker"):
-            args = [readonly, "--openclaw-sqlite-readonly-child", "session"]
-            edges.append(local_exec(src, "readonly", node, *args))
+        reader = [readonly, "--openclaw-sqlite-readonly-child", "session"]
+        for src in ("gateway", "broker", "acp"):
+            for args in (reader, [*reader, "--openclaw-sqlite-readonly-ready"]):
+                edges.append(local_exec(src, "readonly", node, *args))
         for args in (["gateway", "run"], acp):
             role = args[0]
             edges += [

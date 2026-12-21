@@ -154,8 +154,22 @@ def intercept(pid, role, policy):
             and os.path.dirname(path) in os.get_exec_path()
         ):
             path = argv[0]
+        envp = regs.r10 if at else regs.rdx
+        # OpenClaw carries the approved script outside argv. Restore only the
+        # shell's -c argument; the workspace still supplies its own environment.
+        if role in ("anchor", "gateway") and argv[-2:] == [
+            "-c",
+            'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"',
+        ]:
+            key = b"OPENCLAW_EXEC_SCRIPT="
+            for ptr in argv_at(mem, envp):
+                if os.pread(mem, len(key), ptr) == key:
+                    pointers[-1] = ptr + len(key)
+                    break
+            else:
+                return reject(errno.EINVAL)
         try:
-            settings = terminal_settings(pid, mem, regs.r10 if at else regs.rdx)
+            settings = terminal_settings(pid, mem, envp)
         except ValueError:
             return reject(errno.E2BIG)
         metadata = json.dumps([policy["control"], settings])
