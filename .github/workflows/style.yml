@@ -60,5 +60,12 @@ jobs:
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       - name: Install dependencies
         run: uv sync
-      - name: Run ty
+      - name: Check the package root
         run: uv run ty check verifiers
+      - name: Check for new v1 type errors
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/ty-base" "$BASE_SHA"
+          uv run python scripts/check_v1_types.py "$RUNNER_TEMP/ty-base"
