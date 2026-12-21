@@ -8,7 +8,7 @@ use nix::sys::socket::{
 };
 use nix::sys::stat::{FileStat, Mode, UtimensatFlags, fstat, fstatat, mkdirat, umask, utimensat};
 use nix::sys::statvfs::fstatvfs;
-use nix::sys::time::{TimeSpec, TimeValLike};
+use nix::sys::time::TimeSpec;
 use nix::sys::uio::{pread, pwrite};
 use nix::unistd::{
     Gid, Uid, UnlinkatFlags, dup, fchownat, fdatasync, fsync, ftruncate, symlinkat, unlinkat,
@@ -44,7 +44,7 @@ struct Request {
     data: String,
     datasync: Value,
     token: String,
-    times_ns: Option<[i64; 2]>,
+    timespecs: Option<[(i64, i64); 2]>,
     expires: f64,
 }
 
@@ -58,16 +58,20 @@ struct Worker {
     limit: usize,
 }
 
-fn metadata(st: FileStat) -> [i64; 8] {
+// A Linux timespec has a wider range than a single i64 nanosecond count.
+fn metadata(st: FileStat) -> [i64; 11] {
     [
         st.st_mode.into(),
         st.st_size,
         st.st_nlink as i64,
         st.st_uid.into(),
         st.st_gid.into(),
-        TimeSpec::new(st.st_atime, st.st_atime_nsec).num_nanoseconds(),
-        TimeSpec::new(st.st_mtime, st.st_mtime_nsec).num_nanoseconds(),
-        TimeSpec::new(st.st_ctime, st.st_ctime_nsec).num_nanoseconds(),
+        st.st_atime,
+        st.st_atime_nsec,
+        st.st_mtime,
+        st.st_mtime_nsec,
+        st.st_ctime,
+        st.st_ctime_nsec,
     ]
 }
 
@@ -314,8 +318,8 @@ impl Worker {
             )?,
             "utimens" => {
                 let [a, m] = q
-                    .times_ns
-                    .map(|times| times.map(TimeSpec::nanoseconds))
+                    .timespecs
+                    .map(|times| times.map(|(s, ns)| TimeSpec::new(s, ns)))
                     .unwrap_or([TimeSpec::new(0, libc::UTIME_NOW); 2]);
                 utimensat(dir, base, &a, &m, UtimensatFlags::NoFollowSymlink)?;
             }

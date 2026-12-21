@@ -60,9 +60,8 @@ def _time_left(expires: float | None) -> float:
     return min(FUSE_OP_TIMEOUT, expires - time.time())
 
 
-def _to_fuse_stat(values: list[int], *, use_ns: bool = False) -> dict[str, int | float]:
-    # The worker always sends integer nanoseconds. fusepy defaults to seconds.
-    mode, size, nlink, uid, gid, atime_ns, mtime_ns, ctime_ns = values
+def _to_fuse_stat(values: list[int]) -> dict[str, int]:
+    mode, size, nlink, uid, gid, atime, ans, mtime, mns, ctime, cns = values
     # Linux opens a FIFO inside the harness without ever calling FUSE.open.
     # Keep the name visible but route opens through the workspace's regular-file
     # check, which rejects the pipe instead of waiting for a local writer.
@@ -75,9 +74,9 @@ def _to_fuse_stat(values: list[int], *, use_ns: bool = False) -> dict[str, int |
         "st_nlink": nlink,
         "st_uid": uid,
         "st_gid": gid,
-        "st_atime": atime_ns if use_ns else atime_ns / 1_000_000_000,
-        "st_mtime": mtime_ns if use_ns else mtime_ns / 1_000_000_000,
-        "st_ctime": ctime_ns if use_ns else ctime_ns / 1_000_000_000,
+        "st_atime": atime * 1_000_000_000 + ans,
+        "st_mtime": mtime * 1_000_000_000 + mns,
+        "st_ctime": ctime * 1_000_000_000 + cns,
     }
 
 
@@ -376,7 +375,7 @@ def _make_fuse_ops(
     mount_root = posixpath.normpath(mountpoint or "/workspace")
 
     class _WorkspaceFuseOps(Operations):
-        use_ns = False
+        use_ns = True  # fusepy uses integer nanoseconds for getattr and utimens.
 
         def __init__(self) -> None:
             self._seen_invalidate_ns = 0
@@ -497,12 +496,12 @@ def _make_fuse_ops(
                         self._peers = {parent: _CacheEntry(reply["peers"], now + 0.5)}
             return value
 
-        def getattr(self, path: str, fi: Any = None) -> dict[str, int | float]:
+        def getattr(self, path: str, fi: Any = None) -> dict[str, int]:
             if fi and fi.fh:
                 st = self._rpc("fstat", fh=fi.fh)["st"]
             else:
                 st = self._cached("stat", path)
-            return _to_fuse_stat(st, use_ns=self.use_ns)
+            return _to_fuse_stat(st)
 
         def access(self, path: str, amode: int) -> int:
             if path != "/":
@@ -596,9 +595,9 @@ def _make_fuse_ops(
             return self._update("symlink", target, target=source)
 
         def utimens(self, path: str, times: Any = None) -> int:
-            if times is not None and not self.use_ns:
-                times = [round(t * 1_000_000_000) for t in times]
-            return self._update("utimens", path, times_ns=times)
+            if times is not None:
+                times = [divmod(t, 1_000_000_000) for t in times]
+            return self._update("utimens", path, timespecs=times)
 
         def getxattr(self, path: str, name: str, position: int = 0) -> bytes:
             raise FuseOSError(errno.ENODATA)
@@ -802,8 +801,6 @@ def _main() -> None:
 
     with contextlib.closing(_FuseClient(path)) as client:
         ops = _make_fuse_ops(client, mountpoint=mountpoint, invalidate_file=path)
-        # Opt into fusepy's integer timespec API so even 1 ns edits survive.
-        ops.use_ns = True
         FUSE(
             ops,
             mountpoint,
