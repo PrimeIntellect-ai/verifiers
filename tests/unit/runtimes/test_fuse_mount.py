@@ -656,7 +656,7 @@ async def test_request_delayed_at_loopback_cannot_get_a_fresh_timeout(fs_worker)
 
 async def test_worker_start_failure_prevents_workspace_mutation(fs_worker):
     root, fs, _ = fs_worker
-    fs.python = "/bin/false"
+    fs.worker = "/bin/false"
     with pytest.raises(OSError, match="worker failed to start"):
         await _call(fs, "mkdir", "unexpected", mode=0o755)
     assert not (root / "unexpected").exists()

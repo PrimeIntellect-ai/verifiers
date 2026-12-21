@@ -171,14 +171,19 @@ git_describe_command = [
     "*dev*",
 ]
 
+[tool.hatch.build.hooks.custom]
+path = "native/vf-worker/hatch_build.py"
+
 [tool.hatch.build.targets.sdist]
 include = [
+    "/native/vf-worker",
     "/verifiers",
     "/tests",
     "/README.md",
     "/LICENSE",
 ]
 exclude = [
+    "/native/vf-worker/target",
     "/wandb",
     "/scratch",
     "/environments",

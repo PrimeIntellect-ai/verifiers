@@ -22,8 +22,29 @@ from pathlib import Path
 import httpx
 
 from verifiers.v1.harnesses.utils.execution_bridge import Bridge
-from verifiers.v1.runtimes.process_worker import read_outputs
 from verifiers.v1.runtimes.session_client import SessionClient
+
+
+def _read_outputs(directory: int) -> dict[str, bytes]:
+    remaining = 16 * 1024 * 1024
+    outputs = {}
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 128:
+                raise ValueError("too many workspace output files")
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(entry.name, flags, dir_fd=directory)
+            with os.fdopen(fd, "rb") as file:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                data = file.read(remaining + 1)
+            remaining -= len(data)
+            if remaining < 0:
+                raise ValueError("workspace output files exceeded limit")
+            outputs[entry.name] = data
+    return outputs
 
 
 def workspace_file(fd: int, root: Path) -> dict:
@@ -188,7 +209,7 @@ async def run_with_output_prefix(
             return status, {}
         fd = os.open(scratch, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            return status, dict(read_outputs(fd))
+            return status, _read_outputs(fd)
         finally:
             os.close(fd)
 
@@ -250,7 +271,7 @@ async def run_process(
                     remaining -= len(data)
                     if remaining < 0 or len(files) >= 128:
                         raise ValueError("workspace output files exceeded limit")
-                    files[event["path"]] = data
+                    files[os.fsdecode(event["path"].encode("latin1"))] = data
                 else:
                     name = "stdout" if "stdout" in event else "stderr"
                     stream = sys.stdout if name == "stdout" else sys.stderr

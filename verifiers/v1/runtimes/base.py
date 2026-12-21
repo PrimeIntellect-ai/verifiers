@@ -292,6 +292,7 @@ class RuntimeCache:
     """Framework state for one provisioned resource."""
 
     scripts: ScriptCache = field(default_factory=ScriptCache)
+    workspace_worker: str | None = None
     mcp_workdir: str | None = None
     mcp_sources: dict[str, str] = field(default_factory=dict)
     mcp_shared: bool = False

@@ -663,7 +663,7 @@ async def _build_daemon_session(
         state=state_cls(type(task)).model_validate(boot.get("state", {})),
         agent=AgentInfo(config=AgentConfig(model=boot["model"])),
     )
-    fs_python = ws_info["fs_python"]
+    fs_worker = ws_info["fs_worker"]
     session = RolloutSession(
         route=model_route,
         trace=trace,
@@ -671,7 +671,7 @@ async def _build_daemon_session(
         limits=RolloutLimits(**boot["limits"]),
         remote_tool_handler=harness.remote_tools(bridge),
         execution_bridge=bridge,
-        workspace_root=ws_info["workdir"] if fs_python else None,
+        workspace_root=ws_info["workdir"] if fs_worker else None,
     )
     trace._replay_view = harness.replay_view_for(session.workspace_root)
     session.bind_hooks(task, harness)
@@ -682,7 +682,7 @@ async def _build_daemon_session(
             WorkspaceFuseMount,
         )
 
-        fs = WorkspaceFSClient(bridge, session.workspace_root, python=fs_python)
+        fs = WorkspaceFSClient(bridge, session.workspace_root, worker=fs_worker)
         mount = WorkspaceFuseMount(session, fs, mountpoint=session.workspace_root)
     return session, ws_backend, mount
 

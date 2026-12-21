@@ -33,7 +33,9 @@ When using native file tools, choose an absolute working directory such as `/app
 
 DeepSeek uses a fresh Bash shell for each command. Include any required `cd` and `export` in the same command. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
 
-The Prime filesystem worker keeps files open across renames and replacements. If the workspace has no Python 3, the evaluator supplies an isolated interpreter during setup. FUSE uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
+The evaluator uploads one static Linux executable for the Prime filesystem, process proxy and runtime skill reader. These features need no Python in the workspace. The worker supports x86-64 and Arm64, on both glibc and musl images. The harness VM still runs Python and FUSE. The mount keeps files open across renames and replacements and uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
+
+Published packages include both executables. To build from a Git checkout, install stable Rust and run `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl` on the evaluator. Editable installs build only the target they use.
 
 The Prime mount caches successful lookups and directory listings for up to 15 seconds. It can also fetch metadata for nearby files for half a second. File contents and missing names are never cached. A completed workspace tool refreshes the mount, so run a shell command to check the latest output from an active background job.
 
@@ -41,9 +43,9 @@ Each Prime filesystem request has a five-second budget. After a timeout, new req
 
 Use workspace shell commands for named pipes. Prime rejects native file opens on pipes. Docker checks the paths supplied to native tools in the harness container, including symlink targets, before opening files. Foreground shell tools retain the beginning and end of long output. For a full log, redirect the command to a workspace file.
 
-Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). Codex, RLM, Prime Agent and the standalone filesystem interpreter use `/var/tmp/agent-tools`. The setup user needs write access there and the task user needs execute access.
+Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). Setup uses `uname -m` and `chmod` to stage the worker under `/var/tmp/agent-tools`, alongside Codex, RLM and Prime Agent tools. The setup user needs write access there and the task user needs execute access.
 
-The evaluator uses `uv` to build Python workers and supply an interpreter for minimal images. It caches the results, so the workspace can keep outbound network access disabled. RLM installs Python skills in the workspace kernel. To include a skill and its dependencies in an offline bundle, provide its directory on the evaluator. A `{runtime: path}` skill with a `pyproject.toml` builds in the workspace during setup.
+The evaluator still uses `uv` to build Python workers and to supply an interpreter for extracting other tool archives on images without `tar` or `gzip`. It caches the results, so the workspace can keep outbound network access disabled. RLM installs Python skills in the workspace kernel. To include a skill and its dependencies in an offline bundle, provide its directory on the evaluator. A `{runtime: path}` skill with a `pyproject.toml` builds in the workspace during setup.
 
 Request interceptors check calls before execution without changing the transport. A native gate can return a replacement tool result; where a tool has no such gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode. RLM's framed connection always checks its execution gate and preserves nano-rlm's capability-checked, cell-scoped supervisor callbacks. RLM uses the same standard-input and output streams as the other workers. Detached jobs stay alive in the workspace for grading after the session closes. Prime Agent workers block supervisor callbacks.
 

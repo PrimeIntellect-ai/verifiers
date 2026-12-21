@@ -9,25 +9,19 @@ import signal
 import socket
 import struct
 import sys
-from pathlib import Path
 
 import pytest
 
+from verifiers.v1.runtimes import worker_install
+
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process worker")
-SOURCE = (
-    Path(__file__).parents[3] / "verifiers/v1/runtimes/process_worker.py"
-).read_text()
 
 
 @pytest.fixture
 async def worker():
     proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-I",
-        "-S",
-        "-u",
-        "-c",
-        SOURCE,
+        worker_install.local_worker(),
+        "exec",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

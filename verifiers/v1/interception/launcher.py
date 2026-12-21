@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from verifiers.v1.errors import RelayError, ToolsetError
 from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
-from verifiers.v1.runtimes.worker_install import workspace_python
+from verifiers.v1.runtimes.worker_install import workspace_worker
 from verifiers.v1.utils.logging import clip
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ def _session_sources(modules: tuple[str, ...]) -> bytes:
                 if (
                     path.is_file()
                     and "__pycache__" not in path.parts
+                    and not path.name.startswith("vf-worker-linux-")
                     and path.suffix not in {".pyc", ".pyo"}
                 ):
                     files[path.relative_to(package.parent).as_posix()] = path
@@ -168,10 +169,9 @@ class HarnessSessionHandle:
             task_cls=type(task) if needs_task_pkg else None,
             harness_cls=type(harness),
         )
-        fs_python = None
-        if harness.needs_workspace_fs:
-            # The process worker already checked every module FUSE needs.
-            fs_python = bridge.process_python or await workspace_python(workspace)
+        fs_worker = (
+            await workspace_worker(workspace) if harness.needs_workspace_fs else None
+        )
 
         boot: dict[str, Any] = {
             **routes,
@@ -179,7 +179,7 @@ class HarnessSessionHandle:
             "box_secret": self.secret,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
-                "fs_python": fs_python,
+                "fs_worker": fs_worker,
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),

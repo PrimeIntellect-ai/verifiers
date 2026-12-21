@@ -42,7 +42,7 @@ _MAX_FS_REPLY_BYTES = 16 * 1024 * 1024
 _FS_CONCURRENCY = 16
 _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
-# The worker sends these in _metadata order rather than repeating the names per file.
+# The worker sends these in metadata order rather than repeating the names per file.
 _STAT_FIELDS = tuple(
     f"st_{name}"
     for name in ("mode", "size", "nlink", "uid", "gid", "atime", "mtime", "ctime")
@@ -76,193 +76,6 @@ def _to_fuse_stat(values: list[int]) -> dict[str, int]:
     return result
 
 
-# Workspace POSIX filesystem worker; runs with only the isolated stdlib.
-_FS_WORKER_SCRIPT = r"""
-import base64, errno, itertools, json, os, socket, stat, struct, sys, time
-from contextlib import suppress
-
-ROOT = os.path.realpath(sys.argv[1])
-handles = {}
-last_dir, looked_up = None, set()
-MAX_CHILDREN, MAX_REPLY = map(int, sys.argv[2:])
-
-def _metadata(s):
-    return (s.st_mode, s.st_size, s.st_nlink, s.st_uid, s.st_gid,
-            int(s.st_atime), int(s.st_mtime), int(s.st_ctime))
-
-def _abs_path(rel):
-    full = os.path.normpath(os.path.join(ROOT, (rel or "").lstrip("/")))
-    if full != ROOT and not full.startswith(ROOT + "/"):
-        raise OSError(errno.EACCES, "path escapes workspace root")
-    return full
-
-def _guard_resolved(full, must_exist=True, require_regular=False):
-    resolved = os.path.realpath(full)
-    if resolved != ROOT and not resolved.startswith(ROOT + "/"):
-        raise OSError(errno.EACCES, f"resolved path escapes workspace root: {full}")
-    exists = os.path.exists(resolved)
-    if must_exist and not exists:
-        raise OSError(errno.ENOENT, full)
-    if require_regular and exists and not stat.S_ISREG(os.stat(resolved).st_mode):
-        raise OSError(errno.EINVAL, f"not a regular file: {full}")
-    return resolved
-
-def _guard_parent(full):
-    parent, base = os.path.split(full)
-    return os.path.join(_guard_resolved(parent), base)
-
-def _listing(directory, prefetch=False):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if prefetch:
-            with os.scandir(fd) as it:
-                names = [e.name for e in itertools.islice(it, min(8192, MAX_CHILDREN))]
-                if next(it, None) is not None:
-                    return {}
-        else:
-            names = os.listdir(fd)
-            if len(names) > MAX_CHILDREN:
-                return {"names": names}
-        entries = {}
-        for name in names:
-            try:
-                entries[name] = _metadata(os.lstat(name, dir_fd=fd))
-            except OSError:
-                # Read permission lists names even without directory search permission.
-                entries[name] = None
-        return {"peers" if prefetch else "entries": entries}
-    finally:
-        os.close(fd)
-
-def _handle(req):
-    op = req["op"]
-    # Input accepted by sandboxd can still be queued behind a stopped worker.
-    # Drop expired work before executing it, but always close descriptors.
-    if op == "release":
-        for fh in req["handles"]:
-            if fh in handles:
-                os.close(handles.pop(fh))
-        return None
-    if time.time() >= req["expires"]:
-        raise OSError(errno.ETIMEDOUT, "expired workspace-fs request")
-    if op in ("read", "write", "fstat", "ftruncate", "fsync", "handoff"):
-        fd = handles.get(req["fh"])
-        if fd is None:
-            raise OSError(errno.EBADF, "unknown workspace file handle")
-        if op == "read":
-            data = os.pread(fd, int(req["size"]), int(req["offset"]))
-            return {"data": base64.b64encode(data).decode("ascii")}
-        if op == "write":
-            data = base64.b64decode(req["data"])
-            # Linux honors O_APPEND on pwrite, including concurrent workspace appends.
-            return {"written": os.pwrite(fd, data, int(req["offset"]))}
-        if op == "fstat":
-            return {"st": _metadata(os.fstat(fd))}
-        if op == "handoff":
-            # Both workers run in the workspace VM. Never block filesystem
-            # traffic on a launch that has disappeared or stopped reading.
-            token = bytes.fromhex(req["token"])
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-                sock.setblocking(False)
-                sock.sendmsg([token[16:]], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                             struct.pack("i", fd))], 0, b"\0vf-" + token[:16].hex().encode())
-        elif op == "ftruncate":
-            os.ftruncate(fd, int(req["size"]))
-        elif op == "fsync":
-            (os.fdatasync if req["datasync"] else os.fsync)(fd)
-        return {}
-    full = _abs_path(req.get("path"))
-    if op == "open":
-        flags = int(req["flags"])
-        if flags & os.O_CREAT and flags & os.O_EXCL:
-            # Never follow a dangling symlink for exclusive creation.
-            safe = _guard_parent(full)
-        else:
-            safe = _guard_resolved(full, not flags & os.O_CREAT, require_regular=True)
-        fh = req["fh"]
-        handles[fh] = os.open(safe, flags | os.O_NOFOLLOW | os.O_NONBLOCK, int(req["mode"]) & 0o7777)
-        return {"fh": fh}
-    if op == "statfs":
-        stats = os.statvfs(ROOT)
-        keys = "f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail f_namemax"
-        return {"stats": {key: getattr(stats, key) for key in keys.split()}}
-    if op == "stat":
-        global last_dir
-        if full == ROOT:
-            return {"st": _metadata(os.stat(ROOT))}
-        path = _guard_parent(full)
-        result = {"st": _metadata(os.lstat(path))}
-        # Only read ahead on a run of distinct, successful sibling lookups.
-        parent, name = os.path.split(path)
-        if parent != last_dir:
-            last_dir = parent
-            looked_up.clear()
-        if len(looked_up) < 4:
-            looked_up.add(name)
-            if len(looked_up) == 4:
-                # A single lookup need not have permission to list.
-                with suppress(OSError):
-                    result.update(_listing(parent, prefetch=True))
-        return result
-    if op == "readdir":
-        return _listing(_guard_resolved(full))
-    if op == "readlink":
-        return {"target": os.readlink(_guard_parent(full))}
-    if op == "truncate":
-        os.truncate(_guard_resolved(full, require_regular=True), int(req["size"]))
-    elif op == "chmod":
-        os.chmod(_guard_resolved(full), int(req["mode"]) & 0o7777)
-    elif op in ("chown", "utimens"):
-        path = ROOT if full == ROOT else _guard_parent(full)
-        if op == "chown":
-            os.lchown(path, int(req["uid"]), int(req["gid"]))
-        else:
-            times = req["times"]
-            os.utime(path, tuple(times) if times else None, follow_symlinks=False)
-    elif op == "mkdir":
-        os.mkdir(_guard_parent(full), int(req["mode"]) & 0o7777)
-    elif op == "symlink":
-        os.symlink(req["target"], _guard_parent(full))
-    elif op == "unlink":
-        os.unlink(_guard_parent(full))
-    elif op == "rmdir":
-        os.rmdir(_guard_parent(full))
-    elif op == "rename":
-        os.replace(_guard_parent(full), _guard_parent(_abs_path(req["dst"])))
-    else:
-        raise OSError(errno.ENOSYS, op)
-    return {}
-
-def _encode(resp):
-    data = json.dumps(resp, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
-    if len(data) <= MAX_REPLY:
-        return data
-    if "peers" in resp:
-        del resp["peers"]
-        return _encode(resp)
-    if "entries" in resp:
-        # Long names can hit the byte budget before the entry count.
-        return _encode({"ok": True, "names": list(resp["entries"])})
-    return json.dumps({"ok": False, "errno": errno.EOVERFLOW}).encode()
-
-def _serve(raw):
-    key, _, body = raw.partition(b" ")
-    try:
-        result = _handle(json.loads(body))
-        if result is None:  # release is complete at the transport acknowledgement
-            return
-        resp = {"ok": True, **result}
-    except Exception as exc:
-        resp = {"ok": False, "errno": getattr(exc, "errno", None) or errno.EIO, "error": str(exc)}
-    out.write(key + b" " + _encode(resp) + b"\n")
-
-out = sys.stdout.buffer
-out.write(b"1")  # Ready. No request has been submitted yet.
-for raw in sys.stdin.buffer:
-    _serve(raw)
-"""
-
-
 def _packet(op: str, **fields: Any) -> bytes:
     # ensure_ascii carries arbitrary filesystem bytes as escaped surrogates.
     return json.dumps({"op": op, **fields}).encode() + b"\n"
@@ -276,11 +89,11 @@ class WorkspaceFSClient:
     """Multiplex FUSE operations over one persistent workspace process."""
 
     def __init__(
-        self, bridge: ExecutionConnection, root: str, *, python: str = "python3"
+        self, bridge: ExecutionConnection, root: str, *, worker: str | None = None
     ) -> None:
         self.bridge = bridge
         self.root = root
-        self.python = python
+        self.worker = worker
         self._worker_init_lock = asyncio.Lock()
         self._opening: asyncio.Task[dict] | None = None
         self._pending: dict[bytes, asyncio.Future[bytes]] = {}
@@ -309,10 +122,12 @@ class WorkspaceFSClient:
                 return
             worker_id = self._worker_id
             if self._opening is None:
-                argv = [self.python, "-I", "-S", "-u", "-c", _FS_WORKER_SCRIPT]
+                from verifiers.v1.runtimes.worker_install import workspace_worker
+
+                worker = self.worker or await workspace_worker(self.bridge.runtime)
                 # Reserve the request UUID and separator in the reply budget.
                 limits = [str(_MAX_CACHED_CHILDREN), str(_MAX_FS_REPLY_BYTES - 33)]
-                self.bridge.register(worker_id, [*argv, self.root, *limits], {})
+                self.bridge.register(worker_id, [worker, "fs", self.root, *limits], {})
                 self._opening = self.bridge.open_worker(worker_id, worker_id)
             await asyncio.shield(self._opening)
             # This reader lives in the same VM as the session. Read directly,
@@ -398,7 +213,12 @@ class WorkspaceFSClient:
             batch = self._batch
         else:
             batch, self._batch = {}, {}
-        batch[key] = key + b" " + _packet(op, path=path, **kwargs)
+        # One code point per POSIX byte avoids unpaired JSON surrogates in Rust.
+        kwargs["path"] = path
+        for field in ("path", "dst", "target"):
+            if field in kwargs:
+                kwargs[field] = os.fsencode(kwargs[field]).decode("latin1")
+        batch[key] = key + b" " + _packet(op, **kwargs)
         self._pending[key] = fut
         try:
             async with self._sending:
@@ -459,6 +279,15 @@ class WorkspaceFSClient:
 def _fs_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
     if not data.pop("ok", False):
         raise OSError(int(data.get("errno") or errno.EIO), str(data.get("error") or op))
+    for field in ("entries", "peers"):
+        if field in data:
+            data[field] = {
+                os.fsdecode(k.encode("latin1")): v for k, v in data[field].items()
+            }
+    if "names" in data:
+        data["names"] = [os.fsdecode(k.encode("latin1")) for k in data["names"]]
+    if "target" in data:
+        data["target"] = os.fsdecode(data["target"].encode("latin1"))
     return data
 
 

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import io
+import platform
 import subprocess
 import tempfile
 import uuid
@@ -77,7 +78,7 @@ def standalone_python(platform: WorkerPlatform, version: str) -> Path:
 
 @lru_cache(maxsize=2)
 def bootstrap_files(platform: WorkerPlatform) -> dict[str, bytes]:
-    """An isolated interpreter for tar extraction and the workspace filesystem."""
+    """An isolated interpreter for extracting tool archives without tar."""
     root = standalone_python(platform, "3.14")
     lib = root / "lib/python3.14"
     omitted = OMIT_STDLIB | {"test"}
@@ -123,28 +124,56 @@ async def _upload(
     await run_concurrently(*(write(name, data) for name, data in files.items()))
 
 
-async def workspace_python(runtime: Runtime, *, process: bool = False) -> str:
-    """Find an isolated interpreter for the workspace worker or supply one offline."""
-    root = PurePosixPath("/var/tmp/agent-tools/vf-fs-python")
-    check = "import base64,json,socket,struct,sys; "
-    if process:
-        check += "import fcntl,termios,select,shutil,subprocess; from os import memfd_create; from socket import recv_fds; "
-    script = f"""
-    for py in python3 /usr/bin/python3 /usr/local/bin/python3 "$1/bin/python"; do
-        if "$py" -I -S -c "$2" 2>/dev/null; then exit; fi
-    done
-    {PLATFORM_PROBE}
-    """
-    argv = ["sh", "-ec", script, "vf-fs", str(root), check + "print(sys.executable)"]
-    result = await _checked(runtime, argv, "workspace Python check")
-    if result.startswith("/"):
-        return result
-    files = await asyncio.to_thread(bootstrap_files, WorkerPlatform.parse(result))
-    setup = runtime.with_user(None)
-    await _upload(setup, root, files)
-    chmod = ["chmod", "-R", "755", str(root)]
-    await _checked(setup, chmod, "filesystem worker install")
-    return f"{root}/bin/python"
+@lru_cache
+def local_worker(machine: str | None = None) -> Path:
+    arch = platform.machine() if machine is None else machine
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    if arch not in {"x86_64", "aarch64"}:
+        raise HarnessError(f"unsupported Linux worker architecture: {arch!r}")
+    binary = Path(__file__).with_name(f"vf-worker-linux-{arch}")
+    if binary.is_file():
+        return binary
+    crate = Path(__file__).resolve().parents[3] / "native/vf-worker"
+    target = f"{arch}-unknown-linux-musl"
+    try:
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--target",
+                target,
+                "--target-dir",
+                "target",
+            ],
+            cwd=crate,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise HarnessError(
+            f"Install the verifiers wheel or build vf-worker with Rust and `rustup target add {target}`"
+        ) from exc
+    return crate / "target" / target / "release/vf-worker"
+
+
+async def workspace_worker(runtime: Runtime) -> str:
+    """Share one static executable across filesystem, process and skill requests."""
+    if runtime.type == "subprocess":
+        return str(await asyncio.to_thread(local_worker))
+    cache = runtime.backend.cache
+    async with cache.scripts.lock("vf-worker"):
+        if cache.workspace_worker is None:
+            setup = runtime.with_user(None)
+            arch = await _checked(
+                setup, ["uname", "-m"], "workspace architecture check"
+            )
+            data = await asyncio.to_thread(lambda: local_worker(arch).read_bytes())
+            path = f"/var/tmp/agent-tools/vf-worker-{uuid.uuid4().hex}"
+            await setup.write(path, data)
+            await _checked(setup, ["chmod", "755", path], "workspace worker install")
+            cache.workspace_worker = path
+        return cache.workspace_worker
 
 
 # Both direct downloads and uploads extract into a private tree. Only publish

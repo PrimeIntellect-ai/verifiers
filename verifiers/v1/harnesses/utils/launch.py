@@ -27,7 +27,7 @@ from verifiers.v1.harnesses.utils.remote_shell import (
     WorkspaceShellTools,
     shell_tool_names,
 )
-from verifiers.v1.runtimes import ProgramResult, process_worker, session_client
+from verifiers.v1.runtimes import ProgramResult, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.oom import confined_agent_command
 from verifiers.v1.runtimes.runtime import python_program, stage_program
@@ -133,7 +133,7 @@ class ProcessProxyConfig(HarnessConfig):
 async def stage_process_proxy(
     env: ExecutionEnv, adapter: ModuleType | None = None
 ) -> list[str]:
-    modules = [process_proxy, process_worker, execution_bridge, session_client]
+    modules = [process_proxy, execution_bridge, session_client]
     if adapter is not None:
         modules.insert(0, adapter)
     return await stage_program(

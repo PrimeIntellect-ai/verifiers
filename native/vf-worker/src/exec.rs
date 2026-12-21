@@ -1,0 +1,527 @@
+//! Run one workspace command. The worker's stdio is the control transport,
+//! distinct from the command's pipes, PTY, or inherited workspace files.
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg::*, FdFlag, OFlag, fcntl};
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::pty::{Winsize, openpty};
+use nix::sys::memfd::{MFdFlags, memfd_create};
+use nix::sys::signal::{SigSet, Signal, killpg};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+use nix::sys::stat::fstat;
+use nix::unistd::{Pid, Whence, dup2, lseek, read, setsid, write};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, IoSliceMut, Read, StdinLock, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+const LIMIT: usize = 16 * 1024 * 1024;
+const CHUNK: usize = 65536;
+
+#[derive(Deserialize)]
+struct Launch {
+    argv: Vec<String>,
+    executable: Option<String>,
+    cwd: PathBuf,
+    pty: Option<[u16; 2]>,
+    #[serde(default)]
+    terminal_settings: HashMap<String, String>,
+    #[serde(default)]
+    files: Vec<Descriptor>,
+    #[serde(default)]
+    handles: Vec<Descriptor>,
+    token: Option<String>,
+    output_dir: Option<PathBuf>,
+    output_limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct Descriptor {
+    fd: RawFd,
+    offset: i64,
+    size: Option<u64>,
+    flags: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct Control {
+    stdin: Option<String>,
+    #[serde(default)]
+    eof: bool,
+    resize: Option<[u16; 2]>,
+    signal: Option<i32>,
+}
+
+type Files = HashMap<RawFd, OwnedFd>;
+
+fn receive(socket: &UnixDatagram, proof: &[u8], item: &Descriptor) -> Result<OwnedFd> {
+    let mut data = [0; 20];
+    let mut ancillary = nix::cmsg_space!([RawFd; 1]);
+    let mut iov = [IoSliceMut::new(&mut data)];
+    let msg = recvmsg::<()>(
+        socket.as_raw_fd(),
+        &mut iov,
+        Some(&mut ancillary),
+        MsgFlags::MSG_CMSG_CLOEXEC,
+    )?;
+    let mut fds = Vec::new();
+    for cmsg in msg.cmsgs()? {
+        if let ControlMessageOwned::ScmRights(rights) = cmsg {
+            // Each SCM_RIGHTS entry is a newly allocated descriptor we own.
+            fds.extend(
+                rights
+                    .into_iter()
+                    .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
+            );
+        }
+    }
+    ensure!(
+        !msg.flags
+            .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
+            && msg.bytes == 20
+            && &data[..16] == proof
+            && data[16..] == item.fd.to_be_bytes()
+            && fds.len() == 1,
+        "invalid workspace descriptor handoff"
+    );
+    let fd = fds.pop().unwrap();
+    let flags = item.flags.context("missing descriptor flags")?;
+    ensure!(
+        fstat(&fd)?.st_mode & libc::S_IFMT == libc::S_IFREG
+            && (fcntl(&fd, F_GETFL)? ^ flags) & libc::O_ACCMODE == 0,
+        "workspace descriptor access mismatch"
+    );
+    // The filesystem worker uses positional I/O and opens nonblocking.
+    let restore = OFlag::from_bits_retain(flags) & (OFlag::O_APPEND | OFlag::O_NONBLOCK);
+    fcntl(&fd, F_SETFL(restore))?;
+    Ok(fd)
+}
+
+fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
+    let handoff = !launch.handles.is_empty();
+    let items = if handoff {
+        &launch.handles
+    } else {
+        &launch.files
+    };
+    let mut files = Files::new();
+    // Reserve exact slots before opening sockets, receiving descriptors or
+    // allocating pipes. Never overwrite the worker's own descriptors.
+    for item in items {
+        let fd = item.fd;
+        ensure!(
+            fd >= 3 || (handoff && fd >= 0),
+            "invalid file descriptor: {fd}"
+        );
+        if fd >= 3 {
+            let slot = fcntl(&*requests, F_DUPFD_CLOEXEC(fd))?;
+            // F_DUPFD_CLOEXEC returns a fresh descriptor, never an existing one.
+            let slot = unsafe { OwnedFd::from_raw_fd(slot) };
+            ensure!(slot.as_raw_fd() == fd, "invalid file descriptor: {fd}");
+            files.insert(fd, slot);
+        }
+    }
+    let mut token = [0; 32];
+    let socket = if handoff {
+        hex::decode_to_slice(
+            launch.token.as_ref().context("missing descriptor token")?,
+            &mut token,
+        )?;
+        let name = format!("vf-{}", hex::encode(&token[..16]));
+        let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?)?;
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        writeln!(io::stdout(), "{}", json!({"handoff": true}))?;
+        Some(socket)
+    } else {
+        None
+    };
+    for item in items {
+        let file = if let Some(socket) = &socket {
+            receive(socket, &token[16..], item).context("workspace descriptor handoff")?
+        } else {
+            // Read exactly the snapshot, leaving coalesced control lines buffered.
+            let size = item.size.context("missing workspace file size")?;
+            let mut mem = File::from(memfd_create("workspace-input", MFdFlags::MFD_CLOEXEC)?);
+            let n = io::copy(&mut requests.take(size), &mut mem)?;
+            ensure!(n == size, "incomplete workspace file");
+            File::open(format!("/proc/self/fd/{}", mem.as_raw_fd()))?.into()
+        };
+        lseek(&file, item.offset, Whence::SeekSet)?;
+        if item.fd >= 3 {
+            // dup2 clears CLOEXEC only on the reserved child slot.
+            dup2(file, files.get_mut(&item.fd).unwrap())?;
+        } else {
+            ensure!(
+                files.insert(item.fd, file).is_none(),
+                "duplicate workspace descriptor"
+            );
+        }
+    }
+    Ok(files)
+}
+
+fn winsize([ws_row, ws_col]: [u16; 2]) -> Winsize {
+    Winsize {
+        ws_row,
+        ws_col,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Option<OwnedFd>)> {
+    let argv0 = launch.argv.first().context("empty workspace command")?;
+    let mut cmd = Command::new(launch.executable.as_ref().unwrap_or(argv0));
+    cmd.arg0(argv0)
+        .args(&launch.argv[1..])
+        .current_dir(&launch.cwd);
+    let pty = if let Some(size) = launch.pty {
+        cmd.envs(&launch.terminal_settings);
+        let pty = openpty(Some(&winsize(size)), None)?;
+        fcntl(&pty.master, F_SETFD(FdFlag::FD_CLOEXEC))?;
+        Some(pty)
+    } else {
+        None
+    };
+    let stdio = |fd| -> io::Result<Stdio> {
+        match files.get(&fd).or_else(|| pty.as_ref().map(|p| &p.slave)) {
+            Some(file) => Ok(file.try_clone()?.into()),
+            None => Ok(Stdio::piped()),
+        }
+    };
+    cmd.stdin(stdio(0)?).stdout(stdio(1)?).stderr(stdio(2)?);
+    let master = pty.map(|p| p.master); // Drop the original slave before fork.
+    let terminal = master.is_some();
+    // Only async-signal-safe operations between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            signals.thread_unblock()?;
+            setsid()?;
+            if terminal {
+                Errno::result(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+            }
+            Ok(())
+        });
+    }
+    Ok((cmd.spawn()?, master))
+}
+
+fn send(fd: impl AsFd, data: &mut VecDeque<u8>) -> nix::Result<()> {
+    if !data.is_empty() {
+        match write(fd, data.as_slices().0) {
+            Ok(n) => {
+                data.drain(..n);
+            }
+            Err(Errno::EAGAIN) => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Input {
+    writer: Option<OwnedFd>,
+    pty: bool,
+    eof: bool,
+    line: Vec<u8>,
+    pending: VecDeque<u8>,
+}
+
+impl Input {
+    fn transfer(&mut self, requests: &mut StdinLock<'_>, pid: Pid) -> Result<bool> {
+        while self.pending.len() < LIMIT {
+            // read_until preserves a partial line across WouldBlock, including
+            // bytes read ahead while parsing the launch or a file snapshot.
+            match requests.read_until(b'\n', &mut self.line) {
+                Ok(_) if !self.line.ends_with(b"\n") => return Ok(false), // Disconnect, not command EOF.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                result => result?,
+            };
+            let msg: Control = serde_json::from_slice(&self.line)?;
+            self.line.clear();
+            if let Some(data) = msg.stdin {
+                if !self.eof && self.writer.is_some() {
+                    self.pending.extend(STANDARD.decode(data)?);
+                }
+            } else if msg.eof && !self.eof {
+                self.eof = true;
+                if self.pty {
+                    self.pending.extend([4, 4]); // Flush a partial line, then EOF.
+                }
+            } else if let Some(size) = msg.resize
+                && self.pty
+                && let Some(fd) = &self.writer
+            {
+                Errno::result(unsafe {
+                    libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize(size))
+                })?;
+            } else if let Some(sig @ (Signal::SIGTERM | Signal::SIGKILL)) =
+                msg.signal.and_then(|n| Signal::try_from(n).ok())
+            {
+                match killpg(pid, sig) {
+                    Ok(()) | Err(Errno::ESRCH) => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if let Some(fd) = &self.writer {
+            match send(fd, &mut self.pending) {
+                Ok(()) if self.eof && !self.pty && self.pending.is_empty() => self.writer = None,
+                Ok(()) => (),
+                Err(Errno::EIO | Errno::EPIPE) => {
+                    self.pending.clear();
+                    self.writer = None;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn output(
+    fd: &OwnedFd,
+    name: &str,
+    events: &mut VecDeque<u8>,
+    done: bool,
+    pty: bool,
+) -> Result<bool> {
+    // A detached service may retain and keep writing the pipe. After exit,
+    // drain only bytes already buffered (PTYs can require several short reads).
+    let mut remaining = CHUNK as i32;
+    if done && !pty {
+        Errno::result(unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut remaining) })?;
+    }
+    let mut buf = [0; CHUNK];
+    while remaining > 0 {
+        match read(fd, &mut buf[..CHUNK.min(remaining as usize)]) {
+            Ok(0) | Err(Errno::EIO) => return Ok(false), // Last PTY slave closed.
+            Err(Errno::EAGAIN) => break,
+            Err(err) => return Err(err.into()),
+            Ok(n) => {
+                writeln!(events, "{}", json!({(name): STANDARD.encode(&buf[..n])}))?;
+                if !done {
+                    break;
+                }
+                remaining -= n as i32;
+            }
+        }
+    }
+    Ok(!done)
+}
+
+fn relay(
+    child: &mut Child,
+    master: Option<OwnedFd>,
+    requests: &mut StdinLock<'_>,
+    stop: &SignalFd,
+) -> Result<Option<i32>> {
+    let pty = master.is_some();
+    let mut input = Input {
+        writer: match &master {
+            Some(fd) => Some(fd.try_clone()?),
+            None => child.stdin.take().map(OwnedFd::from),
+        },
+        pty,
+        ..Input::default()
+    };
+    let mut streams = [
+        (
+            "stdout",
+            master.or_else(|| child.stdout.take().map(OwnedFd::from)),
+        ),
+        ("stderr", child.stderr.take().map(OwnedFd::from)),
+    ];
+    let transport = io::stdout();
+    fcntl(&*requests, F_SETFL(OFlag::O_NONBLOCK))?;
+    fcntl(&transport, F_SETFL(OFlag::O_NONBLOCK))?;
+    for fd in input
+        .writer
+        .iter()
+        .chain(streams.iter().filter_map(|(_, fd)| fd.as_ref()))
+    {
+        fcntl(fd, F_SETFL(OFlag::O_NONBLOCK))?;
+    }
+
+    let pid = Pid::from_raw(child.id() as i32);
+    let mut events = VecDeque::new();
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() {
+            input.writer = None;
+        } else if !input.transfer(requests, pid)? {
+            return Ok(None);
+        }
+        if events.is_empty() || status.is_some() {
+            for (name, stream) in &mut streams {
+                if let Some(fd) = stream
+                    && !output(fd, name, &mut events, status.is_some(), pty)?
+                {
+                    *stream = None;
+                }
+            }
+        }
+        match send(&transport, &mut events) {
+            Ok(()) => (),
+            Err(Errno::EPIPE) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        if let Some(status) = status
+            && events.is_empty()
+        {
+            return Ok(Some(
+                status.code().unwrap_or_else(|| -status.signal().unwrap()),
+            ));
+        }
+
+        // Keep servicing control messages even when output is backpressured.
+        let mut receive = PollFlags::empty();
+        receive.set(
+            PollFlags::POLLIN,
+            status.is_none() && input.pending.len() < LIMIT,
+        );
+        let mut transmit = PollFlags::empty();
+        transmit.set(PollFlags::POLLOUT, !events.is_empty());
+        let mut watch = vec![
+            PollFd::new(stop.as_fd(), PollFlags::POLLIN),
+            PollFd::new(requests.as_fd(), receive),
+            PollFd::new(transport.as_fd(), transmit),
+        ];
+        if events.is_empty() {
+            for fd in streams.iter().filter_map(|(_, fd)| fd.as_ref()) {
+                watch.push(PollFd::new(fd.as_fd(), PollFlags::POLLIN));
+            }
+        }
+        if let Some(fd) = &input.writer
+            && !input.pending.is_empty()
+        {
+            watch.push(PollFd::new(fd.as_fd(), PollFlags::POLLOUT));
+        }
+        poll(&mut watch, 50u16)?;
+        let disconnected = PollFlags::POLLERR | PollFlags::POLLHUP;
+        if watch[0].any() == Some(true)
+            || watch[1..3]
+                .iter()
+                .any(|fd| fd.revents().unwrap().intersects(disconnected))
+        {
+            return Ok(None);
+        }
+    }
+}
+
+// Validate the entire bounded set before publishing any output files.
+fn outputs(dir: File, limit: usize) -> Result<Vec<Value>> {
+    let mut events = Vec::new();
+    let mut remaining = limit.min(LIMIT);
+    for (index, entry) in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.enumerate() {
+        ensure!(index < 128, "too many workspace output files");
+        let entry = entry?;
+        // Check both sides of open: don't wake FIFO writers or follow a replacement.
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(entry.path())?;
+        if !file.metadata()?.is_file() {
+            continue;
+        }
+        let mut data = Vec::new();
+        file.take(remaining as u64 + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() <= remaining,
+            "workspace output files exceeded limit"
+        );
+        remaining -= data.len();
+        let name = crate::fs::name(&entry.file_name());
+        events.push(json!({"path": name, "data": STANDARD.encode(data)}));
+    }
+    Ok(events)
+}
+
+fn execute(
+    launch: &Launch,
+    files: &Files,
+    requests: &mut StdinLock<'_>,
+    signals: SigSet,
+) -> Result<(Option<i32>, Vec<Value>)> {
+    let dir = launch
+        .output_dir
+        .as_ref()
+        .map(|path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+        })
+        .transpose()?;
+    let stop = SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC)?;
+    let (mut child, master) = spawn(launch, files, signals)?;
+    let result = relay(&mut child, master, requests, &stop);
+    if child.try_wait()?.is_none() {
+        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+        child.wait()?;
+    }
+    fcntl(io::stdout(), F_SETFL(OFlag::empty()))?;
+    let status = result?;
+    let events = match (status, dir) {
+        (Some(0), Some(dir)) => outputs(dir, launch.output_limit.unwrap_or(LIMIT))?,
+        _ => Vec::new(),
+    };
+    Ok((status, events))
+}
+
+pub fn run() -> Result<()> {
+    let mut requests = io::stdin().lock();
+    let mut line = String::new();
+    requests.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Ok(());
+    }
+    let launch: Launch = serde_json::from_str(&line)?;
+    let files = inputs(&launch, &mut requests)?;
+    // Poll cancellation alongside the pipes. Leave the signal pending until
+    // we've killed the command group, reaped its leader and cleaned up.
+    let mut signals = SigSet::empty();
+    signals.add(Signal::SIGTERM);
+    signals.add(Signal::SIGHUP);
+    signals.thread_block()?;
+    if let Some(path) = &launch.output_dir {
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    let result = execute(&launch, &files, &mut requests, signals);
+    if let Some(path) = &launch.output_dir {
+        let _ = fs::remove_dir_all(path);
+    }
+    signals.thread_unblock()?;
+    let (Some(status), events) = result? else {
+        return Ok(());
+    };
+    for event in events {
+        writeln!(io::stdout(), "{event}")?;
+    }
+    if !launch.handles.is_empty() {
+        let offsets: Vec<_> = launch
+            .handles
+            .iter()
+            .map(|item| lseek(&files[&item.fd], 0, Whence::SeekCur))
+            .collect::<nix::Result<_>>()?;
+        writeln!(io::stdout(), "{}", json!({"offsets": offsets}))?;
+    }
+    writeln!(io::stdout(), "{}", json!({"exit": status}))?;
+    Ok(())
+}

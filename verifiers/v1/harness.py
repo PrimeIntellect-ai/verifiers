@@ -60,32 +60,6 @@ config, so it fires once per process, not once per rollout."""
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
-# Use the same isolated interpreter as the filesystem worker. Materialize
-# links to files inside the skill tree, never follow links outside it.
-_READ_SKILLS = """
-import base64, json, os, sys
-from pathlib import Path
-
-root, dest = (Path(p).resolve() for p in sys.argv[1:])
-def visit(folder, seen):
-    resolved = folder.resolve(strict=True)
-    if resolved in seen or (resolved == dest and dest != root):
-        return
-    for path in folder.iterdir():
-        if not path.exists():
-            continue
-        target = path.resolve(strict=True)
-        if root not in target.parents:
-            continue
-        if target.is_dir():
-            visit(path, seen | {resolved})
-        elif target.is_file():
-            print(json.dumps((str(path.relative_to(root)), os.access(target, os.X_OK),
-                              base64.b64encode(target.read_bytes()).decode())))
-visit(root, set())
-"""
-
-
 async def _skill_files(
     workspace: Runtime, source: SkillSource, dest: str
 ) -> dict[str, tuple[bytes, bool]]:
@@ -103,19 +77,18 @@ async def _skill_files(
             if file.is_file()
         }
 
-    from verifiers.v1.runtimes.worker_install import workspace_python
+    from verifiers.v1.runtimes.worker_install import workspace_worker
 
-    python = await workspace_python(workspace)
-    result = await workspace.run(
-        [python, "-I", "-S", "-c", _READ_SKILLS, source["runtime"], dest], {}
-    )
+    worker = await workspace_worker(workspace)
+    result = await workspace.run([worker, "skills", source["runtime"], dest], {})
     if result.exit_code:
         raise RuntimeError(
             f"installing runtime skills from {source['runtime']!r} failed: {result.stderr}"
         )
     files = {}
-    for line in result.stdout.splitlines():
+    for line in result.stdout.encode().splitlines():
         rel, executable, content = json.loads(line)
+        rel = os.fsdecode(rel.encode("latin1"))
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
             raise ValueError(f"invalid runtime skill path {rel!r}")

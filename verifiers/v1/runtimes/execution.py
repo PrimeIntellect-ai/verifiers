@@ -10,7 +10,6 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from verifiers.v1.errors import HarnessError, SandboxError
@@ -110,7 +109,6 @@ class ExecutionConnection:
 
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
-        self.process_python: str | None = None
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
         self._released: set[str] = set()
@@ -145,12 +143,9 @@ class ExecutionConnection:
 
     async def register_process_worker(self) -> None:
         """Opt a harness into native launches on its workspace runtime."""
-        from verifiers.v1.runtimes.worker_install import workspace_python
+        from verifiers.v1.runtimes.worker_install import workspace_worker
 
-        python = await workspace_python(self.runtime, process=True)
-        source = Path(__file__).with_name("process_worker.py").read_text()
-        self.register("process", [python, "-I", "-S", "-u", "-c", source], {})
-        self.process_python = python
+        self.register("process", [await workspace_worker(self.runtime), "exec"], {})
 
     async def exec_worker(self, name: str) -> RuntimeProcess:
         """Start a registered process in the workspace and mark it for teardown."""
