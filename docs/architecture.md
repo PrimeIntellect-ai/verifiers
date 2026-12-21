@@ -27,7 +27,11 @@ Routing traffic through the interception server enables several things beyond fo
 
 ## Harness session server
 
-On Prime, `HarnessSessionServer` listens on the harness VM’s loopback interface. It gates tools and connects to the workspace using credentials scoped to that VM. For harnesses that edit files, FUSE sends operations to the session server over a private Unix socket. The server forwards them to a persistent worker in the workspace over the local network. Model turns cross the tunnel via `POST /gateway/turn`. The evaluator handles a dropped tunnel as follows.
+On Prime, the Python `HarnessSessionServer` listens on the harness VM’s loopback interface. It checks tool calls against the local conversation and runs the task’s hooks there. The evaluator forwards requests to the model provider, records the trace and keeps the training tokens. The session server sends hook outcomes with the next model request to `POST /gateway/turn`, reports stops immediately and flushes pending outcomes at checkpoint or rollout end.
+
+The server uses workspace-scoped credentials to connect over the private network. The evaluator stages one static Rust binary, `vf-worker`, for filesystem operations, the optional process proxy and reading runtime skills. None of these operations uses the workspace’s Python interpreter. The FUSE mount and its cache stay in the harness VM. Dedicated tools such as RLM still bring their own runtime.
+
+The evaluator and session server handle a dropped tunnel as follows.
 
 - While the tunnel cannot be reached, `HarnessSessionServer` retries the model call for up to 5 minutes, so the harness does not see a tunnel that reconnects.
 - When a tunnel is lost for good, its interception server opens a new tunnel and reconfigures each session server with the new URL. A model call that was in flight retries with the same idempotency key; the host joins it to the call it already serves, so the trace gets no second turn.

@@ -35,7 +35,7 @@ DeepSeek uses a fresh Bash shell for each command. Include any required `cd` and
 
 The evaluator uploads one static Linux executable for the Prime filesystem, process proxy and runtime skill reader. These features need no Python in the workspace. The worker supports x86-64 and Arm64, on both glibc and musl images. The harness VM still runs Python and FUSE. The mount keeps files open across renames and replacements and uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
 
-Published packages include both executables. To build from a Git checkout, install stable Rust and run `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl` on the evaluator. Editable installs build only the target they use.
+Published packages include `vf-worker` for both architectures. To build from a Git checkout, install stable Rust and run `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl` on the evaluator. Editable installs build only the target they use.
 
 The Prime mount caches successful lookups and directory listings for up to 15 seconds. It can also fetch metadata for nearby files for half a second. File contents and missing names are never cached. A completed workspace tool refreshes the mount, so run a shell command to check the latest output from an active background job.
 

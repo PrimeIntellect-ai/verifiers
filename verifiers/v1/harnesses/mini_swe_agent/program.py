@@ -1,6 +1,7 @@
 import json
 import sys
 
+from litellm.exceptions import BadRequestError
 from minisweagent.environments.local import LocalEnvironment
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.run.mini import app
@@ -37,6 +38,7 @@ def _prepare_with_reasoning_details(self, messages):
 
 
 LitellmModel._prepare_messages_for_api = _prepare_with_reasoning_details
+LitellmModel.abort_exceptions.append(BadRequestError)
 
 gate = ToolGate()
 native_execute = LocalEnvironment.execute
