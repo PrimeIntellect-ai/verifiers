@@ -44,6 +44,10 @@ Timeouts and token budgets can be tuned at evaluation time under `env.agent`:
 - **Phase timeouts**: set `setup`, `rollout`, `finalize`, or `scoring` under `env.agent.timeout` to override the corresponding `TaskData.timeout` values (any phase left unset falls back to the task's timeout, or runs without a limit if neither is set).
 - **Turn and token budgets**: set `max_turns`, `max_input_tokens`, `max_output_tokens`, or `max_total_tokens` on `env.agent` to cap an entire agent rollout, and `sampling.max_tokens` to cap each individual model response. Rollout token budgets are checked between turns, so the turn that crosses a threshold completes before the rollout stops. `max_turn_tokens` on `env.agent` also caps each response (it lowers `sampling.max_tokens` to its value), and stops the rollout after a response that hits it.
 
+On Prime, `runtime.creates_per_min` paces sandbox starts across workers that share the limiter directory and `VF_RUN_ID`. Volume setup runs before reserving a start. A gang reserves one slot per VM before the group request. The limit does not cap the number of VMs already running or the rate of volume requests.
+
+The default hexadecimal run IDs keep their existing buckets. For custom run IDs containing punctuation other than underscores, or longer than 128 characters, upgrade the workers in a run together. Older workers use a different bucket for those IDs.
+
 ## Execution users
 
 On `docker` and `prime`, you can set `TaskData.agent_user` to run the agent under an existing non-root user account in the container image (with a writable home directory). Task `setup` still runs as the container's default user, after which harness setup, the agent process itself, and Harbor MCP adapters execute as `agent_user`. Once the agent finishes, `finalize`, scoring, and artifact collection switch back to the default user.
