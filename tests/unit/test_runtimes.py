@@ -52,6 +52,7 @@ from verifiers.v1.runtimes.backends.subprocess import signal_process
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
 from verifiers.v1.runtimes.strategies import _deployment_strategy
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.generic import merge_defaults
 
 RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
 SUPPORTED = {
@@ -361,6 +362,20 @@ def test_prime_egress_defaults_to_framework_only() -> None:
     config = vf.PrimeConfig()
     assert (config.allow, config.block) == ([], ["*"])
     assert vf.PrimeConfig(block=["example.com"]).allow == ["*"]
+
+
+@pytest.mark.parametrize(
+    "override,policy",
+    [
+        ({"allow": ["*"]}, (["*"], [])),
+        ({"block": ["example.com"]}, (["*"], ["example.com"])),
+        ({"allow": ["pypi.org"]}, (["pypi.org"], [])),
+    ],
+)
+def test_a_runtime_override_keeps_its_own_policy(override, policy) -> None:
+    raw = {"runtime": {"type": "prime", **override}}
+    agent = vf.AgentConfig.model_validate(merge_defaults(vf.AgentConfig(), raw))
+    assert (agent.runtime.allow, agent.runtime.block) == policy
 
 
 async def test_network_policies(runtime) -> None:

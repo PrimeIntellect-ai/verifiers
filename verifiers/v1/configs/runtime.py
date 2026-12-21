@@ -90,8 +90,12 @@ class NetworkPolicyConfig(BaseConfig):
     def validate_network_policy(self) -> Self:
         if not self.allow or "*" in self.block:
             # Empty allowlists and wildcard blocks both mean framework-only access.
+            # The canonical form stays unset, or `merge_defaults` would copy it into
+            # every override merged onto this config.
+            fields_set = set(self.model_fields_set)
             self.allow = []
             self.block = ["*"]
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
         elif self.allow != ["*"] and self.block:
             raise ValueError(
                 "non-empty concrete allow and block egress lists are mutually exclusive"
