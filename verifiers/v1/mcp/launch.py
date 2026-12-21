@@ -15,12 +15,11 @@ import tarfile
 import tempfile
 import uuid
 import zipfile
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from importlib.metadata import PathDistribution, distribution, packages_distributions
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -61,19 +60,39 @@ logger = get_logger(__name__)
 
 _PACKAGE_BUILD_TIMEOUT_SECONDS = 300
 
-
-@dataclass
-class _PackageBuildState:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    build: asyncio.Task[tuple[str, bytes]] | None = None
-    users: int = 0
+_K = TypeVar("_K")
+_V = TypeVar("_V")
 
 
-# Coordination and caching are process-local. Separate worker processes each
-# build once; within an event loop, concurrent rollouts share the completed artifact.
-_PACKAGE_BUILD_STATES: dict[
-    tuple[Path, asyncio.AbstractEventLoop], _PackageBuildState
-] = {}
+def _cached_worker(fn: Callable[[_K], _V]) -> Callable[[_K], Awaitable[_V]]:
+    """Cache successful package work per process and share in-flight work per loop."""
+    results: dict[_K, _V] = {}
+    pending: dict[tuple[asyncio.AbstractEventLoop, _K], asyncio.Task[_V]] = {}
+
+    async def load(key: _K) -> _V:
+        value = await asyncio.to_thread(fn, key)
+        results[key] = value
+        return value
+
+    async def get(key: _K) -> _V:
+        if key in results:
+            return results[key]
+        slot = (asyncio.get_running_loop(), key)
+        task = pending.get(slot)
+        if task is not None and not task.done():
+            return await asyncio.shield(task)
+        # A cancelled owner still drains its worker before a retry can start.
+        task = asyncio.create_task(load(key))
+        pending[slot] = task
+        try:
+            return await run_shielded(task)
+        finally:
+            # A retry can replace a failed task before its owner resumes.
+            if pending.get(slot) is task:
+                del pending[slot]
+
+    return get
+
 
 # Any HTTP response, including MCP's 406 to a bare GET, proves the server is listening.
 _PROBE = """
@@ -150,38 +169,59 @@ while stack:
 _PURE_WHEEL_SUFFIXES = ("-py3-none-any.whl", "-py2.py3-none-any.whl")
 
 
-@cache
-def _package_dir(cls: type) -> str:
-    module = sys.modules.get(cls.__module__)
-    path = getattr(module, "__file__", None)
-    if path:
-        path = Path(path).resolve()
+_Module = tuple[str, str | None]
+
+
+def _module(cls: type) -> _Module:
+    name = cls.__module__
+    return name, getattr(sys.modules.get(name), "__file__", None)
+
+
+def _package_dir(module: _Module, packages: Mapping[str, list[str]]) -> str:
+    module_name, filename = module
+    if filename:
+        path = Path(filename).resolve()
         # An installed wheel owns its recorded files, even when its venv lives
         # inside an unrelated source checkout with a pyproject.toml above it.
-        for name in packages_distributions().get(cls.__module__.split(".")[0], []):
+        for name in packages.get(module_name.partition(".")[0], []):
             files = distribution(name).files or []
-            if any(Path(file.locate()).resolve() == path for file in files):
-                for file in files:
-                    if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
-                        return str(Path(file.locate()).parent)
+            # A normal wheel records this exact path. Only resolve the rest of
+            # RECORD when a symlink or a noncanonical path could be involved.
+            if not any(
+                file.name == path.name and file.locate() == path for file in files
+            ) and not any(Path(file.locate()).resolve() == path for file in files):
+                continue
+            for file in files:
+                if file.name == "WHEEL" and file.parent.suffix == ".dist-info":
+                    return str(Path(file.locate()).parent.resolve())
         for parent in path.parents:
             if parent.name in {"site-packages", "dist-packages"}:
                 break
             if (parent / "pyproject.toml").exists():
                 return str(parent)
     raise ToolsetError(
-        f"cannot package {cls.__module__!r} for a sandbox: "
+        f"cannot package {module_name!r} for a sandbox: "
         "no installed wheel or source project found"
     )
+
+
+@_cached_worker
+def _package_sources(modules: tuple[_Module, ...]) -> tuple[str, ...]:
+    # One metadata scan covers both the framework and the tool server. Key the
+    # result by module and file so generated server classes can be collected.
+    packages = packages_distributions()
+    return tuple(dict.fromkeys(_package_dir(module, packages) for module in modules))
 
 
 def _dist_name(filename: str, data: bytes) -> str | None:
     """Read the distribution Name from a built wheel or sdist archive."""
     if filename.endswith(".whl"):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            for member in archive.namelist():
-                if member.endswith(".dist-info/METADATA"):
-                    return email.message_from_bytes(archive.read(member)).get("Name")
+            for member in archive.infolist():
+                if member.filename.endswith(".dist-info/METADATA"):
+                    return email.message_from_bytes(archive.read(member.filename)).get(
+                        "Name"
+                    )
     elif filename.endswith(".tar.gz"):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for member in archive.getmembers():
@@ -217,7 +257,6 @@ def _run_package_build(
         ) from e
 
 
-@cache
 def _build_package(src: Path) -> tuple[str, bytes]:
     """Transfer installed wheel files or build a source project's pure wheel or sdist."""
     with tempfile.TemporaryDirectory(prefix="vf-package-") as directory:
@@ -233,13 +272,16 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 for entry in dist.entry_points
                 if entry.group in {"console_scripts", "gui_scripts"}
             }
+            script_dir = (
+                Path(sysconfig.get_path("scripts")).resolve() if scripts else None
+            )
+            directories = set()
             for file in files:
                 # Installers regenerate entry-point scripts for the target Python.
                 if ".." in file.parts or file.is_absolute():
                     if (
                         file.name in scripts
-                        and Path(file.locate()).parent.resolve()
-                        == Path(sysconfig.get_path("scripts")).resolve()
+                        and Path(file.locate()).parent.resolve() == script_dir
                     ):
                         continue
                     raise ToolsetError(
@@ -260,7 +302,10 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 ):
                     continue
                 target = package / file
-                target.parent.mkdir(parents=True, exist_ok=True)
+                parent = target.parent
+                if parent not in directories:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    directories.add(parent)
                 shutil.copy2(file.locate(), target)
             command = [
                 "uv",
@@ -279,24 +324,27 @@ def _build_package(src: Path) -> tuple[str, bytes]:
             # Prefer a platform-independent pure-Python wheel so target VMs skip PEP 517
             # build-backend downloads; fall back to an sdist for platform-specific builds
             # or if the speculative wheel build fails or times out.
-            wheel_dir = out / "wheel"
-            wheel_dir.mkdir()
-            wheel_result: subprocess.CompletedProcess[str] | None = None
-            try:
-                wheel_result = _run_package_build(
+            def build(kind: str, directory: Path) -> subprocess.CompletedProcess[str]:
+                return _run_package_build(
                     [
                         "uv",
                         "build",
-                        "--wheel",
+                        kind,
                         "--no-create-gitignore",
                         "--color",
                         "never",
                         "--out-dir",
-                        str(wheel_dir),
+                        str(directory),
                         ".",
                     ],
                     src,
                 )
+
+            wheel_dir = out / "wheel"
+            wheel_dir.mkdir()
+            wheel_result: subprocess.CompletedProcess[str] | None = None
+            try:
+                wheel_result = build("--wheel", wheel_dir)
             except ToolsetError as e:
                 if isinstance(e.__cause__, FileNotFoundError):
                     raise
@@ -310,23 +358,12 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 if len(wheels) == 1 and wheels[0].name.endswith(_PURE_WHEEL_SUFFIXES):
                     return wheels[0].name, wheels[0].read_bytes()
             shutil.rmtree(wheel_dir)
-            result = _run_package_build(
-                [
-                    "uv",
-                    "build",
-                    "--sdist",
-                    "--no-create-gitignore",
-                    "--color",
-                    "never",
-                    "--out-dir",
-                    str(out),
-                    ".",
-                ],
-                src,
-            )
+            result = build("--sdist", out)
         if result.returncode != 0:
             detail = "\n".join(
-                part.strip() for part in (result.stdout, result.stderr) if part.strip()
+                text[-2000:]
+                for part in (result.stdout, result.stderr)
+                if (text := part.strip())
             )
             raise ToolsetError(f"package build failed for {src}: {detail[-2000:]}")
         artifacts = [path for path in out.iterdir() if path.is_file()]
@@ -339,36 +376,17 @@ def _build_package(src: Path) -> tuple[str, bytes]:
         return artifact.name, artifact.read_bytes()
 
 
-async def _cached_package(src: Path) -> tuple[str, bytes]:
-    """Build once per source without parking waiters in the thread pool."""
-    src = src.resolve()
-    key = (src, asyncio.get_running_loop())
-    state = _PACKAGE_BUILD_STATES.get(key)
-    if state is None:
-        state = _PackageBuildState()
-        _PACKAGE_BUILD_STATES[key] = state
-    state.users += 1
-    try:
-        async with state.lock:
-            # Coordinate before entering the default executor so concurrent
-            # same-source waiters do not occupy executor threads.
-            if state.build is None:
-                state.build = asyncio.create_task(
-                    asyncio.to_thread(_build_package, src)
-                )
-            build = state.build
-            try:
-                return await asyncio.shield(build)
-            except asyncio.CancelledError:
-                # Cancelling to_thread does not stop its worker. Keep the lock until
-                # that worker exits so a replacement caller cannot overlap the build.
-                with contextlib.suppress(Exception):
-                    await build
-                raise
-    finally:
-        state.users -= 1
-        if state.users == 0 and _PACKAGE_BUILD_STATES.get(key) is state:
-            del _PACKAGE_BUILD_STATES[key]
+@dataclass(frozen=True)
+class _Package:
+    name: str
+    data: bytes
+    distribution: str | None
+
+
+@_cached_worker
+def _cached_package(src: Path) -> _Package:
+    name, data = _build_package(src)
+    return _Package(name, data, _dist_name(name, data))
 
 
 async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str:
@@ -382,10 +400,10 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
     # the tmpfs.
     # Every runtime runs commands in its working directory; not every config names it.
     runtime_cache = runtime.backend.cache
+    sources = await _package_sources((_module(ServerBase), _module(type(server))))
+    needs_share = agent_runtime.user is not None
     # Servers in the same service install into one physical environment.
     # Serialize its mutations and only remember sources after a successful install.
-    sources = dict.fromkeys((_package_dir(ServerBase), _package_dir(type(server))))
-    needs_share = agent_runtime.user is not None
     async with runtime_cache.mcp_lock:
         workdir = runtime_cache.mcp_workdir
         if workdir is None:
@@ -397,27 +415,29 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     f"directory: {located.stderr.strip()}"
                 )
             runtime_cache.mcp_workdir = workdir
-        root = str(PurePosixPath(workdir) / ".vf-src")
-        temp = str(PurePosixPath(workdir) / ".vf-tmp")
-        cache = str(PurePosixPath(workdir) / ".vf-uv-cache")
-        venv = str(PurePosixPath(workdir) / ".vf-venv")
-        python_dir = str(PurePosixPath(workdir) / ".vf-python")
-        root_q, temp_q, cache_q, venv_q = map(shlex.quote, (root, temp, cache, venv))
+        directory = PurePosixPath(workdir)
+        venv = str(directory / ".vf-venv")
+        venv_q = shlex.quote(venv)
+        python_q = shlex.quote(str(directory / ".vf-python"))
         pending = [
             source for source in sources if source not in runtime_cache.mcp_sources
         ]
         if pending:
+            root = str(directory / ".vf-src")
+            root_q = shlex.quote(root)
+            temp_q = shlex.quote(str(directory / ".vf-tmp"))
+            cache_q = shlex.quote(str(directory / ".vf-uv-cache"))
             first_install = not runtime_cache.mcp_sources
             packages = await asyncio.gather(
                 *(_cached_package(Path(source)) for source in pending)
             )
-            remotes = [f"{root}/{name}" for name, _ in packages]
+            remotes = [f"{root}/{pkg.name}" for pkg in packages]
             # Drain all remote writes before cancellation or failure releases the lock.
             write_results = await run_shielded(
                 asyncio.gather(
                     *(
-                        runtime.write(remote, data)
-                        for remote, (_, data) in zip(remotes, packages)
+                        runtime.write(remote, pkg.data)
+                        for remote, pkg in zip(remotes, packages)
                     ),
                     return_exceptions=True,
                 )
@@ -425,12 +445,7 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
             for write_result in write_results:
                 if isinstance(write_result, BaseException):
                     raise write_result
-            dist_names_raw = [_dist_name(name, data) for name, data in packages]
-            dist_names = (
-                [name for name in dist_names_raw if name is not None]
-                if all(dist_names_raw)
-                else None
-            )
+            dist_names = [pkg.distribution for pkg in packages if pkg.distribution]
             remotes_q = " ".join(shlex.quote(remote) for remote in remotes)
             parts = [
                 "set -e",
@@ -439,7 +454,8 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                 'export PATH="$HOME/.local/bin:$PATH"',
             ]
             if needs_share:
-                parts.append(f"export UV_PYTHON_INSTALL_DIR={shlex.quote(python_dir)}")
+                parts.append(f"export UV_PYTHON_INSTALL_DIR={python_q}")
+            fallback = f"uv pip install --python {venv_q} {remotes_q}"
             if first_install:
                 parts.append(_ENSURE_UV)
                 # Preserve a prebaked `.vf-venv` as-is; otherwise expose system site-packages
@@ -450,24 +466,19 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     f"if [ -x {venv_q}/bin/python ] && [ ! -e {venv_q}/.vf-system-probe ]; then vf_preexisting=1; "
                     f"else vf_preexisting=0; uv venv --allow-existing --system-site-packages {venv_q}; touch {venv_q}/.vf-system-probe; fi"
                 )
-            if dist_names is not None:
+                # Drop system packages before falling back to PyPI. Each required
+                # step runs separately so `set -e` stops on the first failure.
+                fallback = (
+                    f'if [ "$vf_preexisting" != 1 ]; then '
+                    f"uv venv --allow-existing {venv_q}; "
+                    f"rm -f {venv_q}/.vf-system-probe; fi; "
+                    f"{fallback}"
+                )
+            if len(dist_names) == len(packages):
                 names_q = " ".join(shlex.quote(name) for name in dist_names)
                 check_q = shlex.quote(_DEPS_CHECK)
-                # Keep every fallible command as a standalone statement (not inside `&&`/`||`)
-                # so POSIX `set -e` always aborts immediately on any failure.
-                fallback = f"uv pip install --python {venv_q} {remotes_q}"
-                if first_install:
-                    # Drop `--system-site-packages` before resolving from PyPI so unrelated
-                    # image packages cannot interfere with a fresh venv.
-                    fallback = (
-                        f'if [ "$vf_preexisting" != 1 ]; then '
-                        f"uv venv --allow-existing {venv_q}; "
-                        f"rm -f {venv_q}/.vf-system-probe; fi; "
-                        f"{fallback}"
-                    )
-                # Install all pending distributions in one call. Try `--no-deps --reinstall`
-                # first and accept it when every transitive dependency is already satisfied
-                # in the venv or system site-packages; otherwise resolve and install once.
+                # Keep the thin install only if the environment already satisfies
+                # every transitive dependency.
                 on_fast_pass = (
                     f"rm -f {venv_q}/.vf-system-probe" if first_install else ":"
                 )
@@ -477,13 +488,7 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
                     f"{on_fast_pass}; else {fallback}; fi"
                 )
             else:
-                if first_install:
-                    parts.append(
-                        f'if [ "$vf_preexisting" != 1 ]; then '
-                        f"uv venv --allow-existing {venv_q}; "
-                        f"rm -f {venv_q}/.vf-system-probe; fi"
-                    )
-                parts.append(f"uv pip install --python {venv_q} {remotes_q}")
+                parts.append(fallback)
             setup = "; ".join(parts)
             # Mark unshared before mutating the venv so a failed partial install
             # still forces a re-chmod on the next non-root server launch.
@@ -497,7 +502,6 @@ async def _install_in_sandbox(server: ServerBase, agent_runtime: Runtime) -> str
             runtime_cache.mcp_sources.update(pending)
         if needs_share and not runtime_cache.mcp_shared:
             # Root's uv lives in its home; copy it into the venv, open to the agent.
-            python_q = shlex.quote(python_dir)
             share = (
                 'set -e; export PATH="$HOME/.local/bin:$PATH"; '
                 f'cp "$(command -v uv)" {venv_q}/bin/uv; chmod -R a+rX {venv_q}; '
