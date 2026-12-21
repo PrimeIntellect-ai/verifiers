@@ -4300,7 +4300,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4311,9 +4311,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/3d/a5f40f7a5b1f340810300027f41252f37823980ebc4441891bb2c9122943/renderers-0.3.0.tar.gz", hash = "sha256:be5da5a079d52942e3a8386a134de3f1f2592554090abac6764256f1e8d82e30", size = 487561, upload-time = "2026-12-04T23:35:45.705Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/8b/e941e758984219fecf3c05822314acfa678ac409e972016d6cd95dc90e1f/renderers-0.4.0.tar.gz", hash = "sha256:0cf2ec75f45940dbd47f5fedb2a84628fcd9b968b1eb1641d9a074c47d8876b1", size = 515460, upload-time = "2026-12-19T02:16:54.237Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/89/eeae2e8e04ac1ab6c46241c4a2b631301bddce23fe75d817d62a43ada8d3/renderers-0.3.0-py3-none-any.whl", hash = "sha256:e39a8638843be202878ec3b2bdf0b8e04146a4e47fafafd58ae1fed0b2146a75", size = 277687, upload-time = "2026-12-04T23:35:44.503Z" },
+    { url = "https://files.pythonhosted.org/packages/03/8d/643fd1a2519feaa81416c24254d97f402e4e5d21f2a4e019e2291e703ce2/renderers-0.4.0-py3-none-any.whl", hash = "sha256:b9b38a1888e22647160bbd0eccdc95c7710475e54baf988bd623386c93190405", size = 295501, upload-time = "2026-12-19T02:16:52.379Z" },
 ]
 
 [package.optional-dependencies]
@@ -5220,7 +5220,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.0" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },
