@@ -156,11 +156,13 @@ def intercept(pid, role, policy):
             path = argv[0]
         envp = regs.r10 if at else regs.rdx
         # OpenClaw carries the approved script outside argv. Restore only the
-        # shell's -c argument; the workspace still supplies its own environment.
-        if role in ("anchor", "gateway") and argv[-2:] == [
-            "-c",
-            'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"',
-        ]:
+        # command argument; the workspace still supplies its own environment.
+        if (
+            role in ("anchor", "gateway")
+            and len(argv) >= 2
+            and argv[-2] in ("-c", "-lc")
+            and argv[-1] == 'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"'
+        ):
             key = b"OPENCLAW_EXEC_SCRIPT="
             for ptr in argv_at(mem, envp):
                 if os.pread(mem, len(key), ptr) == key:
@@ -236,7 +238,7 @@ def supervise(command, policy):
             else:
                 sig = os.WSTOPSIG(status)
             ptrace(CONT, pid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
             pass  # killed concurrently, waitpid will report the exit
 
 
