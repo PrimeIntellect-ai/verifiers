@@ -26,7 +26,7 @@ if [ ! -x "$VF_OPENCLAW_BIN" ]; then
         --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh
     bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard < "$download"
 fi
-set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.mjs')
+set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/transcript-sanitize-*.mjs')
 [ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
 "$AGENT_OPENCLAW_DIR/tools/node/bin/node" - "$1" <<'NODE'
 const fs = require("node:fs");
@@ -37,14 +37,14 @@ if (stat.size > 1_000_000) {
 }
 const source = fs.readFileSync(file, "utf8");
 // The published bundle can rename the local that holds the validated reasoning item.
-const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
+const item = source.match(/(\w+)\.summary!==void 0&&!Array\.isArray\(\1\.summary\)/)?.[1];
 if (!item) throw new Error("could not locate OpenClaw's reasoning summary validation");
 const patches = [
     [
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
     ],
-    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
+    ["type:`reasoning`,summary:[],", "type:`reasoning`,summary:" + item + ".summary??[],"],
 ];
 let patched = source;
 for (const [before, after] of patches) {
@@ -131,7 +131,7 @@ wait "$acp_pid"
 
 
 class OpenClawHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "2026.11.5"
+    version: PinnedVersion = "2026.12.17"
     """OpenClaw release to install, pinned for reproducibility."""
     dialect: Literal["auto"] = "auto"
     use_bundled_skill: bool = True

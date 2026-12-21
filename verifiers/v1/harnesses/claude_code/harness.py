@@ -14,7 +14,7 @@ from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
-ACP_VERSION = "0.108.1"
+ACP_VERSION = "0.119.0"
 CLAUDE_CONFIG_ROOT = ".vf-claude"
 # Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
 CLAUDE_PERMISSIONS = {"defaultMode": "default"}
@@ -22,7 +22,7 @@ CLAUDE_PERMISSIONS = {"defaultMode": "default"}
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
-    version: PinnedVersion = "2.1.327"
+    version: PinnedVersion = "2.1.353"
     """Claude Code release to install, pinned for reproducibility."""
 
 

@@ -51,7 +51,8 @@ HARNESSES: list[str | dict] = [
     "hermes-agent",
     "stirrup",
     "deepseek",
-    "kimi-code",
+    # Prime rejects the `prompt_cache_key` Kimi sends on chat completions.
+    {"id": "kimi-code", "dialect": "responses"},
     "pi",
     "openclaw",
     "opencode",
@@ -100,10 +101,10 @@ FORKS = {
     "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
-    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",
-    # Drops historical runtime-context messages and can relocate the current
-    # prompt's context around user turns.
-    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.11.5/src/agents/internal-runtime-context.ts#L445-L563",
+    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L92-L103",
+    # Rewrites a replayed Responses call id that lacks the `call_` prefix and drops
+    # its paired item id, so the replayed tool call differs from the sampled one.
+    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.12.17/packages/ai/src/transports/openai-responses-tool-call-id-shape.ts#L21-L51",
 }
 
 

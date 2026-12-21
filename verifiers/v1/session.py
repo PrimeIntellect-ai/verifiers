@@ -695,9 +695,16 @@ class RolloutSession:
 
     @property
     def _legacy_codex_gate(self) -> bool:
-        # These released CLIs gate tools inside a script but never gate exec itself.
+        # Releases 0.170.0 through 0.179.0 gate tools inside a script but never gate
+        # exec itself: its handler sends no PreToolUse payload for a custom tool.
+        # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/code_mode/execute_handler.rs#L246-L250
+        # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/registry.rs#L166-L175
         # Unknown releases and custom builds must consult the gate for the original ID.
-        return self.codex_version in {"0.170.0", "0.171.0", "0.172.0"}
+        try:
+            version = tuple(int(part) for part in (self.codex_version or "").split("."))
+        except ValueError:
+            return False
+        return (0, 170, 0) <= version <= (0, 179, 0)
 
     def _link_codex_handoff(self, node: int) -> None:
         """Connect a resumed prompt to the checkpoint whose text Codex copied."""
