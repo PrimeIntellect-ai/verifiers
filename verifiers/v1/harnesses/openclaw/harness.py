@@ -6,7 +6,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import DOWNLOAD, ensure_installed, remove_dir
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -17,12 +17,14 @@ logger = get_logger(__name__)
 # OpenClaw and its bundled Node runtime exceed the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
 OPENCLAW_BIN = f"{OPENCLAW_DIR}/bin/openclaw"
-SETUP = r"""
+SETUP = (
+    DOWNLOAD
+    + r"""
 set -e
 if [ ! -x "$VF_OPENCLAW_BIN" ]; then
-    command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-    curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh \
-        | bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard
+    download_release "$AGENT_OPENCLAW_DIR" install.sh --retry-max-time 60 \
+        --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh
+    bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard < "$download"
 fi
 set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.mjs')
 [ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
@@ -63,6 +65,7 @@ if (patched !== source) {
 }
 NODE
 """
+)
 
 # OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
 # it in a scratch config a check for whether its catalog knows the model.

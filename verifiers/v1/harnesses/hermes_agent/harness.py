@@ -8,7 +8,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import DOWNLOAD, ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
@@ -21,9 +21,10 @@ HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}-{digest}"
 INSTALL = f"""
 set -e
 {_ENSURE_UV}
-command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/refs/tags/$AGENT_HERMES_VERSION.tar.gz" \\
-    | tar -xz --strip-components=1 -C "$AGENT_HERMES_DIR"
+{DOWNLOAD}
+download_release "$AGENT_HERMES_DIR" hermes.tar.gz --retry-max-time 60 \\
+    "https://github.com/NousResearch/hermes-agent/archive/refs/tags/$AGENT_HERMES_VERSION.tar.gz"
+tar -xzf "$download" --strip-components=1 -C "$AGENT_HERMES_DIR"
 # Replay reasoning_content and reasoning_details (not the duplicated `reasoning` alias) on custom routes.
 # Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L733
 sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\\

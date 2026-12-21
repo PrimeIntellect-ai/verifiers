@@ -8,7 +8,7 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import RELEASE, ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
@@ -36,6 +36,7 @@ ENV_AGENT_DIR = "PRIME_AGENT_CODING_AGENT_DIR"
 INSTALL = (
     "set -e\n"
     + _ENSURE_UV
+    + RELEASE
     + r"""
 prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
@@ -47,26 +48,12 @@ if [ ! -x "$prefix/bin/prime-agent" ]; then
         Darwin-arm64) platform=darwin-arm64; sha=ded8f71d6498a5e7bad968da1db99bf4d7b11447f2104fab5772426fdcd7a0a5 ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
-    command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; } || apk add --no-cache curl ca-certificates
     release_url="$AGENT_PRIME_AGENT_GITHUB_RELEASE_URL/v$PRIME_AGENT_RELEASE_VERSION"
     tarball="prime-agent-$PRIME_AGENT_RELEASE_VERSION-$platform.tar.gz"
-    download_dir="$(mktemp -d "$AGENT_PRIME_AGENT_DIR/install.XXXXXX")"
-    trap 'rm -rf "$download_dir"' EXIT
-    # Retry in the shell: task images may have curl older than 7.71.
-    for attempt in 1 2 3 4 5 6; do
-        curl -fsSL "$release_url/$tarball" -o "$download_dir/$tarball" && break
-        [ "$attempt" -lt 6 ] || exit 1
-        echo "Retrying prime-agent download in ${attempt}s (attempt $((attempt + 1))/6)" >&2
-        sleep "$attempt"
-    done
-    printf '%s  %s\n' "$sha" "$tarball" > "$download_dir/SHA256SUMS"
-    if command -v sha256sum >/dev/null; then
-        (cd "$download_dir" && sha256sum -c SHA256SUMS)
-    else
-        (cd "$download_dir" && shasum -a 256 -c SHA256SUMS)
-    fi
+    download_release "$AGENT_PRIME_AGENT_DIR" "$tarball" --retry-all-errors "$release_url/$tarball"
+    verify_release 256 "$sha"
     mkdir "$download_dir/bin"
-    tar -xzf "$download_dir/$tarball" -C "$download_dir/bin"
+    tar -xzf "$download" -C "$download_dir/bin"
     [ "$("$download_dir/bin/prime-agent" --version)" = "$PRIME_AGENT_RELEASE_VERSION" ]
     mkdir -p "$prefix"
     mv "$download_dir/bin" "$prefix/bin"
