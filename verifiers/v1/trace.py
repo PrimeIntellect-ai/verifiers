@@ -476,17 +476,24 @@ SECURITY_EVENTS_KEY = "security_events"
 SECURITY_EVENT_COUNTS_KEY = "security_event_counts"
 
 
-def record_security_event(trace: "Trace", kind: str, **details: Any) -> None:
+def record_security_event(
+    trace: Trace, kind: str, *, count: int = 1, **details: Any
+) -> None:
     """Record a bounded containment/security event onto `trace.info`.
 
     Leaves `trace.info` untouched when no security events occur. Exact counts per kind
     are always tracked in `trace.info["security_event_counts"]` even past the detail cap.
+    Pass `count > 1` with no details to record overflow counts accurately.
     """
+    if count <= 0:
+        return
     counts = trace.info.setdefault(SECURITY_EVENT_COUNTS_KEY, {})
-    counts[kind] = int(counts.get(kind, 0)) + 1
+    counts[kind] = int(counts.get(kind, 0)) + count
     events = trace.info.setdefault(SECURITY_EVENTS_KEY, [])
-    if len(events) < MAX_SECURITY_EVENTS:
+    if details and len(events) < MAX_SECURITY_EVENTS:
         events.append({"kind": kind, **details})
+    elif not details and count == 1 and len(events) < MAX_SECURITY_EVENTS:
+        events.append({"kind": kind})
 
 
 class ModelCall(BaseModel):

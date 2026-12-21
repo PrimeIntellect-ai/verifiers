@@ -340,6 +340,12 @@ class DockerBackend(RuntimeBackend):
         if self.config.pids_limit is not None:
             options += ["--pids-limit", str(self.config.pids_limit)]
         if self.config.oci_runtime is not None:
+            if _LINUX and self._restricted and self.config.oci_runtime == "runsc":
+                raise SandboxError(
+                    "oci_runtime='runsc' is not supported with network-restricted Docker "
+                    "containers on Linux because gVisor's isolated loopback cannot share "
+                    "the host egress proxy listener socket"
+                )
             options += ["--runtime", self.config.oci_runtime]
         if self.config.cpu is not None:
             options += ["--cpus", str(self.config.cpu)]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import ipaddress
 import math
 import shlex
 import tempfile
@@ -216,6 +217,17 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
     )
 
 
+def _canonical_egress_entry(entry: str) -> str:
+    """Normalize an egress allowlist/denylist entry so host IPs match Prime's CIDR form."""
+    text = entry.strip().lower()
+    if not text:
+        return ""
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError:
+        return text.rstrip(".")
+
+
 def _egress_policy_matches(current: Any, requested: dict[str, list[str]]) -> bool:
     """Verify the platform's reported `SandboxEgressPolicy` matches what we requested."""
     allowlist = getattr(current, "allowlist", None)
@@ -228,14 +240,15 @@ def _egress_policy_matches(current: Any, requested: dict[str, list[str]]) -> boo
         return (
             allowlist is not None
             and denylist is None
-            and {e.lower() for e in allowlist}
-            == {e.lower() for e in requested["allow"]}
+            and {_canonical_egress_entry(e) for e in allowlist}
+            == {_canonical_egress_entry(e) for e in requested["allow"]}
         )
     if "deny" in requested:
         return (
             allowlist is None
             and denylist is not None
-            and {e.lower() for e in denylist} == {e.lower() for e in requested["deny"]}
+            and {_canonical_egress_entry(e) for e in denylist}
+            == {_canonical_egress_entry(e) for e in requested["deny"]}
         )
     return False
 

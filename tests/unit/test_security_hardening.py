@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any
 
@@ -238,20 +239,22 @@ async def test_mcp_proxy_enforces_in_flight_limit(monkeypatch) -> None:
             session = _session("http://127.0.0.1:9999/v1")
             secret, state = server.register(session)
             try:
-                async with server.proxy_mcp(
-                    secret, f"http://127.0.0.1:{port}/mcp"
-                ) as proxy_url:
-                    async with aiohttp.ClientSession() as http:
-                        first = asyncio.create_task(http.post(proxy_url, json={}))
-                        await started.wait()
-                        async with http.post(proxy_url, json={}) as second:
-                            assert second.status == 429
-                        release.set()
-                        resp = await first
-                        assert resp.status == 200
-                        assert session.trace.info[SECURITY_EVENT_COUNTS_KEY] == {
-                            "mcp_rate_limited": 1
-                        }
+                async with (
+                    server.proxy_mcp(
+                        secret, f"http://127.0.0.1:{port}/mcp"
+                    ) as proxy_url,
+                    aiohttp.ClientSession() as http,
+                ):
+                    first = asyncio.create_task(http.post(proxy_url, json={}))
+                    await started.wait()
+                    async with http.post(proxy_url, json={}) as second:
+                        assert second.status == 429
+                    release.set()
+                    resp = await first
+                    assert resp.status == 200
+                    assert session.trace.info[SECURITY_EVENT_COUNTS_KEY] == {
+                        "mcp_rate_limited": 1
+                    }
             finally:
                 server.unregister(secret, state)
     finally:
@@ -318,12 +321,13 @@ async def test_docker_backend_applies_unconditional_hardening_flags(
     backend = DockerBackend(DockerConfig(oci_runtime="runsc", pids_limit=512))
     await backend.start()
     run_cmd = next(cmd for cmd in captured_commands if cmd[:2] == ("docker", "run"))
-    assert ("--security-opt", "no-new-privileges") in list(zip(run_cmd, run_cmd[1:]))
-    assert ("--cap-drop", "NET_ADMIN") in list(zip(run_cmd, run_cmd[1:]))
-    assert ("--cap-drop", "NET_RAW") in list(zip(run_cmd, run_cmd[1:]))
-    assert ("--cap-drop", "MKNOD") in list(zip(run_cmd, run_cmd[1:]))
-    assert ("--pids-limit", "512") in list(zip(run_cmd, run_cmd[1:]))
-    assert ("--runtime", "runsc") in list(zip(run_cmd, run_cmd[1:]))
+    run_pairs = list(pairwise(run_cmd))
+    assert ("--security-opt", "no-new-privileges") in run_pairs
+    assert ("--cap-drop", "NET_ADMIN") in run_pairs
+    assert ("--cap-drop", "NET_RAW") in run_pairs
+    assert ("--cap-drop", "MKNOD") in run_pairs
+    assert ("--pids-limit", "512") in run_pairs
+    assert ("--runtime", "runsc") in run_pairs
     assert "net.ipv6.conf.all.disable_ipv6=1" not in run_cmd
 
     # Restricted DockerConfig additionally disables IPv6; pids_limit=None omits --pids-limit.
@@ -335,9 +339,14 @@ async def test_docker_backend_applies_unconditional_hardening_flags(
         cmd for cmd in captured_commands if cmd[:2] == ("docker", "run")
     )
     assert ("--sysctl", "net.ipv6.conf.all.disable_ipv6=1") in list(
-        zip(restricted_cmd, restricted_cmd[1:])
+        pairwise(restricted_cmd)
     )
     assert "--pids-limit" not in restricted_cmd
+
+    # Linux + restricted network + runsc fails closed because gVisor cannot share the loopback listener.
+    monkeypatch.setattr(docker_module, "_LINUX", True)
+    with pytest.raises(SandboxError, match="oci_runtime='runsc'"):
+        await DockerBackend(DockerConfig(allow=[], oci_runtime="runsc")).start()
 
 
 def test_prime_boot_offline_validation_and_request(monkeypatch) -> None:
@@ -384,3 +393,131 @@ def test_record_security_event_caps_details_but_keeps_exact_counts() -> None:
         "egress_blocked": MAX_SECURITY_EVENTS + 10
     }
     assert len(trace.info[SECURITY_EVENTS_KEY]) == MAX_SECURITY_EVENTS
+
+
+def test_prime_egress_policy_matches_canonical_cidr() -> None:
+    # Prime platform returns host IPs in canonical /32 (or /128) CIDR form.
+    policy = SimpleNamespace(
+        allowlist=["127.0.0.1/32", "PYPI.ORG", "::1/128"],
+        denylist=None,
+    )
+    assert prime_module._egress_policy_matches(
+        policy, {"allow": ["127.0.0.1", "pypi.org.", "::1"]}
+    )
+    deny_policy = SimpleNamespace(
+        allowlist=None,
+        denylist=["169.254.169.254/32"],
+    )
+    assert prime_module._egress_policy_matches(
+        deny_policy, {"deny": ["169.254.169.254"]}
+    )
+
+
+def test_prime_boot_offline_composes_with_unrestricted_task_network() -> None:
+    cfg = PrimeConfig(allow=[], boot_offline=True)
+    composed = cfg.with_task_network_policy(NetworkPolicyConfig(allow=["*"]))
+    assert composed.allow == []
+    assert composed.boot_offline is True
+
+
+async def test_models_endpoint_coalesces_concurrent_failures_and_isolates_cookies() -> (
+    None
+):
+    calls = 0
+    seen_cookies: list[str | None] = []
+    release = asyncio.Event()
+
+    async def models_handler(request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        seen_cookies.append(request.headers.get("Cookie"))
+        if calls == 1:
+            await release.wait()
+            return web.Response(status=503, text="upstream down")
+        return web.json_response(
+            {"data": [{"id": "m"}]},
+            headers={"Set-Cookie": "session=secret-cookie; Path=/"},
+        )
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with InterceptionServer() as server:
+            s1 = _session(f"http://127.0.0.1:{port}/v1")
+            s2 = _session(f"http://127.0.0.1:{port}/v1")
+            sec1, st1 = server.register(s1)
+            sec2, st2 = server.register(s2)
+            try:
+                async with aiohttp.ClientSession() as http:
+                    # Two concurrent requests share one failing upstream call.
+                    t1 = asyncio.create_task(
+                        http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec1}"},
+                        )
+                    )
+                    t2 = asyncio.create_task(
+                        http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec2}"},
+                        )
+                    )
+                    while calls < 1:
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)
+                    release.set()
+                    r1, r2 = await asyncio.gather(t1, t2)
+                    assert r1.status == 503
+                    assert r2.status == 503
+                    assert calls == 1
+
+                    # Subsequent request to a different endpoint config never replays cookies.
+                    s3 = _session(f"http://localhost:{port}/v1")
+                    sec3, st3 = server.register(s3)
+                    try:
+                        async with http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec1}"},
+                        ) as ok1:
+                            assert ok1.status == 200
+                        async with http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec3}"},
+                        ) as ok2:
+                            assert ok2.status == 200
+                    finally:
+                        server.unregister(sec3, st3)
+                assert all(cookie is None for cookie in seen_cookies)
+            finally:
+                server.unregister(sec1, st1)
+                server.unregister(sec2, st2)
+    finally:
+        await runner.cleanup()
+
+
+def test_egress_proxy_drain_preserves_overflow_counts() -> None:
+    proxy = EgressProxy(NetworkPolicy(NetworkPolicyConfig(allow=["pypi.org"]), []))
+    total = MAX_SECURITY_EVENTS + 42
+    for idx in range(total):
+        proxy._record_blocked(
+            method="GET",
+            scheme="http",
+            host=f"evil-{idx}.example",
+            port=80,
+            reason="policy",
+        )
+    events = proxy.drain_security_events()
+    trace = _trace()
+    for event in events:
+        kind = str(event.get("kind", "security_event"))
+        count = int(event.get("_count", 1))
+        details = {k: v for k, v in event.items() if k not in ("kind", "_count")}
+        record_security_event(trace, kind, count=count, **details)
+    assert trace.info[SECURITY_EVENT_COUNTS_KEY] == {"egress_blocked": total}
+    assert len(trace.info[SECURITY_EVENTS_KEY]) == MAX_SECURITY_EVENTS
+    assert proxy.drain_security_events() == []

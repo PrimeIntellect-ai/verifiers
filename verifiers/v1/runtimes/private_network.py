@@ -216,7 +216,7 @@ async def private_network(
             backend = make_backend(config, f"{workspace.name}-{tags[name]}")
             assert isinstance(backend, PrimeBackend)
             backend.lan = (network_id, memberships[name])
-            backend.boot_offline = name in offline
+            backend.boot_offline = backend.boot_offline or (name in offline)
             # Pushed before `start()`: a failed start may already hold a paid sandbox.
             stack.push_async_callback(backend.stop)
             return backend

@@ -111,10 +111,13 @@ class NetworkPolicyConfig(BaseConfig):
 
     def with_task_network_policy(self, network: "NetworkPolicyConfig") -> Self:
         values = self.model_dump()
-        # Intersection must not erase syntax the runtime cannot enforce.
-        task = type(self).model_validate(
-            {**values, "allow": network.allow, "block": network.block}
-        )
+        # Validate the task's network rules against this runtime's rule syntax without
+        # triggering post-composition invariants (e.g. `boot_offline` requiring a
+        # restricted effective policy) on the pre-intersection task override.
+        probe = {**values, "allow": network.allow, "block": network.block}
+        if "boot_offline" in probe:
+            probe["boot_offline"] = False
+        task = type(self).model_validate(probe)
         allow, block = task.allow, task.block
         if "*" in allow:
             allow = self.allow

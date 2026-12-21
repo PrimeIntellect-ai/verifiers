@@ -136,6 +136,7 @@ class EgressProxy:
         self._callback_tokens: dict[_Callback, str] = {}
         self._handlers: set[asyncio.Task] = set()
         self._blocked_events: list[dict[str, Any]] = []
+        self._undrained_blocked_count: int = 0
         self.blocked_count: int = 0
         self.server: asyncio.Server | None = None
         self.port = 0
@@ -151,6 +152,7 @@ class EgressProxy:
         sni: str | None = None,
     ) -> None:
         self.blocked_count += 1
+        self._undrained_blocked_count += 1
         event: dict[str, Any] = {
             "kind": "egress_blocked",
             "method": method,
@@ -174,7 +176,11 @@ class EgressProxy:
 
     def drain_security_events(self) -> list[dict[str, Any]]:
         events = list(self._blocked_events)
+        overflow = max(0, self._undrained_blocked_count - len(events))
         self._blocked_events.clear()
+        self._undrained_blocked_count = 0
+        if overflow:
+            events.append({"kind": "egress_blocked", "_count": overflow})
         return events
 
     def callback_url(self, url: str, host_alias: str = HOST_ALIAS) -> str:

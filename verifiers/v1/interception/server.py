@@ -437,7 +437,9 @@ class InterceptionServer(Interception):
         self.mcp_routes: dict[str, _MCPRoute] = {}
         self._quotas: dict[int, _SessionQuota] = {}
         self._models_cache: dict[tuple[str, str], tuple[float, int, bytes]] = {}
-        self._models_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._models_inflight: dict[
+            tuple[str, str], asyncio.Future[tuple[int, bytes, str | None]]
+        ] = {}
         self.state_service_secrets = frozenset(state_service_secrets)
         self.config = config or InterceptionServerConfig()
         self.tunnel: Tunnel | None = (
@@ -1424,6 +1426,8 @@ class InterceptionServer(Interception):
     def _models_http_client(self) -> httpx.AsyncClient:
         if self._models is None:
             # Bound threshold discovery so a hung provider can't stall the rollout.
+            # `shared_httpx` preserves default `trust_env=True` while rejecting response
+            # cookies so cookies never leak across endpoint configs.
             self._models = shared_httpx(
                 self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
             )
@@ -1513,16 +1517,11 @@ class InterceptionServer(Interception):
                 status=cached[1],
                 content_type="application/json",
             )
-        lock = self._models_locks.setdefault(cache_key, asyncio.Lock())
-        async with lock:
-            now = time.monotonic()
-            cached = self._models_cache.get(cache_key)
-            if cached is not None and now - cached[0] < MODELS_CACHE_TTL_SECONDS:
-                return web.Response(
-                    body=cached[2],
-                    status=cached[1],
-                    content_type="application/json",
-                )
+        inflight = self._models_inflight.get(cache_key)
+        if inflight is None:
+            loop = asyncio.get_running_loop()
+            inflight = loop.create_future()
+            self._models_inflight[cache_key] = inflight
             headers = httpx.Headers(resolve_headers(config))
             headers.update(dialect.auth_headers(resolve_api_key(config)))
             try:
@@ -1533,27 +1532,40 @@ class InterceptionServer(Interception):
                 logger.warning(
                     "Models call failed - %s: %s", type(e).__name__, clip(str(e))
                 )
-                return _error_response(dialect, str(e), status=502)
-            if 200 <= upstream.status_code < 300:
-                if (
-                    cache_key not in self._models_cache
-                    and len(self._models_cache) >= MODELS_CACHE_MAX_ENTRIES
-                ):
-                    oldest = min(
-                        self._models_cache, key=lambda key: self._models_cache[key][0]
+                result: tuple[int, bytes, str | None] = (502, b"", str(e))
+            except BaseException as e:
+                if not inflight.done():
+                    inflight.set_exception(e)
+                self._models_inflight.pop(cache_key, None)
+                raise
+            else:
+                if 200 <= upstream.status_code < 300:
+                    if (
+                        cache_key not in self._models_cache
+                        and len(self._models_cache) >= MODELS_CACHE_MAX_ENTRIES
+                    ):
+                        oldest = min(
+                            self._models_cache,
+                            key=lambda key: self._models_cache[key][0],
+                        )
+                        self._models_cache.pop(oldest, None)
+                    self._models_cache[cache_key] = (
+                        time.monotonic(),
+                        upstream.status_code,
+                        upstream.content,
                     )
-                    self._models_cache.pop(oldest, None)
-                    old_lock = self._models_locks.get(oldest)
-                    if old_lock is not None and not old_lock.locked():
-                        self._models_locks.pop(oldest, None)
-                self._models_cache[cache_key] = (
-                    time.monotonic(),
-                    upstream.status_code,
-                    upstream.content,
-                )
+                result = (upstream.status_code, upstream.content, None)
+            if not inflight.done():
+                inflight.set_result(result)
+            self._models_inflight.pop(cache_key, None)
+        else:
+            result = await asyncio.shield(inflight)
+        status_code, body, error = result
+        if error is not None:
+            return _error_response(dialect, error, status=status_code)
         return web.Response(
-            body=upstream.content,
-            status=upstream.status_code,
+            body=body,
+            status=status_code,
             content_type="application/json",
         )
 
