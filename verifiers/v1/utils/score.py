@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from math_verify import parse, verify
@@ -24,16 +25,22 @@ def extract_boxed_answer(text: str, strict: bool = False) -> str:
     if start == -1:
         return "" if strict else text
 
-    # Regex is the wrong tool for nested braces, so walk the final box by hand.
+    # Begin the depth walk at the first close and avoid copying trailing prose.
     answer_start = start + len(BOXED_START)
-    depth = 1
-    for index, char in enumerate(text[answer_start:], start=answer_start):
+    end = text.find("}", answer_start)
+    if end == -1:
+        return "" if strict else text
+    depth = text.count("{", answer_start, end)
+    if not depth:
+        return text[answer_start:end]
+    for index in range(end + 1, len(text)):
+        char = text[index]
         if char == "{":
             depth += 1
         elif char == "}":
             depth -= 1
-        if depth == 0:
-            return text[answer_start:index]
+            if not depth:
+                return text[answer_start:index]
 
     return "" if strict else text
 
@@ -48,33 +55,48 @@ async def read_answer_file_or_last_reply(
     return answer or trace.last_reply
 
 
+def _answer_text(content: str | None) -> str | None:
+    """Skip reasoning without copying the discarded prefix."""
+    if not content:
+        return None
+    end = content.rfind("</think>")
+    if end >= 0:
+        return content[end + len("</think>") :]
+    return None if "<think>" in content else content
+
+
 def parse_judge_choice(
     content: str | None, choices: Sequence[str] = ("A", "B", "C")
 ) -> str | None:
-    if not content or ("<think>" in content and "</think>" not in content):
+    answer = _answer_text(content)
+    if answer is None:
         return None
 
-    text = content.rsplit("</think>", 1)[-1].strip()
+    text = answer.strip()
     text_upper = text.upper()
     choices_by_upper = {choice.upper(): choice for choice in choices}
-    allowed = "|".join(re.escape(choice) for choice in choices_by_upper)
+    if len(text_upper) == 1 and text_upper.isalnum():
+        return choices_by_upper.get(text_upper)
+    allowed = "|".join(map(re.escape, choices_by_upper))
     choice_re = rf"(?<!\w)({allowed})(?!\w)"
     horizontal_space = r"[^\S\n]"
+    # Keep trailing whitespace inside each optional group. Adjacent runs of
+    # whitespace would retry every possible split when a choice is missing.
     final_choices = re.findall(
         rf"^{horizontal_space}*FINAL{horizontal_space}+"
         rf"(?:JUDGMENT|ANSWER|VERDICT){horizontal_space}*"
-        rf"(?:IS{horizontal_space}*)?[:\-]?{horizontal_space}*{choice_re}",
+        rf"(?:IS{horizontal_space}*)?(?:[:-]{horizontal_space}*)?{choice_re}",
         text_upper,
         re.MULTILINE,
     )
     if final_choices:
         return choices_by_upper.get(final_choices[-1])
 
-    text = extract_boxed_answer(text, strict=True).strip() or text
-    text_upper = text.upper()
+    if boxed := extract_boxed_answer(text, strict=True).strip():
+        text_upper = boxed.upper()
     verdict_re = (
-        r"(?:^|\n)\s*(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
-        r"JUDGMENT|VERDICT|ANSWER)\s*(?:IS\s*)?[:\-]?\s*"
+        rf"(?:^|\n){horizontal_space}*(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
+        r"JUDGMENT|VERDICT|ANSWER)\s*(?:IS\s*)?(?:[:-]\s*)?"
     )
 
     verdict = re.search(verdict_re, text_upper)
@@ -89,10 +111,9 @@ def parse_judge_choice(
 def verify_boxed_math_answer(
     response: str | None, answer: str, *, timeout_seconds: int = 5
 ) -> float:
-    if not response or ("<think>" in response and "</think>" not in response):
+    prediction_text = _answer_text(response)
+    if prediction_text is None:
         return 0.0
-
-    prediction_text = response.rsplit("</think>", 1)[-1]
     prediction = extract_boxed_answer(prediction_text, strict=True).strip()
     gold = (extract_boxed_answer(answer, strict=True) or answer).strip()
     if not prediction or not gold:
@@ -122,13 +143,8 @@ def compare_stdout_results(
     if exec_stdout.strip() == expected.strip():
         return True
 
-    actual_lines = [line.strip() for line in exec_stdout.splitlines() if line.strip()]
-    expected_lines = [line.strip() for line in expected.splitlines() if line.strip()]
-    if actual_lines == expected_lines:
-        return True
-
-    actual_tokens = [token for line in actual_lines for token in line.split()]
-    expected_tokens = [token for line in expected_lines for token in line.split()]
+    actual_tokens = exec_stdout.split()
+    expected_tokens = expected.split()
     if actual_tokens == expected_tokens:
         return True
     if len(actual_tokens) != len(expected_tokens) or not actual_tokens:
@@ -140,7 +156,7 @@ def compare_stdout_results(
         expected_numbers = [Decimal(token) for token in expected_tokens]
     except (InvalidOperation, ValueError):
         return False
-    if not all(number.is_finite() for number in actual_numbers + expected_numbers):
+    if not all(map(Decimal.is_finite, chain(actual_numbers, expected_numbers))):
         return False
 
     limit = Decimal(str(tolerance))
@@ -165,13 +181,14 @@ def parse_pytest_outcomes(output: str | None) -> dict[str, str]:
         if test_id.startswith("["):
             continue
 
-        # These summary rows append " - <reason>"; passing node ids do not.
-        if outcome in ("FAILED", "ERROR", "XFAIL", "XPASS") and " - " in test_id:
-            parts = test_id.split(" - ")
-            for index in range(1, len(parts)):
-                node_id = " - ".join(parts[:index])
-                if node_id.count("[") == node_id.count("]"):
-                    test_id = node_id
+        # A parameterized node ID can itself contain the reason separator.
+        if outcome in ("FAILED", "ERROR", "XFAIL", "XPASS"):
+            start = depth = 0
+            while (end := test_id.find(" - ", start)) != -1:
+                depth += test_id.count("[", start, end) - test_id.count("]", start, end)
+                if not depth:
+                    test_id = test_id[:end]
                     break
+                start = end + 3
         outcomes[test_id.rstrip()] = outcome
     return outcomes
