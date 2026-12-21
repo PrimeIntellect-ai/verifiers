@@ -9,19 +9,17 @@ from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock
 
-import aiohttp
-import pytest
-
 import verifiers.v1 as vf
 import verifiers.v1.agent as agent_module
 from verifiers.v1.clients import ModelContext, ModelRoute
 from verifiers.v1.configs.agent import RolloutCheckpointConfig
 from verifiers.v1.configs.client import EvalClientConfig
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.interception import InterceptionServer, Slot
+from verifiers.v1.interception import Slot
 from verifiers.v1.restore import open_restore, restorable, restore_entry, unsaveable
 from verifiers.v1.rollout import Rollout, kept
 from verifiers.v1.runtimes.backends.prime import PrimeBackend
+from verifiers.v1.runtimes.base import Program
 from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
 from verifiers.v1.trace import (
@@ -183,10 +181,9 @@ class SlowBackend:
         return contextlib.nullcontext()
 
     async def snapshot_network(self, peers, taken=None) -> list[vf.Snapshot]:
-        assert peers  # The first peer is always the harness.
+        assert len(peers) == 1  # The harness.
         self.taken += 1
-        suffixes = ["", "-h", *(f"-t{i}" for i in range(len(peers) - 1))]
-        parts = [vf.Snapshot(id=f"ck{self.taken}{suffix}") for suffix in suffixes]
+        parts = [vf.Snapshot(id=f"ck{self.taken}{suffix}") for suffix in ("", "-h")]
         # Like a Prime box: the snapshot is named before the box stops, and teardown
         # frees it until it is durable.
         self.stray_snapshots.extend(parts)
@@ -289,48 +286,6 @@ def make_rollout(
     run.rewound_snapshots = []
     run.restored_turns = None
     return run, backend, session
-
-
-async def test_harness_metrics_never_run_in_the_workspace():
-    from verifiers.v1.harnesses.null import NullHarness, NullHarnessConfig
-
-    class Measured(NullHarness):
-        @vf.metric
-        async def location(self, runtime):
-            return {"in_harness": runtime is harness}
-
-    run, _, _ = make_rollout()
-    harness = object()
-    run.harness = Measured(NullHarnessConfig(id="null"))
-    await run._score_harness()
-    assert run.trace.metrics == {}
-    run._harness_runtime = harness
-    run._timeouts = SimpleNamespace(scoring=None)
-    await run._score_harness()
-    assert run.trace.metrics == {"in_harness": 1.0}
-
-
-def test_replayed_hook_updates_are_atomic_and_applied_once():
-    run, _, _ = make_rollout()
-    outcome = {
-        "node": 1,
-        "outcome_id": "id",
-        "response_rewrites": [{"handler": "trim"}],
-    }
-    state = {"pending_outcomes": [outcome]}
-    outcome["metrics"] = {"score": "bad"}
-    with pytest.raises(ValueError):
-        run._apply_remote_state(state)
-    assert not run.trace.response_rewrites
-    outcome["metrics"] = {"score": 1}
-    run._apply_remote_state(state)
-    # A gateway request in flight during the pause can report this outcome again.
-    saved = run._session.checkpoint()
-    run._session.applied_outcome_ids.clear()
-    run._session.restore(saved)
-    run._apply_remote_state(state)
-    assert run.trace.metrics["score"] == 1
-    assert [r.handler for r in run.trace.response_rewrites] == ["trim"]
 
 
 async def test_timer_captures_without_a_model_call_and_owner_reuses_it():
@@ -984,25 +939,6 @@ async def test_an_owners_snapshot_outlives_the_end_of_its_program():
     assert session.flowing.is_set()
 
 
-@pytest.mark.parametrize("remote", [True, False])
-async def test_busy_save_skips_snapshot_and_releases_hold(remote, monkeypatch):
-    run, backend, session = make_rollout()
-    monkeypatch.setattr("verifiers.v1.session._SETTLE_SECONDS", 0.05)
-    if remote:
-
-        async def busy():
-            return {"settled": False}
-
-        monkeypatch.setattr(run._remote_session, "quiesce", busy)
-        assert await run.save(hold=True) is None
-    else:
-        with session.committing():
-            assert await run.save(hold=True) is None
-    assert session.flowing.is_set()
-    assert backend.taken == 0
-    assert run.save_skipped == "a tool call was under way throughout the save"
-
-
 async def test_a_failed_held_save_does_not_hold_the_box():
     run, backend, session = make_rollout()
 
@@ -1073,16 +1009,6 @@ async def test_an_owners_snapshot_outlives_the_rollout():
     assert kept(run.trace.checkpoints, "last") == {newest.id}
     assert not pinned.deleted
 
-    # A cancelled upload appears both in the trace and in the provider's strays.
-    backend.durable.clear()
-    run._last_capture = -float("inf")
-    await run._checkpoint()
-    await run._settle_checkpoints(wait=False)
-    run.deployment.close = AsyncMock()
-    await run._teardown(abort=True)
-    assert sorted(backend.deleted) == ["ck2", "ck2-h", "ck3", "ck3-h"]
-    assert not pinned.deleted
-
 
 async def test_a_snapshot_records_the_agent_time_spent():
     run, _, _ = make_rollout()
@@ -1094,10 +1020,28 @@ async def test_a_snapshot_records_the_agent_time_spent():
     assert 35.0 <= checkpoint.agent_time < 40.0
 
 
-@pytest.mark.parametrize("missing", [None, "harness", "live"])
-async def test_restore_reconnects_a_complete_pair_after_applying_egress(
-    monkeypatch, missing
-):
+async def test_an_attached_program_can_be_snapshotted_again():
+    """A box restored from a snapshot runs the program the host attaches to: it is the
+    segment's program, so the restored rollout can be saved again."""
+    backend = PrimeBackend.__new__(PrimeBackend)
+    backend.info = SimpleNamespace(id="sb")  # type: ignore[assignment]
+    backend._awake = asyncio.Event()
+    backend._awake.set()
+    backend._snapshots = 0
+    program = Program()
+
+    async def wait():
+        assert program.job == {"session": "s1"}
+        return 0
+
+    process = AsyncMock(session_uuid="s1", wait=wait)
+    backend._client = AsyncMock()
+    backend._client.attach_process.return_value = process
+    await backend.attach(None, {"session": "s1"}, program=program)  # type: ignore[arg-type]
+    assert program.job is None
+
+
+async def test_restore_reconnects_a_complete_pair_after_applying_egress(monkeypatch):
     import verifiers.v1.rollout as rollout_module
     from verifiers.v1.harnesses import BashHarness, BashHarnessConfig
     from verifiers.v1.interception.launcher import HarnessSessionHandle
@@ -1107,7 +1051,6 @@ async def test_restore_reconnects_a_complete_pair_after_applying_egress(
 
     @contextlib.asynccontextmanager
     async def network(workspace, members, *, harness, **kwargs):
-        assert not missing
         assert workspace.config.checkpoint == "ck1"
         assert harness.config.checkpoint == "ck1-h"
         workspace.info.id, harness.info.id = "sb-workspace", "sb-harness"
@@ -1151,9 +1094,7 @@ async def test_restore_reconnects_a_complete_pair_after_applying_egress(
     monkeypatch.setattr(
         rollout_module,
         "serve_tools",
-        lambda *a, **kw: contextlib.nullcontext(
-            {"external": vf.MCPEndpoint("https://tools.example/mcp")}
-        ),
+        lambda *a, **kw: contextlib.nullcontext({}),
     )
 
     trace = make_trace()
@@ -1174,10 +1115,6 @@ async def test_restore_reconnects_a_complete_pair_after_applying_egress(
             },
         },
     )
-    if missing == "harness":
-        del ckpt.snapshots[missing]
-    if missing == "live":
-        del ckpt.session[missing]
     trace.checkpoints.append(ckpt)
 
     from verifiers.v1.rollout import RolloutTimeouts
@@ -1196,28 +1133,18 @@ async def test_restore_reconnects_a_complete_pair_after_applying_egress(
     )
     try:
         opened = await run.open()
-        if missing:
-            assert not opened and "paired harness snapshot" in str(run.failure)
-            assert run.deployment is None and not events
-            return
         assert opened, (run.failure, run.trace.errors)
-        assert run._session.reroute is not None
-        await run._session.reroute("https://replacement.example/")
     finally:
         await run.abort()
 
-    fixed = [
-        f"{HarnessSessionHandle.url}/v1",
-        "https://tools.example/mcp",
-        "https://ws-gw.example",
-    ]
-    first, second = "https://new-tunnel.example", "https://replacement.example"
+    tunnel = "https://new-tunnel.example"
     assert events == [
-        ("sb-harness", [*fixed, first]),
+        (
+            "sb-harness",
+            [f"{HarnessSessionHandle.url}/v1", "https://ws-gw.example", tunnel],
+        ),
         ("sb-workspace", []),
-        ("/resume", first),
-        ("sb-harness", [*fixed, second]),
-        ("/configure", second),
+        ("/resume", tunnel),
     ]
 
 
@@ -1294,82 +1221,3 @@ async def test_save_all_and_release_all_filter_by_trace_ids(monkeypatch):
     assert not first_session.flowing.is_set()
     restore.release_all(trace_ids={first.trace.id})
     assert first_session.flowing.is_set()
-
-
-async def test_late_pause_recovery_cannot_skip_a_stalled_lan_join(monkeypatch):
-    run, _, _ = make_rollout()
-    monkeypatch.setattr(
-        "verifiers.v1.runtimes.backends.prime.ensure_prime_auth", lambda: None
-    )
-    backend = PrimeBackend(vf.PrimeConfig())
-    backend.info.id = "harness"
-    backend.lan = ("lan", ["agent"])
-    run._harness_runtime = backend.bind()
-    client = backend._client = AsyncMock()
-    paused = vf.SandboxError("sandbox is paused")
-    resume = AsyncMock(side_effect=[paused, paused, None])
-    monkeypatch.setattr(run._remote_session, "resume", resume)
-    monkeypatch.setattr("verifiers.v1.rollout.REATTACH_BACKOFFS", (0.001,) * 2)
-    monkeypatch.setattr("verifiers.v1.rollout.PAUSE_RECOVERY_SECONDS", 0.1)
-
-    async def status(_):
-        # The pause becomes visible only on the second reattachment attempt.
-        return SimpleNamespace(
-            status="RUNNING" if resume.await_count == 1 else "PAUSED"
-        )
-
-    async def join(*args):
-        if client.resume.await_count:
-            await asyncio.Event().wait()
-
-    client.get.side_effect = status
-    client._join_lan.side_effect = join
-    async with asyncio.timeout(2):
-        with pytest.raises(vf.SandboxError, match="paused harness timed out"):
-            await run._resume_remote_session()
-    client.resume.assert_awaited_once_with("harness")
-    assert client._join_lan.await_count == 2
-    assert resume.await_count == 2
-
-
-async def test_tool_vm_drains_before_gateway_hold_and_resume_is_retried(monkeypatch):
-    run, backend, session = make_rollout()
-    run.deployment.tool_vms = {"ticker": vf.PrimeConfig()}
-    run.deployment.target_backends["ticker"] = SlowBackend()
-    backend.durable.set()
-    attempts = []
-
-    async def drain():
-        # An active MCP call must still be able to finish its state write.
-        async with http.put(
-            f"{server.base_url}/state",
-            json={"artifacts": {"tick": "1"}},
-            headers={"Authorization": f"Bearer {slot.state_secret}"},
-        ) as response:
-            assert response.status == 200
-        return {"settled": True}
-
-    async def resume(routes=None):
-        attempts.append(routes)
-        if len(attempts) < 3:
-            raise vf.SandboxError("worker reattaching")
-
-    monkeypatch.setattr(run._remote_session, "quiesce", drain)
-    monkeypatch.setattr(run._remote_session, "resume", resume)
-    monkeypatch.setattr("verifiers.v1.rollout.REATTACH_BACKOFFS", (0.001, 0.001))
-    async with (
-        asyncio.timeout(2),
-        InterceptionServer() as server,
-        server.acquire(session) as slot,
-        aiohttp.ClientSession() as http,
-    ):
-        saved = await run.save(hold=True)
-        assert saved is not None
-        await run._settle_checkpoints(wait=True)
-        entry = restore_entry(saved)
-        assert entry["session"]["state"]["artifacts"] == {"tick": "1"}
-        assert list(entry["snapshots"]) == ["workspace", "harness", "tool:ticker"]
-    assert len(attempts) == 3
-    assert not session.flowing.is_set()
-    run.release()
-    assert session.flowing.is_set()

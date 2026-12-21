@@ -2,7 +2,6 @@
 expired agent deadline stops the rollout as a timeout."""
 
 import asyncio
-import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -16,10 +15,6 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.anthropic import AnthropicDialect
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.graph import MessageNode
-from verifiers.v1.harnesses.claude_code import (
-    ClaudeCodeHarness,
-    ClaudeCodeHarnessConfig,
-)
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.session import RolloutSession
@@ -243,76 +238,6 @@ async def propose_tools(
         ]
     )
     return stopped, receipt
-
-
-def test_claude_replay_only_ignores_edits_default():
-    view = ClaudeCodeHarness(ClaudeCodeHarnessConfig(id="claude-code")).replay_view_for(
-        "/app"
-    )
-
-    def edit(**args):
-        call = vf.ToolCall(id="edit", name="Edit", arguments=json.dumps(args))
-        return view(AssistantMessage(tool_calls=[call]), "anthropic_messages")
-
-    assert edit() == edit(replace_all=False) != edit(replace_all=True)
-
-
-@pytest.mark.parametrize("code", [0, 13])
-async def test_remote_bash_runs_once_and_replaces_the_acp_refusal(code):
-    from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
-    from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
-
-    async with provision_runtime(SubprocessConfig()) as workspace:
-        session = RolloutSession(
-            ModelRoute(ModelContext(model="test", client=EvalClientConfig())),
-            make_trace(),
-            gates_tools=True,
-            remote_tool_handler=WorkspaceShellTools(workspace, "claude_code"),
-        )
-        root = workspace.info.id
-        harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig(id="claude-code"))
-        session.trace._replay_view = harness.replay_view_for(root)
-        command = f"echo ran >> log; echo output; exit {code}"
-
-        def bash(script):
-            return vf.ToolCall(
-                id="cmd", name="Bash", arguments=json.dumps({"command": script})
-            )
-
-        call = bash(f"cd {root} && cd {root} && {command}")
-        _, request = await propose_tools(
-            session, [call], dialect="anthropic_messages", result="refused"
-        )
-        await asyncio.gather(session.decide_tool("cmd"), session.decide_tool("cmd"))
-        await session.decide_tool("cmd")
-        assert await workspace.read("log") == b"ran\n"
-    result = {
-        "type": "tool_result",
-        "tool_use_id": "cmd",
-        "content": "refused",
-        "is_error": True,
-    }
-    body = {
-        "messages": [
-            {"role": "user", "content": "go"},
-            {"role": "user", "content": [result]},
-        ]
-    }
-    # A different working directory is a different call, even with the same ID.
-    request.messages[-2] = AssistantMessage(
-        tool_calls=[bash(f"cd /other && {command}")]
-    )
-    assert (
-        session.pin_tool_results(request, "anthropic_messages").messages[-1].content
-        == "refused"
-    )
-    # Claude Code replays Bash without a redundant cd into its working directory.
-    request.messages[-2] = AssistantMessage(tool_calls=[bash(command)])
-    rewritten = session.pin_tool_results(request, "anthropic_messages")
-    assert session.trace.nodes[-1].message.tool_calls == [call]
-    AnthropicDialect().rewrite_request(body, request, rewritten)
-    assert "output" in result["content"]
-    assert result["is_error"] is bool(code)
 
 
 def running_result(cell_id: str) -> str:

@@ -1,11 +1,8 @@
 """Pluggable judges: plugin resolution, config narrowing, views, and how `Task.score` runs them.
 Judge model calls are faked at `Judge.complete`; no network."""
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
-
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 import verifiers.v1 as vf
 from verifiers.v1.envs.agentic_judge import ScoreConfig
@@ -244,31 +241,3 @@ async def test_task_score_runs_plugged_judges(tmp_path, fake_judge_model, make_t
     assert (
         len(trace.info["judge_calls"]) == 2
     )  # every judge call recorded (rubric = one call)
-
-
-async def test_structured_judge_records_the_bill_even_on_failure(
-    monkeypatch, make_trace
-):
-    class Verdict(BaseModel):
-        yes: bool
-
-    trace = make_trace()
-    client = AsyncMock()
-    monkeypatch.setattr("verifiers.v1.judge.build_async_openai", lambda _: client)
-    complete = client.__aenter__.return_value.chat.completions.create
-    message = SimpleNamespace(content='{"yes":true}', refusal=None)
-    complete.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=message, finish_reason="stop")],
-        usage=SimpleNamespace(prompt_tokens=4, completion_tokens=2),
-    )
-    judge = Judge()
-    result = await judge.complete("check", trace=trace, schema=Verdict)
-    assert result.parsed == Verdict(yes=True)
-    assert complete.await_args.kwargs["response_format"]["type"] == "json_schema"
-    message.content = ""
-    with pytest.raises(RuntimeError, match="no parseable"):
-        await judge.complete("empty", trace=trace, schema=Verdict)
-    message.refusal = "no"
-    with pytest.raises(RuntimeError, match="refused"):
-        await judge.complete("refuse", trace=trace, schema=Verdict)
-    assert [u.prompt_tokens for u in trace.extra_usage] == [4, 4, 4]

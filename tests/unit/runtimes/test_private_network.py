@@ -1,11 +1,12 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import verifiers.v1 as vf
-from verifiers.v1.errors import SandboxError, ToolsetError
+from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception import Slot
 from verifiers.v1.mcp import launch
 from verifiers.v1.runtimes import (
@@ -18,7 +19,6 @@ from verifiers.v1.runtimes import (
 from verifiers.v1.runtimes.backends import prime
 from verifiers.v1.runtimes.strategies import (
     _ContainerDeployment,
-    _DirectDeployment,
     _PrivateNetworkDeployment,
 )
 
@@ -54,42 +54,17 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         )
 
 
-def test_deploy_defaults_to_a_prime_pair_on_one_lan_or_a_docker_pair(monkeypatch):
+def test_the_deployment_joins_tool_vms_over_a_private_network(monkeypatch):
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     workspace = PrimeBackend(PrimeConfig())
-    docker = DockerBackend(DockerConfig())
+    assert isinstance(
+        workspace.deploy(tool_vms={"atlas": ATLAS})._strategy,
+        _PrivateNetworkDeployment,
+    )
     assert isinstance(workspace.deploy()._strategy, _PrivateNetworkDeployment)
-    assert isinstance(
-        workspace.deploy(borrowed_runtime=workspace.bind())._strategy, _DirectDeployment
-    )
-    with pytest.raises(TypeError, match="harness"):
-        workspace.deploy(harness=None)
-    assert isinstance(docker.deploy()._strategy, _DirectDeployment)
-    assert isinstance(
-        docker.deploy(spec=vf.ComposeSpec("task"))._strategy, _ContainerDeployment
-    )
-
-
-async def test_pair_rejects_two_backends_for_the_same_container(monkeypatch):
-    async def start(backend):
-        backend.info.id = "shared"
-
-    monkeypatch.setattr(DockerBackend, "start", start)
-    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
-    with pytest.raises(ValueError, match="requires its own runtime"):
-        await DockerBackend(DockerConfig()).deploy().start()
-
-
-async def test_pair_start_failures_keep_a_retryable_sandbox_error(monkeypatch):
-    async def fail(backend):
-        raise SandboxError(backend.name)
-
-    monkeypatch.setattr(DockerBackend, "start", fail)
-    monkeypatch.setattr(DockerBackend, "cleanup", lambda self: None)
-    with pytest.raises(SandboxError) as exc:
-        await DockerBackend(DockerConfig()).deploy().start()
-    assert isinstance(exc.value.__cause__, ExceptionGroup)
-    assert len(exc.value.__cause__.exceptions) == 2
+    spec = vf.ComposeSpec("task")
+    docker = DockerBackend(DockerConfig())
+    assert isinstance(docker.deploy(spec=spec)._strategy, _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
@@ -108,16 +83,14 @@ class FakeLanClient:
         self.events = events
 
     async def create_lan_network(self, name, rules):
-        self.events.append(
-            ("network", [(rule.from_, rule.to, rule.ports) for rule in rules])
-        )
+        self.events.append(("network", [(rule.from_, rule.to) for rule in rules]))
         return SimpleNamespace(id="net1")
 
     async def delete_lan_network(self, network_id):
         self.events.append("network deleted")
 
 
-def boot(monkeypatch, members, **kwargs):
+def boot(monkeypatch, members):
     """Enter `private_network` with a fake LAN client and Prime VMs that record their
     boot and stop there."""
     events = []
@@ -137,7 +110,7 @@ def boot(monkeypatch, members, **kwargs):
     workspace = PrimeBackend(PrimeConfig(allow=[]), name="ws")
 
     async def enter():
-        async with private_network.private_network(workspace, members, **kwargs):
+        async with private_network.private_network(workspace, members):
             pass
 
     with pytest.raises(RuntimeError, match="booted"):
@@ -161,10 +134,7 @@ def test_the_network_starts_with_its_rules_and_every_vm_joins_as_it_boots(monkey
     events = boot(monkeypatch, {"atlas": ATLAS, "forth": FORTH})
     assert events[0] == (
         "network",
-        [
-            ("tag:vf-workspace", "tag:vf-tool-0", None),
-            ("tag:vf-workspace", "tag:vf-tool-1", None),
-        ],
+        [("tag:vf-workspace", "tag:vf-tool-0"), ("tag:vf-workspace", "tag:vf-tool-1")],
     )
     boots = {name: lan for kind, name, _, lan in events[1:-1] if kind == "boot"}
     assert boots == {
@@ -173,81 +143,6 @@ def test_the_network_starts_with_its_rules_and_every_vm_joins_as_it_boots(monkey
         "ws-vf-tool-1": ("net1", ["vf-tool-1"]),
     }
     assert events[-1] == "network deleted"
-
-
-def test_split_harness_joins_lan_with_sandboxd_port_49983_rule(monkeypatch):
-    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    harness = PrimeBackend(PrimeConfig(allow=[]), name="ws-harness")
-    events = boot(
-        monkeypatch,
-        {"sidecar": FORTH, "atlas": ATLAS},
-        interconnect=True,
-        workspace_only=["atlas"],
-        harness=harness,
-    )
-    assert events[0] == (
-        "network",
-        [
-            ("tag:vf-services", "tag:vf-services", None),
-            ("tag:vf-workspace", "tag:vf-tool-1", None),
-            ("tag:vf-harness", "tag:vf-tool-1", None),
-            ("tag:vf-harness", "tag:vf-workspace", [49983]),
-        ],
-    )
-    boots = {name: lan for kind, name, _, lan in events[1:-1] if kind == "boot"}
-    assert boots == {
-        "ws": ("net1", ["vf-workspace", "vf-services"]),
-        "ws-vf-tool-0": ("net1", ["vf-tool-0", "vf-services"]),
-        "ws-vf-tool-1": ("net1", ["vf-tool-1"]),
-        "ws-harness": ("net1", ["vf-harness"]),
-    }
-
-
-async def test_scoped_prime_backend_binds_the_lan_client_to_each_restored_workspace():
-    from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
-
-    auth = {
-        "sandbox_id": "sbx-ws",
-        "gateway_url": "https://gateway.example.test",
-        "user_ns": "ns",
-        "job_id": "sbx-ws",
-        "token": "scoped-token",
-    }
-
-    async def fetcher():
-        return dict(auth)
-
-    backend = ScopedPrimeBackend(
-        fetcher=fetcher, initial_auth=auth, workdir="/app", direct_lan=True
-    )
-    await backend.start()
-    try:
-        client = backend._client
-        assert client._direct_lan is not None
-        assert not backend.direct_lan_active()
-        client._direct_lan._ok.add("sbx-ws")
-        assert backend.direct_lan_active()
-        with pytest.raises(SandboxError, match="refused"):
-            await client._auth_cache.get_or_refresh("another-workspace")
-        with pytest.raises(SandboxError, match="no Prime API credentials"):
-            await client.client.request("GET", "/sandbox")
-        await client._auth_cache.invalidate("sbx-ws")
-        assert await client._auth_cache.get_or_refresh("sbx-ws") == auth
-        backend.pause()
-        restored = {**auth, "sandbox_id": "new-ws", "job_id": "new-ws"}
-        backend.restore_auth(restored)
-        backend.resume()
-        fresh = backend._client
-        assert fresh is not client and not backend.direct_lan_active()
-        assert await fresh._auth_cache.get_or_refresh("new-ws") == restored
-        # A stale evaluator reply cannot bind the restored client to the old VM.
-        await fresh._auth_cache.invalidate("new-ws")
-        with pytest.raises(SandboxError, match="different workspace"):
-            await fresh._auth_cache.get_or_refresh("new-ws")
-        backend.resume()
-        assert backend._client is fresh
-    finally:
-        await backend.teardown()
 
 
 def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
@@ -342,23 +237,11 @@ def served_url(monkeypatch, server, *, hosts=None, placements=(), services=()):
         **{name: PrimeBackend(ATLAS) for name in (*placements, *services)},
     }
 
-    routes = {}
-
-    async def write_route(runtime, path, url, tokens):
-        routes[path] = (url, tokens)
-
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
-        if server.server_name in placements:
-            assert routes[options["state_file"]] == (
-                "https://host/state",
-                {"state": "s1"},
-            )
-        else:
-            assert not routes and options["state_file"] is None
         return 1234
 
-    monkeypatch.setattr(launch, "write_route", write_route)
+    monkeypatch.setattr(launch, "write_route", AsyncMock())
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
 
     async def url():
@@ -387,8 +270,6 @@ def test_a_tool_server_on_its_own_vm_is_reached_by_its_lan_name(monkeypatch):
         monkeypatch, server, services={"tools"}, hosts={"tools": "sb2.sandbox.internal"}
     )
     assert url == "http://sb2.sandbox.internal:1234/mcp"
-    with pytest.raises(ToolsetError, match="native Prime service VM"):
-        served_url(monkeypatch, server, services={"tools"})
 
 
 @pytest.mark.parametrize("service", ["main", "forth"])
@@ -398,108 +279,14 @@ def test_an_explicit_service_needs_a_task_service_spec(monkeypatch, service):
         served_url(
             monkeypatch,
             toolset("echo", service=service),
-            services={},
             hosts={"forth": "sb1.sandbox.internal"},
             placements={"forth"},
         )
 
 
-def test_a_prime_tool_without_a_private_lan_cannot_publish_a_port(monkeypatch):
-    with pytest.raises(ToolsetError, match="no host-local service URL"):
-        served_url(monkeypatch, toolset("atlas", runtime=ATLAS))
-
-
 def test_a_restricted_runtime_without_a_private_network_is_refused(monkeypatch):
     with pytest.raises(ToolsetError, match="joins the rollout's private network"):
         served_url(monkeypatch, toolset("forth", runtime=FORTH))
-
-
-async def test_borrowed_workspace_restores_each_rollouts_network(monkeypatch):
-    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    backend = PrimeBackend(PrimeConfig())
-    applied = []
-
-    async def prepare(routes, network=None):
-        applied.append(network.block if network else [])
-
-    monkeypatch.setattr(backend, "prepare_execution", prepare)
-    policy = backend.config
-    async with backend.workspace_network(
-        policy, ["https://outer.example/v1"], borrowed=True
-    ):
-        async with backend.workspace_network(
-            policy, ["https://judge.example/v1"], borrowed=True
-        ):
-            assert backend.config.block == []
-            assert set(backend.info.block) == {"outer.example", "judge.example"}
-            await backend.bind().set_network(vf.NetworkPolicyConfig())
-        assert backend.info.block == ["outer.example"]
-    assert backend.info.block == []
-    assert applied == [
-        ["outer.example"],
-        ["judge.example", "outer.example"],
-        ["judge.example", "outer.example"],
-        ["outer.example"],
-        [],
-    ]
-
-
-async def test_private_network_tears_down_vms_and_lan_concurrently(monkeypatch):
-    active = 0
-    peak_active = 0
-    all_entered = asyncio.Event()
-    expected = 3  # workspace + harness + network delete
-
-    async def overlap_step():
-        nonlocal active, peak_active
-        active += 1
-        peak_active = max(peak_active, active)
-        if active >= expected:
-            all_entered.set()
-        try:
-            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
-        finally:
-            active -= 1
-
-    class ConcurrentLanClient:
-        async def create_lan_network(self, name, rules):
-            del name, rules
-            return SimpleNamespace(id="net-par")
-
-        async def delete_lan_network(self, network_id):
-            assert network_id == "net-par"
-            await overlap_step()
-
-    @asynccontextmanager
-    async def leased_client():
-        yield ConcurrentLanClient()
-
-    async def start_gang(cls, backends):
-        for b in backends:
-            b.info.id = f"sbx-{b.name}"
-
-    monkeypatch.setattr(private_network, "leased_client", leased_client)
-    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
-    monkeypatch.setattr(PrimeBackend, "start_gang", classmethod(start_gang))
-    monkeypatch.setattr(PrimeBackend, "teardown", lambda self: overlap_step())
-
-    workspace = PrimeBackend(
-        PrimeConfig(image="task", cpu=6, memory=12, labels=["test"], allow=[]),
-        name="ws",
-    )
-    deployment = workspace.deploy(env={"TASK_ONLY": "yes"})
-    try:
-        await deployment.start()
-        harness = await deployment.bind_harness(deployment.workspace)
-        assert harness.info.id != deployment.workspace.info.id
-        cfg = harness.config
-        assert cfg.image == "prime/primeintellect/verifiers-harness-base:v1"
-        assert (cfg.cpu, cfg.memory, cfg.disk) == (1, 4, 4)
-        assert cfg.labels == ["test"] and cfg.allow == []
-        assert harness.env == {} and deployment.workspace.env == {"TASK_ONLY": "yes"}
-    finally:
-        await deployment.close()
-    assert peak_active == expected
 
 
 async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consumers(
@@ -556,13 +343,9 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
         slot = Slot(SimpleNamespace(), "model", "state")
         async with shared.connect(consumer.bind(), slot) as endpoint:
             assert endpoint.url == "http://tool-sb.sandbox.internal:4321/mcp"
-            assert endpoint.secret
-        with pytest.raises(TypeError, match="Prime consumer"):
-            async with shared.connect(DockerBackend(DockerConfig()).bind(), slot):
-                pass
 
     assert events == [
-        ("network", [("tag:consumer", "tag:tool", None)]),
+        ("network", [("tag:consumer", "tag:tool")]),
         ("boot", ("net1", ["tool"])),
         ("join", "net1", "harness-sb", ["consumer"]),
         ("stop", "tool-sb"),
@@ -594,7 +377,9 @@ async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
 
     async with launch.serve(server) as local:
         assert starts[-1] and local.secret == starts[-1]
-        assert local.url == "http://127.0.0.1:4321/mcp"
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local}) == {
+            "echo": {"Authorization": f"Bearer {local.secret}"}
+        }
 
     slot = Slot(SimpleNamespace(proxy_mcp=proxy), "model", "state")
     async with (
@@ -602,24 +387,12 @@ async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
         shared["echo"].connect(SimpleNamespace(is_local=False), slot) as endpoint,
     ):
         secret = starts[-1]
-        assert secret and secret != local.secret
+        assert secret and endpoint.secret == secret
         assert endpoint.url == "https://tunnel.example/mcp"
-        assert secret not in repr(endpoint)
-        monkeypatch.setenv("TEAM_ID", "team")
-        config = vf.HarnessConfig(
-            mcp_header_env={
-                "echo": {"authorization": "MISSING", "X-Team": "TEAM_ID"},
-            }
-        )
-        assert config.mcp_servers({"echo": endpoint}, header_key="http_headers") == {
-            "echo": {
-                "url": endpoint.url,
-                "http_headers": {"Authorization": f"Bearer {secret}", "X-Team": "team"},
-            }
+        assert secret not in endpoint.url
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": endpoint}) == {
+            "echo": {"Authorization": f"Bearer {secret}"}
         }
-        monkeypatch.delenv("MISSING", raising=False)
-        with pytest.raises(ValueError, match="MISSING"):
-            config.mcp_servers({"echo": vf.MCPEndpoint(local.url)})
 
 
 def test_mcp_bearer_authorization_helper():

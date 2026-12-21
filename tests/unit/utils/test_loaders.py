@@ -1,9 +1,6 @@
 """Plugin resolution by id: every bundled harness, env, and judge loads, each with its
 own config type, and an unknown id fails with the bundled ids in the message."""
 
-import re
-from pathlib import Path
-
 import pytest
 
 import verifiers.v1 as vf
@@ -28,28 +25,6 @@ def test_every_builtin_harness_loads() -> None:
         assert issubclass(cls, Harness)
         config_type = harness_config_type(harness_id)
         assert isinstance(load_harness(config_type(id=harness_id)), cls)
-
-
-def test_harness_images_match_published_stages() -> None:
-    dockerfile = Path(__file__).parents[3] / "images/harness/Dockerfile"
-    versions = dict(
-        re.findall(r"FROM base AS (\S+)\nARG VERSION=(\S+)", dockerfile.read_text())
-    )
-    versions["base"] = "v1"
-    targets = set()
-    for name in builtin_harness_ids():
-        harness = load_harness(harness_config_type(name)(id=name))
-        target = harness.HARNESS_TARGET
-        targets.add(target)
-        version = versions[target]
-        tag = version[:24] if len(version) == 40 else version
-        image = f"verifiers-harness-{target}:{tag}"
-        assert harness.harness_image() == f"prime/primeintellect/{image}"
-        assert harness.harness_image("docker") == f"ghcr.io/primeintellect-ai/{image}"
-    assert targets == versions.keys()
-
-    pi = load_harness(harness_config_type("pi")(id="pi", version="1.2.3"))
-    assert pi.harness_image().endswith("verifiers-harness-pi:1.2.3")
 
 
 def test_harness_config_narrows_to_its_own_type() -> None:

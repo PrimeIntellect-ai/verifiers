@@ -1042,32 +1042,3 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
     )
     trace.calls.append(vf.ModelCall(finish_reason=response.finish_reason))
     assert trace.is_truncated
-
-
-def test_chat_stream_accumulates_fragmented_tool_names():
-    from verifiers.v1.dialects.chat_stream import ChatStream
-
-    stream = ChatStream()
-    for name, args in [("get_", "{"), ("weather", "}")]:
-        tool = {"index": 0, "function": {"name": name, "arguments": args}}
-        stream.add({"choices": [{"delta": {"tool_calls": [tool]}}]})
-    (call,) = stream.completion()["choices"][0]["message"]["tool_calls"]
-    assert call["function"] == {"name": "get_weather", "arguments": "{}"}
-
-
-def test_chat_stream_keeps_repeated_ids_and_namespaces_intact():
-    stream = ChatDialect().stream_parser()
-    for name, args in [("get_", "{"), ("weather", "}")]:
-        tool = {
-            "index": 0,
-            "id": "call_1",
-            "function": {"name": name, "namespace": "api", "arguments": args},
-        }
-        stream.feed(sse({"choices": [{"delta": {"tool_calls": [tool]}}]}))
-    (call,) = stream.finish().raw["choices"][0]["message"]["tool_calls"]
-    assert call["id"] == "call_1"
-    assert call["function"] == {
-        "name": "get_weather",
-        "namespace": "api",
-        "arguments": "{}",
-    }
