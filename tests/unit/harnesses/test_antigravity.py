@@ -2,6 +2,7 @@
 
 import json
 import shlex
+from dataclasses import replace
 
 import pytest
 from test_prompt_transport import RecordingRuntime, make_exec_env
@@ -35,7 +36,8 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     harness = AntigravityHarness(AntigravityHarnessConfig(dialect=dialect))
     runtime = RecordingRuntime()
     data = vf.TaskData(idx=0, prompt="task", system_prompt="Be concise.")
-    acp = await harness.prepare_acp(make_exec_env(runtime, data=data))
+    env = make_exec_env(runtime, data=data)
+    acp = await harness.prepare_acp(env)
     assert acp.command[:2] == [harness._bin(), "acp"]
     assert acp.env["AGY_LLM_GATEWAY_URL"] == "http://127.0.0.1:9999"
     assert acp.env["AGY_LLM_GATEWAY_API_KEY"] == "secret"
@@ -52,6 +54,16 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
         make_exec_env(runtime, model="google/gemini-3.8-flash", data=data)
     )
     assert acp_gemini.env["AGY_LLM_GATEWAY_MODELS"] == "google/gemini-3.8-flash"
+
+    with_mcp = await harness.prepare_acp(
+        replace(env, mcp={"echo": vf.MCPEndpoint("http://127.0.0.1:9998/mcp")})
+    )
+    assert with_mcp.session_meta == {
+        "antigravity": {
+            "systemPrompt": {"append": "Be concise."},
+            "eagerMcpServers": ["echo"],
+        }
+    }
 
 
 async def _disabled_tools(**options) -> list[str]:

@@ -18,7 +18,7 @@ REPEATED_FORMAT_ERROR_EXIT_CODE = 98
 
 class MiniSWEAgentHarnessConfig(SyscallProxyConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
-    version: PinnedVersion = "2.4.6"
+    version: PinnedVersion = "3.1.0"
     """mini-swe-agent release used by the harness image."""
 
 

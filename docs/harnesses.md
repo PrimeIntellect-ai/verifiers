@@ -75,7 +75,7 @@ Claude Code runs `pdftoppm` in the workspace for PDF page reads. Install Poppler
 
 The supervisor routes process launches. It does not move in-process code, mirror the harness's private filesystem, or forward arbitrary sockets. Tools that exchange private paths still need an adapter such as Claude's. Keep the two VMs separate: tracing is not an isolation boundary. Recheck launcher rules when upgrading a harness.
 
-Claude Code 2.1.327 and Pi 1.5.2 also accept `process_proxy = true` to use explicit launch hooks instead of syscall tracing. Those hooks cover the shell and, on Claude Code, `pdftoppm`.
+Claude Code 2.1.353 and Pi 1.10.0 also accept `process_proxy = true` to use explicit launch hooks instead of syscall tracing. Those hooks cover the shell and, on Claude Code, `pdftoppm`.
 
 ## A minimal harness implementation
 

@@ -29,7 +29,7 @@ GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 
 
 class PiHarnessConfig(ProcessProxyConfig):
-    version: PinnedVersion = "1.5.2"
+    version: PinnedVersion = "1.10.0"
     """Pi release used by the harness image."""
     dialect: Literal[
         "chat_completions",
@@ -46,8 +46,8 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
     # Anthropic messages, not over Responses. Recheck on version bumps:
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/openai-completions.ts#L1295
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/anthropic-messages.ts#L1704
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/openai-completions.ts#L1222
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/anthropic-messages.ts#L1621
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         if dialect in ("chat_completions", "anthropic_messages"):
             return drop_blank_text(message)
@@ -74,8 +74,8 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         args, prompt = await prepare_pi_args(
             self, env, api_key=f"${KEY_VAR}", base_url=base_url, api=api, compat=compat
         )
-        if self._proxy and self.config.version != "1.5.2":
-            raise HarnessError("native process routing requires Pi 1.5.2")
+        if self._proxy and self.config.version != "1.10.0":
+            raise HarnessError("native process routing requires Pi 1.10.0")
         if self._proxy is True:
             command = await stage_process_proxy(env)
             shell = await install_wrapper(
@@ -90,6 +90,8 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         gate_path = await env.write_agent_file("gate.mjs", GATE_EXTENSION)
         pi = ["node", PI_BIN, "--no-approve", *args, "--extension", gate_path]
         wrapper = await install_wrapper(env, "pi", pi)
+        # Match the image's pi-acp session launcher exactly:
+        # https://github.com/svkozak/pi-acp/blob/v0.0.36/src/pi-rpc/process.ts#L260
         rpc = ["--mode", "rpc", "--no-themes"]
         return await self._acp(
             env,
@@ -98,7 +100,6 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
                 KEY_VAR: env.secret,
                 "PI_CODING_AGENT_DIR": env.agent_dir,
                 "PI_OFFLINE": "1",
-                "PI_TELEMETRY": "0",
                 "PI_ACP_PI_COMMAND": wrapper,
             },
             local_exec("root", "launcher", wrapper, *rpc),

@@ -18,7 +18,7 @@ STIRRUP_PYTHON = f"{STIRRUP_DIR}/venv/bin/python"
 
 class StirrupHarnessConfig(SyscallProxyConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
-    version: PinnedVersion = "c092cee80ce09cd1dfb93aef053296a9ecd9dbb6"
+    version: PinnedVersion = "1a5d5e282a5a7e993f53382bb27da283ab39d6cf"
     """Stirrup Git revision used by the harness image."""
     context_window_tokens: PositiveInt = 128_000
     """Model context capacity used by Stirrup's native history summarization."""

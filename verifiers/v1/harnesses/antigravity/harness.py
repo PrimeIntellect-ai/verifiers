@@ -1,10 +1,9 @@
 """Run Google Antigravity CLI's native ACP server (`agy acp`) against interception."""
 
 import shlex
-from math import ceil
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
 from verifiers.v1.configs.harness import DialectName, PinnedVersion
 from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv
@@ -14,7 +13,6 @@ from verifiers.v1.harnesses.utils.launch import (
     local_exec,
     stage_tool_program,
 )
-from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes.runtime import run_control
 from verifiers.v1.trace import Trace
@@ -22,7 +20,7 @@ from verifiers.v1.types import AssistantMessage, Message
 
 ANTIGRAVITY_DIR = "/var/tmp/vf-antigravity"
 ANTIGRAVITY_BIN = f"{ANTIGRAVITY_DIR}/{{version}}/bin/agy"
-ANTIGRAVITY_RELEASE = "1.5.23-4790387785728000"
+ANTIGRAVITY_RELEASE = "1.6.2-4793453788397568"
 # Gateway model IDs matching Antigravity's built-in Gemini family receive a 1M-token
 # context window and 65536 max output tokens; unrecognized IDs fall back to a small
 # context window and a 4096-token output cap. Interception rewrites the wire model
@@ -111,8 +109,6 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             raise InterceptionError(result.reply.strip())
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
-        from verifiers.v1.rollout import HOLD_SECONDS, PAUSE_RECOVERY_SECONDS
-
         workdir = env.workspace.info.workdir or "/app"
         check = await run_control(
             env.harness, ["python3", "-I", "-c", CHECK_WORKSPACE_HOOKS, workdir]
@@ -145,14 +141,7 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             env, self.HARNESS_TARGET, disabled=sorted(disabled)
         )
         gate = shlex.join(gate_program)
-        # The hook waits for the remote command, not just its policy decision.
-        # Leave time for checkpoint holds, recovery and the HTTP round trip.
-        deadline = ceil(max(WorkspaceShellTools.timeout, self.config.tool_timeout))
-        hook = {
-            "type": "command",
-            "command": gate,
-            "timeout": deadline + HOLD_SECONDS + PAUSE_RECOVERY_SECONDS + 30,
-        }
+        hook = {"type": "command", "command": gate, "timeout": 120}
         hooks = {"vf-tool-gate": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}
         await env.write_agent_file("gemini/config/hooks.json", hooks)
 
@@ -170,7 +159,13 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             "GEMINI_API_KEY": "",
             "GOOGLE_API_KEY": "",
         }
-        meta = {"antigravity": {"systemPrompt": {"append": system_prompt}}}
+        meta: JsonObject = {}
+        if system_prompt:
+            meta["systemPrompt"] = {"append": system_prompt}
+        if env.mcp:
+            # Since 1.5.26 `agy acp` hides client MCP tools behind `call_mcp_tool`
+            # unless their server is listed here; advertise task tools directly.
+            meta["eagerMcpServers"] = list(env.mcp)
         command = [
             self._bin(),
             "acp",
@@ -188,7 +183,7 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             local_exec("root", "hook", "sh", "-c", gate),
             ("hook", "/usr/local/bin/python3", gate_program, "gate"),
             prompt=prompt,
-            session_meta=meta if system_prompt else None,
+            session_meta={"antigravity": meta} if meta else None,
         )
 
     def _bin(self) -> str:

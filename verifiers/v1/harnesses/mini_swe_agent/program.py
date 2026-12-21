@@ -74,6 +74,10 @@ sys.argv.extend(["--task", config.prompt, "--exit-immediately", "--yolo"])
 for setting in (
     "mini",
     "agent.cost_limit=0",
+    # 3.1 compacts by default and needs the model's context window, which
+    # LiteLLM's registry lacks for most served models. Recheck:
+    # https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L68-L74
+    "agent.context.context_class=full",
     f"environment.timeout={config.timeout}",
     "model.cost_tracking=ignore_errors",
     "model.model_kwargs.custom_llm_provider=openai",

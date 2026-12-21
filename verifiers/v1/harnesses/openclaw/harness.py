@@ -75,7 +75,7 @@ wait "$acp"
 
 
 class OpenClawHarnessConfig(SyscallProxyConfig):
-    version: PinnedVersion = "2026.11.5"
+    version: PinnedVersion = "2026.12.17"
     """OpenClaw release used by the harness image."""
     dialect: Literal["auto"] = "auto"
     use_bundled_skill: bool = True

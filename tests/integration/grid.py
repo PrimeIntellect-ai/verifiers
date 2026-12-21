@@ -45,6 +45,12 @@ from verifiers.v1.utils.loaders import (
 
 HARNESSES = [name for name in builtin_harness_ids() if name != "browser-use"]
 RUNTIMES = ("subprocess", "prime")
+CI_DEFAULTS = {
+    # CI's self-hosted Dynamo endpoint rejects the Responses `web_search` tool.
+    "codex": {"web_search": "disabled"},
+    # Prime rejects the `prompt_cache_key` Kimi sends on chat completions.
+    "kimi-code": {"dialect": "responses"},
+}
 
 # The runtime features a behavior can need, as `needs` names them.
 RUNTIME_FEATURES = {
@@ -85,10 +91,10 @@ FORKS = {
     "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
-    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",
-    # Drops historical runtime-context messages and can relocate the current
-    # prompt's context around user turns.
-    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.11.5/src/agents/internal-runtime-context.ts#L445-L563",
+    "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L92-L103",
+    # Rewrites a replayed Responses call id that lacks the `call_` prefix and drops
+    # its paired item id, so the replayed tool call differs from the sampled one.
+    "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.12.17/packages/ai/src/transports/openai-responses-tool-call-id-shape.ts#L21-L51",
 }
 
 
@@ -214,13 +220,13 @@ def grid(
     harness or the runtime rules the behavior out."""
     cells = []
     for harness in harnesses:
-        # CI's self-hosted Dynamo endpoint rejects the Responses web_search tool.
-        if harness_id(harness) == "codex":
+        name = harness_id(harness)
+        if name in CI_DEFAULTS:
             options = harness if isinstance(harness, dict) else {}
-            harness = {"id": "codex", "web_search": "disabled", **options}
+            harness = {"id": name, **CI_DEFAULTS[name], **options}
         for runtime in runtimes:
             marks = [
-                mark(harness_id(harness)),
+                mark(name),
                 mark(runtime),
                 *cell_marks(harness, runtime, needs),
             ]
@@ -229,21 +235,22 @@ def grid(
                     harness,
                     runtime,
                     marks=marks,
-                    id=f"{harness_id(harness)}-in-{runtime}",
+                    id=f"{name}-in-{runtime}",
                 )
             )
     return cells
 
 
 def dialects(harness: str) -> tuple[str, ...]:
-    """The dialects the harness config can select besides its default. Empty when the
+    """The dialects the harness config can select besides its CI default. Empty when the
     program speaks one dialect or picks its own."""
     field = harness_config_type(harness).model_fields["dialect"]
+    default = CI_DEFAULTS.get(harness, {}).get("dialect", field.default)
     return tuple(
         value
         for arg in get_args(field.annotation)
         for value in get_args(arg) or (arg,)
-        if value != field.default
+        if value != default
     )
 
 

@@ -22,14 +22,14 @@ from verifiers.v1.types import AssistantMessage, Message
 
 CLAUDE_ACP_DIR = "/var/tmp/vf-claude-agent-acp-{version}-{acp_version}"
 PACKAGES_DIR = f"{CLAUDE_ACP_DIR}/packages"
-ACP_VERSION = "0.108.1"
+ACP_VERSION = "0.119.0"
 CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
 
 
 class ClaudeCodeHarnessConfig(ProcessProxyConfig):
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
-    version: PinnedVersion = "2.1.327"
+    version: PinnedVersion = "2.1.353"
     """Claude Code release used by the harness image."""
 
 
@@ -106,9 +106,9 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "IS_SANDBOX": "1",
         }
         if self._proxy:
-            if self.config.version != "2.1.327":
+            if self.config.version != "2.1.353":
                 raise HarnessError(
-                    "native process routing requires Claude Code 2.1.327"
+                    "native process routing requires Claude Code 2.1.353"
                 )
             # Claude checks for an executable file before it calls execve.
             # The supervisor intercepts this path; never render locally.

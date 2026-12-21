@@ -26,7 +26,7 @@ from verifiers.v1.types import ToolCall
 
 CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
 PACKAGES_DIR = f"{CODEX_DIR}/acp"
-ACP_VERSION = "2.7.0"
+ACP_VERSION = "2.16.1"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex-acp"
 EXECUTOR_DIR = "/var/tmp/agent-tools/codex-executor-{version}"
 NATIVE_EXECUTOR_BIN = f"{EXECUTOR_DIR}/bin/codex"
@@ -44,9 +44,9 @@ GATE_HANDLER = {
 
 class CodexHarnessConfig(SyscallProxyConfig):
     # Codex accepts no other wire API:
-    # https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/model-provider-info/src/lib.rs#L119
+    # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/model-provider-info/src/lib.rs#L122
     dialect: Literal["responses"] = "responses"
-    version: PinnedVersion = "0.170.0"
+    version: PinnedVersion = "0.179.0"
     """Codex release used by the harness image."""
     code_mode: bool = False
     """Enable Code Mode when the model's metadata does not select its tool mode."""

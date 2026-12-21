@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM docker.io/library/python:3.14-slim-bookworm AS base
-COPY --from=docker.io/library/node:24.22.3-bookworm-slim /usr/local/bin/node /usr/local/bin/node
-COPY --from=docker.io/library/node:24.22.3-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=docker.io/library/node:24.24.0-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/node:24.24.0-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /usr/local/bin/
 # Keep the image compatible with the evaluator's wheel, including offline MCP
 # installs. Each session uploads its own code so images only ship dependencies.
@@ -16,11 +16,11 @@ RUN --mount=type=bind,source=pyproject.toml,target=/vf/pyproject.toml \
       "agent-client-protocol==1.1.0" "fusepy==3.0.1"
 
 FROM base AS antigravity
-ARG VERSION=1.5.23-4790387785728000
+ARG VERSION=1.6.2-4793453788397568
 RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && case "$(uname -m)" in \
-      x86_64|amd64) relpath="linux-x64/cli_linux_x64.tar.gz"; sha="cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397" ;; \
-      arm64|aarch64) relpath="linux-arm/cli_linux_arm64.tar.gz"; sha="88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3" ;; \
+      x86_64|amd64) relpath="linux-x64/cli_linux_x64.tar.gz"; sha="12aa870b1774d590c5ab26fb688b8b7b660aa18d2bdb8682b52c8a1ca9a0d553c5ca4410ab28974e16a1a98b987b81e5526a337210dc9d0d94703a753390a7f0" ;; \
+      arm64|aarch64) relpath="linux-arm/cli_linux_arm64.tar.gz"; sha="659275ca323c8c7925179032e7cf364cb7574a6e400dfb7a7e470fd6e87185ca26a7f2ca46061497e743632676ebff918f1e37ac87793326eceb101086cc851a" ;; \
       *) exit 1 ;; \
     esac \
  && mkdir -p "$dir/bin" \
@@ -33,8 +33,8 @@ RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && chmod -R a+rX "/var/tmp/vf-antigravity"
 
 FROM base AS claude-code
-ARG VERSION=2.1.327
-ARG ACP_VERSION=0.108.1
+ARG VERSION=2.1.353
+ARG ACP_VERSION=0.119.0
 RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
  && npm install --prefix "$dir/packages" --no-audit --no-fund --omit=dev \
       "@anthropic-ai/claude-code@${VERSION}" \
@@ -46,8 +46,8 @@ RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
  && chmod -R a+rX "$dir"
 
 FROM base AS codex
-ARG VERSION=0.170.0
-ARG ACP_VERSION=2.7.0
+ARG VERSION=0.179.0
+ARG ACP_VERSION=2.16.1
 RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
  && mkdir -p "$dir/acp" \
  && cd "$dir/acp" \
@@ -61,7 +61,7 @@ RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
  && chmod -R a+rX "$dir"
 
 FROM base AS deepseek
-ARG VERSION=0.2.2-rc.1
+ARG VERSION=0.3.0-rc.4
 RUN dir="/var/tmp/vf-deepseek-${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund \
       "@deepseek-ai/dsh@${VERSION}" \
@@ -69,7 +69,7 @@ RUN dir="/var/tmp/vf-deepseek-${VERSION}" \
  && chmod -R a+rX "$dir"
 
 FROM base AS hermes-agent
-ARG VERSION=v0.23.2
+ARG VERSION=v1.0.8
 RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && mkdir -p "$dir" \
  && curl -fsSL --retry 5 --retry-max-time 60 "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/${VERSION}" -o /tmp/hermes.tar.gz \
@@ -99,7 +99,7 @@ RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && chmod -R a+rX "$dir"
 
 FROM base AS kimi-code
-ARG VERSION=2.6.3
+ARG VERSION=2.10.2
 RUN dir="/var/tmp/vf-kimi-code" \
  && npm install --prefix "$dir" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@moonshot-ai/kimi-code@${VERSION}" \
@@ -108,29 +108,30 @@ RUN dir="/var/tmp/vf-kimi-code" \
  && chmod -R a+rX "$dir"
 
 FROM base AS mini-swe-agent
-ARG VERSION=2.4.6
+ARG VERSION=3.1.0
 RUN uv pip install --system --no-cache "mini-swe-agent==${VERSION}" "litellm[proxy]==1.110.0"
 
 FROM base AS openclaw
-ARG VERSION=2026.11.5
+ARG VERSION=2026.12.17
 RUN <<'SH'
 set -eu
 dir="/var/tmp/vf-openclaw-${VERSION}"
 npm install --prefix "$dir" --no-audit --no-fund --omit=dev "openclaw@${VERSION}"
-file=$(find "$dir/node_modules/openclaw/dist" -type f -name 'session-accessor.sqlite-transcript-store-*.mjs')
-[ -n "$file" ]
-node - "$file" <<'NODE'
+set -- "$dir"/node_modules/openclaw/dist/transcript-sanitize-*.mjs
+[ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+node - "$1" <<'NODE'
 const fs = require("node:fs");
 const file = process.argv[2];
+if (fs.statSync(file).size > 1_000_000) throw new Error("OpenClaw transcript sanitizer exceeds the replay patch size limit");
 const source = fs.readFileSync(file, "utf8");
-const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
+const item = source.match(/(\w+)\.summary!==void 0&&!Array\.isArray\(\1\.summary\)/)?.[1];
 if (!item) throw new Error("could not locate OpenClaw reasoning summary validation");
 const patches = [
     [
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
     ],
-    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
+    ["type:`reasoning`,summary:[],", "type:`reasoning`,summary:" + item + ".summary??[],"],
 ];
 let patched = source;
 for (const [before, after] of patches) patched = patched.replaceAll(before, after);
@@ -145,7 +146,7 @@ chmod -R a+rX "$dir"
 SH
 
 FROM base AS opencode
-ARG VERSION=2.3.2
+ARG VERSION=2.6.6
 RUN dir="/var/tmp/vf-opencode/${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund --omit=dev "@opencode/cli@${VERSION}" \
  && test -x "$dir/node_modules/.bin/opencode" \
@@ -153,8 +154,8 @@ RUN dir="/var/tmp/vf-opencode/${VERSION}" \
  && chmod -R a+rX "/var/tmp/vf-opencode"
 
 FROM base AS pi
-ARG VERSION=1.5.2
-ARG ACP_VERSION=0.0.34
+ARG VERSION=1.10.0
+ARG ACP_VERSION=0.0.36
 RUN packages="/var/tmp/vf-pi/mcp" \
  && npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
       "@earendil-works/pi-coding-agent@${VERSION}" \
@@ -200,7 +201,7 @@ RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && chmod -R a+rX "$dir"
 
 FROM base AS stirrup
-ARG VERSION=c092cee80ce09cd1dfb93aef053296a9ecd9dbb6
+ARG VERSION=1a5d5e282a5a7e993f53382bb27da283ab39d6cf
 RUN UV_PYTHON_INSTALL_DIR=/var/tmp/vf-stirrup/python UV_CACHE_DIR=/tmp/uv-cache \
       uv venv --python 3.13 /var/tmp/vf-stirrup/venv \
  && UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /var/tmp/vf-stirrup/venv/bin/python \

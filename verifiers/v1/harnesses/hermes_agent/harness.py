@@ -18,8 +18,8 @@ HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 
 
 class HermesAgentHarnessConfig(SyscallProxyConfig):
-    version: PinnedVersion = "v0.23.2"
-    """Hermes Agent Git release tag to install, pinned for reproducibility."""
+    version: PinnedVersion = "v1.0.8"
+    """Hermes Agent Git release tag used by the harness image."""
     use_bundled_skill: bool = False
     """Enable optional bundled skills; Hermes always includes its own operating manual."""
     # Over Responses it replays an earlier turn without its reasoning.
@@ -33,8 +33,8 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
 
     # Hermes strips stored assistant text and pads missing reasoning with " " on
     # routes requiring reasoning replay. Recheck on version bumps:
-    # https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/chat_completion_helpers.py#L1563
-    # https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L1007
+    # https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/chat_completion_helpers.py#L1549
+    # https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/message_sanitization.py#L970
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return strip_text(message)
 
@@ -66,6 +66,9 @@ class HermesAgentHarness(MountedACPHarness[HermesAgentHarnessConfig]):
             "approvals": {"mode": "off"},
             # Session titles are UI metadata, not part of the agent conversation.
             "auxiliary": {"title_generation": {"enabled": False}},
+            # Summarize only when compaction runs, not speculatively in the background next
+            # to the turn's own requests.
+            "compression": {"prepare_ahead": False},
             # Keep MCP and built-in tools eager on the wire so sampled tool names
             # match the execution gate directly instead of wrapping in `tool_call`.
             "tools": {"tool_search": {"enabled": "off"}},

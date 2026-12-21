@@ -21,11 +21,10 @@ OPENCODE_DIR = "/var/tmp/vf-opencode"
 KEY_VAR = "VF_OPENCODE_API_KEY"
 HERE = Path(__file__).resolve().parent
 MCP_READY = (HERE / "mcp-ready.js").read_bytes()
-UNSIGNED_THINKING = (HERE / "unsigned-thinking.js").read_bytes()
 
 
 class OpenCodeHarnessConfig(SyscallProxyConfig):
-    version: PinnedVersion = "2.3.2"
+    version: PinnedVersion = "2.6.6"
     """OpenCode 2 release used by the harness image."""
     dialect: DialectName = "chat_completions"
     disabled_tools: list[str] | None = None
@@ -47,7 +46,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
 
     # OpenCode drops whitespace-only assistant text on replay over Anthropic messages.
     # Recheck on version bumps:
-    # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L909
+    # https://github.com/anomalyco/opencode/blob/v2.6.6/packages/ai/src/protocols/anthropic-messages.ts#L828
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         if dialect == "anthropic_messages":
             return drop_blank_text(message)
@@ -73,22 +72,14 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
         for tool in [*(self.config.disabled_tools or ()), "execute"]:
             permissions.append({"action": tool, "resource": "*", "effect": "deny"})
         gate_dir = f"{root}/config/tool-gate"
-        # OpenCode drops thinking blocks with an empty signature on replay over
-        # Anthropic messages unless the model opts out of requiring one, and its
-        # config schema strips that option. Non-Claude models behind interception
-        # (e.g. DeepSeek) return unsigned thinking. Recheck on version bumps:
-        # https://github.com/anomalyco/opencode/blob/v2.3.2/packages/ai/src/protocols/anthropic-messages.ts#L922-L927
-        thinking_dir = f"{root}/unsigned-thinking"
         writes = [
-            env.harness.write(f"{thinking_dir}/index.js", UNSIGNED_THINKING),
             stage_node_gate(env, gate_dir, HERE / "gate.js", shell=self.HARNESS_TARGET),
         ]
         if system_prompt:
             writes.append(
                 env.harness.write(f"{config_dir}/AGENTS.md", system_prompt.encode())
             )
-        thinking = {"provider": "intercept", "model": "model"}
-        plugins: list[dict] = [{"package": thinking_dir, "options": thinking}]
+        plugins: list[dict] = []
         if env.mcp:
             plugin_dir = f"{root}/mcp-ready"
             writes.append(env.harness.write(f"{plugin_dir}/index.js", MCP_READY))
@@ -101,14 +92,26 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             "env": [KEY_VAR],
             "package": f"@opencode/ai/providers/{package}",
             "settings": {"baseURL": base_url},
-            "models": {"model": {"modelID": env.ctx.model}},
+            "models": {
+                "model": {
+                    "modelID": env.ctx.model,
+                    # OpenCode drops thinking blocks with an empty signature on
+                    # replay over Anthropic messages unless the model opts out of
+                    # requiring one. Non-Claude models behind interception (e.g.
+                    # DeepSeek) return unsigned thinking. Recheck on version bumps:
+                    # https://github.com/anomalyco/opencode/blob/v2.6.6/packages/ai/src/protocols/anthropic-messages.ts#L658-L679
+                    "compatibility": {"requireSignature": False},
+                }
+            },
         }
         settings = {
             "model": "intercept/model",
             "providers": {"intercept": provider},
             "default_agent": "build",
-            # Auxiliary title/summary model calls must not become rollout turns.
+            # Auxiliary title/summary model calls and scheduled automation prompts
+            # must not become rollout turns.
             "agents": {"title": {"disabled": True}, "summary": {"disabled": True}},
+            "automations": False,
             "permissions": permissions,
             "update": "disable",
             "share": "disabled",

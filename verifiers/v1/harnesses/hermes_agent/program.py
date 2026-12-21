@@ -27,7 +27,7 @@ def gated_dispatch(agent, state, ref, *, execute, begin_execution, **kwargs):
     edit_verdict = None
 
     def begin(callback):
-        # Hermes v0.23.2 supplies a callback only after its policy checks and
+        # Hermes v1.0.8 supplies a callback only after its policy checks and
         # argument rewrites. ACP's tool.started reads these targets for diffs.
         nonlocal edit_verdict
         if callback is not None and ref.name in {"write_file", "patch", "skill_manage"}:

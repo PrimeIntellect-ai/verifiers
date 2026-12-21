@@ -152,10 +152,7 @@ server.run()
 
 @pytest.mark.parametrize(
     "harness,harness_runtime",
-    grid(
-        [*HARNESSES, {"id": "kimi-code", "dialect": "responses"}],
-        needs=("shell",),
-    ),
+    grid(needs=("shell",)),
     indirect=True,
 )
 async def test_split_execution(run, harness, harness_runtime):
@@ -167,11 +164,7 @@ async def test_split_execution(run, harness, harness_runtime):
     "harness,harness_runtime",
     grid(
         [
-            {
-                "id": name,
-                "process_proxy": "syscall",
-                **({"dialect": "responses"} if name == "kimi-code" else {}),
-            }
+            {"id": name, "process_proxy": "syscall"}
             for name in HARNESSES
             if "process_proxy" in harness_config_type(name).model_fields
         ],
