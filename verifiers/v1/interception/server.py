@@ -34,7 +34,7 @@ from pydantic_core import PydanticSerializationError, from_json, to_json
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, resolve_client
-from verifiers.v1.clients.base import join_url
+from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
 from verifiers.v1.configs.client import (
     BaseClientConfig,
@@ -392,6 +392,8 @@ class InterceptionServer(Interception):
         super().__init__(requires_tunnel=requires_tunnel)
         self.sessions: dict[str, RolloutSession] = {}
         self.clients: dict[str, Client] = {}
+        self._client_stack = contextlib.AsyncExitStack()
+        self._models: httpx.AsyncClient | None = None
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
         self.mcp_routes: dict[str, _MCPRoute] = {}
@@ -493,7 +495,14 @@ class InterceptionServer(Interception):
             self._replacing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._replacing
-        await super().stop()
+        # Lazy clients can be created after the listener starts. Stop accepting
+        # requests and drain the handlers before closing their upstream pools.
+        try:
+            async with self._client_stack:
+                await super().stop()
+        finally:
+            self.clients.clear()
+            self._models = None
 
     def _client(self, config: BaseClientConfig) -> Client:
         """The server-owned client for `config` — one per distinct endpoint config, shared
@@ -504,7 +513,7 @@ class InterceptionServer(Interception):
         client = self.clients.get(key)
         if client is None:
             client = self.clients[key] = resolve_client(config)
-            self.stack.push_async_callback(client.close)
+            self._client_stack.push_async_callback(client.close)
         return client
 
     def register(self, session: RolloutSession) -> tuple[str, str]:
@@ -1396,14 +1405,14 @@ class InterceptionServer(Interception):
         headers = httpx.Headers(resolve_headers(config))
         headers.update(dialect.auth_headers(resolve_api_key(config)))
         try:
-            # Finite read timeout: a hung provider must not stall threshold discovery
-            # for the rollout's whole outer timeout - the loop falls back to no compaction.
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0, connect=5.0)
-            ) as client:
-                upstream = await client.get(
-                    join_url(config.base_url, "/v1/models"), headers=headers
+            if self._models is None:
+                # Bound threshold discovery so a hung provider can't stall the rollout.
+                self._models = shared_httpx(
+                    self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
                 )
+            upstream = await self._models.get(
+                join_url(config.base_url, "/v1/models"), headers=headers
+            )
         except httpx.HTTPError as e:
             logger.warning(
                 "Models call failed - %s: %s", type(e).__name__, clip(str(e))
