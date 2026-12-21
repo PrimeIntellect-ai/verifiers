@@ -272,6 +272,9 @@ async def test_local_service_url(runtime, monkeypatch) -> None:
             raise AssertionError("an unsupported runtime must be refused first")
 
         monkeypatch.setattr(launch, "provision_backend", provision)
+        if isinstance(runtime, NetworkPolicyConfig):
+            # An open runtime, so the network check doesn't refuse it first.
+            runtime = runtime.model_copy(update={"allow": ["*"], "block": []})
         server = SimpleNamespace(
             config=ToolsetConfig(runtime=runtime), server_name="tools"
         )
@@ -352,6 +355,12 @@ async def test_local_compose_needs_trust() -> None:
     with pytest.raises(ValueError, match="does not enforce network policies"):
         async with compose_services(restricted, spec, {}, trust_compose=True):
             pass
+
+
+def test_prime_egress_defaults_to_framework_only() -> None:
+    config = vf.PrimeConfig()
+    assert (config.allow, config.block) == ([], ["*"])
+    assert vf.PrimeConfig(block=["example.com"]).allow == ["*"]
 
 
 async def test_network_policies(runtime) -> None:

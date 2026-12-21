@@ -22,7 +22,7 @@ from verifiers.v1.runtimes.strategies import (
     _PrivateNetworkDeployment,
 )
 
-ATLAS = PrimeConfig(image="atlas:1", cpu=4, memory=10)  # open egress by default
+ATLAS = PrimeConfig(image="atlas:1", cpu=4, memory=10, allow=["*"])
 FORTH = PrimeConfig(image="forth:1", allow=[])
 
 

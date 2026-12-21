@@ -191,6 +191,9 @@ class PrimeVolume(BaseConfig):
 
 class PrimeConfig(NetworkPolicyConfig):
     type: Literal["prime"] = "prime"
+    allow: list[str] = Field(default_factory=list)
+    """Destinations allowed during execution; `[]` (the default) is framework-only and
+    `*` is unrestricted. A task's own allowlist can only narrow this one."""
     image: str = "python:3.11-slim"
     """Docker image to run. Any pullable ref works: on the first use of an image, the
     platform auto-builds the VM image that the sandbox needs from it (~10 minutes)
@@ -237,6 +240,13 @@ class PrimeConfig(NetworkPolicyConfig):
     mount paths cannot traverse symlinks or be moved. Compose is unsupported."""
 
     _validate_mounts = field_validator("mounts")(validate_mounts)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blocklist_alone_allows_the_rest(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("block") and "allow" not in data:
+            return {**data, "allow": ["*"]}
+        return data
 
     @model_validator(mode="after")
     def _validate_egress(self) -> Self:

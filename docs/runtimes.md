@@ -272,6 +272,8 @@ A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and
 - `[]` blocks external egress and permits only connections required by verifiers (such as model API interception and MCP tool traffic).
 - When both the task and the runtime specify allowlists, a destination must match both lists; when both specify blocklists, the blocked destinations are merged. (A specific destination allowlist cannot be combined with a blocklist.)
 
+A Prime runtime defaults to `allow = []`, so its agent reaches only verifiers' own connections. A task's allowlist can only narrow the runtime's, so set `allow = ["*"]` on the runtime for tasks that need the internet or declare their own hosts. Docker runtimes default to `allow = ["*"]`.
+
 For example, to give the agent general internet access while blocking Hugging Face domains:
 
 ```toml

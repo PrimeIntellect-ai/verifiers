@@ -159,6 +159,9 @@ def mark(name: str) -> pytest.MarkDecorator:
 
 def runtime_config(runtime: str, harness: str | dict | None = None) -> dict:
     config: dict = {"type": runtime}
+    if runtime == "prime":
+        # Open, so a test's network comes from its task's own policy.
+        config["allow"] = ["*"]
     program = harness is not None and harness_class(harness_id(harness)).NEEDS_CONTAINER
     # Prime's default 1 CPU / 2 GB is too small to install and run an agent CLI.
     if runtime == "prime" and program:
