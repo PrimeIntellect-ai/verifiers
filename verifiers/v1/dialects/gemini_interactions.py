@@ -25,6 +25,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     parse_sse_event,
+    terminal_sse_payload,
 )
 from verifiers.v1.errors import ProviderError, model_error
 from verifiers.v1.types import (
@@ -73,11 +74,6 @@ ERROR_STATUSES = {
     "internal_error": 500,
 }
 
-# Byte markers for the terminal SSE event, in compact and spaced JSON.
-_TERMINAL_MARKERS = (
-    b'"event_type":"interaction.completed"',
-    b'"event_type": "interaction.completed"',
-)
 _SAMPLING_CONFIG_KEYS = frozenset(
     {"temperature", "top_p", "max_output_tokens", "thinking_level"}
 )
@@ -662,7 +658,8 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
         return headers.get("x-goog-api-key") or super().secret(headers)
 
     def is_terminal_event(self, chunk: bytes) -> bool:
-        return any(marker in chunk for marker in _TERMINAL_MARKERS)
+        event = terminal_sse_payload(chunk, (b"interaction.completed",))
+        return event.get("event_type") == "interaction.completed"
 
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
         return {"error": {"code": _error_code(status_code), "message": message}}

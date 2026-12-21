@@ -29,6 +29,7 @@ from verifiers.v1.dialects.base import (
     append_user_notice,
     parse_sse_event,
     provider_domains,
+    terminal_sse_payload,
 )
 from verifiers.v1.errors import model_error
 from verifiers.v1.types import (
@@ -64,13 +65,7 @@ _KEEPALIVE_RESPONSE = {
 }
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
-# Byte markers for the terminal event types above, in both compact and spaced JSON, so the
-# interception server can cheaply spot the turn-ending event without parsing each delta.
-_TERMINAL_MARKERS = tuple(
-    marker.encode()
-    for event in FINAL_EVENTS
-    for marker in (f'"type":"{event}"', f'"type": "{event}"')
-)
+_TERMINAL_MARKERS = tuple(event.encode() for event in FINAL_EVENTS)
 # Sampling knobs the eval owns, in this format's shape (Responses uses `max_output_tokens`).
 _SAMPLING_KEYS = frozenset({"temperature", "top_p", "max_output_tokens", "max_tokens"})
 # Client tools return calls to the harness; every other type may execute at the provider.
@@ -508,7 +503,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
     def is_terminal_event(self, chunk: bytes) -> bool:
         # A Responses client (e.g. codex) ends its turn on `response.completed`, before the
         # trailing `[DONE]`, so the turn-ending event is the final event, not the sentinel.
-        return any(marker in chunk for marker in _TERMINAL_MARKERS)
+        return (
+            terminal_sse_payload(chunk, _TERMINAL_MARKERS).get("type") in FINAL_EVENTS
+        )
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
