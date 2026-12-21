@@ -864,7 +864,13 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         environment_dir,
         docker_image=image,
     )
-    network = parsed.agent.explicit_phase_policy() or environment.resolve_baseline()
+    # A task.toml that never states a network mode keeps the runtime's policy rather
+    # than Harbor's implicit `public`.
+    network = parsed.agent.explicit_phase_policy() or (
+        environment.resolve_baseline()
+        if "network_mode" in environment.model_fields_set
+        else None
+    )
     task, meta = parsed.task, parsed.metadata
     authors = (
         [Author(name=author.name, email=author.email) for author in task.authors]
@@ -898,7 +904,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         image=image,
         workdir=environment.workdir,
         agent_user=None if parsed.agent.user is None else str(parsed.agent.user),
-        network=harbor_network(network),
+        network=None if network is None else harbor_network(network),
         timeout=TaskTimeout(
             agent=agent_timeout * harbor_config.timeout_multiplier
             if agent_timeout is not None

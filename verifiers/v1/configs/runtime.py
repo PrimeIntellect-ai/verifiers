@@ -76,8 +76,9 @@ def intersect_network_hosts(left: str, right: str) -> str:
 
 class NetworkPolicyConfig(BaseConfig):
     """What a box may reach. A runtime's own rules, a task's (`TaskData.network`) and a
-    task's scoring (`ScoringConfig.network`) all use it; a task's policy combines with its
-    runtime's rules: allowlists intersect and blocklists merge."""
+    task's scoring (`ScoringConfig.network`) all use it. A task's policy replaces a
+    framework-only runtime policy and otherwise combines with the runtime's rules:
+    allowlists intersect and blocklists merge."""
 
     allow: list[str] = Field(default_factory=lambda: ["*"])
     """Destinations allowed during execution; `*` is unrestricted and `[]` is
@@ -115,6 +116,12 @@ class NetworkPolicyConfig(BaseConfig):
 
     def with_task_network_policy(self, network: "NetworkPolicyConfig") -> Self:
         values = self.model_dump()
+        if not self.allow:
+            # Framework-only is the Prime default, so a task that declares its own
+            # policy may widen it.
+            return type(self).model_validate(
+                {**values, "allow": network.allow, "block": network.block}
+            )
         # Intersection must not erase syntax the runtime cannot enforce.
         task = type(self).model_validate(
             {**values, "allow": network.allow, "block": network.block}
@@ -197,7 +204,7 @@ class PrimeConfig(NetworkPolicyConfig):
     type: Literal["prime"] = "prime"
     allow: list[str] = Field(default_factory=list)
     """Destinations allowed during execution; `[]` (the default) is framework-only and
-    `*` is unrestricted. A task's own allowlist can only narrow this one."""
+    `*` is unrestricted. A task's own policy replaces `[]` and narrows any other."""
     image: str = "python:3.11-slim"
     """Docker image to run. Any pullable ref works: on the first use of an image, the
     platform auto-builds the VM image that the sandbox needs from it (~10 minutes)

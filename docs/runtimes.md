@@ -266,13 +266,13 @@ To validate an isolated task without calling a model, finalize the submission, c
 
 ## Network policies
 
-A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and `block`) combines with the runtime's own rules (`runtime.allow` and `runtime.block`) to control what the sandbox can reach once the agent starts:
+A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and `block`) and the runtime's own rules (`runtime.allow` and `runtime.block`) control what the sandbox can reach once the agent starts. A task without a policy keeps the runtime's. Otherwise they combine:
 
 - `["*"]` adds no restriction of its own, deferring to whichever policy is set on the other side.
 - `[]` blocks external egress and permits only connections required by verifiers (such as model API interception and MCP tool traffic).
 - When both the task and the runtime specify allowlists, a destination must match both lists; when both specify blocklists, the blocked destinations are merged. (A specific destination allowlist cannot be combined with a blocklist.)
 
-A Prime runtime defaults to `allow = []`, so its agent reaches only verifiers' own connections. A task's allowlist can only narrow the runtime's, so set `allow = ["*"]` on the runtime for tasks that need the internet or declare their own hosts. Docker runtimes default to `allow = ["*"]`.
+A Prime runtime defaults to `allow = []`, so its agent reaches only verifiers' own connections. A task that needs the internet says so with its own policy, such as `network=vf.NetworkPolicyConfig(allow=["*"])`: a task's policy replaces a runtime's `allow = []`. Any other runtime policy stays a ceiling that the task's can only narrow. Docker runtimes default to `allow = ["*"]`.
 
 For example, to give the agent general internet access while blocking Hugging Face domains:
 

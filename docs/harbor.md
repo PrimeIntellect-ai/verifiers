@@ -111,7 +111,7 @@ Harbor's effective agent network policy is applied on Docker and Prime VM runtim
 | `no-network` | `network.allow = []`, allowing only framework connections |
 | `allowlist` | `network.allow = allowed_hosts` |
 
-On Prime, the runtime defaults to `allow = []`, which keeps every Harbor mode offline. Set `allow = ["*"]` on the runtime to apply `public` and `allowlist` as declared.
+A declared mode replaces Prime's default `allow = []` and narrows any other runtime policy. A `task.toml` that declares no mode, in `[agent]`, `[environment]` or the legacy `allow_internet`, sets no task policy, so it keeps the runtime's: offline on Prime by default.
 
 Task and harness setup runs online before network restrictions take effect. The policy is applied immediately before the agent launches and stays active through finalization and artifact collection, with model interception and MCP endpoints added automatically in allowlist and `no-network` modes.
 

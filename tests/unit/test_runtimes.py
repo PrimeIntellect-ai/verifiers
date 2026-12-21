@@ -378,6 +378,27 @@ def test_a_runtime_override_keeps_its_own_policy(override, policy) -> None:
     assert (agent.runtime.allow, agent.runtime.block) == policy
 
 
+@pytest.mark.parametrize(
+    "runtime_allow,task_network,policy",
+    [
+        ([], None, ([], ["*"])),
+        ([], NetworkPolicyConfig(allow=["*"]), (["*"], [])),
+        ([], NetworkPolicyConfig(allow=["pypi.org"]), (["pypi.org"], [])),
+        (["*"], NetworkPolicyConfig(allow=[]), ([], ["*"])),
+        (["pypi.org"], NetworkPolicyConfig(allow=["*"]), (["pypi.org"], [])),
+        (["pypi.org"], NetworkPolicyConfig(allow=["example.com"]), ([], ["*"])),
+    ],
+)
+def test_a_task_policy_widens_only_a_framework_only_runtime(
+    runtime_allow, task_network, policy
+) -> None:
+    config = resolve_runtime_config(
+        vf.PrimeConfig(allow=runtime_allow), task(network=task_network)
+    )
+    assert isinstance(config, vf.PrimeConfig)
+    assert (config.allow, config.block) == policy
+
+
 async def test_network_policies(runtime) -> None:
     if not isinstance(runtime, NetworkPolicyConfig):
         with refused(runtime, ValueError, "does not enforce network policies"):
