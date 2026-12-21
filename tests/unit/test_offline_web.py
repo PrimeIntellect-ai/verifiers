@@ -124,7 +124,10 @@ async def test_offline_web_toolset_registers_and_roundtrips():
                 "transformer attention", num_results=5
             )
             assert "Attention Is All You Need" in search_out
-            assert "en.wikipedia.org" in search_out
+            assert (
+                "URL: https://en.wikipedia.org/wiki/Attention_Is_All_You_Need"
+                in search_out
+            )
             assert recorded[-1] == (
                 "/search",
                 {
@@ -222,8 +225,8 @@ def test_core_run_search_offline_backend_and_network_block(monkeypatch):
             offline_url=f"http://127.0.0.1:{port}",
         )
         assert "Good Offline Doc" in out
-        assert "docs.python.org" in out
-        assert "secret.org" not in out
+        assert "URL: https://docs.python.org/3/library/asyncio.html" in out
+        assert "https://secret.org" not in out
     finally:
         server.shutdown()
         server.server_close()
