@@ -104,9 +104,10 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
             )
         # Positions arrive in increasing order until a shuffle, so reading can stop
         # past the last closed idx range.
-        stop = config.idx_stop if self._ordered else None
+        idx_stop = config.idx_stop
+        stop = idx_stop if self._ordered else None
         view = self._view(lambda tasks: _match(tasks, config, True, "include", stop))
-        if config.idx_stop is not None:
+        if idx_stop is not None:
             view._bounded = True
         return view
 
@@ -206,32 +207,45 @@ def _match(
     """The tasks `match` names (`keep`) or does not name, reading no further than
     position `stop`. Once reading ends, warns about entries that matched no task, as
     these are usually typos."""
-    ranges = match.idx_ranges()
+    # A file of individual positions can be as large as the taskset. Only slices
+    # need a range check for each task.
+    positions = {item for item in match.idx if isinstance(item, int)}
+    slices = {
+        item: span
+        for item, span in zip(match.idx, match.idx_ranges(), strict=True)
+        if isinstance(item, str)
+    }
     wanted = {"ids": set(match.ids), "keys": set(match.keys), "names": set(match.names)}
-    found: dict[str, set[str]] = {field: set() for field in wanted}
-    hit_ranges: set[int] = set()
+    missing_values = {field: values.copy() for field, values in wanted.items()}
+    hit_indices: set[int | str] = set()
     for task in tasks:
         idx = task.data.idx
         if stop is not None and idx >= stop:
             break
-        in_ranges = {i for i, r in enumerate(ranges) if idx in r}
-        hit_ranges |= in_ranges
-        values = {
-            "ids": task.data.id,
-            "keys": task.key if match.keys else None,
-            "names": task.data.name,
-        }
-        hits = [f for f, value in values.items() if value in wanted[f]]
-        for field in hits:
-            found[field].add(values[field])
-        if bool(hits or in_ranges) == keep:
+        matched = idx in positions
+        if matched:
+            hit_indices.add(idx)
+        for item, span in slices.items():
+            if idx in span:
+                hit_indices.add(item)
+                matched = True
+        if wanted["ids"] and task.data.id in wanted["ids"]:
+            missing_values["ids"].discard(task.data.id)
+            matched = True
+        if wanted["names"] and task.data.name in wanted["names"]:
+            missing_values["names"].discard(task.data.name)
+            matched = True
+        if wanted["keys"] and (key := task.key) in wanted["keys"]:
+            missing_values["keys"].discard(key)
+            matched = True
+        if matched == keep:
             yield task
         if stop is not None and idx + 1 >= stop:
             break
     missing: dict[str, list] = {
-        f: sorted(wanted[f] - found[f]) for f in wanted if wanted[f] - found[f]
+        field: sorted(values) for field, values in missing_values.items() if values
     }
-    if unmatched := [match.idx[i] for i in range(len(ranges)) if i not in hit_ranges]:
+    if unmatched := [item for item in match.idx if item not in hit_indices]:
         missing["idx"] = unmatched
     if missing:
         logger.warning("%s matched no task for %s", label, missing)

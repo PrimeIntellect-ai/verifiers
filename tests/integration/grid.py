@@ -44,6 +44,7 @@ HARNESSES: list[str | dict] = [
     "null",
     "bash",
     "rlm",
+    "antigravity",
     # CI's self-hosted Dynamo endpoint rejects the Responses `web_search` tool.
     {"id": "codex", "web_search": "disabled"},
     "claude-code",
@@ -65,7 +66,6 @@ RUNTIME_FEATURES = {
     "container": "task images",
     "user": "running as another user",
     "network": "network policies",
-    "expose": "port exposure",
     "compose": "Compose services",
     "services": "native service VMs",
     "memory": "memory snapshots",
@@ -75,6 +75,10 @@ RUNTIME_FEATURES = {
 # Harness dialects that cannot run against the CI model yet.
 # TODO: drop each entry once its fix lands.
 CI_MODEL_GAPS = {
+    (
+        "antigravity",
+        "gemini_generate_content",
+    ): "CI model does not serve Gemini generateContent",
     ("kimi-code", "chat_completions"): "Prime rejects Kimi chat prompt_cache_key",
     (
         "kimi-code",
@@ -92,6 +96,8 @@ CI_MODEL_GAPS = {
 # Harnesses whose program rewrites earlier turns by design, so a rollout can record
 # several branches. Each test names the ones it lets fork. Recheck on version bumps.
 FORKS = {
+    # OpenAI gateway converter drops assistant reasoning_content/reasoning on replay.
+    "antigravity": "agy 1.5.23 openaiconverter.ToChatCompletionsRequest omits reasoning fields",
     # Acts only through tool calls: it drops a tool-less reply from its history and
     # resends only its format error.
     "mini-swe-agent": "https://github.com/SWE-agent/mini-swe-agent/blob/v2.4.6/src/minisweagent/models/litellm_model.py#L79-L90",
@@ -176,7 +182,6 @@ def supports(runtime: str, feature: str) -> bool:
     flag = {
         "container": "SUPPORTS_TASK_IMAGES",
         "user": "SUPPORTS_USER_SWITCHING",
-        "expose": "SUPPORTS_PORT_EXPOSURE",
         "compose": "SUPPORTS_COMPOSE",
         "memory": "SUPPORTS_MEMORY_SNAPSHOTS",
     }[feature]
@@ -322,7 +327,7 @@ def placements(
     service VM beside the harness (`service`), or in its own runtime
     (on Prime beside a Prime harness, a VM on the rollout's private network). A
     `subprocess` tool runtime is a server on the host, reached from the sandbox through
-    the tunnel. A `shared` server runs once per eval, so it joins no rollout's network."""
+    the tunnel. A `shared` Prime server runs once per eval on its own LAN."""
     cells = []
     for harness_runtime in harness_runtimes:
         for tool_runtime in tool_runtimes:
@@ -330,9 +335,8 @@ def placements(
             reason = None
             if tool_runtime == "service":
                 reason = unsupported("null", harness_runtime, ("services",))
-            # Beside a Prime harness, a rollout's Prime server joins its private network.
-            elif shared or tool_runtime != "prime" or harness_runtime != "prime":
-                reason = unsupported("null", tool_runtime, ("expose",))
+            elif tool_runtime == "prime" and harness_runtime != "prime":
+                reason = "a Prime tool server requires a Prime consumer"
             if reason:
                 marks.append(pytest.mark.skip(reason=reason))
             cells.append(

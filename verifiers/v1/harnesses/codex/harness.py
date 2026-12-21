@@ -68,7 +68,7 @@ class CodexHarnessConfig(HarnessConfig):
 
 
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = False  # TODO
+    APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
@@ -122,10 +122,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ACPConfig:
-        if data.system_prompt is not None and not isinstance(data.prompt, str):
-            system_prompt, prompt = data.system_prompt, data.prompt
-        else:
-            system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(data)
         env = await self.build_env(ctx, trace, runtime, endpoint, secret, mcp_urls)
         return ACPConfig(
             env=env,
@@ -144,7 +141,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "jetbrains": {
                         "air": {
                             "version": 1,
-                            "capabilities": ["sessionFailure", "sessionIndex"],
+                            "capabilities": ["sessionFailure"],
                         }
                     }
                 }
@@ -201,6 +198,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
     ) -> dict[str, str]:
         home = self.trace_home(trace)
         await self.install_skills(runtime, f"{home}/skills")
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
         # The app server and its ACP sessions must start with the same provider.
         settings = {
             "model_provider": "custom-gateway",
@@ -220,6 +218,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "url": url,
                     "required": True,
                     "omit_tools_from": ["deferred", "code_mode"],
+                    "http_headers": mcp_headers.get(name, {}),
                     "startup_timeout_sec": 60.0,
                     "tool_timeout_sec": self.config.tool_timeout,
                 }

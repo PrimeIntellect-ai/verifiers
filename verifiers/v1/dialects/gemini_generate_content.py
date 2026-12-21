@@ -10,6 +10,7 @@ as native JSON (an `aux_route`), never recorded.
 
 import json
 import re
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -135,7 +136,7 @@ _SAFE_PART_KEYS = frozenset(
         "media_resolution",
     }
 )
-_MODEL_PATH_RE = re.compile(r"/models/([^:]+):[^/]+$")
+_MODEL_PATH_RE = re.compile(r"/models/(.+):[^/:]+$")
 
 
 def _rpc_status(status_code: int) -> str:
@@ -349,8 +350,8 @@ def parse_messages(body: dict[str, Any]) -> Messages:
     elif isinstance(system, str) and system:
         prompt.append(SystemMessage(content=system))
 
-    # Track recent functionCall ids by name so unnamed functionResponse parts match.
-    pending_ids: dict[str, list[str]] = {}
+    # Responses without an id match outstanding calls of the same name in order.
+    pending_ids: dict[str, deque[str]] = defaultdict(deque)
     for content_obj in body.get("contents") or []:
         if not isinstance(content_obj, dict):
             continue
@@ -359,7 +360,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
         if role == "model":
             msg = _fold_model_parts(parts)
             for call in msg.tool_calls or []:
-                pending_ids.setdefault(call.name, []).append(call.id)
+                pending_ids[call.name].append(call.id)
             prompt.append(msg)
             continue
 
@@ -377,7 +378,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
                         if call_id_str in pending_ids[name]:
                             pending_ids[name].remove(call_id_str)
                     else:
-                        call_id = pending_ids[name].pop(0)
+                        call_id = pending_ids[name].popleft()
                 prompt.append(
                     ToolMessage(
                         tool_call_id=str(call_id or ""),
@@ -432,18 +433,31 @@ class GeminiGenerateContentRequestFilter(RequestFilter):
         unknown = [key for key in value if key not in _SAFE_PART_KEYS]
         if unknown:
             return f"{path}.{unknown[0]}"
-        if file_data := _get(value, "fileData", "file_data"):
+        for key in ("fileData", "file_data"):
+            if key not in value or value[key] is None:
+                continue
+            file_data = value[key]
             if not isinstance(file_data, dict):
                 return f"{path}.fileData"
-            uri = _get(file_data, "fileUri", "file_uri")
-            if self.blocked_url(uri):
+            uris = [
+                file_data[uri_key]
+                for uri_key in ("fileUri", "file_uri")
+                if uri_key in file_data and file_data[uri_key] is not None
+            ]
+            if not uris or any(self.blocked_url(uri) for uri in uris):
                 return f"{path}.fileData.fileUri"
-        if (
-            (fn_resp := _get(value, "functionResponse", "function_response"))
-            and isinstance(fn_resp, dict)
-            and isinstance(fn_resp.get("parts"), list)
-        ):
-            return self.blocked(fn_resp["parts"], f"{path}.functionResponse.parts")
+        for key in ("functionResponse", "function_response"):
+            fn_resp = value.get(key)
+            if (
+                isinstance(fn_resp, dict)
+                and isinstance(fn_resp.get("parts"), list)
+                and (
+                    blocked := self.blocked(
+                        fn_resp["parts"], f"{path}.functionResponse.parts"
+                    )
+                )
+            ):
+                return blocked
         return None
 
 
@@ -631,20 +645,20 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         }
     )
     routes = (
-        "/v1beta/models/{model:[^:]+}:generateContent",
-        "/v1beta/models/{model:[^:]+}:streamGenerateContent",
-        "/v1/models/{model:[^:]+}:generateContent",
-        "/v1/models/{model:[^:]+}:streamGenerateContent",
-        "/v1/v1beta/models/{model:[^:]+}:generateContent",
-        "/v1/v1beta/models/{model:[^:]+}:streamGenerateContent",
-        "/models/{model:[^:]+}:generateContent",
-        "/models/{model:[^:]+}:streamGenerateContent",
+        "/v1beta/models/{model:.+}:generateContent",
+        "/v1beta/models/{model:.+}:streamGenerateContent",
+        "/v1/models/{model:.+}:generateContent",
+        "/v1/models/{model:.+}:streamGenerateContent",
+        "/v1/v1beta/models/{model:.+}:generateContent",
+        "/v1/v1beta/models/{model:.+}:streamGenerateContent",
+        "/models/{model:.+}:generateContent",
+        "/models/{model:.+}:streamGenerateContent",
     )
     aux_routes = (
-        "/v1beta/models/{model:[^:]+}:countTokens",
-        "/v1/models/{model:[^:]+}:countTokens",
-        "/v1/v1beta/models/{model:[^:]+}:countTokens",
-        "/models/{model:[^:]+}:countTokens",
+        "/v1beta/models/{model:.+}:countTokens",
+        "/v1/models/{model:.+}:countTokens",
+        "/v1/v1beta/models/{model:.+}:countTokens",
+        "/models/{model:.+}:countTokens",
     )
     upstream_path = "/v1beta/models/{model}:generateContent"
     response_type = GenerateContentResponse

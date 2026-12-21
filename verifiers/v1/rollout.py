@@ -31,6 +31,7 @@ from verifiers.v1.grading import (
     verifier_runtime,
 )
 from verifiers.v1.harness import Harness, HarnessSession
+from verifiers.v1.harnesses.codex import CodexHarness
 from verifiers.v1.interception import Interception, serve_interception
 from verifiers.v1.interception.relay import RELEASE_ATTEMPTS, Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
@@ -293,13 +294,12 @@ class Rollout:
             for _, fn in stops
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
-        execution_policy = runtime_config
         self._session = RolloutSession(
             route=route,
             trace=self.trace,
             network_policy=(
-                execution_policy
-                if isinstance(execution_policy, NetworkPolicyConfig)
+                runtime_config
+                if isinstance(runtime_config, NetworkPolicyConfig)
                 else NetworkPolicyConfig()
             ),
             trace_stops=[fn for boundary, fn in stops if boundary is Trace],
@@ -313,6 +313,9 @@ class Rollout:
             request_stops=[fn for boundary, fn in stops if boundary is Request],
             response_stops=[fn for boundary, fn in stops if boundary is Response],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
+            codex_version=harness.config.version
+            if isinstance(harness, CodexHarness)
+            else None,
         )
         self._memory = False
         """Whether this run can take memory snapshots: decided at `open`, once the box,
@@ -349,6 +352,7 @@ class Rollout:
         self._opened = False
         self._deployment_started = False
         self._closed = False
+        self._aborted = False
         self._closing = asyncio.Event()
         self._harness_cleaned = False
         self._endpoint: str | None = None
@@ -409,16 +413,38 @@ class Rollout:
         logger.debug("Hit the %s timeout", stage)
         self.trace.record_timeout(stage)
 
+    def _record_runtime(self, runtime: Runtime) -> None:
+        # Ownership belongs to this rollout. A borrowed backend still owns its
+        # original metadata, and snapshots can be taken before the rollout closes.
+        self.trace.agent.runtime = runtime.info.model_copy(
+            update={"borrowed": self._borrowed_runtime is not None}
+        )
+
     async def open(self) -> bool:
         """Boot the rollout's world up to the point where segments can run: start
         (or borrow) the runtime, run task + harness setup, bring up the
         interception slot and tool servers. Returns whether the exchange can
         proceed; a setup failure is captured onto the trace."""
+        runtime = self._borrowed_runtime
+        if runtime is not None and runtime.backend.stopped:
+            raise ValueError(
+                f"borrowed runtime {runtime.name!r} was already torn "
+                "down by its owner; keep the provisioning context open for every run "
+                "placed into the box"
+            )
+        # Both drivers can lose control during setup. Release partial resources
+        # here, even when cancellation interrupts an interaction before yield.
+        try:
+            return await self._open(runtime)
+        except BaseException:
+            await run_shielded(self.abort())
+            raise
+
+    async def _open(self, runtime: Runtime | None) -> bool:
         self._opened = True
         LIVE.add(self)
         self.trace.timing.boot.start = time.time()
-        self.trace.notify()
-        if self._borrowed_runtime is None:
+        if runtime is None:
             config = self.runtime_config
             name = self.trace.id
             if self._restore is not None:
@@ -431,21 +457,9 @@ class Rollout:
                     config = backend_cls(config).restore_config(
                         config, self._restore.workspace
                     )
-            self.runtime = make_backend(config, name=name).bind()
-        elif (
-            self._borrowed_runtime is not None
-            and self._borrowed_runtime.backend.stopped
-        ):
-            # A lifetime bug in the borrowing program: raise to the caller instead
-            # of capturing onto the trace.
-            raise ValueError(
-                f"borrowed runtime {self.runtime.name!r} was already torn "
-                "down by its owner; keep the provisioning context open for every run "
-                "placed into the box"
-            )
-        runtime = self.runtime
-        assert self.trace.agent is not None  # minted with the trace
-        self.trace.agent.runtime = runtime.info.model_copy()
+            runtime = self.runtime = make_backend(config, name=name).bind()
+        self._record_runtime(runtime)
+        self.trace.notify()
         if self._restore is None:
             logger.debug(
                 "Starting rollout harness=%s runtime=%s",
@@ -472,10 +486,9 @@ class Rollout:
                 runtime_env = dict(self.task.runtime_env())
                 if self._borrowed_runtime is None:
                     runtime.backend.env = runtime_env
-                    runtime = self.runtime = runtime.with_env(runtime_env)
                 else:
-                    runtime = runtime.with_env({**runtime.env, **runtime_env})
-                    self.runtime = runtime
+                    runtime_env = {**runtime.env, **runtime_env}
+                runtime = self.runtime = runtime.with_env(runtime_env)
                 if self.task.data.prompt is None and not self._has_user:
                     raise TaskError(
                         "task has no prompt and no user to open the conversation; set "
@@ -488,8 +501,7 @@ class Rollout:
                 # Tool servers on Prime VMs of their own boot with the workspace.
                 vms = tool_vms(
                     toolsets,
-                    runtime.backend.config,
-                    composed=spec is not None,
+                    runtime.config,
                     borrowed=self._borrowed_runtime is not None,
                 )
                 if self._restore is not None:
@@ -518,7 +530,7 @@ class Rollout:
                     runtime = self.runtime = self.deployment.workspace
                 finally:
                     # Providers may assign an ID before startup fails; retain it for diagnostics.
-                    self.trace.agent.runtime = runtime.info.model_copy()
+                    self._record_runtime(runtime)
                 if not self.task.scoring_deferred:
                     isolated = self._scoring_policy.mode == "isolated"
                     self._scoring_task = self.task.grading_task(
@@ -670,6 +682,7 @@ class Rollout:
                     {
                         name: self.deployment.target(name)
                         for name in self.deployment.target_backends
+                        if name not in self.deployment.tool_vms
                     }
                     if self.deployment.spec is not None
                     else {}
@@ -730,6 +743,11 @@ class Rollout:
                 # Service hosts resolve inside the deployment (Compose names, LAN
                 # names), not as egress.
                 internal = {*services, *self.deployment.hosts.values()}
+                internal.update(
+                    urlsplit(server.url).hostname
+                    for server in self._shared_tools.values()
+                    if server.network_id is not None
+                )
                 await self.deployment.prepare_execution(
                     [
                         url
@@ -884,12 +902,6 @@ class Rollout:
         except Exception as e:  # noqa: BLE001 - setup boundary records every rollout failure
             self.fail(e, stage="setup")
             return False
-        except BaseException:
-            # A cancellation mid-setup kills the driver's await with it, so no
-            # caller reaches close() — free the started runtime and entered
-            # servers here rather than relying on the driver's own guard.
-            await self.abort()
-            raise
         now = time.time()
         self.trace.timing.setup.end = now
         self.trace.timing.agent.start = now
@@ -1682,7 +1694,8 @@ class Rollout:
                 del self._durable[checkpoint_id]
 
     async def _cleanup_harness(self, runtime: Runtime) -> None:
-        if self._harness_cleaned:
+        # Provisioning can fail before a harness has a workspace to clean.
+        if not self._deployment_started or self._harness_cleaned:
             return
         try:
             await self.harness.cleanup(self.trace, runtime)
@@ -1700,6 +1713,8 @@ class Rollout:
         runtime — without finalizing or scoring: the escape path when an exception
         (a cancellation mid-setup, a lifetime bug raised to the caller) means the
         driver will never reach `close()`. Safe after a partial `close()`."""
+        if self._aborted:
+            return
         self._closed = True
         self._closing.set()
         LIVE.discard(self)
@@ -1740,6 +1755,8 @@ class Rollout:
                         ]
                     )
                 )
+
+        self._aborted = True
 
     async def _score_harness(self, runtime: Runtime, deadline: float | None) -> None:
         """Collect best-effort metrics without replacing a task failure."""

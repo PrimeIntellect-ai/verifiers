@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
+    OPENAI_REASONING_PREFIXES,
     Dialect,
     RawRequest,
     RequestFilter,
@@ -197,7 +198,13 @@ class ResponsesRequestFilter(RequestFilter):
             if kind != "input_file" or url_field in value:
                 if self.blocked_url(value.get(url_field)):
                     return f"{path}.{url_field}"
-            elif not isinstance(value.get("file_data"), str):
+                if (
+                    kind == "input_file"
+                    and value.get("file_data") is not None
+                    and self.blocked_file_data(value["file_data"])
+                ):
+                    return f"{path}.file_data"
+            elif self.blocked_file_data(value.get("file_data")):
                 return f"{path}.file_data"
 
         if (
@@ -766,7 +773,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         name = model.rsplit("/", 1)[-1]
         reasoning_model = (
             authoritative
-            and name.startswith(("gpt-5", "o1", "o3", "o4"))
+            and name.startswith(OPENAI_REASONING_PREFIXES)
             and "-chat" not in name
             and ("/" not in model or model.startswith("openai/"))
         )

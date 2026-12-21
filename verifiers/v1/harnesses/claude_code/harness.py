@@ -102,7 +102,6 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
                     "extraArgs": {"name": trace.id},
                 }
             },
-            **({"systemPrompt": {"append": system_prompt}} if system_prompt else {}),
         }
         env = {
             **self.config.resolved_env,
@@ -121,6 +120,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             env=env,
             command=[f"{NODE_BIN_DIR}/node", ACP_BIN.format(**versions)],
             prompt=prompt or "",
+            system_prompt=system_prompt,
             session_meta=session_meta,
         )
 
