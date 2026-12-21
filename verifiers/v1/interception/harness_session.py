@@ -688,6 +688,7 @@ async def _build_daemon_session(
 
 
 async def _run_daemon(root: Path) -> None:
+    import gc
     import signal
 
     # Protect the session daemon (and its FUSE child) from the kernel OOM
@@ -715,6 +716,8 @@ async def _run_daemon(root: Path) -> None:
         stack.push_async_callback(ws_backend.teardown)
         stack.push_async_callback(server.stop)
         if mount is not None:
+            # Pay for the first full collection before it can stall a FUSE request.
+            gc.collect(2)
             await run_concurrently(mount.fs.start_worker(), mount.mount())
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
