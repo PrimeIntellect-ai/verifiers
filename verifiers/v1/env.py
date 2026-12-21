@@ -305,10 +305,12 @@ class Env(ABC, Generic[ConfigT]):
             episode.errors.append(_as_error(e))
             return episode
         # Rewards are final only after `finalize()`; a verdict the env set stands.
+        # Only the task a trace ran judges it: a replayed scoring call's task is not
+        # saved, so its verdict stays unknown rather than come from another seat's task.
         try:
             for trace in episode.traces:
-                if trace.ok and trace.passed is None:
-                    judge = trace._task or task
+                judge = trace._task
+                if trace.ok and trace.passed is None and judge is not None:
                     async with boundary(TaskError, f"{type(judge).__name__}.passed()"):
                         trace.passed = judge.passed(trace)
         except Exception as e:  # noqa: BLE001 - a verdict hook that raises fails the episode

@@ -241,13 +241,16 @@ async def test_rescore_stamps_passed() -> None:
 
 async def test_run_episode_stamps_passed_after_finalize() -> None:
     task = SignedTask(HookData(idx=0, prompt="abc"))
-    solved, unsolved, failed, judged, seat = (
+    solved, unsolved, failed, judged, seat, unknown = (
         signed_trace(task, correct=True),
         signed_trace(task, correct=False),
         signed_trace(task, correct=True, ok=False),
         signed_trace(task, correct=False),
         signed_trace(task, correct=True),
+        signed_trace(task, correct=True),
     )
+    for trace in (solved, unsolved, failed, judged):
+        trace._task = task
 
     class SeatTask(vf.Task[HookData]):
         def passed(self, trace: vf.Trace) -> bool:
@@ -255,6 +258,7 @@ async def test_run_episode_stamps_passed_after_finalize() -> None:
 
     # a seat that ran its own task is judged by it, not by the episode's task
     seat._task = SeatTask(HookData(idx=0, prompt="abc"))
+    # a trace whose task is unknown is not judged by the episode's task either
 
     class StampEnv:
         config = vf.EnvConfig()
@@ -266,7 +270,7 @@ async def test_run_episode_stamps_passed_after_finalize() -> None:
             pass
 
         async def run(self, task, agents) -> None:
-            self.completed.extend([solved, unsolved, failed, judged, seat])
+            self.completed.extend([solved, unsolved, failed, judged, seat, unknown])
 
         async def finalize(self, task, episode) -> None:
             for trace in episode.traces:
@@ -275,12 +279,13 @@ async def test_run_episode_stamps_passed_after_finalize() -> None:
             judged.passed = True
 
     await vf.Env.run_episode(StampEnv(), task, ctx=None)
-    assert [t.passed for t in (solved, unsolved, failed, judged, seat)] == [
+    assert [t.passed for t in (solved, unsolved, failed, judged, seat, unknown)] == [
         True,
         False,
         None,
         True,
         False,
+        None,
     ]
 
 
@@ -300,6 +305,7 @@ async def test_a_raising_verdict_fails_the_episode() -> None:
 
     task = BrokenTask(HookData(idx=0, prompt="abc"))
     trace = signed_trace(task, correct=True)
+    trace._task = task
 
     class OneTraceEnv:
         config = vf.EnvConfig()
