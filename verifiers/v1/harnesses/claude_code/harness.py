@@ -6,32 +6,18 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.node import NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
-CLAUDE_ACP_DIR = "/var/tmp/vf-claude-agent-acp-{version}-{acp_version}"
-PACKAGES_DIR = f"{CLAUDE_ACP_DIR}/packages"
 ACP_VERSION = "0.108.1"
-CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
-ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
 CLAUDE_CONFIG_ROOT = ".vf-claude"
 # Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
 CLAUDE_PERMISSIONS = {"defaultMode": "default"}
-ACP_INSTALL = r"""
-set -e
-export PATH="/var/tmp/vf-node/bin:$PATH"
-rm -f {ready}
-npm install --prefix {packages} --no-audit --no-fund \
-    --omit=dev \
-    "@anthropic-ai/claude-code@$AGENT_CLAUDE_CODE_VERSION" \
-    "@agentclientprotocol/claude-agent-acp@$AGENT_CLAUDE_ACP_VERSION" >/dev/null
-touch {ready}
-"""
 
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
@@ -50,26 +36,23 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text_blocks(message)
 
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(
+            f"/var/tmp/vf-claude-agent-acp-{self.config.version}-{ACP_VERSION}",
+            "packages",
+        )
+
     async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        directory = CLAUDE_ACP_DIR.format(**versions)
-        packages = PACKAGES_DIR.format(**versions)
-        claude_bin = CLAUDE_BIN.format(**versions)
-        acp_bin = ACP_BIN.format(**versions)
-        ready = f"{directory}/.ready"
-        script = ACP_INSTALL.replace("{packages}", packages).replace("{ready}", ready)
-        await ensure_installed(
+        await self._packages.install(
             runtime,
-            directory=directory,
-            ready=f"[ -f {ready} ] && [ -x {claude_bin} ] && [ -x {acp_bin} ]",
-            install=script,
-            env={
-                **self.config.resolved_env,
-                "AGENT_CLAUDE_CODE_VERSION": self.config.version,
-                "AGENT_CLAUDE_ACP_VERSION": ACP_VERSION,
+            {
+                "claude": f"@anthropic-ai/claude-code@{self.config.version}",
+                "claude-agent-acp": f"@agentclientprotocol/claude-agent-acp@{ACP_VERSION}",
             },
             label="Claude Agent ACP",
+            env=self.config.resolved_env,
+            scripts=True,
         )
         await super().setup(runtime)
 
@@ -90,7 +73,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             json.dumps({"permissions": CLAUDE_PERMISSIONS}).encode(),
         )
         await self.install_skills(runtime, f"{config_dir}/skills")
-        versions = {"version": self.config.version, "acp_version": ACP_VERSION}
+        packages = self._packages
         session_meta = {
             "claudeCode": {
                 "options": {
@@ -108,7 +91,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
             "ANTHROPIC_BASE_URL": endpoint.removesuffix("/v1"),
             "ANTHROPIC_API_KEY": secret,
             "ANTHROPIC_MODEL": ctx.model,
-            "CLAUDE_CODE_EXECUTABLE": CLAUDE_BIN.format(**versions),
+            "CLAUDE_CODE_EXECUTABLE": packages.binary("claude"),
             "CLAUDE_CONFIG_DIR": config_dir,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             # Discovering deferred tools changes the tool schema mid-trace.
@@ -118,7 +101,7 @@ class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
         }
         return ACPConfig(
             env=env,
-            command=[f"{NODE_BIN_DIR}/node", ACP_BIN.format(**versions)],
+            command=packages.command("claude-agent-acp"),
             prompt=prompt or "",
             system_prompt=system_prompt,
             session_meta=session_meta,
