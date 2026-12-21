@@ -342,14 +342,28 @@ def served_url(monkeypatch, server, *, hosts=None, placements=(), services=()):
         **{name: PrimeBackend(ATLAS) for name in (*placements, *services)},
     }
 
+    routes = {}
+
+    async def write_route(runtime, path, url, tokens):
+        routes[path] = (url, tokens)
+
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
+        if server.server_name in placements:
+            assert routes[options["state_file"]] == (
+                "https://host/state",
+                {"state": "s1"},
+            )
+        else:
+            assert not routes and options["state_file"] is None
         return 1234
 
+    monkeypatch.setattr(launch, "write_route", write_route)
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
 
     async def url():
-        async with launch.serve(server, deployment=deployment) as served:
+        slot = Slot(SimpleNamespace(base_url="https://host"), "model", "s1")
+        async with launch.serve(server, deployment=deployment, slot=slot) as served:
             return served.url
 
     return asyncio.run(url())

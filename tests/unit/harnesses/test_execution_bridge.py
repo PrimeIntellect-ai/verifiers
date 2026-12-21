@@ -81,6 +81,7 @@ async def test_denied_rlm_tool_only_advances_history():
     assert not bridge.history
     reply = json.loads(bridge.emit.await_args.args[0][4:])
     assert reply["id"] == 7 and reply["result"]["output"] == "blocked"
+    assert reply["result"]["images"] == []
 
 
 @pytest.mark.parametrize("kind", ["mcp.config", "agent.message"])

@@ -110,6 +110,7 @@ class ExecutionConnection:
 
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
+        self.process_python: str | None = None
         self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
         self.workers: dict[str, _Worker] = {}
         self._released: set[str] = set()
@@ -149,6 +150,7 @@ class ExecutionConnection:
         python = await workspace_python(self.runtime, process=True)
         source = Path(__file__).with_name("process_worker.py").read_text()
         self.register("process", [python, "-I", "-S", "-u", "-c", source], {})
+        self.process_python = python
 
     async def exec_worker(self, name: str) -> RuntimeProcess:
         """Start a registered process in the workspace and mark it for teardown."""

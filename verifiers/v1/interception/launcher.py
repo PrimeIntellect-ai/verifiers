@@ -168,6 +168,10 @@ class HarnessSessionHandle:
             task_cls=type(task) if needs_task_pkg else None,
             harness_cls=type(harness),
         )
+        fs_python = None
+        if harness.needs_workspace_fs:
+            # The process worker already checked every module FUSE needs.
+            fs_python = bridge.process_python or await workspace_python(workspace)
 
         boot: dict[str, Any] = {
             **routes,
@@ -175,9 +179,7 @@ class HarnessSessionHandle:
             "box_secret": self.secret,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
-                "fs_python": await workspace_python(workspace)
-                if harness.needs_workspace_fs
-                else None,
+                "fs_python": fs_python,
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),

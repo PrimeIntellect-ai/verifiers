@@ -278,11 +278,6 @@ async def install_in_runtime(
     return f"{base}/.vf-venv/bin/python"
 
 
-def state_route_path(server: ServerBase) -> str:
-    """Where a server on a VM of its own reads its state channel, as a route config."""
-    return f"/tmp/vf-state-route-{server.server_name}.json"
-
-
 async def serve_in_runtime(
     server: ServerBase,
     runtime: Runtime,
@@ -312,9 +307,6 @@ async def serve_in_runtime(
         "MCP_READY_FD": "3",
     }
     if state_file is not None:
-        await write_route(
-            runtime, state_file, state_url or "", {STATE_TOKEN: state_secret}
-        )
         env["VF_STATE_FILE"] = state_file
     if runtime.type == "subprocess":
         # Keep provider temp files in the runtime workdir so cleanup removes them.
@@ -481,14 +473,13 @@ async def _serve(
         state_secret = slot.state_secret if slot else ""
         if shared and server._state_cls is not State:
             state_secret = secrets.token_urlsafe(24)
-        if own_vm and restored and name in restored:
-            # This server still runs at the saved port. Point it at the new evaluator.
+        # Fresh and restored tool VMs read the evaluator's current state channel here.
+        state_file = f"/tmp/vf-state-route-{name}.json" if own_vm else None
+        if state_file:
             await write_route(
-                runtime,
-                state_route_path(server),
-                state_url or "",
-                {STATE_TOKEN: state_secret},
+                runtime, state_file, state_url or "", {STATE_TOKEN: state_secret}
             )
+        if own_vm and restored and name in restored:
             endpoint = restored[name]
             first = urlsplit(endpoint.url)
             url = first._replace(netloc=f"{host}:{first.port}").geturl()
@@ -505,7 +496,7 @@ async def _serve(
             state_url=state_url,
             state_secret=state_secret,
             mcp_secret=secret,
-            state_file=state_route_path(server) if own_vm else None,
+            state_file=state_file,
         )
         base = f"http://{host}:{port}" if host else runtime.local_service_url(port)
         yield SharedToolServer(

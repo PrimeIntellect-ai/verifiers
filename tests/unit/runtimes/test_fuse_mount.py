@@ -570,7 +570,7 @@ async def test_fuse_posix_nul_readdir_excl_append_and_subtree_rename(
     await asyncio.to_thread(exercise_posix)
 
 
-@pytest.mark.parametrize("limit", [3, 100])
+@pytest.mark.parametrize("limit", [3, 6, 100])
 async def test_stat_read_ahead_is_bounded_positive_and_short_lived(
     mounted_workspace, monkeypatch, limit
 ):
@@ -607,6 +607,26 @@ async def test_stat_read_ahead_is_bounded_positive_and_short_lived(
         assert "new" in ops.readdir("/", 0)
 
     await asyncio.to_thread(lookup)
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root ignores directory search permissions"
+)
+async def test_readdir_keeps_names_when_child_stat_is_denied(mounted_workspace):
+    root, _, ops = mounted_workspace
+    folder = root / "readable"
+    folder.mkdir()
+    child = folder / "file"
+    child.write_bytes(b"abc")
+    folder.chmod(0o400)
+    try:
+        assert "file" in await asyncio.to_thread(ops.readdir, "/readable", 0)
+        with pytest.raises(OSError) as exc:
+            await asyncio.to_thread(ops.getattr, "/readable/file")
+        assert exc.value.errno == errno.EACCES
+    finally:
+        folder.chmod(0o700)
+    assert (await asyncio.to_thread(ops.getattr, "/readable/file"))["st_size"] == 3
 
 
 @pytest.mark.parametrize("mode", ["worker", "wide"])

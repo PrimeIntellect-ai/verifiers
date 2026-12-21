@@ -115,19 +115,21 @@ def _listing(directory, prefetch=False):
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if prefetch:
-            limit = min(8192, MAX_CHILDREN)
             with os.scandir(fd) as it:
-                names = [e.name for e in itertools.islice(it, limit + 1)]
-            if len(names) > limit:
-                return {}
+                names = [e.name for e in itertools.islice(it, min(8192, MAX_CHILDREN))]
+                if next(it, None) is not None:
+                    return {}
         else:
             names = os.listdir(fd)
-        if len(names) > MAX_CHILDREN:
-            return {"names": names}
+            if len(names) > MAX_CHILDREN:
+                return {"names": names}
         entries = {}
         for name in names:
-            with suppress(OSError):
+            try:
                 entries[name] = _metadata(os.lstat(name, dir_fd=fd))
+            except OSError:
+                # Read permission lists names even without directory search permission.
+                entries[name] = None
         return {"peers" if prefetch else "entries": entries}
     finally:
         os.close(fd)
@@ -624,8 +626,10 @@ def _make_fuse_ops(
                 listing = self._dir_cache.get(parent)
                 if not directory:
                     for group in (listing, self._peers.get(parent)):
-                        if group and group.expires_at > now and name in group.value:
-                            return _to_fuse_stat(group.value[name])
+                        if not group or group.expires_at <= now:
+                            continue
+                        if st := group.value.get(name):
+                            return _to_fuse_stat(st)
                 cached = cache.get(rel)
                 if cached and cached.expires_at > now:
                     return cached.value

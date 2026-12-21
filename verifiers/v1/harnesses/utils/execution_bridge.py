@@ -166,6 +166,7 @@ class Bridge:
             result = {
                 "output": text,
                 "omitted": None,
+                "images": [],
                 "metric_events": [],
                 "notices": [],
                 "tool_log": "",
