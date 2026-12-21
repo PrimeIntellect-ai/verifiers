@@ -470,12 +470,6 @@ def _rebuild(source: tarfile.TarFile) -> bytes:
     return out.getvalue()
 
 
-def _validate_restore(root: str, archive: bytes | None) -> None:
-    """Reject archive content that could restore outside its declared root."""
-    with _validated_archive(root, archive):
-        pass
-
-
 @contextmanager
 def _validated_archive(
     root: str, archive: bytes | None
