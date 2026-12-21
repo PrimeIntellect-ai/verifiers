@@ -339,13 +339,14 @@ class Task(Generic[DataT, StateT, ConfigT]):
                     items = result.items()
                 else:
                     items = [(name, result)]
-                for key, value in items:
-                    if value is None:
-                        continue
+                # A duplicate anywhere in the mapping must reject the whole batch.
+                pending = [(k, v) for k, v in items if v is not None]
+                for key, _ in pending:
                     if key in sources:
                         raise ValueError(
                             f"{sources[key]} and {source} both returned reward key {key!r}"
                         )
+                for key, value in pending:
                     trace.record_reward(key, value, weight)
                     sources[key] = source
 

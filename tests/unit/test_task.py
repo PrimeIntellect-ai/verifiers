@@ -138,6 +138,47 @@ class ReplyTask(vf.Task):
         }
 
 
+@pytest.mark.parametrize("duplicate_first", [True, False])
+async def test_duplicate_rejects_the_whole_reward_mapping(
+    duplicate_first: bool,
+) -> None:
+    class OverlappingTask(ReplyTask):
+        @vf.reward
+        async def stats(self, trace: vf.Trace) -> dict[str, float | None]:
+            reply = trace.last_reply
+            scores = {"empty": float(not reply), "ascii": float(reply.isascii())}
+            return scores if duplicate_first else dict(reversed(scores.items()))
+
+    task = OverlappingTask(vf.TaskData(idx=0, prompt=None))
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="OverlappingTask", data=task.data),
+    )
+    with pytest.raises(vf.TaskError, match="reward key 'empty'"):
+        await task.score(trace)
+
+    assert set(trace.rewards) == {"empty"}
+    assert trace.reward == -1.0
+
+
+async def test_skipped_mapping_key_can_overlap_an_earlier_reward() -> None:
+    class AsciiTask(ReplyTask):
+        @vf.reward
+        async def ascii(self, trace: vf.Trace) -> float:
+            return float(trace.last_reply.isascii())
+
+    task = AsciiTask(vf.TaskData(idx=0, prompt=None))
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="AsciiTask", data=task.data),
+    )
+    # On an empty reply stats returns None for the already scored ascii key.
+    await task.score(trace)
+    assert set(trace.rewards) == {"ascii", "empty", "characters"}
+    assert trace.rewards["ascii"] is not None
+    assert trace.rewards["ascii"].score == 1.0
+
+
 @pytest.mark.parametrize("key", ["empty", "characters"])
 async def test_judge_cannot_overwrite_a_task_reward(key: str) -> None:
     task = ReplyTask(
