@@ -27,7 +27,7 @@ from verifiers.v1.envs.agentic_judge.env import (
 )
 from verifiers.v1.envs.best_of_n import BestOfNEnv, BestOfNEnvConfig
 from verifiers.v1.runtimes import backend_cls
-from verifiers.v1.utils.artifacts import _rebuild, _validate_restore
+from verifiers.v1.utils.artifacts import _validated_copy
 
 ATTEMPTS_DIR = "/tmp/attempts"
 # Shuffles stay independent of the global `random`, which tasksets may seed.
@@ -138,9 +138,8 @@ class RankTask(vf.Task):
         for label, attempt in self.labels.items():
             archives: dict[str, bytes] = {}
             for source, archive in attempt.state.artifacts.items():
-                _validate_restore(source, archive)
-                if archive is not None:
-                    archives[source] = _rebuild(archive)
+                if (copy := _validated_copy(source, archive)) is not None:
+                    archives[source] = copy
             rebuilt[label] = archives
         await runtime.run(["rm", "-rf", ATTEMPTS_DIR, VERDICT_FILE], env={})
         for label, attempt in self.labels.items():
