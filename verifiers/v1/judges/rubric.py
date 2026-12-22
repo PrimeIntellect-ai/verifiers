@@ -37,10 +37,10 @@ JSON_SUFFIX = (
 
 
 def first_verdicts_object(text: str) -> dict | None:
-    """The first balanced JSON object in `text` that carries a `verdicts` key. Scanning for the
-    key (not just the first `{`) skips prose and, crucially, an echoed format example — the one
-    in `JSON_SUFFIX` fails to parse (its trailing `...` isn't JSON) and is passed over rather
-    than mistaken for the answer. Returns `None` if no such object is found."""
+    """The first balanced JSON object in `text` that carries a list-valued `verdicts` key.
+    Scanning for the key (not just the first `{`) skips prose and, crucially, an echoed format
+    example — the one in `JSON_SUFFIX` fails to parse (its trailing `...` isn't JSON) and is
+    passed over rather than mistaken for the answer. Returns `None` if no such object is found."""
     decoder = json.JSONDecoder()
     idx = text.find("{")
     while idx != -1:
@@ -48,7 +48,7 @@ def first_verdicts_object(text: str) -> dict | None:
             obj, _ = decoder.raw_decode(text[idx:])
         except json.JSONDecodeError:
             obj = None
-        if isinstance(obj, dict) and "verdicts" in obj:
+        if isinstance(obj, dict) and isinstance(obj.get("verdicts"), list):
             return obj
         idx = text.find("{", idx + 1)
     return None
@@ -324,10 +324,7 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
                 )
             verdicts = RubricVerdicts.model_validate(obj).verdicts
         # A malformed verdict is a judge failure and must error the rollout, not score the model.
-        scores = score_verdicts(verdicts, batch, "the batch's")
-        trace.record_metrics(
-            criterion_metrics(self.reward_name, verdicts, batch, scores)
-        )
+        score_verdicts(verdicts, batch, "the batch's")
         return verdicts
 
     async def score(self, task: TaskData, trace: Trace) -> float | None:
@@ -353,12 +350,14 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         verdicts = [verdict for batch_verdicts in results for verdict in batch_verdicts]
+        scores = score_verdicts(verdicts, criteria, "the rubric's")
+        trace.record_metrics(
+            criterion_metrics(self.reward_name, verdicts, criteria, scores)
+        )
         if (reason := drop_reason(self.reward_name, verdicts, criteria)) is not None:
             trace.drop(reason)
             return None
-        return weighted_score(
-            score_verdicts(verdicts, criteria, "the rubric's"), criteria
-        )
+        return weighted_score(scores, criteria)
 
 
 __all__ = [

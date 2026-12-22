@@ -1,11 +1,13 @@
 """The built-in `rubric` judge: criteria files, weights, verdict choices, and scoring."""
 
+import asyncio
 import json
 
 import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.judge import Judge, JudgeResponse
+from verifiers.v1.judges.rubric import first_verdicts_object
 
 RUBRIC_TOML = """
 [[criteria]]
@@ -207,3 +209,97 @@ def test_rubric_drop_validation(tmp_path):
         criteria("choices = { a = 1.0 }\n")
     # one scored answer is enough next to a drop answer
     assert criteria('choices = { a = 1.0 }\ndrop = ["b"]\n')[0].answers == ["a", "b"]
+
+
+THREE_CRITERIA_TOML = (
+    RUBRIC_TOML
+    + '\n[[criteria]]\nname = "cites_paris"\ntext = "The response cites Paris."\nweight = 1.0\n'
+)
+
+
+async def test_rubric_max_criteria_batches_and_records_metrics(
+    tmp_path, fake_judge_model, make_trace
+):
+    # 3 criteria batched with max_criteria=2 -> 2 judge calls; weighted mean (3+0+1)/5 = 0.8.
+    judge = rubric_judge(tmp_path, body=THREE_CRITERIA_TOML, max_criteria=2)
+    trace = make_trace()
+    assert await judge.score(trace.task.data, trace) == 0.8
+    assert len(fake_judge_model) == 2
+    assert len(trace.info["judge_calls"]) == 2
+    assert trace.metrics == {
+        "rubric/mentions_paris": 1.0,
+        "rubric/is_polite": 0.0,
+        "rubric/cites_paris": 1.0,
+    }
+
+
+async def test_rubric_max_criteria_partial_failure_leaves_metrics_clean(
+    tmp_path, monkeypatch, make_trace
+):
+    # When one concurrent batch fails after another succeeds, siblings are cancelled and
+    # `trace.metrics` stays untouched rather than recording partial criterion metrics.
+    batch0_done = asyncio.Event()
+    batch2_started = asyncio.Event()
+    batch2_cancelled = False
+
+    async def partial_fail(self, messages, *, trace=None, schema=None, parse=None, **s):
+        nonlocal batch2_cancelled
+        if "- mentions_paris:" in messages:
+            v = {
+                "verdicts": [
+                    {"name": "mentions_paris", "reason": "r", "verdict": "yes"}
+                ]
+            }
+            return JudgeResponse(text=json.dumps(v), parsed=None)
+        if "- is_polite:" in messages:
+            await batch0_done.wait()
+            await batch2_started.wait()
+            v = {"verdicts": [{"name": "wrong_name", "reason": "r", "verdict": "yes"}]}
+            return JudgeResponse(text=json.dumps(v), parsed=None)
+        batch2_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            batch2_cancelled = True
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(Judge, "complete", partial_fail)
+    judge = rubric_judge(tmp_path, body=THREE_CRITERIA_TOML, max_criteria=1)
+    orig_grade_batch = judge.grade_batch
+
+    async def tracked_grade_batch(task, trace_arg, batch):
+        result = await orig_grade_batch(task, trace_arg, batch)
+        if batch[0].name == "mentions_paris":
+            batch0_done.set()
+        return result
+
+    monkeypatch.setattr(judge, "grade_batch", tracked_grade_batch)
+    trace = make_trace()
+    with pytest.raises(ValueError, match="expected the batch"):
+        await judge.score(trace.task.data, trace)
+    assert batch2_cancelled
+    assert trace.metrics == {}
+
+
+def test_first_verdicts_object_edge_cases():
+    verdict = {"name": "a", "reason": "ok", "verdict": "yes"}
+    payload = json.dumps({"verdicts": [verdict]})
+
+    # Prefix prose and echoed invalid example JSON are skipped.
+    text = (
+        'Reasoning first. Example: {"verdicts": [{"name": "<x>"}, ...]}\n'
+        f"Final answer: {payload}"
+    )
+    assert first_verdicts_object(text) == {"verdicts": [verdict]}
+
+    # Earlier balanced JSON with nested braces is skipped.
+    nested = f'{{"meta": {{"nested": {{"k": "v"}}}}}} then {payload}'
+    assert first_verdicts_object(nested) == {"verdicts": [verdict]}
+
+    # Non-list `verdicts` values are rejected and skipped.
+    assert first_verdicts_object('{"verdicts": "yes"}') is None
+    assert first_verdicts_object('{"verdicts": {"a": 1}}') is None
+    assert first_verdicts_object(f'{{"verdicts": "see below"}} {payload}') == {
+        "verdicts": [verdict]
+    }
