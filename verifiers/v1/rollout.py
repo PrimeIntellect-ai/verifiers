@@ -48,6 +48,7 @@ from verifiers.v1.runtimes import (
     backend_cls,
     make_backend,
 )
+from verifiers.v1.runtimes.backends import scoped_prime
 from verifiers.v1.runtimes.deployment import HarnessSpec
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.private_network import tool_vms
@@ -713,11 +714,13 @@ class Rollout:
                 )
         routes = None
         if remote is not None:
-            assert session.workspace_auth_provider is not None
+            assert isinstance(workspace.backend, PrimeBackend)
             routes = SessionRoutes(
                 gateway_url=self._gateway_url,
                 gateway_token=slot.model_secret,
-                workspace_auth=await session.workspace_auth_provider(),
+                workspace_auth=await scoped_prime.mint_workspace_auth(
+                    workspace.backend
+                ),
                 upstreams=tool_upstreams,
             )
             if not live:
@@ -930,9 +933,9 @@ class Rollout:
         if live is None:
             await self.harness.setup_worker(bridge)
         if isinstance(backend := workspace.backend, PrimeBackend):
-            from verifiers.v1.runtimes.backends.scoped_prime import mint_workspace_auth
-
-            self._session.workspace_auth_provider = lambda: mint_workspace_auth(backend)
+            self._session.workspace_auth_provider = lambda: (
+                scoped_prime.mint_workspace_auth(backend, refresh=True)
+            )
             self._remote_session = HarnessSessionHandle(
                 self._harness_runtime,
                 live.secret if live else None,

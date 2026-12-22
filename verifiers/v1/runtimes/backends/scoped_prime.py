@@ -147,14 +147,20 @@ class ScopedPrimeBackend(PrimeBackend):
         return
 
 
-async def mint_workspace_auth(backend: PrimeBackend) -> dict[str, Any]:
+async def mint_workspace_auth(
+    backend: PrimeBackend, *, refresh: bool = False
+) -> dict[str, Any]:
     """Mint a workspace-scoped gateway auth blob on the host using the host's Prime client."""
-    if backend._client is None or backend.info.id is None:
+    sandbox_id = backend.info.id
+    if backend._client is None or sandbox_id is None:
         raise SandboxError("workspace Prime backend is not started")
     try:
-        auth = await backend._client._auth_cache.get_or_refresh(backend.info.id)
+        cache = backend._client._auth_cache
+        if refresh:
+            await cache.invalidate(sandbox_id)
+        auth = await cache.get_or_refresh(sandbox_id)
     except Exception as e:
         raise SandboxError(
-            f"failed to mint scoped workspace auth for {backend.info.id}: {e}"
+            f"failed to mint scoped workspace auth for {sandbox_id}: {e}"
         ) from e
-    return {**auth, "sandbox_id": backend.info.id}
+    return {**auth, "sandbox_id": sandbox_id}
