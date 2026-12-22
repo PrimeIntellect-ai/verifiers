@@ -1007,9 +1007,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     )
     _check_span_order(renderer_spans)
     _check_span_order(spans)
+    has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
     # Constant per renderer, so re-stamping every turn is idempotent.
     trace.mm_token_type_id_map = mm_token_type_id_map
-    has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved
     # the inference prefix. Reconcile that still-uncommitted tail now, one whole message at a
