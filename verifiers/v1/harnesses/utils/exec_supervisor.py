@@ -10,6 +10,10 @@ import sys
 import zipfile
 
 ZIPAPP = os.path.dirname(__file__)
+# Real aliases let launchers check access before exec without losing lookup intent.
+BINS = (f"{os.path.dirname(ZIPAPP)}/bin", "/usr/local/bin", "/usr/bin", "/bin")
+SEARCH = {f"/proc/self/root{d}": d for d in BINS}
+TTY_ENV = {"TERM", "PAGER", "GIT_PAGER", "PS1", "PROMPT_COMMAND"}
 OPENCLAW_WRAPPER = 'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"'
 libc = c.CDLL(None, use_errno=True)
 CONT, GETREGS, SETREGS = 7, 12, 13
@@ -49,8 +53,7 @@ def start(executable, argv):
     program = struct.pack("HP", len(insns), c.addressof(code))
     if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
         raise OSError(c.get_errno(), "cannot enable exec tracing")
-    # The zipapp is a file, so only PATH searches try it as a directory.
-    os.environ["PATH"] = f"{ZIPAPP}:{os.environ.get('PATH', os.defpath)}"
+    os.environ["PATH"] = ":".join(SEARCH)
     os.execv(executable, argv)
 
 
@@ -83,9 +86,7 @@ def terminal_settings(pid, mem, envp):
     settings = {}
     for ptr in argv_at(mem, envp):
         name, _, value = string(mem, ptr).partition("=")
-        if name in {"TERM", "PAGER", "GIT_PAGER", "PS1", "PROMPT_COMMAND"} and (
-            value != os.environ.get(name)
-        ):
+        if name in TTY_ENV and value != os.environ.get(name):
             settings[name] = value
     return settings
 
@@ -130,11 +131,9 @@ def intercept(pid, role, policy):
             envp = regs.r10 if at else regs.rdx
             # OpenClaw carries the approved script outside argv. Restore only the
             # command argument; the workspace still supplies its own environment.
-            if (
-                role in ("anchor", "gateway")
-                and len(argv) >= 2
-                and argv[-2] in ("-c", "-lc")
-                and argv[-1] == OPENCLAW_WRAPPER
+            if role in ("anchor", "gateway") and argv[-2:] in (
+                ["-c", OPENCLAW_WRAPPER],
+                ["-lc", OPENCLAW_WRAPPER],
             ):
                 key = b"OPENCLAW_EXEC_SCRIPT="
                 for ptr in argv_at(mem, envp):
@@ -155,6 +154,8 @@ def intercept(pid, role, policy):
             return reject(errno.ENOTSUP)
         if not path:
             return reject(errno.ENOENT)
+        directory, name = os.path.split(path)
+        search_dir = SEARCH.get(directory)
         for src, exe, args, dest in policy["edges"]:
             if role != src:
                 continue
@@ -164,15 +165,14 @@ def intercept(pid, role, policy):
                     continue
             elif args != argv:
                 continue
-            if path == exe:
+            if path == exe or (search_dir and f"{search_dir}/{name}" == exe):
                 return dest
-            if argv and argv[0] == os.path.basename(exe) == os.path.basename(path):
-                # Let execvp continue to the pinned local path. Never launch
-                # the hook in the workspace on an earlier PATH candidate.
+            if argv and argv[0] == os.path.basename(exe) == name:
+                # Skip earlier PATH candidates so the hook never runs remotely.
                 return reject(errno.ENOENT)
-        if os.path.dirname(path) == ZIPAPP:
-            path = os.path.basename(path)
-        elif "/" not in path:
+        if search_dir:
+            path = name
+        elif not directory:
             path = f"./{path}"  # A bare execve filename is relative to cwd.
         metadata = json.dumps([policy["control"], settings])
         redirect(mem, regs, [*policy["relay"], metadata], path, pointers)
