@@ -76,7 +76,7 @@ def _prepare_harness_backend(
         harness._workspace_volume = backend._workspace_volume
         if harness._workspace_volume is None:
             raise SandboxError(
-                "Docker file tools require a shared volume at a non-root workdir without mounts at or below it"
+                "Docker file tools require a shared volume at a non-root workdir without overlapping mounts"
             )
     return harness
 

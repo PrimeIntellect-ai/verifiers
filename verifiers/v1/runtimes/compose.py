@@ -314,7 +314,7 @@ async def compose_services(
                 mounts.extend(m.partition(":")[0] for m in service.get("tmpfs", []))
                 if not can_share_workdir(workdir, mounts):
                     raise SandboxError(
-                        "Compose workspace volume requires a non-root workdir without mounts at or below it"
+                        "Compose workspace volume requires a non-root workdir without overlapping mounts"
                     )
                 volume = {
                     "type": "volume",

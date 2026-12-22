@@ -114,7 +114,8 @@ def _env_args(env: dict[str, str]) -> list[str]:
 def can_share_workdir(workdir: str, mounts: Iterable[str]) -> bool:
     root = PurePosixPath("/" + workdir.lstrip("/"))
     return root != PurePosixPath("/") and not any(
-        PurePosixPath(path).is_relative_to(root) for path in mounts
+        path.is_relative_to(root) or root.is_relative_to(path)
+        for path in map(PurePosixPath, mounts)
     )
 
 
