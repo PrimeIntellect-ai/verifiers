@@ -1,120 +1,92 @@
-"""Host-side helpers for installing a harness's program into a runtime."""
+"""Build a relocatable Python environment for a workspace kernel on the evaluator."""
 
-import shlex
+from __future__ import annotations
 
-from verifiers.v1.runtimes import Runtime
+import tarfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
-# Run under the install lock with set -e. Give curl a file it can rewind on
-# retry. Only unpack or execute complete downloads, and stage beside the cache
-# so large releases stay off the runtime's small /tmp.
-DOWNLOAD = r"""
-download_release() {
-    command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; } || apk add --no-cache curl ca-certificates >/dev/null
-    download_dir="$(mktemp -d "$1/install.XXXXXX")"
-    trap 'rm -rf "$download_dir"' EXIT
-    download="$download_dir/$2"
-    shift 2
-    if [ "$1" != --retry-all-errors ]; then
-        curl -fsSL --retry 5 -o "$download" "$@"
-        return
-    fi
-    # Task images may have curl older than 7.71. Retry all errors in the shell.
-    shift
-    for attempt in 1 2 3 4 5 6; do
-        curl -fsSL "$@" -o "$download" && return 0
-        [ "$attempt" -lt 6 ] || return 1
-        echo "Retrying ${download##*/} download in ${attempt}s (attempt $((attempt + 1))/6)" >&2
-        sleep "$attempt"
-    done
-}
-"""
+from verifiers.v1.runtimes import Runtime, worker_install
 
 
-RELEASE = (
-    DOWNLOAD
-    + r"""
-verify_release() (
-    cd "$download_dir"
-    printf '%s  %s\n' "$2" "${download##*/}" | if command -v "sha${1}sum" >/dev/null; then
-        "sha${1}sum" -c -
-    else
-        shasum -a "$1" -c -
-    fi
-)
-"""
-)
+def _console_scripts(site: Path, venv: Path) -> None:
+    """Move uv's target scripts into bin and make them use their sibling Python."""
+    scripts = venv / "bin"
+    (site / "bin").rename(scripts)
+    (scripts / "uvx").unlink(missing_ok=True)
+    for path in scripts.iterdir():
+        if not path.is_file():
+            continue
+        with path.open("rb") as f:
+            if f.read(2) != b"#!":
+                continue
+            interpreter = f.readline()
+            body = f.read()
+        # Long paths get a three-line shell wrapper instead of a plain shebang.
+        if interpreter.startswith(b"/bin/sh") and body.startswith(b"'''exec'"):
+            body = body.split(b"\n", 2)[2]
+        path.unlink()  # uv may have hardlinked files from its cache.
+        path.write_bytes(
+            b"#!/bin/sh\n"
+            b'\'\'\'exec\' "$(dirname -- "$0")/python" "$0" "$@"\n'
+            b"' '''\n" + body
+        )
+        path.chmod(0o755)
 
 
-async def ensure_installed(
+def _runtime_files(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """Leave out tests, type stubs, GUI modules and vendored debugger binaries."""
+    name = info.name.rpartition("/")[-1]
+    if info.name.startswith("py/lib/") and name in worker_install.OMIT_STDLIB:
+        return None
+    if info.name.endswith(
+        ("/tests", "/__pycache__", ".pyi", "/debugpy/_vendored", "/jedi/third_party")
+    ):
+        return None
+    return info
+
+
+async def install_python_worker_bundle(
     runtime: Runtime,
     *,
     directory: str,
-    install: str,
-    env: dict[str, str],
-    label: str,
-    ready: str | None = None,
-    lock: str | None = None,
-    shell: tuple[str, ...] = ("sh", "-c"),
-) -> None:
-    """Run `install` in `runtime` under a lock, so concurrent rollouts sharing the runtime
-    install once and the rest wait. `ready` is a shell test that skips the install when it
-    already holds. The lock is `directory/install.lock` unless the install replaces
-    `directory` itself, in which case pass a `lock` path beside it. `shell` runs the script
-    (e.g. `bash -o pipefail -c` for pipelines).
+    python_version: str,
+    requirements: Callable[[Path], Sequence[str]],
+) -> list[str]:
+    """Install a Linux kernel with its own Python and uv, without workspace egress."""
 
-    The lock is `flock` (Linux, busybox) or `lockf` (macOS/BSD), both released when the holder
-    dies; an image with neither falls back to a symlink spinlock whose owner is recorded as
-    `pid:starttime` so a dead holder is reaped even if its pid was reused."""
-    lock = shlex.quote(lock or f"{directory}/install.lock")
-    script = f"{ready} || ({install})" if ready else install
-    run = f"{shlex.join(shell)} {shlex.quote(script)}"
-    # The owner token is pid:starttime (starttime from /proc where readable), so a reused pid
-    # does not pass as the live holder. A lock that is not a symlink (left behind by
-    # flock/lockf) or whose owner is gone is stale and reaped; `kill -0 ""` succeeds under
-    # busybox ash, hence the explicit -z.
-    ident = (
-        'ident() { if [ -r "/proc/$1/stat" ] && s=$(sed "s/^.*) //" "/proc/$1/stat" '
-        '| cut -d" " -f20) && [ -n "$s" ]; then echo "$1:$s"; else echo "$1"; fi; }; '
-        "me=$(ident $$); "
-    )
-    unlock = f'[ "$(readlink {lock} 2>/dev/null)" != "$me" ] || rm -f {lock}'
-    spinlock = (
-        f"{ident}"
-        f'until ln -s "$me" {lock} 2>/dev/null; do owner=$(readlink {lock} 2>/dev/null); '
-        f'pid=${{owner%%:*}}; if [ -z "$owner" ] || ! kill -0 "$pid" 2>/dev/null '
-        f'|| [ "$(ident "$pid")" != "$owner" ]; then '
-        f'[ "$(readlink {lock} 2>/dev/null)" != "$owner" ] || rm -f {lock}; fi; '
-        f"sleep 0.1; done; "
-        f'trap {shlex.quote(unlock)} EXIT; "$@"'
-    )
-    # Both lock paths run the same command. Include the installer script only once.
-    guarded = (
-        f"set -- {run}; "
-        f'mkdir -p "$(dirname {lock})" && '
-        f'if l=$(command -v flock || command -v lockf); then "$l" {lock} "$@"; else {spinlock}; fi'
-    )
-    if runtime.user is None:
-        result = await runtime.run(["sh", "-c", guarded], env)
-    else:
-        # Install as root (system packages), keeping uv's Python in `directory`, then
-        # open it to the agent user: some installers leave it private.
-        python_dir = {
-            "UV_PYTHON_INSTALL_DIR": f"{directory}/python",
-            "UV_CACHE_DIR": f"{directory}/uv-cache",
-        }
-        shareable = f"{guarded} && chmod -R a+rX {shlex.quote(directory)}"
-        result = await runtime.with_user(None).run(
-            ["sh", "-c", shareable], {**python_dir, **env}
+    def build(archive: Path, platform: worker_install.WorkerPlatform) -> None:
+        python = worker_install.standalone_python(platform, python_version)
+        name = f"python{python_version}"
+        venv = archive.parent / "venv"
+        site = venv / "lib" / name / "site-packages"
+        worker_install.run_uv(
+            "pip",
+            "install",
+            f"--target={site}",
+            f"--python-platform={platform.arch}-unknown-linux-{platform.libc}",
+            f"--python-version={python_version}",
+            "uv",
+            *requirements(archive.parent),
         )
-    if result.exit_code != 0:
-        detail = (result.stderr.strip() or result.stdout.strip())[-500:]
-        raise RuntimeError(f"{label} install failed: {detail}")
-
-
-async def remove_dir(runtime: Runtime, path: str, label: str) -> None:
-    """Delete `path` in `runtime`; a failure names `label` (what the path held)."""
-    result = await runtime.run(["rm", "-rf", path], {})
-    if result.exit_code != 0:
-        raise RuntimeError(
-            f"failed to clean up {label}: {result.stderr.strip()[-500:]}"
+        _console_scripts(site, venv)
+        (venv / "pyvenv.cfg").write_text(
+            "home = ../py/bin\ninclude-system-site-packages = false\n"
+            f"version = {python_version}\n"
         )
+        (venv / "bin/python").symlink_to(f"../../py/bin/{name}")
+        for alias in ("python3", name):
+            (venv / "bin" / alias).symlink_to("python")
+
+        with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
+            tar.add(python / "bin" / name, f"py/bin/{name}")
+            tar.add(python / "lib" / name, f"py/lib/{name}", filter=_runtime_files)
+            tar.add(venv, "venv", filter=_runtime_files)
+
+    executables = ("venv/bin/python", "venv/bin/uv")
+    await worker_install.install_worker(
+        runtime, directory=directory, files=executables, build=build
+    )
+    # Preserve the task's PATH precedence while making kernel tools available.
+    launch = 'export VIRTUAL_ENV="$0" PATH="${PATH:+$PATH:}$0/bin"; exec "$0/bin/python" -I -u "$@"'
+    return ["sh", "-ec", launch, f"{directory}/venv"]

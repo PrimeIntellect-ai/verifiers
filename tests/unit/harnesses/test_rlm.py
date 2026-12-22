@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from test_prompt_transport import RecordingRuntime, make_exec_env
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
@@ -57,28 +58,28 @@ def test_rlm_stop_reason_survives_completion_and_serialization(reason, condition
     assert restored.is_format_violation is (condition == "format_violation")
 
 
-def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
-    runtime = SimpleNamespace(config=runtime_config, env={})
-    metadata = RLMHarness(config)._runtime_metadata(
-        SimpleNamespace(model="m"), _trace(), runtime, "http://endpoint", "s", None
-    )
-    return metadata[RLM_RUNTIME_METADATA_KEY]
+async def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
+    workspace = RecordingRuntime()
+    workspace.config = runtime_config
+    env = make_exec_env(RecordingRuntime(), workspace=workspace)
+    acp = await RLMHarness(config).prepare_acp(env)
+    return acp.session_meta[RLM_RUNTIME_METADATA_KEY]
 
 
-def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
-    return _sent_contract(config, runtime_config)["policy"]
+async def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
+    return (await _sent_contract(config, runtime_config))["policy"]
 
 
 @pytest.mark.parametrize("max_retries", [0, 30])
-def test_rlm_sends_provider_max_retries_when_set(max_retries):
+async def test_rlm_sends_provider_max_retries_when_set(max_retries):
     config = RLMHarnessConfig(id="rlm", provider_max_retries=max_retries)
-    provider = _sent_contract(config, DockerConfig())["provider"]
+    provider = (await _sent_contract(config, DockerConfig()))["provider"]
     assert provider["max_retries"] == max_retries
 
 
-def test_rlm_leaves_provider_max_retries_to_nano_rlm_by_default():
-    provider = _sent_contract(RLMHarnessConfig(id="rlm"), DockerConfig())["provider"]
-    assert "max_retries" not in provider
+async def test_rlm_leaves_provider_max_retries_to_nano_rlm_by_default():
+    contract = await _sent_contract(RLMHarnessConfig(id="rlm"), DockerConfig())
+    assert "max_retries" not in contract["provider"]
 
 
 @pytest.mark.parametrize(
@@ -88,8 +89,8 @@ def test_rlm_leaves_provider_max_retries_to_nano_rlm_by_default():
         DockerConfig().with_task_network_policy(NetworkPolicyConfig(allow=[])),
     ],
 )
-def test_rlm_drops_network_guidance_for_boxes_with_no_network(runtime_config):
-    policy = _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
+async def test_rlm_drops_network_guidance_for_boxes_with_no_network(runtime_config):
+    policy = await _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
     assert policy["network_guidance"] is False
 
 
@@ -97,23 +98,25 @@ def test_rlm_drops_network_guidance_for_boxes_with_no_network(runtime_config):
     "runtime_config",
     [DockerConfig(), DockerConfig(allow=["pypi.org"]), SimpleNamespace(type="local")],
 )
-def test_rlm_leaves_network_guidance_to_nano_rlm_when_network_reachable(
+async def test_rlm_leaves_network_guidance_to_nano_rlm_when_network_reachable(
     runtime_config,
 ):
-    policy = _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
+    policy = await _sent_policy(RLMHarnessConfig(id="rlm"), runtime_config)
     assert "network_guidance" not in policy
 
 
 @pytest.mark.parametrize("value", [True, False])
-def test_rlm_explicit_network_guidance_overrides_runtime_policy(value):
+async def test_rlm_explicit_network_guidance_overrides_runtime_policy(value):
     config = RLMHarnessConfig(id="rlm", network_guidance=value)
     for runtime_config in (DockerConfig(allow=[]), DockerConfig()):
-        assert _sent_policy(config, runtime_config)["network_guidance"] is value
+        policy = await _sent_policy(config, runtime_config)
+        assert policy["network_guidance"] is value
 
 
-def test_rlm_image_input_is_opt_in():
-    assert "vision" not in _sent_policy(RLMHarnessConfig(id="rlm"), DockerConfig())
-    assert (
-        _sent_policy(RLMHarnessConfig(id="rlm", vision=True), DockerConfig())["vision"]
-        is True
+async def test_rlm_image_input_is_opt_in():
+    default = await _sent_policy(RLMHarnessConfig(id="rlm"), DockerConfig())
+    enabled = await _sent_policy(
+        RLMHarnessConfig(id="rlm", vision=True), DockerConfig()
     )
+    assert "vision" not in default
+    assert enabled["vision"] is True

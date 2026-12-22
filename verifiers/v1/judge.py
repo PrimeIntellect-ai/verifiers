@@ -1,63 +1,24 @@
-"""A reusable per-task LLM judge for v1 tasksets.
+"""LLM judges for v1 tasksets. See docs/tasksets.md for a complete reward example.
 
-Most tasksets that can't grade deterministically reach for the same shape: an OpenAI-compatible
-endpoint, a prompt built from `(question, answer, response)`, one chat call, and a verdict parsed
-out of the reply. `Judge` centralizes that — the client construction (incl. the Prime key/team
-fallback), the call, and usage/cost capture — and leaves the two things that actually differ as
-hooks: `build_messages` (prompt setup) and `parse`
-(verdict parsing). Set `schema` to use OpenAI structured outputs (where the provider supports it),
-in which case `JudgeResponse.parsed` is the validated pydantic object.
-
-    class CorrectnessJudge(vf.Judge[bool]):
-        prompt = "Question: {question}\\nAnswer: {answer}\\nResponse: {response}\\nCorrect? yes/no"
-
-        def parse(self, response: vf.JudgeResponse[bool]) -> bool:
-            return response.text.strip().lower().startswith("yes")
-
-    class MyData(vf.TaskData):
-        answer: str
-
-    class MyTask(vf.Task[MyData, vf.State, MyConfig]):
-        @vf.reward
-        async def correct(self, trace) -> float:
-            judge = CorrectnessJudge(self.config.judge)  # config.judge: vf.JudgeConfig
-            result = await judge.evaluate(
-                trace=trace,
-                question=self.data.prompt_text,
-                answer=self.data.answer,
-                response=...,
-            )
-            return float(result.parsed)
-
-Building a judge opens no connection. Direct calls own their HTTP client. Batches of
-one rubric or decision score can share a client until the last active call finishes.
-
-Passing `trace=` records the call onto it — a request/response record appended to
-`trace.info["judge_calls"]` and
-the call's tokens + cost added to `trace.extra_usage` (kept separate from the agent's `trace.usage`),
-so judge behaviour and spend are no longer invisible. The record lands even if the judge refuses, an
-empty structured output comes back, or `parse` raises (the request was already billed). Omit `trace`
-for a pure call (e.g. in tests).
-
-A judge can also be *plugged* rather than called from task code: a judge with an `id` and a
-`score` implementation is a plugin (like a taskset or harness — see `verifiers.v1.judges` for the
-built-ins and `verifiers.v1.utils.loaders` for resolution). Its config lives on `TaskConfig.judges`
-only — judges are config, never row data (`--env.taskset.task.judges`; a taskset config may
-pre-plug them as class defaults) — and `Task.score` builds and runs it after the task's own
-`@reward`s.
+Override `build_messages` and `parse`, or set `schema` for structured outputs.
+Call `evaluate` from a reward or implement `score` for `TaskConfig.judges`.
+The evaluator owns the provider credentials even when the harness runs the hook.
+Passing `trace=` records billed calls in `trace.info["judge_calls"]` and
+`trace.extra_usage` even if the judge refuses or parsing fails.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http.cookiejar import DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
+from openai.lib._parsing import type_to_response_format_param
 from openai.types.chat.completion_create_params import (
     CompletionCreateParamsNonStreaming,
 )
@@ -65,11 +26,12 @@ from pydantic import BaseModel
 from typing_extensions import TypeVar
 
 from verifiers.v1.clients import base as clients
-from verifiers.v1.configs.client import resolve_api_key, resolve_headers
-from verifiers.v1.configs.judge import (
-    JudgeConfig,
-    judge_key,
+from verifiers.v1.configs.client import (
+    BaseClientConfig,
+    resolve_api_key,
+    resolve_headers,
 )
+from verifiers.v1.configs.judge import JudgeConfig, judge_key
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.types import Messages, Usage
@@ -93,6 +55,69 @@ class JudgeResponse(BaseModel, Generic[ParsedT]):
 
 
 JudgeView = Literal["last_reply", "full_trace"]
+
+
+class JudgeResult(BaseModel):
+    """The billed reply, before the caller applies its schema or scoring function."""
+
+    response: JudgeResponse[Any]
+    refusal: str | None = None
+    finish_reason: str | None = None
+    answers: dict | None = None
+
+
+class JudgeRequest(BaseModel):
+    """One provider call. Only the evaluator resolves the endpoint credentials."""
+
+    config: BaseClientConfig
+    name: str
+    body: dict[str, Any]
+    decision: bool = False
+    trace_state: dict[str, Any] | None = None
+
+    async def run(
+        self,
+        judge: Judge[Any, Any],
+        factory: Callable[[JudgeConfig], AsyncOpenAI] | None = None,
+    ) -> JudgeResult:
+        if proxy := _judge_gateway_proxy.get():
+            return await proxy(self)
+        return await self.fetch(judge._completion_client(factory))
+
+    async def fetch(
+        self, connection: AbstractAsyncContextManager[AsyncOpenAI] | None = None
+    ) -> JudgeResult:
+        async with connection or clients.build_async_openai(self.config) as client:
+            if self.decision:
+                from verifiers.v1.judges.decision import _post_evaluation
+
+                return await _post_evaluation(self, client)
+            completion = await client.chat.completions.create(**self.body)
+        choice = completion.choices[0]
+        return JudgeResult(
+            response=JudgeResponse(
+                text=choice.message.content or "",
+                usage=Usage.from_openai(completion.usage),
+            ),
+            refusal=choice.message.refusal,
+            finish_reason=choice.finish_reason,
+        )
+
+    def record(self, trace: Trace, response: JudgeResponse) -> None:
+        if self.decision:
+            logged = self.body.copy()
+            if images := logged.pop("images", None):
+                logged["image_count"] = len(images)
+            if self.trace_state is not None:
+                logged["state"] = self.trace_state
+        else:
+            logged = {key: self.body[key] for key in ("model", "messages")}
+        trace.record_judge_call(name=self.name, request=logged, response=response)
+
+
+_judge_gateway_proxy: ContextVar[
+    Callable[[JudgeRequest], Awaitable[JudgeResult]] | None
+] = ContextVar("vf_judge_gateway_proxy", default=None)
 
 
 def judge_question(task: TaskData, question_field: str) -> str:
@@ -215,11 +240,7 @@ class Judge(Generic[ParsedT, ConfigT]):
             raise ValueError(
                 f"{type(self).__name__} has no `prompt`; set it or override build_messages"
             )
-        # Substitute only this judge's documented placeholders, in one pass over the
-        # original template — str.format would crash on any literal brace in a custom
-        # prompt (a JSON-shaped instruction), and sequential replaces would re-scan
-        # substituted values (a question containing a literal "{answer}" must not
-        # pull in the answer). An unknown placeholder stays as written.
+        # One pass preserves literal JSON braces and placeholders inside field values.
         if not fields:
             return template
         pattern = re.compile(r"\{(" + "|".join(map(re.escape, fields)) + r")\}")
@@ -307,55 +328,38 @@ class Judge(Generic[ParsedT, ConfigT]):
             merge_defaults(self.config.sampling, sampling)
         ).model_dump(exclude_none=True)
         sdk_fields = CompletionCreateParamsNonStreaming.__annotations__
-        kwargs.update(
-            {key: value for key, value in params.items() if key in sdk_fields}
-        )
         # The SDK accepts provider-specific parameters only through extra_body.
-        kwargs["extra_body"] = {
-            key: value for key, value in params.items() if key not in sdk_fields
-        }
+        kwargs["extra_body"] = {}
+        for key, value in params.items():
+            target = kwargs if key in sdk_fields else kwargs["extra_body"]
+            target[key] = value
         kwargs.update(request_options)
 
-        response: JudgeResponse[Any] | None = None
+        if schema is not None:
+            kwargs["response_format"] = type_to_response_format_param(schema)
+        request = JudgeRequest(config=self.config, name=self.reward_name, body=kwargs)
+        result = await request.run(self)
+        response = result.response
         try:
-            async with self._completion_client() as client:
-                if schema is not None:
-                    completion = await client.beta.chat.completions.parse(
-                        response_format=schema, **kwargs
+            if schema is not None:
+                if result.refusal is not None:
+                    raise RuntimeError(
+                        f"judge refused structured output: {result.refusal}"
                     )
-                    choice = completion.choices[0]
-                    response = JudgeResponse(
-                        text=choice.message.content or "",
-                        parsed=choice.message.parsed,
-                        usage=Usage.from_openai(completion.usage),
+                if not response.text or result.finish_reason in (
+                    "length",
+                    "content_filter",
+                ):
+                    raise RuntimeError(
+                        f"judge returned no parseable structured output (finish_reason={result.finish_reason})"
                     )
-                    if choice.message.refusal is not None:
-                        raise RuntimeError(
-                            f"judge refused structured output: {choice.message.refusal}"
-                        )
-                    if response.parsed is None:
-                        raise RuntimeError(
-                            f"judge returned no parseable structured output (finish_reason={choice.finish_reason})"
-                        )
-                else:
-                    completion = await client.chat.completions.create(**kwargs)
-                    response = JudgeResponse(
-                        text=completion.choices[0].message.content or "",
-                        usage=Usage.from_openai(completion.usage),
-                    )
+                response.parsed = schema.model_validate_json(response.text)
             if parse is not None:
                 response.parsed = parse(response)
             return response
         finally:
-            if trace is not None and response is not None:
-                trace.record_judge_call(
-                    name=self.reward_name,
-                    request={
-                        "model": kwargs["model"],
-                        "messages": kwargs["messages"],
-                    },
-                    response=response,
-                )
+            if trace is not None:
+                request.record(trace, response)
 
     async def evaluate(
         self, *, trace: Trace | None = None, **fields: Any

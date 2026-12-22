@@ -416,6 +416,8 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
     """The resolved config that rebuilds the agent (`Agent(trace.agent.config)`)."""
     runtime: RuntimeInfo | None = None
     """The box the rollout ran in; None until provisioning."""
+    harness_runtime: RuntimeInfo | None = None
+    """A split deployment's harness VM, where the program ran apart from `runtime`."""
     name: str = "agent"
     """The env agent that produced this trace (the config field name, e.g. `solver`)."""
     trainable: bool = True
@@ -510,7 +512,9 @@ def min_new_input_tokens(calls: Iterable[ModelCall]) -> Iterator[tuple[ModelCall
 
 
 WORKSPACE = "workspace"
-"""The key of the box's own snapshot in `Checkpoint.snapshots`."""
+"""The key of the workspace box's own snapshot in `Checkpoint.snapshots`."""
+HARNESS = "harness"
+"""The key of the split harness VM's snapshot in `Checkpoint.snapshots`."""
 
 
 def tool_snapshot_key(server: str) -> str:
@@ -519,26 +523,20 @@ def tool_snapshot_key(server: str) -> str:
 
 
 class Checkpoint(BaseModel):
-    """Snapshots of the rollout's running VMs, memory included, taken in one stop: the
-    box holds the effects of `node`'s conversation and still runs the harness program.
-    A retry restores it (`Trace.rewind`) into new VMs that continue every process."""
+    """Memory snapshots taken together so the running processes can resume in sync."""
 
     id: str
-    """The id of the box's snapshot, which names the checkpoint."""
+    """The workspace snapshot ID identifies the checkpoint."""
     snapshots: dict[str, Snapshot]
-    """Each VM's snapshot (`RuntimeBackend.snapshot`), by the VM's role: the box's under
-    `WORKSPACE`, each tool server VM's under `tool_snapshot_key`. A restore needs all
-    of them, and whoever deletes the checkpoint deletes each."""
+    """Agent checkpoints include the workspace, harness, and every tool VM.
+    A scoring checkpoint needs only the VM running the verifier."""
     node: int | None = None
     """The last committed node when the snapshot was taken; None before the first
     turn. The restored box asks again for whatever was open after it."""
     session: dict[str, Any] | None = Field(None, exclude=True)
-    """What the host held beside the trace when the snapshot was taken, as plain data
-    (`RolloutSession.checkpoint`): the trace's state, `info` and rewrite counts, the
-    pinned tool results, tool verdicts, prepared user messages, the replies not yet in
-    the box, and under `live` what continues the restored box (its program, relay and
-    the harness's secret). A trace saved for another process carries it on the
-    checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
+    """Evaluator state saved alongside the trace by `restorable`. Agent checkpoints
+    retain trace state, gateway replays and reconnection data. Tool decisions and
+    hooks survive in the harness VM's memory."""
     agent_time: float = 0.0
     """Seconds of the agent's time budget the rollout had spent when the snapshot was
     taken; a restore gets the rest."""
@@ -576,6 +574,11 @@ class Checkpoint(BaseModel):
     def workspace(self) -> Snapshot:
         """The box's snapshot."""
         return self.snapshots[WORKSPACE]
+
+    @property
+    def harness(self) -> Snapshot | None:
+        """The split harness VM's snapshot, when present."""
+        return self.snapshots.get(HARNESS)
 
     def tool_snapshots(self) -> dict[str, Snapshot]:
         """The tool server VMs' snapshots, by server name."""

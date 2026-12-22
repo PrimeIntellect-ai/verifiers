@@ -6,10 +6,7 @@ read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
 import json
-import time
 from collections.abc import Mapping
-from dataclasses import dataclass
-from dataclasses import field as dataclass_field
 from typing import Any
 
 from openai.types.chat import ChatCompletion
@@ -25,6 +22,7 @@ from verifiers.v1.dialects.base import (
     append_user_notice,
     parse_sse_event,
 )
+from verifiers.v1.dialects.chat_stream import CLIENT_TOOL_TYPES, ChatStream
 from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
@@ -59,17 +57,12 @@ class ModdedChatCompletion(ChatCompletion):
 
 
 FINISH_REASONS = frozenset({"stop", "length", "tool_calls"})
-# Client tools return calls to the harness; every other type may execute at the provider.
-_CLIENT_TOOL_TYPES = ("function", "custom")
 _SAFE_CONTENT_TYPES = ("text", "refusal", "input_audio", "image_url", "file")
 
 
 class ChatRequestFilter(RequestFilter):
     def tool(self, tool, path: str) -> dict | None:
-        if (
-            isinstance(tool, dict)
-            and tool.get("type", "function") in _CLIENT_TOOL_TYPES
-        ):
+        if isinstance(tool, dict) and tool.get("type", "function") in CLIENT_TOOL_TYPES:
             return tool
         self.capabilities.append(f"{path}.type")
         return None
@@ -258,24 +251,7 @@ def response_from_wire(completion: ChatCompletion) -> Response:
     )
 
 
-@dataclass
-class ChatStreamParser(StreamParser):
-    """Incrementally assemble Chat Completions deltas without retaining SSE bytes."""
-
-    message: dict = dataclass_field(
-        default_factory=lambda: {"role": "assistant", "content": None}
-    )
-    message_parts: dict[str, list[str]] = dataclass_field(default_factory=dict)
-    tool_calls: dict[int, dict] = dataclass_field(default_factory=dict)
-    tool_inputs: dict[int, list[str]] = dataclass_field(default_factory=dict)
-    reasoning_details: list[dict] = dataclass_field(default_factory=list)
-    reasoning_detail_parts: dict[int, tuple[str, list[str]]] = dataclass_field(
-        default_factory=dict
-    )
-    finish_reason: str | None = None
-    usage: dict | None = None
-    head: dict | None = None
-
+class ChatStreamParser(ChatStream, StreamParser):
     def feed(self, raw: bytes) -> None:
         chunk = parse_sse_event(raw)
         if chunk is None:
@@ -289,104 +265,10 @@ class ChatStreamParser(StreamParser):
         ):
             message = error.get("message") if isinstance(error, dict) else error
             raise ProviderError(f"upstream stream failed: {message or 'unknown error'}")
-        if self.head is None:
-            self.head = chunk
-        self.usage = chunk.get("usage") or self.usage
-        for choice in chunk.get("choices") or []:
-            if choice.get("index", 0) != 0:
-                continue
-            self.finish_reason = choice.get("finish_reason") or self.finish_reason
-            delta = choice.get("delta") or {}
-            for key in ("content", "reasoning_content", "reasoning"):
-                if delta.get(key) is not None:
-                    self.message_parts.setdefault(key, []).append(delta[key])
-            for detail in delta.get("reasoning_details") or []:
-                previous = self.reasoning_details[-1] if self.reasoning_details else {}
-                detail_type = detail.get("type")
-                content_field = {
-                    "reasoning.summary": "summary",
-                    "reasoning.text": "text",
-                }.get(detail_type)
-                if (
-                    content_field
-                    and detail_type == previous.get("type")
-                    and all(
-                        previous.get(field_name) is None
-                        or detail.get(field_name) is None
-                        or previous[field_name] == detail[field_name]
-                        for field_name in ("id", "index", "format")
-                    )
-                ):
-                    self.reasoning_detail_parts.setdefault(
-                        len(self.reasoning_details) - 1,
-                        (content_field, [previous.get(content_field) or ""]),
-                    )[1].append(detail.get(content_field) or "")
-                    for field_name in ("id", "index", "signature", "format"):
-                        value = previous.get(field_name) or detail.get(field_name)
-                        if value is not None:
-                            previous[field_name] = value
-                else:
-                    self.reasoning_details.append(detail)
-            for tool_call in delta.get("tool_calls") or []:
-                index = tool_call.get("index", 0)
-                slot = self.tool_calls.setdefault(index, {})
-                slot["id"] = tool_call.get("id") or slot.get("id", "")
-                kind = tool_call.get("type")
-                if kind is None:
-                    kind = (
-                        "custom"
-                        if tool_call.get("custom") is not None
-                        else "function"
-                        if tool_call.get("function") is not None
-                        else slot.get("type")
-                    )
-                if kind is None:
-                    continue
-                slot["type"] = kind
-                native = slot.setdefault(kind, {"name": ""})
-                delta_native = tool_call.get(kind) or {}
-                for field in ("name", "namespace"):
-                    if delta_native.get(field):
-                        native[field] = delta_native[field]
-                input_field = "input" if kind == "custom" else "arguments"
-                self.tool_inputs.setdefault(index, []).append(
-                    delta_native.get(input_field) or ""
-                )
+        self.add(chunk)
 
     def finish(self) -> Response:
-        for key, parts in self.message_parts.items():
-            if parts:
-                self.message[key] = "".join(parts)
-        for index, (content_field, parts) in self.reasoning_detail_parts.items():
-            self.reasoning_details[index][content_field] = "".join(parts)
-        for index, parts in self.tool_inputs.items():
-            call = self.tool_calls[index]
-            input_field = "input" if call["type"] == "custom" else "arguments"
-            call[call["type"]][input_field] = "".join(parts)
-        tool_calls = [
-            self.tool_calls[index]
-            for index in sorted(self.tool_calls)
-            if self.tool_calls[index].get("type") in _CLIENT_TOOL_TYPES
-        ]
-        if tool_calls:
-            self.message["tool_calls"] = tool_calls
-        if self.reasoning_details:
-            self.message["reasoning_details"] = self.reasoning_details
-        head = self.head or {}
-        completion = {
-            "id": head.get("id", "vf-intercept"),
-            "object": "chat.completion",
-            "created": head.get("created", int(time.time())),
-            "model": head.get("model", ""),
-            "choices": [
-                {
-                    "index": 0,
-                    "message": self.message,
-                    "finish_reason": self.finish_reason or "stop",
-                }
-            ],
-            "usage": self.usage,
-        }
+        completion = self.completion()
         response = response_from_wire(ModdedChatCompletion.model_validate(completion))
         response.raw = completion
         return response
@@ -471,7 +353,7 @@ class ChatDialect(Dialect[ChatCompletion]):
                 )
                 valid_choice = isinstance(allowed_tools, list) and all(
                     isinstance(tool, dict)
-                    and tool.get("type", "function") in _CLIENT_TOOL_TYPES
+                    and tool.get("type", "function") in CLIENT_TOOL_TYPES
                     for tool in allowed_tools
                 )
         if raw_tools is not None and not tools and choice not in (None, "none"):

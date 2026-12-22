@@ -1,15 +1,33 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import json
 import os
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
+from verifiers.v1.configs.deployment import harness_image
+from verifiers.v1.configs.harness import (
+    DialectName,
+    HarnessConfig,
+    SkillSource,
+    skill_destination,
+)
 from verifiers.v1.errors import (
     COMPACTION_FAILED_EXIT_CODE,
     COMPACTION_FORMAT_VIOLATION_EXIT_CODE,
@@ -20,20 +38,17 @@ from verifiers.v1.errors import (
     boundary,
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
+from verifiers.v1.runtimes.base import collect_process, require_separate_harness
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Message, Messages
-from verifiers.v1.utils.decorators import (
-    discover_decorated,
-    invoke_all,
-    seed,
-    unseed,
-)
+from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
+from verifiers.v1.utils.decorators import discover_decorated, score_metrics
 from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    # Annotation-only: `Trace` appears in signatures only, so this module stays
-    # importable below the trace record.
+    # Annotation-only: `Trace`, `MCPEndpoint`, and `ExecutionConnection` appear in
+    # signatures only, keeping this module free of interception/mcp import cycles.
+    from verifiers.v1.mcp.auth import MCPEndpoint
+    from verifiers.v1.runtimes.execution import ExecutionConnection
     from verifiers.v1.trace import Trace
 
 logger = get_logger(__name__)
@@ -50,64 +65,181 @@ _UPLOAD_BATCH = 64
 
 
 def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[str]]:
-    """Stage the whole folder before the first write, off the event loop."""
+    """Stage the whole host folder before the first write, off the event loop."""
     skill = skill.resolve()
     if not skill.is_dir():
         raise ValueError(f"skill {str(skill)!r} is not a folder")
-    target_dir = skill_destination(skill, dest)
+    root = PurePosixPath(skill_destination(skill, dest))
     uploads: deque[tuple[str, bytes]] = deque()
-    executables = []
+    scripts = []
     for file in skill.rglob("*"):
         if not file.is_file():
             continue
-        target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
+        target = str(root / file.relative_to(skill).as_posix())
         uploads.append((target, file.read_bytes()))
         if os.access(file, os.X_OK):
-            executables.append(target)
-    return uploads, executables
+            scripts.append(target)
+    return uploads, scripts
+
+
+async def _skill_files(
+    workspace: Runtime, source: SkillSource, dest: str
+) -> tuple[deque[tuple[str, bytes]], list[str]]:
+    """Read a skill once, preserving executable files across both sandboxes."""
+    if not isinstance(source, dict):
+        return await asyncio.to_thread(_read_skill, source, dest)
+
+    from verifiers.v1.runtimes.worker_install import workspace_worker
+
+    worker = await workspace_worker(workspace)
+    # Prime's run() keeps only the last 10 MiB. Every JSONL record is required.
+    process = await workspace.exec([worker, "skills", source["runtime"], dest], {})
+    result = await collect_process(process)
+    if result.exit_code:
+        raise RuntimeError(
+            f"installing runtime skills from {source['runtime']!r} failed: {result.stderr}"
+        )
+    root = PurePosixPath(dest)
+    uploads: deque[tuple[str, bytes]] = deque()
+    scripts = []
+    for line in result.stdout.encode().splitlines():
+        rel, executable, content = json.loads(line)
+        rel = os.fsdecode(rel.encode("latin1"))
+        path = PurePosixPath(rel)
+        if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
+            raise ValueError(f"invalid runtime skill path {rel!r}")
+        target = str(root / path)
+        uploads.append((target, base64.b64decode(content, validate=True)))
+        if executable is True:
+            scripts.append(target)
+    return uploads, scripts
+
+
+@runtime_checkable
+class RemoteToolHandler(Protocol):
+    """Workspace-side native tool executor for split harnesses."""
+
+    @property
+    def native_tools(self) -> frozenset[str] | None: ...
+
+    async def __call__(self, call: ToolCall) -> ToolMessage: ...
+
+    async def aclose(self) -> None: ...
+
+
+@dataclass(frozen=True, repr=False)
+class ExecutionEnv:
+    """The harness side of a rollout. Only the bridge can select the workspace.
+
+    `data` is the task as presented to this segment, including any rewritten or
+    resumed prompt. `trace.task.data` retains the original task.
+    """
+
+    harness: Runtime
+    bridge: ExecutionConnection
+    ctx: ModelContext
+    trace: Trace
+    data: TaskData
+    base_url: str
+    secret: str
+    mcp: Mapping[str, MCPEndpoint] = field(default_factory=dict)
+    program: Program = field(default_factory=Program, repr=False, compare=False)
+    """The main harness job to follow across Prime checkpoints."""
+    restored_program: dict[str, Any] | None = None
+    """If present the first turn attaches to this job in the restored harness VM."""
+
+    def __post_init__(self) -> None:
+        require_separate_harness(self.harness.backend, self.workspace.backend)
+
+    @property
+    def workspace(self) -> Runtime:
+        return self.bridge.runtime
+
+    @property
+    def agent_dir(self) -> str:
+        """Private state for this rollout, including any mirrored skill paths."""
+        return self.harness.temp_path(f"vf-agent-{self.trace.id}")
+
+    async def write_agent_file(self, name: str, data: bytes | str | dict | list) -> str:
+        """Stage a private file, encoding structured CLI settings as JSON."""
+        path = f"{self.agent_dir}/{name}"
+        if isinstance(data, (dict, list)):
+            data = json.dumps(data)
+        await self.harness.write(path, data.encode() if isinstance(data, str) else data)
+        return path
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base_url}/v1"
+
+    @property
+    def gate_url(self) -> str:
+        return f"{self.base_url}/tool"
 
 
 class Harness(ABC, Generic[ConfigT]):
+    HARNESS_TARGET: ClassVar[str] = "base"
+    """Dockerfile stage for this harness's dedicated image."""
     APPENDS_SYSTEM_PROMPT: ClassVar[bool] = False
     """Emit `TaskData.system_prompt` separately instead of folding it into the user prompt."""
     SUPPORTS_MCP: ClassVar[bool] = False
     SUPPORTS_TOOL_INTERCEPTION: ClassVar[bool] = False
     """Whether the program asks the rollout's `/tool` gate (handed over as
-    `tool_interception_url`) before executing each tool call, so a request hook can
+    `env.gate_url`) before executing each tool call, so a request hook can
     deny a call and the model sees the policy's result in its place. Without the gate
     a pre-execution rewrite can only end the rollout."""
     SUPPORTS_RESUME: ClassVar[bool] = False
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
     EXECUTES_CODE: ClassVar[bool] = True
-    """Whether the program hands the model local execution in the runtime — true for
-    every real harness; the tool-less chat loops (`null`) override to False. Read
-    where model-directed execution changes the rules: the subprocess-on-host
-    warning, the judge env's sandbox requirement."""
+    """Whether the program hands the model workspace execution and therefore requires
+    a container runtime — true for every real harness; tool-less chat loops (`null`)
+    override to False."""
+    NEEDS_WORKSPACE_FS: ClassVar[bool] = False
+    """Whether the program runs native file/search/patch tools inside the harness
+    sandbox against the mounted workspace (`workdir`). Built-in harnesses that execute
+    local file tools in the harness sandbox set True; custom `Harness` subclasses and
+    harnesses whose tools execute remotely in the workspace sandbox default to False."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
     """Whether the program discovers SKILL.md skills — it calls
     `install_skills` with a run-scoped discovery location; configuring
     `skills` on a harness without support is rejected up front."""
-    NEEDS_CONTAINER: ClassVar[bool] = True
-    """Whether the program must run in a container runtime: True for every harness
-    that installs and drives a third-party program — on the host (subprocess) it
-    leaks host state (auth, config, processes) both ways. Only the minimal
-    in-house loops (`bash`, `null`) override to False."""
 
     SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
     """Whether a box restored from a memory snapshot continues this harness: its
     program runs as a job of the box that the host only waits for (`Runtime.run(...,
     program=)`), and it reaches the host only through the endpoint it was given."""
 
+    # These exits end a rollout like a framework limit, not as an error.
+    _STOP_EXITS: ClassVar[dict[int, str]] = {
+        COMPACTION_FORMAT_VIOLATION_EXIT_CODE: "format_violation",
+        COMPACTION_FAILED_EXIT_CODE: "compaction_failed",
+    }
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "__init__" in cls.__dict__:
             raise TypeError(
-                f"{cls.__name__} must not override Harness.__init__; use setup() instead"
+                f"{cls.__name__} must not override Harness.__init__; initialize per run in launch()"
             )
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
+        self.skill_roots: tuple[str, ...] = ()
+
+    @property
+    def needs_workspace_fs(self) -> bool:
+        """Whether this harness instance needs the workspace filesystem mounted."""
+        return bool(self.EXECUTES_CODE and self.NEEDS_WORKSPACE_FS)
+
+    def harness_image(self, runtime_type: str = "prime") -> str:
+        """Select the image built for the configured CLI release or commit."""
+        if self.HARNESS_TARGET == "base":
+            return harness_image(runtime_type)
+        version = getattr(self.config, "version", None) or getattr(
+            self.config, "commit", "v1"
+        )
+        return harness_image(runtime_type, self.HARNESS_TARGET, version)
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         """`message` as this harness re-sends it on later requests over `dialect` (None
@@ -116,6 +248,16 @@ class Harness(ABC, Generic[ConfigT]):
         content changes, so a replayed turn matches the turn it came from in the trace
         graph instead of forking it."""
         return message
+
+    def replay_view_for(
+        self, workdir: str | None
+    ) -> Callable[[Message, DialectName | None], Message]:
+        """Bind any directory-specific replay rules to this trace."""
+        return self.replay_view
+
+    def _launch_system_prompt(self, system: str | None) -> str | None:
+        """The separate system message this harness prepends at launch, if any."""
+        return system if self.APPENDS_SYSTEM_PROMPT else None
 
     def resolve_prompt(
         self, task: TaskData
@@ -129,7 +271,7 @@ class Harness(ABC, Generic[ConfigT]):
         prompt = task.prompt
         system = task.system_prompt
         if system is None or self.APPENDS_SYSTEM_PROMPT:
-            return system if self.APPENDS_SYSTEM_PROMPT else None, prompt
+            return self._launch_system_prompt(system), prompt
         if not isinstance(prompt, str):
             raise TypeError(
                 f"Harness {self.config.id!r} cannot fold a system prompt into a "
@@ -155,57 +297,46 @@ class Harness(ABC, Generic[ConfigT]):
             )
         return system, prompt
 
-    async def setup(self, runtime: Runtime) -> None:
-        """Provision this harness through `runtime` before its execution timeout starts."""
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        """Provision and register native processes in the workspace before launch."""
 
-    async def install_skills(self, runtime: Runtime, dest: str) -> None:
-        """Install `config.skills` in the program's discovery directory.
-        Runtime roots are copied in place; host skill folders are uploaded."""
+    def remote_tools(self, connection: ExecutionConnection) -> RemoteToolHandler | None:
+        """Bind workspace tools to the connection prepared by setup_worker()."""
+        return None
+
+    def can_gate_tool(self, call: ToolCall) -> bool:
+        """Whether this native call can consume a policy replacement at its gate."""
+        return self.SUPPORTS_TOOL_INTERCEPTION
+
+    def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
+        """Refuse native modes whose execution cannot satisfy the active policy."""
+
+    async def install_skills(self, env: ExecutionEnv, dest: str | None = None) -> str:
+        """Expose the same skill paths to the agent and workspace commands."""
+        dest = dest or f"{env.agent_dir}/skills"
+        root = PurePosixPath(dest)
+        mounted = self.needs_workspace_fs and not root.is_absolute()
+        if self.config.skills and self.needs_workspace_fs and not mounted:
+            self.skill_roots = (*self.skill_roots, dest)
         for skill in self.config.skills:
-            if isinstance(skill, dict):
-                target_dir = skill_destination(skill, dest)
-                result = await runtime.run(
-                    [
-                        "sh",
-                        "-e",
-                        "-c",
-                        r"""
-[ -d "$1" ]
-source=$(CDPATH= cd -- "$1/." && pwd -P)
-mkdir -p -- "$2"
-target=$(CDPATH= cd -- "$2/." && pwd -P)
-[ "$source" != "$target" ] || exit 0
-# A source such as "." must not copy the destination back into itself.
-exclude=$(printf '%s' "./${target#"${source%/}/"}" | sed 's/[][\\*?]/\\&/g')
-# POSIX sh returns only the extractor's status; fd 3 also reports producer failure.
-copy_failed=$(
-    exec 3>&1
-    { tar -C "$source" --exclude="$exclude" -cf - . || printf failed >&3; } |
-        tar -xpf - -C "$target"
-)
-[ -z "$copy_failed" ]
-""",
-                        "vf-skills",
-                        skill["runtime"],
-                        target_dir,
-                    ],
-                    {},
-                )
-                if result.exit_code:
-                    raise RuntimeError(
-                        f"installing runtime skills from {skill['runtime']!r} failed: {result.stderr}"
-                    )
-                continue
-            uploads, executables = await asyncio.to_thread(_read_skill, skill, dest)
-            # Bound outstanding writes (one process per file on Docker). Finish
-            # this source before the next one overwrites matching files.
+            # A relative discovery directory on the shared mount needs only
+            # one copy. Never copy a workspace skill over its own source.
+            targets = [] if mounted else [env.harness]
+            if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
+                targets.append(env.workspace)
+            uploads, scripts = await _skill_files(env.workspace, skill, dest)
+            # Bound writes across both sandboxes (one process per file on Docker).
+            # Finish this source before the next one overwrites matching files.
             failure = None
-            # Release completed files before staging the next folder.
-            while uploads:
-                count = min(len(uploads), _UPLOAD_BATCH)
+            while targets and uploads:
+                count = min(len(uploads), _UPLOAD_BATCH // len(targets))
                 batch = (uploads.popleft() for _ in range(count))
                 results = await asyncio.gather(
-                    *(runtime.write(target, data) for target, data in batch),
+                    *(
+                        runtime.write(path, data)
+                        for path, data in batch
+                        for runtime in targets
+                    ),
                     return_exceptions=True,
                 )
                 for result in results:
@@ -213,122 +344,85 @@ copy_failed=$(
                         failure = result
             if failure is not None:
                 raise failure
-            if executables:
-                # `write` moves bytes, not modes; restore the execute bits scripts need.
-                await runtime.run(["chmod", "+x", *executables], {})
+            if scripts:
+                for runtime in targets:
+                    result = await runtime.run(["chmod", "+x", "--", *scripts], {})
+                    if result.exit_code:
+                        raise HarnessError(
+                            f"cannot mark skill files executable: {result.stderr}"
+                        )
+        return dest
 
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult
     ) -> None:
-        if trace.stop_condition is not None:
+        code = result.exit_code
+        if not code or trace.stop_condition is not None:
             return  # a @stop refused a turn mid-rollout; the exit is expected
-        if result.exit_code == 0:
-            return
-        # A failed compaction ends the rollout like a framework limit, not as an error.
-        if result.exit_code == COMPACTION_FORMAT_VIOLATION_EXIT_CODE:
-            trace.stop("format_violation")
-            return
-        if result.exit_code == COMPACTION_FAILED_EXIT_CODE:
-            trace.stop("compaction_failed")
+        if condition := self._STOP_EXITS.get(code):
+            trace.stop(condition)
             return
         # The real cause is at the END of a traceback, so keep the tail.
         detail = (result.stderr or result.stdout).strip()[-2000:] or "<no output>"
+        name = f"harness {self.config.id!r}"
         if not await runtime.alive():
-            raise SandboxError(
-                f"runtime died under harness {self.config.id!r} "
-                f"(exit {result.exit_code}): {detail}"
-            )
-        if result.exit_code == MODEL_TRANSPORT_ERROR_EXIT_CODE:
+            raise SandboxError(f"runtime died under {name} (exit {code}): {detail}")
+        if code == MODEL_TRANSPORT_ERROR_EXIT_CODE:
             raise InterceptionError(
-                f"harness {self.config.id!r} model connection to interception failed: {detail}"
+                f"{name} model connection to interception failed: {detail}"
             )
-        raise HarnessError(
-            f"harness {self.config.id!r} exited {result.exit_code}: {detail}"
-        )
+        if code == 137:
+            from verifiers.v1.runtimes.oom import AGENT_CGROUP
+            from verifiers.v1.runtimes.runtime import run_control
 
-    async def session(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-        tool_interception_url: str | None = None,
-    ) -> HarnessSession:
-        """Create the rollout-scoped handle that drives this harness.
+            killed = False
+            with contextlib.suppress(Exception):
+                events = await run_control(
+                    runtime, ["cat", f"{AGENT_CGROUP}/memory.events"]
+                )
+                if not events.exit_code:
+                    for line in events.stdout.splitlines():
+                        match line.split():
+                            case ["oom_kill", n] if n.isdecimal() and int(n) > 0:
+                                killed = True
+            if killed:
+                raise HarnessError(
+                    f"{name} was OOM-killed by harness memory limit (exit {code}): {detail}"
+                )
+        raise HarnessError(f"{name} exited {code}: {detail}")
 
-        The default adapts the existing launch/resume contract. Stateful harness
-        transports override this factory so one handle can own their live process,
-        connection, or native session for the rollout's full interaction.
-        """
-        return HarnessSession(
-            self,
-            ctx,
-            trace,
-            runtime,
-            endpoint,
-            secret,
-            mcp_urls,
-            data,
-            tool_interception_url,
-        )
+    async def session(self, env: ExecutionEnv) -> HarnessSession:
+        """Create the rollout-scoped handle that drives this harness."""
+        return HarnessSession(self, env)
 
     async def score(self, trace: Trace, runtime: Runtime) -> None:
         """Run this harness's `@metric` methods over the finished trace, recording
         each into `trace.metrics`. Metrics declare what they need (`task`, `trace`,
         `runtime`) and can read what the harness left behind in the runtime."""
-        available = {
-            "task": trace.task.data,
-            "trace": trace,
-            "runtime": runtime,
-        }
         fns = discover_decorated(self, "metric")
-        seed(trace.metrics, (fn.__name__ for fn in fns))
-        async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
-            results = await invoke_all(fns, available)
-        for fn, result in zip(fns, results):
-            if isinstance(result, Mapping):
-                unseed(trace.metrics, fn.__name__)
-                trace.record_metrics(result)
-            else:
-                trace.record_metric(fn.__name__, result)
+        if fns:
+            async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
+                await score_metrics(
+                    fns, {"task": trace.task.data, "trace": trace, "runtime": runtime}
+                )
 
-    def _launch_system_prompt(self, system: str | None) -> str | None:
-        """The separate system message this harness prepends at launch, if any."""
-        return system if self.APPENDS_SYSTEM_PROMPT else None
+    @classmethod
+    def supports_interaction(cls) -> bool:
+        """A user can continue a live session or replay the conversation."""
+        return (
+            cls.SUPPORTS_RESUME
+            or cls.resume is not Harness.resume
+            or cls.session is not Harness.session
+        )
 
-    async def resume(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-        messages: Messages,
-        tool_interception_url: str | None = None,
-    ) -> ProgramResult:
-        """Run the next segment of an exchange this trace already carries: the user
-        spoke (`messages`), the program answers — with the whole conversation behind
-        it. The default relaunches the program on the accreted conversation (the
-        trace's current branch plus `messages`) as a Messages prompt: correct for any
-        stateless chat program, including the very first segment of an exchange the
-        user opens (an empty branch). A harness with its own session state overrides
-        this or returns a specialized session handle with a native continuation
-        instead of replaying a conversation it already owns."""
+    async def resume(self, env: ExecutionEnv, messages: Messages) -> ProgramResult:
+        """Relaunch a stateless harness with the conversation so far."""
         if not self.SUPPORTS_RESUME:
-            raise HarnessError(
-                f"harness {self.config.id!r} cannot continue an exchange: it neither "
-                "overrides resume() nor supports a Messages prompt for the default "
-                "relaunch-on-the-conversation."
-            )
-        branch = trace.messages
+            raise HarnessError(f"harness {self.config.id!r} cannot resume an exchange")
+        branch = env.trace.messages
         # Launch regenerates just this leading message. Later system messages,
         # including intentional duplicates, are part of the conversation.
-        prefix = self._launch_system_prompt(data.system_prompt)
+        prefix = self._launch_system_prompt(env.data.system_prompt)
         if (
             prefix
             and branch
@@ -336,50 +430,16 @@ copy_failed=$(
             and branch[0].content == prefix
         ):
             branch = branch[1:]
-        conversation = [*branch, *messages]
-        kwargs = (
-            {"tool_interception_url": tool_interception_url}
-            if self.SUPPORTS_TOOL_INTERCEPTION
-            else {}
-        )
-        return await self.launch(
-            ctx,
-            trace,
-            runtime,
-            endpoint,
-            secret,
-            mcp_urls,
-            data.model_copy(update={"prompt": conversation}),
-            **kwargs,
-        )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        """Remove harness-owned per-rollout state after scoring and before the
-        runtime is released. Implementations should be idempotent."""
+        data = env.data.model_copy(update={"prompt": [*branch, *messages]})
+        return await self.launch(replace(env, data=data))
 
     @abstractmethod
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ProgramResult:
-        """Run the harness program through `runtime` to completion and return its result.
-        `data` is this segment's wire view of the task (`resolve_prompt(data)` — for
-        a resumed exchange its prompt is the accreted conversation, and it may
-        differ from `trace.task.data`, the run's recorded view); model calls must
-        reach the interception server at `endpoint` (bearer token `secret`);
-        `mcp_urls` are the task's tool servers to wire in. Each harness owns the
-        env its program needs (the compact harness sets OPENAI_*).
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
+        """Run the agent program in `env.harness` using `resolve_prompt(env.data)`.
 
-        The interception is the contract, not the process: a harness may run its
-        loop in-process instead of launching a program, as long as every model call
-        goes through `endpoint` + `secret` — it then returns a synthetic success
-        `ProgramResult`, and the trace is the record of what ran."""
+        Route model calls through `env.endpoint` with `env.secret`. Bind task
+        commands to `env.workspace` and wire `env.mcp` into the program.
+        """
 
 
 class HarnessSession:
@@ -390,35 +450,11 @@ class HarnessSession:
     override `_run()` and `close()` to retain transport state across those turns.
     """
 
-    def __init__(
-        self,
-        harness: Harness,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-        tool_interception_url: str | None = None,
-    ) -> None:
+    def __init__(self, harness: Harness, env: ExecutionEnv) -> None:
         self.harness = harness
-        self.ctx = ctx
-        self.trace = trace
-        self.runtime = runtime
-        self.endpoint = endpoint
-        self.secret = secret
-        self.mcp_urls = mcp_urls
-        self.data = data
-        self.tool_interception_url = tool_interception_url
+        self.env = env
         self._closed = False
-        self.program = Program()
-        """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
-        self.memory = False
-        """Whether the rollout takes memory snapshots: the session then keeps no
-        connection into the box that a stopped box would break."""
-        self._attached: dict[str, Any] | None = None
-        """The state of the segment the restored box still runs (`reattach`)."""
+        self._attached = env.restored_program
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         """Deliver a user message during a running turn, if supported by the harness."""
@@ -426,68 +462,35 @@ class HarnessSession:
             f"harness {self.harness.config.id!r} does not support steering"
         )
 
-    async def turn(self, messages: Messages | None = None) -> None:
-        """Run one harness segment while retaining session state for the next."""
+    def _ensure_open(self) -> None:
         if self._closed:
             raise HarnessError(
                 f"harness {self.harness.config.id!r} session is already closed"
             )
+
+    async def turn(self, messages: Messages | None = None) -> None:
+        """Run one harness segment while retaining session state for the next."""
+        self._ensure_open()
         attached, self._attached = self._attached, None
-        token = current_program.set(self.program)
-        try:
-            async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
-                if attached is not None:
-                    result = await self._continue(attached)
-                else:
-                    result = await self._run(messages)
-        finally:
-            current_program.reset(token)
-        await self.harness._check_result(self.trace, self.runtime, result)
+        async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
+            result = await self._run(messages, attached)
+        await self.harness._check_result(self.env.trace, self.env.harness, result)
 
     def memory_state(self) -> dict[str, Any] | None:
-        """What `reattach` needs to continue the running segment in a box restored from
-        a memory snapshot taken now, or None when no segment runs."""
-        if self.program.job is None:
-            return None
-        return {"job": dict(self.program.job)}
+        """The running program to reattach after a checkpoint, if any."""
+        job = self.env.program.job
+        return {"job": dict(job)} if job is not None else None
 
-    def reattach(self, state: dict[str, Any]) -> None:
-        """Prepare this new session for a box restored from a memory snapshot: its
-        first `turn` waits for the segment the box still runs instead of starting
-        one. `state` is what `memory_state` returned when the snapshot was taken."""
-        self._attached = state
-
-    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
-        return await self.runtime.attach(state["job"], program=self.program)
-
-    async def _run(self, messages: Messages | None) -> ProgramResult:
+    async def _run(
+        self, messages: Messages | None, attached: dict[str, Any] | None
+    ) -> ProgramResult:
+        if attached is not None:
+            return await self.env.harness.attach(
+                attached["job"], program=self.env.program
+            )
         if messages is None:
-            kwargs = (
-                {"tool_interception_url": self.tool_interception_url}
-                if self.harness.SUPPORTS_TOOL_INTERCEPTION
-                else {}
-            )
-            return await self.harness.launch(
-                self.ctx,
-                self.trace,
-                self.runtime,
-                self.endpoint,
-                self.secret,
-                self.mcp_urls,
-                self.data,
-                **kwargs,
-            )
-        return await self.harness.resume(
-            self.ctx,
-            self.trace,
-            self.runtime,
-            self.endpoint,
-            self.secret,
-            self.mcp_urls,
-            self.data,
-            messages,
-            self.tool_interception_url,
-        )
+            return await self.harness.launch(self.env)
+        return await self.harness.resume(self.env, messages)
 
     async def close(self) -> None:
         """Close session-owned resources. Idempotent."""

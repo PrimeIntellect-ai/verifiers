@@ -20,11 +20,7 @@ from weakref import WeakValueDictionary
 
 from typing_extensions import TypeVar
 
-from verifiers.v1.clients import (
-    EvalClientConfig,
-    ModelContext,
-    ModelRoute,
-)
+from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
 from verifiers.v1.configs.agent import (
     AgentConfig,
     RolloutCheckpointConfig,
@@ -35,11 +31,10 @@ from verifiers.v1.configs.agent import (
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects import parse_message
 from verifiers.v1.errors import RolloutError, TaskError, boundary
-from verifiers.v1.harness import Harness
 from verifiers.v1.interception import Interception, InterceptionServer
 from verifiers.v1.mcp import SharedToolServer
 from verifiers.v1.restore import CallKey, EpisodeCalls, open_restore, unsaveable
-from verifiers.v1.rollout import Rollout, RolloutTimeouts
+from verifiers.v1.rollout import Rollout, RolloutTimeouts, task_hook
 from verifiers.v1.runtimes import (
     Runtime,
     RuntimeConfig,
@@ -50,27 +45,13 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.session import RolloutLimits
 from verifiers.v1.task import Task
-from verifiers.v1.trace import Checkpoint, Error, Trace
-from verifiers.v1.types import (
-    AssistantMessage,
-    Messages,
-    ToolMessage,
-    UserMessage,
-)
+from verifiers.v1.trace import Error, Trace
+from verifiers.v1.types import AssistantMessage, Messages, ToolMessage, UserMessage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import validate_artifact_mounts
-from verifiers.v1.utils.compile import (
-    resolve_runtime_config,
-    validate_pairing,
-)
-from verifiers.v1.utils.decorators import invoke
+from verifiers.v1.utils.compile import resolve_runtime_config, validate_pairing
 from verifiers.v1.utils.format import format_time
-from verifiers.v1.utils.logging import (
-    clip,
-    get_logger,
-    scope,
-    short_id,
-)
+from verifiers.v1.utils.logging import clip, get_logger, scope, short_id
 from verifiers.v1.utils.retries import RetryState, backoff
 
 __all__ = ["Agent", "AgentConfig", "Agents", "TimeoutConfig", "make_agent"]
@@ -90,21 +71,12 @@ _scoring_call: ContextVar[CallKey | None] = ContextVar("scoring_call", default=N
 
 def resolve_rollout_timeouts(timeout: TimeoutConfig, task: Task) -> RolloutTimeouts:
     """Apply an agent's stage-timeout precedence to one task."""
+    default = task.data.timeout
     return RolloutTimeouts(
-        setup=timeout.setup if timeout.setup is not None else task.data.timeout.setup,
-        agent=(
-            timeout.rollout if timeout.rollout is not None else task.data.timeout.agent
-        ),
-        finalize=(
-            timeout.finalize
-            if timeout.finalize is not None
-            else task.data.timeout.finalize
-        ),
-        scoring=(
-            timeout.scoring
-            if timeout.scoring is not None
-            else task.data.timeout.scoring
-        ),
+        setup=timeout.setup if timeout.setup is not None else default.setup,
+        agent=timeout.rollout if timeout.rollout is not None else default.agent,
+        finalize=timeout.finalize if timeout.finalize is not None else default.finalize,
+        scoring=timeout.scoring if timeout.scoring is not None else default.scoring,
     )
 
 
@@ -212,13 +184,34 @@ def _as_messages(message: str | Messages) -> Messages:
     return [parse_message(m) if isinstance(m, dict) else m for m in message]
 
 
-@dataclass
+def _delivery(deliveries: dict, key: object, message: str):
+    """A stable id can only repeat the same message, pending or accepted."""
+    if key in deliveries:
+        previous, value = deliveries[key]
+        if previous != message:
+            raise ValueError("steering message ID reused with different content")
+        return value
+
+
+def _observe(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()  # The caller may have cancelled its wait for this receipt.
+
+
+@dataclass(eq=False)
 class _PendingMessage:
     text: str
     message_id: str | None
     receipt: dict | None = None
     error: BaseException | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wait(self) -> dict:
+        await self.done.wait()
+        if self.error is not None:
+            raise self.error
+        assert self.receipt is not None
+        return dict(self.receipt)
 
 
 class AgentRun:
@@ -242,24 +235,15 @@ class AgentRun:
         # Capture the attempt before waiting for other deliveries.
         delivery = asyncio.create_task(self._deliver(self._active, message, message_id))
         self._deliveries.add(delivery)
-        delivery.add_done_callback(self._delivery_done)
+        delivery.add_done_callback(self._deliveries.discard)
+        delivery.add_done_callback(_observe)
         return dict(await asyncio.shield(delivery))
-
-    def _delivery_done(self, delivery: asyncio.Task[dict]) -> None:
-        self._deliveries.discard(delivery)
-        if not delivery.cancelled():
-            delivery.exception()  # The caller may have cancelled its wait for this receipt.
 
     async def _deliver(
         self, run: Rollout | None, message: str, message_id: str | None
     ) -> dict:
         async with self._lock:
-            if message_id is not None and message_id in self._taken:
-                previous, receipt = self._taken[message_id]
-                if previous != message:
-                    raise ValueError(
-                        "steering message ID reused with different content"
-                    )
+            if (receipt := _delivery(self._taken, message_id, message)) is not None:
                 return receipt
             if run is None or run is not self._active:
                 return {"outcome": "promptRequired", "reason": "noRunningTurn"}
@@ -304,7 +288,7 @@ class Interaction:
         self._steering_receipts: dict[str, tuple[str, dict]] = {}
         self._steering_tasks: dict[object, tuple[str, asyncio.Task[dict]]] = {}
         self._pending_messages: list[_PendingMessage] = []
-        self._pending_by_id: dict[str, _PendingMessage] = {}
+        self._pending_by_id: dict[str, tuple[str, _PendingMessage]] = {}
         self._message_drain: asyncio.Task[None] | None = None
         self._closing = False
 
@@ -375,67 +359,42 @@ class Interaction:
         async with lock:
             if self._closing or self._run.closed:
                 raise RuntimeError("this interaction is closed")
-            if message_id is not None and message_id in self._steering_receipts:
-                previous, receipt = self._steering_receipts[message_id]
-                if previous != message:
-                    raise ValueError(
-                        "steering message ID reused with different content"
-                    )
+            receipt = _delivery(self._steering_receipts, message_id, message)
+            if receipt is not None:
                 return dict(receipt)
-            if message_id is not None and message_id in self._pending_by_id:
-                pending = self._pending_by_id[message_id]
-                if pending.text != message:
-                    raise ValueError(
-                        "steering message ID reused with different content"
-                    )
-                await pending.done.wait()
-                if pending.error is not None:
-                    raise pending.error
-                assert pending.receipt is not None
-                return dict(pending.receipt)
-            if message_id in self._steering_tasks:
-                receipt = await self._deliver_steer(message, message_id)
-            elif self._over or not self._run.ok:
+            if pending := _delivery(self._pending_by_id, message_id, message):
+                return await pending.wait()
+            task = _delivery(self._steering_tasks, message_id, message)
+            if task is None and (self._over or not self._run.ok):
                 return {"outcome": "promptRequired", "reason": "interactionStopped"}
-            elif mode == "steer":
-                receipt = await self._deliver_steer(message, message_id)
-            else:
-                receipt = {"outcome": "promptRequired", "reason": "noRunningTurn"}
-            if wake and receipt.get("outcome") == "promptRequired":
-                receipt = await self._resume_messages(message, message_id)
+            if task is None and mode == "steer":
+                key = message_id if message_id is not None else object()
+                task = asyncio.create_task(
+                    self._deliver_steer(key, message, message_id)
+                )
+                self._steering_tasks[key] = (message, task)
+                task.add_done_callback(_observe)
+            if task is not None:
+                # Finish and cache accepted input even if this caller is cancelled.
+                receipt = await asyncio.shield(task)
+                if not wake or receipt.get("outcome") != "promptRequired":
+                    return receipt
+            return await self._resume_messages(message, message_id)
+
+    async def _deliver_steer(
+        self, key: object, message: str, message_id: str | None
+    ) -> dict:
+        try:
+            receipt = await self._run.steer(message, message_id=message_id)
             if receipt.get("outcome") == "injected" and message_id is not None:
                 self._steering_receipts[message_id] = (message, dict(receipt))
             return receipt
-
-    async def _deliver_steer(self, message: str, message_id: str | None) -> dict:
-        key = message_id if message_id is not None else object()
-        if key in self._steering_tasks:
-            previous, task = self._steering_tasks[key]
-            if previous != message:
-                raise ValueError("steering message ID reused with different content")
-        else:
-
-            async def deliver() -> dict:
-                try:
-                    receipt = await self._run.steer(message, message_id=message_id)
-                    if receipt.get("outcome") == "injected" and message_id is not None:
-                        self._steering_receipts[message_id] = (message, dict(receipt))
-                    return receipt
-                finally:
-                    self._steering_tasks.pop(key, None)
-
-            # The harness may already have accepted input when the caller is
-            # cancelled. Finish and cache that delivery before allowing retries.
-            task = asyncio.create_task(deliver())
-            self._steering_tasks[key] = (message, task)
-            task.add_done_callback(
-                lambda done: None if done.cancelled() else done.exception()
-            )
-        return await asyncio.shield(task)
+        finally:
+            self._steering_tasks.pop(key, None)
 
     async def _cancel_deliveries(self) -> None:
         self._closing = True
-        tasks = [task for _, task in self._steering_tasks.values()]
+        tasks: list[asyncio.Task] = [task for _, task in self._steering_tasks.values()]
         if self._message_drain is not None:
             tasks.append(self._message_drain)
         for task in tasks:
@@ -443,15 +402,28 @@ class Interaction:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._steering_tasks.clear()
         # A task cancelled before it starts never enters its finally block.
-        self._finish_pending(asyncio.CancelledError())
-
-    def _finish_pending(self, error: BaseException) -> None:
-        for item in self._pending_messages:
-            item.error = error
-            item.done.set()
-            if item.message_id is not None:
-                self._pending_by_id.pop(item.message_id, None)
+        self._finish(self._pending_messages, asyncio.CancelledError())
         self._pending_messages.clear()
+
+    def _finish(
+        self, batch: list[_PendingMessage], result: BaseException | str | None = None
+    ) -> None:
+        """Acknowledge a batch once, at input acceptance or when the turn ends."""
+        for item in batch:
+            if item.done.is_set():
+                continue
+            key = item.message_id
+            if key is not None:
+                self._pending_by_id.pop(key, None)
+            if isinstance(result, BaseException):
+                item.error = result
+            elif result is not None:
+                item.receipt = {"outcome": "promptRequired", "reason": result}
+            else:
+                item.receipt = {"outcome": "injected"}
+                if key is not None:
+                    self._steering_receipts[key] = (item.text, item.receipt)
+            item.done.set()
 
     async def _resume_messages(self, message: str, message_id: str | None) -> dict:
         if self._closing:
@@ -459,100 +431,45 @@ class Interaction:
         pending = _PendingMessage(message, message_id)
         self._pending_messages.append(pending)
         if message_id is not None:
-            self._pending_by_id[message_id] = pending
+            self._pending_by_id[message_id] = (message, pending)
         if self._message_drain is None or self._message_drain.done():
             self._message_drain = asyncio.create_task(self._drain_messages())
-            self._message_drain.add_done_callback(
-                lambda done: None if done.cancelled() else done.exception()
-            )
+            self._message_drain.add_done_callback(_observe)
         try:
-            await pending.done.wait()
-            if pending.error is not None:
-                raise pending.error
-            assert pending.receipt is not None
-            return dict(pending.receipt)
+            return await pending.wait()
         finally:
             # Cancellation withdraws only input the worker has not drained.
-            if message_id is not None and any(
-                item is pending for item in self._pending_messages
-            ):
-                self._pending_by_id.pop(message_id, None)
-            self._pending_messages = [
-                item for item in self._pending_messages if item is not pending
-            ]
+            if pending in self._pending_messages:
+                self._pending_messages.remove(pending)
+                if message_id is not None:
+                    self._pending_by_id.pop(message_id, None)
 
     async def _drain_messages(self) -> None:
+        batch = []
         try:
             while self._pending_messages:
                 async with self._lock, self._gate or nullcontext():
                     batch, self._pending_messages = self._pending_messages, []
                     if not batch:
                         continue
-                    try:
-                        if self._closing or self._run.closed:
-                            raise RuntimeError("this interaction is closed")
-                        if self._over or not self._run.ok:
-                            receipt = {
-                                "outcome": "promptRequired",
-                                "reason": "interactionStopped",
-                            }
-                        elif (
-                            not self._started
-                            and self.trace.task.data.prompt is not None
-                        ):
-                            receipt = {
-                                "outcome": "promptRequired",
-                                "reason": "noRunningTurn",
-                            }
-                        else:
-
-                            def accepted(batch: list[_PendingMessage] = batch) -> None:
-                                for item in batch:
-                                    item.receipt = {"outcome": "injected"}
-                                    if item.message_id is not None:
-                                        self._steering_receipts[item.message_id] = (
-                                            item.text,
-                                            dict(item.receipt),
-                                        )
-                                        self._pending_by_id.pop(item.message_id, None)
-                                    item.done.set()
-
-                            segment = await self._turn(
-                                [UserMessage(content=item.text) for item in batch],
-                                on_input=accepted,
-                            )
-                            receipt = (
-                                {
-                                    "outcome": "promptRequired",
-                                    "reason": "interactionStopped",
-                                }
-                                if segment.terminated
-                                else {"outcome": "injected"}
-                            )
-                        for item in batch:
-                            if item.done.is_set():
-                                continue
-                            item.receipt = receipt
-                            if (
-                                receipt.get("outcome") == "injected"
-                                and item.message_id is not None
-                            ):
-                                self._steering_receipts[item.message_id] = (
-                                    item.text,
-                                    dict(receipt),
-                                )
-                    except BaseException as error:
-                        for item in batch:
-                            if not item.done.is_set():
-                                item.error = error
-                        raise
-                    finally:
-                        for item in batch:
-                            if item.message_id is not None:
-                                self._pending_by_id.pop(item.message_id, None)
-                            item.done.set()
+                    if self._closing or self._run.closed:
+                        raise RuntimeError("this interaction is closed")
+                    if self._over or not self._run.ok:
+                        self._finish(batch, "interactionStopped")
+                    elif not self._started and self.trace.task.data.prompt is not None:
+                        self._finish(batch, "noRunningTurn")
+                    else:
+                        segment = await self._turn(
+                            [UserMessage(content=item.text) for item in batch],
+                            on_input=partial(self._finish, batch),
+                        )
+                        self._finish(
+                            batch, "interactionStopped" if segment.terminated else None
+                        )
         except BaseException as error:
-            self._finish_pending(error)
+            self._finish(batch, error)
+            self._finish(self._pending_messages, error)
+            self._pending_messages.clear()
             raise
 
     async def turn(self, message: str | Messages | None = None) -> Segment:
@@ -588,9 +505,7 @@ class Interaction:
                 "a bare turn() before answering (or hand the interaction a task "
                 "with `prompt=None` to open the conversation yourself)"
             )
-        messages: Messages | None = (
-            _as_messages(message) if message is not None else None
-        )
+        messages = _as_messages(message) if message is not None else None
         self._started = True
         turns_before = self.trace.num_turns
         nodes_before = len(self.trace.nodes)
@@ -599,17 +514,12 @@ class Interaction:
             # The segment answered — even if a limit or @stop then ended the
             # exchange, that surfaces as the NEXT turn's terminated segment.
             segment_messages: Messages = []
-            saw_assistant = False
             for node in self.trace.nodes[nodes_before:]:
-                if node.sampled:
+                if node.sampled or (
+                    segment_messages and isinstance(node.message, ToolMessage)
+                ):
                     segment_messages.append(node.message)
-                    saw_assistant = True
-                elif saw_assistant and isinstance(node.message, ToolMessage):
-                    segment_messages.append(node.message)
-            return Segment(
-                messages=segment_messages,
-                root_reply=self.trace.root_reply,
-            )
+            return Segment(segment_messages, self.trace.root_reply)
         self._over = True
         return Segment(messages=[], terminated=True)
 
@@ -628,10 +538,9 @@ class Agent:
 
     Built from an `AgentConfig` alone; `interception=` injects a live resource to
     borrow — its owner keeps the lifecycle. The endpoint stays config: the interception
-    server owns the `Client`, so an agent holds no transport. The config's
-    `runtime` is a *policy*: each `run` provisions a fresh box from it, resolved
-    per task; `run(runtime=...)` places the run into an existing box instead
-    (borrowed boxes are never started or torn down by the run)."""
+    server owns the client. Each run starts a dedicated harness and provisions
+    a workspace using the task's runtime policy. Passing `runtime=...` borrows
+    only the workspace and leaves its lifecycle to the owner."""
 
     def __init__(
         self,
@@ -641,22 +550,22 @@ class Agent:
     ) -> None:
         from verifiers.v1.utils.loaders import harness_config_type, load_harness
 
-        if config.model is None:
+        model = config.model
+        if model is None:
             raise ValueError(
                 "AgentConfig.model is unset; an Agent needs a pinned model "
                 "(inside an env the run's own model fills it in)"
             )
         # Resolve the unpinned identity fields into the config: it is the agent's
         # full identity — what stamps onto every trace (`AgentInfo.config`).
-        if config.harness is None:
-            config = config.model_copy(
-                update={"harness": harness_config_type("bash")(id="bash")}
-            )
-        config = resolve_agent(config)
-        self.config = config
-        self.harness = load_harness(config.harness)
+        harness = config.harness
+        if harness is None:
+            harness = harness_config_type("bash")(id="bash")
+        self.config = config = resolve_agent(config, harness=harness)
+        assert config.sampling is not None
+        self.harness = load_harness(harness)
         self.ctx = ModelContext(
-            model=config.model,
+            model=model,
             client=config.client or EvalClientConfig(),
             sampling=config.sampling,
         )
@@ -711,28 +620,6 @@ class Agent:
         if server is not None:
             await server.__aexit__(*exc)
 
-    def _interception_for(
-        self, run_is_local: bool, task: Task, shared_tools: Mapping
-    ) -> Interception | None:
-        """Which interception this run rides: an injected one always (its owner
-        sized its reach); the owned server only when provably reachable from all
-        the run's consumers — when it tunnels, else for a local run with no tool
-        servers in play (such servers may sit in a remote runtime and must reach
-        `/state`). Otherwise `None`: a per-run server sized to the task."""
-        if self.interception is not None:
-            return self.interception
-        if self._server is None:
-            return None
-        if any(tool.state_secret for tool in shared_tools.values()):
-            # Shared state credentials are attached per run, after this owned
-            # server was created; let the rollout size a scoped server instead.
-            return None
-        if self._server.tunnel is not None or (
-            run_is_local and not shared_tools and not task.toolsets(task.config)
-        ):
-            return self._server
-        return None
-
     def _checkpointing(self) -> RolloutCheckpointConfig | None:
         """The checkpoint config when this harness on this runtime can take and restore
         checkpoints; otherwise None, with a warning once per harness and runtime."""
@@ -751,23 +638,6 @@ class Agent:
                 reason,
             )
         return None
-
-    def _check_resume_support(self) -> None:
-        # Multi-turn capability is derived: a harness needs transcript replay, a
-        # native resume implementation, or a rollout-scoped session implementation.
-        harness = self.harness
-        if (
-            type(harness).session is Harness.session
-            and type(harness).resume is Harness.resume
-            and not harness.SUPPORTS_RESUME
-        ):
-            raise ValueError(
-                f"Harness {harness.config.id!r} cannot host a user: resuming an "
-                "exchange takes transcript-backed resume (SUPPORTS_RESUME) for the "
-                "default relaunch-on-the-conversation, a native resume() override, "
-                "or a rollout-scoped session() override. Use a harness that has "
-                "one (e.g. bash or null)."
-            )
 
     async def run(
         self,
@@ -858,195 +728,142 @@ class Agent:
     ) -> Trace:
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
-        route = route or ModelRoute(self.ctx)
-        retry = self.config.retries
-        retry_state = RetryState(retry)
+        retry = RetryState(self.config.retries)
         checkpointing = self._checkpointing()
-        trace_id = uuid.uuid4().hex  # one id for the run across its attempts
+        if restore is not None and checkpointing is None:
+            logger.warning(
+                "Starting rollout %s over: this agent takes no checkpoints",
+                restore.get("id"),
+            )
+            if on_retry is not None:
+                on_retry(False)
+            restore = None
+        resume = open_restore(restore, task) if restore is not None else None
+        trace_id = resume[0].id if resume else uuid.uuid4().hex
+        first_attempt = resume[0].attempt if resume else 0
+        offered = resume[1].id if resume else None  # owner's checkpoint
+        if resume:
+            if resume[1].session and "retry_usage" in resume[1].session:
+                retry.restore(resume[1].session["retry_usage"])
+            if on_trace is not None:
+                on_trace(resume[0])
         history: list[Error] = []  # errors of the attempts started over from
-        trace: Trace | None = None
-        target: Checkpoint | None = None  # the checkpoint the next attempt restores
-        first_attempt = 0  # the attempts the trace made before this run
-        offered: str | None = None  # the checkpoint of the owner's saved trace
-        if restore is not None:
-            if checkpointing is None:
-                logger.warning(
-                    "Starting rollout %s over: this agent takes no checkpoints, so it "
-                    "cannot continue from its saved trace",
-                    restore.get("id"),
-                )
-                if on_retry is not None:
-                    on_retry(False)
-            else:
-                trace, target = open_restore(restore, task)
-                offered = target.id
-                trace_id = trace.id
-                first_attempt = trace.attempt
-                if target.session and "retry_usage" in target.session:
-                    retry_state.restore(target.session["retry_usage"])
-                if on_trace is not None:
-                    on_trace(trace)
         snapshots: dict[str, Snapshot] = {}  # every box snapshot any attempt took
         deleted: set[str] = set()
         failed_restores: set[str] = set()
         run: Rollout | None = None
-        # The `finally` also covers a cancellation between attempts, when no rollout is
-        # open to delete them on abort.
-        spent = retry_state.spent
-        budget = retry_state.max_retries - spent
+        spent = retry.spent
+        budget = retry.max_retries - spent
         # Built once: every attempt runs the same harness instance, so per-run harness
         # state (RLM's skill home) is the one a restored box holds.
-        params = self._rollout_params(task, runtime, dict(tools or {}), route)
+        params = self._rollout_params(task, runtime, tools, route, collect_artifacts)
+        params.update(
+            task=task,
+            on_trace=on_trace,
+            on_score=on_score,
+            trace_id=trace_id,
+            checkpoint=checkpointing,
+        )
         attempt = 0
         with scope(trace=short_id(trace_id), agent=self._log_name):
             try:
                 while True:
-                    restoring_from = (
-                        (trace, target)
-                        if trace is not None and target is not None
-                        else None
-                    )
                     # This attempt's own errors decide — a restored trace still carries
                     # the earlier attempts'.
-                    seen = (
-                        len(restoring_from[0].errors)
-                        if restoring_from is not None
-                        else 0
-                    )
-                    run = await self._run_once(
-                        task,
-                        params,
-                        on_trace,
-                        collect_artifacts,
-                        on_score,
-                        handle,
-                        trace_id=trace_id,
-                        attempt=first_attempt + attempt + 1,
-                        retry_usage=retry_state.snapshot(),
-                        earlier_errors=tuple(history),
-                        restore=restoring_from,
-                        checkpoint=checkpointing,
-                    )
+                    seen = len(resume[0].errors) if resume else 0
+                    number = first_attempt + attempt + 1
+                    current = Rollout(**params, attempt=number, restore=resume)
+                    current.trace._retry_usage = retry.snapshot()
+                    current.trace._earlier_errors = tuple(history)
+                    run = await self._run_once(current, handle)
                     trace = run.trace
                     snapshots.update((s.id, s) for s in run.rewound_snapshots)
                     # An owner's snapshots (`save_all`) are the owner's to delete.
-                    snapshots.update(
-                        (s.id, s)
-                        for c in trace.checkpoints
-                        if not c.pinned
-                        for s in c.snapshots.values()
-                    )
-                    for c in trace.checkpoints:
-                        if c.pinned:
-                            for s in c.snapshots.values():
-                                snapshots.pop(s.id, None)
+                    pinned = set()
+                    for point in trace.checkpoints:
+                        for snapshot in point.snapshots.values():
+                            if point.pinned:
+                                pinned.add(snapshot.id)
+                            else:
+                                snapshots[snapshot.id] = snapshot
+                    for snapshot_id in pinned:
+                        snapshots.pop(snapshot_id, None)
                     deleted.update(run.deleted_snapshots)
+                    if trace.ok:
+                        break
+                    errors = trace.errors[seen:]
+                    lost = False
                     # A run that continues its scoring makes no turns: only a box that
                     # never came back means its restore led nowhere.
-                    if target is not None and (
-                        any(error.stage == "setup" for error in trace.errors[seen:])
-                        or (
-                            not trace.ok
-                            and not run.resumes_scoring
+                    if resume is not None:
+                        target = resume[1].id
+                        stalled = (
+                            not run.resumes_scoring
                             and run.restored_turns is not None
                             and trace.num_turns <= run.restored_turns
                         )
-                    ):
-                        # The restore led nowhere: the box never ran from it, or the
-                        # attempt failed before its first new turn. The next retry
-                        # steps back to an older snapshot, or starts over.
-                        failed_restores.add(target.id)
-                    if trace.ok:
-                        break
-                    if (
-                        target is not None
-                        and target.id == offered
-                        and target.id in failed_restores
-                    ):
-                        if runtime is not None:
-                            # A borrowed box holds what the lost attempt did: a run
-                            # that starts over there would build on it. The owner
-                            # starts over instead (`on_lost`).
-                            logger.warning(
-                                "Not starting rollout over on a borrowed box: saved "
-                                "trace %s led nowhere",
-                                target.id,
-                            )
-                            if on_lost is not None:
-                                on_lost()
-                            break
-                        # The owner's saved trace is an offer, not an attempt of
-                        # this run: without it the rollout would have started over,
-                        # so it does that now and keeps its retries.
-                        logger.warning(
-                            "Starting rollout over: saved trace %s led nowhere - %s",
-                            target.id,
-                            clip(trace.errors[-1].message) if trace.errors else "",
-                        )
-                        history.extend(trace.errors)
-                        target = None
-                        attempt += 1
-                        budget += 1
-                        if on_retry is not None:
-                            on_retry(False)
-                        continue
-                    if attempt >= budget:
+                        if stalled or any(e.stage == "setup" for e in errors):
+                            failed_restores.add(target)
+                            lost = target == offered
+                    if not lost and attempt >= budget:
                         break
                     if runtime is not None:
+                        # Only the owner can start over with an untouched borrowed box.
                         logger.warning(
                             "Not retrying rollout on a borrowed box - its state is no "
                             "longer the task's start state"
                         )
+                        if lost and on_lost is not None:
+                            on_lost()
                         break
-                    cause = retry_state.next_error(trace.errors[seen:])
-                    if cause is None:
-                        break
-                    target = next(
-                        (
-                            c
-                            for c in reversed(trace.checkpoints)
-                            if c.time.end
-                            and not c.deleted
-                            # An owner's snapshot is the owner's to delete at any
-                            # time, except the one it offered this run.
-                            and (not c.pinned or c.id == offered)
-                            and c.id not in failed_restores
-                        ),
-                        None,
-                    )
-                    if target is None:
+                    resume = None
+                    cause = None
+                    if lost:
+                        # A lost offer starts over immediately, without spending a retry.
+                        logger.warning(
+                            "Starting rollout over: saved trace %s led nowhere - %s",
+                            offered,
+                            clip(trace.errors[-1].message) if trace.errors else "",
+                        )
+                        budget += 1
+                    else:
+                        cause = retry.next_error(errors)
+                        if cause is None:
+                            break
+                        for point in reversed(trace.checkpoints):
+                            if point.pinned and point.id != offered:
+                                continue  # the owner can delete it at any time
+                            if (
+                                point.time.end
+                                and not point.deleted
+                                and point.id not in failed_restores
+                            ):
+                                resume = trace, point
+                                break
+                    if resume is None:
                         history.extend(trace.errors)
                     if on_retry is not None:
-                        on_retry(target is not None and target.id == offered)
-                    delay = backoff(spent + attempt)
-                    logger.warning(
-                        "Retrying rollout in %s (attempt %d/%d) from %s - %s: %s",
-                        format_time(delay),
-                        attempt + 2,
-                        budget + 1,
-                        f"checkpoint {target.id}"
-                        if target is not None
-                        else "the start",
-                        cause.type,
-                        clip(cause.message),
-                    )
-                    await asyncio.sleep(delay)
+                        on_retry(resume is not None and resume[1].id == offered)
+                    if cause is not None:
+                        delay = backoff(spent + attempt)
+                        logger.warning(
+                            "Retrying rollout in %s (attempt %d/%d) from %s - %s: %s",
+                            format_time(delay),
+                            attempt + 2,
+                            budget + 1,
+                            f"checkpoint {resume[1].id}" if resume else "the start",
+                            cause.type,
+                            clip(cause.message),
+                        )
+                        await asyncio.sleep(delay)
                     attempt += 1
             finally:
-                # The run is final (or cancelled): delete every snapshot left. Every box
-                # is gone by now, so the platform refuses none of them.
-                drop = [
-                    snapshot
-                    for snapshot_id, snapshot in sorted(snapshots.items())
-                    if snapshot_id not in deleted
-                ]
+                # Also covers cancellation between attempts, with no open run to abort.
+                drop = [snapshots[k] for k in sorted(snapshots.keys() - deleted)]
                 if drop and run is not None and run.runtime is not None:
                     try:
-                        run.record_deleted(
-                            await run_shielded(
-                                run.runtime.backend.discard_snapshots(drop)
-                            )
-                        )
+                        discard = run.runtime.backend.discard_snapshots(drop)
+                        run.record_deleted(await run_shielded(discard))
                     except Exception as e:
                         logger.warning(
                             "Failed to discard snapshots - %s: %s",
@@ -1054,7 +871,6 @@ class Agent:
                             e,
                             exc_info=logger.isEnabledFor(logging.DEBUG),
                         )
-        assert trace is not None and run is not None
         for node in trace.nodes:
             node.renderer_token_ids = None
         if history:
@@ -1064,74 +880,29 @@ class Agent:
             trace._earlier_errors = ()
         return trace
 
-    async def _run_once(
-        self,
-        task: Task,
-        params: dict[str, Any],
-        on_trace: Callable[[Trace], None] | None,
-        collect_artifacts: bool,
-        on_score: Callable[[Trace, Runtime], Awaitable[None]] | None,
-        handle: AgentRun | None,
-        *,
-        trace_id: str,
-        attempt: int,
-        retry_usage: dict[str, int],
-        earlier_errors: tuple[Error, ...],
-        restore: tuple[Trace, Checkpoint] | None = None,
-        checkpoint: RolloutCheckpointConfig | None = None,
-    ) -> Rollout:
-        if collect_artifacts:
-            _check_artifact_runtime(params["runtime_config"])
-        run = Rollout(
-            task=task,
-            on_trace=on_trace,
-            collect_artifacts=collect_artifacts,
-            on_score=on_score,
-            trace_id=trace_id,
-            restore=restore,
-            checkpoint=checkpoint,
-            attempt=attempt,
-            **params,
-        )
-        run.trace._retry_usage = retry_usage
-        run.trace._earlier_errors = earlier_errors
+    async def _run_once(self, run: Rollout, handle: AgentRun | None) -> Rollout:
         try:
             # A run that continues its scoring goes straight to it.
             if await run.open() and not run.resumes_scoring:
                 if handle is not None:
                     handle._active = run
                 try:
-                    continuable = (
-                        await run.restore() if restore is not None else await run.step()
-                    )
-                    while continuable and run.runtime is not None:
-                        loop = asyncio.get_running_loop()
+                    loop = asyncio.get_running_loop()
+                    messages = None
+                    while await run.step(messages) and run.runtime is not None:
                         budget = run._agent_time_remaining
                         started = loop.time()
-                        deadline = asyncio.timeout(
-                            max(0.0, budget) if budget is not None else None
-                        )
                         try:
                             async with (
-                                deadline,
+                                asyncio.timeout(budget),
                                 boundary(TaskError, "task nudge"),
                             ):
-                                nudge = await invoke(
-                                    task.nudge,
-                                    {
-                                        "trace": run.trace,
-                                        "runtime": run.runtime,
-                                        "deployment": run.deployment,
-                                    },
-                                )
-                                messages = (
-                                    _as_messages(nudge) if nudge is not None else None
-                                )
-                        except TimeoutError as exc:
-                            if deadline.expired():
-                                run.timeout("agent")
-                            else:
-                                run.fail(exc, stage="agent")
+                                nudge = await task_hook(run, run.task.nudge)
+                                if nudge is None:
+                                    break
+                                messages = _as_messages(nudge)
+                        except TimeoutError:  # the boundary wraps hook I/O timeouts
+                            run.timeout("agent")
                             break
                         except RolloutError as exc:
                             run.fail(exc, stage="agent")
@@ -1141,9 +912,6 @@ class Agent:
                             run._agent_time_spent += elapsed
                             if budget is not None:
                                 run._agent_time_remaining = max(0.0, budget - elapsed)
-                        if messages is None:
-                            break
-                        continuable = await run.step(messages)
                 finally:
                     if handle is not None:
                         handle._active = None
@@ -1195,19 +963,20 @@ class Agent:
         apply here. `route` is where its model turns go, as for `run()`."""
         if self._closed:
             raise RuntimeError("Agent is closed; create a new agent")
-        self._check_resume_support()
+        if not self.harness.supports_interaction():
+            raise ValueError(
+                f"Harness {self.harness.config.id!r} cannot host a user. Set "
+                "SUPPORTS_RESUME to replay the conversation or implement resume() or session()."
+            )
         trace_id = uuid.uuid4().hex
         with scope(trace=short_id(trace_id), agent=self._log_name):
             params = self._rollout_params(
-                task, runtime, dict(tools or {}), route or ModelRoute(self.ctx)
+                task, runtime, tools, route, collect_artifacts
             )
-            if collect_artifacts:
-                _check_artifact_runtime(params["runtime_config"])
             run = Rollout(
                 task=task,
                 has_user=True,
                 on_trace=on_trace,
-                collect_artifacts=collect_artifacts,
                 trace_id=trace_id,
                 **params,
             )
@@ -1234,43 +1003,48 @@ class Agent:
         self,
         task: Task,
         runtime: Runtime | None,
-        shared_tools: dict,
-        route: ModelRoute,
+        shared_tools: Mapping[str, SharedToolServer] | None,
+        route: ModelRoute | None,
+        collect_artifacts: bool = False,
     ) -> dict:
         """Resolve one run's runtime config, pairing checks, timeouts,
         interception — shared by `run` and `interaction`."""
+        shared_tools = dict(shared_tools or {})
         harness = self.harness
         skills = [*task.data.skills, *harness.config.skills]
-        if skills:
-            # Skill installations can hold run-specific state, such as RLM's package environment.
-            harness = type(harness)(
-                harness.config.model_copy(update={"skills": skills})
-            )
         if runtime is not None:
             _check_borrowed_placement(task, runtime, self.runtime_config)
             runtime_config = runtime.config
-            run_is_local = runtime.is_local
         else:
             runtime_config = resolve_runtime_config(
                 self.runtime_config, task, self._warned_resources
             )
-            run_is_local = runtime_is_local(runtime_config)
+        # Skill installations and split execution workers hold run-specific state,
+        # such as RLM's package environment or Codex's executor cwd.
+        harness = type(harness)(harness.config.model_copy(update={"skills": skills}))
+        # Build task tools at setup unless we must reject an unsupported pairing here.
+        tools = () if harness.SUPPORTS_MCP else task.toolsets(task.config)
         validate_pairing(
-            harness,
-            type(task),
-            runtime_config,
-            tools=[*task.toolsets(task.config), *shared_tools.values()],
+            harness, type(task), runtime_config, tools=shared_tools or tools
         )
-        timeouts = resolve_rollout_timeouts(self.timeout, task)
+        if collect_artifacts:
+            _check_artifact_runtime(runtime_config)
+        # A standalone agent's server predates any shared state credentials.
+        interception = self.interception
+        if interception is None and not any(
+            t.state_secret for t in shared_tools.values()
+        ):
+            interception = self._server
         return {
             "agent_config": self.config,
             "harness": harness,
-            "route": route,
+            "route": route or ModelRoute(self.ctx),
+            "collect_artifacts": collect_artifacts,
             "runtime_config": runtime_config,
-            "timeouts": timeouts,
+            "timeouts": resolve_rollout_timeouts(self.timeout, task),
             "limits": self.limits,
             "shared_tools": shared_tools,
-            "interception": self._interception_for(run_is_local, task, shared_tools),
+            "interception": interception,
             "runtime": runtime,
         }
 
@@ -1283,7 +1057,7 @@ class Agent:
             if task is not None
             else self.runtime_config
         )
-        async with provision_backend(config) as backend:
+        async with provision_backend(config, workspace=True) as backend:
             # Keep sandbox startup task-neutral: this box may later host another task.
             backend.env = dict(task.runtime_env()) if task is not None else {}
             yield backend.bind()
@@ -1331,12 +1105,14 @@ class _EpisodeAgent(Agent):
         return self._shared_tools if isinstance(task, self._task_cls) else {}
 
     def _watch(
-        self, on_trace: Callable[[Trace], None] | None
+        self, on_trace: Callable[[Trace], None] | None, key: CallKey | None = None
     ) -> Callable[[Trace], None]:
         last: Trace | None = None
 
         def watch(trace: Trace) -> None:
             nonlocal last
+            if key is not None and self._calls is not None:
+                self._calls.minted(key, trace)
             trace.agent.name = self._name
             trace.agent.trainable = self.trainable
             # A per-agent retry replaces the trace under the same id: the abandoned
@@ -1390,8 +1166,7 @@ class _EpisodeAgent(Agent):
                     parent_runs.extend(runs)
 
         if self._calls is not None and key is not None:
-            calls = self._calls
-            score.retry_saved = lambda: calls.retry_nested(key, from_saved=True)
+            score.retry_saved = partial(self._calls.retry_nested, key, from_saved=True)
         return score
 
     async def _run(
@@ -1409,8 +1184,11 @@ class _EpisodeAgent(Agent):
     ) -> Trace:
         # Keyed before the first await: calls started together keep their order.
         # A trace the caller hands over is continued as given, not replayed.
-        key, saved = (
-            self._calls.start(
+        calls = self._calls
+        key = saved = None
+        on_retry = on_lost = None
+        if calls is not None:
+            key, saved = calls.start(
                 self._name,
                 task,
                 _scoring_call.get(),
@@ -1418,13 +1196,12 @@ class _EpisodeAgent(Agent):
                 replay=restore is None,
                 scoring=self.config.scoring,
             )
-            if self._calls is not None
-            else (None, None)
-        )
-        watch = self._watch(on_trace)
+            # Its nested calls continue with its saved snapshot or start over with it.
+            on_retry = partial(calls.retry_nested, key)
+            on_lost = partial(calls.lost, key)
         if saved is not None and saved["state"] == "finished":
-            assert self._calls is not None and key is not None
-            trace, nested = self._calls.replay(key, saved, task)
+            assert calls is not None and key is not None
+            trace, nested = calls.replay(key, saved, task)
             # The calls its scoring made join the episode before it, as they did.
             for child in nested:
                 # A scoring that runs this call rolls its calls back if it fails.
@@ -1433,15 +1210,9 @@ class _EpisodeAgent(Agent):
                 self._completed.append(child)
                 if self._on_trace is not None:
                     self._on_trace(child)
-            watch(trace)
+            self._watch(on_trace)(trace)
             self._completed.append(trace)
             return trace
-
-        def record(trace: Trace) -> None:
-            if key is not None:
-                assert self._calls is not None
-                self._calls.minted(key, trace)
-            watch(trace)
 
         async with self._gate or nullcontext():
             trace = await super()._run(
@@ -1449,27 +1220,16 @@ class _EpisodeAgent(Agent):
                 task,
                 runtime=runtime,
                 tools=tools if tools is not None else self._shared_for(task),
-                on_trace=record,
+                on_trace=self._watch(on_trace, key),
                 collect_artifacts=collect_artifacts,
                 on_score=self._scoring_callback(on_score, key),
                 route=route,
                 restore=saved["trace"] if saved is not None else restore,
-                # The calls of its scoring continue with its saved snapshot, or
-                # run fresh when it starts over.
-                on_retry=(
-                    (lambda from_saved: self._calls.retry_nested(key, from_saved))
-                    if self._calls is not None and key is not None
-                    else None
-                ),
-                on_lost=(
-                    (lambda: self._calls.lost(key))
-                    if self._calls is not None and key is not None
-                    else None
-                ),
+                on_retry=on_retry,
+                on_lost=on_lost,
             )
-        if key is not None:
-            assert self._calls is not None
-            self._calls.finished(key, trace)
+        if calls is not None and key is not None:
+            calls.finished(key, trace)
         self._completed.append(trace)
         return trace
 
@@ -1491,13 +1251,11 @@ class _EpisodeAgent(Agent):
         its caller, so peer interactions still interleave where an episode plays one
         agent at a time."""
         trace: Trace | None = None
-        key = (
-            self._calls.start(self._name, task, _scoring_call.get(), interaction=True)[
-                0
-            ]
-            if self._calls is not None
-            else None
-        )
+        key = None
+        if self._calls is not None:
+            key, _ = self._calls.start(
+                self._name, task, _scoring_call.get(), interaction=True
+            )
 
         def remember(current: Trace) -> None:
             nonlocal trace

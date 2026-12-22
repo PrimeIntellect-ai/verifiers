@@ -1,14 +1,16 @@
 # Runtimes
 
-A `Runtime` provides command and file access inside a sandbox with immutable user, `HOME`, and environment bindings. Task and harness hooks receive it as `runtime: vf.Runtime`, while configuration fields such as `agent.runtime` (and `--env.agent.runtime.type`, which defaults to `prime`) describe the runtime policy used to provision the sandbox. Because Python task hooks like `setup`, `finalize`, and `@vf.reward` always execute in the evaluator process, use their `runtime` parameter whenever you want to read files or run commands inside the sandbox; calling `Path(...).read_text()` directly reads from the evaluator host instead.
+By default, Prime runs the harness and task workspace in separate VMs on a private LAN. Harnesses with file tools use FUSE to mount the workspace's working directory at the same path. Docker runs the pair locally and shares that directory through a named volume.
+
+Task hooks receive the workspace as `runtime: vf.Runtime`, with fixed user, `HOME` and environment bindings. They run in the evaluator, so use `runtime` to access sandbox files and commands. A direct `Path(...).read_text()` reads from the evaluator host. Harnesses receive both runtimes through [`ExecutionEnv`](harnesses.md). Set `agent.runtime` or `--env.agent.runtime.type` to choose the provider.
 
 ## Capabilities
 
 Every runtime runs commands, reads and writes files, and starts background services. The runtimes differ in where they run and which features they support:
 
-- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for fast local debugging with lightweight harnesses such as `bash` or `null`.
-- **`docker`** runs each rollout in a local container. Use it for local testing of tasks that need an image or a container-only harness. CPU, memory, and GPU limits depend on the host; GPU pass-through requires the NVIDIA Container Toolkit.
-- **`prime`** runs each rollout in a remote Prime sandbox, built for high-concurrency evaluation and RL training. It uses your Prime Intellect credentials, and it is the only runtime that enforces hard `disk` limits.
+- **`prime`** runs the harness and workspace in separate Prime VMs. It uses your Prime Intellect credentials, supports high-concurrency evaluation and training, and enforces hard `disk` limits.
+- **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
+- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
 - **`custom`** loads a runtime from your own package. See [runtime plugins](#runtime-plugins).
 
 Each runtime declares its features through its backend's class attributes, and network policy support through its config. Before it provisions anything, the framework refuses a run that needs a feature the runtime does not declare. The error names the runtime and the missing feature.
@@ -50,7 +52,7 @@ The default hexadecimal run IDs keep their existing buckets. For custom run IDs 
 
 ## Execution users
 
-On `docker` and `prime`, you can set `TaskData.agent_user` to run the agent under an existing non-root user account in the container image (with a writable home directory). Task `setup` still runs as the container's default user, after which harness setup, the agent process itself, and Harbor MCP adapters execute as `agent_user`. Once the agent finishes, `finalize`, scoring, and artifact collection switch back to the default user.
+On `docker` and `prime`, you can set `TaskData.agent_user` to run the agent's tools under an existing non-root user account in the container image (with a writable home directory). Task `setup` runs as the container's default user, tools execute as `agent_user` in the workspace while the harness runs in its own sandbox, and `finalize`, scoring, and artifact collection switch back to the default user.
 
 Calling `runtime.with_user(...)` or `runtime.with_env(...)` returns an independent view over the same underlying resource without mutating existing views. Under the hood, a `RuntimeBackend` (such as `DockerBackend` or `PrimeBackend`) owns the provider lifecycle, including container startup, network policy, and teardown; `backend.bind()` creates a `Runtime` view without provisioning a new resource, and `runtime.backend` exposes the backend when explicit infrastructure operations are needed. `Agent.provision()` lends a runtime whose cleanup remains owned by the caller's context.
 
@@ -192,7 +194,19 @@ expect `sh` and Python 3 in the runtime's default image.
 
 A `Deployment` coordinates all execution resources for a single rollout attempt: provisioning, placement, connectivity, and cleanup of the harness environment, the task workspace, supporting sidecar services, and fresh verification targets.
 
-The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live; setting `agent.deployment.mode = "colocated"` places the harness inside that same workspace. Toolsets run in their own runtimes or named task services.
+The **workspace** (`deployment.workspace`) is the `Runtime` where task commands run and task files live. Toolsets run in their own runtimes or named task services.
+
+Prime is the default provider. Docker is available by setting `type = "docker"` under `[env.agent.runtime]`. Both providers run each agent in a dedicated harness sandbox configured with 1 vCPU, 4 GB of memory, and 4 GB of disk. Docker treats the disk size as advisory. The harness owns the model loop and interception credentials. Task setup, shell commands, artifacts, and scoring use the workspace. Traces record both `agent.runtime` and `agent.harness_runtime`.
+
+Select the provider and workspace resources under `env.agent.runtime`. Remove `env.agent.deployment.mode` and any `[env.agent.deployment.harness]` overrides from older configs. Only `trust_compose` remains under `env.agent.deployment`. The harness picks its own image from `prime/primeintellect/verifiers-harness-<target>:<tag>` on Prime or `ghcr.io/primeintellect-ai/verifiers-harness-<target>:<tag>` on Docker. Bash, Browser Use, and Null share the `-base:v1` image. A CLI version override selects the corresponding image tag. Build or publish that tag before using an override. Full Git revisions use the first 24 characters.
+
+Managed workspaces enforce task network rules and exclude framework control endpoints. A trusted local Docker Compose project owns its service networks and requires unrestricted workspace egress. When lending a workspace to `agent.run(task, runtime=...)`, the caller controls its lifetime. Use `agent.provision()` or `verifiers.v1.runtimes.provision_runtime()` for a Docker workspace that can enforce the policy at rollout start.
+
+Harnesses with native file tools, including the default Bash editor, mount the workspace working directory. Prime uses FUSE over the local LAN. Docker shares a volume at the workspace’s resolved working directory, seeded from the task image. Choose a directory other than `/` with no other mounts at, above, or below it. For example, a shared volume at `/app/src` would hide files from a bind mount at `/app`, and the harness would miss a nested mount at `/app/src/data`.
+
+Docker harness images default to UID 10001. When a harness shares a volume, Docker runs the harness under the workspace agent's UID and GID so both sides have the same file permissions. This includes UID 0 for a root workspace. Set `TaskData.agent_user` to a non-root account with access to the task files to keep both sides non-root.
+
+For third-party native file tools on Docker, set `trust_workspace_files = true` under `[env.agent.runtime]` only when you trust the task and all processes writing to the volume. Bash works with the default settings. Shell and worker commands run in the workspace. On Prime, owned pairs and any service or tool VMs join one private LAN. See [split harness execution](harnesses.md#split-execution).
 
 On Prime, return a `ServicesSpec` from `deployment_spec()` to provision one native VM per named service beside the task's `main` workspace. Each service has its own image, resources, filesystem, and egress policy. The VMs join a private LAN for the rollout; by default every target can reach every other through the names in `deployment.hosts`. Pass `networks` (mapping network names to lists of member targets in `{"main", *services}`) to partition the LAN before boot so only targets sharing a network can reach each other, and `internal` (a collection of service names) to keep backend services completely offline from startup through execution, with neither setup internet nor framework egress routes. Services bind to `0.0.0.0`, since each VM has its own loopback interface. No Docker daemon runs inside these VMs.
 
@@ -258,7 +272,9 @@ The Prime subset requires a workspace named `main` and project-scoped networks, 
 
 Task and runtime disk settings apply only to `main`. Set a service's `storage_opt: {size: "20G"}` to request its own VM disk size; other storage driver options are rejected. Sizes use Docker's binary units (`G`, `GB`, and `GiB` all mean 1024³ bytes); a number without a suffix is bytes. A non-default disk setting on `main` takes precedence over its Compose size. Sidecars otherwise use the 5 GB default, and Compose sizes never reduce that default. Every disk is also large enough for its image plus room to write. These are total disk sizes per VM, not a shared allocation or extra writable space.
 
-A tool server can also run on a Prime VM of its own, under an egress policy of its own: set its `ToolsetConfig.runtime` to a Prime runtime, such as `vf.PrimeConfig(image="example/tools:1", allow=["*"])` for a server that calls public APIs beside an offline workspace, or `allow=[]` for one that runs agent-submitted code with no egress at all. Beside an owned Prime workspace (including tasks with `ServicesSpec` or native Compose), the server's VM boots with the workspace and joins it over a LAN network of the rollout's own, on which the workspace's VM may open connections to the server while the server cannot open connections to the workspace or other services; the harness reaches the server at its VM's LAN name (`<sandbox-id>.sandbox.internal`), and `deployment.target(name)` gives task hooks the server's VM. The VM's policy applies when the workspace's does, after setup. Shared Prime tool servers run on an eval-wide private LAN that Prime workspaces join; Prime tool servers are not exposed on public URLs.
+Set `ToolsetConfig.runtime` to a `PrimeConfig` for a separate tool VM beside an owned Prime workspace. Both the harness and workspace can connect to it by its LAN name (`<sandbox-id>.sandbox.internal`). The tool VM cannot initiate connections back to them. Use `deployment.target(name)` in task hooks. The VM's own egress policy applies after setup, so a tool can call an external API while the workspace stays offline.
+
+A shared Prime tool VM serves the evaluation on a separate private LAN. Only harness VMs join as consumers. Shared VMs cannot enforce per-rollout egress rules. Prime tool servers have no public URL.
 
 Multi-VM Prime deployments (`ServicesSpec`, native Compose, and independent tool VMs, alone or combined) use Prime gang scheduling when all VMs fit on a single node (2 to 12 VMs, up to 48 CPU cores, 48 GB memory, 1000 GB disk, and 8 GPUs total, with at most one GPU type among GPU-bearing VMs, matching region, and no checkpoint restores). Co-locating the rollout's VMs on one node keeps LAN and localhost-forward traffic local instead of crossing nodes or regions; deployments outside those limits fall back to provisioning each VM individually.
 
@@ -295,6 +311,6 @@ vf.TaskData(
 )
 ```
 
-Unset, isolated scoring runs under `TaskData.network` and shared scoring keeps the agent phase's network. Shared scoring can't restrict a runtime that started without a policy; use isolated scoring for that. A hook that needs a different policy at another point can call `runtime.set_network(policy)`, which enforces the policy as given on the whole runtime.
+With `ScoringConfig.network` unset, isolated scoring uses `TaskData.network` and shared scoring keeps the agent phase's network. If the workspace now restricts egress, shared scoring adds the managed judge endpoint to that policy even if the workspace started open. To apply a restricted policy with a managed judge when the workspace started open and remains open, use isolated scoring. A hook can call `runtime.set_network(policy)` to change the policy for the whole runtime.
 
 These egress rules govern processes inside the sandbox, not Python hooks running on the evaluator or tools running in separate containers. For provider-hosted server tools that execute outside the sandbox, verifiers forwards supported domain restrictions to web search tools and disables any provider tools it cannot constrain (see [Harbor network policies](harbor.md#network-policies)). By default, restricted runs also append a short notice to the agent's system prompt (or first user message when the harness cannot append a system prompt) explaining the network policy; pass `--no-env.agent.network-notice` if a benchmark requires the unmodified prompt verbatim.

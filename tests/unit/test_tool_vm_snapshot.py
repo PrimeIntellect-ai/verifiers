@@ -221,13 +221,16 @@ async def test_a_cancelled_network_snapshot_still_resumes_and_keeps_its_parts(
     assert {s.id for s in box.stray_snapshots} == {"s-a", "s-b"}
 
 
-def make_rollout(box, vms: dict) -> Rollout:
-    run = Rollout.__new__(Rollout)
-    run.runtime = SimpleNamespace(backend=box)  # type: ignore[assignment]
-    run.deployment = SimpleNamespace(  # type: ignore[assignment]
-        tool_vms=dict.fromkeys(vms), target_backends=vms
-    )
-    return run
+def make_deployment(box, vms: dict):
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    deployment = Deployment.__new__(Deployment)
+    deployment.execution_backend = box
+    deployment.harness_backend = "s-harness"
+    deployment.borrowed_runtime = None
+    deployment.tool_vms = dict.fromkeys(vms)
+    deployment.target_backends = vms
+    return deployment
 
 
 async def test_a_rollout_snapshot_names_each_part_by_role():
@@ -238,9 +241,11 @@ async def test_a_rollout_snapshot_names_each_part_by_role():
             return snapshots
 
     named: list = []
-    snapshots = await make_rollout(Box(), {"t": "s-tool"})._snapshot(named.append)
+    deployment = make_deployment(Box(), {"t": "s-tool"})
+    snapshots = await deployment.snapshot(named.append)
     assert snapshots == {
         "workspace": Snapshot(id="s-box"),
+        "harness": Snapshot(id="s-harness"),
         "tool:t": Snapshot(id="s-tool"),
     }
     assert named == [snapshots]
@@ -251,12 +256,18 @@ def test_a_checkpoint_from_before_snapshots_loads_as_the_box_alone():
     assert checkpoint.snapshots == {"workspace": Snapshot(id="s-box")}
     assert (
         checkpoint.workspace == Snapshot(id="s-box")
+        and checkpoint.harness is None
         and checkpoint.tool_snapshots() == {}
     )
     split = Checkpoint(
         id="s-box",
-        snapshots={"workspace": Snapshot(id="s-box"), "tool:t": Snapshot(id="s-tool")},
+        snapshots={
+            "workspace": Snapshot(id="s-box"),
+            "harness": Snapshot(id="s-harness"),
+            "tool:t": Snapshot(id="s-tool"),
+        },
     )
+    assert split.harness == Snapshot(id="s-harness")
     assert split.tool_snapshots() == {"t": Snapshot(id="s-tool")}
     assert Checkpoint.model_validate(split.model_dump()) == split
 
@@ -271,23 +282,3 @@ def test_a_checkpoint_missing_any_snapshot_restores_no_more():
     run.deleted_snapshots = set()
     run.record_deleted(["s-box"])
     assert checkpoint.deleted and checkpoint.session is None
-
-
-async def test_a_relay_release_is_retried(monkeypatch):
-    from verifiers.v1.interception import relay as relay_module
-
-    attempts: list[int] = []
-
-    class Runtime:
-        async def run(self, argv, env):
-            attempts.append(1)
-            failed = len(attempts) < 3
-            return SimpleNamespace(exit_code=int(failed), stderr="busy", stdout="")
-
-    async def sleep(seconds):
-        return None
-
-    monkeypatch.setattr(relay_module.asyncio, "sleep", sleep)
-    relay = relay_module.Relay(Runtime(), "t", running={"dir": "/r", "url": ""})
-    await relay.release()
-    assert len(attempts) == 3

@@ -1,26 +1,15 @@
-# /// script
-# requires-python = ">=3.10,<3.15"
-# dependencies = ["agent-client-protocol==1.1.0", "httpx"]
-# ///
 """Run harness segments through an ACP agent."""
 
 import asyncio
 import json
 import os
-import signal
 import sys
 import traceback
 from contextlib import AsyncExitStack, suppress
-from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
-import httpx
-from acp import (
-    PROTOCOL_VERSION,
-    Client,
-    RequestError,
-    spawn_agent_process,
-)
+from acp import PROTOCOL_VERSION, Client, RequestError, spawn_agent_process
 from acp.schema import (
     AgentMessageChunk,
     AllowedOutcome,
@@ -34,95 +23,65 @@ from acp.schema import (
     SystemPrompt,
     TextContentBlock,
 )
+from aiohttp import web
 
-MAX_PACKET_BYTES = 128 * 1024 * 1024
-
-
-@dataclass(frozen=True)
-class ACPTurn:
-    reply: str
-    stop_reason: str | None
-    response_metadata: dict[str, Any]
-    update_metadata: list[dict[str, Any]]
-
-
-class ToolGate:
-    """The rollout's `/tool` gate, asked before every tool call the agent wants to run."""
-
-    def __init__(self, url: str, secret: str) -> None:
-        self.url = url
-        self.client = httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {secret}"},
-            timeout=httpx.Timeout(120, connect=5),
-        )
-
-    async def decision(
-        self, tool_call_id: str, arguments: Any, name: str | None = None
-    ) -> str:
-        try:
-            # pi-acp wraps extension confirmations in a separate UI permission call.
-            if (
-                tool_call_id.startswith("pi-ui-")
-                and isinstance(arguments, dict)
-                and arguments.get("method") == "confirm"
-            ):
-                tool_call_id, arguments = (
-                    arguments["title"],
-                    json.loads(arguments["message"]),
-                )
-            payload: dict[str, Any] = {
-                "tool_call_id": tool_call_id,
-                "arguments": arguments,
-            }
-            if name is not None:
-                payload["name"] = name
-            response = await self.client.post(self.url, json=payload)
-            response.raise_for_status()
-            return response.json()["action"]
-        except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
-            print(f"tool gate denied {tool_call_id}: {error}", file=sys.stderr)
-            return "deny"
+from verifiers.v1.acp.protocol import ACPTurn
+from verifiers.v1.runtimes.oom import (
+    DAEMON_OOM_SCORE_ADJ,
+    cgroup_oom_killed,
+    confined_agent_command,
+    read_cgroup_oom_kills,
+    set_oom_score_adj,
+    setup_agent_cgroup,
+)
+from verifiers.v1.runtimes.session_client import SessionClient
 
 
-class VerifiersACPClient(Client):
+class ACPSession(Client):
+    """One ACP process and client, with per-prompt output and a shared tool gate."""
+
     def __init__(self) -> None:
-        self.gate: ToolGate | None = None
+        self.stack = AsyncExitStack()
+        self.connection: Any = None
+        self.session_id: str | None = None
+        self.supports_steering = self.supports_close = self.supports_images = False
+        self.gate: SessionClient | None = None
         self.prompt_task: asyncio.Task | None = None
-        self.visible_reply = ""
         self.message_id: str | None = None
-        self.stop_reason: str | None = None
-        self.response_metadata: dict[str, Any] = {}
-        self.update_metadata: list[dict[str, Any]] = []
-
-    def reset(self) -> None:
-        self.visible_reply = ""
-        self.message_id = None
-        self.stop_reason = None
-        self.response_metadata = {}
-        self.update_metadata = []
-
-    def turn_result(self) -> ACPTurn:
-        return ACPTurn(
-            reply=self.visible_reply,
-            stop_reason=self.stop_reason,
-            response_metadata=self.response_metadata,
-            update_metadata=self.update_metadata,
-        )
+        self.tool_inputs: dict[tuple[str, str], Any] = {}
+        self.turn = ACPTurn(reply="")
+        self._oom_kills_before: int | None = None
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        metadata = dict(kwargs)
         if isinstance(field_meta := getattr(update, "field_meta", None), dict):
-            metadata.update(field_meta)
-        if metadata:
-            self.update_metadata.append(metadata)
+            kwargs.update(field_meta)
+        if kwargs:
+            self.turn.update_metadata.append(kwargs)
+        content = getattr(update, "content", None)
         if isinstance(update, AgentMessageChunk) and isinstance(
-            update.content, TextContentBlock
+            content, TextContentBlock
         ):
             message_id = getattr(update, "message_id", None)
             if message_id is not None and message_id != self.message_id:
-                self.visible_reply = ""
+                self.turn.reply = ""
                 self.message_id = message_id
-            self.visible_reply += update.content.text
+            self.turn.reply += content.text
+
+        call_id = getattr(update, "tool_call_id", None)
+        if call_id is None:
+            return
+        key = session_id, call_id
+        if (raw := getattr(update, "raw_input", None)) is not None:
+            self.tool_inputs[key] = raw
+        elif getattr(update, "status", None) in ("pending", "in_progress"):
+            # Some agents send the arguments as a single text block first.
+            if not content or len(content) != 1:
+                return
+            block = getattr(content[0], "content", None)
+            if isinstance(block, TextContentBlock):
+                with suppress(json.JSONDecodeError):
+                    if isinstance(args := json.loads(block.text), dict):
+                        self.tool_inputs.setdefault(key, args)
 
     async def request_permission(
         self,
@@ -134,29 +93,150 @@ class VerifiersACPClient(Client):
         """Ask the rollout before execution: deny rejects one call; stop cancels the turn."""
         kinds = ("allow_once", "allow_always")
         if self.gate is not None:
-            decision = await self.gate.decision(
-                tool_call.tool_call_id,
-                tool_call.raw_input,
-                name=getattr(tool_call, "name", None),
-            )
+            call_id = tool_call.tool_call_id
+            args = tool_call.raw_input
+            if args is None:
+                args = self.tool_inputs.get((session_id, call_id))
+            try:
+                # Pi wraps extension confirmations in a UI permission call.
+                match args:
+                    case {"method": "confirm"} if call_id.startswith("pi-ui-"):
+                        call_id, args = args["title"], json.loads(args["message"])
+                name = getattr(tool_call, "name", None)
+                verdict = await self.gate.tool(call_id, name, args)
+                decision = verdict["action"]
+            except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
+                print(f"tool gate denied {call_id}: {error}", file=sys.stderr)
+                decision = "deny"
             if decision == "stop":
-                self.stop_reason = "cancelled"
+                self.turn.stop_reason = "cancelled"
                 if self.prompt_task is not None:
                     self.prompt_task.cancel()
-                return RequestPermissionResponse(
-                    outcome=DeniedOutcome(outcome="cancelled")
-                )
-            if decision != "allow":
+                kinds = ()
+            elif decision != "allow":
                 kinds = ("reject_once", "reject_always")
-        option = next(
-            (item for kind in kinds for item in options if item.kind == kind), None
-        )
-        outcome = (
-            AllowedOutcome(outcome="selected", option_id=option.option_id)
-            if option
-            else DeniedOutcome(outcome="cancelled")
-        )
-        return RequestPermissionResponse(outcome=outcome)
+        for kind in kinds:
+            for item in options:
+                if item.kind == kind:
+                    choice = AllowedOutcome(
+                        outcome="selected", option_id=item.option_id
+                    )
+                    return RequestPermissionResponse(outcome=choice)
+        return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
+
+    async def start(self, config: dict) -> list:
+        cwd = config.get("cwd") or os.getcwd()
+        if gate := config.get("tool_interception"):
+            self.gate = await self.stack.enter_async_context(SessionClient(**gate))
+        setup_agent_cgroup()
+        self._oom_kills_before = read_cgroup_oom_kills()
+        command = confined_agent_command(config["command"])
+        try:
+            process = spawn_agent_process(
+                self,
+                *command,
+                cwd=cwd,
+                env=os.environ.copy(),
+                transport_kwargs={"stderr": None},
+            )
+            self.connection = (await self.stack.enter_async_context(process))[0]
+            client = ClientCapabilities.model_validate(config["client_capabilities"])
+            init = await self.connection.initialize(
+                protocol_version=PROTOCOL_VERSION, client_capabilities=client
+            )
+            metadata = init.field_meta or {}
+            required = config.get("required_agent_metadata")
+            if required and required not in metadata:
+                raise ValueError(f"ACP agent does not advertise {required}")
+            self.supports_steering = (
+                metadata.get("steering", {}).get("supported") is True
+            )
+            caps = init.agent_capabilities
+            prompts = caps and caps.prompt_capabilities
+            self.supports_images = bool(prompts and prompts.image)
+            sessions = caps and caps.session_capabilities
+            self.supports_close = bool(sessions and sessions.close is not None)
+            system = config["system_prompt"]
+            prompt = None
+            if system and sessions and sessions.system_prompt is not None:
+                prompt = SystemPrompt(
+                    mode="append", content=[TextContentBlock(text=system)]
+                )
+            params = dict(
+                cwd=cwd,
+                mcp_servers=mcp_servers(config),
+                system_prompt=prompt,
+                **config["session_meta"],
+            )
+            session = await self.connection.new_session(**params)
+            if title := config.get("session_title"):
+                await self.connection.set_session_title(
+                    session_id=session.session_id, title=title
+                )
+            if ready_file := config.get("ready_file"):
+                deadline = asyncio.get_running_loop().time() + 30
+                while not os.path.isfile(ready_file):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise RuntimeError(
+                            "Native tool gate did not activate before the first prompt"
+                        )
+                    await asyncio.sleep(0.05)
+        except BaseException:
+            with suppress(BaseException):
+                await self.stack.aclose()
+            raise
+        self.session_id = session.session_id
+        if system and prompt is None:
+            return [TextContentBlock(text=f"(system)\n{system}\n\n[user]\n")]
+        return []
+
+    async def run(self, config: dict, user_contents: list) -> ACPTurn:
+        self.turn = ACPTurn(reply="")
+        self.message_id = None
+        self.tool_inputs.clear()
+        blocks = await self.start(config) if self.session_id is None else []
+        blocks.extend(user_content_blocks(user_contents, self.supports_images))
+        if not blocks:
+            raise ValueError("ACP prompt has no content")
+        try:
+            self.prompt_task = asyncio.create_task(
+                self.connection.prompt(session_id=self.session_id, prompt=blocks)
+            )
+            response = await self.prompt_task
+            self.turn.stop_reason = response.stop_reason
+            self.turn.response_metadata = dict(response.field_meta or {})
+        except asyncio.CancelledError:
+            if self.turn.stop_reason != "cancelled":
+                raise
+            await self.connection.cancel(session_id=self.session_id)
+        finally:
+            self.prompt_task = None
+        return self.turn
+
+    async def steer(self, message: str, message_id: str | None = None) -> dict:
+        if self.connection is None or self.session_id is None:
+            return {"outcome": "promptRequired", "reason": "noRunningTurn"}
+        if not self.supports_steering:
+            raise NotImplementedError("ACP agent does not advertise steering support")
+        params = {
+            "sessionId": self.session_id,
+            "prompt": [{"type": "text", "text": message}],
+            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+        }
+        if message_id is not None:
+            params["messageId"] = message_id
+        return await self.connection.ext_method("session/steering", params)
+
+    async def close(self) -> dict[str, Any]:
+        session_id, self.session_id = self.session_id, None
+        try:
+            if session_id is not None and self.supports_close:
+                with suppress(Exception):
+                    reply = await self.connection.close_session(session_id=session_id)
+                    return dict(getattr(reply, "field_meta", None) or {})
+            return {}
+        finally:
+            await self.stack.aclose()
 
 
 def user_content_blocks(contents: list, supports_images: bool) -> list:
@@ -166,10 +246,10 @@ def user_content_blocks(contents: list, supports_images: bool) -> list:
         if index:
             blocks.append(TextContentBlock(text="\n\n"))
         content = content or ""
-        parts = (
-            [{"type": "text", "text": content}] if isinstance(content, str) else content
-        )
-        for part in parts:
+        if isinstance(content, str):
+            blocks.append(TextContentBlock(text=content))
+            continue
+        for part in content:
             if part["type"] == "text":
                 blocks.append(TextContentBlock(text=part["text"]))
                 continue
@@ -189,372 +269,75 @@ def user_content_blocks(contents: list, supports_images: bool) -> list:
 
 
 def mcp_servers(config: dict) -> list[HttpMcpServer]:
-    return [
-        HttpMcpServer(
-            type="http",
-            name=name,
-            url=url,
-            headers=[
-                HttpHeader(name=key, value=value)
-                for key, value in config.get("mcp_headers", {}).get(name, {}).items()
-            ],
+    servers = []
+    for name, server in config["mcp"].items():
+        headers = [HttpHeader(name=k, value=v) for k, v in server["headers"].items()]
+        servers.append(
+            HttpMcpServer(type="http", name=name, url=server["url"], headers=headers)
         )
-        for name, url in config["mcp_urls"].items()
-    ]
+    return servers
 
 
-async def prompt(
-    client: VerifiersACPClient,
-    connection: Any,
-    capabilities: Any,
-    session_id: str,
-    config: dict,
-    *,
-    is_new: bool,
-    sent_system_prompt: bool,
-) -> ACPTurn:
-    client.reset()
-    prompt_capabilities = capabilities and capabilities.prompt_capabilities
-    supports_images = bool(prompt_capabilities and prompt_capabilities.image)
-    blocks = []
-    if is_new and config["system_prompt"] and not sent_system_prompt:
-        blocks.append(
-            TextContentBlock(text=f"(system)\n{config['system_prompt']}\n\n[user]\n")
-        )
-    blocks.extend(user_content_blocks(config["user_contents"], supports_images))
-    if not blocks:
-        raise ValueError("ACP prompt has no content")
-    try:
-        client.prompt_task = asyncio.create_task(
-            connection.prompt(session_id=session_id, prompt=blocks)
-        )
-        response = await client.prompt_task
-        client.stop_reason = response.stop_reason
-        client.response_metadata = dict(response.field_meta or {})
-    except asyncio.CancelledError:
-        if client.stop_reason != "cancelled":
-            raise
-        await connection.cancel(session_id=session_id)
-    finally:
-        client.prompt_task = None
-    return client.turn_result()
+def _safe_volume_paths(paths: dict[str, str]) -> bool:
+    """Check Docker volume paths in the harness's own mount namespace."""
+    for path, root in paths.items():
+        target = Path(path).resolve()
+        if not target.is_relative_to(root) or target.is_fifo():
+            return False
+    return True
 
 
-class ACPSession:
-    """One live ACP process, connection, and session shared by several turns."""
+def serve(socket: str, config: dict) -> None:
+    """One detached session per harness, including during memory snapshots."""
+    # Keep the ACP runner outside the agent cgroup and protected from VM OOM so
+    # an OOM-killed agent still returns a structured error to the host.
+    set_oom_score_adj(DAEMON_OOM_SCORE_ADJ)
+    session = ACPSession()
 
-    def __init__(self) -> None:
-        self.client = VerifiersACPClient()
-        self._reset()
-
-    def _reset(self) -> None:
-        self.stack = AsyncExitStack()
-        self.connection: Any = None
-        self.capabilities: Any = None
-        self.supports_steering = False
-        self.sent_system_prompt = False
-        self.session_id: str | None = None
-        self.is_new = True
-
-    async def start(self, config: dict) -> None:
-        command = config["command"]
-        try:
-            agent_process = await self.stack.enter_async_context(
-                spawn_agent_process(
-                    self.client,
-                    command[0],
-                    *command[1:],
-                    env=os.environ.copy(),
-                    transport_kwargs={"stderr": None},
-                )
-            )
-            self.connection = agent_process[0]
-            initialized = await self.connection.initialize(
-                protocol_version=PROTOCOL_VERSION,
-                client_capabilities=ClientCapabilities.model_validate(
-                    config["client_capabilities"]
-                ),
-            )
-            self.capabilities = initialized.agent_capabilities
-            self.supports_steering = (initialized.field_meta or {}).get(
-                "steering", {}
-            ).get("supported") is True
-            session_caps = self.capabilities and self.capabilities.session_capabilities
-            system_prompt = (
-                SystemPrompt(
-                    mode="append",
-                    content=[TextContentBlock(text=config["system_prompt"])],
-                )
-                if config["system_prompt"]
-                and session_caps
-                and session_caps.system_prompt is not None
-                else None
-            )
-            params = dict(
-                cwd=os.getcwd(),
-                mcp_servers=mcp_servers(config),
-                system_prompt=system_prompt,
-                **config["session_meta"],
-            )
-            session = await self.connection.new_session(**params)
-            self.sent_system_prompt = system_prompt is not None
-            if title := config.get("session_title"):
-                await self.connection.set_session_title(
-                    session_id=session.session_id, title=title
-                )
-        except BaseException:
-            with suppress(BaseException):
-                await self.stack.aclose()
-            self._reset()
-            raise
-        self.session_id = session.session_id
-        self.is_new = True
-
-    async def run(self, config: dict) -> ACPTurn:
-        gate = config.get("tool_interception")
-        if gate and self.client.gate is None:
-            self.client.gate = ToolGate(gate["url"], gate["secret"])
-        if self.connection is None:
-            await self.start(config)
-        assert self.session_id is not None
-        result = await prompt(
-            self.client,
-            self.connection,
-            self.capabilities,
-            self.session_id,
-            config,
-            is_new=self.is_new,
-            sent_system_prompt=self.sent_system_prompt,
-        )
-        self.is_new = False
-        return result
-
-    async def steer(self, message: str, message_id: str | None = None) -> dict:
-        if self.connection is None or self.session_id is None:
-            return {"outcome": "promptRequired", "reason": "noRunningTurn"}
-        if not self.supports_steering:
-            raise NotImplementedError("ACP agent does not advertise steering support")
-        params = {
-            "sessionId": self.session_id,
-            "prompt": [{"type": "text", "text": message}],
-            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
-        }
-        if message_id is not None:
-            params["messageId"] = message_id
-        return await self.connection.ext_method("session/steering", params)
-
-    async def close(self) -> dict[str, Any]:
-        response_metadata: dict[str, Any] = {}
-        try:
-            if self.connection is not None and self.session_id is not None:
-                session_capabilities = (
-                    self.capabilities and self.capabilities.session_capabilities
-                )
-                if session_capabilities and session_capabilities.close is not None:
-                    with suppress(Exception):
-                        response = await self.connection.close_session(
-                            session_id=self.session_id
-                        )
-                        response_metadata = dict(
-                            (response.field_meta if response is not None else None)
-                            or {}
-                        )
-        finally:
-            try:
-                await self.stack.aclose()
-            finally:
-                if self.client.gate is not None:
-                    await self.client.gate.client.aclose()
-                    self.client.gate = None
-                self._reset()
-        return response_metadata
-
-
-async def read_packet(stream: asyncio.StreamReader) -> dict | None:
-    try:
-        header = await stream.readexactly(8)
-    except asyncio.IncompleteReadError as error:
-        if not error.partial:
-            return None
-        raise EOFError("ACP session packet ended early") from error
-    size = int.from_bytes(header, "big")
-    if size > MAX_PACKET_BYTES:
-        raise ValueError(f"ACP session packet is too large: {size} bytes")
-    try:
-        return json.loads((await stream.readexactly(size)).decode())
-    except asyncio.IncompleteReadError as error:
-        raise EOFError("ACP session packet ended early") from error
-
-
-def write_packet(stream: Any, value: dict) -> None:
-    data = json.dumps(value, ensure_ascii=False).encode()
-    if len(data) > MAX_PACKET_BYTES:
-        raise ValueError(f"ACP session packet is too large: {len(data)} bytes")
-    stream.write(len(data).to_bytes(8, "big"))
-    stream.write(data)
-    stream.flush()
-
-
-class Server:
-    """Serves the host's session requests, over whichever transport carries them."""
-
-    def __init__(self) -> None:
-        self.session = ACPSession()
-        self.tasks: set[asyncio.Task] = set()
-        self.prompt_lock = asyncio.Lock()
-
-    async def handle(self, request: dict) -> dict:
-        session = self.session
-        operation = request.get("operation")
+    async def handle(request: web.Request) -> web.Response:
+        operation = request.match_info["operation"]
+        body = await request.json()
         try:
             if operation == "prompt":
-                async with self.prompt_lock:
-                    result = asdict(await session.run(request["config"]))
+                turn = await session.run(config, body["user_contents"])
+                result = turn.model_dump(mode="json")
+            elif operation == "check_paths":
+                result = await asyncio.to_thread(_safe_volume_paths, body["paths"])
             elif operation == "steer":
-                result = await session.steer(
-                    request["message"], request.get("message_id")
-                )
+                result = await session.steer(body["message"], body.get("message_id"))
             elif operation == "shutdown":
-                if self.tasks:
-                    await asyncio.gather(*self.tasks, return_exceptions=True)
-                result = {"response_metadata": await session.close()}
+                result = await session.close()
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
-            response = {"ok": True, "result": result}
+            return web.json_response({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001 - serialize protocol failures
             traceback.print_exc()
-            response = {
-                "ok": False,
-                "error": f"{type(error).__name__}: {error}",
-                "error_type": type(error).__name__,
-            }
+            kind = type(error).__name__
+            response = {"ok": False, "error": f"{kind}: {error}", "error_type": kind}
             if isinstance(error, RequestError) and isinstance(error.data, dict):
                 response["error"] = error.data.get("details") or str(error)
                 response["error_data"] = error.data
+            if cgroup_oom_killed(session._oom_kills_before):
+                response["error"] = (
+                    f"ACP agent OOM-killed by harness memory limit ({response['error']})"
+                )
             if operation == "prompt":
-                response["result"] = asdict(session.client.turn_result())
-        response["id"] = request.get("id")
-        return response
+                response["result"] = session.turn.model_dump(mode="json")
+            return web.json_response(response)
 
-    def spawn(self, request: dict, reply) -> asyncio.Task:
-        """Handle `request` in a task of its own and hand its response to `reply`."""
+    async def cleanup(app: web.Application) -> None:
+        await session.close()
 
-        async def run() -> None:
-            reply(await self.handle(request))
-
-        task = asyncio.create_task(run())
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        return task
-
-    async def close(self) -> None:
-        for task in self.tasks:
-            task.cancel()
-        if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
-        await self.session.close()
-
-
-async def serve_stream() -> None:
-    server = Server()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    await asyncio.get_running_loop().connect_read_pipe(
-        lambda: protocol, sys.stdin.buffer
-    )
-
-    def reply(response: dict) -> None:
-        write_packet(sys.stdout.buffer, response)
-
-    try:
-        while request := await read_packet(reader):
-            if request.get("operation") == "shutdown":
-                reply(await server.handle(request))
-                break
-            server.spawn(request, reply)
-    finally:
-        await server.close()
-
-
-async def serve_socket(path: str) -> None:
-    """Serve session requests on a Unix socket, one per connection, until a shutdown
-    request: the host's memory snapshots stop the box, which no connection from the
-    host survives, so each request comes from a job of the box (`call`) instead."""
-    server = Server()
-    stopped = asyncio.Event()
-
-    async def connected(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        try:
-            request = await read_packet(reader)
-            if request is None:
-                return
-            response = await server.handle(request)
-            data = json.dumps(response, ensure_ascii=False).encode()
-            writer.write(len(data).to_bytes(8, "big") + data)
-            await writer.drain()
-            if request.get("operation") == "shutdown":
-                stopped.set()
-        finally:
-            writer.close()
-
-    with suppress(FileNotFoundError):
-        os.unlink(path)
-    listener = await asyncio.start_unix_server(connected, path, limit=MAX_PACKET_BYTES)
-    # A few bytes, once, before any request is served.
-    with open(f"{path}.pid", "w") as file:  # noqa: ASYNC230
-        file.write(f"{os.getpid()}\n")
-    try:
-        async with listener:
-            await stopped.wait()
-    finally:
-        await server.close()
-
-
-def call(path: str, request_path: str, reply_path: str) -> None:
-    """Send the request in `request_path` to the server on the socket at `path` and
-    write its response to `reply_path`."""
-    import socket
-
-    with open(request_path, "rb") as file:
-        data = file.read()
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(path)
-        connection.sendall(len(data).to_bytes(8, "big") + data)
-        stream = connection.makefile("rb")
-        header = stream.read(8)
-        if len(header) != 8:
-            raise EOFError(
-                "ACP runner closed the connection before its response header"
-            )
-        size = int.from_bytes(header, "big")
-        response = stream.read(size)
-    if len(response) != size:
-        raise EOFError("ACP runner closed the connection before its response")
-    staged = f"{reply_path}.tmp"
-    with open(staged, "wb") as file:
-        file.write(response)
-    os.replace(staged, reply_path)
-
-
-async def main(socket_path: str | None) -> None:
-    task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
-    if task is not None:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with suppress(NotImplementedError):
-                loop.add_signal_handler(sig, task.cancel)
-    with suppress(asyncio.CancelledError):
-        if socket_path is None:
-            await serve_stream()
-        else:
-            await serve_socket(socket_path)
+    app = web.Application(client_max_size=128 * 1024 * 1024)
+    app.router.add_post("/{operation}", handle)
+    app.on_cleanup.append(cleanup)
+    Path(f"{socket}.pid").write_text(f"{os.getpid()}\n")
+    web.run_app(app, path=socket, print=None, access_log=None, shutdown_timeout=1)
 
 
 if __name__ == "__main__":
-    arguments = sys.argv[1:]
-    if arguments[:1] == ["--call"]:
-        call(*arguments[1:4])
-    else:
-        asyncio.run(main(arguments[1] if arguments[:1] == ["--socket"] else None))
+    # Only startup selects the command, gate marker, and credentials.
+    with open(sys.argv[1]) as source:
+        os.unlink(source.name)
+        settings = json.load(source)
+    serve(sys.argv[2], settings)

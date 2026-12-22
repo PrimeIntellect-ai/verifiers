@@ -23,27 +23,22 @@ from __future__ import annotations
 import asyncio
 import json
 import pickle
-from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 import pytest
-from conftest import _eval_config
+from conftest import ScriptedModels, _eval_config
 from grid import grid
-from test_rollout_checkpoint import (  # noqa: F401 - `taken` is a fixture
-    NEEDS,
-    assert_no_leaks,
-    taken,
-)
 from tick_restore import COMMAND, LOG, TURNS
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.env import RunSlot
 from verifiers.v1.envs.agentic_judge.env import VERDICT_FILE
 from verifiers.v1.envs.user_sim.env import DONE
 from verifiers.v1.restore import episode_restore_point, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.utils.loaders import load_environment
+
+pytestmark = pytest.mark.usefixtures("taken")
 
 SUPPORTED = 2
 """The highest phase this branch implements:
@@ -77,113 +72,6 @@ USER = [
     ("say", "Run it once more."),
     ("say", DONE),
 ]
-
-
-class ScriptedModels:
-    """A chat-completions server that answers each seat from its own script, chosen by
-    the request's model name. A conversation's turn is the number of assistant messages
-    it holds plus one, so a restored box that asks again gets the same reply. A script
-    that has run out ends the conversation with a final text reply.
-
-    `hold` keeps back the reply of one turn until `release`: the rollout is then known
-    to be in that model call when the test saves it. `calls` counts the requests as they
-    arrive, so a held request counts once, in the run that sent it."""
-
-    def __init__(self) -> None:
-        self.scripts: dict[str, list[tuple[str, object]]] = {}
-        self.calls: Counter[tuple[str, int]] = Counter()
-        self.arrived: defaultdict[tuple[str, int], asyncio.Event] = defaultdict(
-            asyncio.Event
-        )
-        self.gates: dict[tuple[str, int], asyncio.Event] = {}
-        self.base_url = ""
-
-    def hold(self, model: str, turn: int) -> None:
-        self.gates[(model, turn)] = asyncio.Event()
-
-    async def held(self, model: str, turn: int) -> None:
-        await self.arrived[(model, turn)].wait()
-
-    def release(self) -> None:
-        for gate in self.gates.values():
-            gate.set()
-
-    def reset(self) -> None:
-        self.release()
-        self.calls.clear()
-        self.arrived.clear()
-        self.gates.clear()
-
-    def turns(self, model: str) -> list[int]:
-        """The turns the model was asked for, with repeats."""
-        return sorted(
-            turn
-            for (name, turn), n in self.calls.items()
-            if name == model
-            for _ in range(n)
-        )
-
-    async def answer(self, request):
-        from aiohttp import web
-
-        body = await request.json()
-        model = str(body.get("model"))
-        turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
-        self.calls[(model, turn)] += 1
-        self.arrived[(model, turn)].set()
-        if (gate := self.gates.get((model, turn))) is not None:
-            await gate.wait()
-        script = self.scripts[model]
-        if turn <= len(script) and script[turn - 1][0] != "say":
-            name, arguments = script[turn - 1]
-            call = {
-                "id": f"call_{turn}",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            }
-            message, finish = (
-                {"role": "assistant", "content": None, "tool_calls": [call]},
-                "tool_calls",
-            )
-        else:
-            text = script[turn - 1][1] if turn <= len(script) else "done"
-            message, finish = {"role": "assistant", "content": text}, "stop"
-        raw = {
-            "id": f"chatcmpl-{model}-{turn}",
-            "object": "chat.completion",
-            "created": 0,
-            "model": model,
-            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-        dialect = ChatDialect()
-        if not dialect.streaming(body):
-            return web.json_response(raw)
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        for event in dialect.stream_events(raw):
-            await response.write(event)
-        await response.write_eof()
-        return response
-
-
-@pytest.fixture
-async def models():
-    from aiohttp import web
-
-    server = ScriptedModels()
-    app = web.Application()
-    app.router.add_post("/{tail:.*}", server.answer)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    server.base_url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1"
-    try:
-        yield server
-    finally:
-        server.release()
-        await runner.cleanup()
 
 
 @dataclass
@@ -344,7 +232,7 @@ def config_for(case: Case, models: ScriptedModels, **env):
         max_turns=12,
         max_tokens=4096,
         rollout_timeout=600,
-        client={"base_url": models.base_url},
+        client=models.client,
     )
 
 
@@ -407,6 +295,10 @@ async def saved_episode(case: Case, config, models: ScriptedModels):
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
             models.release()
+    return slot, await keep_point(point, points), reason
+
+
+async def keep_point(point, points):
     # The owner deletes what it saved but the point does not continue from, once the
     # boxes are gone: Prime refuses the newest snapshot of a box that still runs.
     kept = {s["id"] for s in point["snapshots"]} if point is not None else set()
@@ -414,11 +306,7 @@ async def saved_episode(case: Case, config, models: ScriptedModels):
     unused = [Snapshot.model_validate(s) for s in unused if s["id"] not in kept]
     if unused:
         assert len(await PrimeBackend.discard(unused)) == len(unused)
-    return (
-        slot,
-        (pickle.loads(pickle.dumps(point)) if point is not None else None),
-        reason,
-    )
+    return pickle.loads(pickle.dumps(point))
 
 
 async def discard_point(point: dict) -> None:
@@ -438,7 +326,7 @@ def assert_same_episode(continued, reference) -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
-async def test_a_saved_episode_continues_to_the_reference(case, models, taken):  # noqa: F811
+async def test_a_saved_episode_continues_to_the_reference(case, models):
     config = config_for(case, models)
     reference = await run_episode(config)
     assert reference.ok, [e.message for t in reference.traces for e in t.errors]
@@ -453,7 +341,6 @@ async def test_a_saved_episode_continues_to_the_reference(case, models, taken): 
         assert_same_episode(continued, reference)
         for model in case.scripts:
             assert models.turns(model)[0] == 1, model
-        await assert_no_leaks(taken)
         return
 
     assert point is not None, reason
@@ -469,10 +356,9 @@ async def test_a_saved_episode_continues_to_the_reference(case, models, taken): 
             assert turns == list(range(first, turns[-1] + 1)), model
     assert any(t.has_restored for t in continued.traces)
     await discard_point(point)
-    await assert_no_leaks(taken)
 
 
-async def test_a_replay_that_diverges_starts_the_episode_over(models, taken):  # noqa: F811
+async def test_a_replay_that_diverges_starts_the_episode_over(models):
     """The second seat's task changed between the save and the continue: the replay
     stops at that call, and the episode starts over with every seat from its first
     turn."""
@@ -487,10 +373,9 @@ async def test_a_replay_that_diverges_starts_the_episode_over(models, taken):  #
     assert models.turns("a")[0] == 1 and models.turns("b")[0] == 1
     assert not any(t.has_restored for t in continued.traces)
     await discard_point(point)
-    await assert_no_leaks(taken)
 
 
-async def test_a_lost_snapshot_starts_only_its_call_over(models, taken):  # noqa: F811
+async def test_a_lost_snapshot_starts_only_its_call_over(models):
     """The snapshot of the running call is gone before the continue: that call starts
     over in a new box, and the finished call still replays without running."""
     (case,) = [c for c in CASES if c.name == "pipeline/second-running"]
@@ -505,7 +390,6 @@ async def test_a_lost_snapshot_starts_only_its_call_over(models, taken):  # noqa
     assert_same_episode(continued, reference)
     assert models.turns("a") == []
     assert models.turns("b")[0] == 1
-    await assert_no_leaks(taken)
 
 
 JUDGE_POLICY = (
@@ -515,21 +399,13 @@ JUDGE_POLICY = (
 
 
 @pytest.mark.parametrize(
-    "harness,harness_runtime", grid(needs=(*NEEDS, "shell")), indirect=True
+    "harness,harness_runtime", grid(needs=("memory", "shell")), indirect=True
 )
 async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
-    taken,  # noqa: F811
     harness,
     harness_runtime,
 ):
-    """The solver and the judge run `harness` with the CI model, the judge in the
-    solver's box (shared scoring). The save takes the judge during its run. A second
-    env continues the episode: the solver restores the box the judge saved and scores
-    again, and the judge continues in that box, with the harness program it borrowed
-    the box for still running."""
-    if harness.id == "openclaw":
-        # Its gateway drops in a box it borrowed, with no checkpoint involved too.
-        pytest.skip("openclaw fails as an agentic judge in the solver's box")
+    """Restore the judge with its own harness and the solver's shared workspace."""
     seat = {"harness": harness.model_dump(mode="json", exclude_unset=True)}
     config = _eval_config(
         "echo",
@@ -540,7 +416,6 @@ async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
                 **seat,
                 "runtime": harness_runtime,
                 "scoring": {"mode": "shared"},
-                # The judge installs its harness in the box during the solver's scoring.
                 "timeout": {"scoring": 600},
             },
             "judge": {**seat, "max_turns": 20, "max_output_tokens": 8192},
@@ -550,14 +425,12 @@ async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
         max_turns=12,
         rollout_timeout=600,
     )
-    ctx = context(config)
-
     env = load_environment(config.env)
     task = next(iter(env.taskset))
     saves: list[dict] = []
     async with env.serving():
         (slot,) = env.slots(task)
-        running = asyncio.ensure_future(env.run_slot(slot, ctx))
+        running = asyncio.ensure_future(env.run_slot(slot, context(config)))
         try:
             async with asyncio.timeout(900):
                 while True:
@@ -572,25 +445,18 @@ async def test_an_agentic_judge_continues_in_the_box_it_borrowed(
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
-    # Saves that the point does not continue from, once the boxes are gone.
-    kept = {s["id"] for s in point["snapshots"]}
-    unused = [s for p in saves for s in restore_entry(p)["snapshots"].values()]
-    unused = [Snapshot.model_validate(s) for s in unused if s["id"] not in kept]
-    if unused:
-        await PrimeBackend.discard(unused)
-    point = pickle.loads(pickle.dumps(point))
+    point = await keep_point(point, saves)
     (judge_entry,) = [c for c in point["calls"] if c["seat"] == "judge"]
     judge_turns = sum(node["sampled"] for node in judge_entry["trace"]["nodes"])
 
-    second = load_environment(config.env)
-    async with second.serving():
-        episode = await second.run_slot(RunSlot(task, id=slot.id, restore=point), ctx)
-    traces = {t.agent.name: t for t in episode.traces}
+    episode = await run_episode(config, restore=point, episode_id=slot.id)
+    traces = by_seat(episode)
     solver, judge = traces["solver"], traces["judge"]
     assert solver.ok and judge.ok, [e.message for t in episode.traces for e in t.errors]
     assert judge.has_restored and solver.has_restored
     assert judge.num_turns > judge_turns >= 1
     assert solver.agent.runtime.id == judge.agent.runtime.id
+    assert judge.agent.harness_runtime.id != judge.agent.runtime.id
+    assert solver.agent.harness_runtime.id != judge.agent.harness_runtime.id
     assert isinstance(judge.info.get("verdict"), dict)
     await discard_point(point)
-    await assert_no_leaks(taken)

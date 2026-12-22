@@ -1,6 +1,6 @@
 """A prime tunnel is kept serving by the SDK through the service's health route. A tunnel
 that can never work again retires its server: the pools skip it, its rollouts that reach
-it through a relay move to a new tunnel, and the others fail."""
+it through a harness session move to a new tunnel, and the others fail."""
 
 import asyncio
 import logging
@@ -13,6 +13,7 @@ from prime_tunnel import TunnelGoneError
 
 from verifiers.v1.configs.interception import (
     InterceptionServerConfig,
+    PrimeTunnelConfig,
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.errors import TunnelError
@@ -56,7 +57,7 @@ def tunnel(monkeypatch):
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     monkeypatch.setattr(prime, "tunnel_limiter", unlimited)
     monkeypatch.setattr("prime_tunnel.Tunnel", FakeClient)
-    return prime.PrimeTunnel()
+    return prime.PrimeTunnel(PrimeTunnelConfig())
 
 
 async def test_held_tunnel_is_kept_serving_and_stopped_on_exit(tunnel):

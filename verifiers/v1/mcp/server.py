@@ -8,13 +8,14 @@ import hmac
 import inspect
 import os
 from collections.abc import Callable
+from pkgutil import resolve_name
 from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
 from urllib.parse import parse_qs
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
-from verifiers.v1.interception.relay import read_route
+from verifiers.v1.mcp.auth import authorized, read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
@@ -112,24 +113,6 @@ def _request_query(name: str) -> str | None:
     return values[0] if values else None
 
 
-class MCPURL(str):
-    """A URL carrying a separate bearer credential for a tunneled MCP server."""
-
-    mcp_secret: str
-
-    def __new__(cls, url: str, secret: str):
-        value = super().__new__(cls, url)
-        value.mcp_secret = secret
-        return value
-
-
-def _authorized(headers: list[tuple[bytes, bytes]], secret: str) -> bool:
-    credentials = [value for name, value in headers if name.lower() == b"authorization"]
-    return len(credentials) == 1 and hmac.compare_digest(
-        credentials[0], f"Bearer {secret}".encode()
-    )
-
-
 def _die_with_parent() -> None:
     """On Linux, prevent a server from outliving its launcher."""
     import ctypes
@@ -137,16 +120,6 @@ def _die_with_parent() -> None:
 
     with contextlib.suppress(Exception):
         ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-
-
-def _import_ref(ref: str) -> object:
-    import importlib
-
-    module_name, _, qualname = ref.partition(":")
-    obj: object = importlib.import_module(module_name)
-    for attr in qualname.split("."):
-        obj = getattr(obj, attr)
-    return obj
 
 
 class ServerBase(Generic[ConfigT, StateT]):
@@ -209,38 +182,23 @@ class ServerBase(Generic[ConfigT, StateT]):
         url, secret, route = self._state_channel()
         if not url:
             return
-        state = _call_state.get()
-        current = state if state is not None else self._inert_state
-        after = self._state_adapter.dump_json(current)
+        after = self._state_adapter.dump_json(self.state)
         if after == before:
             return
         await _channel_request(
-            "PUT",
-            url,
-            secret,
-            route=route,
-            content=after,
-            client=self._state_client,
+            "PUT", url, secret, route=route, content=after, client=self._state_client
         )
 
-    async def _fetch_task(self, state_url: str | None, secret: str):
-        """Fetch the rollout task; shared task-agnostic servers have no task channel."""
+    async def _setup_task_from_channel(self) -> None:
+        """Shared task-agnostic servers have no task channel."""
+        state_url, secret, _ = self._state_channel()
         if not state_url:
-            return None
-        task_url = (
-            state_url[: -len("/state")] + "/task"
-            if state_url.endswith("/state")
-            else state_url
-        )
-        data = (await _channel_request("GET", task_url, secret)).json()
-        return _import_ref(data["cls"]).model_validate_json(data["task"])
-
-    async def _setup_task_from_channel(
-        self, state_url: str | None, secret: str
-    ) -> None:
-        task = await self._fetch_task(state_url, secret)
-        if task is not None:
-            await self.setup_task(task)
+            return
+        if state_url.endswith("/state"):
+            state_url = state_url.removesuffix("/state") + "/task"
+        data = (await _channel_request("GET", state_url, secret)).json()
+        task = resolve_name(data["cls"]).model_validate_json(data["task"])
+        await self.setup_task(task)
 
     def _with_state(self, fn: Callable) -> Callable:
         """Sync state around one call, isolated by a context variable.
@@ -301,7 +259,6 @@ class ServerBase(Generic[ConfigT, StateT]):
     def _serve(self) -> None:
         import asyncio
         import socket
-        from pathlib import Path
 
         import uvicorn
         from mcp.server.mcpserver import MCPServer
@@ -310,9 +267,9 @@ class ServerBase(Generic[ConfigT, StateT]):
 
         _die_with_parent()
         mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
+        if not mcp_secret:
+            raise ValueError("TOOL_SERVICE_MCP_SECRET is required to serve MCP")
         host = os.environ.get("MCP_HOST", "127.0.0.1")
-        # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
-        # before setup so an expensive setup does not block port discovery.
         # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
         # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
         # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
@@ -320,9 +277,16 @@ class ServerBase(Generic[ConfigT, StateT]):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
-        port_file = os.environ.get("MCP_PORT_FILE")
-        if port_file:
-            Path(port_file).write_text(str(sock.getsockname()[1]))
+        ready = os.environ.pop("MCP_READY_FD", None)
+        if ready is not None:
+            os.set_inheritable(int(ready), False)
+
+        class Server(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets)
+                if self.started and ready is not None:
+                    with os.fdopen(int(ready), "w") as pipe:
+                        print(sock.getsockname()[1], file=pipe)
 
         async def serve() -> None:
             import httpx
@@ -338,15 +302,13 @@ class ServerBase(Generic[ConfigT, StateT]):
                 ):
                     self._state_client = client
                     await self.setup()
-                    state_url, secret, _ = self._state_channel()
-                    await self._setup_task_from_channel(state_url, secret)
+                    await self._setup_task_from_channel()
                     # These servers are reached through localhost or a tunnel, never a browser.
                     security = TransportSecuritySettings(
                         enable_dns_rebinding_protection=False
                     )
                     mcp = MCPServer(
-                        self.server_name or type(self).__name__,
-                        version=__version__,
+                        self.server_name or type(self).__name__, version=__version__
                     )
                     self.register(mcp)
 
@@ -362,31 +324,23 @@ class ServerBase(Generic[ConfigT, StateT]):
                     )
 
                     async def app(scope, receive, send):
-                        if (
-                            mcp_secret
-                            and scope["type"] == "http"
-                            and scope.get("path") != HEALTH_PATH
-                            and not _authorized(scope.get("headers", []), mcp_secret)
+                        if scope["type"] != "http":
+                            return await mcp_app(scope, receive, send)
+                        if scope.get("path") != HEALTH_PATH and not authorized(
+                            scope.get("headers", []), mcp_secret
                         ):
-                            await PlainTextResponse("unauthorized", status_code=401)(
-                                scope, receive, send
-                            )
-                            return
-                        query = (
-                            parse_qs(
-                                scope.get("query_string", b"").decode(),
-                                keep_blank_values=True,
-                            )
-                            if scope["type"] == "http"
-                            else None
+                            error = PlainTextResponse("unauthorized", status_code=401)
+                            return await error(scope, receive, send)
+                        raw = scope.get("query_string", b"").decode()
+                        token = _request_query_params.set(
+                            parse_qs(raw, keep_blank_values=True)
                         )
-                        token = _request_query_params.set(query)
                         try:
                             await mcp_app(scope, receive, send)
                         finally:
                             _request_query_params.reset(token)
 
-                    server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
+                    server = Server(uvicorn.Config(app, log_level="critical"))
                     await server.serve(sockets=[sock])
             finally:
                 self._state_client = None

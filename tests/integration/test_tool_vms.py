@@ -8,6 +8,7 @@ import os
 import pytest
 from conftest import CI_RETRIES
 from fetch_tool import FetchToolTask, FetchToolTaskConfig
+from service_harnesses import ProbeHarness
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.agent import TimeoutConfig
@@ -25,32 +26,6 @@ except urllib.error.HTTPError as error:
 except Exception as error:
     print(type(error).__name__)
 """
-
-# The workspace reaches the tool server (any HTTP status) but not the internet.
-PROBE = """
-import json, sys, urllib.error, urllib.request
-
-def fetch(url):
-    try:
-        return urllib.request.urlopen(url, timeout=15).status
-    except urllib.error.HTTPError as error:
-        return error.code
-    except Exception as error:
-        return type(error).__name__
-
-json.dump(
-    {"tool": fetch(sys.argv[1]), "public": fetch("https://example.com")},
-    open("/tmp/probe.json", "w"),
-)
-"""
-
-
-class ProbeHarness(vf.Harness):
-    SUPPORTS_MCP = True
-
-    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
-        trace.info["url"] = mcp_urls["fetch"]
-        return await runtime.run(["python", "-c", PROBE, mcp_urls["fetch"]], {})
 
 
 class ProbeTask(FetchToolTask):

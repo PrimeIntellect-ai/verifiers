@@ -1,101 +1,76 @@
 from math import ceil
-from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
-from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harness import Harness
-from verifiers.v1.harnesses.utils.launch import stage_text
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.runtimes.base import current_program
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
+from verifiers.v1.configs.harness import PinnedVersion
+from verifiers.v1.harness import ExecutionEnv, Harness
+from verifiers.v1.harnesses.utils.launch import (
+    SyscallProxyConfig,
+    stage_supervisor,
+    stage_tool_program,
+)
+from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
+from verifiers.v1.runtimes import ProgramResult
+from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.oom import confined_agent_command
 
 REPEATED_FORMAT_ERROR_EXIT_CODE = 98
-PROGRAM_SOURCE = (
-    (Path(__file__).resolve().parent / "program.py")
-    .read_text()
-    .replace("{repeated_format_error_exit_code}", str(REPEATED_FORMAT_ERROR_EXIT_CODE))
-)
 
 
-class MiniSWEAgentHarnessConfig(HarnessConfig):
+class MiniSWEAgentHarnessConfig(SyscallProxyConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: PinnedVersion = "3.1.0"
-    """mini-swe-agent release to install, pinned for reproducibility."""
+    """mini-swe-agent release used by the harness image."""
 
 
 class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = False
-    SUPPORTS_MCP = False
+    HARNESS_TARGET = "mini-swe-agent"
     SUPPORTS_MEMORY_RESTORE = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+    _STOP_EXITS: ClassVar[dict[int, str]] = {
+        **Harness._STOP_EXITS,
+        REPEATED_FORMAT_ERROR_EXIT_CODE: "format_violation",
+    }
 
-    async def setup(self, runtime: Runtime) -> None:
-        source = PROGRAM_SOURCE.replace("{version}", self.config.version)
-        await runtime.prepare_uv_script(source, self.config.resolved_env)
+    @property
+    def needs_workspace_fs(self) -> bool:
+        return bool(self.config.process_proxy)
 
-    async def _check_result(
-        self, trace: Trace, runtime: Runtime, result: ProgramResult
-    ) -> None:
-        if result.exit_code == REPEATED_FORMAT_ERROR_EXIT_CODE:
-            trace.stop("format_violation")
-            return
-        await super()._check_result(trace, runtime, result)
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        if self.config.process_proxy:
+            await connection.register_process_worker()
 
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ProgramResult:
+    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
+        tools = WorkspaceShellTools(
+            connection.runtime,
+            "mini_swe_agent",
+            timeout=float(ceil(self.config.tool_timeout)),
+        )
+        if self.config.process_proxy:
+            tools.native_tools = frozenset()
+        return tools
+
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
         if self.config.disabled_tools:
             raise ValueError("mini-swe-agent does not support disabling tools")
-        _, prompt = self.resolve_text_prompt(data)
+        _, prompt = self.resolve_text_prompt(env.data)
         if prompt is None:
             raise ValueError("mini-swe-agent requires a task prompt")
-        source = PROGRAM_SOURCE.replace("{version}", self.config.version)
-        args = [
-            "--model",
-            ctx.model,
-            "--model-class",
-            "litellm",
-            "--task-file",
-            await stage_text(
-                runtime, trace, "task.txt", prompt, env=self.config.resolved_env
-            ),
-            "--exit-immediately",
-            "--yolo",
-            "-c",
-            "mini",
-            "-c",
-            "agent.cost_limit=0",
-            # 3.1 compacts by default and needs the model's context window, which
-            # LiteLLM's registry lacks for most served models. Recheck:
-            # https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L68-L74
-            "-c",
-            "agent.context.context_class=full",
-            # mini-SWE-agent's timeout is in whole seconds.
-            "-c",
-            f"environment.timeout={ceil(self.config.tool_timeout)}",
-            "-c",
-            "model.cost_tracking=ignore_errors",
-            "-c",
-            "model.model_kwargs.custom_llm_provider=openai",
-            "-c",
-            "model.model_kwargs.parallel_tool_calls=true",
-            "-c",
-            f"model.model_kwargs.api_base={endpoint}",
-            "-c",
-            f"model.model_kwargs.api_key={secret}",
-        ]
-        env = {
+        program = await stage_tool_program(
+            env,
+            self.HARNESS_TARGET,
+            prompt=prompt,
+            model=env.ctx.model,
+            base_url=env.endpoint,
+            timeout=ceil(self.config.tool_timeout),
+            format_exit_code=REPEATED_FORMAT_ERROR_EXIT_CODE,
+        )
+        if self.config.process_proxy:
+            program = await stage_supervisor(env, program)
+        process_env = {
             **self.config.resolved_env,
             "MSWEA_CONFIGURED": "true",
             "MSWEA_SILENT_STARTUP": "true",
         }
-        program = await runtime.prepare_uv_script(source, self.config.resolved_env)
-        return await runtime.run([*program, *args], env, program=current_program.get())
+        return await env.harness.run(
+            confined_agent_command(program), process_env, program=env.program
+        )

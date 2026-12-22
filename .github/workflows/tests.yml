@@ -10,24 +10,28 @@ on:
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "native/vf-worker/**"
       - "uv.lock"
       - "verifiers/**"
       - "environments/**"
       - "!environments/**/README.md"
       - "tests/**"
       - "packages/**"
+      - "images/harness/**"
       - ".github/workflows/tests.yml"
   push:
     branches: [main]
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "native/vf-worker/**"
       - "uv.lock"
       - "verifiers/**"
       - "environments/**"
       - "!environments/**/README.md"
       - "tests/**"
       - "packages/**"
+      - "images/harness/**"
       - ".github/workflows/tests.yml"
 
 env:
@@ -71,6 +75,12 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
+      - name: Build the Linux workspace worker
+        working-directory: native/vf-worker
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+
       - name: Run unit tests
         env:
           PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
@@ -89,7 +99,8 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 16
+      # Each job starts several harness pairs against the same tunnel quota.
+      max-parallel: 8
       matrix:
         include:
           # The checkpoint tests mostly wait on the provider: more workers per job.
@@ -134,6 +145,8 @@ jobs:
             tests: tests/integration/test_native_compose.py
           - behavior: Tool VMs
             tests: tests/integration/test_tool_vms.py
+          - behavior: Split Execution
+            tests: tests/integration/test_split_execution.py
           - behavior: Mounts
             tests: tests/integration/test_mounts.py
           - behavior: Sampling
@@ -184,6 +197,14 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
+      # MCP packages the checkout as a wheel for both architectures during setup.
+      # Compile before the rollouts start counting down their timeouts.
+      - name: Build Linux workspace workers
+        working-directory: native/vf-worker
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+
       - name: Resolve wiki-search corpus revision
         if: matrix.behavior == 'Examples'
         id: wiki-corpus
@@ -205,6 +226,10 @@ jobs:
             ~/.cache/chroma
           key: wiki-search-${{ runner.os }}-${{ steps.wiki-corpus.outputs.revision }}-${{ hashFiles('uv.lock', 'environments/wiki_search/wiki_search/servers/wiki.py') }}
 
+      - name: Build base harness image for Docker
+        if: matrix.behavior == 'Split Execution' || matrix.behavior == 'Scoring Network'
+        run: docker build --target base --tag ghcr.io/primeintellect-ai/verifiers-harness-base:v1 -f images/harness/Dockerfile .
+
       - name: Run integration tests
         env:
           PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}
@@ -219,4 +244,3 @@ jobs:
         with:
           name: integration-results-${{ strategy.job-index }}
           path: test-results.xml
-
