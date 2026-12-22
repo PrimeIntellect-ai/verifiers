@@ -283,6 +283,7 @@ class Rollout:
         # Earlier attempts still own their snapshots and may clean them up on cancellation.
         self._inherited_checkpoints = len(self.trace.checkpoints)
         self.trace._replay_view = harness.replay_view
+        self.trace._task = task
         interceptors = [
             (hook_boundary(fn, allow_trace=False), fn)
             for fn in discover_decorated(task, "intercept")

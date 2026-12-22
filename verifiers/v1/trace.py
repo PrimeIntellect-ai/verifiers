@@ -818,6 +818,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     preceding error)."""
     metrics: dict[str, float | None] = Field(default_factory=dict)
     """Unweighted, named metrics; `None` as in `rewards`."""
+    passed: bool | None = None
+    """Whether the trace solved its task (`Task.passed`), stamped once the episode
+    is scored; `None` when the task gives no verdict or the episode failed first."""
     info: dict[str, Any] = Field(default_factory=dict)
     """Scratch space for task-specific metadata."""
     root_reply: str | None = None
@@ -855,6 +858,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     """The harness's `replay_view`, applied to both sides when the graph builder matches
     a replayed message against a stored node, with the request's dialect."""
     _on_change: Any = PrivateAttr(default=None)
+    _task: Any = PrivateAttr(default=None)
+    """The `Task` this trace ran, which judges it (`Task.passed`): in a multi-agent
+    episode, each seat may run a task other than the episode's."""
     _pending: dict[int, list[Message]] = PrivateAttr(default_factory=dict)
     """The messages of the request in flight that no node holds yet (the harness's tool
     results and user turns): a preview for live watchers until the turn commits."""

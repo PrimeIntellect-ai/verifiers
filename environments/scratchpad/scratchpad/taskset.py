@@ -37,6 +37,10 @@ class ScratchpadTask(vf.Task[ScratchpadTaskData, ScratchpadState]):
         # A tool call then a final answer; cap turns so a chatty model still terminates.
         return trace.num_turns >= 4
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("isolated")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def isolated(self, trace: vf.Trace) -> float:
         return float(self.data.word in trace.last_reply)

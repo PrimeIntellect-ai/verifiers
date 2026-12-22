@@ -1425,6 +1425,7 @@ class _EpisodeAgent(Agent):
         if saved is not None and saved["state"] == "finished":
             assert self._calls is not None and key is not None
             trace, nested = self._calls.replay(key, saved, task)
+            trace._task = task
             # The calls its scoring made join the episode before it, as they did.
             for child in nested:
                 # A scoring that runs this call rolls its calls back if it fails.
