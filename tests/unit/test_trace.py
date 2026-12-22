@@ -674,3 +674,31 @@ def test_agent_config_subclass_serialization_respects_serialize_as_any(tmp_path)
         ),
     ):
         assert reloaded.traces[0].agent.config == cfg
+
+
+def test_nested_subclass_fields_follow_declared_type_under_exclude_none():
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class Parent(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        label: str = "parent"
+
+    class Child(Parent):
+        opt: int | None = 5
+
+    class Config(vf.AgentConfig):
+        nested: Parent
+        many: list[Parent] = Field(default_factory=list)
+
+    info = vf.AgentInfo[Config](
+        config=Config(nested=Child(opt=None), many=[Child(opt=None)])
+    )
+    dumped = info.model_dump(exclude_none=True)["config"]
+    # Pydantic serializes `Child` instances by the declared `Parent` schema, so the
+    # subclass-only `opt=None` must not be restored either.
+    assert dumped["nested"] == {"label": "parent"}
+    assert dumped["many"] == [{"label": "parent"}]
+    reloaded = vf.AgentInfo[Config].model_validate_json(
+        info.model_dump_json(exclude_none=True)
+    )
+    assert reloaded.config.nested == Parent()
