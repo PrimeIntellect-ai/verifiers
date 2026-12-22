@@ -1,23 +1,22 @@
 """Adapt Harbor's task-declared MCP servers to the harness's HTTP transport."""
 
+from __future__ import annotations
+
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse, urlunparse
 
-from mcp import Client
-from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import CallToolResult, Tool
 from pydantic_config import BaseConfig
 
 from verifiers.v1.mcp import Toolset
 from verifiers.v1.mcp.launch import serve_in_runtime
 from verifiers.v1.runtimes import Runtime
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.types import CallToolResult, Tool
 
 
 class HarborMCPConfig(BaseConfig):
@@ -80,6 +79,11 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
             self.config = original
 
     async def setup(self) -> None:
+        from mcp import Client
+        from mcp.client.sse import sse_client
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+        from mcp.client.streamable_http import streamable_http_client
+
         spec = self.config.server
         match spec["transport"]:
             case "stdio":
@@ -136,6 +140,8 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
         self, name: str, arguments: dict[str, Any], context: Context | None = None
     ) -> CallToolResult:
         if name not in {tool.name for tool in await self.list_tools()}:
+            from mcp.server.mcpserver.exceptions import ToolError
+
             raise ToolError(
                 f"MCP tool {name!r} is not listed by server {self.server_name!r}"
             )
