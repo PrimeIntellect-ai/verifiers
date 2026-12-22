@@ -53,6 +53,7 @@ class Backend:
         self.calls = []
         self._workspace_network_lock = asyncio.Lock()
         self._workspace_routes = {}
+        self._started_restricted = None
 
     async def prepare_execution(self, routes, network=None):
         self.calls.append((routes, None if network is None else network.allow))

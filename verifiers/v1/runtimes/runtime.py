@@ -213,10 +213,8 @@ class Runtime:
     async def set_network(
         self, network: NetworkPolicyConfig, *, routes: Sequence[str] = ()
     ) -> None:
-        """Enforce `network` as given, in place of the policy the runtime started with,
-        on the whole runtime rather than only this view; return once the provider
-        enforces it. Framework routes are only added when passed in `routes`. A runtime
-        that started without a policy can only stay open."""
+        """Enforce `network` across all views, adding only the given framework routes.
+        A restricted judge route needs a startup or current workspace policy."""
         backend = self.backend
         async with backend._workspace_network_lock:
             if backend._workspace_routes and not routes:
@@ -226,8 +224,8 @@ class Runtime:
                 network = NetworkPolicyConfig()
             else:
                 config = backend.config
-                if not backend.network_restricted or not isinstance(
-                    config, NetworkPolicyConfig
+                if not isinstance(config, NetworkPolicyConfig) or not (
+                    backend.network_restricted or backend._started_restricted
                 ):
                     raise SandboxError(
                         f"runtime {self.name!r} started without a network policy, so it cannot take one"

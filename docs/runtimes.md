@@ -309,6 +309,6 @@ vf.TaskData(
 )
 ```
 
-Unset, isolated scoring runs under `TaskData.network` and shared scoring keeps the agent phase's network. Shared scoring can't restrict a runtime that started without a policy; use isolated scoring for that. A hook that needs a different policy at another point can call `runtime.set_network(policy)`, which enforces the policy as given on the whole runtime.
+With `ScoringConfig.network` unset, isolated scoring uses `TaskData.network` and shared scoring keeps the agent phase's network. If the workspace now restricts egress, shared scoring adds the managed judge endpoint to that policy even if the workspace started open. To apply a restricted policy with a managed judge when the workspace started open and remains open, use isolated scoring. A hook can call `runtime.set_network(policy)` to change the policy for the whole runtime.
 
 These egress rules govern processes inside the sandbox, not Python hooks running on the evaluator or tools running in separate containers. For provider-hosted server tools that execute outside the sandbox, verifiers forwards supported domain restrictions to web search tools and disables any provider tools it cannot constrain (see [Harbor network policies](harbor.md#network-policies)). By default, restricted runs also append a short notice to the agent's system prompt (or first user message when the harness cannot append a system prompt) explaining the network policy; pass `--no-env.agent.network-notice` if a benchmark requires the unmodified prompt verbatim.

@@ -381,7 +381,7 @@ class RuntimeBackend(ABC):
         self._setup_claimed = False
         self._workspace_routes: dict[object, tuple[str, ...]] = {}
         self._workspace_network_lock = asyncio.Lock()
-        self._startup_network: NetworkPolicyConfig | None = None
+        self._started_restricted: bool | None = None
         self._background: list[RuntimeProcess] = []
         self._stop_task: asyncio.Task[None] | None = None
         self.stopped = False
@@ -645,8 +645,9 @@ class RuntimeBackend(ABC):
             await self.prepare_execution([], effective)
         else:
             await self.prepare_execution(None)
+        if self._started_restricted is None:
+            self._started_restricted = self.network_restricted
         # The config describes task requirements; the trace records the applied rules.
-        self._startup_network = self._startup_network or self.config
         self.config = self.config.model_copy(update=network_fields(policy))
         self.info = self.info.model_copy(update=network_fields(effective))
 
@@ -665,8 +666,8 @@ class RuntimeBackend(ABC):
 
     @property
     def network_restricted(self) -> bool:
-        """Whether the runtime started with a network policy, even if later opened."""
-        config = self._startup_network or self.config
+        """Whether the current task policy filters egress."""
+        config = self.config
         return isinstance(config, NetworkPolicyConfig) and config.network_restricted
 
     @property
