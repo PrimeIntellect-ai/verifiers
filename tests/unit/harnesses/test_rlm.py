@@ -57,12 +57,52 @@ def test_rlm_stop_reason_survives_completion_and_serialization(reason, condition
     assert restored.is_format_violation is (condition == "format_violation")
 
 
-def _sent_contract(config: RLMHarnessConfig, runtime_config) -> dict:
+def _sent_contract(
+    config: RLMHarnessConfig, runtime_config, system_prompt: str | None = None
+) -> dict:
     runtime = SimpleNamespace(config=runtime_config, env={})
     metadata = RLMHarness(config)._runtime_metadata(
-        SimpleNamespace(model="m"), _trace(), runtime, "http://endpoint", "s", None
+        SimpleNamespace(model="m"),
+        _trace(),
+        runtime,
+        "http://endpoint",
+        "s",
+        system_prompt,
     )
     return metadata[RLM_RUNTIME_METADATA_KEY]
+
+
+def test_rlm_system_prompt_appends_by_default():
+    config = RLMHarnessConfig(id="rlm", append_to_system_prompt="extra")
+    payload = _sent_contract(config, DockerConfig(), "task instructions")
+    assert payload["append_to_system_prompt"] == "task instructions\n\nextra"
+    assert "system_prompt_override" not in payload
+
+
+def test_rlm_replaces_only_the_root_prompt():
+    config = RLMHarnessConfig(
+        id="rlm", system_prompt_mode="replace", leaf_append_to_system_prompt="leaf"
+    )
+    text = "  Custom instructions\n\nKeep {braces} intact.\n"
+    payload = _sent_contract(config, DockerConfig(), text)
+    assert payload["system_prompt_override"] == text
+    assert payload["append_to_system_prompt"] is None
+    assert payload["system_prompt_path"] is None
+    assert payload["leaf_append_to_system_prompt"] == "leaf"
+
+
+@pytest.mark.parametrize("text", [None, "", "  \n"])
+def test_rlm_replacement_requires_task_system_prompt(text):
+    config = RLMHarnessConfig(id="rlm", system_prompt_mode="replace")
+    with pytest.raises(ValueError, match="TaskData.system_prompt"):
+        _sent_contract(config, DockerConfig(), text)
+
+
+def test_rlm_rejects_replacing_and_appending():
+    with pytest.raises(ValueError, match="append_to_system_prompt"):
+        RLMHarnessConfig(
+            id="rlm", system_prompt_mode="replace", append_to_system_prompt="extra"
+        )
 
 
 def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
