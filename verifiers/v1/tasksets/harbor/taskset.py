@@ -19,6 +19,8 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -703,11 +705,11 @@ def cache_dir(config: HarborConfig) -> Path:
     if config.registry_url is not None:
         selector_parts.extend(("registry_url", config.registry_url))
 
-    name = config.dataset.replace("/", "_").replace("@", "_")
-    if len(selector_parts) > 1:
-        digest = hashlib.sha256("\0".join(selector_parts).encode()).hexdigest()[:12]
-        name = f"{name}_{digest}"
-    return CACHE / name
+    # The readable prefix alone cannot distinguish e.g. org/data_set from
+    # org/data@set. Never trust an older directory without a selector digest.
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", config.dataset)[:64]
+    digest = hashlib.sha256(json.dumps(selector_parts).encode()).hexdigest()
+    return CACHE / "verifiers-v2" / f"{prefix}-{digest}"
 
 
 def download_command(config: HarborConfig, output_dir: Path) -> list[str]:
@@ -739,9 +741,9 @@ def dataset_dir(config: HarborConfig) -> Path:
     if out.is_dir():
         return out
 
-    CACHE.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete CLI export to the cache.
-    with tempfile.TemporaryDirectory(dir=CACHE) as temp:
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         export_dir = Path(temp) / "export"
         command = download_command(config, export_dir)
         try:

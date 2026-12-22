@@ -62,6 +62,22 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     )
     assert acp_gemini.env["AGY_LLM_GATEWAY_MODELS"] == "google/gemini-3.8-flash"
 
+    with_mcp = await harness.prepare_acp(
+        non_gemini,
+        trace,
+        runtime,
+        "http://127.0.0.1:9999/v1",
+        "secret",
+        {"echo": "http://127.0.0.1:9998/mcp"},
+        data,
+    )
+    assert with_mcp.session_meta == {
+        "antigravity": {
+            "systemPrompt": {"append": "Be concise."},
+            "eagerMcpServers": ["echo"],
+        }
+    }
+
 
 async def test_antigravity_web_search_default_on_and_toggle() -> None:
     runtime = RecordingRuntime()
