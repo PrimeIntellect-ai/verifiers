@@ -18,7 +18,7 @@ from typing import Any
 
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
-from verifiers.v1.runtimes.backends.docker import cli, image_workdir
+from verifiers.v1.runtimes.backends.docker import can_share_workdir, cli, image_workdir
 from verifiers.v1.runtimes.base import SERVICE_PORT
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
@@ -310,10 +310,11 @@ async def compose_services(
                         await compose("build", workspace)
                         image = image or f"{project.config['name']}-{workspace}"
                     workdir = await image_workdir(image)
-                mounts = {m["target"] for m in service.get("volumes", [])}
-                if workdir == "/" or workdir in mounts:
+                mounts = [m["target"] for m in service.get("volumes", [])]
+                mounts.extend(m.partition(":")[0] for m in service.get("tmpfs", []))
+                if not can_share_workdir(workdir, mounts):
                     raise SandboxError(
-                        "Compose workspace volume requires a non-root workdir without another mount"
+                        "Compose workspace volume requires a non-root workdir without mounts at or below it"
                     )
                 volume = {
                     "type": "volume",

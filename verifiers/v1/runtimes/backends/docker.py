@@ -26,7 +26,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from pathlib import PurePosixPath
 from typing import ClassVar
 from urllib.parse import urlsplit
@@ -109,6 +109,13 @@ async def _run(action: str, *args: str) -> str:
 
 def _env_args(env: dict[str, str]) -> list[str]:
     return [f"--env={key}={value}" for key, value in env.items()]
+
+
+def can_share_workdir(workdir: str, mounts: Iterable[str]) -> bool:
+    root = PurePosixPath("/" + workdir.lstrip("/"))
+    return root != PurePosixPath("/") and not any(
+        PurePosixPath(path).is_relative_to(root) for path in mounts
+    )
 
 
 async def image_workdir(image: str) -> str:
@@ -335,7 +342,7 @@ class DockerBackend(RuntimeBackend):
             mount("bind", bind.source, target, *(readonly if bind.read_only else ()))
         if self._workspace_volume is not None:
             target = config.workdir or await image_workdir(config.image)
-            if target == "/" or target in config.mounts:
+            if not can_share_workdir(target, config.mounts):
                 self._workspace_volume = None
                 self._owns_workspace_volume = False
             else:
