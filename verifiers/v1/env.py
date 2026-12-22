@@ -16,7 +16,7 @@ from verifiers.v1.configs.agent import AgentConfig, agent_config_fields, resolve
 from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.errors import EnvError, boundary
-from verifiers.v1.interception import Interception, make_interception
+from verifiers.v1.interception import Interception, make_interception, tools_need_tunnel
 from verifiers.v1.mcp import SharedToolServer, serve_shared
 from verifiers.v1.restore import EpisodeCalls
 from verifiers.v1.runtimes import runtime_is_local
@@ -380,7 +380,10 @@ class Env(ABC, Generic[ConfigT]):
             serve_shared(servers, harness_is_local=local) as shared,
             make_interception(
                 self.config.interception,
-                requires_tunnel=not local,
+                requires_tunnel=not local
+                or tools_need_tunnel(
+                    self._task_cls.toolsets(self.taskset.config.task), shared.values()
+                ),
                 state_service_secrets=tuple(
                     server.state_secret
                     for server in shared.values()

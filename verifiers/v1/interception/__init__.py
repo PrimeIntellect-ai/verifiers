@@ -1,6 +1,5 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
 
 from verifiers.v1.configs.interception import (
     BaseInterceptionConfig,
@@ -16,11 +15,22 @@ from verifiers.v1.interception.pool import (
     StaticInterceptionPool,
 )
 from verifiers.v1.interception.server import InterceptionServer
-from verifiers.v1.runtimes import Runtime
+from verifiers.v1.mcp import SharedToolServer, Toolset
+from verifiers.v1.mcp.toolset import BaseToolsetConfig
+from verifiers.v1.runtimes import Runtime, runtime_is_local
 from verifiers.v1.session import RolloutSession
 
-if TYPE_CHECKING:
-    from verifiers.v1.mcp import SharedToolServer
+
+def tools_need_tunnel(
+    toolsets: Iterable[Toolset], shared: Iterable[SharedToolServer]
+) -> bool:
+    """Remote tool runtimes reach the evaluator's state endpoint independently."""
+    return any(s.runtime and not s.runtime.is_local for s in shared) or any(
+        isinstance(cfg := tool.config, BaseToolsetConfig)
+        and not cfg.url
+        and (getattr(cfg, "service", None) or not runtime_is_local(cfg.runtime))
+        for tool in toolsets
+    )
 
 
 def make_interception(
@@ -44,18 +54,17 @@ async def serve_interception(
     interception: Interception | None,
     runtime: Runtime,
     session: RolloutSession,
-    shared_tools: "dict[str, SharedToolServer]",
+    shared_tools: dict[str, SharedToolServer],
+    toolsets: Iterable[Toolset] = (),
 ) -> AsyncIterator[Slot]:
-    """A slot on the shared interception when one was injected (its owner keeps the
-    lifecycle), else on a per-rollout `InterceptionServer` owned — brought up and torn
-    down — by the caller's context."""
-    # A remote runtime cannot reach a loopback-only shared interception.
-    if interception is not None and (runtime.is_local or interception.requires_tunnel):
+    """Borrow the shared server only if every consumer can reach it."""
+    tunnel = not runtime.is_local or tools_need_tunnel(toolsets, shared_tools.values())
+    if interception is not None and (not tunnel or interception.requires_tunnel):
         async with interception.acquire(session) as slot:
             yield slot
         return
     server = InterceptionServer(
-        requires_tunnel=not runtime.is_local,
+        requires_tunnel=tunnel,
         state_service_secrets=tuple(
             tool.state_secret for tool in shared_tools.values() if tool.state_secret
         ),
@@ -78,4 +87,5 @@ __all__ = [
     "StaticInterceptionPoolConfig",
     "make_interception",
     "serve_interception",
+    "tools_need_tunnel",
 ]

@@ -672,7 +672,7 @@ class Rollout:
         ):
             session.reroute = self._reroute
         slot = await self._stack.enter_async_context(
-            serve_interception(self._interception, box, session, shared)
+            serve_interception(self._interception, box, session, shared, toolsets)
         )
         # A restored program keeps its loopback secret. Only its gateway
         # token and the workspace credentials change across restores.
