@@ -119,11 +119,8 @@ class TaskData(BaseModel):
 
     network: NetworkPolicyConfig | None = None
     """What the task's box may reach once the agent starts; None keeps the runtime's
-    policy. A policy here replaces a framework-only runtime policy (Prime's default), so
-    a task that needs the internet sets `allow=["*"]`. Against any other runtime policy it
-    combines with the runtime's rules: `allow=["*"]` leaves the runtime's allowlist
-    unchanged, concrete allowlists intersect with it, and blocklists merge. Unsupported
-    intersections are rejected, and a concrete allowlist cannot be combined with a
+    policy. A policy here replaces the runtime's own rules, so a task that needs the
+    internet sets `allow=["*"]`. A concrete allowlist cannot be combined with a
     blocklist. Prime runtimes accept host-level entries; Docker framework routes take
     precedence."""
 

@@ -26,14 +26,13 @@ def test_agent_network_replaces_the_tasks():
     assert resolve_scoring(task, agent).network == vf.NetworkPolicyConfig()
 
 
-def test_scoring_network_combines_with_the_runtimes_rules():
+def test_scoring_network_replaces_the_runtimes_rules():
     assert scoring_network(vf.DockerConfig(), PYPI).allow == ["pypi.org"]
     narrowed = vf.DockerConfig(allow=["pypi.org", "example.com"])
     opened = scoring_network(narrowed, vf.NetworkPolicyConfig())
-    assert opened.allow == ["pypi.org", "example.com"]
-    # As for `TaskData.network`, a concrete allowlist can't sit beside a blocklist.
-    with pytest.raises(ValueError):
-        scoring_network(vf.DockerConfig(block=["example.com"]), PYPI)
+    assert (opened.allow, opened.block) == (["*"], [])
+    blocked = scoring_network(vf.DockerConfig(block=["example.com"]), PYPI)
+    assert (blocked.allow, blocked.block) == (["pypi.org"], [])
 
 
 def test_scoring_network_needs_a_runtime_with_policies():

@@ -107,17 +107,17 @@ Harbor's effective agent network policy is applied on Docker and Prime VM runtim
 
 | Harbor mode | Task network setting |
 | --- | --- |
-| `public` | `network.allow = ["*"]`, leaving the evaluator runtime policy intact |
+| `public` | `network.allow = ["*"]` |
 | `no-network` | `network.allow = []`, allowing only framework connections |
 | `allowlist` | `network.allow = allowed_hosts` |
 
-A declared mode replaces Prime's default `allow = []` and narrows any other runtime policy. A `task.toml` that declares no mode, in `[agent]`, `[environment]` or the legacy `allow_internet`, sets no task policy, so it keeps the runtime's: offline on Prime by default.
+A declared mode replaces the runtime's policy. A `task.toml` that declares no mode, in `[agent]`, `[environment]` or the legacy `allow_internet`, sets no task policy, so it keeps the runtime's: offline on Prime by default.
 
 Task and harness setup runs online before network restrictions take effect. The policy is applied immediately before the agent launches and stays active through finalization and artifact collection, with model interception and MCP endpoints added automatically in allowlist and `no-network` modes.
 
 Grading follows Harbor's verifier phase policy: `[verifier].network_mode`, or the `[environment]` baseline when the verifier declares none. A separate verifier runs under it. A shared-box verifier grades under it when it restricts the network and the agent phase is restricted too, since the box must start with a policy to take one; otherwise shared grading opens the network. A task's `scoring.network` replaces it.
 
-When both the task and the runtime specify allowlists, only destinations permitted by both remain; blocklists combine across both, an empty allowlist (`no-network`) takes precedence, and nonempty allowlists cannot be combined with blocklists (see [runtimes](runtimes.md#network-policies) for runtime support).
+Nonempty allowlists cannot be combined with blocklists (see [runtimes](runtimes.md#network-policies) for runtime support).
 
 Because provider-hosted web tools execute outside the sandbox, verifiers translates supported host allowlists into provider domain rules for OpenAI Responses web search and Anthropic web search/fetch, disabling those tools whenever a policy cannot be translated without widening access; all other hosted tools and provider-held resources remain disabled under network restrictions. This prevents [certain reward hacks](https://www.primeintellect.ai/blog/universal-offline-sandbox-escape).
 

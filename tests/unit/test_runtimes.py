@@ -379,21 +379,31 @@ def test_a_runtime_override_keeps_its_own_policy(override, policy) -> None:
 
 
 @pytest.mark.parametrize(
-    "runtime_allow,task_network,policy",
+    "runtime_policy,task_network,policy",
     [
-        ([], None, ([], ["*"])),
-        ([], NetworkPolicyConfig(allow=["*"]), (["*"], [])),
-        ([], NetworkPolicyConfig(allow=["pypi.org"]), (["pypi.org"], [])),
-        (["*"], NetworkPolicyConfig(allow=[]), ([], ["*"])),
-        (["pypi.org"], NetworkPolicyConfig(allow=["*"]), (["pypi.org"], [])),
-        (["pypi.org"], NetworkPolicyConfig(allow=["example.com"]), ([], ["*"])),
+        ({}, None, ([], ["*"])),
+        ({"block": ["example.com"]}, None, (["*"], ["example.com"])),
+        ({}, NetworkPolicyConfig(allow=["*"]), (["*"], [])),
+        ({}, NetworkPolicyConfig(allow=["pypi.org"]), (["pypi.org"], [])),
+        ({"allow": ["*"]}, NetworkPolicyConfig(allow=[]), ([], ["*"])),
+        ({"allow": ["pypi.org"]}, NetworkPolicyConfig(allow=["*"]), (["*"], [])),
+        (
+            {"allow": ["pypi.org"]},
+            NetworkPolicyConfig(allow=["example.com"]),
+            (["example.com"], []),
+        ),
+        (
+            {"block": ["example.com"]},
+            NetworkPolicyConfig(allow=["pypi.org"]),
+            (["pypi.org"], []),
+        ),
     ],
 )
-def test_a_task_policy_widens_only_a_framework_only_runtime(
-    runtime_allow, task_network, policy
+def test_a_task_policy_replaces_the_runtimes(
+    runtime_policy, task_network, policy
 ) -> None:
     config = resolve_runtime_config(
-        vf.PrimeConfig(allow=runtime_allow), task(network=task_network)
+        vf.PrimeConfig(**runtime_policy), task(network=task_network)
     )
     assert isinstance(config, vf.PrimeConfig)
     assert (config.allow, config.block) == policy
