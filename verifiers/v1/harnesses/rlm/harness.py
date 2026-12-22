@@ -65,7 +65,7 @@ class CompactionConfig(BaseConfig):
     nano-rlm's default."""
     max_attempts: PositiveInt | None = None
     """Summary-generation attempts within one compaction cycle; `None` =
-    nano-rlm's default (5). Set 1 for training without summary resampling."""
+    nano-rlm's default (5). Training mode uses one attempt."""
 
 
 class RLMHarnessConfig(HarnessConfig):
@@ -75,10 +75,11 @@ class RLMHarnessConfig(HarnessConfig):
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
-    training_mode: bool = False
+    training_mode: bool = True
     """Use one compaction attempt and disable automatic continuation nudges and
     runtime coaching. A normal stop with an empty reply ends with a format
-    violation."""
+    violation. Set false to allow summary retries, continuation nudges, and
+    runtime coaching."""
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
