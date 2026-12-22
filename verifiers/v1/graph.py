@@ -165,6 +165,9 @@ class MessageNode(BaseModel):
     nodes only. The arrays serialize as raw-byte `__nd__` dictionaries.
     """
 
+    score_head_ids: SkipJsonSchema[np.ndarray | None] = None
+    score_head_logprobs: SkipJsonSchema[np.ndarray | None] = None
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @field_serializer(
@@ -227,12 +230,14 @@ class MessageNode(BaseModel):
             },
         )
 
-    @field_serializer("routed_experts")
+    @field_serializer("routed_experts", "score_head_ids", "score_head_logprobs")
     def serialize_ndarray_field(self, arr: np.ndarray | None) -> dict | None:
         """Integer array -> raw-bytes `__nd__` dict so it rides the wire (numpy can't JSON)."""
         return None if arr is None else _encode_ndarray(arr)
 
-    @field_validator("routed_experts", mode="before")
+    @field_validator(
+        "routed_experts", "score_head_ids", "score_head_logprobs", mode="before"
+    )
     @classmethod
     def deserialize_ndarray_field(cls, value: Any) -> np.ndarray | None:
         if value is None or isinstance(value, np.ndarray):
@@ -918,6 +923,17 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     _attribute_sampling_mask(
         trace, assistant_id, tokens.sampling_mask if tokens else None
     )
+
+    if tokens is not None and tokens.score_head is not None:
+        node = trace.nodes[assistant_id]
+        if len(tokens.score_head) != sum(node.mask):
+            raise ValueError("Score-centering rows must align with sampled tokens")
+        node.score_head_ids = np.asarray(
+            [row[0] for row in tokens.score_head], dtype=np.int32
+        )
+        node.score_head_logprobs = np.asarray(
+            [row[1] for row in tokens.score_head], dtype=np.float32
+        )
 
     return assistant_id
 

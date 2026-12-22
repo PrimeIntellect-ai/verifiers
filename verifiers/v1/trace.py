@@ -46,6 +46,8 @@ EXCLUDE_FIELDS: dict = {
             "multi_modal_data",
             "routed_experts",
             "sampling_mask",
+            "score_head_ids",
+            "score_head_logprobs",
         }
     }
 }
