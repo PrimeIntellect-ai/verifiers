@@ -362,12 +362,16 @@ async def test_local_compose_needs_trust() -> None:
             pass
 
 
-def test_prime_egress_defaults_to_framework_only() -> None:
-    config = vf.PrimeConfig()
+@pytest.mark.parametrize(
+    "config_class", [NetworkPolicyConfig, vf.DockerConfig, vf.PrimeConfig]
+)
+def test_egress_defaults_to_framework_only(config_class) -> None:
+    config = config_class()
     assert (config.allow, config.block) == ([], ["*"])
-    assert vf.PrimeConfig(block=["example.com"]).allow == ["*"]
+    assert config_class(block=["example.com"]).allow == ["*"]
 
 
+@pytest.mark.parametrize("runtime_type", ["docker", "prime"])
 @pytest.mark.parametrize(
     "override,policy",
     [
@@ -376,8 +380,10 @@ def test_prime_egress_defaults_to_framework_only() -> None:
         ({"allow": ["pypi.org"]}, (["pypi.org"], [])),
     ],
 )
-def test_a_runtime_override_keeps_its_own_policy(override, policy) -> None:
-    raw = {"runtime": {"type": "prime", **override}}
+def test_a_runtime_override_keeps_its_own_policy(
+    runtime_type, override, policy
+) -> None:
+    raw = {"runtime": {"type": runtime_type, **override}}
     agent = vf.AgentConfig.model_validate(merge_defaults(vf.AgentConfig(), raw))
     assert (agent.runtime.allow, agent.runtime.block) == policy
 
