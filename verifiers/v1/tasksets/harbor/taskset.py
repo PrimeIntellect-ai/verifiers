@@ -200,6 +200,7 @@ class HarborData(TaskData):
 class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     """Stage and run Harbor's verifier inside the task's live runtime."""
 
+    config: HarborTaskConfig
     verifier_staged: bool = False
 
     def __init__(self, data: HarborData, config: HarborTaskConfig | None = None):
