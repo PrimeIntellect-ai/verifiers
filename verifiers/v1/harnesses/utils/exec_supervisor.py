@@ -4,10 +4,10 @@ import ctypes as c
 import errno
 import json
 import os
-import shutil
 import signal
 import struct
 import sys
+import zipfile
 from pathlib import Path
 
 libc = c.CDLL(None, use_errno=True)
@@ -32,7 +32,7 @@ def ptrace(op, pid, data=0):
         raise OSError(c.get_errno(), os.strerror(c.get_errno()))
 
 
-def start(command):
+def start(executable, argv):
     # Classic BPF over seccomp_data. The slim harness images lack libseccomp.
     insns = [
         (0x20, 0, 0, 4),  # arch
@@ -48,7 +48,7 @@ def start(command):
     program = struct.pack("HP", len(insns), c.addressof(code))
     if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
         raise OSError(c.get_errno(), "cannot enable exec tracing")
-    os.execv(command[0], command)
+    os.execv(executable, argv)
 
 
 def string(mem, address):
@@ -180,7 +180,7 @@ def intercept(pid, role, policy):
         return "remote"
 
 
-def supervise(command, policy):
+def supervise(policy):
     # LISTEN requires SEIZE. Keep the child blocked until tracing is active;
     # EOF without a byte means the supervisor failed to attach.
     reader, writer = os.pipe()
@@ -190,7 +190,8 @@ def supervise(command, policy):
         if not os.read(reader, 1):
             os._exit(1)
         os.close(reader)
-        start(command)
+        _, executable, argv, _ = policy["edges"][0]
+        start(executable, argv)
     os.close(reader)
     with os.fdopen(writer, "wb") as ready:
         options = EXITKILL | sum(1 << i for i in (FORK, VFORK, CLONE, EXEC, SECCOMP))
@@ -245,12 +246,9 @@ def supervise(command, policy):
 if __name__ == "__main__":
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         raise SystemExit("requires Linux x86-64")
-    policy = json.loads(Path(sys.argv[1]).read_text())
-    command = policy["command"]
-    command[0] = shutil.which(command[0]) or command[0]
+    with zipfile.ZipFile(Path(__file__).parent) as app:
+        policy = json.loads(app.read("policy.json"))
     control = os.fstat(0)
-    policy["relay"][0] = sys.executable
     policy["control"] = [control.st_dev, control.st_ino]
-    policy["edges"].append(["init", command[0], command, "root"])
-    rc = supervise(command, policy)
+    rc = supervise(policy)
     sys.exit(rc if rc >= 0 else 128 - rc)

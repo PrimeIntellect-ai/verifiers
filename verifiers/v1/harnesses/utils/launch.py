@@ -1,5 +1,7 @@
 import asyncio
+import io
 import json
+import zipfile
 from abc import abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
@@ -157,9 +159,9 @@ def local_exec(
     source: str, target: str, command: str, *args: str, prefix: bool = False
 ) -> LocalExec:
     """Pin both argv[0] and the executable path in the dedicated CLI images."""
-    argv = [command, *args]
     bindir = "/usr/local/bin" if command in ("node", "python3") else "/usr/bin"
     path = command if command.startswith("/") else f"{bindir}/{command}"
+    argv = [path if source == "init" else command, *args]
     return source, path, {"prefix": argv} if prefix else argv, target
 
 
@@ -169,14 +171,17 @@ async def stage_supervisor(
     edges: Sequence[LocalExec] = (),
     adapter: ModuleType | None = None,
 ) -> list[str]:
-    """Keep only the trusted root and its declared launcher transitions local."""
+    """Bundle the evaluator's launch policy with the supervisor, outside argv and PATH."""
     relay = await stage_process_proxy(env, adapter)
-    return await stage_program(
-        env.harness,
-        python_program(Path(__file__).with_name("exec_supervisor.py")),
-        {"command": command, "edges": edges, "relay": [*relay, "--exec"]},
-        prefix=f"{env.agent_dir}/supervisor",
-    )
+    relay[0] = "/usr/local/bin/python3" if relay[0] == "python3" else relay[0]
+    root = local_exec("init", "root", *command)
+    policy = {"edges": [root, *edges], "relay": [*relay, "--exec"]}
+    data = io.BytesIO(python_program(Path(__file__).with_name("exec_supervisor.py")))
+    with zipfile.ZipFile(data, "a") as app:
+        app.writestr("policy.json", json.dumps(policy))
+    path = f"{env.agent_dir}/supervisor.pyz"
+    await env.harness.write(path, data.getvalue())
+    return [relay[0], "-I", "-u", path]
 
 
 class MountedACPHarness(ACPHarness[ConfigT]):
