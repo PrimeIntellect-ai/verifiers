@@ -45,7 +45,8 @@ class FakeClient:
         (PrimeConfig(checkpoint="ckpt"), {}),
     ],
 )
-def test_only_unrestricted_fresh_boxes_ask_for_allow_all(config, lists):
+def test_only_unrestricted_fresh_boxes_ask_for_allow_all(monkeypatch, config, lists):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     request = PrimeBackend(config)._create_request("scope")
     sent = request.model_dump(
         include={"network_allowlist", "network_denylist"}, exclude_none=True
