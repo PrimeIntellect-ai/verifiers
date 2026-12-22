@@ -20,9 +20,12 @@ import re
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import orjson
+from pydantic_core import from_json, to_json
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 BLOBS_DIR = "blobs"
 BLOB_SCHEME = "vf-blob://"
@@ -75,6 +78,9 @@ def _has_symlink(blobs_dir: Path, shard: Path, target: Path) -> bool:
     return blobs_dir.is_symlink() or shard.is_symlink() or target.is_symlink()
 
 
+_ASCII_WHITESPACE = str.maketrans("", "", " \t\r\n")
+
+
 def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     """Return `(raw_bytes, mime, ext)` for a valid raster `data:image/...;base64,...` URI, else None."""
     if not uri.startswith(DATA_IMAGE_PREFIX):
@@ -86,8 +92,9 @@ def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     ext = _MIME_TO_EXT.get(mime)
     if ext is None:
         return None
+    payload = match.group(2).translate(_ASCII_WHITESPACE)
     try:
-        raw = base64.b64decode(match.group(2), validate=False)
+        raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         return None
     if not raw:
@@ -127,36 +134,43 @@ def store_data_uri(blobs_dir: Path, uri: str) -> str:
     return f"{BLOB_SCHEME}{name}"
 
 
+def _map_uris(
+    value: Any, prefix: str, replace: Callable[[str], str], cache: dict[str, str]
+) -> Any:
+    """Transform matching string values, copying only containers on changed paths."""
+    if isinstance(value, str):
+        if not value.startswith(prefix):
+            return value
+        if (cached := cache.get(value)) is not None:
+            return cached
+        result = replace(value)
+        if result is not value:
+            cache[value] = result
+        return result
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, list):
+        items = enumerate(value)
+    else:
+        return value
+    out = value
+    for key, child in items:
+        mapped = _map_uris(child, prefix, replace, cache)
+        if mapped is not child:
+            if out is value:
+                out = dict(value) if isinstance(value, dict) else list(value)
+            out[key] = mapped
+    return out
+
+
 def externalize_blobs(value: Any, blobs_dir: Path) -> Any:
-    """Walk `value` and replace every inline raster `data:image/...;base64,...` string with its `vf-blob://` URI.
+    """Store each distinct inline raster URI once per traversal and replace it with a blob reference.
 
     Returns the original container untouched when no descendant changed.
     """
-    if isinstance(value, str):
-        return store_data_uri(blobs_dir, value)
-    if isinstance(value, dict):
-        changed = False
-        out: dict[Any, Any] | None = None
-        for k, v in value.items():
-            nv = externalize_blobs(v, blobs_dir)
-            if nv is not v:
-                if out is None:
-                    out = dict(value)
-                out[k] = nv
-                changed = True
-        return out if changed else value
-    if isinstance(value, list):
-        changed = False
-        out_list: list[Any] | None = None
-        for i, v in enumerate(value):
-            nv = externalize_blobs(v, blobs_dir)
-            if nv is not v:
-                if out_list is None:
-                    out_list = list(value)
-                out_list[i] = nv
-                changed = True
-        return out_list if changed else value
-    return value
+    return _map_uris(
+        value, DATA_IMAGE_PREFIX, lambda uri: store_data_uri(blobs_dir, uri), {}
+    )
 
 
 def blob_path(root: Path, name: str) -> Path | None:
@@ -206,46 +220,6 @@ def resolve_image_url(root: Path, uri: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
-def _rehydrate(value: Any, root: Path, cache: dict[str, str], *, strict: bool) -> Any:
-    if isinstance(value, str):
-        if not value.startswith(BLOB_SCHEME):
-            return value
-        if (cached := cache.get(value)) is not None:
-            return cached
-        name = value[len(BLOB_SCHEME) :]
-        path = blob_path(root, name)
-        if path is None:
-            if strict:
-                raise FileNotFoundError(f"missing or invalid blob: {value!r}")
-            return value
-        resolved = f"data:{blob_media_type(name)};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
-        cache[value] = resolved
-        return resolved
-    if isinstance(value, dict):
-        changed = False
-        out: dict[Any, Any] | None = None
-        for k, v in value.items():
-            nv = _rehydrate(v, root, cache, strict=strict)
-            if nv is not v:
-                if out is None:
-                    out = dict(value)
-                out[k] = nv
-                changed = True
-        return out if changed else value
-    if isinstance(value, list):
-        changed = False
-        out_list: list[Any] | None = None
-        for i, v in enumerate(value):
-            nv = _rehydrate(v, root, cache, strict=strict)
-            if nv is not v:
-                if out_list is None:
-                    out_list = list(value)
-                out_list[i] = nv
-                changed = True
-        return out_list if changed else value
-    return value
-
-
 def rehydrate_blobs(value: Any, root: Path, *, strict: bool = True) -> Any:
     """Replace `vf-blob://` references in `value` with self-contained `data:image/...;base64,...` URIs.
 
@@ -253,14 +227,25 @@ def rehydrate_blobs(value: Any, root: Path, *, strict: bool = True) -> Any:
     is read and base64-encoded once per call; containers without blob references are returned
     untouched. Raises `FileNotFoundError` when `strict=True` (default) and a referenced blob is missing.
     """
-    return _rehydrate(value, root, {}, strict=strict)
+
+    def resolve(uri: str) -> str:
+        try:
+            return resolve_image_url(root, uri)
+        except FileNotFoundError:
+            if strict:
+                raise
+            return uri
+
+    return _map_uris(value, BLOB_SCHEME, resolve, {})
 
 
 def rehydrate_json_bytes(data: bytes, root: Path, *, strict: bool = True) -> bytes:
     """Rehydrate any `vf-blob://` references inside serialized episode/trace JSON bytes.
 
-    Zero-overhead fast path when `b"vf-blob://"` is absent.
+    Skip JSON parsing when the payload contains no blob references.
     """
     if b"vf-blob://" not in data:
         return data
-    return orjson.dumps(rehydrate_blobs(orjson.loads(data), root, strict=strict))
+    return to_json(
+        rehydrate_blobs(from_json(data), root, strict=strict), inf_nan_mode="null"
+    )

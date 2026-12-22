@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+requires = ["hatchling==1.33.0", "hatch-vcs==0.5.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -36,7 +36,6 @@ dependencies = [
     "prime-sandboxes>=0.5.20",
     "pydantic>=2.12.3",
     "tenacity>=8.5.0",
-    "orjson>=3.10.0",
     "httpx>=0.27.0",
     "httpx2>=2.12.0",
     "h11>=0.16.0",
@@ -45,7 +44,7 @@ dependencies = [
     "prime-pydantic-config[toml]>=0.4.3",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
-    "renderers[multimodal]>=0.3.0",
+    "renderers[multimodal]>=0.4.1",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",
 ]
@@ -59,9 +58,7 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-xdist>=3.8.0",
 ]
-# V1 examples and support packages, resolved from their local sources below.
-# Installed by default (tool.uv.default-groups) so the v1 CLIs (eval <id>, validate) run straight
-# from this repo. The built-in tasksets/harnesses ship inside verifiers (verifiers/v1/...).
+# Install local tasksets by default for vf-run, vf-validate and vf-debug.
 examples = [
     "compact",
     "gsm8k",
@@ -96,7 +93,7 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
-constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0"]
+constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "transformers>=5.22.2"]
 # gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
 override-dependencies = ["pillow>=13.0.0"]
 preview = true
@@ -268,6 +265,6 @@ unknown-argument = "warn"
 redundant-cast = "ignore"
 
 [tool.ty.src]
-# verifiers/v1 is vendored (heavily typed upstream for a different checker); it is not part
-# of verifiers' ty gate. environments/ are user-authored envs, also out of scope.
+# Style checks v1 separately against the PR base with scripts/check_v1_types.py.
 exclude = ["environments", "verifiers/v1"]
+

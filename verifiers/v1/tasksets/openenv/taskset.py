@@ -45,7 +45,9 @@ class OpenEnvConfig(vf.TasksetConfig):
 
 
 class OpenEnvTask(vf.Task[OpenEnvData]):
-    pass
+    def passed(self, trace: vf.Trace) -> None:
+        # Each OpenEnv env sums rewards on its own scale; a task for one env defines success.
+        return None
 
 
 def parse_action(message: str, action_schema: dict[str, Any]) -> dict[str, Any]:

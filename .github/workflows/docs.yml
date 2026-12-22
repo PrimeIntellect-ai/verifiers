@@ -3,7 +3,7 @@ name: Docs
 on:
   push:
     tags:
-      # Sync docs on stable releases only, not on every commit to main.
+      # Sync v* tags except those containing "dev". Release candidates also match.
       - 'v*'
       - '!v*dev*'
   workflow_dispatch:
