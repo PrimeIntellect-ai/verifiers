@@ -3,7 +3,9 @@
 import json
 import shlex
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import Field
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
@@ -44,6 +46,23 @@ class PiHarnessConfig(HarnessConfig):
     ] = "chat_completions"
     supports_developer_role: bool | None = None
     """Override Pi's chat-completions role detection for custom model endpoints."""
+    context_window: int | None = Field(None, gt=0)
+    """Optional `contextWindow` written to `models.json` to control auto-compaction trigger length."""
+    compaction: dict[str, Any] | None = None
+    """Compaction settings written to `settings.json` (`compaction`, e.g. `{"enabled": True, "reserveTokens": 16384}`)."""
+    settings: dict[str, Any] = Field(default_factory=dict)
+    """Extra `settings.json` entries merged beneath `compaction`."""
+
+    def resolved_settings(self) -> dict[str, Any]:
+        merged = dict(self.settings)
+        if self.compaction is not None:
+            existing = merged.get("compaction")
+            merged["compaction"] = (
+                {**existing, **self.compaction}
+                if isinstance(existing, dict)
+                else dict(self.compaction)
+            )
+        return merged
 
 
 class PiHarness(ACPHarness[PiHarnessConfig]):
@@ -120,6 +139,11 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             "reasoning": reasoning,
             "input": ["text", "image"],
             **(
+                {"contextWindow": self.config.context_window}
+                if self.config.context_window is not None
+                else {}
+            ),
+            **(
                 {"compat": {"sessionAffinityFormat": "openai-nosession"}}
                 if self.config.dialect == "responses"
                 else {}
@@ -148,6 +172,11 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             }
         }
         await runtime.write(f"{agent_dir}/models.json", json.dumps(models).encode())
+        if agent_settings := self.config.resolved_settings():
+            await runtime.write(
+                f"{agent_dir}/settings.json",
+                json.dumps(agent_settings).encode(),
+            )
 
         if mcp_urls:
             mcp_headers = self.config.resolve_mcp_headers(mcp_urls)

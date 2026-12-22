@@ -2,7 +2,9 @@
 
 import hashlib
 import json
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import Field, model_validator
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
@@ -22,10 +24,58 @@ logger = get_logger(__name__)
 GITHUB_RELEASE_URL = (
     "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
 )
-PRIME_AGENT_COMMIT: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = (
-    "f607828c5d60fb5d49470f638a214855f30857ff"
-)
-PRIME_AGENT_VERSION = "0.10.10"
+PrimeAgentVersion = Literal["0.9.8", "0.10.2", "0.10.5", "0.10.7", "0.10.10"]
+
+PRIME_AGENT_RELEASES: dict[str, tuple[str, dict[str, str]]] = {
+    "0.9.8": (
+        "7d442aafa985f9342134fac16c2ef41f03fb45c1",
+        {
+            "linux-x64": "83fb09129bf78e3e60268212cd70932166591b15188caa70c1b0efbcc76235e2",
+            "linux-arm64": "88a98ceff22d56f9a28ad8c41f38857f6586165f06761641f2190b0d5f8e4626",
+            "darwin-x64": "0ddac4fa06eb47043f661bee8da8d16d9a7d740a09adb8269d12bf3a76ded87a",
+            "darwin-arm64": "078c9abd519978ef27f6404367e37a2981267db47f1b95b60940ea7fe6ead8b9",
+        },
+    ),
+    "0.10.2": (
+        "ea9d9602ec0938d9e454e8963107cd85af1565c6",
+        {
+            "linux-x64": "09659961dfde201cc39f1e69b607385d708da3e591f267a4fea04970afb8b005",
+            "linux-arm64": "cd31de3a52dac3bdee44b723f10341cc5255f135acbcde8894575e324fa852b7",
+            "darwin-x64": "32683ec045940093f6fea66ad234894f0361fd7c466932365c09097edf97499a",
+            "darwin-arm64": "2f0894811f8ba047eb1874cc1d7392f45c0d6135be6090e7601983de17a6d1d7",
+        },
+    ),
+    "0.10.5": (
+        "033eea1705c5ae953fe7cd7a5e7e7c45317e0dfe",
+        {
+            "linux-x64": "b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3",
+            "linux-arm64": "8ddee5f1ed1a4443829944117509212f1294abbf0cbed22765f8a6efefaa2516",
+            "darwin-x64": "2a19423b21e79ac45050a246a18d507db66801072437e321b1f7063c6bcf9a4b",
+            "darwin-arm64": "6eb082c66f5259b953c38f21c72055d11942fa61372718a5eab25603247bd49c",
+        },
+    ),
+    "0.10.7": (
+        "e955fba0803be8450ade01644e3d8082052ae763",
+        {
+            "linux-x64": "a14141f82aebc88c98f0bc9c78a3def758c5c9d8851acdddcacae1ea337bd600",
+            "linux-arm64": "2fdaff57954552d3d638b6ca5fc832af7b336aed1b34a680758844cf93203167",
+            "darwin-x64": "81067d60469593395e73ad17ef64292cab736db676f932ddfb1bcd3e8f672c76",
+            "darwin-arm64": "704e23ec7d18336b1e7bf581f7b6445d34f7c80ad91a5690e58f5353f3f07f64",
+        },
+    ),
+    "0.10.10": (
+        "f607828c5d60fb5d49470f638a214855f30857ff",
+        {
+            "linux-x64": "e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2",
+            "linux-arm64": "b4e87d833e01f18b890d3d49a8f5a1ba2b69a3ddd5b1591b19b9873a60f85527",
+            "darwin-x64": "46b12867414923178c72f5d5f328c2e53648efe40bd09085b356ba7d8e48080d",
+            "darwin-arm64": "ded8f71d6498a5e7bad968da1db99bf4d7b11447f2104fab5772426fdcd7a0a5",
+        },
+    ),
+}
+_COMMIT_TO_VERSION = {commit: ver for ver, (commit, _) in PRIME_AGENT_RELEASES.items()}
+PRIME_AGENT_VERSION: PrimeAgentVersion = "0.10.10"
+PRIME_AGENT_COMMIT = PRIME_AGENT_RELEASES[PRIME_AGENT_VERSION][0]
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 STATE_ROOT = "/tmp/vf-prime-agent-runs"
 LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
@@ -42,10 +92,10 @@ prefix="$AGENT_PRIME_AGENT_DIR/$PRIME_AGENT_COMMIT"
 rm -f "$prefix/.ready"
 if [ ! -x "$prefix/bin/prime-agent" ]; then
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) platform=linux-x64; sha=e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2 ;;
-        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha=b4e87d833e01f18b890d3d49a8f5a1ba2b69a3ddd5b1591b19b9873a60f85527 ;;
-        Darwin-x86_64) platform=darwin-x64; sha=46b12867414923178c72f5d5f328c2e53648efe40bd09085b356ba7d8e48080d ;;
-        Darwin-arm64) platform=darwin-arm64; sha=ded8f71d6498a5e7bad968da1db99bf4d7b11447f2104fab5772426fdcd7a0a5 ;;
+        Linux-x86_64) platform=linux-x64; sha="$PRIME_AGENT_SHA_LINUX_X64" ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64; sha="$PRIME_AGENT_SHA_LINUX_ARM64" ;;
+        Darwin-x86_64) platform=darwin-x64; sha="$PRIME_AGENT_SHA_DARWIN_X64" ;;
+        Darwin-arm64) platform=darwin-arm64; sha="$PRIME_AGENT_SHA_DARWIN_ARM64" ;;
         *) echo "unsupported prime-agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
     esac
     release_url="$AGENT_PRIME_AGENT_GITHUB_RELEASE_URL/v$PRIME_AGENT_RELEASE_VERSION"
@@ -72,16 +122,57 @@ touch "$prefix/.ready"
 
 
 class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = PRIME_AGENT_COMMIT
-    """Prime Agent release commit to install."""
+    version: PrimeAgentVersion = PRIME_AGENT_VERSION
+    """Pinned Prime Agent stable release version to install."""
+    commit: str | None = None
+    """Release commit SHA (resolved automatically from `version` when omitted)."""
+
+    @model_validator(mode="after")
+    def _resolve_release(self):
+        if "commit" in self.model_fields_set and self.commit is not None:
+            matched = _COMMIT_TO_VERSION.get(self.commit)
+            if matched is None:
+                raise ValueError(
+                    f"Unknown prime-agent commit {self.commit!r}; supported versions: {sorted(PRIME_AGENT_RELEASES)}"
+                )
+            if "version" in self.model_fields_set and self.version != matched:
+                raise ValueError(
+                    f"prime-agent version {self.version!r} does not match commit {self.commit!r} (expected {matched!r})"
+                )
+            self.version = matched  # type: ignore[assignment]
+        self.commit = PRIME_AGENT_RELEASES[self.version][0]
+        return self
 
     autonomous: bool = False
     """Enable Prime Agent's autonomous continuation loop."""
+    rlm_max_depth: int | None = Field(None, ge=0)
+    """Maximum subagent recursion depth written to `settings.json` (`rlmMaxDepth`; 0 disables subagents)."""
+    subagent_effort: Literal["off", "low", "medium", "high"] | None = None
+    """Subagent delegation effort passed via `--subagent-effort`."""
+    context_window: int | None = Field(None, gt=0)
+    """Optional `contextWindow` written to `models.json` to control auto-compaction trigger length."""
+    compaction: dict[str, Any] | None = None
+    """Compaction settings written to `settings.json` (`compaction`, e.g. `{"enabled": True, "reserveTokens": 16384}`)."""
+    settings: dict[str, Any] = Field(default_factory=dict)
+    """Extra `settings.json` entries merged beneath `rlm_max_depth` and `compaction`."""
     api: str | None = None
     """The API Prime Agent speaks to the model's provider, e.g. `openai-completions` for an
     OpenAI-compatible endpoint that serves only chat completions. Unset, Prime Agent picks the
     provider's native API (Responses for `openai`)."""
     dialect: Literal["auto"] = "auto"
+
+    def resolved_settings(self) -> dict[str, Any]:
+        merged = dict(self.settings)
+        if self.rlm_max_depth is not None:
+            merged["rlmMaxDepth"] = self.rlm_max_depth
+        if self.compaction is not None:
+            existing = merged.get("compaction")
+            merged["compaction"] = (
+                {**existing, **self.compaction}
+                if isinstance(existing, dict)
+                else dict(self.compaction)
+            )
+        return merged
 
 
 class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
@@ -149,8 +240,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         statuses.append(status)
 
     async def setup(self, runtime: Runtime) -> None:
-        logger.debug("Ensuring prime-agent %s is installed", self.config.commit)
-        ready = f"{PRIME_AGENT_DIR}/{self.config.commit}/.ready"
+        commit, shas = PRIME_AGENT_RELEASES[self.config.version]
+        logger.debug(
+            "Ensuring prime-agent %s (%s) is installed", self.config.version, commit
+        )
+        ready = f"{PRIME_AGENT_DIR}/{commit}/.ready"
         await ensure_installed(
             runtime,
             directory=PRIME_AGENT_DIR,
@@ -166,11 +260,15 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 **self.config.resolved_env,
                 "AGENT_PRIME_AGENT_DIR": PRIME_AGENT_DIR,
                 "AGENT_PRIME_AGENT_GITHUB_RELEASE_URL": GITHUB_RELEASE_URL,
-                "PRIME_AGENT_COMMIT": self.config.commit,
-                "PRIME_AGENT_RELEASE_VERSION": PRIME_AGENT_VERSION,
+                "PRIME_AGENT_COMMIT": commit,
+                "PRIME_AGENT_RELEASE_VERSION": self.config.version,
+                "PRIME_AGENT_SHA_LINUX_X64": shas["linux-x64"],
+                "PRIME_AGENT_SHA_LINUX_ARM64": shas["linux-arm64"],
+                "PRIME_AGENT_SHA_DARWIN_X64": shas["darwin-x64"],
+                "PRIME_AGENT_SHA_DARWIN_ARM64": shas["darwin-arm64"],
                 "PRIME_AGENT_KERNEL_VENV": self._kernel_venv(),
             },
-            label="prime-agent",
+            label=f"prime-agent-{self.config.version}",
         )
         await super().setup(runtime)
 
@@ -231,6 +329,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                             "id": model,
                             "reasoning": reasoning,
                             "input": ["text", "image"],
+                            **(
+                                {"contextWindow": self.config.context_window}
+                                if self.config.context_window is not None
+                                else {}
+                            ),
                         }
                     ],
                 }
@@ -242,6 +345,27 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         if secured.exit_code != 0:
             raise RuntimeError(
                 f"prime-agent model config chmod failed: {secured.stderr.strip()[-500:]}"
+            )
+
+        agent_settings = dict(self.config.resolved_settings())
+        if mcp_urls:
+            mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+            agent_settings["mcpServers"] = {
+                name: {
+                    "type": "http",
+                    "url": url,
+                    **(
+                        {"headers": mcp_headers[name]}
+                        if mcp_headers.get(name)
+                        else {}
+                    ),
+                }
+                for name, url in mcp_urls.items()
+            }
+        if agent_settings:
+            await runtime.write(
+                f"{agent_dir}/settings.json",
+                json.dumps(agent_settings).encode(),
             )
 
         system_prompt, prompt = self.resolve_prompt(data)
@@ -260,6 +384,8 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         ]
         if self.config.autonomous:
             args.append("--autonomous")
+        if self.config.subagent_effort is not None:
+            args += ["--subagent-effort", self.config.subagent_effort]
         for skill in self.config.skills:
             args += ["--skill", skill_destination(skill, skills_dir)]
         if system_prompt:
