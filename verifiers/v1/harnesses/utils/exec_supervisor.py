@@ -8,8 +8,9 @@ import signal
 import struct
 import sys
 import zipfile
-from pathlib import Path
 
+ZIPAPP = os.path.dirname(__file__)
+OPENCLAW_WRAPPER = 'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"'
 libc = c.CDLL(None, use_errno=True)
 CONT, GETREGS, SETREGS = 7, 12, 13
 GETEVENTMSG, SEIZE, LISTEN = 0x4201, 0x4206, 0x4208
@@ -48,6 +49,8 @@ def start(executable, argv):
     program = struct.pack("HP", len(insns), c.addressof(code))
     if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
         raise OSError(c.get_errno(), "cannot enable exec tracing")
+    # The zipapp is a file, so only PATH searches try it as a directory.
+    os.environ["PATH"] = f"{ZIPAPP}:{os.environ.get('PATH', os.defpath)}"
     os.execv(executable, argv)
 
 
@@ -56,7 +59,7 @@ def string(mem, address):
     while len(data) < 131072:
         part = os.pread(mem, 4096, address + len(data))
         if not part:
-            break
+            raise OSError(errno.EFAULT, "unreadable exec string")
         data.extend(part.partition(b"\0")[0])
         if b"\0" in part:
             return os.fsdecode(bytes(data))
@@ -124,6 +127,25 @@ def intercept(pid, role, policy):
             path = string(mem, regs.rsi if at else regs.rdi)
             pointers = list(argv_at(mem, regs.rdx if at else regs.rsi))
             argv = [string(mem, p) for p in pointers]
+            envp = regs.r10 if at else regs.rdx
+            # OpenClaw carries the approved script outside argv. Restore only the
+            # command argument; the workspace still supplies its own environment.
+            if (
+                role in ("anchor", "gateway")
+                and len(argv) >= 2
+                and argv[-2] in ("-c", "-lc")
+                and argv[-1] == OPENCLAW_WRAPPER
+            ):
+                key = b"OPENCLAW_EXEC_SCRIPT="
+                for ptr in argv_at(mem, envp):
+                    if os.pread(mem, len(key), ptr) == key:
+                        pointers[-1] = ptr + len(key)
+                        break
+                else:
+                    return reject(errno.EINVAL)
+            settings = terminal_settings(pid, mem, envp)
+        except (OSError, OverflowError, struct.error):
+            return reject(errno.EFAULT)
         except ValueError:
             return reject(errno.E2BIG)
         if at and (
@@ -131,6 +153,8 @@ def intercept(pid, role, policy):
         ):
             # We cannot transport a directory fd or AT_EMPTY_PATH.
             return reject(errno.ENOTSUP)
+        if not path:
+            return reject(errno.ENOENT)
         for src, exe, args, dest in policy["edges"]:
             if role != src:
                 continue
@@ -146,34 +170,10 @@ def intercept(pid, role, policy):
                 # Let execvp continue to the pinned local path. Never launch
                 # the hook in the workspace on an earlier PATH candidate.
                 return reject(errno.ENOENT)
-        # execvp tries one execve per PATH component. Resolve tool names in
-        # the workspace, including programs absent from the harness image.
-        if (
-            argv
-            and argv[0] == os.path.basename(path)
-            and os.path.dirname(path) in os.get_exec_path()
-        ):
-            path = argv[0]
-        envp = regs.r10 if at else regs.rdx
-        # OpenClaw carries the approved script outside argv. Restore only the
-        # command argument; the workspace still supplies its own environment.
-        if (
-            role in ("anchor", "gateway")
-            and len(argv) >= 2
-            and argv[-2] in ("-c", "-lc")
-            and argv[-1] == 'eval "unset OPENCLAW_EXEC_SCRIPT; ${OPENCLAW_EXEC_SCRIPT}"'
-        ):
-            key = b"OPENCLAW_EXEC_SCRIPT="
-            for ptr in argv_at(mem, envp):
-                if os.pread(mem, len(key), ptr) == key:
-                    pointers[-1] = ptr + len(key)
-                    break
-            else:
-                return reject(errno.EINVAL)
-        try:
-            settings = terminal_settings(pid, mem, envp)
-        except ValueError:
-            return reject(errno.E2BIG)
+        if os.path.dirname(path) == ZIPAPP:
+            path = os.path.basename(path)
+        elif "/" not in path:
+            path = f"./{path}"  # A bare execve filename is relative to cwd.
         metadata = json.dumps([policy["control"], settings])
         redirect(mem, regs, [*policy["relay"], metadata], path, pointers)
         ptrace(SETREGS, pid, c.byref(regs))
@@ -246,7 +246,7 @@ def supervise(policy):
 if __name__ == "__main__":
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         raise SystemExit("requires Linux x86-64")
-    with zipfile.ZipFile(Path(__file__).parent) as app:
+    with zipfile.ZipFile(ZIPAPP) as app:
         policy = json.loads(app.read("policy.json"))
     control = os.fstat(0)
     policy["control"] = [control.st_dev, control.st_ino]
