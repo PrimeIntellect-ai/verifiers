@@ -6,10 +6,11 @@ import functools
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
@@ -29,6 +30,25 @@ logger = get_logger(__name__)
 # State calls may cross a tunnel, so allow transient startup failures without hanging forever.
 STATE_TIMEOUT = 30.0  # seconds per request
 STATE_RETRIES = 4
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True when `url` targets a loopback host, which must bypass env HTTP proxies."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    host = host.rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 async def _channel_request(
@@ -58,7 +78,9 @@ async def _channel_request(
         manager = (
             contextlib.nullcontext(client)
             if client is not None
-            else httpx.AsyncClient(timeout=STATE_TIMEOUT)
+            else httpx.AsyncClient(
+                timeout=STATE_TIMEOUT, trust_env=not _is_loopback_url(url)
+            )
         )
         async with manager as request_client:
             headers = {"Authorization": f"Bearer {secret}"}
@@ -160,8 +182,24 @@ class ServerBase(Generic[ConfigT, StateT]):
         self._state_cls = state_cls(type(self))
         self._state_adapter = TypeAdapter(self._state_cls)
         self._inert_state: StateT = self._state_cls()  # type: ignore[assignment]
-        self._state_client: AsyncClient | None = None
+        self._state_clients: dict[bool, AsyncClient] = {}
+        self._serving = False
         self._exit_stack = contextlib.AsyncExitStack()
+
+    async def _state_client_for(self, url: str) -> AsyncClient | None:
+        """Return a pooled state client with `trust_env=False` for loopback URLs."""
+        if not self._serving:
+            return None
+        trust_env = not _is_loopback_url(url)
+        client = self._state_clients.get(trust_env)
+        if client is None:
+            import httpx
+
+            client = await self._exit_stack.enter_async_context(
+                httpx.AsyncClient(timeout=STATE_TIMEOUT, trust_env=trust_env)
+            )
+            self._state_clients[trust_env] = client
+        return client
 
     @property
     def state(self) -> StateT:
@@ -197,7 +235,11 @@ class ServerBase(Generic[ConfigT, StateT]):
         if not url:
             return self._state_cls()
         response = await _channel_request(
-            "GET", url, secret, route=route, client=self._state_client
+            "GET",
+            url,
+            secret,
+            route=route,
+            client=await self._state_client_for(url),
         )
         try:
             return self._state_adapter.validate_json(response.content)
@@ -220,7 +262,7 @@ class ServerBase(Generic[ConfigT, StateT]):
             secret,
             route=route,
             content=after,
-            client=self._state_client,
+            client=await self._state_client_for(url),
         )
 
     async def _fetch_task(self, state_url: str | None, secret: str):
@@ -232,7 +274,14 @@ class ServerBase(Generic[ConfigT, StateT]):
             if state_url.endswith("/state")
             else state_url
         )
-        data = (await _channel_request("GET", task_url, secret)).json()
+        data = (
+            await _channel_request(
+                "GET",
+                task_url,
+                secret,
+                client=await self._state_client_for(task_url),
+            )
+        ).json()
         return _import_ref(data["cls"]).model_validate_json(data["task"])
 
     async def _setup_task_from_channel(
@@ -325,18 +374,14 @@ class ServerBase(Generic[ConfigT, StateT]):
             Path(port_file).write_text(str(sock.getsockname()[1]))
 
         async def serve() -> None:
-            import httpx
             from mcp.server.transport_security import TransportSecuritySettings
             from starlette.responses import PlainTextResponse
 
             from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 
             try:
-                async with (
-                    self._exit_stack,
-                    httpx.AsyncClient(timeout=STATE_TIMEOUT) as client,
-                ):
-                    self._state_client = client
+                async with self._exit_stack:
+                    self._serving = True
                     await self.setup()
                     state_url, secret, _ = self._state_channel()
                     await self._setup_task_from_channel(state_url, secret)
@@ -389,7 +434,8 @@ class ServerBase(Generic[ConfigT, StateT]):
                     server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
                     await server.serve(sockets=[sock])
             finally:
-                self._state_client = None
+                self._serving = False
+                self._state_clients.clear()
 
         asyncio.run(serve())
 
