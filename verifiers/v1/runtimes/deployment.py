@@ -192,17 +192,15 @@ class Deployment:
         harness = self.harness_backend
         assert harness is not None
         runtime = harness.bind(env={})
-        # FUSE uses the workspace view for each request. A Docker volume
-        # checks the harness process's numeric identity instead.
-        if isinstance(harness, DockerBackend) and harness._workspace_volume:
-            uid, gid = await workspace.user_ids()
-            if uid or gid:
-                user = runtime.with_user(f"{uid}:{gid}")
-                home = await user.run(["mktemp", "-d", "/tmp/vf-home-XXXXXXXX"], {})
-                if home.exit_code:
-                    raise SandboxError(f"creating harness home: {home.stderr.strip()}")
-                return user.with_user(user.user, home=home.stdout.strip())
-        return runtime
+        if not isinstance(harness, DockerBackend) or not harness._workspace_volume:
+            return runtime
+        # A shared volume enforces the caller's numeric identity, even for root-owned tasks.
+        uid, gid = await workspace.user_ids()
+        user = runtime.with_user(f"{uid}:{gid}")
+        home = await user.run(["mktemp", "-d", "/tmp/vf-home-XXXXXXXX"], {})
+        if home.exit_code:
+            raise SandboxError(f"creating harness home: {home.stderr.strip()}")
+        return user.with_user(user.user, home=home.stdout.strip())
 
     @property
     def service_names(self) -> set[str]:

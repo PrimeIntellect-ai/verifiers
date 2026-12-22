@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM docker.io/library/python:3.14-slim-bookworm AS base
+FROM docker.io/library/python:3.14-slim-bookworm AS dependencies
 COPY --from=docker.io/library/node:24.24.0-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/node:24.24.0-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /usr/local/bin/
@@ -14,8 +14,12 @@ RUN --mount=type=bind,source=pyproject.toml,target=/vf/pyproject.toml \
  && rm -rf /var/lib/apt/lists/* \
  && uv pip install --system --no-cache -r /vf/pyproject.toml \
       "agent-client-protocol==1.1.0" "fusepy==3.0.1"
+RUN useradd --uid 10001 --user-group --create-home --home-dir /var/tmp/vf-home --shell /bin/bash vf-harness
 
-FROM base AS antigravity
+FROM dependencies AS base
+USER 10001
+
+FROM dependencies AS antigravity
 ARG VERSION=1.6.2-4793453788397568
 RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && case "$(uname -m)" in \
@@ -31,8 +35,9 @@ RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && chmod +x "$dir/bin/agy" \
  && rm -f /tmp/agy.tar.gz \
  && chmod -R a+rX "/var/tmp/vf-antigravity"
+USER 10001
 
-FROM base AS claude-code
+FROM dependencies AS claude-code
 ARG VERSION=2.1.353
 ARG ACP_VERSION=0.119.0
 RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
@@ -44,8 +49,9 @@ RUN dir="/var/tmp/vf-claude-agent-acp-${VERSION}-${ACP_VERSION}" \
  && test -f "$bin/claude-agent-acp" && test -x "$bin/claude-agent-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS codex
+FROM dependencies AS codex
 ARG VERSION=0.179.0
 ARG ACP_VERSION=2.16.1
 RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
@@ -59,16 +65,18 @@ RUN dir="/var/tmp/vf-codex-${VERSION}-${ACP_VERSION}" \
  && test -f node_modules/.bin/codex-acp && test -x node_modules/.bin/codex-acp \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS deepseek
+FROM dependencies AS deepseek
 ARG VERSION=0.3.0-rc.4
 RUN dir="/var/tmp/vf-deepseek-${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund \
       "@deepseek-ai/dsh@${VERSION}" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS hermes-agent
+FROM dependencies AS hermes-agent
 ARG VERSION=v1.0.8
 RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && mkdir -p "$dir" \
@@ -97,8 +105,9 @@ RUN dir="/var/tmp/vf-hermes-agent-${VERSION}" \
  && rm -rf /tmp/uv-cache \
  && test -x "$dir/.venv/bin/python" \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS kimi-code
+FROM dependencies AS kimi-code
 ARG VERSION=2.10.2
 RUN dir="/var/tmp/vf-kimi-code" \
  && npm install --prefix "$dir" --ignore-scripts --no-audit --no-fund --omit=dev \
@@ -106,12 +115,14 @@ RUN dir="/var/tmp/vf-kimi-code" \
  && test -f "$dir/node_modules/.bin/kimi" && test -x "$dir/node_modules/.bin/kimi" \
  && npm cache clean --force \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS mini-swe-agent
+FROM dependencies AS mini-swe-agent
 ARG VERSION=3.1.0
 RUN uv pip install --system --no-cache "mini-swe-agent==${VERSION}" "litellm[proxy]==1.110.0"
+USER 10001
 
-FROM base AS openclaw
+FROM dependencies AS openclaw
 ARG VERSION=2026.12.17
 RUN <<'SH'
 set -eu
@@ -144,16 +155,18 @@ test -x "$dir/node_modules/.bin/openclaw"
 npm cache clean --force
 chmod -R a+rX "$dir"
 SH
+USER 10001
 
-FROM base AS opencode
+FROM dependencies AS opencode
 ARG VERSION=2.6.6
 RUN dir="/var/tmp/vf-opencode/${VERSION}" \
  && npm install --prefix "$dir" --no-audit --no-fund --omit=dev "@opencode/cli@${VERSION}" \
  && test -x "$dir/node_modules/.bin/opencode" \
  && npm cache clean --force \
  && chmod -R a+rX "/var/tmp/vf-opencode"
+USER 10001
 
-FROM base AS pi
+FROM dependencies AS pi
 ARG VERSION=1.10.0
 ARG ACP_VERSION=0.0.36
 RUN packages="/var/tmp/vf-pi/mcp" \
@@ -165,8 +178,9 @@ RUN packages="/var/tmp/vf-pi/mcp" \
  && test -f "$bin/pi-acp" && test -x "$bin/pi-acp" \
  && npm cache clean --force \
  && chmod -R a+rX "/var/tmp/vf-pi"
+USER 10001
 
-FROM base AS prime-agent
+FROM dependencies AS prime-agent
 ARG VERSION=f607828c5d60fb5d49470f638a214855f30857ff
 ARG RELEASE_VERSION=0.10.10
 RUN dir="/var/tmp/vf-prime-agent" \
@@ -185,8 +199,9 @@ RUN dir="/var/tmp/vf-prime-agent" \
  && test -x "$prefix/bin/prime-agent" \
  && test "$("$prefix/bin/prime-agent" --version)" = "$RELEASE_VERSION" \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS rlm
+FROM dependencies AS rlm
 ARG VERSION=b0e934c3262c84682667293c31f4978d7bc4d51e
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
@@ -199,8 +214,9 @@ RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && rm -rf /tmp/uv-cache \
  && test -x "$dir/bin/rlm" \
  && chmod -R a+rX "$dir"
+USER 10001
 
-FROM base AS stirrup
+FROM dependencies AS stirrup
 ARG VERSION=1a5d5e282a5a7e993f53382bb27da283ab39d6cf
 RUN UV_PYTHON_INSTALL_DIR=/var/tmp/vf-stirrup/python UV_CACHE_DIR=/tmp/uv-cache \
       uv venv --python 3.13 /var/tmp/vf-stirrup/venv \
@@ -211,3 +227,4 @@ RUN UV_PYTHON_INSTALL_DIR=/var/tmp/vf-stirrup/python UV_CACHE_DIR=/tmp/uv-cache 
  && rm -rf /tmp/uv-cache \
  && test -x /var/tmp/vf-stirrup/venv/bin/python \
  && chmod -R a+rX /var/tmp/vf-stirrup
+USER 10001
