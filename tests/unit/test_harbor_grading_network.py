@@ -51,7 +51,9 @@ def test_a_restricted_verifier_beside_a_public_agent_grades_open(tmp_path, caplo
 
 def test_an_undeclared_network_mode_sets_no_task_policy(tmp_path):
     assert task(tmp_path).network is None
-    assert task(tmp_path, environment="public").network == vf.NetworkPolicyConfig()
+    assert task(tmp_path, environment="public").network == vf.NetworkPolicyConfig(
+        allow=["*"]
+    )
     assert task(tmp_path, agent="no-network").network == vf.NetworkPolicyConfig(
         allow=[]
     )
@@ -64,4 +66,6 @@ def test_legacy_allow_internet_declares_a_task_policy(tmp_path):
         toml.replace("[environment]\n", "[environment]\nallow_internet = true\n")
     )
     assert data.network is None
-    assert parse_task(tmp_path, 0, HarborConfig()).network == vf.NetworkPolicyConfig()
+    assert parse_task(tmp_path, 0, HarborConfig()).network == vf.NetworkPolicyConfig(
+        allow=["*"]
+    )

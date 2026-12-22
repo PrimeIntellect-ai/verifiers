@@ -716,7 +716,8 @@ async def _serve(
                 raise ToolsetError(
                     f"server {server.server_name!r} restricts its runtime's network, "
                     "which needs a Prime runtime of its own beside an owned Prime "
-                    "workspace (it then joins the rollout's private network)"
+                    "workspace (it then joins the rollout's private network); set "
+                    '`allow = ["*"]` on its runtime to open it'
                 )
             if not backend_cls(cfg.runtime).is_local:
                 raise ToolsetError(

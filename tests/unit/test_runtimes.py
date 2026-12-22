@@ -314,6 +314,10 @@ async def test_compose(runtime, tmp_path) -> None:
             _deployment_strategy(backend, ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
+    # Local Compose cannot enforce a policy, so it needs an open runtime.
+    runtime = type(runtime).model_validate(
+        {**runtime.model_dump(), "allow": ["*"], "block": []}
+    )
     (tmp_path / "docker-compose.yaml").write_text(
         "services:\n"
         "  main: {}\n"

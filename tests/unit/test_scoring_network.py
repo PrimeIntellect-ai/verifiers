@@ -22,14 +22,14 @@ PYPI = vf.NetworkPolicyConfig(allow=["pypi.org"])
 def test_agent_network_replaces_the_tasks():
     task = vf.ScoringConfig(network=PYPI)
     assert resolve_scoring(task, vf.ScoringConfig()).network == PYPI
-    agent = vf.ScoringConfig(network=vf.NetworkPolicyConfig())
-    assert resolve_scoring(task, agent).network == vf.NetworkPolicyConfig()
+    agent = vf.ScoringConfig(network=vf.NetworkPolicyConfig(allow=["*"]))
+    assert resolve_scoring(task, agent).network == vf.NetworkPolicyConfig(allow=["*"])
 
 
 def test_scoring_network_replaces_the_runtimes_rules():
     assert scoring_network(vf.DockerConfig(), PYPI).allow == ["pypi.org"]
     narrowed = vf.DockerConfig(allow=["pypi.org", "example.com"])
-    opened = scoring_network(narrowed, vf.NetworkPolicyConfig())
+    opened = scoring_network(narrowed, vf.NetworkPolicyConfig(allow=["*"]))
     assert (opened.allow, opened.block) == (["*"], [])
     blocked = scoring_network(vf.DockerConfig(block=["example.com"]), PYPI)
     assert (blocked.allow, blocked.block) == (["pypi.org"], [])
@@ -38,7 +38,7 @@ def test_scoring_network_replaces_the_runtimes_rules():
 def test_scoring_network_needs_a_runtime_with_policies():
     with pytest.raises(TaskError):
         scoring_network(vf.SubprocessConfig(), PYPI)
-    open_network = vf.NetworkPolicyConfig()
+    open_network = vf.NetworkPolicyConfig(allow=["*"])
     assert scoring_network(vf.SubprocessConfig(), open_network) is open_network
 
 
@@ -59,7 +59,7 @@ async def test_set_network_enforces_a_policy_or_lifts_it():
     backend = Backend(vf.DockerConfig(allow=[]))
     runtime = Runtime(cast(RuntimeBackend, backend))
     await runtime.set_network(PYPI)
-    await runtime.set_network(vf.NetworkPolicyConfig())
+    await runtime.set_network(vf.NetworkPolicyConfig(allow=["*"]))
     assert backend.calls == [([], ["pypi.org"]), (None, None)]
 
 
@@ -68,7 +68,7 @@ async def test_set_network_cannot_restrict_a_runtime_that_started_open():
     runtime = Runtime(cast(RuntimeBackend, backend))
     with pytest.raises(SandboxError):
         await runtime.set_network(PYPI)
-    await runtime.set_network(vf.NetworkPolicyConfig())
+    await runtime.set_network(vf.NetworkPolicyConfig(allow=["*"]))
     assert backend.calls == [(None, None)]
 
 

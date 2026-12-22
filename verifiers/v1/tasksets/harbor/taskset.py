@@ -495,7 +495,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             # verifier must not inherit the agent phase's network restrictions (Harbor
             # test scripts install their tools).
             if self.scoring.network is None:
-                await runtime.set_network(NetworkPolicyConfig())
+                await runtime.set_network(NetworkPolicyConfig(allow=["*"]))
             if not self.verifier_staged:
                 await self.stage_tests(runtime)
         return await self.run_verifier(runtime, trace)
@@ -623,7 +623,7 @@ def harbor_network(network) -> NetworkPolicyConfig:
     from harbor.models.task.config import NetworkMode
 
     if network.network_mode == NetworkMode.PUBLIC:
-        return NetworkPolicyConfig()
+        return NetworkPolicyConfig(allow=["*"])
     return NetworkPolicyConfig(allow=list(network.allowed_hosts))
 
 

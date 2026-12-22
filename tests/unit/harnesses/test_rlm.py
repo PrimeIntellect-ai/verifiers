@@ -95,7 +95,11 @@ def test_rlm_drops_network_guidance_for_boxes_with_no_network(runtime_config):
 
 @pytest.mark.parametrize(
     "runtime_config",
-    [DockerConfig(), DockerConfig(allow=["pypi.org"]), SimpleNamespace(type="local")],
+    [
+        DockerConfig(allow=["*"]),
+        DockerConfig(allow=["pypi.org"]),
+        SimpleNamespace(type="local"),
+    ],
 )
 def test_rlm_leaves_network_guidance_to_nano_rlm_when_network_reachable(
     runtime_config,
@@ -107,7 +111,7 @@ def test_rlm_leaves_network_guidance_to_nano_rlm_when_network_reachable(
 @pytest.mark.parametrize("value", [True, False])
 def test_rlm_explicit_network_guidance_overrides_runtime_policy(value):
     config = RLMHarnessConfig(id="rlm", network_guidance=value)
-    for runtime_config in (DockerConfig(allow=[]), DockerConfig()):
+    for runtime_config in (DockerConfig(allow=[]), DockerConfig(allow=["*"])):
         assert _sent_policy(config, runtime_config)["network_guidance"] is value
 
 

@@ -300,7 +300,7 @@ class Rollout:
             network_policy=(
                 runtime_config
                 if isinstance(runtime_config, NetworkPolicyConfig)
-                else NetworkPolicyConfig()
+                else NetworkPolicyConfig(allow=["*"])
             ),
             trace_stops=[fn for boundary, fn in stops if boundary is Trace],
             limits=limits,

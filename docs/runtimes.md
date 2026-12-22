@@ -272,7 +272,7 @@ A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and
 - `[]` blocks external egress and permits only connections required by verifiers (such as model API interception and MCP tool traffic).
 - A specific destination allowlist cannot be combined with a blocklist.
 
-A Prime runtime defaults to `allow = []`, so its agent reaches only verifiers' own connections. A task that needs the internet says so with its own policy, such as `network=vf.NetworkPolicyConfig(allow=["*"])`. Docker runtimes default to `allow = ["*"]`.
+Docker and Prime runtimes default to `allow = []`, so their agent reaches only verifiers' own connections. A task that needs the internet says so with its own policy, such as `network=vf.NetworkPolicyConfig(allow=["*"])`. A run opens it for every task with `allow = ["*"]` on the runtime. Local Compose and Docker tool servers can't enforce a policy, so they need `allow = ["*"]`.
 
 For example, to give the agent general internet access while blocking Hugging Face domains:
 

@@ -156,7 +156,7 @@ async def scoring_session(
         if network is not None
         else runtime.config
         if isinstance(runtime.config, NetworkPolicyConfig)
-        else NetworkPolicyConfig()
+        else NetworkPolicyConfig(allow=["*"])
     )
     if policy.judge is None:
         if network is not None:
