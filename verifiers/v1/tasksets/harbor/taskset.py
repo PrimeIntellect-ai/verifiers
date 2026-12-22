@@ -155,7 +155,9 @@ class VerifierConfig(BaseModel):
     declared `[verifier.environment]`. A fresh copy inherits the agent box's resolved
     resources; a declared environment states its own, and what it omits falls back to
     the run's rather than to the agent's task-derived values."""
-    network: NetworkPolicyConfig = Field(default_factory=NetworkPolicyConfig)
+    network: NetworkPolicyConfig = Field(
+        default_factory=lambda: NetworkPolicyConfig(allow=["*"])
+    )
     """What the verifier may reach, from the verifier's network mode. `allow=["*"]` is
     unrestricted; `allow=[]` is Harbor's `no-network` / `allow_internet = false`."""
 
@@ -630,16 +632,19 @@ def harbor_network(network) -> NetworkPolicyConfig:
 def shared_grading_network(parsed) -> NetworkPolicyConfig | None:
     """The network a shared-box verifier grades under: Harbor's verifier phase policy,
     or the `[environment]` baseline when the phase declares none. None opens the box for
-    grading, as for a public verifier. A restricted verifier beside a public agent phase
-    also grades open: its box started without a policy, so it cannot take one."""
+    grading, as for a public verifier. A restricted verifier beside a declared public
+    agent phase also grades open: its box started without a policy, so it cannot take
+    one. An undeclared agent phase keeps the runtime's policy, so the box can."""
     from harbor.models.task.config import NetworkMode
 
     baseline = parsed.environment.resolve_baseline()
     grading = parsed.verifier.explicit_phase_policy() or baseline
     if grading.network_mode == NetworkMode.PUBLIC:
         return None
-    agent = parsed.agent.explicit_phase_policy() or baseline
-    if agent.network_mode == NetworkMode.PUBLIC:
+    agent = parsed.agent.explicit_phase_policy() or (
+        baseline if "network_mode" in parsed.environment.model_fields_set else None
+    )
+    if agent is not None and agent.network_mode == NetworkMode.PUBLIC:
         logger.warning(
             "Harbor task declares a %s verifier beside a public agent phase; shared "
             "grading cannot restrict a box that started open, so it grades with open "
