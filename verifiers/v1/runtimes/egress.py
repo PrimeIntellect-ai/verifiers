@@ -72,6 +72,8 @@ class NetworkPolicy:
             network_rule_matches(route, scheme, host, port) for route in self.routes
         ):
             return True
+        if host.lower().rstrip(".") == HOST_ALIAS:
+            return False
         return self.config.permits(scheme, host, port)
 
 
@@ -234,8 +236,12 @@ class EgressProxy:
             )
             addresses = []
             if permitted:
+                framework = any(
+                    network_rule_matches(route, scheme, host, port)
+                    for route in self.policy.routes
+                )
                 dial_host = host
-                if host.lower() == HOST_ALIAS:
+                if framework and host.lower().rstrip(".") == HOST_ALIAS:
                     dial_host = "127.0.0.1"
                 elif callback is not None and host.lower().endswith(".localhost"):
                     dial_host = "localhost"
@@ -245,19 +251,20 @@ class EgressProxy:
                     ),
                     _IO_TIMEOUT,
                 )
-                framework = any(
-                    network_rule_matches(route, scheme, host, port)
-                    for route in self.policy.routes
-                )
-                if (
-                    callback is None
-                    and not framework
-                    and not self.policy.allow_non_global
-                ):
+                if callback is None and not framework:
                     for *_, address in addresses:
                         resolved = ip_address(address[0])
-                        mapped = getattr(resolved, "ipv4_mapped", None)
-                        if not (mapped or resolved).is_global:
+                        target_address = (
+                            getattr(resolved, "ipv4_mapped", None) or resolved
+                        )
+                        if (
+                            target_address.is_loopback
+                            or target_address.is_unspecified
+                            or (
+                                not self.policy.allow_non_global
+                                and not target_address.is_global
+                            )
+                        ):
                             permitted = False
                             break
             if not permitted:

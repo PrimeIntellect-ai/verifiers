@@ -1299,11 +1299,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.1"
+version = "4.5.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d5/98/771d8ca889f220d7d7e352addf500666368f0fd081c6080a83767580c6e4/filelock-4.2.1.tar.gz", hash = "sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3", size = 650997, upload-time = "2026-10-17T16:48:14.435Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/95/a2/adc9a21c8f6de30a0851a76d169b1a46e0abf98decb4866fb23a8a742fd1/filelock-4.5.3.tar.gz", hash = "sha256:d61a1ef06e7eb38e07eff592fc365bbb57e1811fc3f916cd571518a1f2743f60", size = 770073, upload-time = "2026-12-13T04:21:31.447Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/00/db89d339bc4ecdc8087fa7b8607ba22ffc27bf96286f340c9620bea428b3/filelock-4.2.1-py3-none-any.whl", hash = "sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44", size = 162455, upload-time = "2026-10-17T16:48:12.937Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/f4/a6fdaf33401c9dd6de542823fa4855d0d8ec4379c4da841974cbe5264061/filelock-4.5.3-py3-none-any.whl", hash = "sha256:06886998a31a109eba424856c325ba935bc3a3d4c78e902b64a0179780f33ea9", size = 249744, upload-time = "2026-12-13T04:21:29.914Z" },
 ]
 
 [[package]]
@@ -4300,7 +4300,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.3.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4311,9 +4311,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/3d/a5f40f7a5b1f340810300027f41252f37823980ebc4441891bb2c9122943/renderers-0.3.0.tar.gz", hash = "sha256:be5da5a079d52942e3a8386a134de3f1f2592554090abac6764256f1e8d82e30", size = 487561, upload-time = "2026-12-04T23:35:45.705Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b3/17/2b1c13ae2e194860ff7d1b77d2e35085e25dce9faf3694f80b01eccfb239/renderers-0.4.1.tar.gz", hash = "sha256:53ca5ffddfe985310e122d3df047a5301e23141e1d5dbfe06a1bbbe4818cb55f", size = 516305, upload-time = "2026-12-21T20:05:15.456Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/89/eeae2e8e04ac1ab6c46241c4a2b631301bddce23fe75d817d62a43ada8d3/renderers-0.3.0-py3-none-any.whl", hash = "sha256:e39a8638843be202878ec3b2bdf0b8e04146a4e47fafafd58ae1fed0b2146a75", size = 277687, upload-time = "2026-12-04T23:35:44.503Z" },
+    { url = "https://files.pythonhosted.org/packages/19/5a/069667e42e147972478a0d0ef557e01d258300c5e1614989597f3b9bfbe8/renderers-0.4.1-py3-none-any.whl", hash = "sha256:89184224b9eb06cd241bc8e992a0a8dcb09b1a6b353819816c6c6016007bde06", size = 295814, upload-time = "2026-12-21T20:05:13.845Z" },
 ]
 
 [package.optional-dependencies]
@@ -5220,7 +5220,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.1" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },

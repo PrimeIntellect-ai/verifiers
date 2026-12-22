@@ -93,6 +93,10 @@ class ColorCodewordTaskData(vf.TaskData):
 
 
 class ColorCodewordTask(vf.Task[ColorCodewordTaskData, vf.State, vf.TaskConfig]):
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("exact_match")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def exact_match(self, trace: vf.Trace) -> float:
         responses = trace.assistant_messages

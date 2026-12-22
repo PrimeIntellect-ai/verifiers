@@ -16,8 +16,8 @@ from verifiers.v1.configs.harness import (
     skill_destination,
 )
 from verifiers.v1.dialects.base import OPENAI_REASONING_PREFIXES
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.node import NODE_BIN_DIR, NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
@@ -29,33 +29,14 @@ logger = get_logger(__name__)
 
 KEY_VAR = "PI_INTERCEPT_KEY"
 
-PI_DIR = "/var/tmp/vf-pi"
 STATE_ROOT = "/tmp/vf-pi-runs"
-PACKAGES_DIR = f"{PI_DIR}/mcp"
-PI_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi"
-ACP_VERSION = "0.0.34"
-ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi-acp"
-ACP_COMMAND = [f"{NODE_BIN_DIR}/node", ACP_BIN]
+ACP_VERSION = "0.0.36"
 
 GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 
-INSTALL = r"""
-set -e
-packages=/var/tmp/vf-pi/mcp
-export PATH="/var/tmp/vf-node/bin:$PATH"
-
-versions="$AGENT_PI_VERSION:$AGENT_PI_ACP_VERSION"
-if [ "$(cat "$packages/.versions" 2>/dev/null)" != "$versions" ]; then
-    npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
-        "@earendil-works/pi-coding-agent@$AGENT_PI_VERSION" \
-        "pi-acp@$AGENT_PI_ACP_VERSION" >/dev/null
-    printf %s "$versions" > "$packages/.versions"
-fi
-"""
-
 
 class PiHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "1.5.2"
+    version: PinnedVersion = "1.10.0"
     """Pi release to install, pinned for reproducibility."""
     dialect: Literal[
         "chat_completions",
@@ -92,27 +73,30 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
 
     # pi-ai drops whitespace-only assistant text on replay over chat completions and
     # Anthropic messages, not over Responses. Recheck on version bumps:
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/openai-completions.ts#L1295
-    # https://github.com/earendil-works/pi/blob/v1.5.2/packages/ai/src/api/anthropic-messages.ts#L1704
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/openai-completions.ts#L1222
+    # https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/api/anthropic-messages.ts#L1621
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         if dialect in ("chat_completions", "anthropic_messages"):
             return drop_blank_text(message)
         return message
 
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(
+            f"/var/tmp/vf-pi-{self.config.version}-{ACP_VERSION}", "mcp"
+        )
+
     async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
         logger.debug(
             "Ensuring Pi %s and pi-acp %s are installed",
             self.config.version,
             ACP_VERSION,
         )
-        await ensure_installed(
+        await self._packages.install(
             runtime,
-            directory=PI_DIR,
-            install=INSTALL,
-            env={
-                "AGENT_PI_VERSION": self.config.version,
-                "AGENT_PI_ACP_VERSION": ACP_VERSION,
+            {
+                "pi": f"@earendil-works/pi-coding-agent@{self.config.version}",
+                "pi-acp": f"pi-acp@{ACP_VERSION}",
             },
             label="pi",
         )
@@ -213,15 +197,15 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             KEY_VAR: secret,
             "PI_CODING_AGENT_DIR": agent_dir,
             "PI_OFFLINE": "1",
-            "PI_TELEMETRY": "0",
         }
         skill_args = [
             arg
             for skill in self.config.skills
             for arg in ("--skill", skill_destination(skill, skills_dir))
         ]
+        packages = self._packages
         pi_args = [
-            PI_BIN,
+            packages.binary("pi"),
             "--no-approve",
             "--provider",
             provider,
@@ -246,7 +230,7 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         env["PI_ACP_PI_COMMAND"] = pi_wrapper
         return ACPConfig(
             env=env,
-            command=ACP_COMMAND,
+            command=packages.command("pi-acp"),
             prompt=prompt,
             # Pi reads the task-scoped MCP configuration from its agent directory.
             mcp_urls={},
