@@ -947,9 +947,10 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     routed_experts = (
         _decode_routed_experts(tokens.routed_experts) if tokens is not None else None
     )
-    # Constant per renderer, so re-stamping every turn is idempotent.
+    # Stamped on the trace only once the prompt checks below have passed.
+    mm_token_type_id_map = trace.mm_token_type_id_map
     if tokens is not None and tokens.mm_token_type_id_map:
-        trace.mm_token_type_id_map = tokens.mm_token_type_id_map
+        mm_token_type_id_map = tokens.mm_token_type_id_map
     prompt_ids = np.asarray(tokens.prompt_ids if tokens else (), dtype=np.int32)
     # Logical renderer ids differ from `prompt_ids` only after multimodal expansion; otherwise
     # the nodes keep none and read `token_ids` (`MessageNode.logical_ids`).
@@ -999,13 +1000,15 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
     spans, is_content = _project_prompt_attribution(
         renderer_prompt_ids,
         prompt_ids,
-        trace.mm_token_type_id_map,
+        mm_token_type_id_map,
         tokens.mm_placeholders if tokens else None,
         renderer_spans,
         renderer_is_content,
     )
     _check_span_order(renderer_spans)
     _check_span_order(spans)
+    # Constant per renderer, so re-stamping every turn is idempotent.
+    trace.mm_token_type_id_map = mm_token_type_id_map
     has_is_content = is_content is not None and len(is_content) == len(prompt_ids)
 
     # A parallel request may have committed more of this prompt after `prepare_turn` resolved

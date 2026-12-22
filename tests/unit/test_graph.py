@@ -874,3 +874,45 @@ def test_malformed_routed_experts_on_second_turn_preserves_prefix_routing():
     assert trace.num_turns == 1
     assert trace.nodes[-1].routed_experts is not None
     assert bool((trace.nodes[-1].routed_experts == routing_before).all())
+
+
+@pytest.mark.parametrize(
+    ("rejected", "match"),
+    [
+        ({"renderer_prompt_ids": [1, 9]}, "cannot align"),
+        ({"message_spans": [(2, 3), (0, 2)]}, "not in prompt order"),
+    ],
+    ids=["prompt_projection", "span_order"],
+)
+def test_rejected_turn_does_not_replace_the_multimodal_token_map(rejected, match):
+    """A turn rejected by a prompt check must not leave its renderer's token map on the trace."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    prompt = [vf.SystemMessage(content="s"), vf.UserMessage(content="u")]
+
+    def response(**overrides) -> vf.Response:
+        tokens = {
+            "prompt_ids": [1, 9, 3],
+            "completion_ids": [4],
+            "message_spans": [(0, 2), (2, 3)],
+            "mm_token_type_id_map": {9: 1},
+            **overrides,
+        }
+        return vf.Response(
+            id="r",
+            created=0,
+            model="t",
+            message=vf.AssistantMessage(content="a"),
+            finish_reason="stop",
+            tokens=TurnTokens(**tokens),
+        )
+
+    with pytest.raises(ValueError, match=match):
+        graph.prepare_turn(trace, prompt).commit(response(**rejected))
+    assert trace.nodes == []
+    assert trace.mm_token_type_id_map == {}
+
+    graph.prepare_turn(trace, prompt).commit(response())
+    assert trace.mm_token_type_id_map == {9: 1}
