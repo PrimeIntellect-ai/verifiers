@@ -71,10 +71,14 @@ class CompactionConfig(BaseConfig):
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="b0e934c3262c84682667293c31f4978d7bc4d51e", min_length=1
+        default="6befbd33a877f01193bbb1227f8346f811d1c13a", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
+    training_mode: bool = False
+    """Use one compaction attempt and disable automatic continuation nudges and
+    runtime coaching. A normal stop with an empty reply ends with a format
+    violation."""
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
@@ -221,6 +225,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         }
         if self.config.vision:
             policy_knobs["vision"] = True
+        if self.config.training_mode:
+            policy_knobs["training_mode"] = True
         if isinstance(compaction, bool):
             policy_knobs["compaction"] = compaction
         elif compaction is not None:
