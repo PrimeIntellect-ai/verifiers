@@ -54,26 +54,22 @@ fi
 exit "$status"
 """
 
-# Used by both the timeout watchdog and an explicit stop. Include descendants
-# when setsid is unavailable in the workspace.
 _STOP_JOB = """
-for signal in TERM KILL; do
-    kill -"$signal" -"$pid" "$pid" 2>/dev/null || true
-    pkill -"$signal" -P "$pid" 2>/dev/null || true
-    if [ "$signal" = TERM ]; then sleep 0.2; fi
-done
+kill -TERM -"$pid" 2>/dev/null || true
+sleep 0.2
+kill -KILL -"$pid" 2>/dev/null || true
 """
-# Check the stop marker in sh before Bash can run BASH_ENV. exec
-# preserves the published PID and process group across startup.
+# Bash job control gives the command its own group even without setsid.
+# Only the job itself should source BASH_ENV, after checking the stop marker.
 _JOB_RUNNER = f"""
-group=
-if command -v setsid >/dev/null 2>&1; then group=setsid; fi
-$group sh -c '
+set -m
+sh -c '
     echo "$$" > "$1" || exit 1
     [ ! -d "$1.stop" ] || exit 143
     exec bash "$2"
 ' sh "$1" "$2" &
 pid=$!
+set +m
 if [ "$4" != 0 ]; then
     (
         trap 'kill "$!" 2>/dev/null; wait "$!" 2>/dev/null; exit' TERM
@@ -460,7 +456,7 @@ class WorkspaceShellTools:
         await self.runtime.write(script_file, script.encode())
         params = [job.pid_file, script_file, job.exit_file, f"{timeout or 0:g}"]
         await self.runtime.run_background(
-            ["sh", "-c", _JOB_RUNNER, "sh", *params], args.env, job.log
+            ["bash", "-pc", _JOB_RUNNER, "bash", *params], args.env, job.log
         )
         self._jobs[task_id] = job
         return task_id, job
