@@ -95,7 +95,7 @@ class BashHarness(Harness[BashHarnessConfig]):
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
         system_prompt = self._launch_system_prompt(system_prompt)
-        env = {**self.config.resolved_env}
+        env: dict[str, str] = {**self.config.resolved_env}
         args = ["--bash"]
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
@@ -104,6 +104,9 @@ class BashHarness(Harness[BashHarnessConfig]):
             args.append("--edit")
         if self.config.search:
             if self.config.search_backend == "offline":
+                # Keep SERPER_API_KEY out of the program env even in offline mode so
+                # model shell commands cannot inspect a forwarded key.
+                env.pop("SERPER_API_KEY", None)
                 offline_url = (
                     self.config.offline_search_url
                     or env.get("OFFLINE_WEB_URL")
@@ -138,7 +141,13 @@ class BashHarness(Harness[BashHarnessConfig]):
                     )
                 args += ["--search", f"--serper-key={serper_key}"]
             if isinstance(runtime.config, NetworkPolicyConfig) and runtime.config.block:
-                args.append(f"--search-block={json.dumps(runtime.config.block)}")
+                search_block = (
+                    [r for r in runtime.config.block if r != "*"]
+                    if self.config.search_backend == "offline"
+                    else runtime.config.block
+                )
+                if search_block:
+                    args.append(f"--search-block={json.dumps(search_block)}")
         return await launch_chat_program(
             CHAT_PROGRAM_SOURCE,
             self.config,

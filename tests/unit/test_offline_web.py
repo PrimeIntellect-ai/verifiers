@@ -16,7 +16,12 @@ from mcp.server.mcpserver import MCPServer
 from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
 from verifiers.v1.harnesses.utils import core as core_utils
 from verifiers.v1.mcp import OfflineWebToolset, OfflineWebToolsetConfig
-from verifiers.v1.runtimes import AutoworldSidecarConfig, SubprocessConfig
+from verifiers.v1.runtimes import (
+    AutoworldSidecarConfig,
+    DockerConfig,
+    PrimeConfig,
+    SubprocessConfig,
+)
 from verifiers.v1.task import TaskData
 
 
@@ -216,6 +221,10 @@ def test_core_run_search_offline_backend_and_network_block(monkeypatch):
         monkeypatch.setattr(
             core_utils, "network_rule_matches", network_rule_matches, raising=False
         )
+        # Set an unreachable proxy to verify offline search bypasses env proxies (trust_env=False).
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("NO_PROXY", "")
         out = core_utils.run_search(
             "python asyncio",
             api_key="",  # no SERPER_API_KEY needed in offline mode
@@ -226,10 +235,28 @@ def test_core_run_search_offline_backend_and_network_block(monkeypatch):
         )
         assert "Good Offline Doc" in out
         assert "URL: https://docs.python.org/3/library/asyncio.html" in out
-        assert "https://secret.org" not in out
+        assert "Blocked Site" not in out
+        assert "URL: https://leak.secret.org/answer" not in out
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_offline_web_module_main_invokes_run(monkeypatch):
+    import runpy
+
+    from verifiers.v1.mcp.toolset import Toolset
+
+    served: list[object] = []
+
+    def fake_serve(self):
+        served.append(self)
+
+    monkeypatch.setenv("VF_CONFIG", '{"endpoint": "http://127.0.0.1:8765"}')
+    monkeypatch.setattr(Toolset, "_serve", fake_serve)
+    runpy.run_module("verifiers.v1.mcp.offline_web", run_name="__main__")
+    assert len(served) == 1
+    assert served[0].config.endpoint == "http://127.0.0.1:8765"  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -238,9 +265,11 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
     monkeypatch.delenv("OFFLINE_WEB_URL", raising=False)
 
     captured_args: list[str] = []
+    captured_envs: list[dict[str, str]] = []
 
     async def fake_launch(*args, **kwargs):
         captured_args.extend(kwargs.get("extra_args", []))
+        captured_envs.append(dict(kwargs.get("env", {})))
         return SimpleNamespace(exit_code=0)
 
     monkeypatch.setattr(
@@ -257,6 +286,7 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
             search=True,
             search_backend="offline",
             offline_search_url="http://127.0.0.1:8765/",
+            env={"SERPER_API_KEY": "must-not-leak", "KEEP_ME": "ok"},
         )
     )
     await harness.launch(
@@ -272,6 +302,42 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
     assert "--search-backend=offline" in captured_args
     assert "--offline-search-url=http://host.docker.internal:8765" in captured_args
     assert not any(a.startswith("--serper-key") for a in captured_args)
+    assert "SERPER_API_KEY" not in captured_envs[-1]
+    assert captured_envs[-1]["KEEP_ME"] == "ok"
+
+    # Air-gapped allow=[] normalizes to block=["*"]; offline mode omits the wildcard
+    # so daemon search hits are not all discarded, while preserving explicit block rules.
+    captured_args.clear()
+    airgapped_runtime = SimpleNamespace(
+        config=DockerConfig(allow=[]),
+        host_url=lambda url: url.replace("127.0.0.1", "host.docker.internal"),
+    )
+    await harness.launch(
+        ctx=SimpleNamespace(),  # type: ignore[arg-type]
+        trace=SimpleNamespace(id="t1b"),  # type: ignore[arg-type]
+        runtime=airgapped_runtime,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:9999/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(idx=0, prompt="find asyncio docs"),
+    )
+    assert not any(a.startswith("--search-block=") for a in captured_args)
+
+    captured_args.clear()
+    blocked_runtime = SimpleNamespace(
+        config=DockerConfig(block=["secret.org"]),
+        host_url=lambda url: url.replace("127.0.0.1", "host.docker.internal"),
+    )
+    await harness.launch(
+        ctx=SimpleNamespace(),  # type: ignore[arg-type]
+        trace=SimpleNamespace(id="t1c"),  # type: ignore[arg-type]
+        runtime=blocked_runtime,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:9999/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(idx=0, prompt="find asyncio docs"),
+    )
+    assert '--search-block=["secret.org"]' in captured_args
 
     # Missing offline_search_url / OFFLINE_WEB_URL fails loudly
     bad_harness = BashHarness(BashHarnessConfig(search=True, search_backend="offline"))
@@ -300,6 +366,15 @@ def test_autoworld_sidecar_config_services_spec_and_client_env():
     assert spec.services["autoworld"].network_restricted is True
     assert spec.services["autoworld"].allow == []
 
+    spec_with_extra = cfg.build_services_spec(
+        extra_services={"offline_web": PrimeConfig(allow=[])},
+        extra_internal={"offline_web"},
+    )
+    assert spec_with_extra.networks == {
+        "offline_web": ["main", "autoworld", "offline_web"]
+    }
+    assert spec_with_extra.internal == {"autoworld", "offline_web"}
+
     cmd = cfg.proxy_start_command()
     assert "OFFLINE_WEB_URL=http://10.0.0.5:8765" in cmd
     assert "autoworld proxy" in cmd
@@ -308,6 +383,14 @@ def test_autoworld_sidecar_config_services_spec_and_client_env():
     env = cfg.client_env({"main": "main.lan", "autoworld": "autoworld.lan"})
     assert env["HTTP_PROXY"] == "http://autoworld.lan:8080"
     assert env["HTTPS_PROXY"] == "http://autoworld.lan:8080"
-    assert env["SSL_CERT_FILE"] == "/etc/autoworld/ca/mitmproxy-ca-cert.pem"
-    assert env["REQUESTS_CA_BUNDLE"] == env["SSL_CERT_FILE"]
-    assert env["NODE_EXTRA_CA_CERTS"] == env["SSL_CERT_FILE"]
+    assert "SSL_CERT_FILE" not in env
+    assert "REQUESTS_CA_BUNDLE" not in env
+    assert "NODE_EXTRA_CA_CERTS" not in env
+
+    env_with_ca = cfg.client_env(
+        {"main": "main.lan", "autoworld": "autoworld.lan"},
+        ca_cert_path="/tmp/autoworld-ca.pem",
+    )
+    assert env_with_ca["SSL_CERT_FILE"] == "/tmp/autoworld-ca.pem"
+    assert env_with_ca["REQUESTS_CA_BUNDLE"] == "/tmp/autoworld-ca.pem"
+    assert env_with_ca["NODE_EXTRA_CA_CERTS"] == "/tmp/autoworld-ca.pem"

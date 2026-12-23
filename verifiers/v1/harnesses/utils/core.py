@@ -182,6 +182,7 @@ def run_search(
                 f"{offline_url.rstrip('/')}/search",
                 json={"query": query, "num_results": num_results},
                 timeout=30,
+                trust_env=False,
             )
             response.raise_for_status()
             raw_results = response.json().get("results") or []

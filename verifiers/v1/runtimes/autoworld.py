@@ -68,7 +68,13 @@ class AutoworldSidecarConfig(BaseConfig):
                 services[name] = cfg
         return ServicesSpec(
             services=services,
-            networks={self.network_name: ["main", self.service_name]},
+            networks={
+                self.network_name: [
+                    "main",
+                    self.service_name,
+                    *(extra_services or ()),
+                ]
+            },
             internal={self.service_name, *extra_internal},
         )
 
@@ -100,22 +106,30 @@ class AutoworldSidecarConfig(BaseConfig):
         ca_cert_path: str | None = None,
         no_proxy: str = "localhost,127.0.0.1",
     ) -> dict[str, str]:
-        """Environment variables for `main` so browsers/curl/httpx trust and route via `autoworld`."""
+        """Environment variables for `main` so browsers/curl/httpx route via `autoworld`.
+
+        Because `main` and the `autoworld` sidecar run on separate VMs, the sidecar's
+        `self.ca_cert_path` is not automatically present inside `main`. Pass
+        `ca_cert_path` (the path inside `main` after copying or mounting the CA
+        certificate there) to also set `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and
+        `NODE_EXTRA_CA_CERTS`.
+        """
         host = hosts.get(self.service_name)
         if not host:
             raise KeyError(
                 f"deployment.hosts does not contain service {self.service_name!r}"
             )
         proxy_url = f"http://{host}:{self.port}"
-        cert = ca_cert_path or self.ca_cert_path
-        return {
+        env = {
             "HTTP_PROXY": proxy_url,
             "HTTPS_PROXY": proxy_url,
             "http_proxy": proxy_url,
             "https_proxy": proxy_url,
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
-            "SSL_CERT_FILE": cert,
-            "REQUESTS_CA_BUNDLE": cert,
-            "NODE_EXTRA_CA_CERTS": cert,
         }
+        if ca_cert_path:
+            env["SSL_CERT_FILE"] = ca_cert_path
+            env["REQUESTS_CA_BUNDLE"] = ca_cert_path
+            env["NODE_EXTRA_CA_CERTS"] = ca_cert_path
+        return env

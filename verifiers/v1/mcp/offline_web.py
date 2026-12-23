@@ -212,3 +212,7 @@ class OfflineWebToolset(Toolset[OfflineWebToolsetConfig, State]):
                 f"{m.get('excerpt', '')}"
             )
         return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    OfflineWebToolset.run()
