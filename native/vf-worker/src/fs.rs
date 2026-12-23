@@ -88,6 +88,31 @@ pub fn path(s: &str) -> Result<PathBuf> {
     Ok(OsString::from_vec(bytes).into())
 }
 
+fn pwrite_exact_offset(fd: &OwnedFd, bytes: &[u8], offset: i64) -> Result<usize> {
+    let iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pwritev2,
+            fd.as_raw_fd(),
+            &iov as *const libc::iovec,
+            1usize,
+            offset as libc::c_long,
+            (offset >> 63) as libc::c_long,
+            libc::RWF_NOAPPEND,
+        )
+    };
+    if rc >= 0 {
+        return Ok(rc as usize);
+    }
+    match Errno::last() {
+        Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EINVAL => pwrite(fd, bytes, offset),
+        err => Err(err),
+    }
+}
+
 fn handoff(fd: &OwnedFd, fh: u64, token: &str) -> Result<()> {
     let mut bytes = [0; 36];
     hex::decode_to_slice(token, &mut bytes).map_err(|_| EINVAL)?;
@@ -227,7 +252,7 @@ impl Worker {
             }
             "write" => {
                 let bytes = STANDARD.decode(q.data).map_err(|_| EINVAL)?;
-                return Ok(json!({"written": pwrite(file()?, &bytes, q.offset)?}));
+                return Ok(json!({"written": pwrite_exact_offset(file()?, &bytes, q.offset)?}));
             }
             "statfs" => {
                 let s = fstatvfs(&self.fd)?;

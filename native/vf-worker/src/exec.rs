@@ -11,7 +11,7 @@ use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-use nix::sys::stat::fstat;
+use nix::sys::stat::{Mode, fchmod, fstat};
 use nix::unistd::{Pid, Whence, dup2, getpgrp, lseek, read, setsid, write};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -145,11 +145,15 @@ fn receive(
         _ => anyhow::bail!("invalid descriptor access mode"),
     }
     opts.custom_flags(restore.bits() | libc::O_CLOEXEC);
-    let isolated: OwnedFd = match opts.open(format!("/proc/self/fd/{}", fd.as_raw_fd())) {
+    let proc_fd = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let isolated: OwnedFd = match opts.open(&proc_fd) {
         Ok(reopened) => reopened.into(),
         Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
-            fcntl(&fd, F_SETFL(restore))?;
-            fd
+            let mode = fstat(&fd)?.st_mode & 0o7777;
+            fchmod(&fd, Mode::from_bits_truncate(mode | 0o600))?;
+            let retry = opts.open(&proc_fd);
+            let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
+            retry?.into()
         }
         Err(err) => return Err(err.into()),
     };

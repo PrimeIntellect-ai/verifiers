@@ -88,23 +88,52 @@ class _Worker:
     last_write: asyncio.Task[dict] | None = None
     proxy_owner: object | None = None
 
+    def _drain_pipes(self) -> list[asyncio.Task[None]]:
+        """Pull output into `_StreamBuffer` while reaping `self.process` so a full OS
+        pipe never stalls `process.wait()` on Subprocess or Docker transports."""
+        tasks: list[asyncio.Task[None]] = []
+        for stream in ("stdout", "stderr"):
+            buf = self.streams.setdefault(stream, _StreamBuffer())
+
+            async def pump(s: str = stream, b: _StreamBuffer = buf) -> None:
+                while not b.eof and b.error is None:
+                    if b.pending is None or b.pending.done():
+                        b.pending = asyncio.create_task(b.read(self.process, s))
+                    await asyncio.shield(b.pending)
+
+            tasks.append(asyncio.create_task(pump()))
+        return tasks
+
     async def kill(self) -> dict:
-        await self.process.kill()
-        return {"exit_code": await self.process.wait()}
+        pumps = self._drain_pipes()
+        try:
+            await self.process.kill()
+            return {"exit_code": await self.process.wait()}
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
 
     async def stop(self) -> None:
         """Let a process worker stop its command's group before it exits."""
         if await self.process.poll() is not None:
             return
-        if self.name == "process":
-            await self.process.terminate()
-            try:
-                async with asyncio.timeout(2):
-                    await self.process.wait()
-                return
-            except TimeoutError:
-                pass
-        await self.kill()
+        pumps = self._drain_pipes()
+        try:
+            if self.name == "process":
+                await self.process.terminate()
+                try:
+                    async with asyncio.timeout(2):
+                        await self.process.wait()
+                    return
+                except TimeoutError:
+                    pass
+            await self.process.kill()
+            await self.process.wait()
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
 
 
 class ExecutionConnection:

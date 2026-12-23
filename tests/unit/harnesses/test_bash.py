@@ -662,3 +662,113 @@ async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
         assert isinstance(exc_info.value.__cause__, vf.errors.HarnessError)
         assert not conn.workers
         assert late_proc is not None and await late_proc.poll() is not None
+
+
+async def test_fuse_handoff_isolates_child_o_append_even_on_mode_0400_files():
+    """A child setting `O_APPEND` on a handed-off FUSE descriptor (even on a `0400`
+    file where `/proc/self/fd/N` needs temporary owner bits to reopen) cannot force
+    subsequent `vf-worker fs` `pwrite` calls at explicit offsets to append."""
+    import base64
+    import os
+    import time
+
+    async with provision_runtime(SubprocessConfig()) as ws:
+        conn = ExecutionConnection(ws)
+        await conn.enable()
+        try:
+            assert conn.worker is not None
+            await conn.open_daemon(
+                "fs", [conn.worker, "fs", str(ws.backend.workdir), "1024", "8388608"]
+            )
+            fs_proc = conn.workers["fs"].process
+            fs_buf = b""
+            fs_out = conn.workers["fs"].process.stdout
+            while not fs_buf:
+                fs_buf += await anext(fs_out)
+            assert fs_buf.startswith(b"1")
+            fs_buf = fs_buf[1:]
+
+            async def fs_rpc(op: str, **kw) -> dict:
+                nonlocal fs_buf
+                req = {"op": op, "expires": time.time() + 30, **kw}
+                await fs_proc.write(b"k1 " + json.dumps(req).encode() + b"\n")
+                while b"\n" not in fs_buf:
+                    fs_buf += await anext(fs_out)
+                line, fs_buf = fs_buf.split(b"\n", 1)
+                prefix, payload = line.split(b" ", 1)
+                assert prefix == b"k1"
+                res = json.loads(payload)
+                assert res["ok"], res
+                return res
+
+            # Open a writable file created with mode 0400 (no owner write bit on inode).
+            await fs_rpc(
+                "open",
+                path="/readonly_mode.txt",
+                fh=7,
+                flags=os.O_CREAT | os.O_TRUNC | os.O_RDWR,
+                mode=0o400,
+            )
+            await fs_rpc(
+                "write",
+                fh=7,
+                offset=0,
+                data=base64.b64encode(b"hello world").decode(),
+            )
+
+            # Launch a `vf-worker exec` child receiving fd 3 via SCM_RIGHTS handoff.
+            token_32 = "ab" * 32
+            handoff_36 = token_32 + (3).to_bytes(4, "big").hex()
+            await conn.handle({"operation": "open", "process_id": "child"})
+            launch = (
+                json.dumps(
+                    {
+                        "argv": [
+                            "python3",
+                            "-c",
+                            (
+                                "import fcntl, os; "
+                                "fl = fcntl.fcntl(3, fcntl.F_GETFL); "
+                                "fcntl.fcntl(3, fcntl.F_SETFL, fl | os.O_APPEND); "
+                                "os.write(3, b'!')"
+                            ),
+                        ],
+                        "cwd": str(ws.backend.workdir),
+                        "token": token_32,
+                        "handles": [{"fd": 3, "offset": 11, "flags": os.O_RDWR}],
+                    }
+                )
+                + "\n"
+            ).encode()
+            await conn.handle(
+                {
+                    "operation": "write",
+                    "process_id": "child",
+                    "seq": 1,
+                    "data": base64.b64encode(launch).decode(),
+                }
+            )
+            ready_chunk = b""
+            async for _, chunk in conn.iter_stream("child", "stdout"):
+                ready_chunk += chunk
+                if b"\n" in ready_chunk:
+                    break
+            assert json.loads(ready_chunk.splitlines()[0]) == {"handoff": True}
+
+            await fs_rpc("handoff", fh=7, token=handoff_36)
+            exited = await conn.handle({"operation": "wait", "process_id": "child"})
+            assert exited["exit_code"] == 0
+
+            # Inode permissions stay 0400 and subsequent fs write at offset 0 overwrites
+            # in place rather than appending at the end.
+            target = ws.backend.workdir / "readonly_mode.txt"
+            assert (target.stat().st_mode & 0o777) == 0o400
+            await fs_rpc(
+                "write",
+                fh=7,
+                offset=0,
+                data=base64.b64encode(b"HELLO").decode(),
+            )
+            assert target.read_bytes() == b"HELLO world!"
+        finally:
+            await conn.aclose()

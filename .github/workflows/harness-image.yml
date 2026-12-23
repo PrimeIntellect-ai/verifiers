@@ -8,6 +8,10 @@ on:
       - images/harness/Dockerfile
       - .github/workflows/harness-image.yml
       - pyproject.toml
+      - verifiers/v1/configs/deployment.py
+      - verifiers/v1/harness.py
+      - verifiers/v1/harnesses/**
+      - verifiers/v1/utils/loaders.py
 
 permissions:
   contents: read
@@ -30,10 +34,16 @@ jobs:
           for hid in builtin_harness_ids():
               h = load_harness(harness_config_type(hid)(id=hid))
               target = h.HARNESS_TARGET
+              build_args = []
+              if target != "base":
+                  version = getattr(h.config, "version", None) or getattr(h.config, "commit", None)
+                  if version:
+                      build_args.append(f"VERSION={version}")
               images[target] = {
                   "target": target,
                   "image": h.harness_image("docker"),
                   "prime_image": h.harness_image("prime").rsplit("/", 1)[-1],
+                  "build_args": "\n".join(build_args),
               }
           print("matrix=" + json.dumps({"include": list(images.values())}))
           PY
@@ -61,6 +71,7 @@ jobs:
           context: .
           file: images/harness/Dockerfile
           target: ${{ matrix.target }}
+          build-args: ${{ matrix.build_args }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ matrix.image }}
