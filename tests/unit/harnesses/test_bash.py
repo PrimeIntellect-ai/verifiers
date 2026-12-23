@@ -411,3 +411,27 @@ Path(cfg["out"]).write_text(json.dumps({{
             assert str(bridge.runtime.backend.workdir) in result["mismatched_out"]
         finally:
             server.unregister(slot)
+
+
+async def test_worker_exec_rejects_disallowed_terminal_settings(bridge):
+    """`vf-worker exec` enforces the `TTY_ENV` allowlist at the workspace boundary."""
+    assert bridge.worker is not None
+    bad = (
+        json.dumps(
+            {
+                "argv": ["sh", "-c", "echo should_not_run"],
+                "cwd": "/tmp",
+                "pty": [24, 80],
+                "terminal_settings": {"LD_PRELOAD": "/tmp/evil.so"},
+            }
+        )
+        + "\n"
+    ).encode()
+    res = await bridge.runtime.run(
+        ["sh", "-c", f'printf %s "$1" | "{bridge.worker}" exec', "sh", bad.decode()],
+        {},
+    )
+    assert res.exit_code == 1
+    assert json.loads(res.stdout.strip()) == {
+        "error": "disallowed terminal setting: LD_PRELOAD"
+    }

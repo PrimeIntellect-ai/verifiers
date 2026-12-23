@@ -31,6 +31,7 @@ const LIMIT: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 65536;
 // A full input window, base64 encoded, plus the JSON envelope.
 const FRAME_LIMIT: usize = LIMIT.div_ceil(3) * 4 + 1024;
+const TERMINAL_ENV_KEYS: [&str; 5] = ["TERM", "PAGER", "GIT_PAGER", "PS1", "PROMPT_COMMAND"];
 
 fn default_true() -> bool {
     true
@@ -218,7 +219,13 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
         cmd.env("VF_EXEC_ID", value);
     }
     let pty = if let Some(size) = launch.pty {
-        cmd.envs(&launch.terminal_settings);
+        for (key, value) in &launch.terminal_settings {
+            ensure!(
+                TERMINAL_ENV_KEYS.contains(&key.as_str()),
+                "disallowed terminal setting: {key}"
+            );
+            cmd.env(key, value);
+        }
         let pty = openpty(Some(&winsize(size)), None)?;
         fcntl(&pty.master, F_SETFD(FdFlag::FD_CLOEXEC))?;
         Some(pty)
