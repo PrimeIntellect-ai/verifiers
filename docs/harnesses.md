@@ -22,16 +22,19 @@ Use Prime for untrusted tasks. Third-party native file tools on Docker require `
 
 When using native file tools, choose an absolute working directory such as `/app` or `/workspace`. The shared mount must leave system directories, `/root` and its hidden configuration directories, and the staging areas under `/tmp` and `/var/tmp` private. The task’s `agent_user` applies to commands and file access in the workspace. FUSE issues requests as that user. Docker runs the harness process with the corresponding numeric UID and GID when sharing the volume.
 
+The `/tool` gate returns `allow`, `deny` or `stop`. It never runs a tool. After approval, the harness uses the mount for file access or `/execution` for workspace processes. A retry of a gate request cannot start another process.
+
 | Harness | Workspace access |
 | --- | --- |
-| Bash | Shell via `/tool`, mounted files for `edit` |
-| Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity | Mounted files for native tools, workspace shell for commands |
-| Stirrup | Workspace shell, mounted skills and output files |
-| Mini-SWE-Agent, Browser Use | Workspace commands via `/tool` |
-| Codex, RLM, Prime Agent | Dedicated workspace workers via `/execution` |
+| Bash | Direct process worker for commands, mounted files for `edit` |
+| Browser Use | A fresh Python worker per call, sharing the rollout's Chromium session |
+| Claude Code, Codex, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity | Mounted files and a process proxy for native commands |
+| Stirrup | Process proxy, mounted skills and output files |
+| Mini-SWE-Agent | Process proxy without a mount |
+| RLM, Prime Agent | Process proxy for persistent Python kernels, without a mount |
 | Null | Optional task MCP servers |
 
-DeepSeek uses a fresh Bash shell for each command. Include any required `cd` and `export` in the same command. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
+DeepSeek keeps its native Bash session across commands. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
 
 The evaluator uploads one static Linux executable for the Prime filesystem, process proxy and runtime skill reader. These features need no Python in the workspace. The worker supports x86-64 and Arm64, on both glibc and musl images. The harness VM still runs Python and FUSE. The mount keeps files open across renames and replacements and uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
 
@@ -43,25 +46,24 @@ Each Prime filesystem request has a five-second budget. After a timeout, new req
 
 Use workspace shell commands for named pipes. Prime rejects native file opens on pipes. Docker checks the paths supplied to native tools in the harness container, including symlink targets, before opening files. Foreground shell tools retain the beginning and end of long output. For a full log, redirect the command to a workspace file.
 
-Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). Setup uses `uname -m` and `chmod` to stage the worker under `/var/tmp/agent-tools`, alongside Codex, RLM and Prime Agent tools. The setup user needs write access there and the task user needs execute access.
+Prime starts workspace commands through `/bin/bash`. When building a worker image from stock Alpine, include Bash (`RUN apk add --no-cache bash`). Setup uses `uname -m` and `chmod` to stage the worker under `/var/tmp/agent-tools`, alongside the RLM and Prime Agent kernels. Codex also needs its Code Mode host under `/var/tmp/vf-codex-*`. The setup user needs write access there and the task user needs execute access.
 
 The evaluator still uses `uv` to build Python workers and to supply an interpreter for extracting other tool archives on images without `tar` or `gzip`. It caches the results, so the workspace can keep outbound network access disabled. RLM installs Python skills in the workspace kernel. To include a skill and its dependencies in an offline bundle, provide its directory on the evaluator. A `{runtime: path}` skill with a `pyproject.toml` builds in the workspace during setup.
 
-Request interceptors check calls before execution without changing the transport. A native gate can return a replacement tool result; where a tool has no such gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode. RLM's framed connection always checks its execution gate and preserves nano-rlm's capability-checked, cell-scoped supervisor callbacks. RLM uses the same standard-input and output streams as the other workers. Detached jobs stay alive in the workspace for grading after the session closes. Prime Agent workers block supervisor callbacks.
+Request interceptors can deny a call and supply a replacement message. Where a tool has no gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode.
+
+RLM and Prime Agent keep their ACP servers in the harness VM. The process proxy starts their Python kernels in the workspace and relays standard input and output. The harnesses own the protocols on those streams:
+
+- nano-rlm checks each cell and workspace job before dispatch. A denied cell updates history without running code. Detached jobs stay alive in the workspace for grading after the session closes.
+- Prime Agent's kernel launcher handles MCP requests in the harness, keeps credentials out of the workspace and refuses unrelated supervisor callbacks.
 
 The default coding tools, skills, composed services, and separate MCP servers are supported. Harbor task-local MCP servers run in the workspace and use the execution relay to reach the harness. Adapters reject optional tools they cannot isolate, including agent delegation, provider integrations, and interactive questions; an unsupported tool never falls back to running in the harness sandbox.
 
-### Native process proxy (experimental)
+### Native process proxy
 
-Set `process_proxy = "syscall"` to keep the harness's native tools while routing their child programs to the workspace. This is opt-in on Antigravity, Claude Code, Codex, DeepSeek, Hermes Agent, Kimi Code, mini-swe-agent, OpenClaw, OpenCode, Pi, and Stirrup. The default routes in the table above are unchanged.
+The harnesses listed with a process proxy use `process_proxy = "syscall"` by default. Remove any explicit `process_proxy = false` from their configurations. Codex uses the mount for native file tools and runs `codex-code-mode-host` in the workspace whether the model selects Code Mode or you enable it with `code_mode = true`.
 
-```toml
-[env.agent.harness]
-id = "claude-code"
-process_proxy = "syscall"
-```
-
-The harness VM must support Linux x86-64, `ptrace` of child processes, and seccomp filters. A supervisor follows the harness process tree. Only the harness entry point and specific launcher, helper, and gate invocations run locally. Other `exec` calls start a relay in place of the child. The relay sends the executable, arguments, and current directory over `/execution`. The command inherits the workspace environment, not the harness's credentials. Codex uses this route instead of its dedicated exec server.
+Syscall tracing requires a Linux x86-64 harness VM that allows `ptrace` of child processes and seccomp filters. If tracing is unavailable, the supervisor fails to start. It never falls back to running task commands in the harness. Only the harness entry point and specific launcher, helper, and gate invocations run locally. Other `exec` calls start a relay in place of the child. The relay sends the executable, arguments, and current directory over `/execution`. The command inherits the workspace environment without the harness's credentials.
 
 Keep the supervisor's `PATH` when launching tools by name. It uses directory aliases so the workspace can look up `python3` in its own `PATH` even if the launcher first calls `which`. If a launcher replaces `PATH` or resolves the alias to `/usr/bin/python3`, the supervisor sees the same call as an explicit path and runs that exact path in the workspace. To find a workspace-only tool that the launcher checks before `exec`, run the lookup inside a workspace shell.
 
@@ -121,11 +123,12 @@ Declare the capabilities your harness implements.
 - `SUPPORTS_MEMORY_RESTORE` means the harness process survives a Prime checkpoint. Use `env.harness.run(..., program=env.program)` and send model calls to `env.endpoint`. The harness session server reconnects to the evaluator after restore.
 - `SUPPORTS_SKILLS` means the harness calls `install_skills` where the program discovers them.
 - `SUPPORTS_TOOL_INTERCEPTION` means the harness consults `env.gate_url` before executing tools.
+- `REQUIRES_SAMPLED_TOOLS` rejects calls that cannot be matched to a model turn. Leave it off for clients that also gate nested operations, such as RLM.
 
 Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Clients with a different configuration format can use `self.config.resolve_mcp_headers(env.mcp)`. Managed servers require their bearer credentials, even on a private LAN.
 
 ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 
-Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Return a `RemoteToolHandler` from `def remote_tools(self, connection)` to handle model tool calls. This method runs alongside the tool gate in the Prime harness VM or on the evaluator for Docker. For example, `WorkspaceShellTools` runs shell commands on `connection.runtime` while the harness reads and edits files through the mount.
+Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Call `await connection.register_process_worker()` and stage any required executables in the workspace. In `prepare_acp`, wrap the agent command with `await stage_supervisor(env, command, edges)`. List only trusted harness launches in `edges`. Keep per-call authorization, credentials and callback filtering in the harness. For a fixed task program such as a Harbor MCP server, `connection.register(name, argv, env)` and `await worker_command(env, name)` provide a standard-input and output relay.
 
 For programs that speak the Agent Client Protocol (ACP), you can subclass `vf.ACPHarness` in [`acp/__init__.py`](../verifiers/v1/acp/__init__.py). If a harness deterministically reformats earlier messages when re-sending conversation history (for example, dropping whitespace-only text blocks), override `replay_view(message, dialect)` so replayed turns match the existing trace branch rather than forking the message graph.

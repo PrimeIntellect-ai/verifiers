@@ -1,7 +1,6 @@
 """The bash tool returns when bash exits, even if a background job holds its pipes."""
 
 import asyncio
-import json
 import os
 import resource
 import subprocess
@@ -10,10 +9,9 @@ import uuid
 
 import pytest
 
+from verifiers.v1.harnesses.utils.chat_tools import run_bash
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
-from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
-from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
-from verifiers.v1.types import ToolCall
+from verifiers.v1.runtimes.session_client import SessionClient
 
 NOTE = "[A background process is still running. Later output is omitted.]\n"
 
@@ -52,21 +50,23 @@ def gone(pattern: str, within: float = 3) -> bool:
 
 
 @pytest.fixture
-async def timed():
-    async with provision_runtime(SubprocessConfig()) as workspace:
-        tools = WorkspaceShellTools(workspace, "bash")
+async def timed(workspace_session):
+    _, env = workspace_session
+    await env.bridge.register_process_worker()
 
-        async def run(command: str, **options) -> tuple[float, str]:
-            call = ToolCall(
-                id="tool",
-                name="bash",
-                arguments=json.dumps({"command": command, **options}),
-            )
-            start = time.monotonic()
-            reply = await tools(call)
-            return time.monotonic() - start, reply.content
+    async def run(command: str, **options) -> tuple[float, str]:
+        start = time.monotonic()
+        output = await run_bash(client, {"command": command, **options})
+        return time.monotonic() - start, output
 
+    async with SessionClient(env.base_url, env.secret) as client:
         yield run
+
+
+async def test_oversized_script_cannot_read_itself_from_stdin(timed):
+    script = "#" + "x" * 140_000 + "\ncat; echo finished; exit 7"
+    _, output = await timed(script)
+    assert output == "finished\n\n[Command finished with exit code 7]"
 
 
 @pytest.mark.parametrize(

@@ -181,7 +181,7 @@ RUN packages="/var/tmp/vf-pi/mcp" \
 USER 10001
 
 FROM dependencies AS prime-agent
-ARG VERSION=f607828c5d60fb5d49470f638a214855f30857ff
+ARG VERSION=a554686d7bc867fa2d4789e0c3c6da54e04b8e5a
 ARG RELEASE_VERSION=0.10.10
 RUN dir="/var/tmp/vf-prime-agent" \
  && prefix="$dir/$VERSION" \
@@ -194,15 +194,18 @@ RUN dir="/var/tmp/vf-prime-agent" \
  && curl -fsSL --retry 5 --retry-all-errors "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/v${RELEASE_VERSION}/prime-agent-${RELEASE_VERSION}-${platform}.tar.gz" -o /tmp/pa.tgz \
  && echo "$sha  /tmp/pa.tgz" | sha256sum -c - \
  && tar -xzf /tmp/pa.tgz -C "$prefix/bin" \
+ && curl -fsSL --retry 5 --retry-all-errors "https://codeload.github.com/PrimeIntellect-ai/prime-agent/tar.gz/${VERSION}" -o /tmp/pa.tgz \
+ && echo "24367a404e0cd0cd7ec67bafda28ccd7159d48faab44dda78f83fb8b8cffd66b  /tmp/pa.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/pa.tgz --strip-components=1 -C "$prefix/bin" "prime-agent-$VERSION/prime-agent-runtime/src" \
  && rm -f /tmp/pa.tgz \
- && test -f "$prefix/bin/prime-agent-runtime/src/rlm/mcp.py" \
+ && test -f "$prefix/bin/prime-agent-runtime/src/rlm/workspace.py" \
  && test -x "$prefix/bin/prime-agent" \
  && test "$("$prefix/bin/prime-agent" --version)" = "$RELEASE_VERSION" \
  && chmod -R a+rX "$dir"
 USER 10001
 
 FROM dependencies AS rlm
-ARG VERSION=b0e934c3262c84682667293c31f4978d7bc4d51e
+ARG VERSION=4ab9621ae519b6212217fddbd4a6c87e83cca12a
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
  && mkdir -p "$dir/checkout" \

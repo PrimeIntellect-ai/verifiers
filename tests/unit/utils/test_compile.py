@@ -26,7 +26,12 @@ def test_agent_programs_need_a_container() -> None:
     for harness_id in ("bash", "codex"):
         with pytest.raises(ValueError, match="needs a container runtime"):
             validate_pairing(harness(harness_id), vf.Task, SubprocessConfig())
-        validate_pairing(harness(harness_id), vf.Task, DockerConfig())
+    validate_pairing(harness("bash"), vf.Task, DockerConfig())
+    with pytest.raises(ValueError, match="trust_workspace_files"):
+        validate_pairing(harness("codex"), vf.Task, DockerConfig())
+    validate_pairing(
+        harness("codex"), vf.Task, DockerConfig(trust_workspace_files=True)
+    )
 
 
 def test_a_boxed_task_needs_a_container() -> None:

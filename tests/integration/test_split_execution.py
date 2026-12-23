@@ -16,12 +16,13 @@ from conftest import (
     scripted_chat_reply,
     serve_scripted_model,
 )
-from grid import HARNESSES, grid, runtimes_grid
+from grid import grid, runtimes_grid
 
 import verifiers.v1 as vf
 from verifiers.v1.cli.run import run_episodes
 from verifiers.v1.dialects.anthropic import AnthropicDialect
 from verifiers.v1.dialects.chat import ChatDialect
+from verifiers.v1.dialects.responses import ResponsesDialect
 from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
 from verifiers.v1.harnesses.pi.harness import PiHarnessConfig
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
@@ -29,7 +30,6 @@ from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.tasksets.harbor.toolset import HarborMCPAdapter, HarborMCPConfig
 from verifiers.v1.types import ToolMessage
-from verifiers.v1.utils.loaders import harness_config_type
 from verifiers.v1.utils.prime import load_prime_config
 
 TIMEOUTS = {"setup": 900, "rollout": 300, "scoring": 60}
@@ -164,15 +164,14 @@ async def test_split_execution(run, harness, harness_runtime):
     "harness,harness_runtime",
     grid(
         [
-            {"id": name, "process_proxy": "syscall"}
-            for name in HARNESSES
-            if "process_proxy" in harness_config_type(name).model_fields
+            {"id": "claude-code", "process_proxy": True},
+            {"id": "pi", "process_proxy": True},
         ],
         needs=("shell",),
     ),
     indirect=True,
 )
-async def test_split_syscall_execution(run, harness, harness_runtime):
+async def test_split_alternate_launchers(run, harness, harness_runtime):
     await _check_split_execution(run, harness, harness_runtime)
 
 
@@ -334,6 +333,153 @@ async def test_native_child_inherits_workspace_files():
     assert trace.ok, trace.errors
     assert trace.agent.runtime.id != trace.agent.harness_runtime.id
     assert trace.info["fuse_stats"]["ops"]["handoff"] == 5
+
+
+@pytest.mark.parametrize(
+    "harness,harness_runtime",
+    grid(["rlm", {"id": "prime-agent", "api": "openai-completions"}]),
+    indirect=True,
+)
+async def test_workspace_kernel_keeps_state_without_harness_secrets(
+    run, harness, harness_runtime, models
+):
+    """A second cell must see the first cell's state, even across a denial."""
+    tool = "ipython" if harness.id == "rlm" else "python_repl"
+    cells = [
+        (
+            "import os\nfrom pathlib import Path\n"
+            "assert 'VF_HARNESS_ONLY' not in os.environ\n"
+            "assert 'PRIME_AGENT_INTERCEPT_KEY' not in os.environ\n"
+            "probe = os.environ['VF_WORKSPACE_PROBE']"
+        )
+    ]
+    if harness.id == "rlm":
+        cells += [
+            "Path('blocked.txt').touch()",
+            (
+                "history = await rlm.history()\n"
+                "assert any(m['role'] == 'tool' and m['content'] == 'POLICY_BLOCKED' "
+                "for m in history.messages)\nprobe += '-checked'"
+            ),
+        ]
+    expected = "workspace-value-checked" if harness.id == "rlm" else "workspace-value"
+    cells.append(
+        f"assert probe == {expected!r}\nPath('work.txt').write_text('after\\n')"
+    )
+    models.scripts["scripted"] = [(tool, {"code": code}) for code in cells]
+    (episode,) = await run(
+        "split-execution-v1",
+        harness=harness.model_copy(update={"env": {"VF_HARNESS_ONLY": "private"}}),
+        taskset_overrides={"scenario": "boundary"},
+        runtime=harness_runtime,
+        env={"agent": {"timeout": TIMEOUTS}},
+        model="scripted",
+        client=models.client,
+        max_turns=len(cells) + 1,
+    )
+    (trace,) = episode.traces
+    assert trace.ok and not trace.is_timeout, trace.errors
+    assert trace.reward == 1.0, trace.tool_messages
+
+
+@pytest.mark.prime
+@pytest.mark.codex
+@pytest.mark.usefixtures("live_ctx")
+@pytest.mark.parametrize(
+    "model,enabled", [("scripted", True), ("gpt-6.3-astra", False)]
+)
+async def test_codex_code_mode_runs_in_workspace(model, enabled):
+    """Model metadata can select Code Mode independently of the explicit switch."""
+
+    class ToolStream(ResponsesDialect):
+        def stream_events(self, raw):
+            item = raw["output"][0]
+            if item["type"] == "message":
+                return super().stream_events(raw)
+            events = [
+                (
+                    "response.created",
+                    {"response": {**raw, "status": "in_progress", "output": []}},
+                ),
+                (
+                    "response.output_item.added",
+                    {"output_index": 0, "item": {**item, "input": ""}},
+                ),
+                (
+                    "response.custom_tool_call_input.delta",
+                    {"output_index": 0, "item_id": item["id"], "delta": item["input"]},
+                ),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+                ("response.completed", {"response": raw}),
+            ]
+            return [
+                f"data: {json.dumps({'type': kind, 'sequence_number': i, **data})}\n\n".encode()
+                for i, (kind, data) in enumerate(events)
+            ]
+
+    class Example(vf.Task):
+        def runtime_env(self):
+            return {"WHERE": "workspace"}
+
+    # The nested shell and the JS host must see the same PID namespace. A
+    # shared file alone would also be visible to a host running in the harness.
+    command = r"""for f in /proc/[0-9]*/exe; do
+        case $(readlink "$f") in */codex-code-mode-host) echo "host:$WHERE"; exit;; esac
+    done; exit 1"""
+    replies = []
+
+    def sample(path, body):
+        results = [i for i in body["input"] if i["type"] == "custom_tool_call_output"]
+        if results:
+            replies.append(results[-1]["output"])
+            item = {
+                "type": "message",
+                "id": "msg_done",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "done", "annotations": []}],
+            }
+        else:
+            item = {
+                "type": "custom_tool_call",
+                "id": "ctc_test",
+                "call_id": "call_test",
+                "name": "exec",
+                "input": f"text(await tools.exec_command({json.dumps({'cmd': command})}))",
+            }
+            if not enabled:
+                item["namespace"] = "functions"
+        return ToolStream(), {
+            "id": f"resp_{len(replies)}",
+            "object": "response",
+            "created_at": 0,
+            "model": model,
+            "status": "completed",
+            "output": [{**item, "status": "completed"}],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {"input_tokens": 100, "output_tokens": 8, "total_tokens": 108},
+        }
+
+    async with serve_scripted_model(sample) as endpoint:
+        agent = vf.Agent(
+            vf.AgentConfig(
+                model=model,
+                harness={"id": "codex", "code_mode": enabled, "web_search": "disabled"},
+                runtime=vf.PrimeConfig(
+                    workdir="/workspace", idle_timeout=300, labels=["vf-ci"]
+                ),
+                client=vf.EvalClientConfig(**endpoint, api_key_var=""),
+                max_turns=3,
+                checkpoint=None,
+                timeout=TIMEOUTS,
+                retries={"max_retries": 0},
+            )
+        )
+        trace = await agent.run(Example(vf.TaskData(prompt="Check Code Mode.")))
+    assert trace.ok and not trace.is_timeout, trace.errors
+    assert trace.agent.runtime.id != trace.agent.harness_runtime.id
+    assert "host:workspace" in json.dumps(replies), replies
 
 
 @pytest.mark.prime

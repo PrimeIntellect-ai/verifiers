@@ -944,10 +944,6 @@ class Rollout:
         else:
             # Only local providers serve workspace RPCs on the evaluator.
             self._session.execution_bridge = bridge
-            handler = self.harness.remote_tools(bridge)
-            if handler is not None:
-                self._session.remote_tool_handler = handler
-                self._stack.push_async_callback(handler.aclose)
         return bridge
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:

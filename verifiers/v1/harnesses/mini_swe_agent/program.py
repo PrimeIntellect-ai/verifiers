@@ -53,14 +53,8 @@ def execute(self, action, cwd="", *, timeout=None):
     if verdict["action"] == "allow":
         return native_execute(self, action, cwd=cwd, timeout=timeout)
     content = verdict["message"]["content"]
-    try:
-        output = json.loads(content)
-    except (TypeError, ValueError):
-        output = None
-    if not isinstance(output, dict) or not output.pop("_vf_shell_result", False):
-        # A hook can supply a synthetic result without executing a command.
-        text = content if isinstance(content, str) else json.dumps(content)
-        output = {"output": text, "returncode": 0, "exception_info": ""}
+    text = content if isinstance(content, str) else json.dumps(content)
+    output = {"output": text, "returncode": 0, "exception_info": ""}
     self._check_finished(output)
     return output
 

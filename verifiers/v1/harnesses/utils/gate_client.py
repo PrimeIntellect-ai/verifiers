@@ -46,8 +46,6 @@ class ToolGate:
         action = decision["action"]
         if action == "stop":
             raise RuntimeError(decision.get("reason", "Tool execution stopped"))
-        if action in ("result", "deny"):
-            return decision
-        if action != "allow" or name in self.config.native_tools:
-            raise RuntimeError(f"Tool gate did not return a remote result for {name}")
+        if action not in ("allow", "deny"):
+            raise RuntimeError(f"unexpected tool verdict {action!r}")
         return decision

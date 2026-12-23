@@ -26,6 +26,7 @@ from tenacity import (
 
 from verifiers.v1 import errors
 from verifiers.v1.dialects.chat_stream import ChatMessage
+from verifiers.v1.harnesses.utils.chat_tools import run_bash, run_browser
 from verifiers.v1.harnesses.utils.compaction import (
     COMPACTION_ATTEMPTS,
     CompactionFailed,
@@ -259,19 +260,24 @@ async def execute_tool(
     action = decision["action"]
     if action == "stop":
         raise RuntimeError(decision["reason"])
-    if action in ("deny", "result"):
+    if action == "deny":
         return decision["message"]
-    edit = name == "edit" and args.edit_root
     if action != "allow":
-        raise RuntimeError("remote tool gate allowed local execution")
-    if not edit and name not in dispatch:
-        content = f"error: unknown tool {name!r}"
-    elif not isinstance(arguments, dict):
+        raise RuntimeError(f"unexpected tool verdict {action!r}")
+    if not isinstance(arguments, dict):
         content = "error: tool arguments must be a JSON object; resend with valid JSON"
-    elif edit:
-        content = await asyncio.to_thread(edit_file, edit, arguments)
-    else:
+    elif name in dispatch:
         content = await call_mcp(servers, dispatch, name, arguments)
+    elif name not in args.tools:
+        content = f"error: unknown tool {name!r}"
+    elif name == "bash":
+        content = await run_bash(client, arguments)
+    elif name == "browser":
+        content = await run_browser(client, arguments)
+    elif name == "edit" and args.edit_root:
+        content = await asyncio.to_thread(edit_file, args.edit_root, arguments)
+    else:
+        raise RuntimeError(f"unhandled chat tool {name!r}")
     return {"role": "tool", "tool_call_id": call.id, "content": content, "name": name}
 
 

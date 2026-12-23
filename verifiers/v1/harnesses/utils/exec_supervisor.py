@@ -174,7 +174,7 @@ def intercept(pid, role, policy):
             path = name
         elif not directory:
             path = f"./{path}"  # A bare execve filename is relative to cwd.
-        metadata = json.dumps([policy["control"], settings])
+        metadata = json.dumps([policy["control"], settings, policy["cwd"]])
         redirect(mem, regs, [*policy["relay"], metadata], path, pointers)
         ptrace(SETREGS, pid, c.byref(regs))
         return "remote"
@@ -250,5 +250,6 @@ if __name__ == "__main__":
         policy = json.loads(app.read("policy.json"))
     control = os.fstat(0)
     policy["control"] = [control.st_dev, control.st_ino]
+    policy["cwd"] = os.getcwd()
     rc = supervise(policy)
     sys.exit(rc if rc >= 0 else 128 - rc)

@@ -64,7 +64,7 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
             worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
         name = f"harbor-{uuid.uuid4().hex}"
         env.bridge.register(name, worker, {})
-        command = await worker_command(env, name, protocol="raw")
+        command = await worker_command(env, name)
         # Only this trusted relay command is launched in the harness. The task receives
         # its workspace environment and never sees the evaluator or MCP credential.
         relay = {

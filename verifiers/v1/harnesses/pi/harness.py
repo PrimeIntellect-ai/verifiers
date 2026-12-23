@@ -74,9 +74,9 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         args, prompt = await prepare_pi_args(
             self, env, api_key=f"${KEY_VAR}", base_url=base_url, api=api, compat=compat
         )
-        if self._proxy and self.config.version != "1.10.0":
+        if self.config.version != "1.10.0":
             raise HarnessError("native process routing requires Pi 1.10.0")
-        if self._proxy is True:
+        if self.config.process_proxy is True:
             command = await stage_process_proxy(env)
             shell = await install_wrapper(
                 env, "workspace-shell", [*command, "/bin/bash"]

@@ -55,7 +55,7 @@ async def _stop_command(launch):
 
 
 class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
-    """Run approved commands in the workspace via `/tool` or the syscall proxy."""
+    """Run approved commands through the workspace process proxy."""
 
     async def __aenter__(self):
         # Stirrup uploads skills to the provider on entry. Keep that copy in
@@ -70,10 +70,6 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
         return await asyncio.to_thread(workspace_file, path)
 
     async def run_command(self, cmd, *, timeout=None):
-        if "code_exec" in gate.config.native_tools:
-            raise RuntimeError(
-                "Stirrup code_exec must execute through the remote tool gate"
-            )
         # The proxy routes this exec from the mounted cwd into the workspace.
         # Stirrup's local-only path checks and upload directory don't apply.
         argv, rejection = self._prepare_command(cmd)
@@ -185,9 +181,8 @@ class RuntimeSessionAgent(SessionAgent):
                     else json.dumps(content),
                     tool_call_id=call_id,
                     name=name,
-                    # Stirrup ends the run on any successful finish message,
-                    # even if the gate supplied it instead of the executor.
-                    success=decision["action"] == "result" and name != "finish",
+                    # A denied finish must not terminate the run.
+                    success=False,
                 )
         return await super().run_tool(tool_call, run_metadata)
 

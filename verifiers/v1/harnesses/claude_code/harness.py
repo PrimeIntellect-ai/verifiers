@@ -105,22 +105,19 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "DISABLE_AUTOUPDATER": "1",
             "IS_SANDBOX": "1",
         }
-        if self._proxy:
-            if self.config.version != "2.1.353":
-                raise HarnessError(
-                    "native process routing requires Claude Code 2.1.353"
-                )
-            # Claude checks for an executable file before it calls execve.
-            # The supervisor intercepts this path; never render locally.
-            renderer = ["/bin/false"]
-            if self._proxy is True:
-                command = await stage_process_proxy(env, proxy)
-                process_env["CLAUDE_CODE_SHELL_PREFIX"] = await install_wrapper(
-                    env, "workspace-shell", [*command, "bash"]
-                )
-                renderer = [*command, "pdftoppm"]
-            await install_wrapper(env, "bin/pdftoppm", renderer)
-            process_env["PATH"] = f"{env.agent_dir}/bin:/usr/local/bin:/usr/bin:/bin"
+        if self.config.version != "2.1.353":
+            raise HarnessError("native process routing requires Claude Code 2.1.353")
+        # Claude checks for an executable file before it calls execve.
+        # The supervisor intercepts this path; never render locally.
+        renderer = ["/bin/false"]
+        if self.config.process_proxy is True:
+            command = await stage_process_proxy(env, proxy)
+            process_env["CLAUDE_CODE_SHELL_PREFIX"] = await install_wrapper(
+                env, "workspace-shell", [*command, "bash"]
+            )
+            renderer = [*command, "pdftoppm"]
+        await install_wrapper(env, "bin/pdftoppm", renderer)
+        process_env["PATH"] = f"{env.agent_dir}/bin:/usr/local/bin:/usr/bin:/bin"
         return await self._acp(
             env,
             ["node", ACP_BIN.format(**versions)],

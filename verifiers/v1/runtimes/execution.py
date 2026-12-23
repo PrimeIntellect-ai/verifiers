@@ -22,13 +22,8 @@ logger = get_logger(__name__)
 
 _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 
-# Some tasks leave a service running for the grader. Record the worker's
-# original group so cleanup can distinguish these jobs from attached children.
-_KEEP_DETACHED = """
-read -r pid name state parent group rest </proc/self/stat
-export VF_EXEC_ID="$VF_EXEC_ID:$group"
-exec "$@"
-"""
+# A worker that leaves services running for grading can suffix its marker
+# with its own process group. Only stop jobs still attached to that group.
 _STOP = """
 marker=$1
 for proc in /proc/[0-9]*; do
@@ -127,18 +122,9 @@ class ExecutionConnection:
             self._home = f"/tmp/vf-worker-{uuid.uuid4().hex}"
         return self._home
 
-    def register(
-        self,
-        name: str,
-        argv: list[str],
-        env: dict[str, str],
-        *,
-        keep_detached: bool = False,
-    ) -> None:
+    def register(self, name: str, argv: list[str], env: dict[str, str]) -> None:
         if self.closed or name in self.commands or not argv:
             raise HarnessError(f"invalid worker registration {name!r}")
-        if keep_detached:
-            argv = ["sh", "-ec", _KEEP_DETACHED, "sh", *argv]
         self.commands[name] = (list(argv), dict(env))
 
     async def register_process_worker(self) -> None:
@@ -254,13 +240,11 @@ class ExecutionConnection:
         return self._mutate(run_shielded(start()))
 
     async def _release(self, process_id: str) -> dict:
-        # A native launch is short lived. Drop its replay window but remember
-        # the ID so a delayed open cannot run the command a second time.
+        # Cancellation can overtake open. Retire the ID even when no worker
+        # has arrived yet, so a delayed launch cannot leave an orphan.
         async with self._open_lock:
-            if process_id in self._released:
-                return {}
-            worker = self._worker(process_id)
-            if await worker.process.poll() is None:
+            worker = self.workers.get(process_id)
+            if worker is not None and await worker.process.poll() is None:
                 await worker.process.terminate()
                 try:
                     async with asyncio.timeout(2):
@@ -268,7 +252,7 @@ class ExecutionConnection:
                 except TimeoutError:
                     await worker.kill()
             self._released.add(process_id)
-            del self.workers[process_id]
+            self.workers.pop(process_id, None)
             return {}
 
     def _write_worker(

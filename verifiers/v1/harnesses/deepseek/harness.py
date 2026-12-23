@@ -36,15 +36,10 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
         patches: list[dict] = [
             {"id": "sdk-app-startup", "disabled": True},
             {"id": "sdk-jsonrpc-server", "disabled": True},
+            # The local relay polls stdin even while the remote command runs.
+            # Rely on DSH's prompt marker until sdk-minimal's 300s deadline.
+            {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}},
         ]
-        if not self._proxy:
-            # One working directory for the FUSE mount and shell. Do not
-            # advertise session state that workspace commands cannot preserve.
-            description = "Run a fresh Bash command in the workspace. Use cd and export in the same command. Shell state does not persist."
-            patches += [
-                {"id": "tool-working-directory", "disabled": True},
-                {"id": "persistent-bash", "config": {"description": description}},
-            ]
         acp = {
             "id": "acp",
             "name": "@deepseek-ai/dsh-acp",
@@ -58,13 +53,6 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
             {"id": "plugin-package-inventory-deepseek", "disabled": True},
             {"insert": [startup, acp]},
         ]
-        if self._proxy:
-            # The local foreground process is the relay: it polls stdin even
-            # while the remote command runs. Rely on DSH's prompt marker until
-            # sdk-minimal's 300s command deadline, not the local stdin probe.
-            patches.append(
-                {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}}
-            )
         if system_prompt:
             system = {
                 "includeHarnessIdentity": False,

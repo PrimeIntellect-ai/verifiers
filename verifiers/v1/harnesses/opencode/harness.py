@@ -73,7 +73,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             permissions.append({"action": tool, "resource": "*", "effect": "deny"})
         gate_dir = f"{root}/config/tool-gate"
         writes = [
-            stage_node_gate(env, gate_dir, HERE / "gate.js", shell=self.HARNESS_TARGET),
+            stage_node_gate(env, gate_dir, HERE / "gate.js"),
         ]
         if system_prompt:
             writes.append(
