@@ -75,12 +75,12 @@ class _StreamBuffer:
         try:
             chunk = await pull
         except asyncio.CancelledError:
-            # Detach before a checkpoint. Keep a chunk that `pull` already popped.
+            # Detach before a checkpoint. Keep any chunk that `pull` resolves with.
             if not pull.done():
                 pull.cancel()
-                with contextlib.suppress(BaseException):
-                    await pull
-                return
+                while not pull.done():
+                    with contextlib.suppress(BaseException):
+                        await pull
             if pull.cancelled():
                 return
             if (err := pull.exception()) is not None:
