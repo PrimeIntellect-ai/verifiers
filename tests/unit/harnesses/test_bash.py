@@ -470,10 +470,34 @@ with open({str(external_in)!r}, "rb") as ext:
     ext.seek(3)
     r_ext = subprocess.run(["cat"], stdin=ext, capture_output=True, timeout=15, check=True)
 
-# 2. Inherited readable workspace FD >= 3 without /proc/self/fd/N in argv.
-with open({str(ws_dir / "ws_inherited.txt")!r}, "rb") as ws_f:
+# 2. Inherited readable workspace FD >= 3 (including dup'd descriptors sharing one
+#    cursor and advancing the parent's offset) + unreferenced >64 MiB open workspace file.
+huge_path = Path({str(ws_dir / "huge_unreferenced.bin")!r})
+with huge_path.open("wb") as hf:
+    hf.truncate(70 * 1024 * 1024)
+with (
+    huge_path.open("rb") as huge_ro,
+    open({str(ws_dir / "ws_inherited.txt")!r}, "rb") as ws_f,
+):
+    os.set_inheritable(huge_ro.fileno(), True)
     fd = ws_f.fileno()
-    r_fd = subprocess.run(
+    dup_fd = os.dup(fd)
+    try:
+        r_fd = subprocess.run(
+            [
+                "python3",
+                "-c",
+                f"import os; a = os.read({{fd}}, 9).decode(); b = os.read({{dup_fd}}, 3).decode(); print(a + b)",
+            ],
+            pass_fds=(fd, dup_fd, huge_ro.fileno()),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        os.close(dup_fd)
+    r_fd2 = subprocess.run(
         ["python3", "-c", f"import os; print(os.read({{fd}}, 64).decode())"],
         pass_fds=(fd,),
         capture_output=True,
@@ -481,6 +505,7 @@ with open({str(ws_dir / "ws_inherited.txt")!r}, "rb") as ws_f:
         timeout=15,
         check=True,
     )
+huge_path.unlink(missing_ok=True)
 
 # 3. Full >16 MiB stdin window when child closes stdin immediately and stays alive briefly.
 r_drain = subprocess.run(
@@ -505,7 +530,7 @@ pipe_rc = proc.wait(timeout=10)
 
 Path(cfg["out"]).write_text(json.dumps({{
     "ext": r_ext.stdout.decode(),
-    "fd": r_fd.stdout.strip(),
+    "fd": r_fd.stdout.strip() + r_fd2.stdout.strip(),
     "drain": r_drain.stdout.decode(),
     "first_len": len(first),
     "pipe_rc": pipe_rc,
@@ -572,3 +597,58 @@ async def test_runtime_skills_preserve_empty_dirs_and_bound_file_size(tmp_path):
             f.truncate(16 * 1024 * 1024 + 1)
         with pytest.raises(RuntimeError, match="exceeds 16 MiB"):
             await _skill_files(ws, {"runtime": str(src)}, "/dest/skills")
+
+
+async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
+    monkeypatch,
+):
+    """Killing a worker whose stdout pipe filled `StreamReader`'s high-water mark returns
+    promptly, and `aclose()` bounds waiting on shielded launches."""
+    async with provision_runtime(SubprocessConfig()) as ws:
+        conn = ExecutionConnection(ws)
+        await conn.enable()
+        await conn.handle({"operation": "open", "process_id": "full-pipe"})
+        launch = (
+            json.dumps(
+                {
+                    "argv": [
+                        "python3",
+                        "-c",
+                        "import os, time; os.write(1, b'x' * 262144); time.sleep(30)",
+                    ],
+                    "cwd": str(ws.backend.workdir),
+                }
+            )
+            + "\n"
+        ).encode()
+        await conn.handle(
+            {
+                "operation": "write",
+                "process_id": "full-pipe",
+                "seq": 1,
+                "data": __import__("base64").b64encode(launch).decode(),
+            }
+        )
+        await asyncio.sleep(0.3)
+        killed = await asyncio.wait_for(
+            conn.handle({"operation": "kill", "process_id": "full-pipe"}), 3
+        )
+        assert killed["exit_code"] != 0
+
+        blocked = asyncio.Event()
+
+        async def hung_spawn(_argv):
+            await blocked.wait()
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(conn, "_spawn", hung_spawn)
+        monkeypatch.setattr(asyncio, "wait", orig_wait := asyncio.wait)
+
+        async def fast_wait(fs, *, timeout=None, **kw):
+            return await orig_wait(fs, timeout=0.1 if timeout == 10 else timeout, **kw)
+
+        monkeypatch.setattr(asyncio, "wait", fast_wait)
+        _ = conn.open_process("hung-open")
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(conn.aclose(), 3)
+        blocked.set()

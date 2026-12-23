@@ -267,8 +267,9 @@ class ExecutionConnection:
         async with self._open_lock:
             if process_id in self._released:
                 return {}
-            if (worker := self.workers.pop(process_id, None)) is not None:
+            if (worker := self.workers.get(process_id)) is not None:
                 await worker.stop()
+                self.workers.pop(process_id, None)
             self._released.add(process_id)
             return {}
 
@@ -350,12 +351,19 @@ class ExecutionConnection:
         tasks = [*self._active_mutations, *self._stop_readers()]
         for task in self._active_mutations:
             task.cancel()
-        try:
-            async with asyncio.timeout(10):
-                await asyncio.gather(*tasks, return_exceptions=True)
-                stops = (worker.stop() for worker in self.workers.values())
-                await asyncio.gather(*stops, return_exceptions=True)
-        except TimeoutError:
+        deadline = asyncio.get_running_loop().time() + 10
+        pending: set[asyncio.Future[Any]] = set()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=10)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if not pending and remaining > 0 and self.workers:
+            stop_tasks = [
+                asyncio.create_task(worker.stop()) for worker in self.workers.values()
+            ]
+            _, pending = await asyncio.wait(stop_tasks, timeout=remaining)
+            for stop_task in pending:
+                stop_task.cancel()
+        if pending:
             logger.warning(
                 "Timed out waiting for split workers to exit",
                 exc_info=logger.isEnabledFor(logging.DEBUG),

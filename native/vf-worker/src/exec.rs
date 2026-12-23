@@ -66,6 +66,7 @@ struct Descriptor {
     offset: i64,
     size: Option<u64>,
     flags: Option<i32>,
+    group: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -86,7 +87,7 @@ fn receive(
     proof: &[u8],
     item: &Descriptor,
     shared: &mut HashMap<u64, OwnedFd>,
-) -> Result<OwnedFd> {
+) -> Result<(OwnedFd, bool)> {
     let mut data = [0; 28];
     let mut ancillary = nix::cmsg_space!([RawFd; 1]);
     let mut iov = [IoSliceMut::new(&mut data)];
@@ -125,7 +126,7 @@ fn receive(
         "workspace descriptor access mismatch"
     );
     if let Some(existing) = shared.get(&fh) {
-        return Ok(existing.try_clone()?);
+        return Ok((existing.try_clone()?, false));
     }
     // Reopen once per FUSE handle (`fh`) so dup'd descriptors in the child share
     // one open file description while `vf-worker fs` keeps its own flags isolated.
@@ -154,7 +155,7 @@ fn receive(
     };
     let cloned = isolated.try_clone()?;
     shared.insert(fh, isolated);
-    Ok(cloned)
+    Ok((cloned, true))
 }
 
 fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
@@ -197,19 +198,30 @@ fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
         None
     };
     let mut shared = HashMap::new();
+    let mut shared_files: HashMap<u32, OwnedFd> = HashMap::new();
     for item in items {
-        let file = if let Some(socket) = &socket {
+        let (file, seek) = if let Some(socket) = &socket {
             receive(socket, &token[16..], item, &mut shared)
                 .context("workspace descriptor handoff")?
+        } else if let Some(grp) = item.group
+            && let Some(existing) = shared_files.get(&grp)
+        {
+            (existing.try_clone()?, false)
         } else {
             // Read exactly the snapshot, leaving coalesced control lines buffered.
             let size = item.size.context("missing workspace file size")?;
             let mut mem = File::from(memfd_create("workspace-input", MFdFlags::MFD_CLOEXEC)?);
             let n = io::copy(&mut requests.take(size), &mut mem)?;
             ensure!(n == size, "incomplete workspace file");
-            File::open(format!("/proc/self/fd/{}", mem.as_raw_fd()))?.into()
+            let opened: OwnedFd = File::open(format!("/proc/self/fd/{}", mem.as_raw_fd()))?.into();
+            if let Some(grp) = item.group {
+                shared_files.insert(grp, opened.try_clone()?);
+            }
+            (opened, true)
         };
-        lseek(&file, item.offset, Whence::SeekSet)?;
+        if seek {
+            lseek(&file, item.offset, Whence::SeekSet)?;
+        }
         if item.fd >= 3 {
             // dup2 clears CLOEXEC only on the reserved child slot.
             dup2(file, files.get_mut(&item.fd).unwrap())?;
@@ -660,7 +672,7 @@ pub fn run() -> Result<()> {
     let offsets: Vec<_> = launch
         .handles
         .iter()
-        .chain(launch.files.iter().filter(|item| item.fd == 0))
+        .chain(launch.files.iter())
         .map(|item| lseek(&files[&item.fd], 0, Whence::SeekCur))
         .collect::<nix::Result<_>>()?;
     if !offsets.is_empty() {

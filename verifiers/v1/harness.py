@@ -62,7 +62,8 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 _UPLOAD_BATCH = 64
 _MAX_SKILL_FILE_BYTES = 16 * 1024 * 1024
 _MAX_SKILL_TOTAL_BYTES = 64 * 1024 * 1024
-_MAX_SKILL_RECORD_BYTES = (_MAX_SKILL_FILE_BYTES + 2) // 3 * 4 + 4096
+_MAX_SKILL_ENTRIES = 16_384
+_MAX_SKILL_RECORD_BYTES = (_MAX_SKILL_FILE_BYTES + 2) // 3 * 4 + 1024 * 1024
 
 
 def _read_skill(
@@ -115,9 +116,14 @@ async def _skill_files(
                 stderr_chunks.append(chunk[: 65536 - size])
                 size += len(chunk)
 
-    def add_line(raw_line: bytes, total: int) -> int:
+    def add_line(raw_line: bytes, total: int, count: int) -> tuple[int, int]:
         if not raw_line:
-            return total
+            return total, count
+        count += 1
+        if count > _MAX_SKILL_ENTRIES:
+            raise ValueError(
+                f"runtime skill {source['runtime']!r} exceeds {_MAX_SKILL_ENTRIES} entries"
+            )
         rel, executable, content = json.loads(raw_line)
         rel = os.fsdecode(rel.encode("latin1"))
         path = PurePosixPath(rel)
@@ -125,12 +131,17 @@ async def _skill_files(
             raise ValueError(f"invalid runtime skill path {rel!r}")
         target = str(root / path)
         if executable is None:
+            total += len(rel)
+            if total > _MAX_SKILL_TOTAL_BYTES:
+                raise ValueError(
+                    f"runtime skill {source['runtime']!r} exceeds 64 MiB limit"
+                )
             empty_dirs.append(target)
-            return total
+            return total, count
         data = base64.b64decode(content, validate=True)
         if len(data) > _MAX_SKILL_FILE_BYTES:
             raise ValueError(f"runtime skill file {rel!r} exceeds 16 MiB")
-        total += len(data)
+        total += len(data) + len(rel)
         if total > _MAX_SKILL_TOTAL_BYTES:
             raise ValueError(
                 f"runtime skill {source['runtime']!r} exceeds 64 MiB limit"
@@ -138,24 +149,27 @@ async def _skill_files(
         uploads.append((target, data))
         if executable is True:
             scripts.append(target)
-        return total
+        return total, count
 
     err_task = asyncio.create_task(read_stderr())
     buf = bytearray()
     total_bytes = 0
+    entry_count = 0
     try:
         async for chunk in process.stdout:
             buf.extend(chunk)
             while (nl := buf.find(b"\n")) != -1:
                 line = bytes(memoryview(buf)[:nl]).rstrip(b"\r")
                 del buf[: nl + 1]
-                total_bytes = add_line(line, total_bytes)
+                total_bytes, entry_count = add_line(line, total_bytes, entry_count)
             if len(buf) > _MAX_SKILL_RECORD_BYTES:
                 raise ValueError(
                     f"runtime skill record in {source['runtime']!r} exceeds 16 MiB"
                 )
         if buf:
-            total_bytes = add_line(bytes(buf).rstrip(b"\r"), total_bytes)
+            total_bytes, _ = add_line(
+                bytes(buf).rstrip(b"\r"), total_bytes, entry_count
+            )
         exit_code = await process.wait()
         await err_task
     except BaseException:

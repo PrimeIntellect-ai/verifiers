@@ -59,6 +59,8 @@ struct FileSpec {
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flags: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<u32>,
 }
 
 #[derive(Default)]
@@ -611,7 +613,31 @@ fn workspace_file(fd: RawFd, root: &Path) -> Result<FileSpec> {
         offset,
         size: Some(st.st_size as u64),
         flags: None,
+        group: None,
     })
+}
+
+fn same_open_file(fd1: RawFd, fd2: RawFd, offset: i64) -> Result<bool> {
+    if fd1 == fd2 {
+        return Ok(true);
+    }
+    let b1 = unsafe { BorrowedFd::borrow_raw(fd1) };
+    let b2 = unsafe { BorrowedFd::borrow_raw(fd2) };
+    let (st1, st2) = (fstat(b1)?, fstat(b2)?);
+    if st1.st_dev != st2.st_dev || st1.st_ino != st2.st_ino {
+        return Ok(false);
+    }
+    let pid = std::process::id();
+    let rc = unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, 0, fd1, fd2) };
+    if rc >= 0 {
+        return Ok(rc == 0);
+    }
+    // Fallback when seccomp blocks kcmp: probe cursor sharing on regular files.
+    let probe = offset.checked_add(1).unwrap_or(0);
+    lseek(b1, probe, Whence::SeekSet)?;
+    let shared = lseek(b2, 0, Whence::SeekCur)? == probe;
+    lseek(b1, offset, Whence::SeekSet)?;
+    Ok(shared)
 }
 
 struct WorkspaceInputs {
@@ -636,16 +662,43 @@ fn collect_workspace_files(
             referenced.insert(0);
         }
         let mut seen = BTreeSet::new();
-        let mut files = Vec::new();
+        let mut files: Vec<FileSpec> = Vec::new();
+        let mut groups: Vec<(RawFd, i64, u32)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        let mut push_spec = |mut spec: FileSpec, required: bool| -> Result<()> {
+            for &(rep_fd, rep_off, grp) in &groups {
+                if rep_off == spec.offset && same_open_file(rep_fd, spec.fd, spec.offset)? {
+                    spec.size = None;
+                    spec.group = Some(grp);
+                    files.push(spec);
+                    return Ok(());
+                }
+            }
+            let size = spec.size.unwrap_or(0);
+            if total_bytes.saturating_add(size) > INPUT_FILES_LIMIT {
+                if required {
+                    bail!("workspace input files exceeded limit");
+                }
+                return Ok(());
+            }
+            total_bytes += size;
+            let grp = groups.len() as u32;
+            spec.group = Some(grp);
+            groups.push((spec.fd, spec.offset, grp));
+            files.push(spec);
+            Ok(())
+        };
+
         for fd in referenced {
-            files.push(workspace_file(fd, root)?);
+            push_spec(workspace_file(fd, root)?, true)?;
             seen.insert(fd);
         }
         for &fd in inheritable_fds {
             if fd >= 3 && !seen.contains(&fd)
                 && let Ok(spec) = workspace_file(fd, root)
             {
-                files.push(spec);
+                push_spec(spec, false)?;
             }
         }
         return Ok(WorkspaceInputs {
@@ -680,6 +733,7 @@ fn collect_workspace_files(
             offset,
             size: None,
             flags: Some(flags),
+            group: None,
         });
         referenced.remove(&fd);
     }
@@ -881,7 +935,7 @@ fn run_process(
     let cursors: Vec<FileSpec> = if !ws.handles.is_empty() {
         ws.handles.clone()
     } else {
-        ws.files.iter().filter(|f| f.fd == 0).cloned().collect()
+        ws.files.clone()
     };
 
     let fd0_tty = stdin_enabled && isatty(unsafe { BorrowedFd::borrow_raw(0) }).unwrap_or(false);
@@ -1124,7 +1178,9 @@ fn run_process(
 
         // Send Launch JSON + any non-FUSE workspace file snapshots.
         for item in &ws.files {
-            let size = item.size.unwrap_or(0);
+            let Some(size) = item.size else {
+                continue;
+            };
             let mut offset = 0u64;
             while offset < size {
                 let want = ((size - offset) as usize).min(256 * 1024);
@@ -1277,14 +1333,21 @@ impl ReleaseOnDrop {
     }
 
     fn release_now(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            let _ = self.rpc.rpc(
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .rpc
+            .rpc(
                 &json!({
                     "operation": "release",
                     "process_id": self.process_id,
                 }),
                 Some(Duration::from_secs(5)),
-            );
+            )
+            .is_ok()
+        {
+            self.released.store(true, Ordering::Release);
         }
     }
 }

@@ -95,6 +95,11 @@ class SubprocessProcess(RuntimeProcess):
 
     async def kill(self) -> None:
         signal_process(self._process, signal.SIGKILL)
+        transport = getattr(self._process, "_transport", None)
+        if transport is not None:
+            for fd in (0, 1, 2):
+                if (pipe := transport.get_pipe_transport(fd)) is not None:
+                    pipe.close()
 
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.
