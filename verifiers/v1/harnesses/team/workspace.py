@@ -631,9 +631,11 @@ class TeamWorkspaceManager:
                     self.conflicts += 1
                     outcome["canonical_workspace"] = self.canonical_dir
                     outcome["hint"] = (
-                        "Canonical workspace changed since your base snapshot. Inspect the "
-                        "conflicting files in the canonical workspace or coordinate with peers "
-                        "via send_message / claim_resource before retrying publish_workspace."
+                        "Canonical workspace changed since your base snapshot. To publish "
+                        "your non-conflicting files immediately, call publish_workspace with "
+                        "`paths=[...]` listing only the files you own; otherwise inspect "
+                        "the conflicting files in the canonical workspace or coordinate with "
+                        "peers via send_message before retrying."
                     )
                 elif err == "publish_check_cmd failed":
                     self.check_failures += 1

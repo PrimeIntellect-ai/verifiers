@@ -311,8 +311,11 @@ def render_team_prompt(
     )
 
     workspace_line = (
-        f"- Workspace isolation (`isolated`): you are working in your own isolated copy (`{peer_workspace}`). "
-        f"Your edits do not affect other peers or the shared workspace (`{canonical_workspace}`) until you call `publish_workspace`. "
+        f"- Workspace isolation (`isolated`): your current working directory (`{peer_workspace}`) "
+        "is already a full isolated copy of the repository. Work directly with relative paths here; "
+        "your edits do not affect other peers or the shared canonical workspace until you call "
+        "`publish_workspace` (which also syncs teammates' already-published non-conflicting files "
+        "back into your workspace). "
         + (
             f"Each `publish_workspace` call validates changes via `{publish_check_cmd}` and rolls back automatically on failure."
             if publish_check_cmd
@@ -342,7 +345,7 @@ def render_team_prompt(
     ]
     if workspace_mode == "isolated":
         lines.append(
-            "- `publish_workspace(message?, paths?)`: merge your isolated workspace changes cleanly into the shared canonical workspace (rejects on conflict without corrupting shared files)."
+            "- `publish_workspace(message?, paths?)`: merge your isolated workspace changes cleanly into the shared canonical workspace (pass `paths=[...]` to publish only specific files you own; syncs teammates' non-conflicting published files back into your workspace, and rejects on conflict without corrupting shared files). Tell teammates via `send_message` after publishing."
         )
     if transcripts_dir:
         lines.append(
