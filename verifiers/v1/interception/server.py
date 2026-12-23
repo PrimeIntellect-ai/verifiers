@@ -438,7 +438,7 @@ class InterceptionServer(Interception):
         self._quotas: dict[int, _SessionQuota] = {}
         self._models_cache: dict[tuple[str, str], tuple[float, int, bytes]] = {}
         self._models_inflight: dict[
-            tuple[str, str], asyncio.Future[tuple[int, bytes, str | None]]
+            tuple[str, str], asyncio.Task[tuple[int, bytes, str | None]]
         ] = {}
         self.state_service_secrets = frozenset(state_service_secrets)
         self.config = config or InterceptionServerConfig()
@@ -543,7 +543,13 @@ class InterceptionServer(Interception):
         try:
             async with self._client_stack:
                 await super().stop()
+                inflight = list(self._models_inflight.values())
+                for task in inflight:
+                    task.cancel()
+                if inflight:
+                    await asyncio.gather(*inflight, return_exceptions=True)
         finally:
+            self._models_inflight.clear()
             self.clients.clear()
             self._models = None
 
@@ -611,10 +617,13 @@ class InterceptionServer(Interception):
         capability = secrets.token_urlsafe(32)
         # Long-lived MCP streams use the consumer's timeout and rollout cancellation.
         # No redirects, environment proxies, cookies from other routes, or retries.
+        # Concurrency is already capped at MAX_MCP_IN_FLIGHT_PER_ROUTE in handle_mcp;
+        # leave max_connections uncapped with a finite pool timeout so cancelled
+        # upstream requests cannot wedge the httpcore pool.
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(None, connect=5.0),
+            timeout=httpx.Timeout(None, connect=5.0, pool=5.0),
             limits=httpx.Limits(
-                max_connections=MAX_MCP_IN_FLIGHT_PER_ROUTE,
+                max_connections=None,
                 max_keepalive_connections=8,
             ),
             trust_env=False,
@@ -1517,28 +1526,24 @@ class InterceptionServer(Interception):
                 status=cached[1],
                 content_type="application/json",
             )
-        inflight = self._models_inflight.get(cache_key)
-        if inflight is None:
-            loop = asyncio.get_running_loop()
-            inflight = loop.create_future()
-            self._models_inflight[cache_key] = inflight
-            headers = httpx.Headers(resolve_headers(config))
-            headers.update(dialect.auth_headers(resolve_api_key(config)))
-            try:
-                upstream = await self._models_http_client().get(
-                    join_url(config.base_url, "/v1/models"), headers=headers
-                )
-            except httpx.HTTPError as e:
-                logger.warning(
-                    "Models call failed - %s: %s", type(e).__name__, clip(str(e))
-                )
-                result: tuple[int, bytes, str | None] = (502, b"", str(e))
-            except BaseException as e:
-                if not inflight.done():
-                    inflight.set_exception(e)
-                self._models_inflight.pop(cache_key, None)
-                raise
-            else:
+        task = self._models_inflight.get(cache_key)
+        if task is None:
+
+            async def _fetch_models() -> tuple[int, bytes, str | None]:
+                try:
+                    headers = httpx.Headers(resolve_headers(config))
+                    headers.update(dialect.auth_headers(resolve_api_key(config)))
+                    upstream = await self._models_http_client().get(
+                        join_url(config.base_url, "/v1/models"), headers=headers
+                    )
+                except httpx.HTTPError as e:
+                    logger.warning(
+                        "Models call failed - %s: %s", type(e).__name__, clip(str(e))
+                    )
+                    return (502, b"", str(e))
+                finally:
+                    if self._models_inflight.get(cache_key) is task:
+                        self._models_inflight.pop(cache_key, None)
                 if 200 <= upstream.status_code < 300:
                     if (
                         cache_key not in self._models_cache
@@ -1554,12 +1559,20 @@ class InterceptionServer(Interception):
                         upstream.status_code,
                         upstream.content,
                     )
-                result = (upstream.status_code, upstream.content, None)
-            if not inflight.done():
-                inflight.set_result(result)
-            self._models_inflight.pop(cache_key, None)
-        else:
-            result = await asyncio.shield(inflight)
+                return (upstream.status_code, upstream.content, None)
+
+            def _cleanup_models_task(
+                done: asyncio.Task[tuple[int, bytes, str | None]],
+            ) -> None:
+                if self._models_inflight.get(cache_key) is done:
+                    self._models_inflight.pop(cache_key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task = asyncio.create_task(_fetch_models())
+            self._models_inflight[cache_key] = task
+            task.add_done_callback(_cleanup_models_task)
+        result = await asyncio.shield(task)
         status_code, body, error = result
         if error is not None:
             return _error_response(dialect, error, status=status_code)

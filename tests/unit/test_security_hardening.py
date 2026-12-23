@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import sys
 from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
+import httpx
 import pytest
 from aiohttp import web
 
@@ -245,6 +248,14 @@ async def test_mcp_proxy_enforces_in_flight_limit(monkeypatch) -> None:
                     ) as proxy_url,
                     aiohttp.ClientSession() as http,
                 ):
+                    # Verify MCP client uses a finite pool timeout and uncapped connections
+                    # (concurrency is already capped by handle_mcp).
+                    (route,) = server.mcp_routes.values()
+                    assert route.client.timeout.pool == 5.0
+                    assert route.client.timeout.connect == 5.0
+                    assert route.client.timeout.read is None
+                    assert isinstance(route.client._transport, httpx.AsyncHTTPTransport)
+                    assert route.client._transport._pool._max_connections == sys.maxsize
                     first = asyncio.create_task(http.post(proxy_url, json={}))
                     await started.wait()
                     async with http.post(proxy_url, json={}) as second:
@@ -318,7 +329,7 @@ async def test_docker_backend_applies_unconditional_hardening_flags(
     monkeypatch.setattr(DockerBackend, "_start_proxy", noop)
 
     # Unrestricted DockerConfig still gets baseline caps, no-new-privileges, pids-limit, and oci_runtime.
-    backend = DockerBackend(DockerConfig(oci_runtime="runsc", pids_limit=512))
+    backend = DockerBackend(DockerConfig(oci_runtime="kata-runtime", pids_limit=512))
     await backend.start()
     run_cmd = next(cmd for cmd in captured_commands if cmd[:2] == ("docker", "run"))
     run_pairs = list(pairwise(run_cmd))
@@ -327,7 +338,7 @@ async def test_docker_backend_applies_unconditional_hardening_flags(
     assert ("--cap-drop", "NET_RAW") in run_pairs
     assert ("--cap-drop", "MKNOD") in run_pairs
     assert ("--pids-limit", "512") in run_pairs
-    assert ("--runtime", "runsc") in run_pairs
+    assert ("--runtime", "kata-runtime") in run_pairs
     assert "net.ipv6.conf.all.disable_ipv6=1" not in run_cmd
 
     # Restricted DockerConfig additionally disables IPv6; pids_limit=None omits --pids-limit.
@@ -343,10 +354,13 @@ async def test_docker_backend_applies_unconditional_hardening_flags(
     )
     assert "--pids-limit" not in restricted_cmd
 
-    # Linux + restricted network + runsc fails closed because gVisor cannot share the loopback listener.
+    # Linux + runsc fails closed for both restricted and unrestricted containers because
+    # both call _container_listener() and gVisor's loopback cannot share that socket.
     monkeypatch.setattr(docker_module, "_LINUX", True)
     with pytest.raises(SandboxError, match="oci_runtime='runsc'"):
         await DockerBackend(DockerConfig(allow=[], oci_runtime="runsc")).start()
+    with pytest.raises(SandboxError, match="oci_runtime='runsc'"):
+        await DockerBackend(DockerConfig(oci_runtime="runsc")).start()
 
 
 def test_prime_boot_offline_validation_and_request(monkeypatch) -> None:
@@ -521,3 +535,157 @@ def test_egress_proxy_drain_preserves_overflow_counts() -> None:
     assert trace.info[SECURITY_EVENT_COUNTS_KEY] == {"egress_blocked": total}
     assert len(trace.info[SECURITY_EVENTS_KEY]) == MAX_SECURITY_EVENTS
     assert proxy.drain_security_events() == []
+
+
+async def test_models_single_flight_survives_leader_cancel_and_setup_error(
+    monkeypatch,
+) -> None:
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def models_handler(request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return web.json_response({"data": [{"id": "shared-model"}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with InterceptionServer() as server:
+            s1 = _session(f"http://127.0.0.1:{port}/v1")
+            s2 = _session(f"http://127.0.0.1:{port}/v1")
+            sec1, st1 = server.register(s1)
+            sec2, st2 = server.register(s2)
+            try:
+                async with aiohttp.ClientSession() as http:
+                    # Leader starts the single-flight fetch, waiter coalesces onto it,
+                    # then the leader session is released (cancelling its handler).
+                    # The waiter MUST still receive 200 without re-fetching.
+                    leader = asyncio.create_task(
+                        http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec1}"},
+                        )
+                    )
+                    await started.wait()
+                    waiter = asyncio.create_task(
+                        http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec2}"},
+                        )
+                    )
+                    await asyncio.sleep(0.02)
+                    s1.release()
+                    await asyncio.sleep(0.02)
+                    release.set()
+                    waiter_resp = await asyncio.wait_for(waiter, timeout=5.0)
+                    assert waiter_resp.status == 200
+                    assert await waiter_resp.json() == {
+                        "data": [{"id": "shared-model"}]
+                    }
+                    assert calls == 1
+                    assert server._models_inflight == {}
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(leader, timeout=5.0)
+
+                    # Setup failure (e.g. resolve_headers raising) cleans up _models_inflight
+                    # so later requests do not hang forever.
+                    s3 = _session(f"http://localhost:{port}/v1")
+                    sec3, st3 = server.register(s3)
+                    try:
+                        real_resolve = server_module.resolve_headers
+                        fail_once = True
+
+                        def flaky_resolve(cfg):
+                            nonlocal fail_once
+                            if fail_once:
+                                fail_once = False
+                                raise RuntimeError("bad header config")
+                            return real_resolve(cfg)
+
+                        monkeypatch.setattr(
+                            server_module, "resolve_headers", flaky_resolve
+                        )
+                        async with http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec3}"},
+                        ) as failed:
+                            assert failed.status == 500
+                        assert server._models_inflight == {}
+
+                        async with http.get(
+                            f"{server.base_url}/v1/models",
+                            headers={"Authorization": f"Bearer {sec3}"},
+                        ) as recovered:
+                            assert recovered.status == 200
+                    finally:
+                        server.unregister(sec3, st3)
+            finally:
+                server.unregister(sec1, st1)
+                server.unregister(sec2, st2)
+    finally:
+        await runner.cleanup()
+
+
+async def test_private_network_preserves_member_boot_offline(monkeypatch) -> None:
+    from verifiers.v1.runtimes import private_network as pn_module
+
+    monkeypatch.setattr(prime_module, "ensure_prime_auth", lambda: None)
+
+    class _FakeNetwork:
+        id = "lan-1"
+
+    class _FakeClient:
+        async def create_lan_network(self, name, rules):
+            return _FakeNetwork()
+
+        async def delete_lan_network(self, network_id):
+            return None
+
+    @contextlib.asynccontextmanager
+    async def fake_leased_client():
+        yield _FakeClient()
+
+    monkeypatch.setattr(pn_module, "leased_client", fake_leased_client)
+    monkeypatch.setattr(pn_module, "_can_gang", lambda backends: False)
+
+    started: list[PrimeBackend] = []
+
+    async def fake_start(self: PrimeBackend) -> None:
+        started.append(self)
+
+    async def fake_stop(self: PrimeBackend) -> None:
+        return None
+
+    monkeypatch.setattr(PrimeBackend, "start", fake_start)
+    monkeypatch.setattr(PrimeBackend, "stop", fake_stop)
+
+    workspace = PrimeBackend(PrimeConfig(allow=[], boot_offline=True), name="ws")
+    members = {
+        "prebaked": PrimeConfig(allow=[], boot_offline=True),
+        "online": PrimeConfig(allow=["pypi.org"]),
+        "internal_svc": PrimeConfig(allow=[]),
+    }
+
+    async with pn_module.private_network(
+        workspace,
+        members,
+        workspace.start,
+        boot_offline={"internal_svc"},
+    ) as backends:
+        for key, expected in (
+            ("prebaked", True),
+            ("online", False),
+            ("internal_svc", True),
+        ):
+            backend = backends[key]
+            assert isinstance(backend, PrimeBackend)
+            assert backend.boot_offline is expected
