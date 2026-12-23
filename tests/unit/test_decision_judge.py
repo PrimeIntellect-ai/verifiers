@@ -2,7 +2,9 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 
 from verifiers.v1.judges.decision import (
     DecisionJudge,
@@ -63,6 +65,46 @@ async def test_malformed_grade_keeps_usage_and_compact_trace(monkeypatch):
     assert logged["request"]["state"] == {}
     assert "large evidence" not in logged["response"].text
     assert logged["response"].usage.prompt_tokens == 5
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("payload", [[], None, "temporarily unavailable"])
+async def test_non_object_response_is_recorded_as_invalid(
+    monkeypatch, compact, payload
+):
+    url = "https://decision.invalid/evaluations"
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert str(request.url) == url
+        return httpx.Response(
+            200,
+            content=json.dumps(payload),
+            headers={"content-type": "application/json"},
+        )
+
+    def make_client(_):
+        return AsyncOpenAI(
+            api_key="offline-test",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+
+    monkeypatch.setattr("verifiers.v1.judges.decision.build_async_openai", make_client)
+    judge = DecisionJudge(DecisionJudgeConfig(base_url=url))
+    trace = Mock()
+    with pytest.raises(
+        DecisionScoreError, match="invalid decision judge score for grade"
+    ):
+        await judge.evaluate(trace=trace, trace_state={} if compact else None)
+
+    assert len(calls) == 1
+    trace.record_judge_call.assert_called_once()
+    logged = trace.record_judge_call.call_args.kwargs["response"]
+    assert json.loads(logged.text) == (None if compact else payload)
+    assert logged.parsed is None
+    assert logged.usage is None
 
 
 async def test_batch_shares_evidence_and_matches_scores_by_question(monkeypatch):
