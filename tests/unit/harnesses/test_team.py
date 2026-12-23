@@ -2771,3 +2771,57 @@ async def test_team_bus_piggyback_strict_budget_and_inflight_supersedes() -> Non
 
     push_release.set()
     await orig_task
+
+
+@pytest.mark.asyncio
+async def test_team_mcp_dispatch_requeues_drained_messages_on_lock_cancel() -> None:
+    """Cancelling `_dispatch` while awaiting `peer_lock` requeues drained messages."""
+    bus = TeamBus(["peer_0", "peer_1"])
+    server = TeamMCPServer(bus)
+    peer_lock = server._peer_delivery_locks["peer_0"]
+
+    # 1) `wait_messages`: drained message must be requeued when cancelled waiting on peer_lock.
+    m1, _, _ = await bus.send_message("peer_1", "peer_0", "wait payload")
+    async with peer_lock:
+        wait_task = asyncio.create_task(
+            server._dispatch("peer_0", "wait_messages", {"timeout_s": 1.0})
+        )
+        await asyncio.sleep(0)
+        assert bus.peers["peer_0"].unread == []
+        assert not wait_task.done()
+        wait_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_task
+
+    assert [m.seq for m in bus.peers["peer_0"].unread] == [m1.seq]
+    assert m1.seq not in bus.peers["peer_0"].delivered_seqs
+    delivered_wait = await server._dispatch(
+        "peer_0", "wait_messages", {"timeout_s": 1.0}
+    )
+    assert "wait payload" in delivered_wait
+    assert m1.seq in bus.peers["peer_0"].delivered_seqs
+
+    # 2) `send_message` piggyback: drained piggyback batch must be requeued on cancel too.
+    m2, _, _ = await bus.send_message("peer_1", "peer_0", "piggyback payload")
+    async with peer_lock:
+        send_task = asyncio.create_task(
+            server._dispatch(
+                "peer_0",
+                "send_message",
+                {"to": "board", "text": "note while locked"},
+            )
+        )
+        await asyncio.sleep(0)
+        assert bus.peers["peer_0"].unread == []
+        assert not send_task.done()
+        send_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send_task
+
+    assert [m.seq for m in bus.peers["peer_0"].unread] == [m2.seq]
+    assert m2.seq not in bus.peers["peer_0"].delivered_seqs
+    delivered_piggyback = await server._dispatch(
+        "peer_0", "wait_messages", {"timeout_s": 1.0}
+    )
+    assert "piggyback payload" in delivered_piggyback
+    assert m2.seq in bus.peers["peer_0"].delivered_seqs

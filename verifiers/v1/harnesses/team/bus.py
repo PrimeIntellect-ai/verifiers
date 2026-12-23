@@ -511,12 +511,12 @@ class TeamBus:
             self._require_peer(peer_id).delivered_senders.difference_update(senders)
 
     def requeue_unread(self, peer_id: str, messages: list[TeamMessage]) -> None:
-        """Push budget-deferred messages back to the front of `peer_id`'s unread inbox."""
+        """Push undelivered messages back to the front of `peer_id`'s unread inbox."""
         if not messages:
             return
         state = self._require_peer(peer_id)
-        existing_seqs = {m.seq for m in state.unread}
-        to_prepend = [m for m in messages if m.seq not in existing_seqs]
+        skip_seqs = {m.seq for m in state.unread} | state.delivered_seqs
+        to_prepend = [m for m in messages if m.seq not in skip_seqs]
         if not to_prepend:
             return
         state.unread = [*to_prepend, *state.unread]
@@ -1436,6 +1436,7 @@ class TeamMCPServer:
             if idem_key is not None:
                 resp_fut = asyncio.get_running_loop().create_future()
                 self._inflight_responses[(peer_id, idem_key)] = (payload_key, resp_fut)
+            pending_piggyback: list[TeamMessage] = []
             try:
                 msg, recipients, piggyback = await self.bus.send_message(
                     peer_id,
@@ -1446,6 +1447,7 @@ class TeamMCPServer:
                     record_delivery=False,
                     idempotency_key=idem_key,
                 )
+                pending_piggyback = piggyback
                 receipt_obj: dict[str, Any] = {
                     "ok": True,
                     "seq": msg.seq,
@@ -1496,12 +1498,15 @@ class TeamMCPServer:
                                     self.bus.requeue_unread(
                                         peer_id, piggyback[len(included) :]
                                     )
+                                pending_piggyback = []
                                 response = candidate
                             else:
                                 self.bus.requeue_unread(peer_id, piggyback)
+                                pending_piggyback = []
                                 response = receipt
                         else:
                             self.bus.requeue_unread(peer_id, piggyback)
+                            pending_piggyback = []
                             response = receipt
                 else:
                     response = receipt
@@ -1515,6 +1520,8 @@ class TeamMCPServer:
                         resp_fut.set_result(response)
                 return response
             except asyncio.CancelledError:
+                if pending_piggyback:
+                    self.bus.requeue_unread(peer_id, pending_piggyback)
                 if idem_key is not None:
                     self._inflight_responses.pop((peer_id, idem_key), None)
                     if resp_fut is not None and not resp_fut.done():
@@ -1522,6 +1529,8 @@ class TeamMCPServer:
                         resp_fut.exception()
                 raise
             except BaseException as exc:
+                if pending_piggyback:
+                    self.bus.requeue_unread(peer_id, pending_piggyback)
                 if idem_key is not None:
                     self._inflight_responses.pop((peer_id, idem_key), None)
                     if resp_fut is not None and not resp_fut.done():
@@ -1536,19 +1545,26 @@ class TeamMCPServer:
                 peer_id, timeout_s=timeout_s, record_delivery=False
             )
             if messages:
-                async with self._peer_delivery_locks.setdefault(
-                    peer_id, asyncio.Lock()
-                ):
-                    rendered, included, _ = format_messages_bounded(
-                        messages,
-                        max_bytes=self.bus.max_response_bytes,
-                        preview_chars=self.bus.notification_preview_chars,
-                        superseded_by=self.bus.superseded_by,
-                    )
-                    self.bus.mark_delivered(peer_id, included)
-                    if len(included) < len(messages):
-                        self.bus.requeue_unread(peer_id, messages[len(included) :])
-                    return rendered
+                delivery_committed = False
+                try:
+                    async with self._peer_delivery_locks.setdefault(
+                        peer_id, asyncio.Lock()
+                    ):
+                        rendered, included, _ = format_messages_bounded(
+                            messages,
+                            max_bytes=self.bus.max_response_bytes,
+                            preview_chars=self.bus.notification_preview_chars,
+                            superseded_by=self.bus.superseded_by,
+                        )
+                        self.bus.mark_delivered(peer_id, included)
+                        if len(included) < len(messages):
+                            self.bus.requeue_unread(peer_id, messages[len(included) :])
+                        delivery_committed = True
+                        return rendered
+                except BaseException:
+                    if not delivery_committed:
+                        self.bus.requeue_unread(peer_id, messages)
+                    raise
             if status == "quiescent":
                 return "No new messages. All other peers are currently idle, waiting, or finished."
             if status == "closed":
