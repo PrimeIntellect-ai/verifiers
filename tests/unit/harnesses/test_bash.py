@@ -662,7 +662,7 @@ async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
         blocked = asyncio.Event()
         late_proc = None
 
-        async def hung_spawn(_argv):
+        async def hung_spawn(_argv, **_kw):
             nonlocal late_proc
             await blocked.wait()
             late_proc = await ws.exec(["sleep", "30"], {})

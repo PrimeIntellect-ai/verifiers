@@ -9,7 +9,13 @@ import hashlib
 import logging
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Iterator,
+)
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,7 +31,7 @@ _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 
 _STOP = """
 marker=$1
-id=${marker#VF_EXEC_ID=}
+unfinished=$2
 for proc in /proc/[0-9]*; do
     marked= owner=
     while IFS= read -r -d '' entry; do
@@ -35,12 +41,14 @@ for proc in /proc/[0-9]*; do
         esac
     done 2>/dev/null < "$proc/environ"
     [ -n "$marked" ] || continue
-    if [ -n "$owner" ] && [ -e "/tmp/.vf-done-$id-$owner" ]; then
-        continue
+    if [ -n "$owner" ]; then
+        case "$unfinished" in
+            *" $owner "*) ;;
+            *) continue ;;
+        esac
     fi
     kill -9 "${proc#/proc/}" 2>/dev/null
 done
-rm -f "/tmp/.vf-done-$id-"* 2>/dev/null
 exit 0
 """
 
@@ -56,6 +64,9 @@ class _StreamBuffer:
     pending: asyncio.Task[None] | None = None
     eof: bool = False
     error: Exception | None = None
+    on_detached_ready: Callable[[], None] | None = None
+    tail: bytes = b""
+    skip_line: bool = False
 
     async def read(self, process: RuntimeProcess, stream: str) -> None:
         try:
@@ -71,6 +82,21 @@ class _StreamBuffer:
         if chunk is None:
             self.eof = True
         elif chunk:
+            if self.on_detached_ready is not None:
+                data = self.tail + chunk
+                parts = data.split(b"\n")
+                if len(parts) == 1:
+                    self.skip_line = self.skip_line or len(data) > 64
+                    self.tail = b"" if self.skip_line else data
+                else:
+                    if self.skip_line:
+                        parts[0] = b""
+                    tail = parts.pop()
+                    self.skip_line = len(tail) > 64
+                    self.tail = b"" if self.skip_line else tail
+                    if b'{"detached_ready":true}' in parts:
+                        self.on_detached_ready()
+                        self.on_detached_ready = None
             self.seq += 1
             self.chunks[self.seq] = chunk
             self.size += len(chunk)
@@ -153,6 +179,8 @@ class ExecutionConnection:
         self._attached.set()
         self.closed = False
         self._marker: str | None = None
+        self._next_seq = 0
+        self._unfinished: set[int] = set()
         self._home: str | None = None
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
@@ -177,9 +205,12 @@ class ExecutionConnection:
             self.worker = await workspace_worker(self.runtime)
         return self.worker
 
-    async def _spawn(self, argv: list[str]) -> RuntimeProcess:
+    async def _spawn(self, argv: list[str], *, seq: int = 0) -> RuntimeProcess:
         self._marker = self._marker or uuid.uuid4().hex
-        return await self.runtime.exec(argv, {"VF_EXEC_ID": self._marker})
+        env = {"VF_EXEC_ID": self._marker}
+        if seq > 0:
+            env["VF_EXEC_SEQ"] = str(seq)
+        return await self.runtime.exec(argv, env)
 
     def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
         """Finish launches and relay writes before detaching the streams."""
@@ -272,8 +303,24 @@ class ExecutionConnection:
                     raise HarnessError("split process_id was already released")
                 existing = self.workers.get(process_id)
                 if existing is None:
-                    process = await self._spawn(argv)
-                    worker = _Worker(kind, process)
+                    seq = 0
+                    if kind == "process":
+                        self._next_seq += 1
+                        seq = self._next_seq
+                        self._unfinished.add(seq)
+                    process = await self._spawn(argv, seq=seq)
+                    streams = (
+                        {
+                            "stdout": _StreamBuffer(
+                                on_detached_ready=lambda s=seq: (
+                                    self._unfinished.discard(s)
+                                )
+                            )
+                        }
+                        if seq > 0
+                        else {}
+                    )
+                    worker = _Worker(kind, process, streams=streams)
                     if self.closed:
                         await worker.stop()
                         raise HarnessError("split execution bridge is closed")
@@ -429,6 +476,23 @@ class ExecutionConnection:
             # Run as the worker's user, without sourcing task BASH_ENV or task PATH.
             clean = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin"]
             bash = ["/bin/bash", "--noprofile", "--norc", "-c", _STOP, "worker-cleanup"]
-            await self._cleanup([*clean, *bash, f"VF_EXEC_ID={self._marker}"])
+            marker_arg = f"VF_EXEC_ID={self._marker}"
+            ordered = [str(s) for s in sorted(self._unfinished)]
+            batches: list[str] = [""]
+            if ordered:
+                batches = []
+                cur: list[str] = []
+                cur_len = 2
+                for item in ordered:
+                    if cur and cur_len + len(item) + 1 > 65536:
+                        batches.append(" " + " ".join(cur) + " ")
+                        cur, cur_len = [], 2
+                    cur.append(item)
+                    cur_len += len(item) + 1
+                if cur:
+                    batches.append(" " + " ".join(cur) + " ")
+            for unfinished in batches:
+                await self._cleanup([*clean, *bash, marker_arg, unfinished])
+            self._unfinished.clear()
         if self._home is not None:
             await self._cleanup(["/bin/rm", "-rf", "--", self._home])

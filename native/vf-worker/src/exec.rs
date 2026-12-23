@@ -259,13 +259,15 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     cmd.arg0(argv0)
         .args(&launch.argv[1..])
         .current_dir(&launch.cwd);
-    // Cleanup stops attached command groups (`marker:worker_pid`) when the worker
-    // dies ungracefully while preserving services left behind by finished commands.
+    // Cleanup stops unfinished command trees (`marker:seq`) while preserving
+    // background services left behind by commands that exited normally.
     if let Ok(marker) = std::env::var("VF_EXEC_ID") {
-        let value = if launch.keep_detached {
-            format!("{marker}:{}", nix::unistd::getpid())
-        } else {
-            marker
+        let seq = std::env::var("VF_EXEC_SEQ").ok().filter(|s| !s.is_empty());
+        cmd.env_remove("VF_EXEC_SEQ");
+        let value = match (launch.keep_detached, seq) {
+            (true, Some(seq)) => format!("{marker}:{seq}"),
+            (true, None) => format!("{marker}:{}", nix::unistd::getpid()),
+            (false, _) => marker,
         };
         cmd.env("VF_EXEC_ID", value);
     }
@@ -464,6 +466,7 @@ fn relay(
     requests: &mut StdinLock<'_>,
     stop: &SignalFd,
     child_events: &SignalFd,
+    keep_detached: bool,
 ) -> Result<Option<i32>> {
     let [stdin, stdout, stderr] = terminal.as_ref().map_or([false; 3], |t| t.fds);
     let mut input = Input {
@@ -501,6 +504,9 @@ fn relay(
 
     let pid = Pid::from_raw(child.id() as i32);
     let mut events = VecDeque::new();
+    let mut announced_done = !keep_detached;
+    let mut sent_done = !keep_detached;
+    let mut stop_requested = false;
     loop {
         let status = child.try_wait()?;
         if status.is_some() {
@@ -508,7 +514,12 @@ fn relay(
             // TERM can stop the leader without stopping its children. Do not
             // wait for a backpressured output stream to finish group cleanup.
             if std::mem::take(&mut input.cancelled) {
+                announced_done = true;
+                sent_done = true;
                 signal_group(pid, Signal::SIGKILL)?;
+            } else if !announced_done {
+                announced_done = true;
+                events.extend(b"{\"detached_ready\":true}\n");
             }
         } else if !input.transfer(requests, pid, streams[2].1.as_ref())? {
             return Ok(None);
@@ -526,6 +537,12 @@ fn relay(
             Ok(()) => (),
             Err(Errno::EPIPE) => return Ok(None),
             Err(err) => return Err(err.into()),
+        }
+        if announced_done && events.is_empty() {
+            sent_done = true;
+        }
+        if stop_requested && (status.is_none() || sent_done) {
+            return Ok(None);
         }
         if let Some(status) = status
             && events.is_empty()
@@ -565,7 +582,11 @@ fn relay(
         }
         poll(&mut watch, PollTimeout::NONE)?;
         let disconnected = PollFlags::POLLERR | PollFlags::POLLHUP;
-        if watch[0].any() == Some(true)
+        if watch[0].any() == Some(true) {
+            while stop.read_signal()?.is_some() {}
+            stop_requested = true;
+        }
+        if (stop_requested && (status.is_none() || sent_done))
             || watch[1..3]
                 .iter()
                 .any(|fd| fd.revents().unwrap().intersects(disconnected))
@@ -633,22 +654,15 @@ fn execute(
     let stop = SignalFd::with_flags(&cancel, flags)?;
     let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
     let (mut child, terminal) = spawn(launch, files, signals)?;
-    let result = relay(&mut child, terminal, requests, &stop, &child_events);
-    if matches!(result, Ok(Some(_))) {
-        if launch.keep_detached
-            && let Ok(marker) = std::env::var("VF_EXEC_ID")
-            && !marker.is_empty()
-            && marker.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            let path = format!("/tmp/.vf-done-{marker}-{}", nix::unistd::getpid());
-            let _ = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(path);
-        }
-    } else {
+    let result = relay(
+        &mut child,
+        terminal,
+        requests,
+        &stop,
+        &child_events,
+        launch.keep_detached,
+    );
+    if !matches!(result, Ok(Some(_))) {
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
         child.wait()?;
     }
