@@ -632,38 +632,21 @@ fn execute(
     let flags = SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK;
     let stop = SignalFd::with_flags(&cancel, flags)?;
     let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
-    let active_lease = if launch.keep_detached
-        && let Ok(marker) = std::env::var("VF_EXEC_ID")
-        && !marker.is_empty()
-        && marker.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        let path = PathBuf::from(format!("/tmp/.vf-exec-{marker}-{}", nix::unistd::getpid()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-        {
-            Ok(_) => Some(path),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let (mut child, terminal) = match spawn(launch, files, signals) {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Some(path) = &active_lease {
-                let _ = fs::remove_file(path);
-            }
-            return Err(err);
-        }
-    };
+    let (mut child, terminal) = spawn(launch, files, signals)?;
     let result = relay(&mut child, terminal, requests, &stop, &child_events);
     if matches!(result, Ok(Some(_))) {
-        if let Some(path) = &active_lease {
-            let _ = fs::remove_file(path);
+        if launch.keep_detached
+            && let Ok(marker) = std::env::var("VF_EXEC_ID")
+            && !marker.is_empty()
+            && marker.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            let path = format!("/tmp/.vf-done-{marker}-{}", nix::unistd::getpid());
+            let _ = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path);
         }
     } else {
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);

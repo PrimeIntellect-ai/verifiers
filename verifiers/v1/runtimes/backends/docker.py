@@ -144,19 +144,21 @@ async def _image_has_dir(image: str, path: str) -> bool:
         image_id = result.stdout.strip()
     key = (image_id, path)
     if key not in _IMAGE_DIRS:
-        probe = await cli(
-            "docker",
+        out = await _checked(
+            f"Cannot inspect workdir {path} in {image}",
             "run",
             "--rm",
             "--network=none",
             "--entrypoint=sh",
             image,
             "-c",
-            '[ -d "$1" ]',
+            'if [ -d "$1" ]; then echo present; else echo missing; fi',
             "image-dir",
             path,
         )
-        _IMAGE_DIRS[key] = probe.exit_code == 0
+        if out not in ("present", "missing"):
+            raise SandboxError(f"Unexpected workdir probe output for {image}: {out!r}")
+        _IMAGE_DIRS[key] = out == "present"
     return _IMAGE_DIRS[key]
 
 

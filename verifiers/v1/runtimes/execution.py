@@ -26,15 +26,6 @@ _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 _STOP = """
 marker=$1
 id=${marker#VF_EXEC_ID=}
-workers=" "
-for proc in /proc/[0-9]*; do
-    pid=${proc#/proc/}
-    while IFS= read -r -d '' entry; do
-        case "$entry" in
-            "$marker") workers="$workers$pid "; break;;
-        esac
-    done 2>/dev/null < "$proc/environ"
-done
 for proc in /proc/[0-9]*; do
     marked= owner=
     while IFS= read -r -d '' entry; do
@@ -44,15 +35,12 @@ for proc in /proc/[0-9]*; do
         esac
     done 2>/dev/null < "$proc/environ"
     [ -n "$marked" ] || continue
-    if [ -n "$owner" ] && [ ! -e "/tmp/.vf-exec-$id-$owner" ]; then
-        case "$workers" in
-            *" $owner "*) ;;
-            *) continue ;;
-        esac
+    if [ -n "$owner" ] && [ -e "/tmp/.vf-done-$id-$owner" ]; then
+        continue
     fi
     kill -9 "${proc#/proc/}" 2>/dev/null
 done
-rm -f "/tmp/.vf-exec-$id-"* 2>/dev/null
+rm -f "/tmp/.vf-done-$id-"* 2>/dev/null
 exit 0
 """
 
