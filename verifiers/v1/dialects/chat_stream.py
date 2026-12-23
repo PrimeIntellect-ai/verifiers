@@ -61,7 +61,11 @@ class ChatMessage:
                 if trace or "id" not in slot:
                     slot["id"] = call_id
                 else:
-                    _merge(slot, {"id": call_id})
+                    existing_id = slot["id"]
+                    if isinstance(existing_id, StringIO):
+                        existing_id = existing_id.getvalue()
+                    if call_id != existing_id:
+                        _merge(slot, {"id": call_id})
             kind = parts.pop("type", None) or next(
                 (k for k in CLIENT_TOOL_TYPES if parts.get(k) is not None),
                 slot.get("type"),

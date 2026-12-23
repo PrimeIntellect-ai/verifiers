@@ -267,9 +267,9 @@ class ExecutionConnection:
         async with self._open_lock:
             if process_id in self._released:
                 return {}
-            await self._worker(process_id).stop()
+            if (worker := self.workers.pop(process_id, None)) is not None:
+                await worker.stop()
             self._released.add(process_id)
-            del self.workers[process_id]
             return {}
 
     def _write_worker(

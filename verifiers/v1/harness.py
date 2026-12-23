@@ -36,7 +36,7 @@ from verifiers.v1.errors import (
     boundary,
 )
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
-from verifiers.v1.runtimes.base import collect_process, require_separate_harness
+from verifiers.v1.runtimes.base import require_separate_harness
 from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages, ToolCall
 from verifiers.v1.utils.decorators import discover_decorated, score_metrics
@@ -60,9 +60,14 @@ ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 
 _UPLOAD_BATCH = 64
+_MAX_SKILL_FILE_BYTES = 16 * 1024 * 1024
+_MAX_SKILL_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_SKILL_RECORD_BYTES = (_MAX_SKILL_FILE_BYTES + 2) // 3 * 4 + 4096
 
 
-def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[str]]:
+def _read_skill(
+    skill: Path, dest: str
+) -> tuple[deque[tuple[str, bytes]], list[str], list[str]]:
     """Stage the whole host folder before the first write, off the event loop."""
     skill = skill.resolve()
     if not skill.is_dir():
@@ -70,47 +75,99 @@ def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[
     root = PurePosixPath(skill_destination(skill, dest))
     uploads: deque[tuple[str, bytes]] = deque()
     scripts = []
-    for file in skill.rglob("*"):
-        if not file.is_file():
+    empty_dirs = []
+    for entry in skill.rglob("*"):
+        target = str(root / entry.relative_to(skill).as_posix())
+        if entry.is_dir():
+            if not any(entry.iterdir()):
+                empty_dirs.append(target)
             continue
-        target = str(root / file.relative_to(skill).as_posix())
-        uploads.append((target, file.read_bytes()))
-        if os.access(file, os.X_OK):
+        if not entry.is_file():
+            continue
+        uploads.append((target, entry.read_bytes()))
+        if os.access(entry, os.X_OK):
             scripts.append(target)
-    return uploads, scripts
+    return uploads, scripts, empty_dirs
 
 
 async def _skill_files(
     workspace: Runtime, source: SkillSource, dest: str
-) -> tuple[deque[tuple[str, bytes]], list[str]]:
-    """Read a skill once, preserving executable files across both sandboxes."""
+) -> tuple[deque[tuple[str, bytes]], list[str], list[str]]:
+    """Read a skill once, preserving executable files and empty folders across sandboxes."""
     if not isinstance(source, dict):
         return await asyncio.to_thread(_read_skill, source, dest)
 
     from verifiers.v1.runtimes.worker_install import workspace_worker
 
     worker = await workspace_worker(workspace)
-    # Prime's run() keeps only the last 10 MiB. Every JSONL record is required.
+    # Prime's run() keeps only the last 10 MiB. Stream every JSONL record with a cap.
     process = await workspace.exec([worker, "skills", source["runtime"], dest], {})
-    result = await collect_process(process)
-    if result.exit_code:
-        raise RuntimeError(
-            f"installing runtime skills from {source['runtime']!r} failed: {result.stderr}"
-        )
     root = PurePosixPath(dest)
     uploads: deque[tuple[str, bytes]] = deque()
-    scripts = []
-    for line in result.stdout.encode().splitlines():
-        rel, executable, content = json.loads(line)
+    scripts: list[str] = []
+    empty_dirs: list[str] = []
+    stderr_chunks: list[bytes] = []
+
+    async def read_stderr() -> None:
+        size = 0
+        async for chunk in process.stderr:
+            if size < 65536:
+                stderr_chunks.append(chunk[: 65536 - size])
+                size += len(chunk)
+
+    def add_line(raw_line: bytes, total: int) -> int:
+        if not raw_line:
+            return total
+        rel, executable, content = json.loads(raw_line)
         rel = os.fsdecode(rel.encode("latin1"))
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
             raise ValueError(f"invalid runtime skill path {rel!r}")
         target = str(root / path)
-        uploads.append((target, base64.b64decode(content, validate=True)))
+        if executable is None:
+            empty_dirs.append(target)
+            return total
+        data = base64.b64decode(content, validate=True)
+        if len(data) > _MAX_SKILL_FILE_BYTES:
+            raise ValueError(f"runtime skill file {rel!r} exceeds 16 MiB")
+        total += len(data)
+        if total > _MAX_SKILL_TOTAL_BYTES:
+            raise ValueError(
+                f"runtime skill {source['runtime']!r} exceeds 64 MiB limit"
+            )
+        uploads.append((target, data))
         if executable is True:
             scripts.append(target)
-    return uploads, scripts
+        return total
+
+    err_task = asyncio.create_task(read_stderr())
+    buf = bytearray()
+    total_bytes = 0
+    try:
+        async for chunk in process.stdout:
+            buf.extend(chunk)
+            while (nl := buf.find(b"\n")) != -1:
+                line = bytes(memoryview(buf)[:nl]).rstrip(b"\r")
+                del buf[: nl + 1]
+                total_bytes = add_line(line, total_bytes)
+            if len(buf) > _MAX_SKILL_RECORD_BYTES:
+                raise ValueError(
+                    f"runtime skill record in {source['runtime']!r} exceeds 16 MiB"
+                )
+        if buf:
+            total_bytes = add_line(bytes(buf).rstrip(b"\r"), total_bytes)
+        exit_code = await process.wait()
+        await err_task
+    except BaseException:
+        err_task.cancel()
+        await process.kill()
+        raise
+    if exit_code:
+        err_text = b"".join(stderr_chunks).decode(errors="replace")
+        raise RuntimeError(
+            f"installing runtime skills from {source['runtime']!r} failed: {err_text}"
+        )
+    return uploads, scripts, empty_dirs
 
 
 @dataclass(frozen=True, repr=False)
@@ -311,7 +368,16 @@ class Harness(ABC, Generic[ConfigT]):
             targets = [] if mounted else [env.harness]
             if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
                 targets.append(env.workspace)
-            uploads, scripts = await _skill_files(env.workspace, skill, dest)
+            uploads, scripts, empty_dirs = await _skill_files(
+                env.workspace, skill, dest
+            )
+            if empty_dirs:
+                for runtime in targets:
+                    result = await runtime.run(["mkdir", "-p", "--", *empty_dirs], {})
+                    if result.exit_code:
+                        raise HarnessError(
+                            f"cannot create skill directories: {result.stderr}"
+                        )
             # Bound writes across both sandboxes (one process per file on Docker).
             # Finish this source before the next one overwrites matching files.
             failure = None

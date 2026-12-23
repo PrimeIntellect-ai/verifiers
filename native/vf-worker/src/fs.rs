@@ -88,7 +88,7 @@ pub fn path(s: &str) -> Result<PathBuf> {
     Ok(OsString::from_vec(bytes).into())
 }
 
-fn handoff(fd: &OwnedFd, token: &str) -> Result<()> {
+fn handoff(fd: &OwnedFd, fh: u64, token: &str) -> Result<()> {
     let mut bytes = [0; 36];
     hex::decode_to_slice(token, &mut bytes).map_err(|_| EINVAL)?;
     let addr = UnixAddr::new_abstract(format!("vf-{}", hex::encode(&bytes[..16])).as_bytes())?;
@@ -98,9 +98,10 @@ fn handoff(fd: &OwnedFd, token: &str) -> Result<()> {
         SockFlag::SOCK_NONBLOCK,
         None,
     )?;
+    let fh_bytes = fh.to_be_bytes();
     sendmsg(
         sock.as_raw_fd(),
-        &[IoSlice::new(&bytes[16..])],
+        &[IoSlice::new(&bytes[16..]), IoSlice::new(&fh_bytes)],
         &[ControlMessage::ScmRights(&[fd.as_raw_fd()])],
         MsgFlags::empty(),
         Some(&addr),
@@ -217,7 +218,7 @@ impl Worker {
             "ftruncate" => ftruncate(file()?, q.size)?,
             "fsync" if q.datasync == true || q.datasync == 1 => fdatasync(file()?)?,
             "fsync" => fsync(file()?)?,
-            "handoff" => handoff(file()?, &q.token)?,
+            "handoff" => handoff(file()?, q.fh, &q.token)?,
             "read" => {
                 let mut bytes =
                     vec![0; usize::try_from(q.size).map_err(|_| EINVAL)?.min(self.limit)];

@@ -435,3 +435,140 @@ async def test_worker_exec_rejects_disallowed_terminal_settings(bridge):
     assert json.loads(res.stdout.strip()) == {
         "error": "disallowed terminal setting: LD_PRELOAD"
     }
+
+
+async def test_relay_streams_external_file_stdin_passes_workspace_fds_and_releases_on_broken_pipe(
+    bridge, tmp_path, new_length
+):
+    """Regular-file stdin outside the workspace streams instead of becoming `/dev/null`,
+    inherited readable workspace FDs survive without `/proc/self/fd` in `argv`, full
+    16 MiB stdin windows drain when a child closes stdin early, and broken local pipes
+    release the remote worker instead of hanging."""
+    ctx = ModelContext(model="unused", client=EvalClientConfig())
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(prompt="x")),
+    )
+    session = RolloutSession(ModelRoute(ctx), trace, execution_bridge=bridge)
+    ws_dir = bridge.runtime.backend.workdir
+    await bridge.runtime.write("ws_inherited.txt", b"inherited-ws-ok")
+    external_in = tmp_path / "external_stdin.txt"
+    external_in.write_bytes(b"abcEXTERNAL_STDIN")
+    sleep_len = new_length()
+    out_file = tmp_path / "relay_cases.json"
+
+    driver = tmp_path / "relay_cases.py"
+    driver.write_text(
+        f"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+cfg = json.loads(Path(sys.argv[1]).read_bytes())
+
+# 1. Non-workspace regular-file stdin from a non-zero offset.
+with open({str(external_in)!r}, "rb") as ext:
+    ext.seek(3)
+    r_ext = subprocess.run(["cat"], stdin=ext, capture_output=True, timeout=15, check=True)
+
+# 2. Inherited readable workspace FD >= 3 without /proc/self/fd/N in argv.
+with open({str(ws_dir / "ws_inherited.txt")!r}, "rb") as ws_f:
+    fd = ws_f.fileno()
+    r_fd = subprocess.run(
+        ["python3", "-c", f"import os; print(os.read({{fd}}, 64).decode())"],
+        pass_fds=(fd,),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+
+# 3. Full >16 MiB stdin window when child closes stdin immediately and stays alive briefly.
+r_drain = subprocess.run(
+    ["sh", "-c", "dd bs=1 count=4 2>/dev/null; exec 0<&-; sleep 0.2; printf ':done'"],
+    input=b"ABCD" + (b"x" * (17 * 1024 * 1024)),
+    capture_output=True,
+    timeout=20,
+    check=True,
+)
+
+# 4. Broken local stdout pipe while remote process and stderr stay open.
+r_pipe, w_pipe = os.pipe()
+proc = subprocess.Popen(
+    ["sh", "-c", "yes x | head -c 131072; sleep {sleep_len}"],
+    stdout=w_pipe,
+    stderr=subprocess.DEVNULL,
+)
+os.close(w_pipe)
+first = os.read(r_pipe, 16)
+os.close(r_pipe)
+pipe_rc = proc.wait(timeout=10)
+
+Path(cfg["out"]).write_text(json.dumps({{
+    "ext": r_ext.stdout.decode(),
+    "fd": r_fd.stdout.strip(),
+    "drain": r_drain.stdout.decode(),
+    "first_len": len(first),
+    "pipe_rc": pipe_rc,
+}}))
+"""
+    )
+
+    async with (
+        provision_runtime(SubprocessConfig()) as harness,
+        InterceptionServer() as server,
+    ):
+        slot = server.register(session)
+        try:
+            env = ExecutionEnv(
+                harness=harness,
+                bridge=bridge,
+                ctx=ctx,
+                trace=trace,
+                data=trace.task.data,
+                base_url=f"http://127.0.0.1:{server.port}",
+                secret=slot.model_secret,
+            )
+            os.makedirs(env.agent_dir, exist_ok=True)
+            cmd = await stage_program(
+                harness,
+                python_program(driver),
+                {"out": str(out_file)},
+                prefix=f"{env.agent_dir}/relay-drv",
+            )
+            sup = await stage_supervisor(env, cmd, keep_detached=False)
+            proc = await asyncio.create_subprocess_exec(*sup)
+            assert await asyncio.wait_for(proc.wait(), 30) == 0
+            res = json.loads(out_file.read_text())
+            assert res["ext"] == "EXTERNAL_STDIN"
+            assert res["fd"] == "inherited-ws-ok"
+            assert res["drain"] == "ABCD:done"
+            assert res["first_len"] > 0
+            assert gone(f"sleep {sleep_len}")
+        finally:
+            server.unregister(slot)
+
+
+async def test_runtime_skills_preserve_empty_dirs_and_bound_file_size(tmp_path):
+    """`vf-worker skills` preserves empty directories and rejects files above 16 MiB."""
+    from verifiers.v1.harness import _skill_files
+
+    async with provision_runtime(SubprocessConfig()) as ws:
+        src = ws.backend.workdir / "my-skill"
+        (src / "cache").mkdir(parents=True)
+        run_sh = src / "bin" / "run.sh"
+        run_sh.parent.mkdir(parents=True)
+        run_sh.write_text("#!/bin/sh\necho ok\n")
+        run_sh.chmod(0o755)
+
+        uploads, scripts, empty_dirs = await _skill_files(
+            ws, {"runtime": str(src)}, "/dest/skills"
+        )
+        assert empty_dirs == ["/dest/skills/cache"]
+        assert scripts == ["/dest/skills/bin/run.sh"]
+        assert dict(uploads) == {"/dest/skills/bin/run.sh": b"#!/bin/sh\necho ok\n"}
+
+        big = src / "huge.bin"
+        with big.open("wb") as f:
+            f.truncate(16 * 1024 * 1024 + 1)
+        with pytest.raises(RuntimeError, match="exceeds 16 MiB"):
+            await _skill_files(ws, {"runtime": str(src)}, "/dest/skills")

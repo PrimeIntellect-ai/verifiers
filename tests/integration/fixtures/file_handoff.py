@@ -26,12 +26,13 @@ def main():
                 "python3",
                 "-c",
                 """
-import os, sys
+import fcntl, os, sys
 fd, private = map(int, sys.argv[1:])
 assert not os.path.exists(f'/proc/self/fd/{private}')
 assert os.path.samefile(f'/proc/self/fd/{fd}', 'original')
 os.write(1, os.read(0, 2))
 os.write(fd, b'XY')
+fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_APPEND)
 os.write(2, b'last')
 """,
                 str(target.fileno()),
@@ -47,6 +48,8 @@ os.write(2, b'last')
         assert result.returncode == 0, (result.returncode, Path("log").read_bytes())
         assert target.tell() == 6 and out.tell() == 2 and log.tell() == 10
         assert os.pread(target.fileno(), 6, 0) == b"abcdXY"
+        os.pwrite(target.fileno(), b"Z", 0)
+        assert os.pread(target.fileno(), 6, 0) == b"ZbcdXY"
     assert path.read_bytes() == b"decoy"
     assert Path("out").read_bytes() == b"cd"
     assert Path("log").read_bytes() == b"first:last"

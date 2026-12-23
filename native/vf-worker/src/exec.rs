@@ -81,8 +81,13 @@ struct Control {
 
 type Files = HashMap<RawFd, OwnedFd>;
 
-fn receive(socket: &UnixDatagram, proof: &[u8], item: &Descriptor) -> Result<OwnedFd> {
-    let mut data = [0; 20];
+fn receive(
+    socket: &UnixDatagram,
+    proof: &[u8],
+    item: &Descriptor,
+    shared: &mut HashMap<u64, OwnedFd>,
+) -> Result<OwnedFd> {
+    let mut data = [0; 28];
     let mut ancillary = nix::cmsg_space!([RawFd; 1]);
     let mut iov = [IoSliceMut::new(&mut data)];
     let msg = recvmsg::<()>(
@@ -105,12 +110,13 @@ fn receive(socket: &UnixDatagram, proof: &[u8], item: &Descriptor) -> Result<Own
     ensure!(
         !msg.flags
             .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
-            && msg.bytes == 20
+            && msg.bytes == 28
             && &data[..16] == proof
-            && data[16..] == item.fd.to_be_bytes()
+            && data[16..20] == item.fd.to_be_bytes()
             && fds.len() == 1,
         "invalid workspace descriptor handoff"
     );
+    let fh = u64::from_be_bytes(data[20..28].try_into().unwrap());
     let fd = fds.pop().unwrap();
     let flags = item.flags.context("missing descriptor flags")?;
     ensure!(
@@ -118,10 +124,37 @@ fn receive(socket: &UnixDatagram, proof: &[u8], item: &Descriptor) -> Result<Own
             && (fcntl(&fd, F_GETFL)? ^ flags) & libc::O_ACCMODE == 0,
         "workspace descriptor access mismatch"
     );
-    // The filesystem worker uses positional I/O and opens nonblocking.
+    if let Some(existing) = shared.get(&fh) {
+        return Ok(existing.try_clone()?);
+    }
+    // Reopen once per FUSE handle (`fh`) so dup'd descriptors in the child share
+    // one open file description while `vf-worker fs` keeps its own flags isolated.
     let restore = OFlag::from_bits_retain(flags) & (OFlag::O_APPEND | OFlag::O_NONBLOCK);
-    fcntl(&fd, F_SETFL(restore))?;
-    Ok(fd)
+    let mut opts = OpenOptions::new();
+    match flags & libc::O_ACCMODE {
+        libc::O_RDONLY => {
+            opts.read(true);
+        }
+        libc::O_WRONLY => {
+            opts.write(true);
+        }
+        libc::O_RDWR => {
+            opts.read(true).write(true);
+        }
+        _ => anyhow::bail!("invalid descriptor access mode"),
+    }
+    opts.custom_flags(restore.bits() | libc::O_CLOEXEC);
+    let isolated: OwnedFd = match opts.open(format!("/proc/self/fd/{}", fd.as_raw_fd())) {
+        Ok(reopened) => reopened.into(),
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+            fcntl(&fd, F_SETFL(restore))?;
+            fd
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let cloned = isolated.try_clone()?;
+    shared.insert(fh, isolated);
+    Ok(cloned)
 }
 
 fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
@@ -163,9 +196,11 @@ fn inputs(launch: &Launch, requests: &mut StdinLock<'_>) -> Result<Files> {
     } else {
         None
     };
+    let mut shared = HashMap::new();
     for item in items {
         let file = if let Some(socket) = &socket {
-            receive(socket, &token[16..], item).context("workspace descriptor handoff")?
+            receive(socket, &token[16..], item, &mut shared)
+                .context("workspace descriptor handoff")?
         } else {
             // Read exactly the snapshot, leaving coalesced control lines buffered.
             let size = item.size.context("missing workspace file size")?;
@@ -483,7 +518,7 @@ fn relay(
                 status.code().unwrap_or_else(|| -status.signal().unwrap()),
             ));
         }
-        if input.drain && input.writer.is_some() && input.pending.is_empty() && events.is_empty() {
+        if input.drain && input.pending.is_empty() && events.is_empty() {
             events.extend(b"{\"drained\":true}\n");
             input.drain = false;
         }

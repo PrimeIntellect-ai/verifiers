@@ -21,10 +21,12 @@ USER 10001
 
 FROM dependencies AS antigravity
 ARG VERSION=1.6.2-4793453788397568
+ARG SHA512_X86_64=12aa870b1774d590c5ab26fb688b8b7b660aa18d2bdb8682b52c8a1ca9a0d553c5ca4410ab28974e16a1a98b987b81e5526a337210dc9d0d94703a753390a7f0
+ARG SHA512_ARM64=659275ca323c8c7925179032e7cf364cb7574a6e400dfb7a7e470fd6e87185ca26a7f2ca46061497e743632676ebff918f1e37ac87793326eceb101086cc851a
 RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && case "$(uname -m)" in \
-      x86_64|amd64) relpath="linux-x64/cli_linux_x64.tar.gz"; sha="12aa870b1774d590c5ab26fb688b8b7b660aa18d2bdb8682b52c8a1ca9a0d553c5ca4410ab28974e16a1a98b987b81e5526a337210dc9d0d94703a753390a7f0" ;; \
-      arm64|aarch64) relpath="linux-arm/cli_linux_arm64.tar.gz"; sha="659275ca323c8c7925179032e7cf364cb7574a6e400dfb7a7e470fd6e87185ca26a7f2ca46061497e743632676ebff918f1e37ac87793326eceb101086cc851a" ;; \
+      x86_64|amd64) relpath="linux-x64/cli_linux_x64.tar.gz"; sha="$SHA512_X86_64" ;; \
+      arm64|aarch64) relpath="linux-arm/cli_linux_arm64.tar.gz"; sha="$SHA512_ARM64" ;; \
       *) exit 1 ;; \
     esac \
  && mkdir -p "$dir/bin" \
@@ -129,7 +131,12 @@ USER 10001
 
 FROM dependencies AS mini-swe-agent
 ARG VERSION=3.1.0
-RUN uv pip install --system --no-cache "mini-swe-agent==${VERSION}" "litellm[proxy]==1.110.0"
+RUN uv venv --python /usr/local/bin/python3 /var/tmp/vf-mini-swe-agent/venv \
+ && UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /var/tmp/vf-mini-swe-agent/venv/bin/python --no-cache \
+      "mini-swe-agent==${VERSION}" "litellm[proxy]==1.110.0" \
+ && rm -rf /tmp/uv-cache \
+ && test -x /var/tmp/vf-mini-swe-agent/venv/bin/python \
+ && chmod -R a+rX /var/tmp/vf-mini-swe-agent
 USER 10001
 
 FROM dependencies AS openclaw

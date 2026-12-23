@@ -635,9 +635,18 @@ fn collect_workspace_files(
         {
             referenced.insert(0);
         }
+        let mut seen = BTreeSet::new();
         let mut files = Vec::new();
         for fd in referenced {
             files.push(workspace_file(fd, root)?);
+            seen.insert(fd);
+        }
+        for &fd in inheritable_fds {
+            if fd >= 3 && !seen.contains(&fd)
+                && let Ok(spec) = workspace_file(fd, root)
+            {
+                files.push(spec);
+            }
         }
         return Ok(WorkspaceInputs {
             files,
@@ -912,6 +921,7 @@ fn run_process(
 
     let process_id = random_hex::<16>()?;
     let rpc = Arc::new(RpcClient::new(endpoint.clone()));
+    let release_guard = ReleaseOnDrop::new(Arc::clone(&rpc), process_id.clone());
     rpc.rpc(
         &json!({
             "operation": "open",
@@ -920,13 +930,9 @@ fn run_process(
         Some(Duration::from_secs(60)),
     )?;
 
-    let release_guard = ReleaseOnDrop {
-        rpc: Arc::clone(&rpc),
-        process_id: process_id.clone(),
-    };
-
-    let stream_stdin = stdin_enabled && !stdin_file;
-    let null_stdin = !(stream_stdin || cursors.iter().any(|f| f.fd == 0));
+    let transferred_stdin = cursors.iter().any(|f| f.fd == 0);
+    let stream_stdin = stdin_enabled && !transferred_stdin;
+    let null_stdin = !(stream_stdin || transferred_stdin);
 
     let mut launch_obj = Map::new();
     launch_obj.insert("argv".into(), json!(spec.argv));
@@ -972,6 +978,9 @@ fn run_process(
     let token_slot: Mutex<Option<String>> = Mutex::new(ws.token.clone());
 
     let run_res = thread::scope(|scope| -> Result<()> {
+        // Release the remote worker before `thread::scope` joins reader threads
+        // on early `?` returns or broken local output pipes.
+        let _scope_release = ScopeRelease(&release_guard);
         let stderr_ep = endpoint.clone();
         let stderr_pid = process_id.clone();
         let stderr_left = Arc::clone(&streams_left);
@@ -1226,6 +1235,9 @@ fn run_process(
             }
         }
 
+        if stream_failed.load(Ordering::Acquire) {
+            release_guard.release_now();
+        }
         let out_res = stdout_handle
             .join()
             .map_err(|_| anyhow!("stdout worker panicked"))?;
@@ -1252,23 +1264,42 @@ fn run_process(
 struct ReleaseOnDrop {
     rpc: Arc<RpcClient>,
     process_id: String,
+    released: AtomicBool,
 }
 
 impl ReleaseOnDrop {
+    fn new(rpc: Arc<RpcClient>, process_id: String) -> Self {
+        Self {
+            rpc,
+            process_id,
+            released: AtomicBool::new(false),
+        }
+    }
+
     fn release_now(&self) {
-        let _ = self.rpc.rpc(
-            &json!({
-                "operation": "release",
-                "process_id": self.process_id,
-            }),
-            Some(Duration::from_secs(5)),
-        );
+        if !self.released.swap(true, Ordering::AcqRel) {
+            let _ = self.rpc.rpc(
+                &json!({
+                    "operation": "release",
+                    "process_id": self.process_id,
+                }),
+                Some(Duration::from_secs(5)),
+            );
+        }
     }
 }
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         self.release_now();
+    }
+}
+
+struct ScopeRelease<'a>(&'a ReleaseOnDrop);
+
+impl Drop for ScopeRelease<'_> {
+    fn drop(&mut self) {
+        self.0.release_now();
     }
 }
 
@@ -1423,13 +1454,13 @@ fn claude_render(
                 inheritable_fds,
             );
             let out = match run_res {
-                Ok((0, _)) => {
+                Ok((0, _)) => (|| -> Result<_> {
                     let dir_file = OpenOptions::new()
                         .read(true)
                         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                         .open(&shared_dir)?;
                     Ok((0, read_output_dir(dir_file.into())?))
-                }
+                })(),
                 Ok((st, _)) => Ok((st, HashMap::new())),
                 Err(err) => Err(err),
             };

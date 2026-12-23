@@ -13,6 +13,7 @@ from verifiers.v1.runtimes.oom import confined_agent_command
 from verifiers.v1.runtimes.runtime import run_control
 
 REPEATED_FORMAT_ERROR_EXIT_CODE = 98
+MINI_SWE_AGENT_PYTHON = "/var/tmp/vf-mini-swe-agent/venv/bin/python"
 
 
 class MiniSWEAgentHarnessConfig(HarnessConfig):
@@ -39,12 +40,23 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             raise ValueError("mini-swe-agent requires a task prompt")
         # Its only tool is a shell, so an empty directory can stand in for a mount.
         workdir = env.workspace.info.workdir or "/"
-        created = await run_control(env.harness, ["mkdir", "-p", "--", workdir])
+        created = await run_control(
+            env.harness,
+            [
+                "sh",
+                "-ec",
+                'mkdir -p -- "$1" && if [ -x "$2" ]; then printf "%s" "$2"; fi',
+                "sh",
+                workdir,
+                MINI_SWE_AGENT_PYTHON,
+            ],
+        )
         if created.exit_code:
             raise HarnessError(f"cannot create {workdir}: {created.stderr}")
         program = await stage_tool_program(
             env,
             self.HARNESS_TARGET,
+            python=created.stdout or None,
             prompt=prompt,
             model=env.ctx.model,
             base_url=env.endpoint,

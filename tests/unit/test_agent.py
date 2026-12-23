@@ -901,3 +901,32 @@ async def test_codex_startup_probe_fails_closed_before_first_model_turn():
         assert session_ok.error is None
         assert not session_ok.trace.nodes and not session_ok.trace.calls
         server.unregister(slot_ok)
+
+
+async def test_acp_invalid_followup_prompt_preserves_running_session():
+    """An invalid follow-up message raises `ValueError` before stopping the live ACP session."""
+    from verifiers.v1.acp import ACPConfig, ACPHarnessSession
+    from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
+
+    harness = CodexHarness(CodexHarnessConfig(id="codex"))
+    env = SimpleNamespace(
+        agent_dir="/tmp/vf-acp-test",
+        trace=make_trace(),
+        restored_program=None,
+    )
+    session = ACPHarnessSession(
+        harness,
+        env,  # type: ignore[arg-type]
+        ACPConfig(env={}, command=["true"], prompt="initial"),
+    )
+    session._running = True
+    stopped = False
+
+    async def fake_stop(*, graceful: bool) -> None:
+        nonlocal stopped
+        stopped = True
+
+    session._stop = fake_stop  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="user messages only"):
+        await session._run([AssistantMessage(content="not a user")], None)
+    assert session._running and not stopped

@@ -236,12 +236,13 @@ class ACPHarnessSession(HarnessSession):
     ) -> ProgramResult:
         async with self._lock:
             self._ensure_open()
+            prompt = self._prompt(messages) if attached is None else None
             try:
                 if attached is not None:
                     self._calls_before = attached["calls_before"]
                     response = await self._request("prompt", attached=attached)
                 else:
-                    prompt = self._prompt(messages)
+                    assert prompt is not None
                     if not self._running:
                         await self._start()
                     self._calls_before = len(self.env.trace.calls)
