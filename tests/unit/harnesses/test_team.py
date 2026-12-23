@@ -20,7 +20,7 @@ from verifiers.v1.harnesses import (
     TeamHarness,
     TeamHarnessConfig,
 )
-from verifiers.v1.harnesses.team.bus import TeamBus, TeamMCPServer
+from verifiers.v1.harnesses.team.bus import TeamBus, TeamMCPServer, TeamMessage
 from verifiers.v1.harnesses.team.harness import _peer_endpoint
 from verifiers.v1.harnesses.team.prompts import format_messages_bounded
 from verifiers.v1.interception import InterceptionServer
@@ -2556,3 +2556,218 @@ def test_team_inner_config_forwards_disabled_tools() -> None:
     harness = TeamHarness(cfg)
     inner_cfg = harness._inner_config()
     assert inner_cfg.disabled_tools == ["read_file", "web_search"]
+
+
+@pytest.mark.asyncio
+async def test_team_workspace_path_overlap_sync_back_and_staging_symlink_safety() -> (
+    None
+):
+    """Regression tests for path-prefix conflicts, sync-back preservation of dirty/replaced
+    ancestors and descendants, and staging symlink remapping during `publish_check_cmd`."""
+    from verifiers.v1.harnesses.team.workspace import TeamWorkspaceManager
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    # 1) File `d` vs directory `d/child` conflict detection (both directions).
+    backend_conflict = SubprocessBackend(SubprocessConfig())
+    await backend_conflict.start()
+    try:
+        rt = backend_conflict.bind()
+        await rt.write("base.txt", b"ok\n")
+        wm = TeamWorkspaceManager(rt, "trace-path-overlap")
+        await wm.setup(["peer_0", "peer_1"])
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        rt1 = wm.wrap_runtime("peer_1", rt)
+
+        # Direction A: peer_0 publishes `d/child`, peer_1 tries to publish file `d`.
+        await rt0.run(["sh", "-c", "mkdir -p d && echo child > d/child"], {})
+        pub0 = await wm.publish("peer_0")
+        assert pub0["ok"] is True
+
+        await rt1.write("d", b"file-at-d\n")
+        pub1 = await wm.publish("peer_1")
+        assert pub1["ok"] is False
+        assert pub1["error"] == "merge conflict"
+        assert "d" in pub1["conflicts"]
+        assert "d/child" in pub1["conflicts"]
+        assert (await rt.read("d/child")) == b"child\n"
+
+        # Direction B: peer_0 publishes file `e`, peer_1 tries to publish `e/child`.
+        await rt0.write("e", b"file-at-e\n")
+        pub0_e = await wm.publish("peer_0")
+        assert pub0_e["ok"] is True
+
+        await rt1.run(["sh", "-c", "mkdir -p e && echo nested > e/child"], {})
+        pub1_e = await wm.publish("peer_1", paths=["e/child"])
+        assert pub1_e["ok"] is False
+        assert pub1_e["error"] == "merge conflict"
+        assert "e" in pub1_e["conflicts"]
+        assert "e/child" in pub1_e["conflicts"]
+        assert (await rt.read("e")) == b"file-at-e\n"
+
+        await wm.cleanup()
+    finally:
+        await backend_conflict.stop()
+
+    # 2) Sync-back preserves peer's unpublished `d/old` when canonical replaced `d/` with file `d`,
+    # and preserves `x/child` when canonical replaced file `x` with directory `x/child`.
+    backend_sync = SubprocessBackend(SubprocessConfig())
+    await backend_sync.start()
+    try:
+        rt = backend_sync.bind()
+        await rt.run(["sh", "-c", "mkdir -p d && echo v0 > d/old"], {})
+        await rt.write("x", b"orig-file-x\n")
+        await rt.write("other.txt", b"other-v0\n")
+
+        wm = TeamWorkspaceManager(rt, "trace-sync-back")
+        await wm.setup(["peer_0", "peer_1"])
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        rt1 = wm.wrap_runtime("peer_1", rt)
+
+        # peer_0 replaces dir `d/` with file `d` AND replaces file `x` with dir `x/child`.
+        await rt0.run(
+            [
+                "sh",
+                "-c",
+                "rm -rf d && echo file-d > d && rm -f x && mkdir -p x && echo child-x > x/child",
+            ],
+            {},
+        )
+        pub0 = await wm.publish("peer_0")
+        assert pub0["ok"] is True
+
+        # peer_1 has unpublished edits in `d/old` and publishes only `other.txt`.
+        await rt1.write("d/old", b"peer1-unpublished-edit\n")
+        await rt1.write("other.txt", b"other-v1\n")
+        pub1 = await wm.publish("peer_1", paths=["other.txt"])
+        assert pub1["ok"] is True
+
+        # peer_1's unpublished `d/old` must be preserved (NOT wiped by canonical file `d`).
+        assert (await rt1.read("d/old")) == b"peer1-unpublished-edit\n"
+        # Clean canonical replacement `x` -> `x/child` must be synced and NOT deleted by the deletion loop.
+        assert (await rt1.read("x/child")) == b"child-x\n"
+        assert "x" not in wm._peer_base_manifests["peer_1"]
+        assert "x/child" in wm._peer_base_manifests["peer_1"]
+
+        await wm.cleanup()
+    finally:
+        await backend_sync.stop()
+
+    # 3) Staging copy remaps symlinks pointing into `canonical_dir` so `publish_check_cmd`
+    # cannot mutate canonical files through absolute/escaping symlinks.
+    backend_sym = SubprocessBackend(SubprocessConfig())
+    await backend_sym.start()
+    try:
+        rt = backend_sym.bind()
+        await rt.write("secret.txt", b"untouched\n")
+        await rt.run(["sh", "-c", "mkdir -p sub && echo intact > sub/data.txt"], {})
+        canon_pwd = (await rt.run(["pwd", "-P"], {})).stdout.strip().splitlines()[-1]
+        await rt.run(
+            [
+                "sh",
+                "-c",
+                (
+                    f'ln -s "{canon_pwd}/secret.txt" abs_file_link '
+                    f'&& ln -s "{canon_pwd}/sub" abs_dir_link'
+                ),
+            ],
+            {},
+        )
+
+        wm = TeamWorkspaceManager(
+            rt,
+            "trace-staging-symlink",
+            publish_check_cmd=(
+                "echo MUTATED > abs_file_link "
+                "&& echo MUTATED_DIR > abs_dir_link/data.txt "
+                "&& exit 1"
+            ),
+        )
+        await wm.setup(["peer_0"])
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        await rt0.write("change.txt", b"trigger-check\n")
+
+        res = await wm.publish("peer_0")
+        assert res["ok"] is False
+        assert res["error"] == "publish_check_cmd failed"
+        # Canonical targets MUST remain untouched despite failing check writing through symlinks.
+        assert (await rt.read("secret.txt")) == b"untouched\n"
+        assert (await rt.read("sub/data.txt")) == b"intact\n"
+
+        await wm.cleanup()
+    finally:
+        await backend_sym.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_bus_piggyback_strict_budget_and_inflight_supersedes() -> None:
+    """Regression tests for strict `max_response_bytes` enforcement on tight budgets
+    (both `format_messages_bounded` and `send_message` piggyback) and `supersedes`
+    notifying recipients whose original push is still in-flight."""
+    # 1) `send_message` piggyback strictly bounded <= `max_response_bytes` even with
+    # multiple queued messages and a tight budget where `footer_reserve` leaves < 256 bytes.
+    bus = TeamBus(["peer_0", "peer_1"], max_response_bytes=320)
+    server = TeamMCPServer(bus)
+    await server.start()
+    try:
+        m1, _, _ = await bus.send_message("peer_1", "peer_0", "alpha " + ("a" * 200))
+        m2, _, _ = await bus.send_message("peer_1", "peer_0", "beta " + ("b" * 200))
+
+        # Tight `format_messages_bounded` with 2 messages must not inflate `first_budget` to 256.
+        rendered, included, remaining = format_messages_bounded([m1, m2], max_bytes=360)
+        assert len(included) == 1
+        assert remaining == 1
+        assert len(rendered.encode("utf-8")) <= 360
+
+        # When receipt + bounded piggyback cannot fit in `max_response_bytes`, `send_message`
+        # returns receipt only and requeues both unread messages without losing them.
+        resp = await server._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "board", "text": "tight budget reply"},
+        )
+        assert len(resp.encode("utf-8")) <= bus.max_response_bytes
+        parsed = json.loads(resp.split("\n\n", 1)[0])
+        assert parsed["ok"] is True
+        # Any undelivered piggyback messages remain queued in peer_0's inbox.
+        unread_seqs = {m.seq for m in bus.peers["peer_0"].unread}
+        delivered_seqs = bus.peers["peer_0"].delivered_seqs
+        assert {m1.seq, m2.seq}.issubset(unread_seqs | delivered_seqs)
+        if "\n\n" not in resp:
+            assert m1.seq in unread_seqs and m2.seq in unread_seqs
+    finally:
+        await server.stop()
+
+    # 2) `supersedes` notifies recipients in `_notified_by_seq` while original push is in-flight.
+    push_started = asyncio.Event()
+    push_release = asyncio.Event()
+
+    async def slow_push(peer_id: str, msg: TeamMessage) -> bool:
+        if peer_id == "peer_1" and msg.supersedes is None:
+            push_started.set()
+            await push_release.wait()
+        return True
+
+    bus2 = TeamBus(["peer_0", "peer_1", "peer_2"])
+    bus2.set_push_hook(slow_push)
+    bus2.set_status("peer_0", "running")
+    bus2.set_status("peer_1", "running")
+    bus2.set_status("peer_2", "running")
+
+    orig_task = asyncio.create_task(
+        bus2.send_message("peer_0", "all", "initial broadcast")
+    )
+    await push_started.wait()
+    orig_seq = bus2.history[0].seq
+    # While peer_1's push is still in-flight, peer_1 is not yet in readers_by_seq or unread.
+    assert "peer_1" not in bus2.readers_by_seq.get(orig_seq, set())
+    assert not any(m.seq == orig_seq for m in bus2.peers["peer_1"].unread)
+    assert "peer_1" in bus2._notified_by_seq.get(orig_seq, set())
+
+    _, sup_recipients, _ = await bus2.send_message(
+        "peer_2", "board", "corrected broadcast", supersedes=orig_seq
+    )
+    assert "peer_1" in sup_recipients
+    assert "peer_0" in sup_recipients
+
+    push_release.set()
+    await orig_task

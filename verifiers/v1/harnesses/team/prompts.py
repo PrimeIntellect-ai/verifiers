@@ -177,7 +177,7 @@ def format_messages_bounded(
     if not messages:
         return "", [], 0
 
-    budget = max(256, int(max_bytes))
+    budget = max(1, int(max_bytes))
     chunks: list[str] = []
     included: list[TeamMessage] = []
     last_truncated_offset: int | None = None
@@ -216,10 +216,7 @@ def format_messages_bounded(
         msg_offset = offset_chars if idx == 0 else 0
         has_more_after = idx + 1 < len(messages)
         if idx == 0:
-            first_budget = max(
-                min_first_message_bytes,
-                budget - (footer_reserve if has_more_after else 0),
-            )
+            first_budget = max(1, budget - footer_reserve) if has_more_after else budget
             chunk, next_off = _fit_single_message(
                 msg,
                 max_bytes=first_budget,

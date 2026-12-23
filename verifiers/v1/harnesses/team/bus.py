@@ -660,6 +660,7 @@ class TeamBus:
                 old_msg.sender,
                 *self.readers_by_seq.get(norm_supersedes, ()),
                 *self.referencers_by_seq.get(norm_supersedes, ()),
+                *self._notified_by_seq.get(norm_supersedes, ()),
                 *unread_holders,
             }
             affected.discard(sender)
@@ -938,6 +939,9 @@ class TeamMCPServer:
         self._inflight_responses: dict[
             tuple[str, str], tuple[_IdempotencyPayload, asyncio.Future[str]]
         ] = {}
+        self._peer_delivery_locks: dict[str, asyncio.Lock] = {
+            pid: asyncio.Lock() for pid in bus.peer_ids
+        }
 
     @property
     def base_url(self) -> str:
@@ -1268,56 +1272,72 @@ class TeamMCPServer:
                         resp = PlainTextResponse("", status_code=204)
                         await resp(scope, receive, send)
                         return
-                    unread = bus.drain_unread(peer_id, record_delivery=False)
-                    if not unread:
-                        resp = PlainTextResponse("", status_code=204)
-                        await resp(scope, receive, send)
-                        return
-                    rendered, included, _ = format_messages_bounded(
-                        unread,
-                        max_bytes=bus.max_response_bytes,
-                        preview_chars=bus.notification_preview_chars,
-                        superseded_by=bus.superseded_by,
-                    )
-                    peer_state = bus.peers[peer_id]
-                    added_seqs = {
-                        m.seq
-                        for m in included
-                        if m.seq not in peer_state.delivered_seqs
-                    }
-                    added_senders = {
-                        m.sender_node
-                        for m in included
-                        if m.seq in added_seqs
-                        and m.sender != peer_id
-                        and m.sender_node is not None
-                        and m.sender_node not in peer_state.delivered_senders
-                    }
-                    added_readers = {
-                        m.seq
-                        for m in included
-                        if m.sender != peer_id
-                        and peer_id not in bus.readers_by_seq.get(m.seq, ())
-                    }
-                    bus.mark_delivered(peer_id, included)
-                    if len(included) < len(unread):
-                        bus.requeue_unread(peer_id, unread[len(included) :])
-                    resp = PlainTextResponse(
-                        rendered,
-                        status_code=200,
-                        headers={"X-VF-Team-Inbox": "1"},
-                    )
-                    try:
-                        await resp(scope, receive, send)
-                    except BaseException:
-                        peer_state.delivered_seqs.difference_update(added_seqs)
-                        peer_state.delivered_senders.difference_update(added_senders)
-                        for seq in added_readers:
-                            readers = bus.readers_by_seq.get(seq)
-                            if readers is not None:
-                                readers.discard(peer_id)
-                        bus.requeue_unread(peer_id, included)
-                        raise
+                    async with self._peer_delivery_locks.setdefault(
+                        peer_id, asyncio.Lock()
+                    ):
+                        if bus.closed or bus.turn_paused:
+                            resp = PlainTextResponse("", status_code=204)
+                            await resp(scope, receive, send)
+                            return
+                        unread = bus.drain_unread(peer_id, record_delivery=False)
+                        if not unread:
+                            resp = PlainTextResponse("", status_code=204)
+                            await resp(scope, receive, send)
+                            return
+                        rendered, included, _ = format_messages_bounded(
+                            unread,
+                            max_bytes=bus.max_response_bytes,
+                            preview_chars=bus.notification_preview_chars,
+                            superseded_by=bus.superseded_by,
+                        )
+                        peer_state = bus.peers[peer_id]
+                        added_seqs = {
+                            m.seq
+                            for m in included
+                            if m.seq not in peer_state.delivered_seqs
+                        }
+                        added_senders = {
+                            m.sender_node
+                            for m in included
+                            if m.seq in added_seqs
+                            and m.sender != peer_id
+                            and m.sender_node is not None
+                            and m.sender_node not in peer_state.delivered_senders
+                        }
+                        added_readers = {
+                            m.seq
+                            for m in included
+                            if m.sender != peer_id
+                            and peer_id not in bus.readers_by_seq.get(m.seq, ())
+                        }
+                        bus.mark_delivered(peer_id, included)
+                        if len(included) < len(unread):
+                            bus.requeue_unread(peer_id, unread[len(included) :])
+                        resp = PlainTextResponse(
+                            rendered,
+                            status_code=200,
+                            headers={"X-VF-Team-Inbox": "1"},
+                        )
+                        try:
+                            await resp(scope, receive, send)
+                        except BaseException:
+                            peer_state.delivered_seqs.difference_update(added_seqs)
+                            still_needed_senders = {
+                                m.sender_node
+                                for seq in peer_state.delivered_seqs
+                                if (m := bus.messages_by_seq.get(seq)) is not None
+                                and m.sender != peer_id
+                                and m.sender_node is not None
+                            }
+                            peer_state.delivered_senders.difference_update(
+                                added_senders - still_needed_senders
+                            )
+                            for seq in added_readers:
+                                readers = bus.readers_by_seq.get(seq)
+                                if readers is not None:
+                                    readers.discard(peer_id)
+                            bus.requeue_unread(peer_id, included)
+                            raise
                     return
                 rewritten = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
                 idem_key: str | None = None
@@ -1450,29 +1470,39 @@ class TeamMCPServer:
                         receipt_obj["to"] = recipients[:10]
                     receipt = json.dumps(receipt_obj)
                 if piggyback:
-                    remaining_budget = (
-                        self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2
-                    )
-                    if remaining_budget >= 256:
-                        rendered, included, _ = format_messages_bounded(
-                            piggyback,
-                            max_bytes=remaining_budget,
-                            preview_chars=self.bus.notification_preview_chars,
-                            superseded_by=self.bus.superseded_by,
+                    async with self._peer_delivery_locks.setdefault(
+                        peer_id, asyncio.Lock()
+                    ):
+                        remaining_budget = (
+                            self.bus.max_response_bytes
+                            - len(receipt.encode("utf-8"))
+                            - 2
                         )
-                        if included:
-                            self.bus.mark_delivered(peer_id, included)
-                            if len(included) < len(piggyback):
-                                self.bus.requeue_unread(
-                                    peer_id, piggyback[len(included) :]
-                                )
-                            response = f"{receipt}\n\n{rendered}"
+                        if remaining_budget > 0:
+                            rendered, included, _ = format_messages_bounded(
+                                piggyback,
+                                max_bytes=remaining_budget,
+                                preview_chars=self.bus.notification_preview_chars,
+                                superseded_by=self.bus.superseded_by,
+                            )
+                            candidate = f"{receipt}\n\n{rendered}" if included else ""
+                            if (
+                                included
+                                and len(candidate.encode("utf-8"))
+                                <= self.bus.max_response_bytes
+                            ):
+                                self.bus.mark_delivered(peer_id, included)
+                                if len(included) < len(piggyback):
+                                    self.bus.requeue_unread(
+                                        peer_id, piggyback[len(included) :]
+                                    )
+                                response = candidate
+                            else:
+                                self.bus.requeue_unread(peer_id, piggyback)
+                                response = receipt
                         else:
                             self.bus.requeue_unread(peer_id, piggyback)
                             response = receipt
-                    else:
-                        self.bus.requeue_unread(peer_id, piggyback)
-                        response = receipt
                 else:
                     response = receipt
                 if idem_key is not None:
@@ -1506,16 +1536,19 @@ class TeamMCPServer:
                 peer_id, timeout_s=timeout_s, record_delivery=False
             )
             if messages:
-                rendered, included, _ = format_messages_bounded(
-                    messages,
-                    max_bytes=self.bus.max_response_bytes,
-                    preview_chars=self.bus.notification_preview_chars,
-                    superseded_by=self.bus.superseded_by,
-                )
-                self.bus.mark_delivered(peer_id, included)
-                if len(included) < len(messages):
-                    self.bus.requeue_unread(peer_id, messages[len(included) :])
-                return rendered
+                async with self._peer_delivery_locks.setdefault(
+                    peer_id, asyncio.Lock()
+                ):
+                    rendered, included, _ = format_messages_bounded(
+                        messages,
+                        max_bytes=self.bus.max_response_bytes,
+                        preview_chars=self.bus.notification_preview_chars,
+                        superseded_by=self.bus.superseded_by,
+                    )
+                    self.bus.mark_delivered(peer_id, included)
+                    if len(included) < len(messages):
+                        self.bus.requeue_unread(peer_id, messages[len(included) :])
+                    return rendered
             if status == "quiescent":
                 return "No new messages. All other peers are currently idle, waiting, or finished."
             if status == "closed":
@@ -1529,31 +1562,36 @@ class TeamMCPServer:
             query = str(args["query"]) if args.get("query") else None
             sender = str(args["sender"]) if args.get("sender") else None
             kind = str(args["kind"]) if args.get("kind") else None
-            messages = self.bus.read_messages(
-                peer_id,
-                after=after,
-                limit=limit,
-                query=query,
-                sender=sender,
-                kind=kind,
-                record_delivery=False,
-            )
-            if not messages:
-                return f"No matching messages after seq {after}."
-            filters = {
-                k: v
-                for k, v in (("query", query), ("sender", sender), ("kind", kind))
-                if v is not None
-            }
-            rendered, included, _ = format_messages_bounded(
-                messages,
-                max_bytes=self.bus.max_response_bytes,
-                offset_chars=offset_chars,
-                continuation_filters=filters or None,
-                superseded_by=self.bus.superseded_by,
-            )
-            self.bus.mark_delivered(peer_id, included)
-            return rendered
+            async with self._peer_delivery_locks.setdefault(peer_id, asyncio.Lock()):
+                messages = self.bus.read_messages(
+                    peer_id,
+                    after=after,
+                    limit=limit,
+                    query=query,
+                    sender=sender,
+                    kind=kind,
+                    record_delivery=False,
+                )
+                if not messages:
+                    return f"No matching messages after seq {after}."
+                filters = {
+                    k: v
+                    for k, v in (
+                        ("query", query),
+                        ("sender", sender),
+                        ("kind", kind),
+                    )
+                    if v is not None
+                }
+                rendered, included, _ = format_messages_bounded(
+                    messages,
+                    max_bytes=self.bus.max_response_bytes,
+                    offset_chars=offset_chars,
+                    continuation_filters=filters or None,
+                    superseded_by=self.bus.superseded_by,
+                )
+                self.bus.mark_delivered(peer_id, included)
+                return rendered
 
         if name == "claim_resource":
             resource = str(args.get("resource", ""))

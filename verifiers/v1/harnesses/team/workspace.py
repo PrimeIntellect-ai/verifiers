@@ -146,6 +146,9 @@ def match_filter(rel_path, filters):
             return True
     return False
 
+def paths_overlap(p1, p2):
+    return p1 == p2 or p1.startswith(p2 + "/") or p2.startswith(p1 + "/")
+
 def remove_path(path):
     if os.path.islink(path) or os.path.isfile(path):
         os.unlink(path)
@@ -170,11 +173,121 @@ def copy_entry(src, dst_root, rel):
     else:
         shutil.copy2(src, dst)
 
+def backup_copy(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst)
+
 def apply_changes(target_root, changed, deleted):
     for rel in deleted:
         remove_path(os.path.join(target_root, rel))
     for rel in changed:
         copy_entry(os.path.join(peer_dir, rel), target_root, rel)
+
+def apply_changes_transactional(target_root, changed, deleted, backup_parent):
+    backup_dir = tempfile.mkdtemp(prefix=".backup-", dir=backup_parent)
+    backed_up = set()
+    created_roots = set()
+    try:
+        candidates = set(changed) | set(deleted)
+        for rel in candidates:
+            parts = rel.split("/")
+            cur_rel = ""
+            for idx, part in enumerate(parts):
+                cur_rel = part if not cur_rel else f"{cur_rel}/{part}"
+                full = os.path.join(target_root, cur_rel)
+                is_last = idx == len(parts) - 1
+                if not os.path.lexists(full):
+                    if rel in changed:
+                        created_roots.add(cur_rel)
+                    break
+                if os.path.islink(full) or not os.path.isdir(full):
+                    backed_up.add(cur_rel)
+                    break
+                if is_last:
+                    backed_up.add(cur_rel)
+                    break
+
+        def prune_nested(paths):
+            ordered = sorted(paths, key=lambda p: (p.count("/"), p))
+            kept = []
+            for p in ordered:
+                if any(p.startswith(k + "/") for k in kept):
+                    continue
+                kept.append(p)
+            return kept
+
+        backed_up_list = prune_nested(backed_up)
+        created_list = [
+            p
+            for p in prune_nested(created_roots)
+            if not any(p == b or p.startswith(b + "/") for b in backed_up_list)
+        ]
+
+        for rel in backed_up_list:
+            backup_copy(
+                os.path.join(target_root, rel),
+                os.path.join(backup_dir, rel),
+            )
+
+        try:
+            apply_changes(target_root, changed, deleted)
+        except BaseException:
+            for rel in created_list:
+                remove_path(os.path.join(target_root, rel))
+            for rel in backed_up_list:
+                dst = os.path.join(target_root, rel)
+                remove_path(dst)
+                backup_copy(os.path.join(backup_dir, rel), dst)
+            raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+def sanitize_stage_symlinks(stage_root, canon_root):
+    canon_abs = os.path.abspath(canon_root)
+    canon_real = os.path.realpath(canon_root)
+    stage_real = os.path.realpath(stage_root)
+
+    def _inside(path, root):
+        return path == root or path.startswith(root + os.sep)
+
+    for dirpath, dirnames, filenames in os.walk(stage_root, followlinks=False):
+        entries = list(dirnames) + list(filenames)
+        kept_dirs = []
+        for d in dirnames:
+            if not os.path.islink(os.path.join(dirpath, d)):
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for name in entries:
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                continue
+            target = os.readlink(full)
+            if os.path.isabs(target):
+                resolved_norm = os.path.normpath(target)
+            else:
+                resolved_norm = os.path.normpath(os.path.join(dirpath, target))
+            resolved_real = os.path.realpath(resolved_norm)
+            if _inside(resolved_real, stage_real):
+                continue
+            rel_in_canon = None
+            if _inside(resolved_real, canon_real):
+                rel_in_canon = os.path.relpath(resolved_real, canon_real)
+            elif _inside(resolved_norm, canon_abs):
+                rel_in_canon = os.path.relpath(resolved_norm, canon_abs)
+            if rel_in_canon is not None:
+                remapped = (
+                    stage_real
+                    if rel_in_canon == "."
+                    else os.path.join(stage_real, rel_in_canon)
+                )
+                os.unlink(full)
+                os.symlink(remapped, full)
 
 peer_manifest = scan(peer_dir)
 canonical_manifest = scan(canonical_dir)
@@ -207,19 +320,33 @@ if not peer_changed and not peer_deleted:
     }))
     sys.exit(0)
 
-conflicts = []
+canonical_changed = {
+    p
+    for p in (canonical_manifest.keys() | base_manifest.keys())
+    if canonical_manifest.get(p) != base_manifest.get(p)
+}
+
+conflicts = set()
 for rel in peer_changed:
     base_h = base_manifest.get(rel)
     canon_h = canonical_manifest.get(rel)
     peer_h = peer_manifest[rel]
     if canon_h != base_h and canon_h != peer_h:
-        conflicts.append(rel)
+        conflicts.add(rel)
+    for cp in canonical_changed:
+        if cp != rel and paths_overlap(rel, cp):
+            conflicts.add(rel)
+            conflicts.add(cp)
 
 for rel in peer_deleted:
     base_h = base_manifest.get(rel)
     canon_h = canonical_manifest.get(rel)
     if canon_h is not None and canon_h != base_h:
-        conflicts.append(rel)
+        conflicts.add(rel)
+    for cp in canonical_changed:
+        if cp != rel and paths_overlap(rel, cp):
+            conflicts.add(rel)
+            conflicts.add(cp)
 
 if conflicts:
     print(json.dumps({
@@ -244,6 +371,7 @@ if check_cmd:
             else:
                 shutil.copy2(s, d)
         apply_changes(stage_dir, peer_changed, peer_deleted)
+        sanitize_stage_symlinks(stage_dir, canonical_dir)
         proc = subprocess.run(
             ["sh", "-c", check_cmd],
             cwd=stage_dir,
@@ -262,7 +390,7 @@ if check_cmd:
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
-apply_changes(canonical_dir, peer_changed, peer_deleted)
+apply_changes_transactional(canonical_dir, peer_changed, peer_deleted, stage_parent)
 
 # Update peer base manifest and sync clean non-conflicting canonical updates back into peer_dir.
 touched = set(peer_changed) | set(peer_deleted)
@@ -275,12 +403,17 @@ for rel in peer_deleted:
 canonical_after = scan(canonical_dir)
 synced = []
 ignored_prefixes = ("__pycache__/", ".pytest_cache/")
+peer_dirty_paths = {
+    p
+    for p in (peer_manifest.keys() | base_manifest.keys())
+    if peer_manifest.get(p) != base_manifest.get(p)
+}
 for rel, ch in canonical_after.items():
     if rel in touched:
         continue
     if any(rel.startswith(p) or ("/" + p) in rel for p in ignored_prefixes):
         continue
-    peer_dirty = peer_manifest.get(rel) != base_manifest.get(rel)
+    peer_dirty = any(paths_overlap(p, rel) for p in peer_dirty_paths)
     if not peer_dirty and ch != base_manifest.get(rel):
         copy_entry(os.path.join(canonical_dir, rel), peer_dir, rel)
         new_base[rel] = ch
@@ -289,9 +422,10 @@ for rel, ch in canonical_after.items():
 for rel in list(base_manifest):
     if rel in touched:
         continue
-    peer_dirty = peer_manifest.get(rel) != base_manifest.get(rel)
+    peer_dirty = any(paths_overlap(p, rel) for p in peer_dirty_paths)
     if not peer_dirty and rel not in canonical_after:
-        remove_path(os.path.join(peer_dir, rel))
+        if not any(c.startswith(rel + "/") for c in canonical_after):
+            remove_path(os.path.join(peer_dir, rel))
         new_base.pop(rel, None)
         synced.append(rel)
 
