@@ -286,7 +286,11 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
             search=True,
             search_backend="offline",
             offline_search_url="http://127.0.0.1:8765/",
-            env={"SERPER_API_KEY": "must-not-leak", "KEEP_ME": "ok"},
+            env={
+                "SERPER_API_KEY": "must-not-leak",
+                "OFFLINE_WEB_URL": "http://127.0.0.1:9999",
+                "KEEP_ME": "ok",
+            },
         )
     )
     await harness.launch(
@@ -303,7 +307,52 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
     assert "--offline-search-url=http://host.docker.internal:8765" in captured_args
     assert not any(a.startswith("--serper-key") for a in captured_args)
     assert "SERPER_API_KEY" not in captured_envs[-1]
+    assert "OFFLINE_WEB_URL" not in captured_envs[-1]
     assert captured_envs[-1]["KEEP_ME"] == "ok"
+
+    # When resolved from env["OFFLINE_WEB_URL"] (no explicit offline_search_url),
+    # OFFLINE_WEB_URL is passed via argv and stripped from the child bash env.
+    captured_args.clear()
+    env_url_harness = BashHarness(
+        BashHarnessConfig(
+            search=True,
+            search_backend="offline",
+            env={"OFFLINE_WEB_URL": "http://127.0.0.1:8766/", "KEEP_ME": "yes"},
+        )
+    )
+    await env_url_harness.launch(
+        ctx=SimpleNamespace(),  # type: ignore[arg-type]
+        trace=SimpleNamespace(id="t1-env"),  # type: ignore[arg-type]
+        runtime=runtime,  # type: ignore[arg-type]
+        endpoint="http://127.0.0.1:9999/v1",
+        secret="sec",
+        mcp_urls={},
+        data=TaskData(idx=0, prompt="find asyncio docs"),
+    )
+    assert "--offline-search-url=http://host.docker.internal:8766" in captured_args
+    assert "OFFLINE_WEB_URL" not in captured_envs[-1]
+    assert captured_envs[-1]["KEEP_ME"] == "yes"
+
+    # Explicit empty OFFLINE_WEB_URL in harness env masks the host env (matching SERPER_API_KEY).
+    monkeypatch.setenv("OFFLINE_WEB_URL", "http://127.0.0.1:8767")
+    masked_harness = BashHarness(
+        BashHarnessConfig(
+            search=True,
+            search_backend="offline",
+            env={"OFFLINE_WEB_URL": ""},
+        )
+    )
+    with pytest.raises(ValueError, match="OFFLINE_WEB_URL"):
+        await masked_harness.launch(
+            ctx=SimpleNamespace(),  # type: ignore[arg-type]
+            trace=SimpleNamespace(id="t1-masked"),  # type: ignore[arg-type]
+            runtime=runtime,  # type: ignore[arg-type]
+            endpoint="http://127.0.0.1:9999/v1",
+            secret="sec",
+            mcp_urls={},
+            data=TaskData(idx=0, prompt="find asyncio docs"),
+        )
+    monkeypatch.delenv("OFFLINE_WEB_URL", raising=False)
 
     # Air-gapped allow=[] normalizes to block=["*"]; offline mode omits the wildcard
     # so daemon search hits are not all discarded, while preserving explicit block rules.
@@ -351,6 +400,34 @@ async def test_bash_harness_offline_search_does_not_require_serper_key(monkeypat
             mcp_urls={},
             data=TaskData(idx=0, prompt="find asyncio docs"),
         )
+
+
+def test_offline_search_tool_schema_matches_offline_backend():
+    from verifiers.v1.harnesses.utils.launch import CHAT_PROGRAM_SOURCE
+
+    program: dict[str, object] = {"__name__": "chat_program"}
+    exec(  # noqa: S102 - bundled program is this repo's own code
+        compile(CHAT_PROGRAM_SOURCE, "chat_program.py", "exec"), program
+    )
+    parse_args = program["parse_args"]
+    build_local_tools = program["build_local_tools"]
+    base = ["--base-url=http://127.0.0.1:9999/v1", "--api-key=sec", "--model=m"]
+
+    offline_args = parse_args([*base, "--bash", "--search", "--search-backend=offline"])
+    offline_tools, offline_reserved = build_local_tools(offline_args)
+    assert "search" in offline_reserved
+    offline_search = next(t for t in offline_tools if t["function"]["name"] == "search")
+    assert offline_search == core_utils.OFFLINE_SEARCH_TOOL
+    desc = offline_search["function"]["description"].lower()
+    assert "offline" in desc
+    assert "serper" not in desc
+    assert "google" not in desc
+    assert "curl" not in desc
+
+    live_args = parse_args([*base, "--bash", "--search", "--search-backend=live"])
+    live_tools, _ = build_local_tools(live_args)
+    live_search = next(t for t in live_tools if t["function"]["name"] == "search")
+    assert live_search == core_utils.SEARCH_TOOL
 
 
 def test_autoworld_sidecar_config_services_spec_and_client_env():

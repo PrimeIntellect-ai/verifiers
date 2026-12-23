@@ -104,14 +104,19 @@ class BashHarness(Harness[BashHarnessConfig]):
             args.append("--edit")
         if self.config.search:
             if self.config.search_backend == "offline":
-                # Keep SERPER_API_KEY out of the program env even in offline mode so
-                # model shell commands cannot inspect a forwarded key.
+                # Keep SERPER_API_KEY and OFFLINE_WEB_URL out of the program env in
+                # offline mode so model shell commands cannot inspect a forwarded key
+                # or discover and call the offline-web daemon directly (bypassing
+                # --search-block).
                 env.pop("SERPER_API_KEY", None)
-                offline_url = (
-                    self.config.offline_search_url
-                    or env.get("OFFLINE_WEB_URL")
-                    or os.environ.get("OFFLINE_WEB_URL")
-                )
+                env_offline_url = env.pop("OFFLINE_WEB_URL", None)
+                offline_url = self.config.offline_search_url
+                if not offline_url:
+                    offline_url = (
+                        env_offline_url
+                        if env_offline_url is not None
+                        else os.environ.get("OFFLINE_WEB_URL")
+                    )
                 if not offline_url:
                     raise ValueError(
                         "bash search=true with search_backend='offline' requires "
