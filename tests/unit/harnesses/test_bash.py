@@ -638,10 +638,13 @@ async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
         assert b"".join(chunks) != b""
 
         blocked = asyncio.Event()
+        late_proc = None
 
         async def hung_spawn(_argv):
+            nonlocal late_proc
             await blocked.wait()
-            raise AssertionError("unreachable")
+            late_proc = await ws.exec(["sleep", "30"], {})
+            return late_proc
 
         monkeypatch.setattr(conn, "_spawn", hung_spawn)
         monkeypatch.setattr(asyncio, "wait", orig_wait := asyncio.wait)
@@ -650,7 +653,12 @@ async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
             return await orig_wait(fs, timeout=0.1 if timeout == 10 else timeout, **kw)
 
         monkeypatch.setattr(asyncio, "wait", fast_wait)
-        _ = conn.open_process("hung-open")
+        late_open = conn.open_process("hung-open")
         await asyncio.sleep(0.02)
         await asyncio.wait_for(conn.aclose(), 3)
         blocked.set()
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await asyncio.wait_for(late_open, 5)
+        assert isinstance(exc_info.value.__cause__, vf.errors.HarnessError)
+        assert not conn.workers
+        assert late_proc is not None and await late_proc.poll() is not None

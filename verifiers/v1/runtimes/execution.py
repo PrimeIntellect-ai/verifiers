@@ -244,7 +244,11 @@ class ExecutionConnection:
                 existing = self.workers.get(process_id)
                 if existing is None:
                     process = await self._spawn(argv)
-                    self.workers[process_id] = _Worker(kind, process)
+                    worker = _Worker(kind, process)
+                    if self.closed:
+                        await worker.stop()
+                        raise HarnessError("split execution bridge is closed")
+                    self.workers[process_id] = worker
                 elif existing.name != kind:
                     raise HarnessError("split process_id was reused")
             return {"process_id": process_id}
