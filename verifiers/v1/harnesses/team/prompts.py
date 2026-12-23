@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from verifiers.v1.harnesses.team.bus import TeamMessage
@@ -35,9 +35,21 @@ def _format_message_with_status(
     *,
     max_chars: int | None = None,
     offset_chars: int = 0,
+    superseded_by: Mapping[int, int] | None = None,
 ) -> tuple[str, int | None]:
     """Format one team message, returning `(rendered, next_offset_if_truncated)`."""
-    scope = f' to="{msg.to}"' if msg.to in ("all", "board") else ""
+    attrs = [f'seq="{msg.seq}"', f'from="{msg.sender}"']
+    if msg.to in ("all", "board"):
+        attrs.append(f'to="{msg.to}"')
+    attrs.append(f'type="{msg.kind}"')
+    if msg.references:
+        refs = ",".join(str(r) for r in msg.references)
+        attrs.append(f'references="{refs}"')
+    if msg.supersedes is not None:
+        attrs.append(f'supersedes="{msg.supersedes}"')
+    if superseded_by and msg.seq in superseded_by:
+        attrs.append(f'superseded-by="{superseded_by[msg.seq]}"')
+
     total = len(msg.text)
     start = max(0, min(int(offset_chars), total))
     body = msg.text[start:]
@@ -54,10 +66,7 @@ def _format_message_with_status(
             f"\n[truncated: showing chars {start}..{end} of {total}; "
             f"call {read_call} for more]"
         )
-    rendered = (
-        f'<peer-message seq="{msg.seq}" from="{msg.sender}"{scope} '
-        f'type="{msg.kind}">\n{body}{suffix}\n</peer-message>'
-    )
+    rendered = f"<peer-message {' '.join(attrs)}>\n{body}{suffix}\n</peer-message>"
     return rendered, next_offset
 
 
@@ -66,10 +75,14 @@ def format_message(
     *,
     max_chars: int | None = None,
     offset_chars: int = 0,
+    superseded_by: Mapping[int, int] | None = None,
 ) -> str:
     """Format one team message as an XML-tagged block, optionally sliced/preview-bounded."""
     rendered, _ = _format_message_with_status(
-        msg, max_chars=max_chars, offset_chars=offset_chars
+        msg,
+        max_chars=max_chars,
+        offset_chars=offset_chars,
+        superseded_by=superseded_by,
     )
     return rendered
 
@@ -80,10 +93,14 @@ def _fit_single_message(
     max_bytes: int,
     preview_chars: int | None = None,
     offset_chars: int = 0,
+    superseded_by: Mapping[int, int] | None = None,
 ) -> tuple[str, int | None]:
     """Render one message guaranteed to fit inside `max_bytes` UTF-8 bytes when possible."""
     rendered, next_offset = _format_message_with_status(
-        msg, max_chars=preview_chars, offset_chars=offset_chars
+        msg,
+        max_chars=preview_chars,
+        offset_chars=offset_chars,
+        superseded_by=superseded_by,
     )
     if len(rendered.encode("utf-8")) <= max_bytes:
         return rendered, next_offset
@@ -95,11 +112,13 @@ def _fit_single_message(
         else total - start
     )
     lo = 0
-    best = _format_message_with_status(msg, max_chars=0, offset_chars=start)
+    best = _format_message_with_status(
+        msg, max_chars=0, offset_chars=start, superseded_by=superseded_by
+    )
     while lo <= hi:
         mid = (lo + hi) // 2
         cand, cand_next = _format_message_with_status(
-            msg, max_chars=mid, offset_chars=start
+            msg, max_chars=mid, offset_chars=start, superseded_by=superseded_by
         )
         if len(cand.encode("utf-8")) <= max_bytes:
             best = (cand, cand_next)
@@ -143,6 +162,7 @@ def format_messages_bounded(
     preview_chars: int | None = None,
     offset_chars: int = 0,
     continuation_filters: Mapping[str, str] | None = None,
+    superseded_by: Mapping[int, int] | None = None,
 ) -> tuple[str, list[TeamMessage], int]:
     """Render a prefix of `messages` fitting within `max_bytes` UTF-8 bytes.
 
@@ -200,6 +220,7 @@ def format_messages_bounded(
                 max_bytes=first_budget,
                 preview_chars=preview_chars,
                 offset_chars=msg_offset,
+                superseded_by=superseded_by,
             )
             chunks.append(chunk)
             included.append(msg)
@@ -207,7 +228,9 @@ def format_messages_bounded(
             used = len(chunk.encode("utf-8"))
             continue
 
-        chunk, next_off = _format_message_with_status(msg, max_chars=preview_chars)
+        chunk, next_off = _format_message_with_status(
+            msg, max_chars=preview_chars, superseded_by=superseded_by
+        )
         sep_bytes = 2  # "\n\n"
         chunk_bytes = len(chunk.encode("utf-8"))
         reserve = (
@@ -250,12 +273,16 @@ def render_team_prompt(
     peer_ids: Sequence[str],
     transcripts_dir: str | None = None,
     wake_idle_peers: bool = True,
+    workspace_mode: Literal["shared", "isolated"] = "shared",
+    peer_workspace: str | None = None,
+    canonical_workspace: str | None = None,
+    publish_check_cmd: str | None = None,
     custom_prompt: str | None = None,
 ) -> str:
-    """Build the peer-specific team instructions appended after the shared task prompt.
+    """Build symmetric peer-to-peer team instructions appended after the shared task prompt.
 
-    Keeping this short block at the end lets all peers share the entire system/task prompt
-    KV-cache prefix while giving each peer a clear role and coordination protocol.
+    All peers share identical capabilities and coordination rules (no privileged lead seat),
+    and appending this short block at the end maximizes KV-cache prefix sharing across peers.
     """
     if custom_prompt is not None:
         return custom_prompt.format(
@@ -264,50 +291,54 @@ def render_team_prompt(
             peers=", ".join(peer_ids),
             size=len(peer_ids),
             transcripts_dir=transcripts_dir or "",
+            workspace_mode=workspace_mode,
+            peer_workspace=peer_workspace or "",
         )
 
-    is_lead = peer_id == peer_ids[0]
     others = [p for p in peer_ids if p != peer_id]
     peer_list = ", ".join(peer_ids)
     others_list = ", ".join(others)
 
-    role_lines = (
-        [
-            f"You are `{peer_id}` (the team lead and coordinator) in a team of {len(peer_ids)} peers: {peer_list}.",
-            f"Your teammates are: {others_list}.",
-            "Responsibilities as lead:",
-            "- Quickly form a plan, divide independent work across teammates via `send_message`, and work in parallel yourself.",
-            "- Actively steer teammates, deduplicate overlapping work, and ask teammates to review or verify critical results.",
-            "- Only you produce the team's final deliverable and final response. When you finish without tool calls, the team run ends.",
-        ]
-        if is_lead
-        else [
-            f"You are `{peer_id}` (a teammate) in a team of {len(peer_ids)} peers: {peer_list}.",
-            f"`{peer_ids[0]}` is the team lead and coordinator.",
-            "Responsibilities as teammate:",
-            f"- Coordinate with `{peer_ids[0]}` and your peers ({others_list}) via `send_message` and `wait_messages`.",
-            f"- Start by calling `wait_messages` briefly if you need `{peer_ids[0]}`'s plan, or begin clearly non-overlapping exploration and share findings promptly.",
-            "- Coordinate edits to shared workspace files so peers do not overwrite each other's changes; only `peer_0` writes the final deliverable unless explicitly asked.",
-            (
-                f"- When you finish an assignment, report concise findings and artifact paths to `{peer_ids[0]}` via `send_message` (or reply normally: your reply is delivered to `{peer_ids[0]}` and you will stay ready to be woken if more work arrives)."
-                if wake_idle_peers
-                else f"- When you finish an assignment, send your results to `{peer_ids[0]}` and call `wait_messages` for follow-up work; only emit a final reply once told to finish."
-            ),
-        ]
+    idle_line = (
+        "- When you finish your current work without tool calls, you park idle at zero cost and wake automatically if a peer sends you a message or supersedes a message you relied on. The team turn finishes once all peers are idle/done or any peer calls `submit_final_answer`."
+        if wake_idle_peers
+        else "- When you finish your work without tool calls, you exit the turn. The team turn finishes once all peers exit or any peer calls `submit_final_answer`."
+    )
+
+    workspace_line = (
+        f"- Workspace isolation (`isolated`): you are working in your own isolated copy (`{peer_workspace}`). "
+        f"Your edits do not affect other peers or the shared workspace (`{canonical_workspace}`) until you call `publish_workspace`. "
+        + (
+            f"Each `publish_workspace` call validates changes via `{publish_check_cmd}` and rolls back automatically on failure."
+            if publish_check_cmd
+            else "Each `publish_workspace` call checks for conflicts before merging cleanly into the shared workspace."
+        )
+        if workspace_mode == "isolated" and peer_workspace
+        else "- Shared workspace: all peers see the same workspace files. Use `claim_resource` before editing files or running conflicting operations so peers do not overwrite each other's changes."
     )
 
     lines = [
         "## Team Coordination",
-        *role_lines,
-        "Messaging tools (MCP server `team`):",
+        f"You are `{peer_id}` in a symmetric peer-to-peer team of {len(peer_ids)} equal peers: {peer_list}.",
+        f"Your teammates are: {others_list}. There is no fixed leader — coordinate directly with peers to divide work, cross-check results, and avoid duplicate effort.",
+        workspace_line,
+        idle_line,
+        "Coordination tools (MCP server `team`):",
         (
-            "- `send_message(to, text)`: send a message to one peer (`peer_0`, `peer_1`, ...), "
-            '`"all"` (broadcast), or `"board"` (silent shared blackboard note — logs findings for teammates to read without interrupting or waking them). '
-            "Keep messages concise and self-contained; put large outputs in workspace files and share paths."
+            "- `send_message(to, text, references?, supersedes?)`: send a DM (`peer_k`), "
+            '`"all"` (broadcast), or `"board"` (silent shared blackboard note). '
+            "Pass `references=[seq, ...]` to cite earlier messages, or `supersedes=seq` to correct/replace an earlier message "
+            "(which automatically notifies the original author and any peer who read or referenced it, even for `board` notes)."
         ),
-        "- `wait_messages(timeout_s)`: wait for incoming peer messages (returns immediately if messages are already waiting or if all other peers are idle/done).",
-        '- `read_messages(after, limit, offset_chars, query, sender, kind)`: read or search messages and blackboard notes (`kind="note"`) on the shared team board (use `offset_chars` to page long entries).',
+        "- `wait_messages(timeout_s)`: wait for incoming messages (returns immediately if messages are already queued or all other peers are idle/waiting/done).",
+        '- `read_messages(after, limit, offset_chars, query, sender, kind)`: read or search visible messages and `"board"` notes (`kind="note"`). Superseded messages are annotated with `superseded-by="<seq>"`.',
+        "- `claim_resource(resource, note?)` / `release_resource(resource, note?)` / `list_resources(prefix?)`: acquire/release exclusive leases on canonical resources (e.g. file paths like `src/auth.py` or test targets) to avoid colliding edits; leases expire automatically if an owner goes inactive.",
+        "- `submit_final_answer(answer)`: optionally record the team's final response and conclude the current turn once the team's work is verified and complete.",
     ]
+    if workspace_mode == "isolated":
+        lines.append(
+            "- `publish_workspace(message?, paths?)`: merge your isolated workspace changes cleanly into the shared canonical workspace (rejects on conflict without corrupting shared files)."
+        )
     if transcripts_dir:
         lines.append(
             f"- Peer transcripts: read-only JSONL logs of each peer's turns are mirrored in `{transcripts_dir}/<peer_id>.jsonl` so you can verify teammates' findings or tool outputs directly."

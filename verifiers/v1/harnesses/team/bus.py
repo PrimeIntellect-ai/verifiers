@@ -9,8 +9,8 @@ import dataclasses
 import json
 import socket
 import time
-from collections.abc import Awaitable, Callable
-from typing import Annotated, Any, Literal
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
@@ -21,6 +21,9 @@ from starlette.responses import PlainTextResponse
 from verifiers.v1.harnesses.team.prompts import format_messages_bounded
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from verifiers.v1.harnesses.team.workspace import TeamWorkspaceManager
 
 logger = get_logger(__name__)
 
@@ -35,6 +38,22 @@ _CURRENT_IDEMPOTENCY_KEY: contextvars.ContextVar[str | None] = contextvars.Conte
 )
 
 PushHook = Callable[[str, "TeamMessage"], Awaitable[bool]]
+ClockFn = Callable[[], float]
+_IdempotencyPayload = tuple[str, str, tuple[int, ...], int | None]
+
+
+def _canonicalize_resource(resource: str) -> str:
+    """Normalize a canonical resource identifier (e.g. `./src/auth.py` -> `src/auth.py`)."""
+    if not isinstance(resource, str):
+        raise ValueError("resource identifier must be a string")
+    cleaned = resource.strip()
+    if not cleaned:
+        raise ValueError("resource identifier must be non-empty")
+    if len(cleaned.encode("utf-8")) > 512:
+        raise ValueError("resource identifier exceeds 512 bytes")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,7 +68,24 @@ class TeamMessage:
     sender_node: int | None = None
     """Committed `Trace.nodes` index of the sender's most recent turn when sent."""
     kind: MessageKind = "message"
+    references: tuple[int, ...] = ()
+    """Optional sequence numbers of earlier messages this message builds on or cites."""
+    supersedes: int | None = None
+    """Optional sequence number of an earlier message that this message corrects/replaces."""
     ts: float = dataclasses.field(default_factory=time.time)
+
+
+@dataclasses.dataclass
+class ResourceLease:
+    """Exclusive lease over one canonical resource with lazy deterministic expiry."""
+
+    resource: str
+    owner: str
+    note: str = ""
+    acquired_clock: float | None = None
+    last_active_clock: float | None = None
+    acquired_turn: int = 0
+    last_active_turn: int = 0
 
 
 @dataclasses.dataclass
@@ -75,7 +111,7 @@ class PeerState:
 
 
 class TeamBus:
-    """Async message bus, wake coordinator, and causal-edge tracker for an N-peer team."""
+    """Symmetric peer-to-peer message bus, resource lease table, and causal-edge tracker."""
 
     def __init__(
         self,
@@ -86,33 +122,58 @@ class TeamBus:
         max_response_bytes: int = 12_000,
         default_wait_timeout_s: float = 60.0,
         push_hook: PushHook | None = None,
+        clock: ClockFn | None = None,
+        resource_lease_seconds: float | None = 120.0,
+        resource_lease_turns: int = 8,
+        auto_pause_on_quiescence: bool = False,
     ) -> None:
         if not peer_ids:
             raise ValueError("TeamBus requires at least one peer")
         self.peer_ids = list(peer_ids)
-        self.lead_id = peer_ids[0]
         self.max_message_bytes = max_message_bytes
         self.notification_preview_chars = notification_preview_chars
         self.max_response_bytes = max_response_bytes
         self.default_wait_timeout_s = default_wait_timeout_s
         self._push_hook = push_hook
+        self._clock = clock
+        self.resource_lease_seconds = resource_lease_seconds
+        self.resource_lease_turns = max(1, int(resource_lease_turns))
+        self.auto_pause_on_quiescence = auto_pause_on_quiescence
+
         self.peers: dict[str, PeerState] = {pid: PeerState(pid) for pid in peer_ids}
         self.history: list[TeamMessage] = []
+        self.messages_by_seq: dict[int, TeamMessage] = {}
+        self.superseded_by: dict[int, int] = {}
+        self.readers_by_seq: dict[int, set[str]] = {}
+        self.referencers_by_seq: dict[int, set[str]] = {}
+        self._notified_by_seq: dict[int, set[str]] = {}
+
+        self.leases: dict[str, ResourceLease] = {}
+        self._handoff_notes: dict[str, tuple[str, str]] = {}
+        self.total_turns: int = 0
+
         self._seq = 0
         self.closed = False
         self.turn_paused = False
+        self.final_answer: tuple[str, str] | None = None
+        self.finalized_event = asyncio.Event()
+
         self.dms = 0
         self.broadcasts = 0
         self.notes = 0
+        self.supersedes_count = 0
+        self.resource_claims = 0
+        self.resource_conflicts = 0
+        self.lease_expirations = 0
+
         self._idempotency: dict[
             tuple[str, str],
-            tuple[str, str, TeamMessage, list[str], list[TeamMessage]],
+            tuple[_IdempotencyPayload, TeamMessage, list[str], list[TeamMessage]],
         ] = {}
         self._inflight_idempotency: dict[
             tuple[str, str],
             tuple[
-                str,
-                str,
+                _IdempotencyPayload,
                 asyncio.Future[tuple[TeamMessage, list[str], list[TeamMessage]]],
             ],
         ] = {}
@@ -128,12 +189,30 @@ class TeamBus:
             )
         return state
 
+    def _now_clock(self) -> float | None:
+        return float(self._clock()) if self._clock is not None else None
+
+    def _is_visible_to(self, msg: TeamMessage, peer_id: str) -> bool:
+        return (
+            msg.to in ("all", "board")
+            or msg.to == peer_id
+            or msg.sender == peer_id
+            or peer_id in self._notified_by_seq.get(msg.seq, ())
+        )
+
     def _all_others_quiescent(self, peer_id: str) -> bool:
         """True when every peer other than `peer_id` is waiting, idle, or done."""
         return all(
             other.status in ("waiting", "idle", "done")
             for pid, other in self.peers.items()
             if pid != peer_id
+        )
+
+    def is_globally_quiescent(self) -> bool:
+        """True when every peer is idle/done and no unread messages remain pending."""
+        return all(
+            st.status in ("idle", "done") and not st.unread
+            for st in self.peers.values()
         )
 
     def _notify_quiescent_waiters(self) -> None:
@@ -144,11 +223,40 @@ class TeamBus:
             ):
                 state.wake_event.set()
 
+    def _maybe_pause_on_quiescence(self) -> None:
+        if (
+            self.auto_pause_on_quiescence
+            and not self.turn_paused
+            and not self.closed
+            and self.is_globally_quiescent()
+        ):
+            self.pause_turn()
+
     def set_status(self, peer_id: str, status: PeerStatus) -> None:
         state = self._require_peer(peer_id)
         state.status = status
         if status in ("idle", "done", "waiting"):
             self._notify_quiescent_waiters()
+        if status in ("idle", "done"):
+            self._maybe_pause_on_quiescence()
+
+    def submit_final_answer(self, peer_id: str, answer: str) -> dict[str, Any]:
+        """Record a symmetric final answer from any peer and pause the current turn."""
+        self._require_peer(peer_id)
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("final answer must be a non-empty string")
+        cleaned = answer.strip()
+        if self.final_answer is not None:
+            prev_peer, _ = self.final_answer
+            return {
+                "ok": False,
+                "already_finalized": True,
+                "finalized_by": prev_peer,
+            }
+        self.final_answer = (peer_id, cleaned)
+        self.finalized_event.set()
+        self.pause_turn()
+        return {"ok": True, "finalized_by": peer_id}
 
     def pause_turn(self) -> None:
         """End the current outer turn and release waiting/idle peer runners without closing the bus."""
@@ -159,7 +267,10 @@ class TeamBus:
     def resume_turn(self) -> None:
         """Begin a follow-up outer turn on the existing bus while preserving history and inboxes."""
         self.turn_paused = False
+        self.final_answer = None
+        self.finalized_event.clear()
         for state in self.peers.values():
+            state.status = "running"
             if not state.unread:
                 state.wake_event.clear()
 
@@ -170,6 +281,214 @@ class TeamBus:
         for state in self.peers.values():
             state.wake_event.set()
 
+    # ── Deterministic lazy resource leases ────────────────────────────────────
+
+    def _is_lease_expired(
+        self, lease: ResourceLease, *, now_clock: float | None = None
+    ) -> bool:
+        owner_state = self.peers.get(lease.owner)
+        if owner_state is None or owner_state.status == "done":
+            return True
+        if self._clock is not None and self.resource_lease_seconds is not None:
+            now = float(self._clock()) if now_clock is None else now_clock
+            if lease.last_active_clock is None:
+                return False
+            return (now - lease.last_active_clock) >= self.resource_lease_seconds
+        return (self.total_turns - lease.last_active_turn) >= self.resource_lease_turns
+
+    def _expire_lease(self, resource: str, lease: ResourceLease) -> tuple[str, str]:
+        self.leases.pop(resource, None)
+        self.lease_expirations += 1
+        handoff = (lease.owner, lease.note)
+        self._handoff_notes[resource] = handoff
+        return handoff
+
+    def _prune_expired_leases(self) -> None:
+        now = self._now_clock()
+        for resource, lease in list(self.leases.items()):
+            if self._is_lease_expired(lease, now_clock=now):
+                self._expire_lease(resource, lease)
+
+    def _touch_peer_leases(
+        self, peer_id: str, *, allow_turn_boundary: bool = False
+    ) -> None:
+        """Refresh active leases owned by `peer_id` on turn commit or coordination activity."""
+        now = self._now_clock()
+        for resource, lease in list(self.leases.items()):
+            if lease.owner != peer_id:
+                continue
+            if self._clock is not None and self.resource_lease_seconds is not None:
+                if self._is_lease_expired(lease, now_clock=now):
+                    self._expire_lease(resource, lease)
+                    continue
+            else:
+                turn_delta = (
+                    (self.total_turns - 1) - lease.last_active_turn
+                    if allow_turn_boundary
+                    else self.total_turns - lease.last_active_turn
+                )
+                if (
+                    self.peers[peer_id].status == "done"
+                    or turn_delta >= self.resource_lease_turns
+                ):
+                    self._expire_lease(resource, lease)
+                    continue
+            lease.last_active_turn = self.total_turns
+            if now is not None:
+                lease.last_active_clock = now
+
+    def _lease_ttl_fields(
+        self, lease: ResourceLease, *, now_clock: float | None = None
+    ) -> dict[str, Any]:
+        if self._clock is not None and self.resource_lease_seconds is not None:
+            now = float(self._clock()) if now_clock is None else now_clock
+            elapsed = (
+                0.0
+                if lease.last_active_clock is None
+                else max(0.0, now - lease.last_active_clock)
+            )
+            return {
+                "remaining_s": round(max(0.0, self.resource_lease_seconds - elapsed), 3)
+            }
+        remaining_turns = max(
+            0, self.resource_lease_turns - (self.total_turns - lease.last_active_turn)
+        )
+        return {"remaining_turns": remaining_turns}
+
+    def claim_resource(
+        self, peer_id: str, resource: str, *, note: str | None = None
+    ) -> dict[str, Any]:
+        """Acquire or renew an exclusive lease on a canonical resource identifier."""
+        self._require_peer(peer_id)
+        key = _canonicalize_resource(resource)
+        clean_note = (note or "").strip()[:1000]
+        now = self._now_clock()
+        self._touch_peer_leases(peer_id)
+
+        existing = self.leases.get(key)
+        taken_over_from: str | None = None
+        handoff_note = ""
+
+        if existing is not None:
+            if not self._is_lease_expired(existing, now_clock=now):
+                if existing.owner == peer_id:
+                    existing.last_active_turn = self.total_turns
+                    if now is not None:
+                        existing.last_active_clock = now
+                    if note is not None:
+                        existing.note = clean_note
+                    return {
+                        "ok": True,
+                        "resource": key,
+                        "owner": peer_id,
+                        "renewed": True,
+                        "note": existing.note,
+                        **self._lease_ttl_fields(existing, now_clock=now),
+                    }
+                self.resource_conflicts += 1
+                return {
+                    "ok": False,
+                    "resource": key,
+                    "owner": existing.owner,
+                    "note": existing.note,
+                    **self._lease_ttl_fields(existing, now_clock=now),
+                }
+            taken_over_from, handoff_note = self._expire_lease(key, existing)
+            self._handoff_notes.pop(key, None)
+        elif key in self._handoff_notes:
+            prev_owner, prev_note = self._handoff_notes.pop(key)
+            taken_over_from = prev_owner
+            handoff_note = prev_note
+
+        lease = ResourceLease(
+            resource=key,
+            owner=peer_id,
+            note=clean_note,
+            acquired_clock=now,
+            last_active_clock=now,
+            acquired_turn=self.total_turns,
+            last_active_turn=self.total_turns,
+        )
+        self.leases[key] = lease
+        self.resource_claims += 1
+        result: dict[str, Any] = {
+            "ok": True,
+            "resource": key,
+            "owner": peer_id,
+            "note": clean_note,
+            **self._lease_ttl_fields(lease, now_clock=now),
+        }
+        if taken_over_from is not None:
+            result["previous_owner"] = taken_over_from
+            if handoff_note:
+                result["handoff_note"] = handoff_note
+        return result
+
+    def release_resource(
+        self, peer_id: str, resource: str, *, note: str | None = None
+    ) -> dict[str, Any]:
+        """Release a resource lease currently owned by `peer_id`."""
+        self._require_peer(peer_id)
+        key = _canonicalize_resource(resource)
+        now = self._now_clock()
+        self._touch_peer_leases(peer_id)
+
+        existing = self.leases.get(key)
+        if existing is None:
+            return {
+                "ok": False,
+                "resource": key,
+                "error": "resource is not currently held",
+            }
+        if self._is_lease_expired(existing, now_clock=now):
+            self._expire_lease(key, existing)
+            return {
+                "ok": False,
+                "resource": key,
+                "error": "resource lease had already expired",
+            }
+        if existing.owner != peer_id:
+            return {
+                "ok": False,
+                "resource": key,
+                "owner": existing.owner,
+                "error": f"owned by {existing.owner}, not {peer_id}",
+            }
+        self.leases.pop(key, None)
+        final_note = (note.strip() if note is not None else existing.note)[:1000]
+        if final_note:
+            self._handoff_notes[key] = (peer_id, final_note)
+        return {
+            "ok": True,
+            "resource": key,
+            "released_by": peer_id,
+            **({"handoff_note": final_note} if final_note else {}),
+        }
+
+    def list_resources(self, *, prefix: str | None = None) -> list[dict[str, Any]]:
+        """List active (non-expired) resource leases, pruning expired entries lazily."""
+        self._prune_expired_leases()
+        now = self._now_clock()
+        norm_prefix = (
+            _canonicalize_resource(prefix) if prefix and prefix.strip() else None
+        )
+        entries: list[dict[str, Any]] = []
+        for resource in sorted(self.leases):
+            if norm_prefix is not None and not resource.startswith(norm_prefix):
+                continue
+            lease = self.leases[resource]
+            entries.append(
+                {
+                    "resource": lease.resource,
+                    "owner": lease.owner,
+                    "note": lease.note,
+                    **self._lease_ttl_fields(lease, now_clock=now),
+                }
+            )
+        return entries
+
+    # ── Turn & causal tracking ────────────────────────────────────────────────
+
     def record_turn_committed(self, peer_id: str, node: int) -> int | None:
         """Record a committed model turn for `peer_id`; return its previous node index."""
         state = self._require_peer(peer_id)
@@ -178,6 +497,8 @@ class TeamBus:
             state.root_node = node
         state.last_node = node
         state.turns += 1
+        self.total_turns += 1
+        self._touch_peer_leases(peer_id, allow_turn_boundary=True)
         return prev
 
     def snapshot_delivered_senders(self, peer_id: str) -> set[int]:
@@ -202,7 +523,7 @@ class TeamBus:
         state.wake_event.set()
 
     def mark_delivered(self, peer_id: str, messages: list[TeamMessage]) -> None:
-        """Mark `messages` as read/delivered and record sender nodes for `agent_message` edges."""
+        """Mark `messages` as read/delivered and record reader/sender causal tracking."""
         if not messages:
             return
         state = self._require_peer(peer_id)
@@ -210,6 +531,8 @@ class TeamBus:
         if state.unread:
             state.unread = [m for m in state.unread if m.seq not in seen_seqs]
         for msg in messages:
+            if msg.sender != peer_id:
+                self.readers_by_seq.setdefault(msg.seq, set()).add(peer_id)
             if msg.seq in state.delivered_seqs:
                 continue
             state.delivered_seqs.add(msg.seq)
@@ -229,6 +552,8 @@ class TeamBus:
             self.mark_delivered(peer_id, batch)
         return batch
 
+    # ── Messaging with `references` and `supersedes` ──────────────────────────
+
     async def send_message(
         self,
         sender: str,
@@ -237,14 +562,18 @@ class TeamBus:
         *,
         kind: MessageKind = "message",
         sender_node: int | None = None,
+        references: Sequence[int] | None = None,
+        supersedes: int | None = None,
         record_delivery: bool = True,
         idempotency_key: str | None = None,
     ) -> tuple[TeamMessage, list[str], list[TeamMessage]]:
-        """Route a message to one peer, `"all"` (broadcast), or `"board"` (silent blackboard note).
+        """Route a message to one peer, `"all"` (broadcast), or `"board"` (silent note).
 
-        Returns `(message, recipient_ids, piggybacked_unread_for_sender)`.
-        When `idempotency_key` is repeated by `sender` with the same `(to, text)`,
-        the original message is returned without double-posting or re-notifying.
+        Supports optional `references` (cited sequence numbers) and `supersedes` (sequence
+        number of an earlier message replaced by this one, automatically notifying the
+        original author and every peer that read or referenced it even when `to="board"`).
+
+        Returns `(message, delivered_recipient_ids, piggybacked_unread_for_sender)`.
         """
         sender_state = self._require_peer(sender)
         if not isinstance(text, str) or not text.strip():
@@ -256,24 +585,44 @@ class TeamBus:
                     f"message exceeds {self.max_message_bytes} bytes ({len(encoded)} bytes); "
                     "write large outputs to a workspace file and send the path"
                 )
-            # Harness-generated final-response / notice messages must never abort a rollout.
             suffix = "\n[truncated]"
             budget = max(64, self.max_message_bytes - len(suffix.encode("utf-8")))
             text = encoded[:budget].decode("utf-8", errors="ignore") + suffix
 
+        norm_refs: tuple[int, ...] = (
+            tuple(dict.fromkeys(int(r) for r in references)) if references else ()
+        )
+        for ref_seq in norm_refs:
+            ref_msg = self.messages_by_seq.get(ref_seq)
+            if ref_msg is None or not self._is_visible_to(ref_msg, sender):
+                raise ValueError(
+                    f"unknown or invisible referenced message seq {ref_seq}"
+                )
+
+        norm_supersedes: int | None = (
+            int(supersedes) if supersedes is not None else None
+        )
+        if norm_supersedes is not None:
+            old_msg = self.messages_by_seq.get(norm_supersedes)
+            if old_msg is None or not self._is_visible_to(old_msg, sender):
+                raise ValueError(
+                    f"unknown or invisible superseded message seq {norm_supersedes}"
+                )
+
+        payload_key: _IdempotencyPayload = (to, text, norm_refs, norm_supersedes)
         if idempotency_key:
             cached = self._idempotency.get((sender, idempotency_key))
             if cached is not None:
-                prev_to, prev_text, prev_msg, prev_recipients, prev_piggyback = cached
-                if prev_to != to or prev_text != text:
+                prev_payload, prev_msg, prev_recipients, prev_piggyback = cached
+                if prev_payload != payload_key:
                     raise ValueError(
                         f"idempotency key {idempotency_key!r} reused with different payload"
                     )
                 return prev_msg, list(prev_recipients), list(prev_piggyback)
             inflight = self._inflight_idempotency.get((sender, idempotency_key))
             if inflight is not None:
-                prev_to, prev_text, fut = inflight
-                if prev_to != to or prev_text != text:
+                prev_payload, fut = inflight
+                if prev_payload != payload_key:
                     raise ValueError(
                         f"idempotency key {idempotency_key!r} reused with different payload"
                     )
@@ -282,21 +631,38 @@ class TeamBus:
 
         effective_kind: MessageKind = kind
         if to == "board":
-            recipients: list[str] = []
+            explicit_recipients: list[str] = []
             if kind == "message":
                 effective_kind = "note"
                 self.notes += 1
         elif to == "all":
-            recipients = [pid for pid in self.peer_ids if pid != sender]
+            explicit_recipients = [pid for pid in self.peer_ids if pid != sender]
             if kind == "message":
                 self.broadcasts += 1
         else:
             if to == sender:
                 raise ValueError(f"cannot send a message to yourself ({sender!r})")
             self._require_peer(to)
-            recipients = [to]
+            explicit_recipients = [to]
             if kind == "message":
                 self.dms += 1
+
+        # Compute targeted invalidation recipients when superseding an earlier message.
+        supersedes_targets: list[str] = []
+        if norm_supersedes is not None:
+            old_msg = self.messages_by_seq[norm_supersedes]
+            affected: set[str] = {
+                old_msg.sender,
+                *self.readers_by_seq.get(norm_supersedes, ()),
+                *self.referencers_by_seq.get(norm_supersedes, ()),
+            }
+            affected.discard(sender)
+            already = set(explicit_recipients)
+            supersedes_targets = [
+                pid for pid in self.peer_ids if pid in affected and pid not in already
+            ]
+
+        recipients = [*explicit_recipients, *supersedes_targets]
 
         inflight_fut: (
             asyncio.Future[tuple[TeamMessage, list[str], list[TeamMessage]]] | None
@@ -304,8 +670,7 @@ class TeamBus:
         if idempotency_key:
             inflight_fut = asyncio.get_running_loop().create_future()
             self._inflight_idempotency[(sender, idempotency_key)] = (
-                to,
-                text,
+                payload_key,
                 inflight_fut,
             )
 
@@ -320,10 +685,21 @@ class TeamBus:
             text=text,
             sender_node=resolved_sender_node,
             kind=effective_kind,
+            references=norm_refs,
+            supersedes=norm_supersedes,
         )
         self.history.append(msg)
+        self.messages_by_seq[msg.seq] = msg
+        for ref_seq in norm_refs:
+            self.referencers_by_seq.setdefault(ref_seq, set()).add(sender)
+        if norm_supersedes is not None:
+            self.superseded_by[norm_supersedes] = msg.seq
+            self.supersedes_count += 1
+        if recipients:
+            self._notified_by_seq[msg.seq] = set(recipients)
         if effective_kind in ("message", "note"):
             sender_state.sent_count += 1
+        self._touch_peer_leases(sender)
 
         delivered_idx = 0
         try:
@@ -335,6 +711,7 @@ class TeamBus:
                     with contextlib.suppress(Exception):
                         pushed = await self._push_hook(recipient_id, msg)
                 if pushed:
+                    self.readers_by_seq.setdefault(msg.seq, set()).add(recipient_id)
                     target.delivered_seqs.add(msg.seq)
                     if msg.sender_node is not None:
                         target.delivered_senders.add(msg.sender_node)
@@ -343,16 +720,13 @@ class TeamBus:
                     target.wake_event.set()
                 delivered_idx = idx + 1
         except BaseException:
-            # Never leave a posted message partially routed if cancelled mid-push:
-            # queue it synchronously for any remaining recipients before propagating.
             for rem_id in recipients[delivered_idx:]:
                 rem_target = self.peers[rem_id]
                 rem_target.unread.append(msg)
                 rem_target.wake_event.set()
             if idempotency_key:
                 self._idempotency[(sender, idempotency_key)] = (
-                    to,
-                    text,
+                    payload_key,
                     msg,
                     list(recipients),
                     [],
@@ -362,8 +736,6 @@ class TeamBus:
                     inflight_fut.set_result((msg, list(recipients), []))
             raise
 
-        # Piggyback unread messages for the sender on normal send_message calls so
-        # active peers receive teammate updates without burning extra polling turns.
         piggyback = (
             self.drain_unread(sender, record_delivery=record_delivery)
             if kind == "message"
@@ -371,8 +743,7 @@ class TeamBus:
         )
         if idempotency_key:
             self._idempotency[(sender, idempotency_key)] = (
-                to,
-                text,
+                payload_key,
                 msg,
                 list(recipients),
                 list(piggyback),
@@ -436,7 +807,7 @@ class TeamBus:
     async def wait_for_wake(
         self, peer_id: str, *, record_delivery: bool = True
     ) -> list[TeamMessage]:
-        """Park an idle teammate until a message arrives for it, the turn pauses, or the team closes."""
+        """Park an idle peer until a message arrives for it, all peers reach quiescence, or shutdown."""
         state = self._require_peer(peer_id)
         if self.closed or self.turn_paused:
             return []
@@ -448,6 +819,7 @@ class TeamBus:
         state.status = "idle"
         state.wake_event.clear()
         self._notify_quiescent_waiters()
+        self._maybe_pause_on_quiescence()
         while not self.closed and not self.turn_paused:
             await state.wake_event.wait()
             state.wake_event.clear()
@@ -479,7 +851,7 @@ class TeamBus:
             m
             for m in self.history
             if m.seq > after
-            and (m.to in ("all", "board") or m.to == peer_id or m.sender == peer_id)
+            and self._is_visible_to(m, peer_id)
             and (sender is None or m.sender == sender)
             and (kind is None or m.kind == kind)
             and (needle is None or needle in m.text.lower())
@@ -503,10 +875,16 @@ class TeamBus:
             "dms": self.dms,
             "broadcasts": self.broadcasts,
             "notes": self.notes,
+            "supersedes": self.supersedes_count,
+            "resource_claims": self.resource_claims,
+            "resource_conflicts": self.resource_conflicts,
+            "lease_expirations": self.lease_expirations,
+            "active_resources": len(self.list_resources()),
             "silent_peers": silent_peers,
             "silent_peer_rate": len(silent_peers) / size if size > 1 else 0.0,
             "silent_team": messages_sent == 0 if size > 1 else False,
             "wake_ups": sum(st.wake_ups for st in self.peers.values()),
+            "finalized_by": self.final_answer[0] if self.final_answer else None,
             "peer_turns": {pid: st.turns for pid, st in self.peers.items()},
             "peer_roots": {
                 pid: st.root_node
@@ -523,15 +901,23 @@ class _RetryIdempotentDispatch(Exception):
 class TeamMCPServer:
     """In-process Streamable HTTP MCP server serving peer-scoped `/mcp/{peer_id}` routes."""
 
-    def __init__(self, bus: TeamBus) -> None:
+    def __init__(
+        self,
+        bus: TeamBus,
+        *,
+        workspace_manager: TeamWorkspaceManager | None = None,
+    ) -> None:
         self.bus = bus
+        self.workspace_manager = workspace_manager
         self._sock: socket.socket | None = None
         self._server: uvicorn.Server | None = None
         self._serve_task: asyncio.Task | None = None
         self.port: int = 0
-        self._idempotent_responses: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self._idempotent_responses: dict[
+            tuple[str, str], tuple[_IdempotencyPayload, str]
+        ] = {}
         self._inflight_responses: dict[
-            tuple[str, str], tuple[str, str, asyncio.Future[str]]
+            tuple[str, str], tuple[_IdempotencyPayload, asyncio.Future[str]]
         ] = {}
 
     @property
@@ -551,7 +937,9 @@ class TeamMCPServer:
             description=(
                 f"Send a message to a teammate ({recipients_desc}). Use 'all' to broadcast or "
                 "'board' to append a silent shared blackboard note without interrupting peers. "
-                "Returns a delivery receipt plus any unread messages waiting for you."
+                "Optionally cite prior messages via `references` or correct an earlier message via "
+                "`supersedes` (which automatically notifies the original author and any peer who read "
+                "or referenced it). Returns a delivery receipt plus any unread messages waiting for you."
             ),
         )
         async def send_message(
@@ -561,7 +949,7 @@ class TeamMCPServer:
                     description=(
                         "Recipient: one peer id (e.g. 'peer_0', 'peer_1'), "
                         "'all' (broadcast to every other peer), or 'board' (silent shared "
-                        "blackboard note that does not interrupt or wake peers)."
+                        "blackboard note that does not interrupt or wake peers unless superseding)."
                     )
                 ),
             ],
@@ -575,6 +963,23 @@ class TeamMCPServer:
                 ),
             ],
             ctx: Context,
+            references: Annotated[
+                list[int] | None,
+                Field(
+                    description=(
+                        "Optional list of earlier message sequence numbers that this message builds on or cites."
+                    )
+                ),
+            ] = None,
+            supersedes: Annotated[
+                int | None,
+                Field(
+                    description=(
+                        "Optional sequence number of an earlier message that this message corrects or replaces; "
+                        "automatically notifies the original author and any peer that read or referenced it."
+                    )
+                ),
+            ] = None,
         ) -> str:
             peer_id = _CURRENT_PEER.get()
             if peer_id is None:
@@ -592,6 +997,8 @@ class TeamMCPServer:
                 {
                     "to": to,
                     "text": text,
+                    "references": references,
+                    "supersedes": supersedes,
                     "idempotency_key": idem_key,
                 },
             )
@@ -659,7 +1066,7 @@ class TeamMCPServer:
             kind: Annotated[
                 str | None,
                 Field(
-                    description="Optional kind filter: 'message' (DM/broadcast), 'note' (board entry), or 'final-response' (teammate completion reply)."
+                    description="Optional kind filter: 'message' (DM/broadcast), 'note' (board entry), or 'final-response'."
                 ),
             ] = None,
         ) -> str:
@@ -679,12 +1086,139 @@ class TeamMCPServer:
                 },
             )
 
+        @mcp.tool(
+            name="claim_resource",
+            description=(
+                "Acquire or renew an exclusive lease on a canonical resource (such as a workspace "
+                "file path like 'src/auth.py' or a test target) to avoid colliding edits with peers. "
+                "Leases expire lazily if the owner goes inactive and transfer with any handoff note."
+            ),
+        )
+        async def claim_resource(
+            resource: Annotated[
+                str,
+                Field(
+                    description="Canonical resource identifier (e.g. 'src/auth.py', 'tests/test_api.py')."
+                ),
+            ],
+            note: Annotated[
+                str | None,
+                Field(
+                    description="Optional brief note describing your intended edit or handoff context."
+                ),
+            ] = None,
+        ) -> str:
+            peer_id = _CURRENT_PEER.get()
+            if peer_id is None:
+                raise ValueError("missing peer identity")
+            return await self._dispatch(
+                peer_id, "claim_resource", {"resource": resource, "note": note}
+            )
+
+        @mcp.tool(
+            name="release_resource",
+            description=(
+                "Release a resource lease that you currently own, optionally recording a handoff "
+                "note for the next peer that claims it."
+            ),
+        )
+        async def release_resource(
+            resource: Annotated[
+                str,
+                Field(description="Canonical resource identifier to release."),
+            ],
+            note: Annotated[
+                str | None,
+                Field(
+                    description="Optional handoff note summarizing changes made before release."
+                ),
+            ] = None,
+        ) -> str:
+            peer_id = _CURRENT_PEER.get()
+            if peer_id is None:
+                raise ValueError("missing peer identity")
+            return await self._dispatch(
+                peer_id, "release_resource", {"resource": resource, "note": note}
+            )
+
+        @mcp.tool(
+            name="list_resources",
+            description=(
+                "List currently active (non-expired) canonical resource leases and their owners."
+            ),
+        )
+        async def list_resources(
+            prefix: Annotated[
+                str | None,
+                Field(
+                    description="Optional prefix filter (e.g. 'src/') to restrict listed resources."
+                ),
+            ] = None,
+        ) -> str:
+            peer_id = _CURRENT_PEER.get()
+            if peer_id is None:
+                raise ValueError("missing peer identity")
+            return await self._dispatch(peer_id, "list_resources", {"prefix": prefix})
+
+        @mcp.tool(
+            name="submit_final_answer",
+            description=(
+                "Optionally record the team's final response and conclude the current turn once "
+                "the team's work is verified and complete. Any peer may call this."
+            ),
+        )
+        async def submit_final_answer(
+            answer: Annotated[
+                str,
+                Field(
+                    description="The final verified response to return for this turn."
+                ),
+            ],
+        ) -> str:
+            peer_id = _CURRENT_PEER.get()
+            if peer_id is None:
+                raise ValueError("missing peer identity")
+            return await self._dispatch(
+                peer_id, "submit_final_answer", {"answer": answer}
+            )
+
+        if self.workspace_manager is not None:
+
+            @mcp.tool(
+                name="publish_workspace",
+                description=(
+                    "Merge your isolated workspace changes cleanly into the shared canonical "
+                    "workspace. Rejects on conflict without corrupting shared files, and runs "
+                    "the configured verification check (rolling back on failure) if enabled."
+                ),
+            )
+            async def publish_workspace(
+                message: Annotated[
+                    str,
+                    Field(
+                        description="Optional short description of the changes being published."
+                    ),
+                ] = "",
+                paths: Annotated[
+                    list[str] | None,
+                    Field(
+                        description="Optional list of relative file or directory paths to publish (defaults to all modified/added/deleted files)."
+                    ),
+                ] = None,
+            ) -> str:
+                peer_id = _CURRENT_PEER.get()
+                if peer_id is None:
+                    raise ValueError("missing peer identity")
+                return await self._dispatch(
+                    peer_id,
+                    "publish_workspace",
+                    {"message": message, "paths": paths},
+                )
+
         @mcp.custom_route(HEALTH_PATH, methods=["GET"])
         async def _health(_request: Any) -> PlainTextResponse:
             return PlainTextResponse("ok", headers={"Connection": "close"})
 
-        # Reached via localhost, proxy_mcp, or sandbox tunnel (never a browser);
-        # matches `verifiers/v1/mcp/server.py`.
         inner_app = mcp.streamable_http_app(
             streamable_http_path="/mcp",
             json_response=True,
@@ -724,6 +1258,7 @@ class TeamMCPServer:
                         unread,
                         max_bytes=bus.max_response_bytes,
                         preview_chars=bus.notification_preview_chars,
+                        superseded_by=bus.superseded_by,
                     )
                     peer_state = bus.peers[peer_id]
                     added_seqs = {
@@ -786,7 +1321,7 @@ class TeamMCPServer:
             access_log=False,
         )
         server = uvicorn.Server(config)
-        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        setattr(server, "install_signal_handlers", lambda: None)
         self._server = server
         self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
@@ -816,14 +1351,22 @@ class TeamMCPServer:
         if name == "send_message":
             to = str(args.get("to", ""))
             text = str(args.get("text", ""))
+            raw_refs = args.get("references")
+            norm_refs: tuple[int, ...] = (
+                tuple(dict.fromkeys(int(r) for r in raw_refs)) if raw_refs else ()
+            )
+            raw_sup = args.get("supersedes")
+            norm_sup: int | None = int(raw_sup) if raw_sup is not None else None
+            payload_key: _IdempotencyPayload = (to, text, norm_refs, norm_sup)
+
             idem_raw = args.get("idempotency_key")
             idem_key = str(idem_raw) if idem_raw else None
             if idem_key is not None:
                 while True:
                     cached = self._idempotent_responses.get((peer_id, idem_key))
                     if cached is not None:
-                        prev_to, prev_text, cached_resp = cached
-                        if prev_to == to and prev_text == text:
+                        prev_payload, cached_resp = cached
+                        if prev_payload == payload_key:
                             return cached_resp
                         raise ValueError(
                             f"idempotency key {idem_key!r} reused with different payload"
@@ -831,8 +1374,8 @@ class TeamMCPServer:
                     inflight = self._inflight_responses.get((peer_id, idem_key))
                     if inflight is None:
                         break
-                    prev_to, prev_text, fut = inflight
-                    if prev_to != to or prev_text != text:
+                    prev_payload, fut = inflight
+                    if prev_payload != payload_key:
                         raise ValueError(
                             f"idempotency key {idem_key!r} reused with different payload"
                         )
@@ -844,20 +1387,30 @@ class TeamMCPServer:
             resp_fut: asyncio.Future[str] | None = None
             if idem_key is not None:
                 resp_fut = asyncio.get_running_loop().create_future()
-                self._inflight_responses[(peer_id, idem_key)] = (to, text, resp_fut)
+                self._inflight_responses[(peer_id, idem_key)] = (payload_key, resp_fut)
             try:
                 msg, recipients, piggyback = await self.bus.send_message(
-                    peer_id, to, text, record_delivery=False, idempotency_key=idem_key
+                    peer_id,
+                    to,
+                    text,
+                    references=norm_refs or None,
+                    supersedes=norm_sup,
+                    record_delivery=False,
+                    idempotency_key=idem_key,
                 )
-                receipt = json.dumps(
-                    {
-                        "ok": True,
-                        "seq": msg.seq,
-                        "to": "board" if msg.to == "board" else recipients,
-                        "kind": msg.kind,
-                        "delivered": len(recipients),
-                    }
-                )
+                receipt_obj: dict[str, Any] = {
+                    "ok": True,
+                    "seq": msg.seq,
+                    "to": "board" if msg.to == "board" else recipients,
+                    "kind": msg.kind,
+                    "delivered": len(recipients),
+                }
+                if msg.references:
+                    receipt_obj["references"] = list(msg.references)
+                if msg.supersedes is not None:
+                    receipt_obj["supersedes"] = msg.supersedes
+                    receipt_obj["notified"] = recipients
+                receipt = json.dumps(receipt_obj)
                 if piggyback:
                     remaining_budget = max(
                         512,
@@ -867,6 +1420,7 @@ class TeamMCPServer:
                         piggyback,
                         max_bytes=remaining_budget,
                         preview_chars=self.bus.notification_preview_chars,
+                        superseded_by=self.bus.superseded_by,
                     )
                     self.bus.mark_delivered(peer_id, included)
                     if len(included) < len(piggyback):
@@ -876,8 +1430,7 @@ class TeamMCPServer:
                     response = receipt
                 if idem_key is not None:
                     self._idempotent_responses[(peer_id, idem_key)] = (
-                        to,
-                        text,
+                        payload_key,
                         response,
                     )
                     self._inflight_responses.pop((peer_id, idem_key), None)
@@ -910,6 +1463,7 @@ class TeamMCPServer:
                     messages,
                     max_bytes=self.bus.max_response_bytes,
                     preview_chars=self.bus.notification_preview_chars,
+                    superseded_by=self.bus.superseded_by,
                 )
                 self.bus.mark_delivered(peer_id, included)
                 if len(included) < len(messages):
@@ -949,9 +1503,57 @@ class TeamMCPServer:
                 max_bytes=self.bus.max_response_bytes,
                 offset_chars=offset_chars,
                 continuation_filters=filters or None,
+                superseded_by=self.bus.superseded_by,
             )
             self.bus.mark_delivered(peer_id, included)
             return rendered
+
+        if name == "claim_resource":
+            resource = str(args.get("resource", ""))
+            note = args.get("note")
+            return json.dumps(
+                self.bus.claim_resource(
+                    peer_id, resource, note=None if note is None else str(note)
+                )
+            )
+
+        if name == "release_resource":
+            resource = str(args.get("resource", ""))
+            note = args.get("note")
+            return json.dumps(
+                self.bus.release_resource(
+                    peer_id, resource, note=None if note is None else str(note)
+                )
+            )
+
+        if name == "list_resources":
+            prefix = args.get("prefix")
+            return json.dumps(
+                {
+                    "resources": self.bus.list_resources(
+                        prefix=None if prefix is None else str(prefix)
+                    )
+                }
+            )
+
+        if name == "submit_final_answer":
+            answer = str(args.get("answer", ""))
+            return json.dumps(self.bus.submit_final_answer(peer_id, answer))
+
+        if name == "publish_workspace":
+            if self.workspace_manager is None:
+                raise ValueError(
+                    "publish_workspace is only available when workspace_mode='isolated'"
+                )
+            message = str(args.get("message", ""))
+            raw_paths = args.get("paths")
+            paths = list(raw_paths) if raw_paths is not None else None
+            self.bus._touch_peer_leases(peer_id)
+            return json.dumps(
+                await self.workspace_manager.publish(
+                    peer_id, message=message, paths=paths
+                )
+            )
 
         raise ValueError(f"unknown team tool {name!r}")
 

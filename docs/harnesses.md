@@ -18,7 +18,7 @@ Web search is disabled by default; setting `search = true` enables it and requir
 
 ## Team harness (multi-agent)
 
-The built-in `team` meta-harness (`id = "team"`) runs a team of `N` concurrent peers (`peer_0` as lead/finalizer, `peer_1..peer_{N-1}` as teammates) inside **one rollout, one runtime, and one multi-branch `Trace`**, wrapping any inner v1 harness that supports MCP (`bash`, `null`, `claude-code`, `codex`, `pi`, `opencode`, `prime-agent`, etc.).
+The built-in `team` meta-harness (`id = "team"`) runs a symmetric peer-to-peer team of `N` concurrent peers (`peer_0 .. peer_{N-1}`) inside **one rollout, one runtime, and one multi-branch `Trace`**, wrapping any inner v1 harness that supports MCP (`bash`, `null`, `claude-code`, `codex`, `pi`, `opencode`, `prime-agent`, etc.).
 
 ```toml
 [env.agent]
@@ -26,8 +26,9 @@ max_turns = 120                     # shared team-wide turn budget
 
 [env.agent.harness]
 id = "team"
-size = 4                            # number of peers (1 = solo fast path)
+size = 4                            # number of symmetric peers (1 = solo fast path)
 harness = { id = "bash" }           # any MCP-capable v1 harness
+workspace_mode = "shared"           # or "isolated" (git worktree / hash-tracked snapshot)
 ```
 
 Or on the CLI:
@@ -44,43 +45,49 @@ When `size = 1`, `team` delegates directly to the inner harness with zero team M
 ### How a team rollout works
 
 ```text
-                    ┌─ peer_0 (lead)      ──▶ /team/peer_0/v1 ─┐
-  1 Runtime         ├─ peer_1 (teammate)  ──▶ /team/peer_1/v1 ─┼─▶ Interception Server ─▶ 1 Trace
-  (shared /workspace│                          ...              │   (continuation + agent_message DAG)
-   isolated $HOME)  └─ peer_{N-1}         ──▶ /team/peer_k/v1 ─┘
+                    ┌─ peer_0 (peer)  ──▶ /team/peer_0/v1 ─┐
+  1 Runtime         ├─ peer_1 (peer)  ──▶ /team/peer_1/v1 ─┼─▶ Interception Server ─▶ 1 Trace
+  (shared or        │                     ...              │   (continuation + agent_message DAG)
+   isolated workdir)└─ peer_{N-1}     ──▶ /team/peer_k/v1 ─┘
                            │
                            ▼  MCP server "team" (/mcp/{peer_id}, proxied via session)
-                      TeamBus (DMs, broadcasts, silent blackboard notes, wake-on-DM)
+                      TeamBus (DMs, broadcasts, board notes, references/supersedes,
+                               canonical resource leases, wake-on-DM, quiescence)
 ```
 
-1. **Roles & prompt**: All peers launch concurrently with the shared task prompt plus a short role addendum appended at the end (preserving KV-cache prefix sharing across peers). `peer_0` is the lead/finalizer; when `peer_0` completes without tool calls, its reply becomes `trace.root_reply` and the team turn ends.
-2. **Shared workspace, isolated `$HOME`**: Every peer sees the same workspace files, while getting its own `$HOME`, `$XDG_*`, and `$TMPDIR` under a rollout temp directory (`isolated_home = true`). When `peer_transcripts = true`, each peer's committed turns are mirrored to read-only `<temp>/team_transcripts/<peer_id>.jsonl` files outside the workspace so peers can inspect teammates' tool outputs without polluting `git diff`.
-3. **Idle parking & wake-on-DM**: When a teammate finishes an assignment, its reply is automatically delivered to `peer_0` and the teammate parks idle at zero inference cost (`wake_idle_peers = true`). Any later DM or broadcast wakes that teammate on its own trace branch with its prior conversation intact.
+1. **Symmetric peers & KV-cache sharing**: All peers launch concurrently with the shared task prompt plus a short, identical peer-to-peer coordination addendum appended at the end (preserving KV-cache prefix sharing across peers, with no privileged `peer_0` lead role).
+2. **Workspace modes & isolated `$HOME`**: Every peer gets its own `$HOME`, `$XDG_*`, and `$TMPDIR` under a rollout temp directory (`isolated_home = true`). With `workspace_mode = "shared"` (default), all peers share the canonical workspace directory and coordinate file edits via canonical resource leases. With `workspace_mode = "isolated"`, each peer gets its own detached `git worktree` (for clean git repositories) or hash-tracked snapshot copy (for non-git or dirty workspaces) and merges verified changes back into the canonical workspace via `publish_workspace` (with conflict rejection and optional `publish_check_cmd` rollback). When `peer_transcripts = true`, each peer's committed turns are mirrored to read-only JSONL files outside the workspace so peers can inspect teammates' tool outputs without polluting `git diff`.
+3. **Idle parking, wake-on-DM, and symmetric quiescence**: Any peer that finishes a turn without tool calls parks idle at zero inference cost (`wake_idle_peers = true`) and wakes automatically on its own trace branch if another peer sends it a DM, broadcast, or `supersedes` invalidation notice. The outer turn concludes automatically once **all peers are simultaneously quiescent** (idle/done with empty inboxes), or immediately when any peer calls `submit_final_answer`.
 4. **Shared limits & clean failure**: `RolloutLimits` (`max_turns`, `max_total_tokens`, etc.) apply across the whole team trace. Any peer infra/provider error aborts the entire team attempt cleanly.
 
 ### Tools available to every peer
 
-Every peer keeps **all tools from the inner harness** (e.g. `bash` shell/file tools) and **all task MCP tools**, plus a peer-scoped **`team`** MCP server exposing three coordination tools:
+Every peer keeps **all tools from the inner harness** (e.g. `bash` shell/file tools) and **all task MCP tools**, plus a peer-scoped **`team`** MCP server exposing coordination tools:
 
 | Tool | Parameters | What it does |
 | --- | --- | --- |
-| `send_message` | `to: str`, `text: str` | Send a DM (`"peer_0"`, `"peer_1"`, ...), a broadcast (`"all"`), or a silent shared blackboard note (`"board"` — appends a `kind="note"` entry without pushing notices or waking idle peers). Returns a JSON delivery receipt plus previews of any unread messages waiting for the caller. Supports retry deduplication via the `X-Idempotency-Key` HTTP header. |
+| `send_message` | `to: str`, `text: str`, `references: list[int] \| None`, `supersedes: int \| None` | Send a DM (`"peer_0"`, `"peer_1"`, ...), a broadcast (`"all"`), or a silent shared blackboard note (`"board"`). Pass `references` to cite earlier message seqs, or `supersedes` to replace/correct an earlier message — which automatically pushes/wakes the original author and every peer that read or referenced it (even on `"board"`). Returns a JSON delivery receipt plus previews of unread messages. Supports retry deduplication via `X-Idempotency-Key` or MCP `_meta.idempotency_key`. |
 | `wait_messages` | `timeout_s: float = 60.0` | Block until a new message arrives for this peer. Returns immediately if unread messages are already queued, or unblocks immediately (`status: "quiescent"`) if all other peers are idle/waiting/done to prevent deadlocks. |
-| `read_messages` | `after: int = 0`, `limit: int = 50`, `offset_chars: int = 0`, `query: str \| None`, `sender: str \| None`, `kind: str \| None` | Read or search visible messages (your DMs, broadcasts, and `"board"` notes) with sequence number `seq > after`. Filter by substring `query`, `sender` (`"peer_k"`), or `kind` (`"message"`, `"note"`, `"final-response"`). Use `offset_chars` to paginate through long messages that were preview-truncated. |
+| `read_messages` | `after: int = 0`, `limit: int = 50`, `offset_chars: int = 0`, `query: str \| None`, `sender: str \| None`, `kind: str \| None` | Read or search visible messages (DMs, broadcasts, `"board"` notes, and targeted `supersedes` updates) with `seq > after`. Superseded entries are annotated with `superseded-by="<seq>"`. Use `offset_chars` to paginate long messages. |
+| `claim_resource` | `resource: str`, `note: str \| None` | Acquire or renew an exclusive lease on a canonical resource (e.g. `"src/auth.py"` or a test target). Uses deterministic lazy expiry (`resource_lease_seconds` when a modeled clock is attached, otherwise `resource_lease_turns` committed team turns) refreshed on peer activity; expired leases transfer cleanly with any handoff note. |
+| `release_resource` | `resource: str`, `note: str \| None` | Release an owned resource lease and optionally store a handoff note for the next peer that claims it. |
+| `list_resources` | `prefix: str \| None` | List currently active (non-expired) resource leases and their owners, optionally filtered by prefix. |
+| `submit_final_answer` | `answer: str` | Optionally record the team's final response (`trace.root_reply`) and conclude the current turn immediately; callable by any peer. |
+| `publish_workspace` *(only when `workspace_mode = "isolated"`)* | `message: str = ""`, `paths: list[str] \| None` | Serialized merge of the peer's isolated workspace changes into the canonical workspace. Rejects on base-hash conflict without corrupting shared files, runs `publish_check_cmd` if configured (rolling back cleanly on failure), and syncs non-conflicting canonical updates back into the peer's directory. |
 
-Messages are rendered to peers as XML blocks carrying sequence numbers so peers can paginate or reference them unambiguously:
+Messages are rendered to peers as XML blocks carrying sequence numbers and causal metadata:
 
 ```xml
-<peer-message seq="4" from="peer_1" type="message">
-Tests in tests/test_parser.py fail on empty input; patch ready in src/parser.py.
+<peer-message seq="5" from="peer_2" to="board" type="note" references="2" supersedes="2">
+Corrected parser edge case: empty input returns [] instead of raising.
 </peer-message>
 ```
 
 **How messages are delivered**:
-- **Push notices**: When the inner harness supports live steering (`HarnessSession.steer`), incoming DMs and broadcasts push directly into active peers without waiting for a poll.
+- **Push notices**: When the inner harness supports live steering (`HarnessSession.steer`), incoming DMs, broadcasts, and `supersedes` invalidations push directly into active peers without waiting for a poll.
 - **Mid-turn inbox drain**: Built-in chat harnesses without `steer` (`bash`, `null`) automatically drain unread messages from the peer-scoped team MCP endpoint after each tool-calling turn and append them to the tool result, so active peers receive teammate updates on their very next turn without polling.
 - **Piggybacked unreads**: Calling `send_message` also returns any unread messages waiting for the caller.
-- **Blocking wait & wake-on-DM**: Active peers can call `wait_messages`; idle teammates wake automatically on their own branch as soon as a DM or broadcast arrives.
+- **Blocking wait & wake-on-DM**: Active peers can call `wait_messages`; idle peers wake automatically on their own branch as soon as a DM, broadcast, or `supersedes` update arrives.
 - **Bounded payloads**: Push notices, piggybacked unreads, `wait_messages`, and wake turns cap each message preview at `notification_preview_chars` (default `1000`) and cap every response at `max_response_bytes` (default `12000`), printing an exact `read_messages(after=..., offset_chars=...)` continuation hint when truncated and requeuing any overflow messages without loss.
 
 ### Logged metrics
@@ -90,9 +97,14 @@ At scoring time `TeamHarness` records collaboration telemetry on the trace (`tra
 - `team_size`: resolved number of peers for the rollout
 - `team_messages_sent`: total DMs, broadcasts, and blackboard notes sent
 - `team_notes`: count of silent `to="board"` notes
+- `team_supersedes`: count of `supersedes` invalidation updates posted
+- `team_resource_claims`: count of canonical resource leases acquired
+- `team_lease_expirations`: count of leases reclaimed after lazy expiry
+- `team_workspace_publishes`: count of successful `publish_workspace` merges
+- `team_workspace_conflicts`: count of rejected `publish_workspace` merge conflicts
 - `team_silent_peer_rate`: fraction of peers that sent zero messages
 - `team_silent_team`: `1.0` if no peer sent any message, else `0.0`
-- `team_wake_ups`: number of times parked teammates were woken by follow-up messages
+- `team_wake_ups`: number of times parked peers were woken by follow-up messages
 
 ## A minimal harness implementation
 

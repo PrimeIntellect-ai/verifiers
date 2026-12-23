@@ -58,6 +58,16 @@ def test_team_harness_discovery_and_config_delegation() -> None:
             {"id": "team", "size": 2, "harness": {"id": "team", "size": 2}}
         )
 
+    with pytest.raises(ValueError, match="workspace_mode='isolated'"):
+        TeamHarnessConfig.model_validate(
+            {
+                "id": "team",
+                "size": 2,
+                "workspace_mode": "shared",
+                "publish_check_cmd": "pytest",
+            }
+        )
+
 
 def test_peer_endpoint_rewriting() -> None:
     assert (
@@ -155,6 +165,10 @@ async def test_team_mcp_server_streamable_http() -> None:
                 "send_message",
                 "wait_messages",
                 "read_messages",
+                "claim_resource",
+                "release_resource",
+                "list_resources",
+                "submit_final_answer",
             }
             for tool in by_name.values():
                 props = tool.input_schema["properties"]
@@ -164,17 +178,17 @@ async def test_team_mcp_server_streamable_http() -> None:
                         f"{tool.name}.{param} missing description"
                     )
             res0 = await c0.call_tool(
-                "send_message", {"to": "peer_1", "text": "hello from lead"}
+                "send_message", {"to": "peer_1", "text": "hello from peer_0"}
             )
             assert json.loads(res0.content[0].text)["ok"] is True
 
             res1 = await c1.call_tool("wait_messages", {"timeout_s": 2.0})
             text1 = res1.content[0].text
-            assert "hello from lead" in text1
+            assert "hello from peer_0" in text1
             assert 'from="peer_0"' in text1
 
             board = await c1.call_tool("read_messages", {"after": 0, "limit": 10})
-            assert "hello from lead" in board.content[0].text
+            assert "hello from peer_0" in board.content[0].text
     finally:
         await server.stop()
 
@@ -257,6 +271,7 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
     `team_peer_roots`, `root_reply`, wake-up count, and collaboration metrics.
     """
     peer_turn_counts: dict[str, int] = {"peer_0": 0, "peer_1": 0}
+    peer_1_final_sent = asyncio.Event()
     seen_prompts_by_peer: dict[str, list[list[dict[str, Any]]]] = {
         "peer_0": [],
         "peer_1": [],
@@ -344,6 +359,8 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
                     stream=stream,
                 )
             assert "verified = 84" in full_text
+            await asyncio.wait_for(peer_1_final_sent.wait(), timeout=5.0)
+            await asyncio.sleep(0.05)
             return _chat_completion_response(
                 content="FINAL TEAM ANSWER: 84",
                 prompt_tokens=260,
@@ -370,22 +387,59 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
             )
         if turn_idx == 1:
             assert "compute part B" in full_text
-            # Reply normally without tool calls -> auto-delivered to peer_0 & peer_1 parks idle!
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "tc_p1_send1",
+                        "type": "function",
+                        "function": {
+                            "name": "team_send_message",
+                            "arguments": json.dumps(
+                                {"to": "peer_0", "text": "part B = 42"}
+                            ),
+                        },
+                    }
+                ],
+                prompt_tokens=140,
+                completion_tokens=15,
+                stream=stream,
+            )
+        if turn_idx == 2:
+            # Finish turn without tool calls -> peer_1 parks idle!
             return _chat_completion_response(
                 content="part B = 42",
                 prompt_tokens=150,
                 completion_tokens=12,
                 stream=stream,
             )
-        # Woken turn! Must still have peer_1's own history ("part B = 42") AND the waking DM,
-        # and must NOT have peer_0's private turns.
-        assert "part B = 42" in full_text
-        assert "verify 42 * 2" in full_text
-        assert "You are `peer_0`" not in full_text
+        if turn_idx == 3:
+            # Woken turn! Must still have peer_1's own history ("part B = 42") AND the waking DM,
+            # and must NOT have peer_0's private turns.
+            assert "part B = 42" in full_text
+            assert "verify 42 * 2" in full_text
+            assert "You are `peer_0`" not in full_text
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "tc_p1_send2",
+                        "type": "function",
+                        "function": {
+                            "name": "team_send_message",
+                            "arguments": json.dumps(
+                                {"to": "peer_0", "text": "verified = 84"}
+                            ),
+                        },
+                    }
+                ],
+                prompt_tokens=200,
+                completion_tokens=12,
+                stream=stream,
+            )
+        peer_1_final_sent.set()
         return _chat_completion_response(
             content="verified = 84",
-            prompt_tokens=200,
-            completion_tokens=12,
+            prompt_tokens=210,
+            completion_tokens=10,
             stream=stream,
         )
 
@@ -446,7 +500,7 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
         assert trace.num_branches == 2
         assert len(trace.info["team_peer_roots"]) == 2
         assert trace.info["team"]["size"] == 2
-        assert trace.info["team"]["messages_sent"] == 2
+        assert trace.info["team"]["messages_sent"] == 4
         assert trace.info["team"]["wake_ups"] == 1
         assert trace.info["team"]["silent_team"] is False
 
@@ -461,8 +515,8 @@ async def test_team_harness_end_to_end_rollout_with_wake_and_causal_edges() -> N
         # AND agent_message (peer_0's sending turn).
         peer_nodes = trace.info["team_peer_nodes"]
         p1_nodes = sorted(int(k) for k, v in peer_nodes.items() if v == "peer_1")
-        assert len(p1_nodes) == 3
-        woken_links = {link.type for link in trace.nodes[p1_nodes[-1]].semantic_parents}
+        assert len(p1_nodes) == 5
+        woken_links = {link.type for link in trace.nodes[p1_nodes[3]].semantic_parents}
         assert {"continuation", "agent_message"}.issubset(woken_links)
     finally:
         await interception.stop()
@@ -984,6 +1038,7 @@ async def test_team_shared_max_turns_stops_whole_team_cleanly() -> None:
 @pytest.mark.asyncio
 async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
     """Multiple outer `turn()` calls preserve TeamBus history/blackboard and peer branches."""
+    p1_turn2_done = asyncio.Event()
 
     async def handle_chat(request: web.Request) -> web.Response:
         body = await request.json()
@@ -994,7 +1049,7 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
 
         if "You are `peer_1`" in full_text:
             # Outer turn 1: write a silent blackboard note, then finish turn.
-            if "CHECK_BOARD_FOLLOWUP" not in full_text:
+            if "FOLLOWUP_TURN_2" not in full_text:
                 if not tool_msgs:
                     return _chat_completion_response(
                         tool_calls=[
@@ -1015,7 +1070,8 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
                     content="p1-turn1-ready", stream=stream
                 )
 
-            # Outer turn 2 wake: read the persisted blackboard note and report back.
+            # Outer turn 2 on peer_1's preserved branch: read the persisted blackboard note and report.
+            assert "p1-turn1-ready" in full_text
             if len(tool_msgs) == 1:
                 return _chat_completion_response(
                     tool_calls=[
@@ -1032,8 +1088,25 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
                     ],
                     stream=stream,
                 )
-            assert "FACT=42" in str(tool_msgs[-1].get("content", ""))
-            return _chat_completion_response(content="CONFIRMED_FACT_42", stream=stream)
+            if len(tool_msgs) == 2:
+                assert "FACT=42" in str(tool_msgs[-1].get("content", ""))
+                return _chat_completion_response(
+                    tool_calls=[
+                        {
+                            "id": "p1_send_confirmed",
+                            "type": "function",
+                            "function": {
+                                "name": "team_send_message",
+                                "arguments": json.dumps(
+                                    {"to": "peer_0", "text": "CONFIRMED_FACT_42"}
+                                ),
+                            },
+                        }
+                    ],
+                    stream=stream,
+                )
+            p1_turn2_done.set()
+            return _chat_completion_response(content="p1-turn2-done", stream=stream)
 
         # peer_0 path
         if "FOLLOWUP_TURN_2" not in full_text:
@@ -1059,22 +1132,6 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
             return _chat_completion_response(
                 tool_calls=[
                     {
-                        "id": "p0_wake_p1",
-                        "type": "function",
-                        "function": {
-                            "name": "team_send_message",
-                            "arguments": json.dumps(
-                                {"to": "peer_1", "text": "CHECK_BOARD_FOLLOWUP"}
-                            ),
-                        },
-                    }
-                ],
-                stream=stream,
-            )
-        if len(tool_msgs) == 2:
-            return _chat_completion_response(
-                tool_calls=[
-                    {
                         "id": "p0_wait_2",
                         "type": "function",
                         "function": {
@@ -1086,6 +1143,8 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
                 stream=stream,
             )
         assert "CONFIRMED_FACT_42" in str(tool_msgs[-1].get("content", ""))
+        await asyncio.wait_for(p1_turn2_done.wait(), timeout=5.0)
+        await asyncio.sleep(0.05)
         return _chat_completion_response(content="OUTER_TURN_2_OK", stream=stream)
 
     mock_app = web.Application()
@@ -1136,7 +1195,7 @@ async def test_team_multi_turn_persists_bus_and_peer_branches() -> None:
         trace = rollout.trace
         assert not trace.has_error
         assert trace.info["team"]["notes"] == 1
-        assert trace.info["team"]["wake_ups"] >= 1
+        assert trace.info["team"]["dms"] == 1
     finally:
         await interception.stop()
         await runner.cleanup()
@@ -1221,17 +1280,21 @@ async def test_team_harness_isolates_prime_agent_acp_peers() -> None:
             m1["providers"]["openai"]["baseUrl"] == "http://127.0.0.1:9999/team/peer_1"
         )
 
-        # 3) Each peer gets its own role-specific system prompt and peer-scoped team MCP URL.
+        # 3) Each peer gets a symmetric peer prompt (no lead role) and peer-scoped team MCP URL.
         sp0 = (await runtime.read(f"{dir0}/system-prompt.md")).decode()
         sp1 = (await runtime.read(f"{dir1}/system-prompt.md")).decode()
-        assert "You are `peer_0` (the team lead" in sp0
-        assert "You are `peer_1` (a teammate)" in sp1
+        assert "You are `peer_0` in a symmetric peer-to-peer team" in sp0
+        assert "You are `peer_1` in a symmetric peer-to-peer team" in sp1
+        assert "team lead" not in sp0.lower()
+        assert "team lead" not in sp1.lower()
         assert s0.mcp_urls["team"] != s1.mcp_urls["team"]
 
-        # 4) Non-lead peer cannot clobber trace.root_reply, while shared trace.info/calls work.
-        s0.trace.root_reply = "LEAD_ANSWER"
-        s1.trace.root_reply = "TEAMMATE_NOISE"
-        assert trace.root_reply == "LEAD_ANSWER"
+        # 4) Peer root_reply writes are captured locally on _PeerTrace without racing on trace.root_reply.
+        s0.trace.root_reply = "PEER0_ANSWER"
+        s1.trace.root_reply = "PEER1_ANSWER"
+        assert trace.root_reply is None
+        assert s0.trace.peer_root_reply == "PEER0_ANSWER"
+        assert s1.trace.peer_root_reply == "PEER1_ANSWER"
         s1.trace.info["shared_marker"] = True
         assert trace.info["shared_marker"] is True
     finally:
@@ -1745,6 +1808,562 @@ async def test_team_harness_bash_mid_turn_inbox_delivery() -> None:
             if pl.type == "agent_message"
         ]
         assert agent_edges, "expected agent_message edge from drained inbox delivery"
+    finally:
+        await interception.stop()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_symmetric_peer_0_woken_by_peer_1_and_submit_final_answer() -> None:
+    """True peer symmetry: `peer_0` finishes first and parks idle; `peer_1` wakes `peer_0`
+    via DM and later calls `submit_final_answer`, recording `trace.root_reply` cleanly."""
+    peer_turns: dict[str, int] = {"peer_0": 0, "peer_1": 0}
+    p0_initial_done = asyncio.Event()
+
+    async def handle_chat(request: web.Request) -> web.Response:
+        body = await request.json()
+        stream = bool(body.get("stream"))
+        full_text = "\n".join(str(m.get("content", "")) for m in body["messages"])
+        peer = "peer_0" if "You are `peer_0`" in full_text else "peer_1"
+        turn_idx = peer_turns[peer]
+        peer_turns[peer] += 1
+
+        if peer == "peer_0":
+            if turn_idx == 0:
+                p0_initial_done.set()
+                # peer_0 finishes immediately without tool calls -> parks idle!
+                return _chat_completion_response(
+                    content="peer_0 initial idle", stream=stream
+                )
+            # peer_0 was woken by peer_1's DM!
+            assert "WAKE_PEER_0_CHECK" in full_text
+            if turn_idx == 1:
+                return _chat_completion_response(
+                    tool_calls=[
+                        {
+                            "id": "p0_reply_p1",
+                            "type": "function",
+                            "function": {
+                                "name": "team_send_message",
+                                "arguments": json.dumps(
+                                    {"to": "peer_1", "text": "PEER0_CONFIRMED_42"}
+                                ),
+                            },
+                        }
+                    ],
+                    stream=stream,
+                )
+            return _chat_completion_response(
+                content="peer_0 back to idle", stream=stream
+            )
+
+        # peer_1 waits for peer_0 to finish turn 0, then wakes peer_0 via DM and waits for confirmation.
+        if turn_idx == 0:
+            await asyncio.wait_for(p0_initial_done.wait(), timeout=5.0)
+            await asyncio.sleep(0.05)
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "p1_wake_p0",
+                        "type": "function",
+                        "function": {
+                            "name": "team_send_message",
+                            "arguments": json.dumps(
+                                {"to": "peer_0", "text": "WAKE_PEER_0_CHECK"}
+                            ),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        if turn_idx == 1:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": "p1_wait",
+                        "type": "function",
+                        "function": {
+                            "name": "team_wait_messages",
+                            "arguments": json.dumps({"timeout_s": 10.0}),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        assert "PEER0_CONFIRMED_42" in full_text
+        return _chat_completion_response(
+            tool_calls=[
+                {
+                    "id": "p1_finalize",
+                    "type": "function",
+                    "function": {
+                        "name": "team_submit_final_answer",
+                        "arguments": json.dumps({"answer": "PEER1_FINAL_42"}),
+                    },
+                }
+            ],
+            stream=stream,
+        )
+
+    mock_app = web.Application()
+    mock_app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(mock_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    mock_port = site._server.sockets[0].getsockname()[1]
+
+    interception = InterceptionServer()
+    await interception.start()
+    try:
+        harness_cfg = TeamHarnessConfig(
+            size=2,
+            harness=NullHarnessConfig(id="null"),
+            peer_transcripts=False,
+            isolated_home=False,
+            wake_idle_peers=True,
+        )
+        rollout = Rollout(
+            task=_SimpleTask(TaskData(prompt="Verify pure peer symmetry.")),
+            harness=load_harness(harness_cfg),
+            route=ModelRoute(
+                ctx=ModelContext(
+                    model="mock-model",
+                    client=EvalClientConfig(
+                        base_url=f"http://127.0.0.1:{mock_port}/v1",
+                        api_key_var="EMPTY",
+                    ),
+                    sampling=SamplingConfig(max_tokens=128),
+                )
+            ),
+            runtime_config=SubprocessConfig(),
+            agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
+            interception=interception,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open()
+        await rollout.step()
+        trace = await rollout.close()
+
+        assert not trace.has_error
+        assert trace.root_reply == "PEER1_FINAL_42"
+        assert trace.last_reply == "PEER1_FINAL_42"
+        assert trace.info["team"]["finalized_by"] == "peer_1"
+        assert trace.info["team"]["wake_ups"] >= 1
+    finally:
+        await interception.stop()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_references_and_supersedes_targeted_notifications() -> None:
+    """`references` + `supersedes` notify the original author, readers, and referencers
+    automatically (even on `to='board'`) without spamming unaffected peers."""
+    pushed: list[tuple[str, int]] = []
+
+    async def push(peer_id: str, msg: Any) -> bool:
+        pushed.append((peer_id, msg.seq))
+        return True
+
+    bus = TeamBus(["peer_0", "peer_1", "peer_2", "peer_3"], push_hook=push)
+    bus.record_turn_committed("peer_0", 1)
+    bus.record_turn_committed("peer_1", 2)
+    bus.record_turn_committed("peer_2", 3)
+    server = TeamMCPServer(bus)
+    await server.start()
+    try:
+        # peer_0 posts initial claim on board (seq 1).
+        r1 = json.loads(
+            await server._dispatch(
+                "peer_0",
+                "send_message",
+                {"to": "board", "text": "claim: timeout is 30s"},
+            )
+        )
+        assert r1["seq"] == 1
+        assert pushed == []
+
+        # peer_1 reads seq 1 (becomes reader); peer_2 cites seq 1 (becomes referencer);
+        # peer_3 never touches seq 1.
+        read_p1 = await server._dispatch("peer_1", "read_messages", {"after": 0})
+        assert 'seq="1"' in read_p1
+        r2 = json.loads(
+            await server._dispatch(
+                "peer_2",
+                "send_message",
+                {
+                    "to": "board",
+                    "text": "building on seq 1",
+                    "references": [1],
+                },
+            )
+        )
+        assert r2["seq"] == 2
+        assert r2["references"] == [1]
+        assert pushed == []
+
+        # peer_2 supersedes seq 1 on "board": must notify peer_0 (author) and peer_1 (reader),
+        # must NOT notify peer_2 (sender) or peer_3 (unaffected).
+        # Also test idempotency with references/supersedes payload validation!
+        r3 = json.loads(
+            await server._dispatch(
+                "peer_2",
+                "send_message",
+                {
+                    "to": "board",
+                    "text": "correction: timeout is actually 60s",
+                    "references": [1, 2],
+                    "supersedes": 1,
+                    "idempotency_key": "sup-1",
+                },
+            )
+        )
+        assert r3["seq"] == 3
+        assert r3["supersedes"] == 1
+        assert r3["notified"] == ["peer_0", "peer_1"]
+        assert pushed == [("peer_0", 3), ("peer_1", 3)]
+
+        # Same idempotency key with identical payload deduplicates cleanly.
+        r3_dup = json.loads(
+            await server._dispatch(
+                "peer_2",
+                "send_message",
+                {
+                    "to": "board",
+                    "text": "correction: timeout is actually 60s",
+                    "references": [1, 2],
+                    "supersedes": 1,
+                    "idempotency_key": "sup-1",
+                },
+            )
+        )
+        assert r3_dup["seq"] == 3
+        assert len(pushed) == 2
+
+        # Same idempotency key with different supersedes raises ValueError.
+        with pytest.raises(ValueError, match="different payload"):
+            await server._dispatch(
+                "peer_2",
+                "send_message",
+                {
+                    "to": "board",
+                    "text": "correction: timeout is actually 60s",
+                    "references": [1, 2],
+                    "supersedes": 2,
+                    "idempotency_key": "sup-1",
+                },
+            )
+
+        # Reading messages annotates seq 1 with superseded-by="3" and seq 3 with references/supersedes.
+        board_view = await server._dispatch("peer_3", "read_messages", {"after": 0})
+        assert 'seq="1"' in board_view and 'superseded-by="3"' in board_view
+        assert (
+            'seq="3"' in board_view
+            and 'references="1,2"' in board_view
+            and 'supersedes="1"' in board_view
+        )
+
+        # Causal sender node 3 (peer_2) was recorded for peer_0 and peer_1, not peer_3.
+        assert 3 in bus.snapshot_delivered_senders("peer_0")
+        assert 3 in bus.snapshot_delivered_senders("peer_1")
+        assert bus.summary()["supersedes"] == 1
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_canonical_resource_leases_deterministic_clock_and_turn_expiry() -> (
+    None
+):
+    """Canonical resource leases enforce exclusivity, refresh on activity, and expire
+    deterministically under both modeled-clock seconds and fallback committed-turn TTL."""
+    # 1) Modeled-clock mode (deterministic clock callback, zero real wall-clock sleeps).
+    now = [100.0]
+    bus_clk = TeamBus(
+        ["peer_0", "peer_1"],
+        clock=lambda: now[0],
+        resource_lease_seconds=60.0,
+    )
+    c0 = bus_clk.claim_resource("peer_0", "./src/auth.py", note="fixing token parser")
+    assert c0["ok"] is True
+    assert c0["resource"] == "src/auth.py"
+    assert c0["remaining_s"] == 60.0
+
+    # Conflicting claim by peer_1 fails cleanly with owner + remaining TTL.
+    now[0] = 125.0
+    c1 = bus_clk.claim_resource("peer_1", "src/auth.py", note="want auth")
+    assert c1["ok"] is False
+    assert c1["owner"] == "peer_0"
+    assert c1["remaining_s"] == 35.0
+
+    # Heartbeat on peer_0's turn commit refreshes lease deadline to 125 + 60 = 185.0.
+    bus_clk.record_turn_committed("peer_0", 1)
+    now[0] = 170.0
+    listed = bus_clk.list_resources(prefix="src/")
+    assert len(listed) == 1 and listed[0]["owner"] == "peer_0"
+    assert listed[0]["remaining_s"] == 15.0
+
+    # Advance past 185.0 -> lease lazily expires and transfers with handoff note!
+    now[0] = 190.0
+    c1_takeover = bus_clk.claim_resource("peer_1", "src/auth.py", note="taking over")
+    assert c1_takeover["ok"] is True
+    assert c1_takeover["owner"] == "peer_1"
+    assert c1_takeover["previous_owner"] == "peer_0"
+    assert c1_takeover["handoff_note"] == "fixing token parser"
+    assert bus_clk.lease_expirations == 1
+
+    # Explicit release stores handoff note for next claimer.
+    rel = bus_clk.release_resource("peer_1", "src/auth.py", note="done; run pytest")
+    assert rel["ok"] is True
+    c0_next = bus_clk.claim_resource("peer_0", "src/auth.py")
+    assert c0_next["ok"] is True
+    assert c0_next["previous_owner"] == "peer_1"
+    assert c0_next["handoff_note"] == "done; run pytest"
+
+    # 2) Turn-count fallback mode (`clock=None`, deterministic committed turns).
+    bus_turns = TeamBus(["peer_0", "peer_1"], clock=None, resource_lease_turns=2)
+    t0 = bus_turns.claim_resource(
+        "peer_0", "tests/test_api.py", note="updating fixtures"
+    )
+    assert t0["ok"] is True
+    assert t0["remaining_turns"] == 2
+
+    # Turn 1 by peer_1 -> age 1 < 2 (still held).
+    bus_turns.record_turn_committed("peer_1", 1)
+    assert bus_turns.claim_resource("peer_1", "tests/test_api.py")["ok"] is False
+
+    # Turn 2 by peer_0 -> heartbeat refreshes peer_0's lease!
+    bus_turns.record_turn_committed("peer_0", 2)
+    assert bus_turns.list_resources()[0]["remaining_turns"] == 2
+
+    # Two consecutive turns by peer_1 without peer_0 activity -> expires!
+    bus_turns.record_turn_committed("peer_1", 3)
+    bus_turns.record_turn_committed("peer_1", 4)
+    takeover = bus_turns.claim_resource("peer_1", "tests/test_api.py")
+    assert takeover["ok"] is True
+    assert takeover["previous_owner"] == "peer_0"
+    assert takeover["handoff_note"] == "updating fixtures"
+
+    # Marking owner "done" immediately releases un-released leases on lazy check.
+    bus_turns.set_status("peer_1", "done")
+    assert bus_turns.list_resources() == []
+
+
+@pytest.mark.asyncio
+async def test_team_workspace_isolation_git_and_nongit_publish_conflict_and_rollback() -> (
+    None
+):
+    """`TeamWorkspaceManager` isolates peers for BOTH non-git snapshots and clean git
+    worktrees, enforces conflict rejection without corrupting canonical, and rolls back
+    completely when `publish_check_cmd` fails."""
+    from verifiers.v1.harnesses.team.workspace import TeamWorkspaceManager
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    # ── Part A: Non-git workspace (`snapshot` backend) ───────────────────────
+    backend_ng = SubprocessBackend(SubprocessConfig())
+    await backend_ng.start()
+    try:
+        rt = backend_ng.bind()
+        await rt.write("shared.txt", b"v0\n")
+
+        wm = TeamWorkspaceManager(rt, "trace-nongit-test")
+        await wm.setup(["peer_0", "peer_1"])
+        assert wm.backend_kind == "snapshot"
+
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        rt1 = wm.wrap_runtime("peer_1", rt)
+
+        # Peer edits are isolated before publish.
+        await rt0.write("a.txt", b"from-p0\n")
+        await rt1.write("b.txt", b"from-p1\n")
+        assert (await rt.run(["test", "!", "-e", "a.txt"], {})).exit_code == 0
+        assert (await rt.run(["test", "!", "-e", "b.txt"], {})).exit_code == 0
+
+        # Disjoint publishes succeed cleanly and sync teammates' clean files.
+        pub0 = await wm.publish("peer_0", message="add a.txt")
+        assert pub0["ok"] is True and pub0["published"] == ["a.txt"]
+        pub1 = await wm.publish("peer_1", message="add b.txt")
+        assert pub1["ok"] is True and pub1["published"] == ["b.txt"]
+        assert "a.txt" in pub1["synced_from_canonical"]
+        assert (await rt.read("a.txt")) == b"from-p0\n"
+        assert (await rt.read("b.txt")) == b"from-p1\n"
+
+        # Concurrent edits to shared.txt -> second peer gets merge conflict, canonical stays intact.
+        await rt0.write("shared.txt", b"p0-version\n")
+        await rt1.write("shared.txt", b"p1-version\n")
+        assert (await wm.publish("peer_0"))["ok"] is True
+        conflict = await wm.publish("peer_1")
+        assert conflict["ok"] is False
+        assert conflict["error"] == "merge conflict"
+        assert conflict["conflicts"] == ["shared.txt"]
+        assert (await rt.read("shared.txt")) == b"p0-version\n"
+        assert wm.conflicts == 1
+
+        await wm.cleanup()
+    finally:
+        await backend_ng.stop()
+
+    # ── Part B: Clean git repo (`git` worktree backend + publish_check_cmd rollback) ──
+    backend_git = SubprocessBackend(SubprocessConfig())
+    await backend_git.start()
+    try:
+        rt = backend_git.bind()
+        init_res = await rt.run(
+            [
+                "sh",
+                "-c",
+                (
+                    "git init -q && git config user.email test@example.com "
+                    "&& git config user.name Test && echo 'VALUE=1' > app.py "
+                    "&& git add app.py && git commit -q -m init"
+                ),
+            ],
+            {},
+        )
+        assert init_res.exit_code == 0
+        head_before = (await rt.run(["git", "rev-parse", "HEAD"], {})).stdout.strip()
+
+        wm = TeamWorkspaceManager(
+            rt,
+            "trace-git-test",
+            publish_check_cmd='python3 -c "import app; assert app.VALUE == 2"',
+        )
+        await wm.setup(["peer_0", "peer_1"])
+        assert wm.backend_kind == "git"
+
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        rt1 = wm.wrap_runtime("peer_1", rt)
+
+        # Failing check rolls back canonical workspace completely!
+        await rt0.write("app.py", b"VALUE=999\n")
+        bad = await wm.publish("peer_0", message="bad value")
+        assert bad["ok"] is False
+        assert bad["error"] == "publish_check_cmd failed"
+        assert bad["rolled_back"] is True
+        assert (await rt.read("app.py")) == b"VALUE=1\n"
+        assert wm.check_failures == 1
+
+        # Valid change passes check, lands in canonical working tree (`git diff`), HEAD untouched!
+        await rt1.write("app.py", b"VALUE=2\n")
+        good = await wm.publish("peer_1", message="good value")
+        assert good["ok"] is True and good["published"] == ["app.py"]
+        assert (await rt.read("app.py")) == b"VALUE=2\n"
+        head_after = (await rt.run(["git", "rev-parse", "HEAD"], {})).stdout.strip()
+        assert head_after == head_before
+        diff = (await rt.run(["git", "diff"], {})).stdout
+        assert "-VALUE=1" in diff and "+VALUE=2" in diff
+
+        await wm.cleanup()
+        wt_list = (
+            (await rt.run(["git", "worktree", "list"], {})).stdout.strip().splitlines()
+        )
+        assert len(wt_list) == 1
+    finally:
+        await backend_git.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_harness_isolated_workspace_end_to_end_bash() -> None:
+    """Full end-to-end 2-peer `BashHarness` rollout with `workspace_mode='isolated'` and
+    `publish_workspace` merges both peers' isolated edits into the canonical workspace."""
+    peer_turns: dict[str, int] = {"peer_0": 0, "peer_1": 0}
+
+    async def handle_chat(request: web.Request) -> web.Response:
+        body = await request.json()
+        stream = bool(body.get("stream"))
+        full_text = "\n".join(str(m.get("content", "")) for m in body["messages"])
+        peer = "peer_0" if "You are `peer_0`" in full_text else "peer_1"
+        turn_idx = peer_turns[peer]
+        peer_turns[peer] += 1
+
+        filename = "part_a.txt" if peer == "peer_0" else "part_b.txt"
+        content = "ALPHA_OK" if peer == "peer_0" else "BETA_OK"
+
+        if turn_idx == 0:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": f"tc_{peer}_write",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json.dumps(
+                                {"command": f"echo '{content}' > {filename} && pwd"}
+                            ),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        if turn_idx == 1:
+            return _chat_completion_response(
+                tool_calls=[
+                    {
+                        "id": f"tc_{peer}_pub",
+                        "type": "function",
+                        "function": {
+                            "name": "team_publish_workspace",
+                            "arguments": json.dumps(
+                                {"message": f"publish {filename}", "paths": [filename]}
+                            ),
+                        },
+                    }
+                ],
+                stream=stream,
+            )
+        return _chat_completion_response(content=f"{peer} published", stream=stream)
+
+    mock_app = web.Application()
+    mock_app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(mock_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    mock_port = site._server.sockets[0].getsockname()[1]
+
+    interception = InterceptionServer()
+    await interception.start()
+    try:
+        harness_cfg = TeamHarnessConfig(
+            size=2,
+            harness=BashHarnessConfig(id="bash", edit=False),
+            workspace_mode="isolated",
+            publish_check_cmd="true",
+            peer_transcripts=False,
+        )
+        rollout = Rollout(
+            task=_SimpleTask(TaskData(prompt="Edit isolated workspaces and publish.")),
+            harness=load_harness(harness_cfg),
+            route=ModelRoute(
+                ctx=ModelContext(
+                    model="mock-model",
+                    client=EvalClientConfig(
+                        base_url=f"http://127.0.0.1:{mock_port}/v1",
+                        api_key_var="EMPTY",
+                    ),
+                    sampling=SamplingConfig(max_tokens=128),
+                )
+            ),
+            runtime_config=SubprocessConfig(),
+            agent_config=AgentConfig(harness=harness_cfg, runtime=SubprocessConfig()),
+            interception=interception,
+            timeouts=RolloutTimeouts(),
+            limits=RolloutLimits(),
+        )
+        assert await rollout.open()
+        await rollout.step()
+        # Verify BOTH files landed in the canonical workspace before teardown!
+        assert (await rollout.runtime.read("part_a.txt")).decode().strip() == "ALPHA_OK"
+        assert (await rollout.runtime.read("part_b.txt")).decode().strip() == "BETA_OK"
+        trace = await rollout.close()
+
+        assert not trace.has_error
+        assert trace.info["team"]["workspace_mode"] == "isolated"
+        assert trace.info["team"]["workspace_publishes"] == 2
+        assert trace.info["team"]["workspace_conflicts"] == 0
+        await rollout.harness.score(trace, rollout.runtime)
+        assert trace.metrics["team_workspace_publishes"] == 2.0
     finally:
         await interception.stop()
         await runner.cleanup()

@@ -1,21 +1,28 @@
-"""Meta-harness running a fixed-size team of N wakeable peers over any inner harness.
+"""Meta-harness running a symmetric peer-to-peer team of N wakeable peers over any inner harness.
 
-Each rollout runs `size` concurrent sessions of the inner harness (`peer_0` = lead,
-`peer_1..peer_{N-1}` = teammates) inside one shared `Rollout`, one `Runtime`, and one
-multi-branch `Trace`:
+Each rollout runs `size` concurrent, symmetric sessions of the inner harness (`peer_0 ..
+peer_{N-1}`) inside one shared `Rollout`, one `Runtime`, and one multi-branch `Trace`:
 
-- Each peer connects to the interception server at `{endpoint}/team/{peer_id}/v1` and gets
-  a peer-scoped `team` MCP tool server (`send_message`, `wait_messages`, `read_messages`).
+- Every peer connects to the interception server at `{endpoint}/team/{peer_id}/v1` and gets
+  a peer-scoped `team` MCP tool server (`send_message`, `wait_messages`, `read_messages`,
+  `claim_resource`, `release_resource`, `list_resources`, `submit_final_answer`, plus
+  `publish_workspace` when `workspace_mode="isolated"`).
 - Incoming messages push directly into active peers via `steer("notice:...")` when the inner
   harness supports steering, drain automatically after each tool turn via `?drain_inbox=1`
   for built-in chat harnesses (`bash`, `null`), and piggyback on `send_message` / unblock
   `wait_messages`.
-- Teammates that finish a subtask automatically deliver their reply to `peer_0` and park
-  idle at zero inference cost; if messaged again before `peer_0` finishes, they wake on
-  their own trace branch with full conversation history intact.
+- Messages support `references` and `supersedes`; superseding an earlier message automatically
+  notifies the original author and any peer that read or referenced it (even on `"board"`).
+- Canonical resource leases (`claim_resource` / `release_resource` / `list_resources`) use
+  deterministic lazy expiry (modeled clock when present, otherwise committed team turns).
+- Optional generalized workspace isolation (`workspace_mode="isolated"`) gives each peer an
+  isolated git worktree (for clean git repos) or hash-tracked snapshot directory (for non-git
+  or dirty workspaces), with conflict-checked `publish_workspace` and optional rollback gate.
+- Any peer that finishes a turn without tool calls parks idle at zero inference cost and
+  wakes on its own trace branch if messaged; the outer turn concludes automatically once all
+  peers reach global quiescence or any peer calls `submit_final_answer`.
 - Exact `continuation` and `agent_message` `ParentLink` edges are attached on commit so
-  both `VirtualClock` and `prime-rl`'s unified cost + critical-path time length penalty
-  work natively across every inner harness.
+  modeled-clock and critical-path metrics work natively across every inner harness.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import contextlib
 import shlex
 import weakref
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from pydantic import Field, FiniteFloat, SerializeAsAny, model_validator
@@ -36,6 +43,7 @@ from verifiers.v1.configs.harness import DialectName, HarnessConfig
 from verifiers.v1.harness import Harness, HarnessSession
 from verifiers.v1.harnesses.bash import BashHarnessConfig
 from verifiers.v1.harnesses.team.bus import (
+    ClockFn,
     TeamBus,
     TeamMCPServer,
     TeamMessage,
@@ -46,6 +54,7 @@ from verifiers.v1.harnesses.team.prompts import (
     format_messages_bounded,
     render_team_prompt,
 )
+from verifiers.v1.harnesses.team.workspace import TeamWorkspaceManager
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.semantic import ParentLink
 from verifiers.v1.task import TaskData
@@ -64,19 +73,21 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+WorkspaceMode = Literal["shared", "isolated"]
+
 
 class TeamHarnessConfig(HarnessConfig):
-    """Configuration for a fixed-size team of N peers wrapping any inner harness."""
+    """Configuration for a symmetric peer-to-peer team of N peers wrapping any inner harness."""
 
     id: str = "team"
     size: int = Field(2, ge=1)
-    """Number of peers (`peer_0` = lead, `peer_1..peer_{N-1}` = teammates). `size=1` runs
-    the inner harness directly as a solo baseline without team MCP or prompt overhead."""
+    """Number of symmetric peers (`peer_0 .. peer_{N-1}`). `size=1` runs the inner harness
+    directly as a solo baseline without team MCP or prompt overhead."""
     harness: SerializeAsAny[HarnessConfig] = Field(default_factory=BashHarnessConfig)
     """Inner harness config executed by every peer in the team."""
     isolated_home: bool = True
     """Give each peer its own `$HOME`, `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`,
-    and `$TMPDIR` under a rollout temp directory while sharing the workspace."""
+    and `$TMPDIR` under a rollout temp directory."""
     peer_transcripts: bool = True
     """Mirror each peer's committed turns to read-only JSONL files under a rollout temp
     directory so peers can inspect teammates' findings and tool outputs without polluting
@@ -91,11 +102,24 @@ class TeamHarnessConfig(HarnessConfig):
     max_response_bytes: int = Field(12_000, ge=1024)
     """Maximum UTF-8 byte budget for any single team MCP tool response or wake payload."""
     wake_idle_peers: bool = True
-    """Park teammates idle after completing a subtask so later messages can wake them on their
-    own branch (requires inner harness resume/session support; falls back cleanly if absent)."""
+    """Park peers idle after completing a turn without tool calls so later messages or
+    superseding updates can wake them on their own branch (falls back cleanly if absent)."""
+    resource_lease_seconds: FiniteFloat | None = Field(120.0, gt=0)
+    """Idle lease TTL in deterministic modeled-clock seconds when the session provides a
+    clock; otherwise falls back to `resource_lease_turns`."""
+    resource_lease_turns: int = Field(8, ge=1)
+    """Deterministic fallback idle lease TTL measured in total team committed turns when
+    no modeled clock is attached to the rollout session."""
+    workspace_mode: WorkspaceMode = "shared"
+    """`"shared"` (default): all peers share the canonical workspace directory. `"isolated"`:
+    each peer gets an isolated git worktree or hash-tracked snapshot and publishes merged
+    changes back via `publish_workspace`."""
+    publish_check_cmd: str | None = None
+    """Optional shell verification command run inside the canonical workspace during
+    `publish_workspace` (requires `workspace_mode="isolated"`); rolls back on non-zero exit."""
     peer_prompt: str | None = None
-    """Optional custom team-coordination prompt template formatted with `{peer_id}`, `{lead_id}`,
-    `{peers}`, `{size}`, and `{transcripts_dir}`."""
+    """Optional custom team-coordination prompt template formatted with `{peer_id}`,
+    `{peers}`, `{size}`, `{transcripts_dir}`, `{workspace_mode}`, and `{peer_workspace}`."""
 
     @model_validator(mode="before")
     @classmethod
@@ -114,6 +138,10 @@ class TeamHarnessConfig(HarnessConfig):
         if isinstance(self.harness, TeamHarnessConfig) or self.harness.id == "team":
             raise ValueError(
                 "TeamHarnessConfig.harness cannot nest another 'team' harness"
+            )
+        if self.publish_check_cmd is not None and self.workspace_mode != "isolated":
+            raise ValueError(
+                "TeamHarnessConfig.publish_check_cmd requires workspace_mode='isolated'"
             )
         return self
 
@@ -180,6 +208,21 @@ def _merge_skills(outer: list[Any], inner: list[Any]) -> list[Any]:
     return merged
 
 
+def _resolve_session_clock(rollout_session: RolloutSession | None) -> ClockFn | None:
+    """Extract an optional deterministic clock callback from `rollout_session` if available."""
+    if rollout_session is None:
+        return None
+    raw = getattr(rollout_session, "clock", None)
+    if raw is None:
+        return None
+    if callable(raw):
+        return cast(ClockFn, raw)
+    now_fn = getattr(raw, "now", None)
+    if callable(now_fn):
+        return cast(ClockFn, now_fn)
+    return None
+
+
 def _format_branch_recap(messages: Messages, *, max_chars: int = 8000) -> str:
     """Format a compact transcript recap when restoring a cancelled stateful peer session."""
     if not messages:
@@ -199,7 +242,7 @@ def _format_branch_recap(messages: Messages, *, max_chars: int = 8000) -> str:
         recap = "...[earlier turns truncated]...\n\n" + recap[-max_chars:]
     return (
         "<prior-session-context>\n"
-        "Your previous session was interrupted when the lead finished an earlier turn. "
+        "Your previous session was interrupted when an earlier turn concluded. "
         "Continue with your prior task context below.\n\n"
         f"{recap}\n"
         "</prior-session-context>"
@@ -214,36 +257,42 @@ class _PeerTrace:
     config paths from `trace.id`. Scoping `id` per peer isolates those directories
     automatically while keeping `nodes`, `calls`, `info`, `stop()`, metrics, and
     semantic edges on the single shared rollout `Trace`.
+
+    `root_reply` writes are captured locally per peer so concurrent peers never race on
+    `trace.root_reply`; `TeamHarnessSession.turn()` stamps `trace.root_reply` once all
+    peers have settled.
     """
 
-    def __init__(self, trace: Trace, peer_id: str, *, lead_id: str = "peer_0") -> None:
+    def __init__(self, trace: Trace, peer_id: str) -> None:
         object.__setattr__(self, "_trace", trace)
         object.__setattr__(self, "_peer_id", peer_id)
-        object.__setattr__(self, "_lead_id", lead_id)
         object.__setattr__(self, "_id", f"{trace.id}-{peer_id}")
+        object.__setattr__(self, "_peer_root_reply", None)
 
     @property
     def id(self) -> str:
         return object.__getattribute__(self, "_id")
 
+    @property
+    def peer_root_reply(self) -> str | None:
+        return object.__getattribute__(self, "_peer_root_reply")
+
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "_trace"), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "root_reply" and (
-            object.__getattribute__(self, "_peer_id")
-            != object.__getattribute__(self, "_lead_id")
-        ):
+        if name == "root_reply":
+            object.__setattr__(self, "_peer_root_reply", value)
             return
         setattr(object.__getattribute__(self, "_trace"), name, value)
 
 
-def _peer_trace(trace: Trace, peer_id: str, *, lead_id: str = "peer_0") -> Trace:
-    return cast(Trace, _PeerTrace(trace, peer_id, lead_id=lead_id))
+def _peer_trace(trace: Trace, peer_id: str) -> Trace:
+    return cast(Trace, _PeerTrace(trace, peer_id))
 
 
 class TeamHarnessSession(HarnessSession):
-    """Rollout-scoped session running N concurrent inner harness sessions on one Trace."""
+    """Rollout-scoped session running N concurrent symmetric inner harness sessions on one Trace."""
 
     def __init__(
         self,
@@ -276,6 +325,7 @@ class TeamHarnessSession(HarnessSession):
         self._peer_sessions: dict[str, HarnessSession] = {}
         self._peer_runtimes: dict[str, Runtime] = {}
         self._peer_data: dict[str, TaskData] = {}
+        self._peer_traces: dict[str, _PeerTrace] = {}
         self._peer_team_mcp_urls: dict[str, str] = {}
         self._solo_session: HarnessSession | None = None
         self._turn_count: int = 0
@@ -288,14 +338,25 @@ class TeamHarnessSession(HarnessSession):
         self._transcript_buffers: dict[str, bytearray] = {}
         self._transcripts_dir: str | None = None
         self._bus: TeamBus | None = None
+        self._workspace_manager: TeamWorkspaceManager | None = None
         self._mcp_server: TeamMCPServer | None = None
         self._stack = contextlib.AsyncExitStack()
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
-        lead = self._peer_sessions.get("peer_0")
-        if lead is None:
-            raise NotImplementedError("team lead session is not active")
-        return await lead.steer(message, message_id=message_id)
+        if not self._peer_sessions:
+            raise NotImplementedError("no active team peer sessions")
+        receipts: dict[str, dict[str, Any]] = {}
+        for pid, sess in self._peer_sessions.items():
+            try:
+                receipts[pid] = await sess.steer(message, message_id=message_id)
+            except NotImplementedError:
+                continue
+        if not receipts:
+            raise NotImplementedError("no active team peer supports steer()")
+        if len(receipts) == 1:
+            return next(iter(receipts.values()))
+        first = next(iter(receipts.values()))
+        return {**first, "peers": receipts}
 
     async def _push_to_peer(self, peer_id: str, msg: TeamMessage) -> bool:
         """Attempt mid-turn notice injection via `inner_session.steer` if supported."""
@@ -307,7 +368,9 @@ class TeamHarnessSession(HarnessSession):
         try:
             receipt = await sess.steer(
                 format_message(
-                    msg, max_chars=self.team_harness.config.notification_preview_chars
+                    msg,
+                    max_chars=self.team_harness.config.notification_preview_chars,
+                    superseded_by=self._bus.superseded_by if self._bus else None,
                 ),
                 message_id=f"notice:team-{msg.seq}",
             )
@@ -393,42 +456,51 @@ class TeamHarnessSession(HarnessSession):
                 self.rollout_session.on_peer_commit,
             ) = previous
 
+    def _get_peer_trace(self, peer_id: str) -> Trace:
+        pt = self._peer_traces.get(peer_id)
+        if pt is None:
+            pt = _PeerTrace(self.trace, peer_id)
+            self._peer_traces[peer_id] = pt
+        return cast(Trace, pt)
+
     async def _prepare_peer_runtime(self, peer_id: str) -> Runtime:
         if not self.team_harness.config.isolated_home or not self.inner.EXECUTES_CODE:
-            return self.runtime.with_env(
-                {**self.runtime.env, "VF_TEAM_PEER_ID": peer_id}
+            rt = self.runtime.with_env({**self.runtime.env, "VF_TEAM_PEER_ID": peer_id})
+        else:
+            root = self.runtime.temp_path(f"vf-team-{self.trace.id[:12]}-{peer_id}")
+            home = f"{root}/home"
+            tmp = f"{root}/tmp"
+            cfg = f"{root}/config"
+            state = f"{root}/state"
+            cache = f"{root}/cache"
+            await self.runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    (
+                        f"mkdir -p {shlex.quote(home)} {shlex.quote(tmp)} "
+                        f"{shlex.quote(cfg)} {shlex.quote(state)} {shlex.quote(cache)}"
+                    ),
+                ],
+                {},
             )
-        root = self.runtime.temp_path(f"vf-team-{self.trace.id[:12]}-{peer_id}")
-        home = f"{root}/home"
-        tmp = f"{root}/tmp"
-        cfg = f"{root}/config"
-        state = f"{root}/state"
-        cache = f"{root}/cache"
-        await self.runtime.run(
-            [
-                "sh",
-                "-c",
-                (
-                    f"mkdir -p {shlex.quote(home)} {shlex.quote(tmp)} "
-                    f"{shlex.quote(cfg)} {shlex.quote(state)} {shlex.quote(cache)}"
-                ),
-            ],
-            {},
-        )
-        return self.runtime.with_env(
-            {
-                **self.runtime.env,
-                "HOME": home,
-                "TMPDIR": tmp,
-                "XDG_CONFIG_HOME": cfg,
-                "XDG_STATE_HOME": state,
-                "XDG_CACHE_HOME": cache,
-                "VF_TEAM_PEER_ID": peer_id,
-            }
-        )
+            rt = self.runtime.with_env(
+                {
+                    **self.runtime.env,
+                    "HOME": home,
+                    "TMPDIR": tmp,
+                    "XDG_CONFIG_HOME": cfg,
+                    "XDG_STATE_HOME": state,
+                    "XDG_CACHE_HOME": cache,
+                    "VF_TEAM_PEER_ID": peer_id,
+                }
+            )
+        if self._workspace_manager is not None:
+            rt = self._workspace_manager.wrap_runtime(peer_id, rt)
+        return rt
 
     async def _start_team_mcp(self, bus: TeamBus) -> dict[str, str]:
-        server = TeamMCPServer(bus)
+        server = TeamMCPServer(bus, workspace_manager=self._workspace_manager)
         await server.start()
         self._mcp_server = server
         self._stack.push_async_callback(server.stop)
@@ -482,7 +554,7 @@ class TeamHarnessSession(HarnessSession):
         )
         result = await self.inner.launch(
             self.ctx,
-            _peer_trace(self.trace, peer_id, lead_id=bus.lead_id),
+            self._get_peer_trace(peer_id),
             peer_runtime,
             peer_endpoint,
             self.secret,
@@ -492,7 +564,7 @@ class TeamHarnessSession(HarnessSession):
         )
         await self.inner._check_result(self.trace, peer_runtime, result)
 
-    async def _recreate_peer_session(self, pid: str, bus: TeamBus) -> HarnessSession:
+    async def _recreate_peer_session(self, pid: str) -> HarnessSession:
         """Close and replace a stateful peer session whose native turn was cancelled."""
         old = self._peer_sessions.get(pid)
         if old is not None:
@@ -508,7 +580,7 @@ class TeamHarnessSession(HarnessSession):
         )
         sess = await self.inner.session(
             self.ctx,
-            _peer_trace(self.trace, pid, lead_id=bus.lead_id),
+            self._get_peer_trace(pid),
             self._peer_runtimes[pid],
             p_endpoint,
             self.secret,
@@ -518,6 +590,45 @@ class TeamHarnessSession(HarnessSession):
         )
         self._peer_sessions[pid] = sess
         return sess
+
+    def _build_team_summary(self, bus: TeamBus) -> dict[str, Any]:
+        summary = bus.summary()
+        if self._workspace_manager is not None:
+            summary.update(self._workspace_manager.summary())
+        else:
+            summary.update(
+                {
+                    "workspace_mode": self.team_harness.config.workspace_mode,
+                    "workspace_publishes": 0,
+                    "workspace_conflicts": 0,
+                    "workspace_check_failures": 0,
+                }
+            )
+        return summary
+
+    def _resolve_team_root_reply(self, bus: TeamBus) -> str | None:
+        if bus.final_answer is not None:
+            return bus.final_answer[1]
+        best_node = -1
+        best_reply: str | None = None
+        for pid in bus.peer_ids:
+            last_node = bus.peers[pid].last_node
+            if last_node is not None and last_node > best_node:
+                reply = _extract_peer_reply(self.trace, last_node)
+                if reply:
+                    best_node = last_node
+                    best_reply = reply
+        if best_reply is not None:
+            return best_reply
+        for pid in reversed(bus.peer_ids):
+            pt = self._peer_traces.get(pid)
+            if (
+                pt is not None
+                and isinstance(pt.peer_root_reply, str)
+                and pt.peer_root_reply.strip()
+            ):
+                return pt.peer_root_reply.strip()
+        return None
 
     async def _run_solo(self, messages: Messages | None) -> None:
         if self._solo_session is None:
@@ -544,10 +655,20 @@ class TeamHarnessSession(HarnessSession):
             "dms": 0,
             "broadcasts": 0,
             "notes": 0,
+            "supersedes": 0,
+            "resource_claims": 0,
+            "resource_conflicts": 0,
+            "lease_expirations": 0,
+            "active_resources": 0,
             "silent_peers": [],
             "silent_peer_rate": 0.0,
             "silent_team": False,
             "wake_ups": 0,
+            "finalized_by": None,
+            "workspace_mode": self.team_harness.config.workspace_mode,
+            "workspace_publishes": 0,
+            "workspace_conflicts": 0,
+            "workspace_check_failures": 0,
         }
 
     async def _ensure_team_started(self, size: int) -> TeamBus:
@@ -568,6 +689,10 @@ class TeamHarnessSession(HarnessSession):
             max_response_bytes=cfg.max_response_bytes,
             default_wait_timeout_s=cfg.wait_timeout_s,
             push_hook=self._push_to_peer,
+            clock=_resolve_session_clock(self.rollout_session),
+            resource_lease_seconds=cfg.resource_lease_seconds,
+            resource_lease_turns=cfg.resource_lease_turns,
+            auto_pause_on_quiescence=True,
         )
         self._bus = bus
 
@@ -582,6 +707,16 @@ class TeamHarnessSession(HarnessSession):
                     ["sh", "-c", f"mkdir -p {shlex.quote(self._transcripts_dir)}"], {}
                 )
 
+        if cfg.workspace_mode == "isolated" and self.inner.EXECUTES_CODE:
+            wm = TeamWorkspaceManager(
+                self.runtime,
+                self.trace.id,
+                publish_check_cmd=cfg.publish_check_cmd,
+            )
+            await wm.setup(peer_ids)
+            self._workspace_manager = wm
+            self._stack.push_async_callback(wm.cleanup)
+
         self._prev_hooks = self._install_session_hooks(bus)
         self._peer_team_mcp_urls = await self._start_team_mcp(bus)
         peer_runtimes = await asyncio.gather(
@@ -595,6 +730,20 @@ class TeamHarnessSession(HarnessSession):
                 peer_ids=peer_ids,
                 transcripts_dir=self._transcripts_dir,
                 wake_idle_peers=cfg.wake_idle_peers,
+                workspace_mode=(
+                    "isolated" if self._workspace_manager is not None else "shared"
+                ),
+                peer_workspace=(
+                    self._workspace_manager.peer_dirs[pid]
+                    if self._workspace_manager is not None
+                    else None
+                ),
+                canonical_workspace=(
+                    self._workspace_manager.canonical_dir
+                    if self._workspace_manager is not None
+                    else None
+                ),
+                publish_check_cmd=cfg.publish_check_cmd,
                 custom_prompt=cfg.peer_prompt,
             )
             pdata = _append_role_prompt(self.inner, self.data, role_block)
@@ -609,7 +758,7 @@ class TeamHarnessSession(HarnessSession):
             )
             sess = await self.inner.session(
                 self.ctx,
-                _peer_trace(self.trace, pid, lead_id=bus.lead_id),
+                self._get_peer_trace(pid),
                 self._peer_runtimes[pid],
                 p_endpoint,
                 self.secret,
@@ -631,41 +780,81 @@ class TeamHarnessSession(HarnessSession):
 
         bus = await self._ensure_team_started(cfg.size)
         is_followup = self._turn_count > 0
+        bus.auto_pause_on_quiescence = True
         bus.resume_turn()
-
-        lead_done = asyncio.Event()
-        cancelling_teammates = False
-
-        async def _finish_lead(pid: str) -> None:
-            if bus.peers[pid].last_node is not None:
-                self.trace.root_reply = _extract_peer_reply(
-                    self.trace, bus.peers[pid].last_node
-                )
-            bus.set_status(pid, "done")
-            lead_done.set()
-            bus.pause_turn()
+        cancelling_peers = False
 
         async def _run_peer(pid: str) -> None:
             sess = self._peer_sessions[pid]
-            is_lead = pid == bus.lead_id
             is_stateful = (
                 type(sess) is not HarnessSession
                 and pid not in self._resumed_stateless_peers
             )
-            can_wake = (
-                not is_lead
-                and cfg.wake_idle_peers
-                and (is_stateful or self.inner.SUPPORTS_RESUME)
+            can_wake = cfg.wake_idle_peers and (
+                is_stateful or self.inner.SUPPORTS_RESUME
             )
             p_endpoint = _peer_endpoint(self.endpoint, pid)
             p_tool_url = _peer_tool_interception_url(self.tool_interception_url, pid)
             p_mcp = {**self.mcp_urls, "team": self._peer_team_mcp_urls[pid]}
             in_stateful_turn = False
 
-            try:
-                if is_lead:
-                    bus.set_status(pid, "running")
-                    if is_followup and not is_stateful:
+            async def _execute_peer_turn(payload: str | Messages | None) -> None:
+                nonlocal sess, is_stateful, in_stateful_turn
+                bus.set_status(pid, "running")
+                if is_stateful:
+                    turn_input: Messages | None
+                    if payload is None:
+                        turn_input = None
+                    elif isinstance(payload, str):
+                        turn_input = [UserMessage(content=payload)]
+                    else:
+                        turn_input = list(payload)
+
+                    if pid in self._cancelled_stateful_peers:
+                        self._cancelled_stateful_peers.discard(pid)
+                        if self.inner.SUPPORTS_RESUME:
+                            with contextlib.suppress(Exception):
+                                await sess.close()
+                            self._resumed_stateless_peers.add(pid)
+                            is_stateful = False
+                            await self._run_stateless_branch_turn(
+                                pid,
+                                bus,
+                                self._peer_runtimes[pid],
+                                p_endpoint,
+                                p_mcp,
+                                self._peer_data[pid],
+                                p_tool_url,
+                                payload if payload is not None else [],
+                            )
+                            return
+                        sess = await self._recreate_peer_session(pid)
+                        last_node = bus.peers[pid].last_node
+                        if last_node is not None and 0 <= last_node < len(
+                            self.trace.nodes
+                        ):
+                            recap = _format_branch_recap(
+                                graph.path(self.trace, last_node)
+                            )
+                            if recap:
+                                if isinstance(payload, str):
+                                    turn_input = [
+                                        UserMessage(content=f"{recap}\n\n{payload}")
+                                    ]
+                                elif turn_input:
+                                    turn_input = [
+                                        UserMessage(content=recap),
+                                        *turn_input,
+                                    ]
+                                else:
+                                    turn_input = [UserMessage(content=recap)]
+                    in_stateful_turn = True
+                    try:
+                        await sess.turn(cast(Messages | None, turn_input))
+                    finally:
+                        in_stateful_turn = False
+                else:
+                    if is_followup or payload is not None:
                         await self._run_stateless_branch_turn(
                             pid,
                             bus,
@@ -674,56 +863,29 @@ class TeamHarnessSession(HarnessSession):
                             p_mcp,
                             self._peer_data[pid],
                             p_tool_url,
-                            messages or [],
+                            payload if payload is not None else [],
                         )
                     else:
-                        await sess.turn(messages)
-                    await _finish_lead(pid)
-                    return
-
-                # Teammate path: run initial turn on outer turn 1; on follow-up outer turns
-                # park idle on the preserved branch until woken by a peer message.
-                skip_initial_report = is_followup
-                if not skip_initial_report:
-                    bus.set_status(pid, "running")
-                    in_stateful_turn = is_stateful
-                    try:
                         await sess.turn(None)
-                    finally:
-                        in_stateful_turn = False
+
+            try:
+                # On outer turn 1 (or any follow-up outer turn carrying user messages),
+                # every peer starts symmetrically; on an empty follow-up turn without
+                # user messages, a previously cancelled peer stays idle until woken.
+                run_initial = (
+                    (not is_followup)
+                    or (messages is not None)
+                    or (pid not in self._cancelled_stateful_peers)
+                )
+                if run_initial:
+                    await _execute_peer_turn(messages if is_followup else messages)
 
                 while (
                     not bus.closed
                     and not bus.turn_paused
                     and self.trace.stop_condition is None
                 ):
-                    if not skip_initial_report:
-                        reply = _extract_peer_reply(
-                            self.trace, bus.peers[pid].last_node
-                        )
-                        if reply:
-                            await bus.send_message(
-                                pid,
-                                bus.lead_id,
-                                reply,
-                                kind="final-response",
-                                sender_node=bus.peers[pid].last_node,
-                            )
-                        else:
-                            await bus.send_message(
-                                pid,
-                                bus.lead_id,
-                                f"{pid} finished its turn without a text reply.",
-                                kind="notice",
-                                sender_node=bus.peers[pid].last_node,
-                            )
-                    skip_initial_report = False
-                    if (
-                        not can_wake
-                        or bus.closed
-                        or bus.turn_paused
-                        or self.trace.stop_condition is not None
-                    ):
+                    if not can_wake:
                         bus.set_status(pid, "done")
                         return
                     incoming = await bus.wait_for_wake(pid, record_delivery=False)
@@ -741,63 +903,15 @@ class TeamHarnessSession(HarnessSession):
                         incoming,
                         max_bytes=cfg.max_response_bytes,
                         preview_chars=cfg.notification_preview_chars,
+                        superseded_by=bus.superseded_by,
                     )
                     bus.mark_delivered(pid, included)
                     if len(included) < len(incoming):
                         bus.requeue_unread(pid, incoming[len(included) :])
-                    if is_stateful:
-                        payload_text = wake_text
-                        if pid in self._cancelled_stateful_peers:
-                            self._cancelled_stateful_peers.discard(pid)
-                            if self.inner.SUPPORTS_RESUME:
-                                # Permanently retire the cancelled stateful session so
-                                # this wake and all subsequent wakes continue on the
-                                # resumed branch via `resume` instead of touching the
-                                # dead session again.
-                                with contextlib.suppress(Exception):
-                                    await sess.close()
-                                self._resumed_stateless_peers.add(pid)
-                                is_stateful = False
-                                await self._run_stateless_branch_turn(
-                                    pid,
-                                    bus,
-                                    self._peer_runtimes[pid],
-                                    p_endpoint,
-                                    p_mcp,
-                                    self._peer_data[pid],
-                                    p_tool_url,
-                                    wake_text,
-                                )
-                                continue
-                            sess = await self._recreate_peer_session(pid, bus)
-                            last_node = bus.peers[pid].last_node
-                            if last_node is not None and 0 <= last_node < len(
-                                self.trace.nodes
-                            ):
-                                recap = _format_branch_recap(
-                                    graph.path(self.trace, last_node)
-                                )
-                                if recap:
-                                    payload_text = f"{recap}\n\n{wake_text}"
-                        in_stateful_turn = True
-                        try:
-                            await sess.turn([UserMessage(content=payload_text)])
-                        finally:
-                            in_stateful_turn = False
-                    else:
-                        await self._run_stateless_branch_turn(
-                            pid,
-                            bus,
-                            self._peer_runtimes[pid],
-                            p_endpoint,
-                            p_mcp,
-                            self._peer_data[pid],
-                            p_tool_url,
-                            wake_text,
-                        )
+                    await _execute_peer_turn(wake_text)
                 bus.set_status(pid, "done")
             except asyncio.CancelledError:
-                if not is_lead and is_stateful and in_stateful_turn:
+                if is_stateful and in_stateful_turn:
                     self._cancelled_stateful_peers.add(pid)
                 bus.set_status(pid, "done")
                 raise
@@ -806,7 +920,7 @@ class TeamHarnessSession(HarnessSession):
                 if self.trace.stop_condition is not None:
                     bus.close()
                     return
-                if cancelling_teammates and not is_lead:
+                if cancelling_peers:
                     return
                 bus.close()
                 raise
@@ -815,26 +929,25 @@ class TeamHarnessSession(HarnessSession):
             pid: asyncio.create_task(_run_peer(pid), name=f"team-{pid}")
             for pid in bus.peer_ids
         }
-        lead_task = tasks[bus.lead_id]
+        finalize_waiter = asyncio.create_task(
+            bus.finalized_event.wait(), name="team-finalize-waiter"
+        )
         try:
-            pending = set(tasks.values())
-            while pending:
+            pending: set[asyncio.Task[Any]] = {*tasks.values(), finalize_waiter}
+            while any(t in pending for t in tasks.values()):
                 done, pending = await asyncio.wait(
                     pending, return_when=asyncio.FIRST_COMPLETED
                 )
-                # Always inspect every completed task before accepting lead completion so
-                # a teammate failure arriving in the same scheduling batch is never lost.
+                # Always inspect every completed peer task for errors before accepting
+                # finalization or quiescence so a peer failure in the same batch is never lost.
                 failed_exc: BaseException | None = None
-                if lead_task in done and not lead_task.cancelled():
-                    failed_exc = lead_task.exception()
-                if failed_exc is None:
-                    for task in done:
-                        if task is lead_task or task.cancelled():
-                            continue
-                        exc = task.exception()
-                        if exc is not None:
-                            failed_exc = exc
-                            break
+                for task in done:
+                    if task is finalize_waiter or task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        failed_exc = exc
+                        break
                 if failed_exc is not None:
                     # Hydra rule: any peer infra/harness error aborts the whole team attempt.
                     bus.close()
@@ -843,36 +956,41 @@ class TeamHarnessSession(HarnessSession):
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
                     raise failed_exc
-                if lead_done.is_set():
-                    # Lead finished this outer turn: settle teammates cleanly while keeping
-                    # the bus, MCP server, and peer sessions alive for follow-up outer turns.
+                if bus.finalized_event.is_set():
+                    # A peer called `submit_final_answer`: allow its MCP response to flush,
+                    # then settle remaining peers cleanly while preserving the bus/sessions.
+                    await asyncio.sleep(0)
                     bus.pause_turn()
-                    if pending:
-                        cancelling_teammates = True
-                        for other in pending:
+                    peer_pending = [t for t in pending if t is not finalize_waiter]
+                    if peer_pending:
+                        cancelling_peers = True
+                        for other in peer_pending:
                             other.cancel()
-                        results = await asyncio.gather(*pending, return_exceptions=True)
+                        results = await asyncio.gather(
+                            *peer_pending, return_exceptions=True
+                        )
                         for res in results:
                             if isinstance(res, Exception):
                                 bus.close()
                                 raise res
                     break
         finally:
+            if not finalize_waiter.done():
+                finalize_waiter.cancel()
             for task in tasks.values():
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
-            # Stamp peer_0's reply after all teammates have settled so an ACP
-            # teammate's teardown cannot overwrite `trace.root_reply`.
-            if lead_done.is_set() and bus.peers[bus.lead_id].last_node is not None:
-                self.trace.root_reply = _extract_peer_reply(
-                    self.trace, bus.peers[bus.lead_id].last_node
-                )
+            await asyncio.gather(
+                finalize_waiter, *tasks.values(), return_exceptions=True
+            )
+            resolved_reply = self._resolve_team_root_reply(bus)
+            if resolved_reply is not None:
+                self.trace.root_reply = resolved_reply
             if self._transcript_tasks:
                 await asyncio.gather(
                     *list(self._transcript_tasks), return_exceptions=True
                 )
-            self.trace.info["team"] = bus.summary()
+            self.trace.info["team"] = self._build_team_summary(bus)
             self._turn_count += 1
 
     async def close(self) -> None:
@@ -894,13 +1012,13 @@ class TeamHarnessSession(HarnessSession):
             await asyncio.gather(*list(self._transcript_tasks), return_exceptions=True)
             self._transcript_tasks.clear()
         if self._bus is not None:
-            self.trace.info["team"] = self._bus.summary()
+            self.trace.info["team"] = self._build_team_summary(self._bus)
         await self._stack.aclose()
         self._stack = contextlib.AsyncExitStack()
 
 
 class TeamHarness(Harness[TeamHarnessConfig]):
-    """Meta-harness that runs a team of `config.size` peers over any inner `Harness`."""
+    """Meta-harness that runs a symmetric peer-to-peer team of `config.size` peers over any inner `Harness`."""
 
     SUPPORTS_MEMORY_RESTORE = False
     SUPPORTS_RESUME = False
@@ -910,9 +1028,9 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         return weakref.WeakKeyDictionary()
 
     def _runtime_key(self, runtime: Runtime) -> Any:
-        # Derived `Runtime` views (`with_user` / `with_env`) share one backend, so keying
-        # by `backend` guarantees `setup(_agent_runtime)`, `session`, `score`, and
-        # `cleanup(base_runtime)` all resolve to the exact same inner harness instance.
+        # Derived `Runtime` views (`with_user` / `with_env` / `_WorkdirRuntime`) share one
+        # backend, so keying by `backend` guarantees `setup`, `session`, `score`, and
+        # `cleanup` all resolve to the exact same inner harness instance.
         return getattr(runtime, "backend", runtime)
 
     def _inner_config(self) -> HarnessConfig:
@@ -940,27 +1058,27 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         return load_harness(self._inner_config())
 
     @property
-    def APPENDS_SYSTEM_PROMPT(self) -> bool:  # type: ignore[override]
+    def APPENDS_SYSTEM_PROMPT(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.APPENDS_SYSTEM_PROMPT)
 
     @property
-    def SUPPORTS_MCP(self) -> bool:  # type: ignore[override]
+    def SUPPORTS_MCP(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.SUPPORTS_MCP)
 
     @property
-    def SUPPORTS_TOOL_INTERCEPTION(self) -> bool:  # type: ignore[override]
+    def SUPPORTS_TOOL_INTERCEPTION(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.SUPPORTS_TOOL_INTERCEPTION)
 
     @property
-    def EXECUTES_CODE(self) -> bool:  # type: ignore[override]
+    def EXECUTES_CODE(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.EXECUTES_CODE)
 
     @property
-    def SUPPORTS_SKILLS(self) -> bool:  # type: ignore[override]
+    def SUPPORTS_SKILLS(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.SUPPORTS_SKILLS)
 
     @property
-    def NEEDS_CONTAINER(self) -> bool:  # type: ignore[override]
+    def NEEDS_CONTAINER(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         return bool(self.inner.NEEDS_CONTAINER)
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
@@ -988,6 +1106,15 @@ class TeamHarness(Harness[TeamHarnessConfig]):
                     "team_size": float(team["size"]),
                     "team_messages_sent": float(team["messages_sent"]),
                     "team_notes": float(team.get("notes", 0)),
+                    "team_supersedes": float(team.get("supersedes", 0)),
+                    "team_resource_claims": float(team.get("resource_claims", 0)),
+                    "team_lease_expirations": float(team.get("lease_expirations", 0)),
+                    "team_workspace_publishes": float(
+                        team.get("workspace_publishes", 0)
+                    ),
+                    "team_workspace_conflicts": float(
+                        team.get("workspace_conflicts", 0)
+                    ),
                     "team_silent_peer_rate": float(team["silent_peer_rate"]),
                     "team_silent_team": float(bool(team["silent_team"])),
                     "team_wake_ups": float(team["wake_ups"]),
