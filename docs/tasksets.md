@@ -122,6 +122,21 @@ Both decorators accept `trace`, `runtime`, or `task` by parameter name (where `t
 
 For software engineering tasks, call `await vf.capture_patch(trace, runtime, base_commit=...)` in `finalize` so the agent's git diff is saved to `trace.info["patch"]` before your grading script modifies the working tree or checks out test files. Pass a dataset base commit (or record `await vf.resolve_head(runtime)` during `setup`) so commits created by the agent are included in the diff. If the container image already has untracked files before the agent starts, snapshot them in `setup` with `verifiers.v1.utils.git.snapshot_untracked(runtime)` and pass that list as `ignore=...` so they aren't swept into the agent's patch.
 
+Rewards may take any finite value, so `trace.reward` alone does not say whether the agent solved the task. `Task.passed(trace)` decides that, and its verdict is stored as `trace.passed` once the episode is scored. Trainers use it for solve rates and pass@k, and to tell groups where every rollout solved the task (or none did) apart from groups that carry signal. The default returns `None`: the task gives no verdict, and a trainer may infer one only where the answer is unambiguous, such as rewards of exactly 0 or 1. Override it whenever your reward gives partial credit, has another range, or includes auxiliary rewards:
+
+```python
+class MyTask(vf.Task[MyData]):
+    @vf.reward
+    async def correct(self, trace: vf.Trace) -> float: ...
+
+    @vf.reward(weight=-0.1)
+    async def tool_errors(self, trace: vf.Trace) -> float: ...
+
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("correct")
+        return reward is not None and reward.score == 1.0
+```
+
 When a task has a known reference solution or gold check that can be verified without calling a model, implement `async def validate(self, runtime: vf.Runtime) -> bool | None` on the task; see [Debugging](debugging.md) for running validation checks from the CLI.
 
 ### File answers and shared scoring inputs
@@ -220,6 +235,8 @@ Because `shuffle` (seeded by `select.seed`, which defaults to `0`) runs before `
 
 `load()` can be a generator that yields tasks one at a time instead of returning a list. Because consumers iterate the taskset lazily, `-n 5` only builds five tasks (unless filtering skips items or `shuffle` needs to materialize the candidate pool), which pays off whenever constructing a task is expensive.
 
+A single `load()` result can be a one-shot iterator. Iterate the taskset itself for another pass. Materialize a bounded view with `list(taskset.take(n))` if you need indexing.
+
 A procedural taskset can also yield tasks forever. Declare `INFINITE = True` on the class so consumers know the stream has no end — infinity is a property of the taskset, while how many tasks a run takes (`-n`) is up to the caller:
 
 ```python
@@ -242,6 +259,8 @@ Two rules follow from an infinite stream:
 
 1. Every run must bound the taskset with `take` (`-n` / `--select.limit` on the CLI) or an `include` consisting only of closed `idx` ranges; omitting both raises an error.
 2. `shuffle` needs a finite bound _before_ it runs, since you cannot shuffle an infinite stream. Because `select` applies `limit` after `shuffle`, shuffling an infinite taskset from the CLI requires a closed `include.idx` range first (for example, `--select.include.idx 0:1000 -s -n 50`); in Python, `taskset.take(1000).shuffle()` works as well.
+
+A limit counts matches. If you exclude both `::2` and `1::2`, no future position can match, so even `take(1)` would wait forever. Verifiers rejects such combinations on unbounded streams when it can prove the repeating pattern is empty. This check considers periods up to 65,536 positions. For more complex strides or filters by identity, set a read limit first, for example `taskset.take(1000).exclude(names=["skip"]).take(5)` in Python, or a closed `--select.include.idx 0:1000` on the CLI.
 
 The generator runs once on the client (`vf-run` or the prime-rl orchestrator pulls tasks from `load()` and sends each task's `TaskData` to the environment worker), so workers never need to reproduce the generator sequence. Keep `load()` deterministic if you want `--resume` to regenerate the same first `n` tasks across runs (see `alphabet_sort`, `color_codeword`, or the built-in `textarena` taskset).
 
@@ -277,7 +296,6 @@ Tools defined on `Taskset.toolsets(config)` run in a server shared across a work
 A toolset's config controls where the MCP server runs:
 
 - **Host subprocess (default)** — launches the server as a local subprocess with its own filesystem.
-- **`colocated = true`** (per-task toolsets only) — runs the tool server inside the agent's own runtime container so tools share the agent's filesystem directly.
 - **`service = "<name>"`** (per-task toolsets on Prime) — runs the tool server inside a named native VM from the task's `ServicesSpec`. The harness reaches it over the rollout's private network by its LAN hostname.
 - **`runtime = { type = "docker", ... }`** — runs the tool server in its own dedicated container.
 - **`url = "https://.../mcp"`** — connects to an already-running streamable-HTTP MCP server instead of launching one.
@@ -407,7 +425,7 @@ class JudgeTraceTaskset(vf.Taskset[JudgedTask, SetConfig]):
 
 ## Plugging hooks via config
 
-Stop conditions, metrics, and rewards can also be plugged into any task from config without touching the taskset's code. Each entry names a function by import path (`pkg.module.function`, `pkg.module:function`, or `path/to/file.py:function`). Like decorated methods, scoring functions declare what they need by parameter name (`task`, `trace`, `runtime`), while a stop function's type annotation determines when it runs (see [stops and interception](#stops-and-interception)):
+Stop conditions, metrics, and rewards can also be plugged into any task from config without touching the taskset's code. Each entry names a function by import path (`pkg.module:function` or `path/to/file.py:function`). Like decorated methods, scoring functions declare what they need by parameter name (`task`, `trace`, `runtime`), while a stop function's type annotation determines when it runs (see [stops and interception](#stops-and-interception)):
 
 ```toml
 [env.taskset.task.stops]
@@ -420,6 +438,8 @@ reply_length = { fn = "my_hooks.py:reply_length", priority = 10 }
 exact_match = { fn = "my_hooks.py:exact_match", weight = 0.5 }
 ```
 
+A relative file name such as `my_hooks.py` starts in the working directory where the config is loaded, including when you pass `@ file.toml`. The resolved run config saves an absolute path so reloading it from another directory uses the same file. Workers loading that config need access to that path. A module reference such as `my_package.hooks:exact_match` uses normal Python imports.
+
 Plugged hooks merge with the task's decorated `@vf.stop`, `@vf.metric`, and `@vf.reward` methods; a plugged hook replaces a decorated method with the same name, making it easy to swap out an existing signal (such as `single_turn` above). Rewards accept a `weight`, stops accept `skip_scoring`, and every hook accepts a `priority`, while any omitted fields preserve the replaced method's existing settings.
 
 Leaving `fn` out keeps the task's own decorated method and overrides only its metadata — for example, turning an existing zero-weight reward into an active training signal:
@@ -431,15 +451,15 @@ exact_match = { weight = 1.0 }
 
 ## Stops and interception
 
-Decorate a task method with `@vf.stop` (synchronous or async) and return `True` to end the agent run early and record the method's name as `trace.stop_condition`. The parameter's type annotation controls where in the model-call lifecycle the check runs:
+Decorate a task method with `@vf.stop` (synchronous or async) and return `True` — or `(True, metadata)` to also populate `trace.stop_info` — to end the agent run early and record the method's name as `trace.stop_condition`. The parameter's type annotation controls where in the model-call lifecycle the check runs:
 
 - `vf.Request` — before the outgoing request is sent to the model provider.
 - `vf.Response` — while the model's response is buffered, before it is returned to the harness.
 - `vf.Trace` — before each model call, inspecting the trace accumulated so far.
 
-A stop ends the run, but the task still scores it. Pass `@vf.stop(skip_scoring=True)` (or set `skip_scoring = true` on a plugged stop) to skip task scoring for a trace that this stop ends. The trace then keeps no task rewards, metrics, or judge scores, so its reward is 0. `trace.info["scoring_skipped"]` records the stop's name. Task finalization and harness metrics still run, as with `agent.scoring.skip_on_truncated` (see [the agent](agent.md)).
+A stop ends the run, but the task still scores it. Pass `@vf.stop(skip_scoring=True)` (or set `skip_scoring = true` on a plugged stop) to skip task scoring for a trace that this stop ends. The trace then keeps no task rewards, metrics, or judge scores, so its reward is 0. To give such a trace a fixed reward instead, pass a number: `@vf.stop(skip_scoring=-1.0)` records a reward of -1 under the stop's name. `trace.info["scoring_skipped"]` records the stop's name. Task finalization and harness metrics still run, as with `agent.scoring.skip` (see [the agent](agent.md)).
 
-When you want to inspect or rewrite traffic in flight without ending the rollout, use `@vf.intercept` on a method taking `vf.Request` or `vf.Response` (plus optional `trace`). Return a modified copy of the same type to replace the payload, or `None` to leave it untouched:
+When you want to inspect or rewrite traffic in flight without ending the rollout, use `@vf.intercept` on a method taking `vf.Request` or `vf.Response` (plus optional `trace`). Return a modified copy of the same type — or `(modified, metadata)` to attach a metadata dict to the trace's `InterceptRecord` (which also records `node` and `tool_call`) — or `None` to leave it untouched:
 
 - **Request interception** can rewrite new user or tool messages before the model sees them (without adding or removing messages, altering tool definitions, or changing tool-call names and IDs).
 - **Response interception** can replace the assistant's text reply before it reaches the harness (replacement responses cannot carry tool calls).

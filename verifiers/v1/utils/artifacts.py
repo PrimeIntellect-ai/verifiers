@@ -12,7 +12,8 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -248,7 +249,9 @@ def save_artifacts(
         saved.mkdir()
         (saved / "manifest.json").touch()
         for source, archive in collected.items():
-            artifact = declared.get(source, Artifact(source=source))
+            artifact = declared.get(source)
+            if artifact is None:
+                artifact = Artifact(source=source)
             destination = artifact.destination or artifact.source.lstrip("/")
             entry = {
                 "source": source,
@@ -258,13 +261,12 @@ def save_artifacts(
             }
             manifest.append(entry)
             try:
-                _validate_restore(source, archive)
-                Artifact.validate_destination(artifact.destination)
-                target = PurePosixPath(destination)
-                entry["destination"] = str(target)
-                if archive is None:
-                    continue
-                with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+                with _validated_archive(source, archive) as tar:
+                    Artifact.validate_destination(artifact.destination)
+                    target = PurePosixPath(destination)
+                    entry["destination"] = str(target)
+                    if tar is None:
+                        continue
                     members = tar.getmembers()
                     if not members:
                         continue
@@ -339,11 +341,8 @@ async def restore(runtime: Runtime, collected: dict[str, bytes | None]) -> None:
             "refusing to restore artifacts into the subprocess runtime: extraction "
             "writes to absolute paths on the host. Grade in a container."
         )
-    for root, archive in collected.items():
-        _validate_restore(root, archive)
     collected = {
-        root: None if archive is None else _rebuild(archive)
-        for root, archive in collected.items()
+        root: _validated_copy(root, archive) for root, archive in collected.items()
     }
     # Clear every root up front, not per entry: a later nested root would otherwise
     # delete content an earlier one just restored. Clearing also drops any file or
@@ -360,7 +359,7 @@ async def restore(runtime: Runtime, collected: dict[str, bytes | None]) -> None:
     for root, archive in collected.items():
         if archive is None:
             continue
-        path = f"/tmp/vf-artifact-{uuid.uuid4().hex}.tar"
+        path = f"/tmp/artifact-{uuid.uuid4().hex}.tar"
         await runtime.write(path, archive)
         await _run(
             runtime,
@@ -370,7 +369,7 @@ async def restore(runtime: Runtime, collected: dict[str, bytes | None]) -> None:
 
 
 async def _tar_out(runtime: Runtime, artifact: Artifact, budget: int) -> bytes:
-    path = f"/tmp/vf-artifact-{uuid.uuid4().hex}.tar"
+    path = f"/tmp/artifact-{uuid.uuid4().hex}.tar"
     excludes = " ".join(f"--exclude={shlex.quote(p)}" for p in artifact.exclude)
     try:
         # macOS tar otherwise adds AppleDouble sidecars next to a directory root.
@@ -419,17 +418,23 @@ def _drop_special_files(archive: bytes) -> tuple[bytes, list[str]]:
             for m in members
             if m.name in special or (m.islnk() and m.linkname in special)
         ]
+        dropped_names = set(dropped)
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode="w:", format=source.format) as target:
             for member in members:
-                if member.name in dropped:
+                if member.name in dropped_names:
                     continue
                 content = source.extractfile(member) if member.isfile() else None
                 target.addfile(member, content)
     return out.getvalue(), dropped
 
 
-def _rebuild(archive: bytes) -> bytes:
+def _validated_copy(root: str, archive: bytes | None) -> bytes | None:
+    with _validated_archive(root, archive) as source:
+        return _rebuild(source) if source is not None else None
+
+
+def _rebuild(source: tarfile.TarFile) -> bytes:
     """Write a fresh archive holding exactly the members Python's tarfile reads.
 
     Validation reads archives with Python's tarfile, but the grading box extracts
@@ -440,10 +445,7 @@ def _rebuild(archive: bytes) -> bytes:
     setgid and sticky bits are not.
     """
     out = io.BytesIO()
-    with (
-        tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source,
-        tarfile.open(fileobj=out, mode="w:", format=tarfile.PAX_FORMAT) as target,
-    ):
+    with tarfile.open(fileobj=out, mode="w:", format=tarfile.PAX_FORMAT) as target:
         for member in source:
             info = tarfile.TarInfo(member.name)
             info.mode = member.mode & 0o777
@@ -468,8 +470,11 @@ def _rebuild(archive: bytes) -> bytes:
     return out.getvalue()
 
 
-def _validate_restore(root: str, archive: bytes | None) -> None:
-    """Reject archive content that could restore outside its declared root."""
+@contextmanager
+def _validated_archive(
+    root: str, archive: bytes | None
+) -> Iterator[tarfile.TarFile | None]:
+    """Let consumers reuse the member table after the entire archive passes validation."""
     root_path = PurePosixPath(root)
     if (
         root_path.anchor != "/"
@@ -480,10 +485,14 @@ def _validate_restore(root: str, archive: bytes | None) -> None:
             f"artifact root {root!r} must be an absolute path below '/' with no '..'"
         )
     if archive is None:
+        yield None
         return
 
-    try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+    with ExitStack() as stack:
+        try:
+            tar = stack.enter_context(
+                tarfile.open(fileobj=io.BytesIO(archive), mode="r:")
+            )
             regular_files: set[PurePosixPath] = set()
             members: set[PurePosixPath] = set()
             symlinks: dict[PurePosixPath, str] = {}
@@ -538,11 +547,12 @@ def _validate_restore(root: str, archive: bytes | None) -> None:
                     regular_files.add(member_path)
             # Check after reading the whole archive, so a later symlink cannot
             # turn an earlier member's parent or a link target into a redirection.
-            for member_path in members:
-                if any(parent in symlinks for parent in member_path.parents):
-                    raise RuntimeError(
-                        f"artifact member {str(member_path)!r} traverses a symlink"
-                    )
+            if symlinks:
+                for member_path in members:
+                    if any(parent in symlinks for parent in member_path.parents):
+                        raise RuntimeError(
+                            f"artifact member {str(member_path)!r} traverses a symlink"
+                        )
             relative_root = root_path.relative_to("/")
             for member_path, linkname in symlinks.items():
                 target = PurePosixPath(linkname)
@@ -568,8 +578,14 @@ def _validate_restore(root: str, archive: bytes | None) -> None:
                             f"artifact symlink {str(member_path)!r} has unsafe target "
                             f"{linkname!r}"
                         )
-    except tarfile.TarError as exc:
-        raise RuntimeError(f"unreadable artifact archive for {root!r}: {exc}") from exc
+        except tarfile.TarError as exc:
+            raise RuntimeError(
+                f"unreadable artifact archive for {root!r}: {exc}"
+            ) from exc
+        # The caller needs the TarInfo table, but the validation indexes can go
+        # before it allocates the output archive.
+        del members, regular_files, symlinks
+        yield tar
 
 
 async def _run(runtime: Runtime, command: str, action: str) -> str:

@@ -60,7 +60,8 @@ _PASS_LISTENER = r"""
 import array, socket
 control = socket.socket(socket.AF_UNIX)
 control.connect("/run/vf/control.sock")
-listener = socket.socket()
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 listener.bind(("127.0.0.1", 0))
 listener.listen()
 control.sendmsg([b"listener"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [listener.fileno()]))])
@@ -149,7 +150,7 @@ class ContainerProcess(RuntimeProcess):
                 "sh",
                 "-c",
                 'kill -"$1" "-$2" 2>/dev/null || kill -"$1" "$2" 2>/dev/null',
-                "vf-signal",
+                "process-signal",
                 signal,
                 str(self._pid),
             ],
@@ -184,7 +185,7 @@ async def _abort_process_startup(
                         "sh",
                         "-c",
                         cleanup,
-                        "vf-process-cleanup",
+                        "process-cleanup",
                         pidfile,
                     ],
                     {},
@@ -209,7 +210,8 @@ class DockerBackend(RuntimeBackend):
 
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = True
+    SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True
+    SUPPORTS_MEMORY_LIMIT: ClassVar[bool] = True
     SUPPORTS_COMPOSE: ClassVar[bool] = True
     is_local = True
 
@@ -285,11 +287,6 @@ class DockerBackend(RuntimeBackend):
 
     async def start(self) -> None:
         started = time.perf_counter()
-        # Compose keeps its authored workdir; only standalone containers default to /app.
-        self.config = self.config.model_copy(
-            update={"workdir": self.config.workdir or "/app"}
-        )
-        self.info.workdir = self.config.workdir
         try:
             version = await cli("docker", "version")
         except FileNotFoundError as e:
@@ -401,6 +398,9 @@ class DockerBackend(RuntimeBackend):
             )
         container = json.loads(inspected.stdout)
         self._image_env = dict(entry.split("=", 1) for entry in container["Env"] or [])
+        workdir = self.config.workdir or container.get("WorkingDir") or "/app"
+        self.config = self.config.model_copy(update={"workdir": workdir})
+        self.info.workdir = workdir
         # Create a missing workdir, owned by the image's execution user.
         made = await cli(
             "docker",
@@ -411,8 +411,8 @@ class DockerBackend(RuntimeBackend):
             "sh",
             "-c",
             'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi',
-            "vf-workdir",
-            self.config.workdir,
+            "workspace-directory",
+            workdir,
             container["User"] or "0",
         )
         if made.exit_code != 0:
@@ -444,7 +444,7 @@ class DockerBackend(RuntimeBackend):
             return url
         return self._proxy.callback_url(url, self._proxy_host)
 
-    async def expose(self, port: int) -> str:
+    def local_service_url(self, port: int) -> str:
         if port != SERVICE_PORT or self._service_url is None:
             raise SandboxError(f"docker publishes only port {SERVICE_PORT}, not {port}")
         return self._service_url
@@ -624,6 +624,22 @@ class DockerBackend(RuntimeBackend):
             await self._proxy.stop()
         await super().teardown()
 
+    async def verify_stopped(self) -> None:
+        if not self.stopped or self.info.borrowed:
+            raise SandboxError(
+                "cannot confirm termination of a live or borrowed container"
+            )
+        if self._container is None:
+            return
+        async with asyncio.timeout(60):
+            result = await cli("docker", "container", "inspect", self._container)
+        if result.exit_code and any(
+            message in result.stderr
+            for message in ("No such container:", "No such object:")
+        ):
+            return
+        raise SandboxError("could not confirm Docker container removal")
+
     def _exec_argv(
         self, env: dict[str, str], *, stdin: bool = False, user: str | None = None
     ) -> list[str]:
@@ -664,6 +680,7 @@ class DockerBackend(RuntimeBackend):
         self, env: dict[str, str], *, stdin: bool, user: str | None
     ) -> list[str]:
         assert self._container is not None
+        assert self.config.workdir is not None
         return [
             "docker",
             "exec",
@@ -700,7 +717,7 @@ class DockerBackend(RuntimeBackend):
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]
     ) -> RuntimeProcess:
-        pidfile = f"/tmp/vf-process-{uuid.uuid4().hex}.pid"
+        pidfile = f"/tmp/runtime-process-{uuid.uuid4().hex}.pid"
         # Give the target its own process group when `setsid -w` is available so
         # terminate()/kill() reap its descendants while the CLI client remains
         # attached if setsid needs to fork. The inner shell records the
@@ -708,7 +725,7 @@ class DockerBackend(RuntimeBackend):
         wrapper = (
             "if setsid -w true >/dev/null 2>&1; then "
             'exec setsid -w sh -c \'echo $$ > "$1"; shift; exec "$@"\' '
-            'vf-process "$@"; '
+            'runtime-process "$@"; '
             'fi; echo $$ > "$1"; shift; exec "$@"'
         )
         command = [
@@ -716,7 +733,7 @@ class DockerBackend(RuntimeBackend):
             "sh",
             "-c",
             wrapper,
-            "vf-process",
+            "runtime-process",
             pidfile,
             *argv,
         ]

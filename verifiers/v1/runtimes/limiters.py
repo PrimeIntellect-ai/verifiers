@@ -9,7 +9,10 @@ left behind) never delays another run.
 
 import asyncio
 import fcntl
+import hashlib
+import json
 import os
+import re
 import time
 from typing import Self
 
@@ -28,16 +31,28 @@ class CreationLimiter:
 
     def __init__(self, name: str, scope: str, per_sec: float) -> None:
         self._interval = 1 / per_sec
-        self._path = LIMITER_DIR / f"{name}-{scope.replace('/', '--')}.bucket"
+        # Keep existing buckets for the usual hex run IDs. Hash the pair when
+        # punctuation could alias another bucket or exceed a path component.
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) and re.fullmatch(
+            r"[A-Za-z0-9_]{1,128}", scope
+        ):
+            key = f"{name}-{scope}"
+        else:
+            digest = hashlib.sha256(json.dumps([name, scope]).encode()).hexdigest()
+            key = f"v2.{digest}"
+        self._path = LIMITER_DIR / f"{key}.bucket"
 
     def _reserve(self) -> float:
         os.makedirs(LIMITER_DIR, exist_ok=True)
-        # Shared buckets require a clock comparable across the run's hosts.
-        with open(self._path, "a+") as f:
+        # Write at offset zero without relying on the filesystem's append offset.
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
+        with os.fdopen(fd, "r+") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             try:
                 f.seek(0)
-                data = f.read().strip()
+                # Recover cursors padded with NULs by a write past the truncated EOF.
+                data = f.read().replace("\x00", "").strip()
+                # Shared buckets require a clock comparable across the run's hosts.
                 now = time.time()
                 slot = max(now, float(data) if data else 0.0)
                 f.seek(0)
@@ -48,10 +63,14 @@ class CreationLimiter:
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         return slot - now
 
-    async def __aenter__(self) -> Self:
+    async def wait(self) -> None:
+        """Reserve one start and wait for it, including within a group request."""
         wait = await asyncio.to_thread(self._reserve)
         if wait > 0:
             await asyncio.sleep(wait)
+
+    async def __aenter__(self) -> Self:
+        await self.wait()
         return self
 
     async def __aexit__(self, *exc) -> bool:

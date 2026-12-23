@@ -93,6 +93,25 @@ def test_routed_experts_attributed_and_aligned_across_turns():
     )
 
 
+def test_out_of_order_message_spans_are_rejected():
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    # Results arrived as B, C, A. The renderer tokenized them as A, B, C.
+    messages = [vf.ToolMessage(content=k, tool_call_id=k) for k in ("B", "C", "A")]
+    response = _response(vf.AssistantMessage(content="0"))
+    response.tokens = TurnTokens(
+        prompt_ids=[10, 20, 30, 40],
+        message_spans=[(1, 2), (2, 3), (0, 1)],
+        completion_ids=[50],
+    )
+
+    with pytest.raises(ValueError, match="not in prompt order"):
+        graph.prepare_turn(trace, messages).commit(response)
+    assert trace.nodes == []
+
+
 def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
     """A turn never forwards its own final sampled token, so the engine returns one routing row
     fewer than the turn has prompt plus completion positions, and that final position is filled

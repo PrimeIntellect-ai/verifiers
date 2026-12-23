@@ -6,6 +6,9 @@ per rollout. The tools are read-only; grading comes from the plugged wiki-search
 (class-level prompt; reject incoherent answers).
 """
 
+from collections.abc import Iterator
+from itertools import islice
+
 from pydantic import Field
 
 import verifiers.v1 as vf
@@ -36,7 +39,14 @@ class TriviaTaskData(vf.TaskData):
 
 
 class TriviaTask(vf.Task[TriviaTaskData, vf.State, WikiSearchTaskConfig]):
-    pass
+    def passed(self, trace: vf.Trace) -> bool:
+        # The reference judge scores 1 for a correct answer; it can be renamed or replaced from config.
+        rewards = [
+            trace.rewards.get(judge.reward_name) for judge in self.plugged_judges()
+        ]
+        return bool(rewards) and all(
+            reward is not None and reward.score == 1.0 for reward in rewards
+        )
 
 
 class WikiSearchConfig(vf.TasksetConfig):
@@ -49,12 +59,12 @@ class WikiSearchTaskset(vf.Taskset[TriviaTask, WikiSearchConfig]):
     def toolsets(cls, config: WikiSearchConfig) -> list[vf.Toolset]:
         return [WikiSearchToolset(config.tools)]
 
-    def load(self) -> list[TriviaTask]:
+    def load(self) -> Iterator[TriviaTask]:
         from datasets import load_dataset
 
         rows = load_dataset(QUESTIONS_DATASET, split="train")
-        return [
-            TriviaTask(
+        for row in islice(rows, NUM_QUESTIONS):
+            yield TriviaTask(
                 TriviaTaskData(
                     question=row["question"],
                     answer=str(row["answer"]),
@@ -62,5 +72,3 @@ class WikiSearchTaskset(vf.Taskset[TriviaTask, WikiSearchConfig]):
                 ),
                 self.config.task,
             )
-            for row in rows.select(range(min(NUM_QUESTIONS, len(rows))))
-        ]

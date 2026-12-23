@@ -19,6 +19,8 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -93,12 +95,13 @@ class HarborConfig(TasksetConfig):
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
-    """Drop each task's declared agent and verifier timeouts so rollouts use only the
-    run-level `--timeout.*` limits (none by default). Task timeouts are authored
-    against Harbor's runtime and confound model capability with inference speed; set
-    False to apply them anyway."""
+    """Drop each task's declared agent timeout so rollouts use only the configured
+    `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task agent
+    timeouts are authored against Harbor's runtime and confound model capability with inference
+    speed; set False to apply them anyway. Verifier timeouts (`[verifier].timeout_sec`) are
+    always preserved unless overridden by `--env.<agent>.timeout.scoring`."""
     timeout_multiplier: float = Field(1.0, gt=0)
-    """Scale each task's agent and verifier timeouts. Only applies with
+    """Scale each task's declared verifier timeout, and its agent timeout when
     `ignore_timeouts=False`."""
     resource_multiplier: float = Field(1.0, gt=0)
     """Scale each task's CPU, memory, and disk requests. GPU requests are unchanged."""
@@ -199,6 +202,7 @@ class HarborData(TaskData):
 class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     """Stage and run Harbor's verifier inside the task's live runtime."""
 
+    config: HarborTaskConfig
     verifier_staged: bool = False
 
     def __init__(self, data: HarborData, config: HarborTaskConfig | None = None):
@@ -208,10 +212,10 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
 
     @classmethod
     def toolsets(cls, config: HarborTaskConfig):
-        from .toolset import HarborMCPConfig, HarborMCPToolset
+        from .toolset import HarborMCPAdapter, HarborMCPConfig
 
         return super().toolsets(config) + [
-            HarborMCPToolset(HarborMCPConfig(colocated=True, server=server))
+            HarborMCPAdapter(HarborMCPConfig(server=server))
             for server in config.mcp_servers
         ]
 
@@ -401,47 +405,86 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # Harbor's dedicated verifier image owns the complete test suite and its
         # dependencies. Mixing it with packaged tests can retain obsolete helpers.
         stage = "test -f /tests/test.sh"
-        if self.data.verifier is None or self.data.verifier_image is None:
-            await runtime.write(
-                "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
-            )
-            stage = (
-                f"{'rm -rf /tests && ' if wipe else ''}"
-                "mkdir -p /tests && tar -xzf /tmp/tests.tgz -C /tests"
-            )
-        # Verifier subprocesses can use different users; opening their log directory
-        # requires its owner or root, even when it is already writable. A grading box
-        # of its own starts with an empty log directory: anything already there came
-        # from the image or from the agent's restored artifacts, not from this grader.
-        isolated = wipe or self.scoring.mode == "isolated"
+        clear = ""
         setup = (
             runtime.with_user("root")
             if runtime.backend.SUPPORTS_USER_SWITCHING
             else runtime
         )
-        for view, command in (
-            (
-                setup,
-                (
-                    f"{'rm -rf /logs/verifier && ' if isolated else ''}"
-                    f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
-                    f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
-                ),
-            ),
-            (
-                runtime,
-                (
-                    "rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
-                    f"{stage}"
-                ),
-            ),
-        ):
-            result = await view.run(["sh", "-c", command], {})
-            if result.exit_code:
-                raise TaskError(
-                    f"staging tests failed (exit {result.exit_code}): "
-                    f"{(result.stderr or result.stdout).strip()[-500:]}"
-                )
+        if self.data.verifier is None or self.data.verifier_image is None:
+            owner = ""
+            if runtime.backend.SUPPORTS_USER_SWITCHING:
+                identity = await runtime.run(["sh", "-c", "id -u; id -g"], {})
+                ids = identity.stdout.split()
+                if (
+                    identity.exit_code
+                    or len(ids) != 2
+                    or not all(value.isdigit() for value in ids)
+                ):
+                    raise TaskError(
+                        f"staging tests failed: could not resolve staging user "
+                        f"(exit {identity.exit_code}): "
+                        f"{(identity.stderr or identity.stdout).strip()[-500:]}"
+                    )
+                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx /tests"
+            # The packaged tests must be all that is in /tests: in a shared box the
+            # agent may have left a conftest.py or pytest.ini there, which the tests
+            # would load. An existing directory is emptied in place using POSIX sh
+            # (preserving any mount point); anything else (a symlink, a file, nothing)
+            # is replaced by a fresh directory. Ownership is set to the staging user
+            # when switching from root, so a pre-existing /tests (e.g. mode 0700 owned
+            # by agent_user) or missing /tests never blocks the non-root unpack.
+            # Also clear /tmp/tests.tgz first so an agent-planted file or symlink at
+            # that path cannot be written through by `runtime.write`.
+            clear = (
+                "if [ -d /tests ] && [ ! -L /tests ]; then "
+                "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
+                'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p" || exit 1; fi; '
+                "done; "
+                "else rm -f /tests && mkdir /tests; fi"
+                f"{owner} && rm -rf /tmp/tests.tgz && "
+            )
+            # The archive holds the hidden tests: left in /tmp, it stays readable by
+            # whatever `test.sh` runs as another user, however /tests is protected.
+            stage = "tar -xzf /tmp/tests.tgz -C /tests && rm -f /tmp/tests.tgz"
+        # Verifier subprocesses can use different users; opening their log directory
+        # requires its owner or root, even when it is already writable. A grading box
+        # of its own starts with an empty log directory: anything already there came
+        # from the image or from the agent's restored artifacts, not from this grader.
+        isolated = wipe or self.scoring.mode == "isolated"
+        prepare = (
+            f"{clear}{'rm -rf /logs/verifier && ' if isolated else ''}"
+            f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
+            f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
+        )
+        result = await setup.run(["sh", "-c", prepare], {})
+        if result.exit_code:
+            raise TaskError(
+                f"staging tests failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+        if clear:
+            await runtime.write(
+                "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
+            )
+        result = await runtime.run(
+            [
+                "sh",
+                "-c",
+                f"rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && {stage}",
+            ],
+            {},
+        )
+        if result.exit_code:
+            raise TaskError(
+                f"staging tests failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+
+    def passed(self, trace: Trace) -> bool:
+        # Harbor verifiers write 1 for a solved task; a partial score passes only at full credit.
+        reward = trace.rewards.get(self.config.reward_key)
+        return reward is not None and reward.score >= 1.0
 
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime, trace: Trace) -> float | dict[str, float]:
@@ -470,7 +513,14 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # script the same way, and scripts do grade the agent's work at `$PWD`.
         # The reward file is authoritative even when the script exits nonzero.
         result = await runtime.run(
-            ["bash", "/tests/test.sh"], resolve_env(self.scoring.env or {})
+            ["bash", "/tests/test.sh"],
+            resolve_env(
+                {
+                    key: value
+                    for key, value in (self.scoring.env or {}).items()
+                    if key not in runtime.env
+                }
+            ),
         )
         trace.info.setdefault("scoring_diagnostics", {})["harbor"] = {
             "exit_code": result.exit_code,
@@ -557,7 +607,14 @@ def verifier_box_data(data: HarborData) -> HarborData:
             "upload_environment": data.upload_environment
             if data.verifier_image is None
             else False,
-            "env": dict(verifier.env),
+            "env": {
+                **verifier.env,
+                **(
+                    dict.fromkeys(data.scoring.judge.env, "")
+                    if data.scoring.judge is not None
+                    else {}
+                ),
+            },
             "healthcheck": verifier.healthcheck,
             "skills": [],
             "mcp_servers": [],
@@ -648,11 +705,11 @@ def cache_dir(config: HarborConfig) -> Path:
     if config.registry_url is not None:
         selector_parts.extend(("registry_url", config.registry_url))
 
-    name = config.dataset.replace("/", "_").replace("@", "_")
-    if len(selector_parts) > 1:
-        digest = hashlib.sha256("\0".join(selector_parts).encode()).hexdigest()[:12]
-        name = f"{name}_{digest}"
-    return CACHE / name
+    # The readable prefix alone cannot distinguish e.g. org/data_set from
+    # org/data@set. Never trust an older directory without a selector digest.
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", config.dataset)[:64]
+    digest = hashlib.sha256(json.dumps(selector_parts).encode()).hexdigest()
+    return CACHE / "verifiers-v2" / f"{prefix}-{digest}"
 
 
 def download_command(config: HarborConfig, output_dir: Path) -> list[str]:
@@ -684,9 +741,9 @@ def dataset_dir(config: HarborConfig) -> Path:
     if out.is_dir():
         return out
 
-    CACHE.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete CLI export to the cache.
-    with tempfile.TemporaryDirectory(dir=CACHE) as temp:
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         export_dir = Path(temp) / "export"
         command = download_command(config, export_dir)
         try:
@@ -732,9 +789,9 @@ def resolve_image(
         return image
     compose = task_dir / "environment" / "docker-compose.yaml"
     if not verifier and compose.is_file():
-        import yaml
+        from verifiers.v1.utils.compose import load_compose
 
-        main = yaml.safe_load(compose.read_text())["services"].get("main", {})
+        main = load_compose(compose.read_bytes())["services"].get("main", {})
         if (
             main.get("image")
             or "build" in main
@@ -820,19 +877,20 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         if task
         else []
     )
-    if harbor_config.ignore_timeouts:
-        agent_timeout = scoring_timeout = None
-    else:
-        agent_timeout = (
+    agent_timeout = (
+        None
+        if harbor_config.ignore_timeouts
+        else (
             parsed.agent.timeout_sec
             if "timeout_sec" in parsed.agent.model_fields_set
             else None
         )
-        scoring_timeout = (
-            parsed.verifier.timeout_sec
-            if "timeout_sec" in parsed.verifier.model_fields_set
-            else None
-        )
+    )
+    scoring_timeout = (
+        parsed.verifier.timeout_sec
+        if "timeout_sec" in parsed.verifier.model_fields_set
+        else None
+    )
     return HarborData(
         idx=idx,
         scoring=ScoringConfig(
@@ -925,9 +983,9 @@ def parse_verifier_extras(
         compose = task_dir / "environment" / "docker-compose.yaml"
         declared: set[str] = set()
         if compose.is_file():
-            import yaml
+            from verifiers.v1.utils.compose import load_compose
 
-            declared = set(yaml.safe_load(compose.read_text())["services"])
+            declared = set(load_compose(compose.read_bytes())["services"])
         if missing := services - declared:
             raise ValueError(
                 f"{task_dir.name}: artifacts or collect hooks target services "

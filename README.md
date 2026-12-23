@@ -28,7 +28,7 @@ uv tool install prime
 ## Further reading
 
 - The [docs](docs/) contain short, human-written guides and overviews about the architecture.
-- The [AGENTS.md](AGENTS.md) and [skills](skills/) are for coding agents and go into more details.
+- [AGENTS.md](AGENTS.md) holds the minimal workspace instructions for coding agents.
 
 ## Contributing
 
@@ -49,7 +49,7 @@ uv run pre-commit install
 
 ### Tests
 
-Unit tests run one component in isolation, with no network, and mirror the `verifiers/v1` layout. Integration tests run real evals: they need `PRIME_API_KEY` and skip without it.
+Most unit tests run locally. The runtime tests provision Docker containers when a daemon is available and Prime sandboxes when `PRIME_API_KEY` is set. Their network policy checks require outbound HTTPS. Integration tests run real evaluations and skip without `PRIME_API_KEY`.
 
 ```bash
 uv run pytest tests/unit -n auto                       # unit

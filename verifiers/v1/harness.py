@@ -3,19 +3,24 @@ from __future__ import annotations
 import asyncio
 import os
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
 from verifiers.v1.errors import (
+    COMPACTION_FAILED_EXIT_CODE,
+    COMPACTION_FORMAT_VIOLATION_EXIT_CODE,
     MODEL_TRANSPORT_ERROR_EXIT_CODE,
     HarnessError,
     InterceptionError,
     SandboxError,
     boundary,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes import Program, ProgramResult, Runtime
+from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
 from verifiers.v1.types import Message, Messages
 from verifiers.v1.utils.decorators import (
@@ -39,6 +44,27 @@ config, so it fires once per process, not once per rollout."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
+
+
+_UPLOAD_BATCH = 64
+
+
+def _read_skill(skill: Path, dest: str) -> tuple[deque[tuple[str, bytes]], list[str]]:
+    """Stage the whole folder before the first write, off the event loop."""
+    skill = skill.resolve()
+    if not skill.is_dir():
+        raise ValueError(f"skill {str(skill)!r} is not a folder")
+    target_dir = skill_destination(skill, dest)
+    uploads: deque[tuple[str, bytes]] = deque()
+    executables = []
+    for file in skill.rglob("*"):
+        if not file.is_file():
+            continue
+        target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
+        uploads.append((target, file.read_bytes()))
+        if os.access(file, os.X_OK):
+            executables.append(target)
+    return uploads, executables
 
 
 class Harness(ABC, Generic[ConfigT]):
@@ -67,6 +93,18 @@ class Harness(ABC, Generic[ConfigT]):
     that installs and drives a third-party program — on the host (subprocess) it
     leaks host state (auth, config, processes) both ways. Only the minimal
     in-house loops (`bash`, `null`) override to False."""
+
+    SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
+    """Whether a box restored from a memory snapshot continues this harness: its
+    program runs as a job of the box that the host only waits for (`Runtime.run(...,
+    program=)`), and it reaches the host only through the endpoint it was given."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "__init__" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} must not override Harness.__init__; use setup() instead"
+            )
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
@@ -124,8 +162,8 @@ class Harness(ABC, Generic[ConfigT]):
         """Install `config.skills` in the program's discovery directory.
         Runtime roots are copied in place; host skill folders are uploaded."""
         for skill in self.config.skills:
-            target_dir = skill_destination(skill, dest)
             if isinstance(skill, dict):
+                target_dir = skill_destination(skill, dest)
                 result = await runtime.run(
                     [
                         "sh",
@@ -158,28 +196,23 @@ copy_failed=$(
                         f"installing runtime skills from {skill['runtime']!r} failed: {result.stderr}"
                     )
                 continue
-            # Resolve so `.`/`..` entries get their real folder name (and can't
-            # place files outside `dest`).
-            skill = skill.resolve()
-            if not skill.is_dir():
-                raise ValueError(f"skill {str(skill)!r} is not a folder")
-            uploads = []
-            executables = []
-            for file in skill.rglob("*"):
-                if not file.is_file():
-                    continue
-                target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
-                uploads.append((target, file.read_bytes()))
-                if os.access(file, os.X_OK):
-                    executables.append(target)
-            # Finish this source before the next one overwrites matching files.
-            results = await asyncio.gather(
-                *(runtime.write(target, data) for target, data in uploads),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            uploads, executables = await asyncio.to_thread(_read_skill, skill, dest)
+            # Bound outstanding writes (one process per file on Docker). Finish
+            # this source before the next one overwrites matching files.
+            failure = None
+            # Release completed files before staging the next folder.
+            while uploads:
+                count = min(len(uploads), _UPLOAD_BATCH)
+                batch = (uploads.popleft() for _ in range(count))
+                results = await asyncio.gather(
+                    *(runtime.write(target, data) for target, data in batch),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if failure is None and isinstance(result, BaseException):
+                        failure = result
+            if failure is not None:
+                raise failure
             if executables:
                 # `write` moves bytes, not modes; restore the execute bits scripts need.
                 await runtime.run(["chmod", "+x", *executables], {})
@@ -190,6 +223,13 @@ copy_failed=$(
         if trace.stop_condition is not None:
             return  # a @stop refused a turn mid-rollout; the exit is expected
         if result.exit_code == 0:
+            return
+        # A failed compaction ends the rollout like a framework limit, not as an error.
+        if result.exit_code == COMPACTION_FORMAT_VIOLATION_EXIT_CODE:
+            trace.stop("format_violation")
+            return
+        if result.exit_code == COMPACTION_FAILED_EXIT_CODE:
+            trace.stop("compaction_failed")
             return
         # The real cause is at the END of a traceback, so keep the tail.
         detail = (result.stderr or result.stdout).strip()[-2000:] or "<no output>"
@@ -255,6 +295,10 @@ copy_failed=$(
             else:
                 trace.record_metric(fn.__name__, result)
 
+    def _launch_system_prompt(self, system: str | None) -> str | None:
+        """The separate system message this harness prepends at launch, if any."""
+        return system if self.APPENDS_SYSTEM_PROMPT else None
+
     async def resume(
         self,
         ctx: ModelContext,
@@ -281,14 +325,18 @@ copy_failed=$(
                 "overrides resume() nor supports a Messages prompt for the default "
                 "relaunch-on-the-conversation."
             )
-        branch = trace.branches[-1].messages if trace.branches else []
-        # `resolve_prompt` re-emits `data.system_prompt`; only de-duplicate those
-        # system messages when it has something to re-emit. Explicit system
-        # messages in a Messages prompt must survive a resumed segment.
-        conversation = [
-            *(m for m in branch if m.role != "system" or data.system_prompt is None),
-            *messages,
-        ]
+        branch = trace.messages
+        # Launch regenerates just this leading message. Later system messages,
+        # including intentional duplicates, are part of the conversation.
+        prefix = self._launch_system_prompt(data.system_prompt)
+        if (
+            prefix
+            and branch
+            and branch[0].role == "system"
+            and branch[0].content == prefix
+        ):
+            branch = branch[1:]
+        conversation = [*branch, *messages]
         kwargs = (
             {"tool_interception_url": tool_interception_url}
             if self.SUPPORTS_TOOL_INTERCEPTION
@@ -326,7 +374,7 @@ copy_failed=$(
         differ from `trace.task.data`, the run's recorded view); model calls must
         reach the interception server at `endpoint` (bearer token `secret`);
         `mcp_urls` are the task's tool servers to wire in. Each harness owns the
-        env its program needs (the bash/compact harnesses set OPENAI_*).
+        env its program needs (the compact harness sets OPENAI_*).
 
         The interception is the contract, not the process: a harness may run its
         loop in-process instead of launching a program, as long as every model call
@@ -364,6 +412,13 @@ class HarnessSession:
         self.data = data
         self.tool_interception_url = tool_interception_url
         self._closed = False
+        self.program = Program()
+        """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
+        self.memory = False
+        """Whether the rollout takes memory snapshots: the session then keeps no
+        connection into the box that a stopped box would break."""
+        self._attached: dict[str, Any] | None = None
+        """The state of the segment the restored box still runs (`reattach`)."""
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:
         """Deliver a user message during a running turn, if supported by the harness."""
@@ -377,9 +432,33 @@ class HarnessSession:
             raise HarnessError(
                 f"harness {self.harness.config.id!r} session is already closed"
             )
-        async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
-            result = await self._run(messages)
+        attached, self._attached = self._attached, None
+        token = current_program.set(self.program)
+        try:
+            async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
+                if attached is not None:
+                    result = await self._continue(attached)
+                else:
+                    result = await self._run(messages)
+        finally:
+            current_program.reset(token)
         await self.harness._check_result(self.trace, self.runtime, result)
+
+    def memory_state(self) -> dict[str, Any] | None:
+        """What `reattach` needs to continue the running segment in a box restored from
+        a memory snapshot taken now, or None when no segment runs."""
+        if self.program.job is None:
+            return None
+        return {"job": dict(self.program.job)}
+
+    def reattach(self, state: dict[str, Any]) -> None:
+        """Prepare this new session for a box restored from a memory snapshot: its
+        first `turn` waits for the segment the box still runs instead of starting
+        one. `state` is what `memory_state` returned when the snapshot was taken."""
+        self._attached = state
+
+    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
+        return await self.runtime.attach(state["job"], program=self.program)
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
         if messages is None:
