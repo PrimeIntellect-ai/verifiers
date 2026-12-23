@@ -6,9 +6,12 @@ resumes the harness onto the accreted conversation, and leaving the `async with`
 closes the interaction (the trace stops as `user_closed`).
 """
 
+from typing import Literal
+
 import verifiers.v1 as vf
 
 PHRASES = ["hello world", "goodbye world"]
+FinishTool = Literal[False, True, "finish", "final_answer"]
 
 
 def _key(text: str) -> str:
@@ -17,13 +20,13 @@ def _key(text: str) -> str:
 
 class EchoUserSimConfig(vf.TasksetConfig):
     phrases: list[str] = PHRASES
-    finish_tool: bool = False
-    """Request replies through finish for harnesses that require it."""
+    finish_tool: FinishTool = False
+    """Request replies through finish/final_answer for harnesses that require it."""
 
 
 class EchoUserSimData(vf.TaskData):
     phrases: list[str]
-    finish_tool: bool = False
+    finish_tool: FinishTool = False
 
 
 class EchoUserSimTask(vf.Task[EchoUserSimData, vf.State, vf.TaskConfig]):
@@ -54,12 +57,21 @@ class EchoUserSimEnv(vf.SingleAgentEnv):
         # first turn opens the conversation.
         async with agents.agent.interaction(task) as interaction:
             for phrase in task.data.phrases:
-                instruction = (
-                    f"Call your finish tool with reason exactly {phrase!r} and paths=[]."
-                    if task.data.finish_tool
-                    else "Answer directly without using tools or running code. Your "
-                    f"reply must contain this exact phrase: {phrase}"
-                )
+                if task.data.finish_tool == "final_answer":
+                    instruction = (
+                        f"Call your final_answer tool with answer exactly {phrase!r} "
+                        "and status='completed'."
+                    )
+                elif task.data.finish_tool:
+                    instruction = (
+                        f"Call your finish tool with reason exactly {phrase!r} "
+                        "and paths=[]."
+                    )
+                else:
+                    instruction = (
+                        "Answer directly without using tools or running code. Your "
+                        f"reply must contain this exact phrase: {phrase}"
+                    )
                 segment = await interaction.turn(instruction)
                 if task.data.finish_tool:
                     interaction.trace.info.setdefault("user_echo_replies", []).append(

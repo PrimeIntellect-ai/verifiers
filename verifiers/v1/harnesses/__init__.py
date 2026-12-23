@@ -30,6 +30,10 @@ from verifiers.v1.harnesses.prime_agent import (
     PrimeAgentHarness,
     PrimeAgentHarnessConfig,
 )
+from verifiers.v1.harnesses.react_toolbelt import (
+    ReactToolbeltHarness,
+    ReactToolbeltHarnessConfig,
+)
 from verifiers.v1.harnesses.rlm import RLMHarness, RLMHarnessConfig
 from verifiers.v1.harnesses.stirrup import StirrupHarness, StirrupHarnessConfig
 
@@ -64,6 +68,8 @@ __all__ = [
     "PrimeAgentHarnessConfig",
     "RLMHarness",
     "RLMHarnessConfig",
+    "ReactToolbeltHarness",
+    "ReactToolbeltHarnessConfig",
     "StirrupHarness",
     "StirrupHarnessConfig",
 ]
