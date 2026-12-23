@@ -158,6 +158,19 @@ class Task(Generic[DataT, StateT, ConfigT]):
     NEEDS_CONTAINER: ClassVar[bool] = False
     """Whether the task needs a containerized environment (isolated filesystem, ...)."""
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # A signal named `passed` would replace the verdict hook, and its coroutine is truthy.
+        fn = cls.__dict__.get("passed")
+        if fn is not None and (
+            inspect.iscoroutinefunction(fn)
+            or any(hasattr(fn, attr) for attr in ("reward", "metric", "stop"))
+        ):
+            raise TypeError(
+                f"{cls.__name__}.passed is the pass verdict hook "
+                "(`def passed(self, trace) -> bool | None`); rename the signal that uses the name"
+            )
+
     def __init__(self, data: DataT, config: ConfigT | None = None) -> None:
         self.data = data
         self.config = config if config is not None else self.config_type()()
@@ -242,6 +255,13 @@ class Task(Generic[DataT, StateT, ConfigT]):
         trace.rewards, trace.metrics, trace.extra_usage = {}, {}, []
         trace.dropped = None
         await self.score(trace)
+        trace.passed = self.passed(trace)
+
+    def passed(self, trace: Trace) -> bool | None:
+        """Whether a scored trace solved the task, or None when the task does not
+        say. Trainers use it to find groups where every rollout or no rollout solved
+        it; the reward alone cannot tell them, since it may have any range."""
+        return None
 
     def defer_scoring(self) -> Self:
         """An independent copy whose task signals are deferred.

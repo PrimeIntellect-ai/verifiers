@@ -202,6 +202,7 @@ class HarborData(TaskData):
 class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     """Stage and run Harbor's verifier inside the task's live runtime."""
 
+    config: HarborTaskConfig
     verifier_staged: bool = False
 
     def __init__(self, data: HarborData, config: HarborTaskConfig | None = None):
@@ -468,6 +469,11 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 f"staging tests failed (exit {result.exit_code}): "
                 f"{(result.stderr or result.stdout).strip()[-500:]}"
             )
+
+    def passed(self, trace: Trace) -> bool:
+        # Harbor verifiers write 1 for a solved task; a partial score passes only at full credit.
+        reward = trace.rewards.get(self.config.reward_key)
+        return reward is not None and reward.score >= 1.0
 
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime, trace: Trace) -> float | dict[str, float]:

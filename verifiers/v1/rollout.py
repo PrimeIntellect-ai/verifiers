@@ -310,6 +310,8 @@ class Rollout:
                 on_trace(self.trace)
         # Earlier attempts still own their snapshots and may clean them up on cancellation.
         self._inherited_checkpoints = len(self.trace.checkpoints)
+        self.trace._replay_view = harness.replay_view
+        self.trace._task = task
         network = (
             runtime_config
             if isinstance(runtime_config, NetworkPolicyConfig)

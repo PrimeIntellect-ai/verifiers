@@ -219,7 +219,7 @@ RUN dir="/var/tmp/vf-prime-agent" \
 USER 10001
 
 FROM dependencies AS rlm
-ARG VERSION=b0e934c3262c84682667293c31f4978d7bc4d51e
+ARG VERSION=6befbd33a877f01193bbb1227f8346f811d1c13a
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
  && mkdir -p "$dir/checkout" \

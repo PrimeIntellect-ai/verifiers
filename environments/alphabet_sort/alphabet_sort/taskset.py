@@ -59,6 +59,11 @@ class AlphabetSortTaskData(vf.TaskData):
 
 
 class AlphabetSortTask(vf.Task[AlphabetSortTaskData, vf.State, AlphabetSortTaskConfig]):
+    def passed(self, trace: vf.Trace) -> bool:
+        # The reward is a similarity to the sorted list; only the exact sort solves it.
+        reward = trace.rewards.get("alphabet_sort")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def alphabet_sort(self, trace: vf.Trace) -> float:
         ground_truths = self.data.info["ground_truths"]

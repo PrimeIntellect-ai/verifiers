@@ -15,7 +15,7 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.agent import AgentConfig, agent_config_fields, resolve_agent
 from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.episode import EnvInfo, Episode
-from verifiers.v1.errors import EnvError, boundary
+from verifiers.v1.errors import EnvError, TaskError, boundary
 from verifiers.v1.interception import Interception, make_interception, tools_need_tunnel
 from verifiers.v1.mcp import SharedToolServer, serve_shared
 from verifiers.v1.restore import EpisodeCalls
@@ -251,9 +251,29 @@ class Env(ABC, Generic[ConfigT]):
                     traceback=traceback.format_exc(),
                 )
             )
-        else:
-            # Retry history merges into `errors` later without changing the verdict.
-            episode.ok = all(t.ok for t in episode.traces)
+            return episode
+        # Rewards are final only after `finalize()`; a verdict the env set stands.
+        # Only the task a trace ran judges it: a replayed scoring call's task is not
+        # saved, so its verdict stays unknown rather than come from another seat's task.
+        try:
+            for trace in episode.traces:
+                judge = trace._task
+                if trace.ok and trace.passed is None and judge is not None:
+                    async with boundary(TaskError, f"{type(judge).__name__}.passed()"):
+                        trace.passed = judge.passed(trace)
+        except Exception as e:  # noqa: BLE001 - a verdict hook that raises fails the episode
+            episode.errors.append(
+                Error(
+                    type=type(e).__name__,
+                    message=str(e),
+                    status_code=getattr(e, "status_code", None),
+                    traceback=traceback.format_exc(),
+                )
+            )
+            return episode
+        # Both hooks and every trace concluded — stamp the attempt's verdict
+        # (retry history merges into `errors` later without touching it).
+        episode.ok = all(t.ok for t in episode.traces)
         return episode
 
     def slots(self, task: Task, n: int = 1) -> list[RunSlot]:

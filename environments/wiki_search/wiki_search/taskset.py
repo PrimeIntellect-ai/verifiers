@@ -39,7 +39,14 @@ class TriviaTaskData(vf.TaskData):
 
 
 class TriviaTask(vf.Task[TriviaTaskData, vf.State, WikiSearchTaskConfig]):
-    pass
+    def passed(self, trace: vf.Trace) -> bool:
+        # The reference judge scores 1 for a correct answer; it can be renamed or replaced from config.
+        rewards = [
+            trace.rewards.get(judge.reward_name) for judge in self.plugged_judges()
+        ]
+        return bool(rewards) and all(
+            reward is not None and reward.score == 1.0 for reward in rewards
+        )
 
 
 class WikiSearchConfig(vf.TasksetConfig):

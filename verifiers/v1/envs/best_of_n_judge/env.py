@@ -124,6 +124,10 @@ class RankTask(vf.Task):
         super().__init__(data)
         self.labels = labels
 
+    def passed(self, trace: vf.Trace) -> None:
+        # A judge's run ranks other traces; it has nothing to solve.
+        return None
+
     @staticmethod
     def record(attempt: vf.Trace) -> bytes:
         # This snapshot is evidence for verification, not its final outcome.
@@ -267,6 +271,9 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
         attempts = [run.result() for run in runs]
         for attempt in attempts:
             attempt.record_metric("task_reward", attempt.reward)
+            # The rank reward below says how an attempt compares, not whether it solved the task.
+            if attempt.ok:
+                attempt.passed = task.passed(attempt)
         if not all(attempt.ok for attempt in attempts):
             # A failed attempt already fails the episode, and trainers skip failed
             # episodes whole: a ranking of the rest would be spent for nothing.
