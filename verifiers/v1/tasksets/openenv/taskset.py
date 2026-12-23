@@ -126,7 +126,14 @@ class OpenEnvEnv(vf.Env[OpenEnvEnvConfig]):
                         # the agent has no turn or episode cap.
                         interaction.trace.stop("empty_action")
                         break
-                    result = await client.step(parse_action(action, action_schema))
+                    try:
+                        parsed = parse_action(action, action_schema)
+                    except ValueError:
+                        # A reply that is no action of this schema is the model's
+                        # mistake: score it as one, don't fail the episode.
+                        interaction.trace.stop("format_violation")
+                        break
+                    result = await client.step(parsed)
                     # OpenEnv reports per-step rewards; v1 scores their total.
                     total += result.reward or 0.0
                     if result.done:
