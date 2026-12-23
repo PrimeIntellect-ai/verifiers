@@ -57,7 +57,14 @@ CompactionBoundary = Literal["pre_compaction", "post_compaction"]
 def match_compaction_boundary(
     messages: Messages, *, pre_prefix: str, post_prefix: str
 ) -> CompactionBoundary | None:
-    """Classify an incoming model prompt as a pre- or post-compaction boundary."""
+    """Classify an incoming model prompt as a pre- or post-compaction boundary.
+
+    Pre-compaction prompts append a compaction instruction (`pre_prefix`) after at
+    least one assistant turn. Post-compaction prompts contain the compacted summary
+    framing (`post_prefix`); they may also include a preserved assistant/tool suffix
+    when compaction fell back to an earlier prefix (`messages[:last_good]`), so the
+    caller deduplicates post-compaction capture per compaction cycle.
+    """
     if not messages:
         return None
     has_assistant = any(isinstance(m, AssistantMessage) for m in messages)
@@ -68,7 +75,7 @@ def match_compaction_boundary(
         and content_text(last.content).lstrip().startswith(pre_prefix)
     ):
         return "pre_compaction"
-    if not has_assistant and any(
+    if any(
         isinstance(m, UserMessage)
         and content_text(m.content).lstrip().startswith(post_prefix)
         for m in messages

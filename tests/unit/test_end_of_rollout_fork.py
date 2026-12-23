@@ -22,7 +22,7 @@ from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.runtimes.base import ProgramResult
 from verifiers.v1.session import RolloutLimits, RolloutSession
 from verifiers.v1.trace import Checkpoint, ModelCall, TimeSpan, TraceTask
-from verifiers.v1.types import AssistantMessage, UserMessage
+from verifiers.v1.types import AssistantMessage, ToolCall, ToolMessage, UserMessage
 
 
 def _make_trace(prompt: str = "solve 2+2", reply: str = "4") -> vf.Trace:
@@ -719,12 +719,34 @@ def test_compaction_boundary_classification():
         # First post-compaction turn -> "post_compaction"
         framed = UserMessage(content=POST_COMPACTION_FRAMING + "\n\nSummary text.")
         assert harness.compaction_boundary([sys_msg, framed]) == "post_compaction"
-        # Second post-compaction turn (now has AssistantMessage) -> None
+        # Fallback post-compaction prompt preserving a suffix with AssistantMessage + ToolMessage
+        # (from `Compactor.compact` falling back to `messages[:self.last_good]`) -> "post_compaction"
+        fallback_call = AssistantMessage(
+            content="",
+            tool_calls=[
+                ToolCall(id="call_1", name="bash", arguments='{"command":"ls"}')
+            ],
+        )
+        fallback_result = ToolMessage(
+            tool_call_id="call_1", name="bash", content="output"
+        )
         assert (
             harness.compaction_boundary(
-                [sys_msg, framed, AssistantMessage(content="next step")]
+                [sys_msg, framed, fallback_call, fallback_result]
             )
-            is None
+            == "post_compaction"
+        )
+        # Pre-compaction after an earlier post-compaction summary still matches "pre_compaction"
+        assert (
+            harness.compaction_boundary(
+                [
+                    sys_msg,
+                    framed,
+                    AssistantMessage(content="next step"),
+                    UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+                ]
+            )
+            == "pre_compaction"
         )
 
     rlm = RLMHarness(RLMHarnessConfig())
@@ -749,7 +771,18 @@ def test_compaction_boundary_classification():
     )
     assert (
         rlm.compaction_boundary([sys_msg, rlm_post, AssistantMessage(content="ok")])
-        is None
+        == "post_compaction"
+    )
+    assert (
+        rlm.compaction_boundary(
+            [
+                sys_msg,
+                rlm_post,
+                AssistantMessage(content="ok"),
+                UserMessage(content=_RLM_PRE_COMPACTION_PREFIX),
+            ]
+        )
+        == "pre_compaction"
     )
 
     # Default Harness returns None.
@@ -859,12 +892,29 @@ async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
     assert post_ckpt.session is not None
     assert post_ckpt.session["fork_tag"] == "post_compaction"
     assert "" not in post_ckpt.session["compaction_cycles"]
+    assert "" in post_ckpt.session["post_compaction_captured"]
     assert (
         "0::retry:/v1/chat/completions:post1" in post_ckpt.session["fork_captured_keys"]
     )
 
+    # 4b. Subsequent post-compaction turns in the same compaction cycle do NOT capture
+    #     duplicate post_compaction checkpoints.
+    await run._on_before_turn(
+        [
+            *post_msgs,
+            AssistantMessage(content="continuing work"),
+            UserMessage(content="next user turn"),
+        ],
+        ("explicit:req-post-turn2", "retry:/v1/chat/completions:post2"),
+        None,
+    )
+    assert backend.snapshots_taken == 2
+    assert len(run.fork_checkpoints) == 2
+
     # 5. Restored child from post_ckpt skips re-snapshotting the replayed post_compaction
-    #    request, then captures a fresh pre_compaction on a second compaction later!
+    #    request and later post-compaction turns, then captures a fresh pre_compaction
+    #    and post_compaction (including a fallback prompt with preserved AssistantMessage)
+    #    on a second compaction cycle!
     child_post, child_post_backend, child_post_hs = _make_idle_memory_rollout(
         memory=True
     )
@@ -880,9 +930,15 @@ async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
         ("explicit:replay-post-new", "retry:/v1/chat/completions:post1"),
         None,
     )
+    await child_post._on_before_turn(
+        [*post_msgs, AssistantMessage(content="turn 2"), UserMessage(content="go")],
+        ("explicit:child-post-turn2", "retry:/v1/chat/completions:child-t2"),
+        None,
+    )
     assert child_post_backend.snapshots_taken == 0
 
-    # Normal turn + second compaction in the restored child captures a new pre_compaction!
+    # Normal turn + second compaction in the restored child captures a new pre_compaction
+    # and resets post_compaction capture for the new cycle.
     pre2_msgs = [
         sys_msg,
         UserMessage(content=POST_COMPACTION_FRAMING + "\n\nhandoff summary"),
@@ -896,6 +952,42 @@ async def test_compaction_fork_points_capture_dedup_restore_and_second_cycle():
     assert len(child_post.fork_checkpoints) == 1
     assert child_post.fork_checkpoints[0].session is not None
     assert child_post.fork_checkpoints[0].session["fork_tag"] == "pre_compaction"
+
+    # Fallback post-compaction prompt preserving an AssistantMessage + ToolMessage suffix
+    # after `messages[:last_good]` MUST capture the post_compaction checkpoint once.
+    fallback_post_msgs = [
+        sys_msg,
+        UserMessage(content=POST_COMPACTION_FRAMING + "\n\nsecond handoff summary"),
+        AssistantMessage(
+            content="",
+            tool_calls=[
+                ToolCall(id="call_fb", name="bash", arguments='{"command":"ls"}')
+            ],
+        ),
+        ToolMessage(tool_call_id="call_fb", name="bash", content="big output"),
+    ]
+    await child_post._on_before_turn(
+        fallback_post_msgs,
+        ("explicit:req-post-2-fb", "retry:/v1/chat/completions:post2-fb"),
+        None,
+    )
+    assert child_post_backend.snapshots_taken == 2
+    assert len(child_post.fork_checkpoints) == 2
+    assert child_post.fork_checkpoints[1].session is not None
+    assert child_post.fork_checkpoints[1].session["fork_tag"] == "post_compaction"
+
+    # Follow-up turn after fallback post-compaction does NOT capture another checkpoint.
+    await child_post._on_before_turn(
+        [
+            *fallback_post_msgs,
+            AssistantMessage(content="next"),
+            UserMessage(content="ok"),
+        ],
+        ("explicit:req-post-2-t2", "retry:/v1/chat/completions:post2-t2"),
+        None,
+    )
+    assert child_post_backend.snapshots_taken == 2
+    assert len(child_post.fork_checkpoints) == 2
 
 
 async def test_compaction_fork_points_snapshot_failure_is_non_fatal_and_rolls_back():

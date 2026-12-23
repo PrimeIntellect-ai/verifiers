@@ -718,7 +718,11 @@ class Rollout:
                 )
                 # The relays the restored harness reaches its tool server VMs by.
                 held = (
-                    self._restore.session["live"].get("tools", {}) if restored else {}
+                    self._restore.session["live"].get("tools", {})
+                    if restored
+                    and self._restore is not None
+                    and self._restore.session is not None
+                    else {}
                 )
                 self._urls = await self._stack.enter_async_context(
                     serve_tools(
@@ -1240,7 +1244,9 @@ class Rollout:
         boundaries immediately before upstream model sampling."""
         boundary = self.harness.compaction_boundary(messages)
         scope = agent_session_id or ""
-        if boundary != "pre_compaction":
+        if boundary == "pre_compaction":
+            self._session.post_compaction_captured.discard(scope)
+        else:
             self._session.compaction_cycles.discard(scope)
         if (
             boundary is None
@@ -1261,6 +1267,11 @@ class Rollout:
                 and scope in self._session.compaction_cycles
             ):
                 return
+            if (
+                boundary == "post_compaction"
+                and scope in self._session.post_compaction_captured
+            ):
+                return
             scoped_keys = [f"{len(scope)}:{scope}:{k}" for k in keys]
             if any(k in self._session.fork_captured_keys for k in scoped_keys):
                 return
@@ -1269,9 +1280,13 @@ class Rollout:
             ]
             self._session.fork_captured_keys.update(added_keys)
             entered_cycle = False
+            entered_post = False
             if boundary == "pre_compaction":
                 self._session.compaction_cycles.add(scope)
                 entered_cycle = True
+            elif boundary == "post_compaction":
+                self._session.post_compaction_captured.add(scope)
+                entered_post = True
             try:
                 checkpoint = await self._take_snapshot(pinned=True, wait_capture=True)
             except Exception:
@@ -1291,6 +1306,8 @@ class Rollout:
                     self._session.fork_captured_keys.discard(key)
                 if entered_cycle:
                     self._session.compaction_cycles.discard(scope)
+                if entered_post:
+                    self._session.post_compaction_captured.discard(scope)
                 return
             checkpoint.session["fork_tag"] = boundary
             self.fork_checkpoints.append(checkpoint)
