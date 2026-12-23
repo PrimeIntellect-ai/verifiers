@@ -352,18 +352,37 @@ class ExecutionConnection:
         for task in self._active_mutations:
             task.cancel()
         deadline = asyncio.get_running_loop().time() + 10
-        pending: set[asyncio.Future[Any]] = set()
+        timed_out = False
         if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=10)
-        remaining = deadline - asyncio.get_running_loop().time()
-        if not pending and remaining > 0 and self.workers:
-            stop_tasks = [
-                asyncio.create_task(worker.stop()) for worker in self.workers.values()
-            ]
-            _, pending = await asyncio.wait(stop_tasks, timeout=remaining)
-            for stop_task in pending:
-                stop_task.cancel()
-        if pending:
+            done, pending = await asyncio.wait(tasks, timeout=10)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+            for task in pending:
+                task.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
+                )
+            timed_out = bool(pending)
+        if self.workers:
+            remaining = deadline - asyncio.get_running_loop().time()
+            budget = remaining if timed_out else max(remaining, 1.0)
+            if budget <= 0:
+                timed_out = True
+            else:
+                stop_tasks = [
+                    asyncio.create_task(worker.stop())
+                    for worker in self.workers.values()
+                ]
+                done, pending = await asyncio.wait(stop_tasks, timeout=budget)
+                if pending:
+                    timed_out = True
+                    for stop_task in pending:
+                        stop_task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for stop_task in done:
+                    if not stop_task.cancelled():
+                        stop_task.exception()
+        if timed_out:
             logger.warning(
                 "Timed out waiting for split workers to exit",
                 exc_info=logger.isEnabledFor(logging.DEBUG),

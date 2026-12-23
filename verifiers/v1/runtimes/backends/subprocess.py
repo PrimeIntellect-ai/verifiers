@@ -94,12 +94,18 @@ class SubprocessProcess(RuntimeProcess):
         signal_process(self._process, signal.SIGTERM)
 
     async def kill(self) -> None:
+        if self._process.returncode is not None:
+            return
         signal_process(self._process, signal.SIGKILL)
         transport = getattr(self._process, "_transport", None)
-        if transport is not None:
-            for fd in (0, 1, 2):
-                if (pipe := transport.get_pipe_transport(fd)) is not None:
-                    pipe.close()
+        for fd, stream in ((1, self._process.stdout), (2, self._process.stderr)):
+            if stream is not None:
+                stream._limit = 16 * 1024 * 1024
+            if (
+                transport is not None
+                and (pipe := transport.get_pipe_transport(fd)) is not None
+            ):
+                pipe.resume_reading()
 
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.

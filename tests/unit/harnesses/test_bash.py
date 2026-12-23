@@ -634,6 +634,8 @@ async def test_execution_kill_with_full_pipe_and_shielded_aclose_do_not_hang(
             conn.handle({"operation": "kill", "process_id": "full-pipe"}), 3
         )
         assert killed["exit_code"] != 0
+        chunks = [chunk async for _, chunk in conn.iter_stream("full-pipe", "stdout")]
+        assert b"".join(chunks) != b""
 
         blocked = asyncio.Event()
 
