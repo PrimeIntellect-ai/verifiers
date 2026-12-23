@@ -3,16 +3,21 @@
 import hashlib
 import io
 import json
+import shlex
 import tarfile
 from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.configs.harness import DialectName, HarnessConfig
+from verifiers.v1.configs.harness import DialectName
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.launch import (
+    SyscallProxyConfig,
+    local_exec,
+    stage_supervisor,
+)
 from verifiers.v1.harnesses.utils.pi import install_wrapper, prepare_pi_args
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes.execution import ExecutionConnection
@@ -20,22 +25,15 @@ from verifiers.v1.runtimes.worker_install import download
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 
-GITHUB_RELEASE_URL = (
-    "https://github.com/PrimeIntellect-ai/prime-agent/releases/download"
+PRIME_AGENT_COMMIT: Literal["a554686d7bc867fa2d4789e0c3c6da54e04b8e5a"] = (
+    "a554686d7bc867fa2d4789e0c3c6da54e04b8e5a"
 )
-PRIME_AGENT_COMMIT: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = (
-    "f607828c5d60fb5d49470f638a214855f30857ff"
-)
-PRIME_AGENT_VERSION = "0.10.10"
 PRIME_AGENT_DIR = "/var/tmp/vf-prime-agent"
 EXECUTOR_DIR = "/var/tmp/agent-tools/prime-agent-worker-{commit}"
 WORKER_PYTHON_VERSION = "3.11"
-# Platform-independent release tarball used on the host only to extract
-# `prime-agent-runtime` and bundled Python `skills/` when building the worker bundle.
-_RELEASE_SOURCE_TARBALL = f"prime-agent-{PRIME_AGENT_VERSION}-linux-x64.tar.gz"
-_RELEASE_SOURCE_SHA256 = (
-    "e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2"
-)
+# The broker in the image and the workspace REPL must speak the same protocol.
+_SOURCE_URL = "https://codeload.github.com/PrimeIntellect-ai/prime-agent/tar.gz"
+_SOURCE_SHA256 = "24367a404e0cd0cd7ec67bafda28ccd7159d48faab44dda78f83fb8b8cffd66b"
 _KERNEL_EXTRA_PACKAGES = (
     "dill",
     "requests",
@@ -56,26 +54,10 @@ LIFECYCLE_META_NAMESPACE = "ai.primeintellect.prime-agent"
 KEY_VAR = "PRIME_AGENT_INTERCEPT_KEY"
 ENV_AGENT_DIR = "PRIME_AGENT_CODING_AGENT_DIR"
 
-_KERNEL = r"""
-import rlm, rlm.mcp as _mcp, rlm.repl as _repl
 
-_mcp.list_tools = lambda server: rlm.host_request("mcp.tools", {"server": server})
-_mcp.call_tool = lambda server, tool, arguments=None: rlm.host_request(
-    "mcp.call", {"server": server, "tool": tool, "arguments": arguments}
-)
-_mcp.describe_tool = lambda connection_id, tool: rlm.host_request(
-    "mcp.describe", {"server": connection_id, "tool": tool}
-)
-_mcp.search_tools = lambda query, connection_id=None, limit=20: rlm.host_request(
-    "mcp.search", {"query": query, "server": connection_id, "limit": limit}
-)
-_repl.main()
-"""
-
-
-class PrimeAgentHarnessConfig(HarnessConfig):
-    commit: Literal["f607828c5d60fb5d49470f638a214855f30857ff"] = PRIME_AGENT_COMMIT
-    """Prime Agent release commit used by the harness image."""
+class PrimeAgentHarnessConfig(SyscallProxyConfig):
+    commit: Literal["a554686d7bc867fa2d4789e0c3c6da54e04b8e5a"] = PRIME_AGENT_COMMIT
+    """Prime Agent runtime commit used by the harness image and workspace kernel."""
 
     autonomous: bool = False
     """Enable Prime Agent's autonomous continuation loop."""
@@ -137,13 +119,12 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
         """Stage a host-built relocatable kernel bundle in the worker sandbox without uv or Python."""
 
         def prepare_requirements(sources_dir: Path) -> list[str]:
-            root = sources_dir / "prime-agent"
-            version = f"{GITHUB_RELEASE_URL}/v{PRIME_AGENT_VERSION}"
-            release = download(f"{version}/{_RELEASE_SOURCE_TARBALL}")
-            if hashlib.sha256(release).hexdigest() != _RELEASE_SOURCE_SHA256:
-                raise HarnessError("Prime Agent worker release checksum mismatch")
-            with tarfile.open(fileobj=io.BytesIO(release), mode="r:gz") as tar:
-                tar.extractall(root, filter="data")
+            root = sources_dir / f"prime-agent-{self.config.commit}"
+            source = download(f"{_SOURCE_URL}/{self.config.commit}")
+            if hashlib.sha256(source).hexdigest() != _SOURCE_SHA256:
+                raise HarnessError("Prime Agent runtime checksum mismatch")
+            with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as tar:
+                tar.extractall(sources_dir, filter="data")
             skills = sorted(root.glob("skills/*/pyproject.toml"))
             return [
                 str(root / "prime-agent-runtime"),
@@ -151,17 +132,17 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 *(str(skill.parent) for skill in skills),
             ]
 
+        await connection.register_process_worker()
         python = await install_python_worker_bundle(
             connection.runtime.with_user(None),
             directory=EXECUTOR_DIR.format(commit=self.config.commit),
             python_version=WORKER_PYTHON_VERSION,
             requirements=prepare_requirements,
         )
-        connection.register("prime_agent", [*python, "-c", _KERNEL], {})
-        # The pinned CLI also issues one-line import checks (-P -s -c).
-        # Check the interpreter and installed packages the kernel will use.
-        probe = 'IFS= read -r code; exec "$@" -c "$code" >/dev/null 2>&1'
-        connection.register("prime_probe", ["sh", "-ec", probe, "sh", *python], {})
+        await connection.runtime.write(
+            f"{connection.worker_home}/python",
+            f'exec {shlex.join(python)} "$@"\n'.encode(),
+        )
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
@@ -180,13 +161,15 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             provider_override="prime-inference" if internal else None,
         )
         bindir = f"{PRIME_AGENT_DIR}/{self.config.commit}/bin"
+        executable = f"{bindir}/prime-agent"
+        socket = f"{env.agent_dir}/daemon.sock"
         args = [
-            f"{bindir}/prime-agent",
+            executable,
             "--mode",
             "acp",
             "--no-session",
             "--daemon-socket",
-            f"{env.agent_dir}/daemon.sock",
+            socket,
             "--offline",
             *options,
         ]
@@ -205,24 +188,49 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 ),
             ]
 
-        command = await worker_command(
-            env,
-            "prime_agent",
-            protocol="prime",
-            # The supervisor only needs the CLI's bundled MCP client.
-            module_dir=f"{bindir}/prime-agent-runtime/src",
-            mcp_configs=self.config.mcp_servers(
-                env.mcp, type="http", credentialSource="acp"
-            ),
+        settings = await env.write_agent_file(
+            "kernel.json",
+            {
+                "python": ["/bin/sh", f"{env.bridge.worker_home}/python"],
+                "mcp_servers": self.config.mcp_servers(
+                    env.mcp, type="http", credentialSource="acp"
+                ),
+            },
         )
+        broker = [
+            "/usr/local/bin/python3",
+            "-I",
+            f"{bindir}/prime-agent-runtime/src/rlm/workspace.py",
+            settings,
+        ]
+        wrapper = await install_wrapper(env, "kernel-python", broker)
+        # The CLI spawns a daemon, then a session worker. Only the trusted
+        # broker stays with them; its interpreter probes and REPL run remotely.
+        edges = [
+            local_exec(
+                "root",
+                "daemon",
+                executable,
+                "--mode",
+                "daemon",
+                "--daemon-socket",
+                socket,
+            ),
+            local_exec("daemon", "worker", executable, "worker"),
+            local_exec("worker", "wrapper", wrapper, "-P", "-s", prefix=True),
+            local_exec("wrapper", "broker", *broker, "-P", "-s", prefix=True),
+        ]
         process_env = {
             **self.config.resolved_env,
             KEY_VAR: env.secret,
             ENV_AGENT_DIR: env.agent_dir,
             "TMPDIR": env.agent_dir,
             "PRIME_AGENT_TELEMETRY": "0",
-            "PRIME_AGENT_KERNEL_PYTHON": await install_wrapper(
-                env, "kernel-python", command
-            ),
+            "PRIME_AGENT_KERNEL_PYTHON": wrapper,
         }
-        return ACPConfig(env=process_env, command=args, prompt=prompt, mcp={})
+        return ACPConfig(
+            env=process_env,
+            command=await stage_supervisor(env, args, edges),
+            prompt=prompt,
+            mcp={},
+        )

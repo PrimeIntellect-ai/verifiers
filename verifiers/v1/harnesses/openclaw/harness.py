@@ -238,7 +238,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             config.setdefault("skills", {})["allowBundled"] = []
         plugin = Path(__file__).with_name("gate.mjs")
         await asyncio.gather(
-            stage_node_gate(env, gate_dir, plugin, shell=self.HARNESS_TARGET),
+            stage_node_gate(env, gate_dir, plugin),
             env.write_agent_file("execution-gate/openclaw.plugin.json", GATE_MANIFEST),
             env.write_agent_file("openclaw.json", config),
             self.install_skills(env),
@@ -253,7 +253,7 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             "NO_COLOR": "1",
             "OPENCLAW_GATEWAY_PORT": "18789",
         }
-        edges = await self._launchers(env, process_env) if self._proxy else []
+        edges = await self._launchers(env, process_env)
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.
         return await self._acp(

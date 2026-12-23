@@ -1,6 +1,3 @@
-import asyncio
-import json
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -11,43 +8,7 @@ from pydantic import model_validator
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
 from verifiers.v1.harnesses.utils.launch import ChatHarness
-from verifiers.v1.harnesses.utils.remote_shell import collect_tool_output
-from verifiers.v1.runtimes.base import collect_process
 from verifiers.v1.runtimes.execution import ExecutionConnection
-from verifiers.v1.types import ToolCall, ToolMessage
-
-
-@dataclass
-class _BrowserRemoteTools:
-    connection: ExecutionConnection
-    native_tools = frozenset({"browser"})
-
-    async def aclose(self) -> None:
-        pass
-
-    async def __call__(self, call: ToolCall) -> ToolMessage:
-        try:
-            code = json.loads(call.arguments)["code"]
-        except (json.JSONDecodeError, KeyError, TypeError):
-            code = None
-        if call.name != "browser" or not isinstance(code, str):
-            content = "error: expected a browser call with a string code argument"
-        else:
-            # One JSON line works for multiline code of any length without putting
-            # model input in a command line or a worker-controlled file path.
-            try:
-                async with asyncio.timeout(3600):
-                    process = await self.connection.exec_worker("browser")
-                    result = await collect_process(
-                        process,
-                        collect=collect_tool_output,
-                        stdin=json.dumps(code).encode() + b"\n",
-                    )
-                content = result.stdout + result.stderr or "(no output)"
-            except TimeoutError:
-                content = "error: browser command timed out"
-        return ToolMessage(tool_call_id=call.id, name=call.name, content=content)
-
 
 PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 
@@ -114,9 +75,6 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
                 if key in ("BH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH")
             },
         )
-
-    def remote_tools(self, connection: ExecutionConnection) -> _BrowserRemoteTools:
-        return _BrowserRemoteTools(connection)
 
     def _launch_system_prompt(self, system: str | None) -> str:
         return "\n\n".join(p for p in (BROWSER_SYSTEM_PROMPT, system) if p)

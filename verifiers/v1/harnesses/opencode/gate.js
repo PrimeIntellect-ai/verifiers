@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect";
-import { asText, gate, isNative, ready } from "./gate_client.mjs";
+import { asText, gate, ready } from "./gate_client.mjs";
 
 // The plugin runtime exposes Effect, but not the private schema package.
 // Native hooks identify this recoverable error by its public Tool.Error tag.
@@ -22,8 +22,6 @@ export default {
       for (const { id } of editor.list()) {
         editor.update(id, (tool) => {
           const execute = tool.execute;
-          // The workspace shell returns content, with no local OpenCode job.
-          if (isNative(id)) delete tool.output;
           tool.execute = Effect.fn(function* (input, context) {
             const verdict = checked.get(context.id) ?? (yield* check(context.id, id, input));
             checked.delete(context.id);
@@ -45,10 +43,8 @@ export default {
       if (wrapped && event.execute === wrapped) return;
       const verdict = yield* check(event.id, event.tool, event.input);
       if (verdict.action === "stop") return yield* Effect.die(new Error(asText(verdict.content)));
-      // Some hooks omit the executor. Pass the workspace result to the
-      // transformed tool to preserve its content without a second request.
-      if (wrapped && event.execute === undefined &&
-          (verdict.action === "allow" || (verdict.action === "result" && isNative(event.tool)))) {
+      // Reuse approval when this hook omits the executor.
+      if (wrapped && event.execute === undefined && verdict.action === "allow") {
         checked.set(event.id, verdict);
       } else if (verdict.action !== "allow") {
         return yield* Effect.fail(new ToolError({ message: asText(verdict.content) }));

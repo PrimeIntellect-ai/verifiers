@@ -17,7 +17,6 @@ from verifiers.v1.harnesses.utils.launch import (
     local_exec,
     stage_node_gate,
     stage_supervisor,
-    worker_command,
 )
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
@@ -28,10 +27,11 @@ CODEX_DIR = "/var/tmp/vf-codex-{version}-{acp_version}"
 PACKAGES_DIR = f"{CODEX_DIR}/acp"
 ACP_VERSION = "2.16.1"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/codex-acp"
-EXECUTOR_DIR = "/var/tmp/agent-tools/codex-executor-{version}"
-NATIVE_EXECUTOR_BIN = f"{EXECUTOR_DIR}/bin/codex"
+NPM_DIR = f"{PACKAGES_DIR}/node_modules/@openai"
+# The x86-64 harness resolves helpers relative to its own binary. The relay
+# preserves that absolute path, even when the workspace has a different CPU.
+VENDOR_DIR = f"{NPM_DIR}/codex-linux-x64/vendor/x86_64-unknown-linux-musl"
 _LINUX_VENDOR = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
-_EXECUTOR_FILES = ("bin/codex", "codex-resources/bwrap", "codex-path/rg")
 
 
 GATE_HANDLER = {
@@ -61,6 +61,7 @@ class CodexHarnessConfig(SyscallProxyConfig):
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
     HARNESS_TARGET = "codex"
     APPENDS_SYSTEM_PROMPT = True
+    NEEDS_WORKSPACE_FS = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
     SUPPORTS_SKILLS = True
@@ -85,36 +86,23 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
-    @property
-    def needs_workspace_fs(self) -> bool:
-        return bool(self.config.process_proxy)
-
     async def setup_worker(self, connection: ExecutionConnection) -> None:
-        """Install the static musl Codex binary in the worker sandbox without Node or npm."""
-        if self.config.process_proxy:
-            await connection.register_process_worker()
-            return
+        # Model metadata can select Code Mode even when code_mode is false.
+        await connection.register_process_worker()
         target_root = connection.runtime.with_user(None)
         arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
         if not (vendor := _LINUX_VENDOR.get(arch)):
             raise HarnessError(
-                f"unsupported worker architecture for Codex executor: {arch!r}"
+                f"unsupported workspace architecture for Codex Code Mode: {arch!r}"
             )
         cpu = "x86_64" if vendor == "x64" else "aarch64"
         version = self.config.version
-        directory = EXECUTOR_DIR.format(version=version)
-        native_bin = NATIVE_EXECUTOR_BIN.format(version=version)
         await install_worker(
             target_root,
-            directory=directory,
+            directory=VENDOR_DIR.format(version=version, acp_version=ACP_VERSION),
             url=f"https://registry.npmjs.org/@openai/codex/-/codex-{version}-linux-{vendor}.tgz",
             prefix=f"package/vendor/{cpu}-unknown-linux-musl/",
-            files=_EXECUTOR_FILES,
-        )
-        connection.register(
-            "codex",
-            [native_bin, "exec-server", "--listen", "stdio"],
-            {"CODEX_MANAGED_PACKAGE_ROOT": directory, "CODEX_MANAGED_BY_NPM": "1"},
+            files=("bin/codex-code-mode-host",),
         )
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
@@ -122,21 +110,19 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         process_env = await self.build_env(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         command = ["node", ACP_BIN.format(**versions)]
-        if self.config.process_proxy:
-            npm = f"{PACKAGES_DIR.format(**versions)}/node_modules/@openai"
-            cli = f"{npm}/codex/bin/codex.js"
-            native = f"{npm}/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-            setup = "--codex-run-as-process-setup"
-            hook = str(GATE_HANDLER["command"])
-            gate = f"{env.agent_dir}/tool-gate/index.mjs"
-            edges = [
-                local_exec("root", "npm", "/usr/local/bin/node", cli, "app-server"),
-                local_exec("npm", "app", native, "app-server"),
-                local_exec("app", "setup", "/proc/self/exe", setup, prefix=True),
-                local_exec("app", "hook", "/bin/bash", "-c", hook),
-                local_exec("hook", "gate", "node", gate),
-            ]
-            command = await stage_supervisor(env, command, edges)
+        cli = f"{NPM_DIR.format(**versions)}/codex/bin/codex.js"
+        native = f"{VENDOR_DIR.format(**versions)}/bin/codex"
+        setup = "--codex-run-as-process-setup"
+        hook = str(GATE_HANDLER["command"])
+        gate = f"{env.agent_dir}/tool-gate/index.mjs"
+        edges = [
+            local_exec("root", "npm", "/usr/local/bin/node", cli, "app-server"),
+            local_exec("npm", "app", native, "app-server"),
+            local_exec("app", "setup", "/proc/self/exe", setup, prefix=True),
+            local_exec("app", "hook", "/bin/bash", "-c", hook),
+            local_exec("hook", "gate", "node", gate),
+        ]
+        command = await stage_supervisor(env, command, edges)
         air = {"version": 1, "capabilities": ["sessionFailure"]}
         return ACPConfig(
             env=process_env,
@@ -149,20 +135,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             session_title=f"Verifiers rollout {env.trace.id}",
             client_capabilities={"_meta": {"jetbrains": {"air": air}}},
         )
-
-    async def _configure_worker(self, env: ExecutionEnv) -> None:
-        if self.config.process_proxy:
-            return
-        # The pinned native environment provider routes every filesystem and
-        # process operation through this stdio worker. Removing the local
-        # environment also prevents explicit environment_id="local" fallback.
-        program, *args = await worker_command(env, "codex", protocol="codex")
-        environments = {
-            "default": "task",
-            "include_local": False,
-            "environments": [{"id": "task", "program": program, "args": args}],
-        }
-        await env.write_agent_file("environments.toml", tomli_w.dumps(environments))
 
     async def build_env(self, env: ExecutionEnv) -> dict[str, str]:
         home = env.agent_dir
@@ -205,7 +177,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             stage_node_gate(
                 env, f"{home}/tool-gate", Path(__file__).with_name("gate.mjs")
             ),
-            self._configure_worker(env),
             env.write_agent_file("config.toml", tomli_w.dumps(settings)),
         )
         disabled = set(self.config.disabled_tools or ())

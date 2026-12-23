@@ -1,6 +1,7 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
+import shlex
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,11 +16,10 @@ from pydantic import (
 from pydantic_config import BaseConfig
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.launch import SyscallProxyConfig, stage_supervisor
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
@@ -67,10 +67,10 @@ class CompactionConfig(BaseConfig):
     nano-rlm's default (5). Set 1 for training without summary resampling."""
 
 
-class RLMHarnessConfig(HarnessConfig):
+class RLMHarnessConfig(SyscallProxyConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="b0e934c3262c84682667293c31f4978d7bc4d51e", min_length=1
+        default="4ab9621ae519b6212217fddbd4a6c87e83cca12a", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
@@ -163,7 +163,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         return hasher.hexdigest()[:24]
 
     async def setup_worker(self, connection: ExecutionConnection) -> None:
+        await connection.register_process_worker()
         workspace = connection.runtime
+        home = connection.worker_home
         skill_packages = [
             skill.resolve()
             for skill in self.config.skills
@@ -187,7 +189,6 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         ]
         if runtime_skills:
             # Editable installs must never mutate the reusable workspace bundle.
-            home = connection.worker_home
             python[-1] = f"{home}/venv"
             script = """
                 cache=$1; home=$2; shift 2
@@ -220,12 +221,13 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                     f"Async tools pre-imported in IPython: {', '.join(names)}. "
                     "Use help(tool) for its signature."
                 )
-        connection.register(
-            "rlm",
-            [*python, "-m", "rlm.execution"],
-            {"RLM_HOME": connection.worker_home},
-            keep_detached=True,
-        )
+        # vf-worker gives the child a new process group. Mark that group, not
+        # the relay's, so grading can still reach detached workspace services.
+        script = f"""read -r pid name state parent group rest </proc/self/stat
+export VF_EXEC_ID="$VF_EXEC_ID:$group" RLM_HOME={shlex.quote(home)}
+exec {shlex.join(python)} -m rlm.execution
+"""
+        await workspace.write(f"{home}/kernel", script.encode())
 
     def _policy(self, runtime: Runtime) -> dict[str, Any]:
         # Omit unset options so nano-rlm supplies its own defaults.
@@ -282,7 +284,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "leaf_append_to_system_prompt": config.leaf_append_to_system_prompt,
             "skills": list(config.builtin_skills),
             "kernel_env": dict(env.workspace.env),
-            "execution_command": await worker_command(env, "rlm", protocol="rlm"),
+            "execution_command": ["/bin/sh", f"{home}/kernel"],
+            "execution_gate": {"url": env.gate_url, "token": env.secret},
             "execution_cwd": env.workspace.info.workdir,
             "search_api_key": process_env.get("SERPER_API_KEY"),
         }
@@ -298,7 +301,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         version = hashlib.sha256(config.version.encode()).hexdigest()
         return ACPConfig(
             env=process_env,
-            command=[f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
+            command=await stage_supervisor(
+                env, [f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"]
+            ),
             prompt=prompt,
             required_agent_metadata="ai.prime.rlm/execution-v1",
             session_meta={RLM_RUNTIME_METADATA_KEY: payload},

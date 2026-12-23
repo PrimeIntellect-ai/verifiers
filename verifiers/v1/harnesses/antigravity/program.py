@@ -33,13 +33,6 @@ def main() -> None:
             print(json.dumps({"decision": "allow"}))
             return
         reason = decision["message"]["content"]
-        # Antigravity reports even a completed remote command via a denial.
-        if (
-            decision["action"] == "result"
-            and isinstance(reason, str)
-            and not reason.strip()
-        ):
-            reason = "(command succeeded with no output)"
         deny(reason if isinstance(reason, str) else json.dumps(reason or ""))
     except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
         deny(str(error))

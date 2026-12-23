@@ -87,7 +87,6 @@ if TYPE_CHECKING:
     from verifiers.v1.harness import ExecutionEnv as ExecutionEnv
     from verifiers.v1.harness import Harness as Harness
     from verifiers.v1.harness import HarnessSession as HarnessSession
-    from verifiers.v1.harness import RemoteToolHandler as RemoteToolHandler
     from verifiers.v1.judge import Judge as Judge
     from verifiers.v1.judge import JudgeResponse as JudgeResponse
     from verifiers.v1.judge import JudgeView as JudgeView
@@ -251,7 +250,7 @@ _EXPORTS = {
     ),
     "verifiers.v1.grading": "grade_submission",
     "verifiers.v1.graph": "MessageNode",
-    "verifiers.v1.harness": "ExecutionEnv Harness HarnessSession RemoteToolHandler",
+    "verifiers.v1.harness": "ExecutionEnv Harness HarnessSession",
     "verifiers.v1.judge": "Judge JudgeResponse JudgeView",
     "verifiers.v1.judges": (
         "Criterion DecisionJudge DecisionJudgeConfig ReferenceJudge "

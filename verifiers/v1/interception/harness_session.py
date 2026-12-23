@@ -327,19 +327,15 @@ class HarnessSessionServer:
         if self.fuse_mount is not None:
             with contextlib.suppress(Exception):
                 await self.fuse_mount.unmount()
-        # Give worker cleanup its own chance even if the workspace stops
-        # answering shell calls. A shielded process start can outlive cancellation.
-        handlers = self.session.remote_tool_handler, self.session.execution_bridge
-        cleanup = [asyncio.create_task(h.aclose()) for h in handlers if h is not None]
-        if cleanup:
-            done, pending = await asyncio.wait(cleanup, timeout=_REAP_SECONDS)
-            for task in done:
-                if not task.cancelled() and (error := task.exception()):
-                    logger.warning("Workspace cleanup failed: %s", type(error).__name__)
+        # A shielded worker launch can outlive cancellation when the workspace dies.
+        if bridge := self.session.execution_bridge:
+            task = asyncio.create_task(bridge.aclose())
+            _, pending = await asyncio.wait([task], timeout=_REAP_SECONDS)
             if pending:
                 logger.warning("Timed out closing workspace workers")
-                for task in pending:
-                    task.cancel()
+                task.cancel()
+            elif not task.cancelled() and (error := task.exception()):
+                logger.warning("Workspace cleanup failed: %s", type(error).__name__)
 
     async def stop(self) -> None:
         await self._release_workspace()
@@ -736,7 +732,6 @@ async def _build_daemon_session(
         trace=trace,
         network_policy=NetworkPolicyConfig.model_validate(boot["network_policy"]),
         limits=RolloutLimits(**boot["limits"]),
-        remote_tool_handler=harness.remote_tools(bridge),
         execution_bridge=bridge,
         workspace_root=ws_info["workdir"] if fs_worker else None,
     )

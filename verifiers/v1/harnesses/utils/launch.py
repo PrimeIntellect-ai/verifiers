@@ -4,6 +4,7 @@ import json
 import zipfile
 from abc import abstractmethod
 from collections.abc import Sequence
+from fnmatch import fnmatchcase
 from pathlib import Path
 from types import ModuleType
 from typing import Literal, TypeVar
@@ -18,16 +19,13 @@ from verifiers.v1.dialects import chat_stream
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import (
+    chat_tools,
     compaction,
     core,
     execution_bridge,
     gate_client,
     mcp,
     process_proxy,
-)
-from verifiers.v1.harnesses.utils.remote_shell import (
-    WorkspaceShellTools,
-    shell_tool_names,
 )
 from verifiers.v1.runtimes import ProgramResult, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
@@ -38,7 +36,14 @@ from verifiers.v1.types import Messages
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 CHAT_PROGRAM = python_program(
-    core, session_client, mcp, compaction, errors, chat_stream
+    core,
+    session_client,
+    execution_bridge,
+    chat_tools,
+    mcp,
+    compaction,
+    errors,
+    chat_stream,
 )
 
 
@@ -55,12 +60,6 @@ class CompactionConfig(BaseConfig):
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
-def _native_tools(env: ExecutionEnv, shell: str | None) -> list[str]:
-    if not shell or "process" in env.bridge.commands:
-        return []
-    return sorted(shell_tool_names(shell))
-
-
 async def stage_tool_program(
     env: ExecutionEnv, target: str, *, python: str | None = None, **options
 ) -> list[str]:
@@ -73,21 +72,17 @@ async def stage_tool_program(
         {
             "api_key": env.secret,
             "gate_url": env.gate_url,
-            "native_tools": _native_tools(env, name),
             **options,
         },
         python=python,
     )
 
 
-async def stage_node_gate(
-    env: ExecutionEnv, root: str, plugin: Path, *, shell: str | None = None
-) -> None:
+async def stage_node_gate(env: ExecutionEnv, root: str, plugin: Path) -> None:
     """Install a native plugin and its private connection settings in the harness."""
     settings = {
         "url": env.gate_url,
         "secret": env.secret,
-        "native": _native_tools(env, shell),
         # OpenClaw loads a private copy of the plugin in a different directory.
         "readyFile": f"{root}/ready",
     }
@@ -99,37 +94,23 @@ async def stage_node_gate(
     )
 
 
-async def worker_command(
-    env: ExecutionEnv,
-    worker: str,
-    *,
-    protocol: Literal["raw", "rlm", "prime", "codex"],
-    mcp_configs: dict[str, dict] | None = None,
-    module_dir: str | None = None,
-) -> list[str]:
-    """Connect the agent's stdio to a registered worker in the workspace."""
+async def worker_command(env: ExecutionEnv, worker: str) -> list[str]:
+    """Relay a registered workspace worker's standard streams."""
     return await stage_program(
         env.harness,
         python_program(execution_bridge, session_client),
-        {
-            "base_url": env.base_url,
-            "secret": env.secret,
-            "worker": worker,
-            "protocol": protocol,
-            "mcp_configs": mcp_configs or {},
-            "module_dir": module_dir,
-        },
+        {"base_url": env.base_url, "secret": env.secret, "worker": worker},
     )
 
 
 class SyscallProxyConfig(HarnessConfig):
-    process_proxy: Literal[False, "syscall"] = False
-    """Experimental Linux x86-64 routing of child execs to the workspace."""
+    process_proxy: Literal["syscall"] = "syscall"
+    """Native child processes must run in the workspace."""
 
 
 class ProcessProxyConfig(HarnessConfig):
-    process_proxy: bool | Literal["syscall"] = False
-    """Route supported native tool subprocesses through the workspace execution bridge."""
+    process_proxy: Literal[True, "syscall"] = "syscall"
+    """Set true to use the harness's explicit launch hooks instead of tracing."""
 
 
 async def stage_process_proxy(
@@ -190,30 +171,12 @@ class MountedACPHarness(ACPHarness[ConfigT]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
+    REQUIRES_SAMPLED_TOOLS = True
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
-    @property
-    def _proxy(self) -> bool | Literal["syscall"]:
-        if isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig)):
-            return self.config.process_proxy
-        return False
-
     async def setup_worker(self, connection: ExecutionConnection) -> None:
-        if self._proxy:
-            await connection.register_process_worker()
-
-    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
-        handler = WorkspaceShellTools(
-            connection.runtime,
-            self.HARNESS_TARGET.replace("-", "_"),
-            tuple(self.config.disabled_tools or ()),
-        )
-        if self._proxy:
-            # Still require a sampled, approved call. Leave execution to the
-            # native tool so the gate doesn't also run the command itself.
-            handler.native_tools = frozenset()
-        return handler
+        await connection.register_process_worker()
 
     async def _acp(
         self,
@@ -225,7 +188,10 @@ class MountedACPHarness(ACPHarness[ConfigT]):
         **session,
     ) -> ACPConfig:
         """Apply common CLI launch settings after staging the agent's own files."""
-        if self._proxy == "syscall":
+        if not (
+            isinstance(self.config, ProcessProxyConfig)
+            and self.config.process_proxy is True
+        ):
             command = await stage_supervisor(env, command, edges, adapter)
         # Agents which consumed the system prompt themselves pass the user prompt.
         if "prompt" not in session:
@@ -242,6 +208,7 @@ class ChatHarness(Harness[ConfigT]):
     SUPPORTS_MCP = True
     SUPPORTS_RESUME = True
     SUPPORTS_TOOL_INTERCEPTION = True
+    REQUIRES_SAMPLED_TOOLS = True
 
     @abstractmethod
     def _chat_options(self) -> tuple[str | None, list[str], CompactionConfig | None]:
@@ -283,7 +250,13 @@ async def launch_chat_program(
         api_key=env.secret,
         model=env.ctx.model,
         messages=messages,
-        tools=list(tools),
+        tools=[
+            name
+            for name in tools
+            if not any(
+                fnmatchcase(name, pattern) for pattern in config.disabled_tools or ()
+            )
+        ],
         edit_root=env.workspace.info.workdir if "edit" in tools else None,
         compaction=policy.model_dump(exclude_none=True) if policy is not None else None,
         servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),

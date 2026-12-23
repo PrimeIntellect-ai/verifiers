@@ -41,11 +41,10 @@ def gated_dispatch(agent, state, ref, *, execute, begin_execution, **kwargs):
             callback()
 
     def checked(args):
-        # Keep remote terminal execution outside the start-order barrier.
         verdict = edit_verdict or gate(ref.name, args, ref.call_id)
         if verdict["action"] == "allow":
             return execute(args)
-        state.blocked = verdict["action"] == "deny"
+        state.blocked = True
         content = verdict["message"]["content"]
         return content if isinstance(content, str) else json.dumps(content)
 

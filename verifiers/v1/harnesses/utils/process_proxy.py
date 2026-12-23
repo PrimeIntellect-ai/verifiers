@@ -16,12 +16,10 @@ import tempfile
 import termios
 import tty
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-import httpx
-
-from verifiers.v1.harnesses.utils.execution_bridge import Bridge
+from verifiers.v1.harnesses.utils.execution_bridge import Bridge, packets
 from verifiers.v1.runtimes.session_client import SessionClient
 
 _STDIN_WINDOW = 16 * 1024 * 1024
@@ -145,19 +143,6 @@ async def _launch(bridge: Bridge, launch: dict, stdin: bool) -> None:
         await bridge.write(data)
 
 
-async def _events(bridge: Bridge) -> AsyncIterator[dict]:
-    buf = bytearray()
-    async for chunk in bridge.chunks("stdout"):
-        buf.extend(chunk)
-        while (end := buf.find(b"\n")) >= 0:
-            yield json.loads(buf[:end])
-            del buf[: end + 1]
-        if len(buf) > 24 * 1024 * 1024:
-            raise ValueError("oversized workspace event")
-    if buf:
-        raise ValueError("incomplete workspace event")
-
-
 async def _input(bridge: Bridge, drained: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
@@ -242,7 +227,7 @@ async def run_process(
     handles = launch.get("handles", [])
     cursors = handles or [item for item in launch.get("files", []) if item["fd"] == 0]
     token = launch.get("token")
-    bridge = Bridge(client, "raw", {})
+    bridge = Bridge(client)
     loop = asyncio.get_running_loop()
     files: dict[str, bytes] = {}
     remaining = 16 * 1024 * 1024
@@ -271,13 +256,8 @@ async def run_process(
                 attrs = original.copy()
                 attrs[1] &= ~termios.OPOST
                 termios.tcsetattr(terminal, termios.TCSANOW, attrs)
-        await bridge.rpc("open", worker="process")
-        async with asyncio.TaskGroup() as tasks:
-            # Native timeouts can SIGKILL this proxy. Establish the lifetime
-            # stream before starting anything that can outlive the proxy.
-            connected = asyncio.Event()
-            tasks.create_task(bridge.stderr(connected))
-            await connected.wait()
+        async with bridge.open("process"), asyncio.TaskGroup() as tasks:
+            await bridge.connect_stderr(tasks)
             stream_stdin = stdin and not stdin_file
             await _launch(
                 bridge, launch, stream_stdin or any(f["fd"] == 0 for f in cursors)
@@ -287,7 +267,7 @@ async def run_process(
                 sources.append(tasks.create_task(_input(bridge, drained)))
             if terminal is not None:
                 sources.append(tasks.create_task(_resize(bridge, changed, terminal)))
-            async for event in _events(bridge):
+            async for event in packets(bridge.chunks("stdout"), limit=24 * 1024 * 1024):
                 if "handoff" in event and token:
                     await asyncio.to_thread(_handoff, handles, token)
                     token = None
@@ -331,13 +311,14 @@ async def run_process(
             loop.remove_signal_handler(signal.SIGWINCH)
             with contextlib.suppress(termios.error):  # master already closed
                 termios.tcsetattr(terminal, termios.TCSANOW, original)
-        with contextlib.suppress(httpx.HTTPError, TimeoutError):
-            await asyncio.wait_for(bridge.rpc("release"), 5)
 
 
 async def relay_exec(client: SessionClient, root: Path, args: list[str]) -> int:
     metadata, executable, *argv = args
-    control, settings = json.loads(metadata)
+    control, settings, initial_cwd = json.loads(metadata)
+    # Without a mount, the two images can have different default directories.
+    # Inherit the worker's directory unless the launcher changed its own.
+    cwd = os.getcwd()
     # Don't consume ACP frames on inherited stdin. Dedicated regular files
     # need a workspace descriptor, not a pollable stream like a pipe or PTY.
     stdin = False
@@ -354,7 +335,7 @@ async def relay_exec(client: SessionClient, root: Path, args: list[str]) -> int:
         {
             "executable": executable,
             "argv": argv,
-            "cwd": os.getcwd(),
+            "cwd": "." if cwd == initial_cwd else cwd,
             "terminal_settings": settings,
         },
         root=root,
