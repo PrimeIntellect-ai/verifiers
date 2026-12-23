@@ -12,6 +12,7 @@ import hashlib
 import inspect
 import json
 import re
+import secrets
 import time
 from collections import Counter
 from collections.abc import (
@@ -333,6 +334,20 @@ class _FlowGate(asyncio.Event):
 
 
 @dataclass
+class CodexGateProbe:
+    """Startup PreToolUse self-test required before Codex's first model turn."""
+
+    prompt: str
+    call_id: str = field(
+        default_factory=lambda: f"call_vf_probe_{secrets.token_hex(8)}"
+    )
+    run_nonce: str = field(default_factory=lambda: secrets.token_hex(8))
+    deny_nonce: str = field(default_factory=lambda: secrets.token_hex(8))
+    gated: bool = False
+    verified: bool = False
+
+
+@dataclass
 class RolloutSession:
     route: ModelRoute
     trace: Trace
@@ -397,6 +412,8 @@ class RolloutSession:
     """Calls the harness's gate asked about before executing."""
     codex_version: str | None = None
     """The actual Codex harness pin. Other harnesses always require their own receipts."""
+    codex_gate_probe: CodexGateProbe | None = None
+    """Startup PreToolUse probe that must hit and be denied by `/tool` before turn 1."""
     codex_threads: dict[int, str] = field(default_factory=dict)
     """Native Codex thread IDs for matching hook events to sampled branches."""
     codex_compactions: dict[int, int | None] = field(default_factory=dict)
@@ -448,6 +465,9 @@ class RolloutSession:
 
         if isinstance(harness, CodexHarness):
             self.codex_version = harness.config.version
+            self.codex_gate_probe = CodexGateProbe(
+                prompt=f"vf-codex-gate-probe:{self.trace.id}"
+            )
         interceptors: dict[type, list[Callable]] = {
             Request: self.request_interceptors,
             Response: self.response_interceptors,
@@ -1358,6 +1378,22 @@ class RolloutSession:
         the nested tool gate."""
         if self.stopped:
             return {"action": "stop", "reason": self.trace.stop_condition}
+        probe = self.codex_gate_probe
+        if probe is not None and not probe.verified:
+            if tool_call_id != probe.call_id:
+                raise HarnessError(
+                    "Codex tool gate received a call before startup verification completed"
+                )
+            probe.gated = True
+            return {
+                "action": "deny",
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": probe.call_id,
+                    "name": name,
+                    "content": f"vf_probe_denied_{probe.deny_nonce}",
+                },
+            }
         # A compaction reply stays a physical leaf even when Codex discarded its calls.
         all_leaves = graph.leaves(self.trace)
         leaves = [
@@ -1439,7 +1475,7 @@ class RolloutSession:
         # Nested commands need one issuing turn. A workspace worker such as RLM
         # can also issue setup requests before the first model turn.
         if self.codex_version or not (
-            self.execution_bridge and self.execution_bridge.commands
+            self.execution_bridge and self.execution_bridge.enabled
         ):
             if len(leaves) != 1:
                 raise HarnessError(

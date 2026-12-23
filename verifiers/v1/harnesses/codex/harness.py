@@ -12,7 +12,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import stage_node_gate, worker_command
+from verifiers.v1.harnesses.utils.launch import (
+    stage_node_gate,
+    stage_supervisor,
+    stdio_gate_command,
+)
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
@@ -90,7 +94,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         cpu = "x86_64" if vendor == "x64" else "aarch64"
         version = self.config.version
         directory = EXECUTOR_DIR.format(version=version)
-        native_bin = NATIVE_EXECUTOR_BIN.format(version=version)
         await install_worker(
             target_root,
             directory=directory,
@@ -98,24 +101,32 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             prefix=f"package/vendor/{cpu}-unknown-linux-musl/",
             files=_EXECUTOR_FILES,
         )
-        connection.register(
-            "codex",
-            [native_bin, "exec-server", "--listen", "stdio"],
-            {"CODEX_MANAGED_PACKAGE_ROOT": directory, "CODEX_MANAGED_BY_NPM": "1"},
-        )
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(env.data)
         process_env = await self.build_env(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         air = {"version": 1, "capabilities": ["sessionFailure"]}
+        hook = str(GATE_HANDLER["command"])
+        launches = [
+            [shell, flag, hook]
+            for shell in ("/bin/bash", "/usr/bin/bash", "bash", "/bin/sh", "sh")
+            for flag in ("-c", "-lc")
+        ]
+        command = await stage_supervisor(
+            env,
+            ["node", ACP_BIN.format(**versions)],
+            *launches,
+            shared=self.readable_roots,
+        )
         return ACPConfig(
             env=process_env,
-            command=["node", ACP_BIN.format(**versions)],
+            command=command,
             prompt=prompt,
             # Codex reads MCP servers from the config written by build_env().
             mcp={},
             system_prompt=system_prompt,
+            gate_probe=f"vf-codex-gate-probe:{env.trace.id}",
             # An untitled session starts a separate model turn to generate a UI title.
             session_title=f"Verifiers rollout {env.trace.id}",
             client_capabilities={"_meta": {"jetbrains": {"air": air}}},
@@ -125,7 +136,19 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         # The pinned native environment provider routes every filesystem and
         # process operation through this stdio worker. Removing the local
         # environment also prevents explicit environment_id="local" fallback.
-        program, *args = await worker_command(env, "codex", protocol="codex")
+        version = self.config.version
+        directory = EXECUTOR_DIR.format(version=version)
+        native_bin = NATIVE_EXECUTOR_BIN.format(version=version)
+        worker_argv = [
+            "env",
+            f"CODEX_MANAGED_PACKAGE_ROOT={directory}",
+            "CODEX_MANAGED_BY_NPM=1",
+            native_bin,
+            "exec-server",
+            "--listen",
+            "stdio",
+        ]
+        program, *args = await stdio_gate_command(env, worker_argv, protocol="codex")
         environments = {
             "default": "task",
             "include_local": False,

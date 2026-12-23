@@ -24,10 +24,10 @@ When using native file tools, choose an absolute working directory such as `/app
 
 | Harness | Workspace access |
 | --- | --- |
-| Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity, Stirrup | Native tools on mounted files, child programs through the process proxy |
-| Mini-SWE-Agent | Native shell through the process proxy, no mount |
-| Bash | Shell worker, mounted files for `edit` |
-| Codex, RLM, Prime Agent, Browser Use | Dedicated workspace worker |
+| Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity, Stirrup | Native tools on mounted files, child programs through `vf-worker relay` |
+| Mini-SWE-Agent, Browser Use | Child programs through `vf-worker relay`, no mount |
+| Bash | Child programs through `vf-worker relay`, mounted files for `edit` |
+| Codex, RLM, Prime Agent | Workspace kernel launched through `vf-worker relay` behind a local `stdio_gate`, no mount |
 | Null | Optional task MCP servers |
 
 All of these run commands over the same `/execution` channel. `/tool` only decides whether a call may run. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
@@ -125,6 +125,6 @@ Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Client
 
 ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 
-Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Call `connection.register_process_worker()` to let the harness start workspace commands, then wrap the agent's command with `stage_supervisor` to route its child programs there. Subclasses of `MountedACPHarness` get both. Set `REQUIRES_SAMPLED_TOOLS` to refuse tool calls the model did not make.
+Provision workspace tool bundles in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Harnesses with `EXECUTES_CODE = True` enable `vf-worker exec` automatically (other callers such as tasksets call `await connection.enable()`), then wrap the agent's command with `stage_supervisor` so `vf-worker relay` routes child programs to the workspace. Subclasses of `MountedACPHarness` get both workspace mounting and `stage_supervisor`. Set `REQUIRES_SAMPLED_TOOLS` to refuse tool calls the model did not make.
 
 For programs that speak the Agent Client Protocol (ACP), you can subclass `vf.ACPHarness` in [`acp/__init__.py`](../verifiers/v1/acp/__init__.py). If a harness deterministically reformats earlier messages when re-sending conversation history (for example, dropping whitespace-only text blocks), override `replay_view(message, dialect)` so replayed turns match the existing trace branch rather than forking the message graph.

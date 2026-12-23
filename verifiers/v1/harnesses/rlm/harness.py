@@ -18,8 +18,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.install import (
+    install_python_worker_bundle,
+    python_worker_command,
+)
+from verifiers.v1.harnesses.utils.launch import stage_supervisor, stdio_gate_command
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
@@ -150,6 +153,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
     SUPPORTS_SKILLS = True
     SUPPORTS_TOOL_INTERCEPTION = True
     _python_skills: str | None = None
+    _worker_python: list[str] | None = None
 
     def _worker_cache_id(self, skill_packages: list[Path]) -> str:
         hasher = hashlib.sha256(f"rlm:{self.config.version}\0".encode())
@@ -220,12 +224,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                     f"Async tools pre-imported in IPython: {', '.join(names)}. "
                     "Use help(tool) for its signature."
                 )
-        connection.register(
-            "rlm",
-            [*python, "-m", "rlm.execution"],
-            {"RLM_HOME": connection.worker_home},
-            keep_detached=True,
-        )
+        self._worker_python = python
 
     def _policy(self, runtime: Runtime) -> dict[str, Any]:
         # Omit unset options so nano-rlm supplies its own defaults.
@@ -266,6 +265,18 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         system_prompt, prompt = self.resolve_prompt(env.data)
         home = env.bridge.worker_home
         await self.install_skills(env, f"{home}/skills")
+        python = self._worker_python
+        if python is None:
+            skill_packages = [
+                skill.resolve()
+                for skill in config.skills
+                if isinstance(skill, Path) and (skill / "pyproject.toml").is_file()
+            ]
+            directory = EXECUTOR_DIR.format(
+                digest=self._worker_cache_id(skill_packages)
+            )
+            python = python_worker_command(f"{directory}/venv")
+        worker_argv = ["env", f"RLM_HOME={home}", *python, "-m", "rlm.execution"]
         process_env = {**config.resolved_env, "RLM_HOME": home}
         provider = {"base_url": env.endpoint, "api_key": env.secret}
         if config.provider_max_retries is not None:
@@ -282,7 +293,9 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "leaf_append_to_system_prompt": config.leaf_append_to_system_prompt,
             "skills": list(config.builtin_skills),
             "kernel_env": dict(env.workspace.env),
-            "execution_command": await worker_command(env, "rlm", protocol="rlm"),
+            "execution_command": await stdio_gate_command(
+                env, worker_argv, protocol="rlm"
+            ),
             "execution_cwd": env.workspace.info.workdir,
             "search_api_key": process_env.get("SERPER_API_KEY"),
         }
@@ -296,9 +309,14 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if config.builtin_tools is not None:
             payload["builtin_tools"] = list(config.builtin_tools)
         version = hashlib.sha256(config.version.encode()).hexdigest()
+        command = await stage_supervisor(
+            env,
+            [f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
+            shared=self.readable_roots,
+        )
         return ACPConfig(
             env=process_env,
-            command=[f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
+            command=command,
             prompt=prompt,
             required_agent_metadata="ai.prime.rlm/execution-v1",
             session_meta={RLM_RUNTIME_METADATA_KEY: payload},

@@ -768,3 +768,136 @@ async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
     time_remaining = 0.02
     timed_out = await agent.run(SlowTask(data))
     assert timed_out.stop_condition == "agent_timeout" and not timed_out.errors
+
+
+async def test_codex_startup_probe_fails_closed_before_first_model_turn():
+    """Codex rejects model turns until its startup PreToolUse probe hits `/tool`,
+    is denied locally, and does not execute in the workspace."""
+    import httpx
+
+    from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
+    from verifiers.v1.interception import InterceptionServer
+
+    harness = CodexHarness(CodexHarnessConfig(id="codex"))
+    task = vf.Task(vf.TaskData(prompt="solve"))
+
+    async def make_session(server: InterceptionServer):
+        session = RolloutSession(
+            ModelRoute(ModelContext(model="gpt-5", client=EvalClientConfig())),
+            make_trace(),
+        )
+        session.bind_hooks(task, harness)
+        slot = server.register(session)
+        return session, slot
+
+    async with InterceptionServer() as server, httpx.AsyncClient() as http:
+        base = f"http://127.0.0.1:{server.port}"
+
+        # 1. Mismatched hook launch: `/tool` is never called and the probe runs.
+        session_bad, slot_bad = await make_session(server)
+        headers_bad = {"Authorization": f"Bearer {slot_bad.model_secret}"}
+        probe_bad = session_bad.codex_gate_probe
+        assert probe_bad is not None
+
+        # Real turn before probe verification is refused immediately.
+        early = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={"model": "gpt-5", "stream": False, "input": "real prompt"},
+        )
+        assert early.status_code == 400
+        assert isinstance(session_bad.error, HarnessError)
+        session_bad.error = None
+
+        r1 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": probe_bad.prompt,
+                "tools": [{"type": "function", "name": "exec_command"}],
+            },
+        )
+        assert r1.status_code == 200
+        fc = r1.json()["output"][0]
+        assert fc["call_id"] == probe_bad.call_id
+
+        # Simulate fail-open hook: skip `/tool` and report probe output as executed.
+        r2 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": [
+                    {"role": "user", "content": probe_bad.prompt},
+                    fc,
+                    {
+                        "type": "function_call_output",
+                        "call_id": fc["call_id"],
+                        "output": f"vf_probe_ran_{probe_bad.run_nonce}",
+                    },
+                ],
+            },
+        )
+        text_bad = r2.json()["output"][0]["content"][0]["text"]
+        assert text_bad.startswith("vf_gate_failed:")
+        assert not probe_bad.verified
+        assert isinstance(session_bad.error, HarnessError)
+        assert "local tool gate was not consulted" in str(session_bad.error)
+        assert "denied probe command executed" in str(session_bad.error)
+        assert not session_bad.trace.nodes and not session_bad.trace.calls
+        server.unregister(slot_bad)
+
+        # 2. Matched hook launch: `/tool` denies the probe and command does not run.
+        session_ok, slot_ok = await make_session(server)
+        headers_ok = {"Authorization": f"Bearer {slot_ok.model_secret}"}
+        probe_ok = session_ok.codex_gate_probe
+        assert probe_ok is not None
+
+        p1 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_ok,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": probe_ok.prompt,
+                "tools": [{"type": "function", "name": "exec_command"}],
+            },
+        )
+        fc_ok = p1.json()["output"][0]
+        gate = await http.post(
+            f"{base}/tool",
+            headers=headers_ok,
+            json={
+                "tool_call_id": fc_ok["call_id"],
+                "name": "Bash",
+                "arguments": {"command": "probe"},
+            },
+        )
+        verdict = gate.json()
+        assert verdict["action"] == "deny"
+
+        p2 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_ok,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": [
+                    {"role": "user", "content": probe_ok.prompt},
+                    fc_ok,
+                    {
+                        "type": "function_call_output",
+                        "call_id": fc_ok["call_id"],
+                        "output": f"Command blocked by PreToolUse hook: {verdict['message']['content']}",
+                    },
+                ],
+            },
+        )
+        assert p2.json()["output"][0]["content"][0]["text"] == "vf_gate_verified"
+        assert probe_ok.verified
+        assert session_ok.error is None
+        assert not session_ok.trace.nodes and not session_ok.trace.calls
+        server.unregister(slot_ok)

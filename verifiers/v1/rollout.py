@@ -931,6 +931,8 @@ class Rollout:
         bridge = ExecutionConnection(workspace)
         self._stack.push_async_callback(bridge.aclose)
         if live is None:
+            if self.harness.EXECUTES_CODE:
+                await bridge.enable()
             await self.harness.setup_worker(bridge)
         if isinstance(backend := workspace.backend, PrimeBackend):
             self._session.workspace_auth_provider = lambda: (

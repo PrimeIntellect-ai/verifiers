@@ -8,7 +8,6 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.claude_code import proxy
 from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.pi import install_wrapper
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
@@ -109,7 +108,7 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             env,
             ["node", ACP_BIN.format(**versions)],
             process_env,
-            adapter=proxy,
+            adapter="claude",
             prompt=prompt or "",
             system_prompt=system_prompt,
             session_meta={"claudeCode": {"options": options}},

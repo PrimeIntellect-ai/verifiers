@@ -29,7 +29,7 @@ Routing traffic through the interception server enables several things beyond fo
 
 On Prime, the Python `HarnessSessionServer` listens on the harness VM’s loopback interface. It checks tool calls against the local conversation and runs the task’s hooks there. The evaluator forwards requests to the model provider, records the trace and keeps the training tokens. The session server sends hook outcomes with the next model request to `POST /gateway/turn`, reports stops immediately and flushes pending outcomes at checkpoint or rollout end.
 
-The server uses workspace-scoped credentials to connect over the private network. The evaluator stages one static Rust binary, `vf-worker`, for filesystem operations, the optional process proxy and reading runtime skills. None of these operations uses the workspace’s Python interpreter. The FUSE mount and its cache stay in the harness VM. Dedicated tools such as RLM still bring their own runtime.
+The server uses workspace-scoped credentials to connect over the private network. The evaluator stages one static Rust binary, `vf-worker`, for filesystem operations (`vf-worker fs`), supervised subprocess execution (`vf-worker relay` and `vf-worker exec`), and reading runtime skills (`vf-worker skills`). None of these operations uses the workspace’s Python interpreter. The FUSE mount and its cache stay in the harness VM. Harnesses with workspace kernels such as Codex, RLM, and Prime Agent launch those kernels through the same supervised subprocess path behind a harness-local `stdio_gate`.
 
 The evaluator and session server handle a dropped tunnel as follows.
 

@@ -63,6 +63,8 @@ class ACPConfig:
     required_agent_metadata: str | None = None
     ready_file: str | None = None
     """A trusted native plugin must create this file before the first prompt."""
+    gate_probe: str | None = None
+    """Startup prompt on a disposable session that must hit and be denied by `/tool`."""
     session_title: str | None = None
 
 
@@ -135,6 +137,7 @@ class ACPHarnessSession(HarnessSession):
             "command": config.command,
             "cwd": env.workspace.info.workdir,
             "ready_file": config.ready_file,
+            "gate_probe": config.gate_probe,
             "mcp": self.harness.config.mcp_servers(mcp),
             "system_prompt": config.system_prompt or "",
             "session_meta": config.session_meta or {},

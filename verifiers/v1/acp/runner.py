@@ -156,6 +156,8 @@ class ACPSession(Client):
             self.supports_images = bool(prompts and prompts.image)
             sessions = caps and caps.session_capabilities
             self.supports_close = bool(sessions and sessions.close is not None)
+            if gate_probe := config.get("gate_probe"):
+                await self._verify_gate_probe(cwd, gate_probe)
             system = config["system_prompt"]
             prompt = None
             if system and sessions and sessions.system_prompt is not None:
@@ -189,6 +191,33 @@ class ACPSession(Client):
         if system and prompt is None:
             return [TextContentBlock(text=f"(system)\n{system}\n\n[user]\n")]
         return []
+
+    async def _verify_gate_probe(self, cwd: str, gate_probe: str) -> None:
+        probe = await self.connection.new_session(cwd=cwd, mcp_servers=[])
+        try:
+            await self.connection.set_session_title(
+                session_id=probe.session_id, title="vf-gate-probe"
+            )
+            self.turn = ACPTurn(reply="")
+            self.message_id = None
+            await self.connection.prompt(
+                session_id=probe.session_id,
+                prompt=[TextContentBlock(text=gate_probe)],
+            )
+            reply = self.turn.reply.strip()
+            if reply != "vf_gate_verified":
+                detail = (
+                    reply.removeprefix("vf_gate_failed:").strip()
+                    or "Codex PreToolUse tool gate probe did not verify"
+                )
+                raise RuntimeError(detail)
+        finally:
+            self.turn = ACPTurn(reply="")
+            self.message_id = None
+            self.tool_inputs.clear()
+            if self.supports_close:
+                with suppress(Exception):
+                    await self.connection.close_session(session_id=probe.session_id)
 
     async def run(self, config: dict, user_contents: list) -> ACPTurn:
         self.turn = ACPTurn(reply="")

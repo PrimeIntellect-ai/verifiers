@@ -77,9 +77,6 @@ else:
     class PtyRestoreHarness(vf.Harness):
         SUPPORTS_MEMORY_RESTORE = True
 
-        async def setup_worker(self, connection):
-            await connection.register_process_worker()
-
         async def launch(self, env):
             command = await stage_program(
                 env.harness,

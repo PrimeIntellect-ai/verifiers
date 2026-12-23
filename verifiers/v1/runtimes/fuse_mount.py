@@ -132,8 +132,9 @@ class WorkspaceFSClient:
                 worker = self.worker or await workspace_worker(self.bridge.runtime)
                 # Reserve the request UUID and separator in the reply budget.
                 limits = [str(_MAX_CACHED_CHILDREN), str(_MAX_FS_REPLY_BYTES - 33)]
-                self.bridge.register(worker_id, [worker, "fs", self.root, *limits], {})
-                self._opening = self.bridge.open_worker(worker_id, worker_id)
+                self._opening = self.bridge.open_daemon(
+                    worker_id, [worker, "fs", self.root, *limits]
+                )
             await asyncio.shield(self._opening)
             # This reader lives in the same VM as the session. Read directly,
             # without the replay window used by remote HTTP clients.

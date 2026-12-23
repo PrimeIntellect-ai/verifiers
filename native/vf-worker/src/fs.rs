@@ -80,7 +80,7 @@ pub fn name(bytes: &OsStr) -> String {
     bytes.as_bytes().iter().copied().map(char::from).collect()
 }
 
-fn path(s: &str) -> Result<PathBuf> {
+pub fn path(s: &str) -> Result<PathBuf> {
     let bytes = s
         .chars()
         .map(|c| u8::try_from(c).map_err(|_| EINVAL))

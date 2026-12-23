@@ -3,7 +3,6 @@ from typing import Literal
 
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harnesses.utils.launch import ChatHarness, CompactionConfig
-from verifiers.v1.runtimes.execution import ExecutionConnection
 
 # Frames the model as a coding agent and names its tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when enabled.
@@ -37,9 +36,6 @@ class BashHarness(ChatHarness[BashHarnessConfig]):
     @property
     def needs_workspace_fs(self) -> bool:
         return self.config.edit and self._enabled("edit")
-
-    async def setup_worker(self, connection: ExecutionConnection) -> None:
-        await connection.register_process_worker()
 
     def _launch_system_prompt(self, system: str | None) -> str:
         preamble = BASH_SYSTEM_PROMPT

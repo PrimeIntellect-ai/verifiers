@@ -50,6 +50,8 @@ class BrowserUseHarnessConfig(HarnessConfig):
 
 class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
     REQUIRES_SAMPLED_TOOLS = True
+    KEEP_DETACHED = False
+    _browser_argv: list[str] | None = None
 
     async def setup_worker(self, connection: ExecutionConnection) -> None:
         workspace = connection.runtime
@@ -68,15 +70,23 @@ class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
                 endpoint = workspace.host_url(
                     version.raise_for_status().json()["webSocketDebuggerUrl"]
                 )
-        connection.register(
-            "browser",
-            [*python, "-c", PROGRAM_SOURCE, connection.worker_home, endpoint],
-            {
-                key: value
-                for key, value in self.config.resolved_env.items()
-                if key in ("BH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH")
-            },
-        )
+        extra_env = [
+            f"{key}={value}"
+            for key, value in self.config.resolved_env.items()
+            if key in ("BH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH")
+        ]
+        prefix = ["env", *extra_env] if extra_env else []
+        self._browser_argv = [
+            *prefix,
+            *python,
+            "-c",
+            PROGRAM_SOURCE,
+            connection.worker_home,
+            endpoint,
+        ]
+
+    def _browser_command(self) -> list[str]:
+        return list(self._browser_argv or ())
 
     def _launch_system_prompt(self, system: str | None) -> str:
         return "\n\n".join(p for p in (BROWSER_SYSTEM_PROMPT, system) if p)

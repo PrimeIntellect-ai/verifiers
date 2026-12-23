@@ -289,7 +289,7 @@ class Harness(ABC, Generic[ConfigT]):
         return system, prompt
 
     async def setup_worker(self, connection: ExecutionConnection) -> None:
-        """Provision and register native processes in the workspace before launch."""
+        """Provision native tool bundles in the workspace before egress is locked."""
 
     def can_gate_tool(self, call: ToolCall) -> bool:
         """Whether this native call can consume a policy replacement at its gate."""
@@ -303,7 +303,7 @@ class Harness(ABC, Generic[ConfigT]):
         dest = dest or f"{env.agent_dir}/skills"
         root = PurePosixPath(dest)
         mounted = self.needs_workspace_fs and not root.is_absolute()
-        if self.config.skills and self.needs_workspace_fs and not mounted:
+        if self.config.skills and not mounted:
             self.readable_roots = (*self.readable_roots, dest)
         for skill in self.config.skills:
             # A relative discovery directory on the shared mount needs only

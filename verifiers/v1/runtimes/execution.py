@@ -22,13 +22,6 @@ logger = get_logger(__name__)
 
 _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 
-# Some tasks leave a service running for the grader. Record the worker's
-# original group so cleanup can distinguish these jobs from attached children.
-_KEEP_DETACHED = """
-read -r pid name state parent group rest </proc/self/stat
-export VF_EXEC_ID="$VF_EXEC_ID:$group"
-exec "$@"
-"""
 _STOP = """
 marker=$1
 for proc in /proc/[0-9]*; do
@@ -115,15 +108,15 @@ class _Worker:
 
 
 class ExecutionConnection:
-    """Serve registered workers in the Prime harness VM or on the local evaluator.
+    """Serve workspace process launches in the Prime harness VM or on the evaluator.
 
-    Harnesses can open only registered workers; neither model nor MCP credentials
-    enter the worker sandbox. Writes are ordered per process, including retries.
+    Every remote launch runs through `vf-worker exec`; neither model nor MCP
+    credentials enter the workspace sandbox. Writes are ordered per process.
     """
 
-    def __init__(self, runtime: Runtime) -> None:
+    def __init__(self, runtime: Runtime, *, worker: str | None = None) -> None:
         self.runtime = runtime
-        self.commands: dict[str, tuple[list[str], dict[str, str]]] = {}
+        self.worker = worker
         self.workers: dict[str, _Worker] = {}
         self._released: set[str] = set()
         self._open_lock = asyncio.Lock()
@@ -135,39 +128,29 @@ class ExecutionConnection:
         self._active_mutations: set[asyncio.Task[Any]] = set()
 
     @property
+    def enabled(self) -> bool:
+        return self.worker is not None
+
+    @property
     def worker_home(self) -> str:
         """Private, disposable workspace state, separate from cached worker bundles."""
         if self._home is None:
             self._home = f"/tmp/vf-worker-{uuid.uuid4().hex}"
         return self._home
 
-    def register(
-        self,
-        name: str,
-        argv: list[str],
-        env: dict[str, str],
-        *,
-        keep_detached: bool = False,
-    ) -> None:
-        if self.closed or name in self.commands or not argv:
-            raise HarnessError(f"invalid worker registration {name!r}")
-        if keep_detached:
-            argv = ["sh", "-ec", _KEEP_DETACHED, "sh", *argv]
-        self.commands[name] = (list(argv), dict(env))
+    async def enable(self) -> str:
+        """Stage `vf-worker` and enable `/execution` process launches."""
+        if self.closed:
+            raise HarnessError("split execution bridge is closed")
+        if self.worker is None:
+            from verifiers.v1.runtimes.worker_install import workspace_worker
 
-    async def register_process_worker(self) -> None:
-        """Opt a harness into native launches on its workspace runtime."""
-        from verifiers.v1.runtimes.worker_install import workspace_worker
+            self.worker = await workspace_worker(self.runtime)
+        return self.worker
 
-        self.register("process", [await workspace_worker(self.runtime), "exec"], {})
-
-    async def exec_worker(self, name: str) -> RuntimeProcess:
-        """Start a registered process in the workspace and mark it for teardown."""
-        if self.closed or not isinstance(name, str) or name not in self.commands:
-            raise HarnessError("split execution requested an unregistered worker")
-        argv, env = self.commands[name]
+    async def _spawn(self, argv: list[str]) -> RuntimeProcess:
         self._marker = self._marker or uuid.uuid4().hex
-        return await self.runtime.exec(argv, {**env, "VF_EXEC_ID": self._marker})
+        return await self.runtime.exec(argv, {"VF_EXEC_ID": self._marker})
 
     def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
         """Finish launches and relay writes before detaching the streams."""
@@ -249,7 +232,9 @@ class ExecutionConnection:
                 raise result
         self._attached.set()
 
-    def open_worker(self, process_id: str, name: str) -> asyncio.Task[dict]:
+    def _start_worker(
+        self, process_id: str, kind: str, argv: list[str]
+    ) -> asyncio.Task[dict]:
         async def start() -> dict:
             async with self._open_lock:
                 if self.closed:
@@ -258,14 +243,23 @@ class ExecutionConnection:
                     raise HarnessError("split process_id was already released")
                 existing = self.workers.get(process_id)
                 if existing is None:
-                    process = await self.exec_worker(name)
-                    self.workers[process_id] = _Worker(name, process)
-                elif existing.name != name:
+                    process = await self._spawn(argv)
+                    self.workers[process_id] = _Worker(kind, process)
+                elif existing.name != kind:
                     raise HarnessError("split process_id was reused")
             return {"process_id": process_id}
 
         # Finish acquiring the process handle so close() can reap it on cancellation.
         return self._mutate(run_shielded(start()))
+
+    def open_daemon(self, process_id: str, argv: list[str]) -> asyncio.Task[dict]:
+        """Start an internal session daemon (such as FUSE `vf-worker fs`)."""
+        return self._start_worker(process_id, "fs", argv)
+
+    def open_process(self, process_id: str) -> asyncio.Task[dict]:
+        if self.worker is None:
+            raise HarnessError("split execution is not enabled for this session")
+        return self._start_worker(process_id, "process", [self.worker, "exec"])
 
     async def _release(self, process_id: str) -> dict:
         # A native launch is short lived. Drop its replay window but remember
@@ -318,7 +312,7 @@ class ExecutionConnection:
         if operation == "kill":
             task = self._mutate(self._worker(process_id).kill())
         elif operation == "open":
-            task = self.open_worker(process_id, body.get("worker", ""))
+            task = self.open_process(process_id)
         elif operation == "release":
             task = self._mutate(self._release(process_id))
         elif operation == "write":

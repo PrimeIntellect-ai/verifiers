@@ -1,8 +1,11 @@
 """The bash tool returns when bash exits, even if a background job holds its pipes."""
 
 import asyncio
+import contextlib
+import json
 import os
 import resource
+import signal
 import subprocess
 import time
 import uuid
@@ -11,15 +14,62 @@ import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.clients import EvalClientConfig
+from verifiers.v1.dialects import chat_stream
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils import compaction, core, mcp
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
-from verifiers.v1.harnesses.utils.core import run_bash
+from verifiers.v1.harnesses.utils.launch import stage_supervisor
 from verifiers.v1.interception import InterceptionServer
-from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
+from verifiers.v1.runtimes import SubprocessConfig, provision_runtime, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
-from verifiers.v1.runtimes.session_client import SessionClient
+from verifiers.v1.runtimes.runtime import python_program, stage_program
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
 
 NOTE = "[A background process is still running. Later output is omitted.]\n"
+
+_RUNNER = """
+import asyncio, json, os, sys
+from pathlib import Path
+from verifiers.v1.harnesses.utils.core import run_bash
+
+async def handle(reader, writer):
+    req = json.loads(await reader.readline())
+    task = asyncio.create_task(
+        run_bash(req["command"], req["workdir"], **req["options"])
+    )
+    disconnect = asyncio.create_task(reader.read(1))
+    done, _ = await asyncio.wait(
+        {task, disconnect}, return_when=asyncio.FIRST_COMPLETED
+    )
+    if task not in done:
+        task.cancel()
+        try:
+            await task
+        finally:
+            writer.close()
+        return
+    disconnect.cancel()
+    try:
+        payload = {"ok": True, "out": task.result()}
+    except Exception as exc:
+        payload = {"ok": False, "err": f"{type(exc).__name__}: {exc}"}
+    writer.write(json.dumps(payload).encode() + b"\\n")
+    await writer.drain()
+    writer.close()
+
+async def main():
+    cfg = json.loads(Path(sys.argv[1]).read_bytes())
+    server = await asyncio.start_unix_server(
+        handle, cfg["sock"], limit=10 * 1024 * 1024
+    )
+    sys.stdout.buffer.write(b"1")
+    sys.stdout.buffer.flush()
+    async with server:
+        await server.serve_forever()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+"""
 
 
 @pytest.fixture
@@ -59,33 +109,81 @@ def gone(pattern: str, within: float = 3) -> bool:
 async def bridge():
     async with provision_runtime(SubprocessConfig()) as workspace:
         connection = ExecutionConnection(workspace)
-        await connection.register_process_worker()
+        await connection.enable()
         yield connection
         await connection.aclose()
 
 
 @pytest.fixture
-async def timed(bridge):
-    session = RolloutSession(
-        ModelRoute(ModelContext(model="unused", client=EvalClientConfig())),
-        vf.Trace(
-            agent=vf.AgentInfo(config=vf.AgentConfig()),
-            task=vf.TraceTask(type="Task", data=vf.TaskData(prompt="x")),
-        ),
-        execution_bridge=bridge,
+async def timed(bridge, tmp_path):
+    ctx = ModelContext(model="unused", client=EvalClientConfig())
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(prompt="x")),
     )
-    async with InterceptionServer() as server:
+    session = RolloutSession(ModelRoute(ctx), trace, execution_bridge=bridge)
+    runner_src = tmp_path / "bash_runner.py"
+    runner_src.write_text(_RUNNER)
+    sock_path = str(tmp_path / "runner.sock")
+    program = python_program(
+        runner_src, core, compaction, mcp, session_client, vf.errors, chat_stream
+    )
+    async with (
+        provision_runtime(SubprocessConfig()) as harness,
+        InterceptionServer() as server,
+    ):
         slot = server.register(session)
-        async with SessionClient(server.base_url, slot.model_secret) as client:
+        env = ExecutionEnv(
+            harness=harness,
+            bridge=bridge,
+            ctx=ctx,
+            trace=trace,
+            data=trace.task.data,
+            base_url=f"http://127.0.0.1:{server.port}",
+            secret=slot.model_secret,
+        )
+        os.makedirs(env.agent_dir, exist_ok=True)
+        script = await stage_program(
+            harness, program, {"sock": sock_path}, prefix=f"{env.agent_dir}/runner"
+        )
+        supervised = await stage_supervisor(env, script)
+        daemon = await asyncio.create_subprocess_exec(
+            *supervised,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert daemon.stdout is not None
+        assert await daemon.stdout.read(1) == b"1"
 
-            async def run(command: str, **options) -> tuple[float, str]:
-                start = time.monotonic()
-                workdir = str(bridge.runtime.backend.workdir)
-                out = await run_bash(client, command, workdir, **options)
-                return time.monotonic() - start, out
+        async def run(command: str, **options) -> tuple[float, str]:
+            start = time.monotonic()
+            workdir = str(bridge.runtime.backend.workdir)
+            reader, writer = await asyncio.open_unix_connection(
+                sock_path, limit=10 * 1024 * 1024
+            )
+            reply = None
+            try:
+                req = {"command": command, "workdir": workdir, "options": options}
+                writer.write(json.dumps(req).encode() + b"\n")
+                await writer.drain()
+                reply = json.loads(await reader.readline())
+            finally:
+                if reply is None and writer.can_write_eof():
+                    with contextlib.suppress(OSError):
+                        writer.write_eof()
+                    with contextlib.suppress(OSError):
+                        await asyncio.shield(reader.read())
+                writer.close()
+            if not reply["ok"]:
+                raise RuntimeError(reply["err"])
+            return time.monotonic() - start, reply["out"]
 
+        try:
             yield run
-        server.unregister(slot)
+        finally:
+            if daemon.returncode is None:
+                daemon.send_signal(signal.SIGTERM)
+                await daemon.wait()
+            server.unregister(slot)
 
 
 @pytest.mark.parametrize(
@@ -236,3 +334,80 @@ async def test_session_end_keeps_services_and_stops_attached_commands(
     assert running(f"^sleep {service}$")
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_login_hook_launch_preserves_stdin_and_mismatched_launch_relays(
+    bridge, tmp_path
+):
+    """A matched `-lc` hook launch runs locally without login profile subshells
+    draining stdin, while an unlisted hook launch is routed to the workspace."""
+    ctx = ModelContext(model="unused", client=EvalClientConfig())
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(prompt="x")),
+    )
+    session = RolloutSession(ModelRoute(ctx), trace, execution_bridge=bridge)
+    local_only = tmp_path / "harness_only.txt"
+    local_only.write_text("local-gate-ok:")
+    out_file = tmp_path / "result.json"
+    async with (
+        provision_runtime(SubprocessConfig()) as harness,
+        InterceptionServer() as server,
+    ):
+        slot = server.register(session)
+        try:
+            env = ExecutionEnv(
+                harness=harness,
+                bridge=bridge,
+                ctx=ctx,
+                trace=trace,
+                data=trace.task.data,
+                base_url=f"http://127.0.0.1:{server.port}",
+                secret=slot.model_secret,
+            )
+            os.makedirs(env.agent_dir, exist_ok=True)
+            gate_py = f"{env.agent_dir}/gate.py"
+            await harness.write(
+                gate_py,
+                f"import pathlib, sys; sys.stdout.write(pathlib.Path({str(local_only)!r}).read_text() + sys.stdin.read().upper())".encode(),
+            )
+            hook = f'python3 "{gate_py}"'
+            driver = tmp_path / "driver.py"
+            driver.write_text(
+                f"""
+import json, subprocess, sys
+from pathlib import Path
+cfg = json.loads(Path(sys.argv[1]).read_bytes())
+matched = subprocess.run(
+    ["/bin/bash", "-lc", {hook!r}],
+    input=b'{{"call":"probe"}}',
+    capture_output=True,
+)
+mismatched = subprocess.run(
+    ["/bin/bash", "-lc", "pwd && cat {local_only}"],
+    cwd={str(bridge.runtime.backend.workdir)!r},
+    input=b'{{"call":"probe"}}',
+    capture_output=True,
+)
+Path(cfg["out"]).write_text(json.dumps({{
+    "matched_rc": matched.returncode,
+    "matched_out": matched.stdout.decode(),
+    "mismatched_out": mismatched.stdout.decode(),
+}}))
+"""
+            )
+            cmd = await stage_program(
+                harness,
+                python_program(driver),
+                {"out": str(out_file)},
+                prefix=f"{env.agent_dir}/hook-drv",
+            )
+            sup = await stage_supervisor(env, cmd, ["/bin/bash", "-lc", hook])
+            proc = await asyncio.create_subprocess_exec(*sup)
+            assert await proc.wait() == 0
+            result = json.loads(out_file.read_text())
+            assert result["matched_rc"] == 0
+            assert result["matched_out"] == 'local-gate-ok:{"CALL":"PROBE"}'
+            assert str(bridge.runtime.backend.workdir) in result["mismatched_out"]
+        finally:
+            server.unregister(slot)

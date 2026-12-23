@@ -20,8 +20,9 @@ from mcp.types import CallToolResult, Tool
 from pydantic_config import BaseConfig
 
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.launch import stage_supervisor, workspace_workdir
 from verifiers.v1.harnesses.utils.mcp import MCPConnection
+from verifiers.v1.harnesses.utils.pi import install_wrapper
 from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.launch import install_in_runtime, serve_in_runtime
 from verifiers.v1.mcp.toolset import Toolset
@@ -62,9 +63,23 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
             # Task-local HTTP and SSE URLs must resolve inside the workspace.
             python = await install_in_runtime(type(self), workspace, label="Harbor MCP")
             worker = [python, "-m", __name__, "--stdio", config.model_dump_json()]
-        name = f"harbor-{uuid.uuid4().hex}"
-        env.bridge.register(name, worker, {})
-        command = await worker_command(env, name, protocol="raw")
+        await env.bridge.enable()
+        workdir = workspace_workdir(workspace)
+        launcher = await install_wrapper(
+            env,
+            f"harbor-{uuid.uuid4().hex[:12]}",
+            [
+                "sh",
+                "-ec",
+                'cd -- "$1" && shift && exec "$@"',
+                "vf-harbor",
+                workdir,
+                *worker,
+            ],
+        )
+        command = await stage_supervisor(
+            env, [launcher], keep_detached=False, forward_stdin=True
+        )
         # Only this trusted relay command is launched in the harness. The task receives
         # its workspace environment and never sees the evaluator or MCP credential.
         relay = {

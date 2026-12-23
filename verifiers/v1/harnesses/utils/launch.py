@@ -1,12 +1,13 @@
 import asyncio
 import io
 import json
+import sys
+import uuid
 import zipfile
 from abc import abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType
-from typing import Literal, TypeVar
+from typing import ClassVar, Literal, TypeVar
 
 from pydantic import PositiveInt
 from pydantic_config import BaseConfig
@@ -20,15 +21,14 @@ from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils import (
     compaction,
     core,
-    execution_bridge,
     gate_client,
     mcp,
-    process_proxy,
+    stdio_gate,
 )
-from verifiers.v1.runtimes import ProgramResult, session_client
-from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes import ProgramResult, Runtime, session_client
 from verifiers.v1.runtimes.oom import confined_agent_command
-from verifiers.v1.runtimes.runtime import python_program, stage_program
+from verifiers.v1.runtimes.runtime import python_program, run_control, stage_program
+from verifiers.v1.runtimes.worker_install import harness_worker
 from verifiers.v1.types import Messages
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -40,8 +40,6 @@ CHAT_PROGRAM = python_program(
     compaction,
     errors,
     chat_stream,
-    execution_bridge,
-    process_proxy,
 )
 
 
@@ -94,26 +92,36 @@ async def stage_node_gate(env: ExecutionEnv, root: str, plugin: Path) -> None:
     )
 
 
-async def worker_command(
+async def stdio_gate_command(
     env: ExecutionEnv,
-    worker: str,
+    command: list[str],
     *,
-    protocol: Literal["raw", "rlm", "prime", "codex"],
+    protocol: Literal["rlm", "prime", "codex"],
     mcp_configs: dict[str, dict] | None = None,
     module_dir: str | None = None,
+    probe_python: list[str] | None = None,
 ) -> list[str]:
-    """Connect the agent's stdio to a registered worker in the workspace."""
+    """Gate or filter a workspace kernel's stdio locally before supervised exec."""
+    tag = uuid.uuid4().hex[:12]
     return await stage_program(
         env.harness,
-        python_program(execution_bridge, session_client),
+        python_program(stdio_gate, session_client),
         {
             "base_url": env.base_url,
             "secret": env.secret,
-            "worker": worker,
+            "command": command,
             "protocol": protocol,
             "mcp_configs": mcp_configs or {},
             "module_dir": module_dir,
+            "probe_python": probe_python,
         },
+        prefix=f"{env.agent_dir}/gate-{tag}",
+    )
+
+
+def workspace_workdir(workspace: Runtime) -> str:
+    return getattr(workspace.info, "workdir", None) or str(
+        getattr(workspace.backend, "workdir", None) or "/"
     )
 
 
@@ -122,42 +130,45 @@ async def stage_supervisor(
     command: list[str],
     *launches: list[str],
     shared: Sequence[str] = (),
-    adapter: ModuleType | None = None,
+    adapter: Literal["claude"] | None = None,
+    keep_detached: bool = True,
+    forward_stdin: bool = False,
 ) -> list[str]:
     """Run a native agent here and its child programs in the workspace.
 
     `launches` lists the exact hook and launcher commands that use system programs.
     `shared` directories exist on both sides, so their programs run in the workspace.
     """
-    modules = [process_proxy, execution_bridge, session_client]
-    if adapter is not None:
-        modules.insert(0, adapter)
-    relay = await stage_program(
-        env.harness,
-        python_program(*modules),
-        {
-            "url": env.base_url,
-            "secret": env.secret,
-            "root": env.workspace.info.workdir,
-            "config": env.agent_dir,
-        },
-        prefix=f"{env.agent_dir}/proxy",
-    )
-    # The kernel starts the relay without a PATH lookup.
-    relay[0] = "/usr/local/bin/python3" if relay[0] == "python3" else relay[0]
-    policy = {
+    tag = uuid.uuid4().hex[:12]
+    worker = await harness_worker(env.harness)
+    relay_config = f"{env.agent_dir}/relay-{tag}.json"
+    settings = {
+        "url": env.base_url,
+        "secret": env.secret,
+        "root": workspace_workdir(env.workspace),
+        "config": env.agent_dir,
+        "adapter": adapter,
+        "keep_detached": keep_detached,
+    }
+    policy: dict[str, object] = {
         "command": command,
         "launches": launches,
         "private": [f"{env.agent_dir}/", "/var/tmp/vf-"],
         "shared": [f"{path}/" for path in shared],
-        "relay": relay,
+        "relay": [worker, "relay", relay_config],
     }
+    if forward_stdin:
+        policy["control"] = [0, 0]
     data = io.BytesIO(python_program(Path(__file__).with_name("exec_supervisor.py")))
     with zipfile.ZipFile(data, "a") as app:
         app.writestr("policy.json", json.dumps(policy))
-    path = f"{env.agent_dir}/supervisor.pyz"
-    await env.harness.write(path, data.getvalue())
-    return [relay[0], "-I", "-u", path]
+    path = f"{env.agent_dir}/supervisor-{tag}.pyz"
+    await asyncio.gather(
+        env.harness.write(relay_config, json.dumps(settings).encode()),
+        env.harness.write(path, data.getvalue()),
+    )
+    python = sys.executable if env.harness.type == "subprocess" else "python3"
+    return [python, "-I", "-u", path]
 
 
 class MountedACPHarness(ACPHarness[ConfigT]):
@@ -170,16 +181,13 @@ class MountedACPHarness(ACPHarness[ConfigT]):
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
-    async def setup_worker(self, connection: ExecutionConnection) -> None:
-        await connection.register_process_worker()
-
     async def _acp(
         self,
         env: ExecutionEnv,
         command: list[str],
         process_env: dict[str, str],
         *launches: list[str],
-        adapter: ModuleType | None = None,
+        adapter: Literal["claude"] | None = None,
         **session,
     ) -> ACPConfig:
         """Apply common CLI launch settings after staging the agent's own files."""
@@ -201,10 +209,14 @@ class ChatHarness(Harness[ConfigT]):
     SUPPORTS_MCP = True
     SUPPORTS_RESUME = True
     SUPPORTS_TOOL_INTERCEPTION = True
+    KEEP_DETACHED: ClassVar[bool] = True
 
     @abstractmethod
     def _chat_options(self) -> tuple[str | None, list[str], CompactionConfig | None]:
         """System preamble, native tools and compaction policy."""
+
+    def _browser_command(self) -> list[str]:
+        return []
 
     async def launch(self, env: ExecutionEnv) -> ProgramResult:
         system, prompt = self.resolve_prompt(env.data)
@@ -217,7 +229,14 @@ class ChatHarness(Harness[ConfigT]):
         ):
             system = f"{preamble}\n\n{system}" if system else preamble
         return await launch_chat_program(
-            self.config, env, system, prompt, tools=tools, policy=policy
+            self.config,
+            env,
+            system,
+            prompt,
+            tools=tools,
+            policy=policy,
+            browser_command=self._browser_command(),
+            keep_detached=self.KEEP_DETACHED,
         )
 
 
@@ -229,6 +248,8 @@ async def launch_chat_program(
     *,
     tools: Sequence[str] = (),
     policy: CompactionConfig | None = None,
+    browser_command: Sequence[str] = (),
+    keep_detached: bool = True,
 ) -> ProgramResult:
     """Run the chat loop in the harness, with every tool call gated."""
     messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
@@ -244,12 +265,30 @@ async def launch_chat_program(
         messages=messages,
         tools=list(tools),
         # Only containers have a workdir, and only they run native tools.
-        workdir=(env.workspace.info.workdir or "/") if tools else "/",
+        workdir=workspace_workdir(env.workspace) if tools else "/",
         compaction=policy.model_dump(exclude_none=True) if policy is not None else None,
         servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),
+        browser_command=list(browser_command),
     )
-    return await run_python_program(
-        env, config.resolved_env, CHAT_PROGRAM, vars(request)
+    if not tools:
+        return await run_python_program(
+            env, config.resolved_env, CHAT_PROGRAM, vars(request)
+        )
+    paths = [env.agent_dir]
+    if workdir := getattr(env.workspace.info, "workdir", None):
+        paths.append(workdir)
+    created = await run_control(env.harness, ["mkdir", "-p", "-m", "700", "--", *paths])
+    if created.exit_code:
+        raise errors.HarnessError(f"cannot create {env.agent_dir}: {created.stderr}")
+    command = await stage_program(
+        env.harness,
+        CHAT_PROGRAM,
+        vars(request),
+        prefix=f"{env.agent_dir}/chat-{uuid.uuid4().hex[:12]}",
+    )
+    supervised = await stage_supervisor(env, command, keep_detached=keep_detached)
+    return await env.harness.run(
+        confined_agent_command(supervised), config.resolved_env, program=env.program
     )
 
 

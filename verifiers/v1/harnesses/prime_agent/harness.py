@@ -11,8 +11,11 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import DialectName, HarnessConfig
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
-from verifiers.v1.harnesses.utils.launch import worker_command
+from verifiers.v1.harnesses.utils.install import (
+    install_python_worker_bundle,
+    python_worker_command,
+)
+from verifiers.v1.harnesses.utils.launch import stage_supervisor, stdio_gate_command
 from verifiers.v1.harnesses.utils.pi import install_wrapper, prepare_pi_args
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes.execution import ExecutionConnection
@@ -91,6 +94,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    _worker_python: list[str] | None = None
 
     # Its chat-completions provider drops whitespace-only assistant text on replay. Recheck on bumps:
     # https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.10.10/crates/pa-ai/src/providers/openai_completions/convert.rs#L112
@@ -151,17 +155,12 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 *(str(skill.parent) for skill in skills),
             ]
 
-        python = await install_python_worker_bundle(
+        self._worker_python = await install_python_worker_bundle(
             connection.runtime.with_user(None),
             directory=EXECUTOR_DIR.format(commit=self.config.commit),
             python_version=WORKER_PYTHON_VERSION,
             requirements=prepare_requirements,
         )
-        connection.register("prime_agent", [*python, "-c", _KERNEL], {})
-        # The pinned CLI also issues one-line import checks (-P -s -c).
-        # Check the interpreter and installed packages the kernel will use.
-        probe = 'IFS= read -r code; exec "$@" -c "$code" >/dev/null 2>&1'
-        connection.register("prime_probe", ["sh", "-ec", probe, "sh", *python], {})
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
@@ -205,16 +204,21 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 ),
             ]
 
-        command = await worker_command(
+        python = self._worker_python or python_worker_command(
+            f"{EXECUTOR_DIR.format(commit=self.config.commit)}/venv"
+        )
+        command = await stdio_gate_command(
             env,
-            "prime_agent",
+            [*python, "-c", _KERNEL],
             protocol="prime",
             # The supervisor only needs the CLI's bundled MCP client.
             module_dir=f"{bindir}/prime-agent-runtime/src",
             mcp_configs=self.config.mcp_servers(
                 env.mcp, type="http", credentialSource="acp"
             ),
+            probe_python=python,
         )
+        supervised = await stage_supervisor(env, args, shared=self.readable_roots)
         process_env = {
             **self.config.resolved_env,
             KEY_VAR: env.secret,
@@ -225,4 +229,4 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                 env, "kernel-python", command
             ),
         }
-        return ACPConfig(env=process_env, command=args, prompt=prompt, mcp={})
+        return ACPConfig(env=process_env, command=supervised, prompt=prompt, mcp={})

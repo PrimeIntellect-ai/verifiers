@@ -16,7 +16,7 @@ BINS = (f"{os.path.dirname(ZIPAPP)}/bin", "/usr/local/bin", "/usr/bin", "/bin")
 SEARCH = {f"/proc/self/root{d}": d for d in BINS}
 TTY_ENV = {"TERM", "PAGER", "GIT_PAGER", "PS1", "PROMPT_COMMAND"}
 # These only start another program. Their first operand decides where they run.
-CARRIERS = {"node", "nodejs", "python3", "setsid", "prlimit"}
+CARRIERS = {"node", "nodejs", "python", "python3", "setsid", "prlimit"}
 INLINE_CODE = {"-c", "-e", "-m", "-p", "--eval", "--print"}
 # Claude looks for a local pdftoppm before it starts one. The stub never runs.
 WORKSPACE_STUBS = {"pdftoppm"}
@@ -141,6 +141,19 @@ def redirect(mem, regs, relay, path, pointers):
     regs.arg0, regs.arg1, regs.arg2 = vector[0], pos, 0
 
 
+def local_nonlogin(mem, regs, at, pointers):
+    # Login hook shells source /etc/profile, whose subshells relay and drain stdin.
+    pos = regs.sp - 136
+    if os.pwrite(mem, b"-c\0", pos) != 3:
+        raise RuntimeError("short stack write")
+    vector = [pointers[0], pos, *pointers[2:], 0]
+    data = struct.pack(f"{len(vector)}Q", *vector)
+    pos = (pos - len(data)) & ~7
+    if os.pwrite(mem, data, pos) != len(data):
+        raise RuntimeError("short argv write")
+    setattr(regs, "arg2" if at else "arg1", pos)
+
+
 def carried(argv):
     """The script or program a carrier starts, or an empty path for inline code."""
     args = iter(argv[1:])
@@ -223,6 +236,9 @@ def intercept(pid, policy):
             if search_dir and not os.path.exists(exe):
                 # Continue the PATH lookup, so the hook never runs remotely.
                 return reject(errno.ENOENT)
+            if argv in policy["launches"] and argv[1:2] == ["-lc"]:
+                local_nonlogin(mem, regs, at, pointers)
+                resume_as(pid, regs, regs.number)
             return
         if search_dir:
             path = name
@@ -281,7 +297,8 @@ if __name__ == "__main__":
         raise SystemExit("requires Linux on x86-64 or Arm64")
     with zipfile.ZipFile(ZIPAPP) as app:
         policy = json.loads(app.read("policy.json"))
-    control = os.fstat(0)
-    policy["control"] = [control.st_dev, control.st_ino]
+    if "control" not in policy:
+        control = os.fstat(0)
+        policy["control"] = [control.st_dev, control.st_ino]
     rc = supervise(policy)
     sys.exit(rc if rc >= 0 else 128 - rc)

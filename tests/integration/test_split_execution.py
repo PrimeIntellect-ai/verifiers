@@ -718,3 +718,68 @@ async def test_split_bash_boundary(tmp_path, monkeypatch, provider, models):
         assert trace.info["fuse_stats"]["ops"]["write"] > 0
     for backend in backends:
         await backend.verify_stopped()
+
+
+@pytest.mark.codex
+@pytest.mark.parametrize("provider", ["docker", "prime"])
+async def test_codex_mismatched_hook_launch_fails_closed(monkeypatch, provider):
+    """If Codex's PreToolUse hook launch misses the local supervisor rule and runs
+    in the workspace, startup verification aborts before the first model turn."""
+    if provider == "docker":
+        if shutil.which("docker") is None or (await cli("docker", "info")).exit_code:
+            pytest.skip("Docker CLI or daemon unavailable")
+        runtime = vf.DockerConfig(image="python:3.13-slim", workdir="/workspace")
+    else:
+        if not (os.environ.get("PRIME_API_KEY") or load_prime_config().get("api_key")):
+            pytest.skip("Prime sandbox credentials unavailable")
+        runtime = vf.PrimeConfig(
+            image="rockylinux/rockylinux:9-minimal",
+            workdir="/workspace",
+            idle_timeout=300,
+            labels=["vf-ci"],
+        )
+
+    import verifiers.v1.harnesses.codex.harness as codex_mod
+    from verifiers.v1.harnesses.utils.launch import (
+        stage_supervisor as real_stage_supervisor,
+    )
+
+    async def mismatched_supervisor(env, command, *_launches, **kwargs):
+        return await real_stage_supervisor(
+            env, command, ["/bin/bash", "-c", "mismatched-hook"], **kwargs
+        )
+
+    monkeypatch.setattr(codex_mod, "stage_supervisor", mismatched_supervisor)
+    model_called = False
+
+    def answer(_path, _body):
+        nonlocal model_called
+        model_called = True
+        raise AssertionError(
+            "model turn must not run when hook gate verification fails"
+        )
+
+    task = SplitExecutionTask(
+        SplitExecutionData(prompt="Check tools.", scenario="files")
+    )
+    async with serve_scripted_model(answer) as endpoint:
+        agent = vf.Agent(
+            vf.AgentConfig(
+                model="gpt-5",
+                harness=codex_mod.CodexHarnessConfig(id="codex", web_search="disabled"),
+                runtime=runtime,
+                client=vf.EvalClientConfig(**endpoint, api_key_var=""),
+                checkpoint=None,
+                retries={"max_retries": 0},
+            )
+        )
+        async with agent.provision(task) as ws:
+            trace = await agent.run(task, runtime=ws)
+            blocked = await ws.run(["test", "-e", "blocked.txt"], {})
+            assert blocked.exit_code != 0
+
+    assert not trace.ok
+    assert trace.stop_condition == "harness_error"
+    assert not model_called and not trace.calls and not trace.nodes
+    assert "local tool gate was not consulted" in trace.errors[0].message
+    assert "denied probe command executed" in trace.errors[0].message

@@ -1,25 +1,22 @@
-"""Stdio adapter run in the harness image. Requires only Python and httpx."""
+"""Harness-local stdio firewall for framed and JSON-RPC workspace kernels.
+
+Runs locally inside the harness sandbox (`{env.agent_dir}`) so tool-gate
+verdicts and MCP credentials stay in the harness, while the child kernel
+subprocess is routed to the workspace by `exec_supervisor` + `vf-worker relay`.
+"""
 
 import asyncio
-import base64
 import contextlib
 import importlib
 import json
+import signal
 import struct
 import sys
-import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
-import httpx
-
-from verifiers.v1.runtimes.session_client import (
-    STREAM_ERROR,
-    STREAM_HEADER,
-    STREAM_READY,
-    SessionClient,
-)
+from verifiers.v1.runtimes.session_client import SessionClient
 
 _LIMIT = 16 * 1024 * 1024
 _REFUSED = "Supervisor callbacks are unavailable in split execution"
@@ -54,83 +51,48 @@ def _packets(buffer: bytearray, framed: bool) -> Iterator[tuple[bytes, dict]]:
         yield packet, json.loads(packet[prefix:])
 
 
-class Bridge:
-    def __init__(self, client: SessionClient, protocol: str, mcp_configs: dict):
+class StdioGate:
+    def __init__(
+        self,
+        client: SessionClient,
+        command: list[str],
+        protocol: str,
+        mcp_configs: dict,
+        probe_python: list[str] | None = None,
+    ) -> None:
         self.client = client
+        self.command = command
         self.protocol = protocol
         self.mcp_configs = mcp_configs
-        self.pid = uuid.uuid4().hex
+        self.probe_python = probe_python
         self.history: dict[str, asyncio.Future] = {}
         self.writing = asyncio.Lock()
-        self.input_seq = 0
         self.output = asyncio.Lock()
         self.slots = asyncio.Semaphore(16)
 
-    async def rpc(self, operation: str, **kwargs) -> dict:
-        return await self.client.rpc(
-            "execution", operation=operation, process_id=self.pid, **kwargs
-        )
-
-    async def write(self, data: bytes) -> None:
+    async def write(self, proc: asyncio.subprocess.Process, data: bytes) -> None:
         async with self.writing:
-            payload = base64.b64encode(data).decode()
-            await self.rpc("write", seq=self.input_seq + 1, data=payload)
-            self.input_seq += 1
+            assert proc.stdin is not None
+            if proc.stdin.is_closing():
+                return
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    @staticmethod
+    def _write_stdout(data: bytes) -> None:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
 
     async def emit(self, data: bytes) -> None:
         async with self.output:
-            await asyncio.to_thread(sys.stdout.buffer.write, data)
+            await asyncio.to_thread(self._write_stdout, data)
 
-    async def chunks(
-        self, stream: str, connected: asyncio.Event | None = None
-    ) -> AsyncIterator[bytes]:
-        """Resume after the last complete frame if a checkpoint drops the stream."""
-        params = {"process_id": self.pid, "stream": stream, "after_seq": "0"}
-        retries = 0
-        while True:
-            pending = bytearray()
-            opened = time.monotonic()
-            ready = False
-            try:
-                request = self.client.stream("GET", "execution/stream", params=params)
-                async with request as reply:
-                    status = reply.status_code
-                    if status in (502, 503, 504):
-                        error = f"execution stream returned HTTP {status}"
-                        raise httpx.ReadError(error)
-                    reply.raise_for_status()
-                    async for chunk in reply.aiter_bytes():
-                        pending.extend(chunk)
-                        while len(pending) >= STREAM_HEADER.size:
-                            seq, size = STREAM_HEADER.unpack_from(pending)
-                            end = STREAM_HEADER.size + size
-                            if len(pending) < end:
-                                break
-                            data = bytes(memoryview(pending)[STREAM_HEADER.size : end])
-                            del pending[:end]
-                            if seq == 0:
-                                return
-                            if seq == STREAM_ERROR:
-                                raise RuntimeError(data.decode(errors="replace"))
-                            if seq == STREAM_READY:
-                                ready = True
-                                if connected is not None:
-                                    connected.set()
-                                continue
-                            params["after_seq"] = str(seq)
-                            retries = 0
-                            yield data
-                raise httpx.ReadError("execution stream closed before EOF")
-            except httpx.TransportError:
-                if ready and time.monotonic() - opened >= 2:
-                    await asyncio.sleep(0.1)
-                    continue
-                retries += 1
-                if retries > 60:
-                    raise
-                await asyncio.sleep(min(0.2 * retries, 2.0))
-
-    async def rlm_input(self, packet: bytes, message: dict) -> None:
+    async def rlm_input(
+        self, proc: asyncio.subprocess.Process, packet: bytes, message: dict
+    ) -> None:
         method = message.get("method", "")
         params = message.get("params") or {}
         # Status polling launches no work. Keep it available after a denied call.
@@ -139,11 +101,11 @@ class Bridge:
         elif method != "host.events" and method.partition(".")[0] in _RLM_GATED:
             name, args = method, params
         else:
-            return await self.write(packet)
+            return await self.write(proc, packet)
         verdict = await self.client.tool("rlm:" + str(message["id"]), name, args)
         action = verdict["action"]
         if action == "allow":
-            return await self.write(packet)
+            return await self.write(proc, packet)
         if action == "stop":
             text = verdict.get("reason")
         elif action == "deny":
@@ -158,7 +120,7 @@ class Bridge:
             receipt = self.history[key] = asyncio.get_running_loop().create_future()
             try:
                 update = {"id": key, "method": "history", "params": params["history"]}
-                await self.write(_pack(update, True))
+                await self.write(proc, _pack(update, True))
                 if await asyncio.wait_for(receipt, 30):
                     raise RuntimeError("execution worker rejected blocked-call history")
             finally:
@@ -176,7 +138,7 @@ class Bridge:
             reply = {"error": text or "execution blocked by policy"}
         await self.emit(_pack({"id": message["id"], **reply}, True))
 
-    async def stdin(self) -> None:
+    async def stdin(self, proc: asyncio.subprocess.Process) -> None:
         reader = asyncio.StreamReader()
         transport, _ = await asyncio.get_running_loop().connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
@@ -187,10 +149,13 @@ class Bridge:
                 if self.protocol == "rlm":
                     pending.extend(data)
                     for packet, message in _packets(pending, True):
-                        await self.rlm_input(packet, message)
+                        await self.rlm_input(proc, packet, message)
                 else:
-                    await self.write(data)
-            await self.rpc("kill")
+                    await self.write(proc, data)
+            if proc.stdin is not None:
+                proc.stdin.close()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
 
     async def mcp_request(self, kind: str, data: dict):
         # The pinned kernel's MCP library asks the supervisor for credentials.
@@ -226,7 +191,9 @@ class Bridge:
             return await mcp.call_tool(server, data["tool"], data.get("arguments"))
         return await mcp.describe_tool(server, data["tool"])
 
-    async def prime_reply(self, message: dict) -> None:
+    async def prime_reply(
+        self, proc: asyncio.subprocess.Process, message: dict
+    ) -> None:
         reply = {"type": "host_reply", "id": message["id"]}
         try:
             data = message.get("data") or {}
@@ -237,22 +204,20 @@ class Bridge:
             packet = _pack({**reply, "data": {"status": "ok", "result": result}})
         except Exception as exc:  # noqa: BLE001 - send the kernel a failed call
             packet = _pack({**reply, "data": {"status": "error", "error": str(exc)}})
-        await self.write(packet)
+        await self.write(proc, packet)
 
-    async def stdout(self) -> None:
+    async def stdout(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
         framed = self.protocol == "rlm"
         pending = bytearray()
         async with asyncio.TaskGroup() as calls:
-            async for data in self.chunks("stdout"):
-                if self.protocol == "raw":
-                    await self.emit(data)
-                    continue
+            while data := await proc.stdout.read(65536):
                 pending.extend(data)
                 for packet, message in _packets(pending, framed):
                     if self.protocol == "prime":
                         if message.get("event") == "host_request":
                             await self.slots.acquire()
-                            task = calls.create_task(self.prime_reply(message))
+                            task = calls.create_task(self.prime_reply(proc, message))
                             task.add_done_callback(lambda _: self.slots.release())
                             continue
                         if message.get("event") == "display":
@@ -268,7 +233,7 @@ class Bridge:
                     ):
                         error = _REFUSED if framed else _UNKNOWN_METHOD
                         refusal = {"id": message.get("id"), "error": error}
-                        await self.write(_pack(refusal, framed))
+                        await self.write(proc, _pack(refusal, framed))
                         continue
                     elif framed and (receipt := self.history.get(message.get("id"))):
                         if not receipt.done():
@@ -276,42 +241,63 @@ class Bridge:
                         continue
                     await self.emit(packet)
 
-    async def stderr(self, connected: asyncio.Event | None = None) -> None:
-        async for data in self.chunks("stderr", connected):
-            await asyncio.to_thread(sys.stderr.buffer.write, data)
+    async def run(self) -> int:
+        if self.protocol == "prime" and sys.argv[2:5] == ["-P", "-s", "-c"]:
+            assert self.probe_python is not None
+            probe = await asyncio.create_subprocess_exec(
+                *self.probe_python,
+                "-c",
+                sys.argv[5],
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            return await probe.wait()
 
-    async def run(self, worker: str) -> int:
-        probe = self.protocol == "prime" and sys.argv[2:5] == ["-P", "-s", "-c"]
-        await self.rpc("open", worker="prime_probe" if probe else worker)
+        proc = await asyncio.create_subprocess_exec(
+            *self.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
         try:
-            if probe:
-                # The supervisor closes stdin for probes. Run its one-line import
-                # check in the same workspace interpreter as the real kernel.
-                await self.write(sys.argv[5].encode() + b"\n")
-                return (await self.rpc("wait"))["exit_code"]
             async with asyncio.TaskGroup() as tasks:
-                outputs = [
-                    tasks.create_task(pipe()) for pipe in (self.stdout, self.stderr)
-                ]
-                stdin = tasks.create_task(self.stdin())
-                result = await self.rpc("wait")
-                stdin.cancel()
+                out_task = tasks.create_task(self.stdout(proc))
+                in_task = tasks.create_task(self.stdin(proc))
+                code = await proc.wait()
+                in_task.cancel()
                 async with asyncio.timeout(10):
-                    await asyncio.gather(*outputs)
-            return result["exit_code"]
+                    await out_task
+            return code
         finally:
-            with contextlib.suppress(httpx.HTTPError, TimeoutError):
-                await asyncio.wait_for(self.rpc("kill"), 5)
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), 5)
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), 2)
 
 
 async def main(
-    base_url: str, secret: str, worker: str, module_dir: str | None = None, **config
+    base_url: str, secret: str, module_dir: str | None = None, **config
 ) -> int:
     if module_dir:
         sys.path.insert(0, module_dir)
+    task = asyncio.current_task()
+    assert task is not None
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, task.cancel)
     async with SessionClient(base_url, secret, timeout=3600) as client:
-        return await Bridge(client, **config).run(worker)
+        return await StdioGate(client, **config).run()
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main(**json.loads(Path(sys.argv[1]).read_bytes()))))
+    try:
+        rc = asyncio.run(main(**json.loads(Path(sys.argv[1]).read_bytes())))
+    except asyncio.CancelledError:
+        rc = 143
+    raise SystemExit(rc)

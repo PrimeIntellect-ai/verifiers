@@ -120,3 +120,85 @@ async def test_rlm_image_input_is_opt_in():
     )
     assert "vision" not in default
     assert enabled["vision"] is True
+
+
+async def test_stdio_gate_enforces_rlm_policy_and_refuses_reverse_rpc(monkeypatch):
+    """`StdioGate` denies blocked RLM tool calls while advancing worker history,
+    and refuses unsolicited reverse RPCs from workspace kernels."""
+    import asyncio
+    import sys
+
+    from verifiers.v1.harnesses.utils.stdio_gate import StdioGate, _pack, _packets
+
+    emitted = bytearray()
+    monkeypatch.setattr(StdioGate, "_write_stdout", staticmethod(emitted.extend))
+
+    class FakeClient:
+        async def tool(self, call_id, name, args):
+            if args.get("cmd") == "blocked":
+                return {"action": "deny", "message": {"content": "POLICY_BLOCKED"}}
+            return {"action": "allow"}
+
+    worker_code = """
+import json, struct, sys
+while header := sys.stdin.buffer.read(4):
+    size = struct.unpack("!I", header)[0]
+    msg = json.loads(sys.stdin.buffer.read(size))
+    if msg.get("method") == "history":
+        reply = {"id": msg["id"], "error": None}
+    elif msg.get("method") == "tool":
+        reply = {"id": msg["id"], "result": {"output": "ALLOWED:" + msg["params"]["args"]["cmd"]}}
+        cb = json.dumps({"id": "cb-1", "method": "host.secret"}).encode()
+        sys.stdout.buffer.write(struct.pack("!I", len(cb)) + cb)
+        sys.stdout.buffer.flush()
+        callback_reply = json.loads(sys.stdin.buffer.read(struct.unpack("!I", sys.stdin.buffer.read(4))[0]))
+        reply["result"]["callback_error"] = callback_reply.get("error")
+    else:
+        continue
+    raw = json.dumps(reply).encode()
+    sys.stdout.buffer.write(struct.pack("!I", len(raw)) + raw)
+    sys.stdout.buffer.flush()
+"""
+    gate = StdioGate(
+        FakeClient(),  # type: ignore[arg-type]
+        [sys.executable, "-u", "-c", worker_code],
+        protocol="rlm",
+        mcp_configs={},
+    )
+    proc = await asyncio.create_subprocess_exec(
+        *gate.command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    out_task = asyncio.create_task(gate.stdout(proc))
+    try:
+        denied = {
+            "id": "1",
+            "method": "tool",
+            "params": {"name": "bash", "args": {"cmd": "blocked"}, "history": ["h1"]},
+        }
+        allowed = {
+            "id": "2",
+            "method": "tool",
+            "params": {"name": "bash", "args": {"cmd": "ok"}, "history": ["h2"]},
+        }
+        await gate.rlm_input(proc, _pack(denied, True), denied)
+        await gate.rlm_input(proc, _pack(allowed, True), allowed)
+        deadline = asyncio.get_running_loop().time() + 5
+        while len(list(_packets(bytearray(emitted), True))) < 2:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+        assert proc.stdin is not None
+        proc.stdin.close()
+        await asyncio.wait_for(out_task, 5)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+
+    replies = [msg for _, msg in _packets(emitted, True)]
+    assert replies[0]["id"] == "1"
+    assert replies[0]["result"]["output"] == "POLICY_BLOCKED"
+    assert replies[1]["id"] == "2"
+    assert replies[1]["result"]["output"] == "ALLOWED:ok"
+    assert "unavailable in split execution" in replies[1]["result"]["callback_error"]

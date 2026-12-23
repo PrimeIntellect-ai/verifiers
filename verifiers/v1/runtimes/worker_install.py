@@ -161,7 +161,9 @@ async def workspace_worker(runtime: Runtime) -> str:
     """Share one static executable across filesystem, process and skill requests."""
     if runtime.type == "subprocess":
         return str(await asyncio.to_thread(local_worker))
-    cache = runtime.backend.cache
+    cache = getattr(runtime.backend, "cache", None)
+    if cache is None:
+        return "/var/tmp/agent-tools/vf-worker"
     async with cache.scripts.lock("vf-worker"):
         if cache.workspace_worker is None:
             setup = runtime.with_user(None)
@@ -174,6 +176,25 @@ async def workspace_worker(runtime: Runtime) -> str:
             await _checked(setup, ["chmod", "755", path], "workspace worker install")
             cache.workspace_worker = path
         return cache.workspace_worker
+
+
+async def harness_worker(runtime: Runtime) -> str:
+    """Stage the static relay executable once per harness sandbox."""
+    if runtime.type == "subprocess":
+        return str(await asyncio.to_thread(local_worker))
+    cache = getattr(runtime.backend, "cache", None)
+    if cache is None:
+        return "/var/tmp/vf-worker"
+    async with cache.scripts.lock("vf-harness-worker"):
+        if cache.harness_worker is None:
+            setup = runtime.with_user(None)
+            arch = await _checked(setup, ["uname", "-m"], "harness architecture check")
+            data = await asyncio.to_thread(lambda: local_worker(arch).read_bytes())
+            path = f"/var/tmp/vf-worker-{uuid.uuid4().hex}"
+            await setup.write(path, data)
+            await _checked(setup, ["chmod", "755", path], "harness worker install")
+            cache.harness_worker = path
+        return cache.harness_worker
 
 
 # Both direct downloads and uploads extract into a private tree. Only publish

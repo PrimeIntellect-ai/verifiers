@@ -59,7 +59,13 @@ from verifiers.v1.dialects.base import (
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
-from verifiers.v1.errors import ProviderError, RolloutError, TaskError, TunnelError
+from verifiers.v1.errors import (
+    HarnessError,
+    ProviderError,
+    RolloutError,
+    TaskError,
+    TunnelError,
+)
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.launcher import _symbol_ref
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
@@ -832,6 +838,202 @@ async def _claim_turn(
     return attempt
 
 
+def _codex_probe_reply(
+    dialect: Dialect, body: dict, path: str, item: dict, events: list[tuple[str, dict]]
+) -> web.Response:
+    model = str(body.get("model") or "codex-probe")
+    resp = {
+        "id": f"resp_{secrets.token_hex(6)}",
+        "object": "response",
+        "status": "completed",
+        "model": model,
+        "output": [item],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    if not dialect.streaming(body, path):
+        return web.json_response(resp)
+    head = {**resp, "status": "in_progress", "output": []}
+    full = [("response.created", {"response": head}), *events]
+    full.append(("response.completed", {"response": resp}))
+    chunks = [
+        f"data: {json.dumps({'type': kind, 'sequence_number': i, **data})}\n\n".encode()
+        for i, (kind, data) in enumerate(full)
+    ]
+    chunks.append(b"data: [DONE]\n\n")
+    return web.Response(body=b"".join(chunks), content_type="text/event-stream")
+
+
+def _codex_probe_text(
+    dialect: Dialect, body: dict, path: str, text: str
+) -> web.Response:
+    item_id = f"msg_{secrets.token_hex(6)}"
+    part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+    item = {
+        "id": item_id,
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [part],
+    }
+    common = {"output_index": 0, "item_id": item_id, "content_index": 0}
+    events = [
+        (
+            "response.output_item.added",
+            {"output_index": 0, "item": {**item, "content": []}},
+        ),
+        ("response.content_part.added", {**common, "part": {**part, "text": ""}}),
+        ("response.output_text.delta", {**common, "delta": text, "logprobs": []}),
+        ("response.output_text.done", {**common, "text": text, "logprobs": []}),
+        ("response.content_part.done", {**common, "part": part}),
+        ("response.output_item.done", {"output_index": 0, "item": item}),
+    ]
+    return _codex_probe_reply(dialect, body, path, item, events)
+
+
+def _handle_codex_gate_probe(
+    request: web.Request, session: RolloutSession, dialect: Dialect, body: dict
+) -> web.Response:
+    probe = session.codex_gate_probe
+    assert probe is not None
+    raw_input = body.get("input")
+    items = (
+        [{"role": "user", "content": raw_input}]
+        if isinstance(raw_input, str)
+        else (raw_input if isinstance(raw_input, list) else [])
+    )
+    user_texts = [
+        part.get("text", "") if isinstance(part, dict) else str(part)
+        for item in items
+        if isinstance(item, dict) and item.get("role") == "user"
+        for part in (
+            item["content"]
+            if isinstance(item.get("content"), list)
+            else [item.get("content", "")]
+        )
+    ]
+    if dialect.name != "responses" or not any(probe.prompt in t for t in user_texts):
+        reason = "Codex model turn arrived before PreToolUse tool gate verification"
+        session.error = HarnessError(reason)
+        return _error(reason, 400, dialect)
+
+    outputs = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("type") in ("function_call_output", "custom_tool_call_output")
+        and item.get("call_id") == probe.call_id
+    ]
+    if not outputs:
+        tools = {
+            str(t.get("name")): t.get("type", "function")
+            for t in (body.get("tools") or ())
+            if isinstance(t, dict) and t.get("name")
+        }
+        cmd = f"printf '%s%s' 'vf_probe_ran_' '{probe.run_nonce}'"
+        if "exec_command" in tools:
+            name, kind, payload = "exec_command", "function", json.dumps({"cmd": cmd})
+        elif "shell_command" in tools:
+            name, kind, payload = (
+                "shell_command",
+                "function",
+                json.dumps({"command": cmd}),
+            )
+        elif "shell" in tools:
+            name, kind, payload = (
+                "shell",
+                "function",
+                json.dumps({"command": ["sh", "-c", cmd]}),
+            )
+        elif "apply_patch" in tools:
+            patch = (
+                "*** Begin Patch\n*** Update File: __vf_nonexistent_probe__\n"
+                "@@\n-x\n+y\n*** End Patch\n"
+            )
+            kind = "custom" if tools["apply_patch"] == "custom" else "function"
+            payload = patch if kind == "custom" else json.dumps({"patch": patch})
+            name = "apply_patch"
+        else:
+            probe.verified = True
+            return _codex_probe_text(dialect, body, request.path, "vf_gate_verified")
+
+        probe.gated = False
+        item_id = f"fc_{secrets.token_hex(6)}"
+        if kind == "custom":
+            item = {
+                "id": item_id,
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": probe.call_id,
+                "name": name,
+                "input": payload,
+            }
+            events = [
+                (
+                    "response.output_item.added",
+                    {
+                        "output_index": 0,
+                        "item": {**item, "status": "in_progress", "input": ""},
+                    },
+                ),
+                (
+                    "response.custom_tool_call_input.delta",
+                    {"output_index": 0, "item_id": item_id, "delta": payload},
+                ),
+                (
+                    "response.custom_tool_call_input.done",
+                    {"output_index": 0, "item_id": item_id, "input": payload},
+                ),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+            ]
+        else:
+            item = {
+                "id": item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": probe.call_id,
+                "name": name,
+                "arguments": payload,
+            }
+            events = [
+                (
+                    "response.output_item.added",
+                    {
+                        "output_index": 0,
+                        "item": {**item, "status": "in_progress", "arguments": ""},
+                    },
+                ),
+                (
+                    "response.function_call_arguments.delta",
+                    {"output_index": 0, "item_id": item_id, "delta": payload},
+                ),
+                (
+                    "response.function_call_arguments.done",
+                    {"output_index": 0, "item_id": item_id, "arguments": payload},
+                ),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+            ]
+        return _codex_probe_reply(dialect, body, request.path, item, events)
+
+    raw_out = outputs[-1].get("output")
+    output = raw_out if isinstance(raw_out, str) else json.dumps(raw_out)
+    problems = []
+    if not probe.gated:
+        problems.append("local tool gate was not consulted")
+    if f"vf_probe_denied_{probe.deny_nonce}" not in output:
+        problems.append("PreToolUse denial was not enforced")
+    if f"vf_probe_ran_{probe.run_nonce}" in output:
+        problems.append("denied probe command executed")
+    if problems:
+        reason = f"Codex PreToolUse tool gate probe failed: {'; '.join(problems)}"
+        session.error = HarnessError(reason)
+        return _codex_probe_text(
+            dialect, body, request.path, f"vf_gate_failed:{reason}"
+        )
+
+    probe.verified = True
+    return _codex_probe_text(dialect, body, request.path, "vf_gate_verified")
+
+
 async def _begin_harness_request(
     request: web.Request,
     session: RolloutSession,
@@ -844,6 +1046,8 @@ async def _begin_harness_request(
     body = await _read_object(request, dialect)
     if isinstance(body, web.Response):
         return body
+    if session.codex_gate_probe is not None and not session.codex_gate_probe.verified:
+        return _handle_codex_gate_probe(request, session, dialect, body)
     codex_request_kind = (
         _codex_request_kind(request.headers, body)
         if session.codex_version and dialect.name == "responses"

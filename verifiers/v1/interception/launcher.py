@@ -183,9 +183,8 @@ class HarnessSessionHandle:
             task_cls=type(task) if needs_task_pkg else None,
             harness_cls=type(harness),
         )
-        fs_worker = (
-            await workspace_worker(workspace) if harness.needs_workspace_fs else None
-        )
+        need_worker = harness.needs_workspace_fs or bridge.enabled
+        worker_path = await workspace_worker(workspace) if need_worker else None
 
         boot: dict[str, Any] = {
             **routes,
@@ -193,14 +192,14 @@ class HarnessSessionHandle:
             "box_secret": self.secret,
             "workspace": {
                 "workdir": getattr(workspace.info, "workdir", None) or "/app",
-                "fs_worker": fs_worker,
+                "fs_worker": worker_path if harness.needs_workspace_fs else None,
+                "exec_worker": worker_path if bridge.enabled else None,
                 "user": workspace.user,
                 "home": workspace.home,
                 "env": dict(workspace.env),
                 # Borrowed workspaces can't join a freshly provisioned harness LAN.
                 "direct_lan": getattr(self.runtime.backend, "lan", None) is not None,
             },
-            "workers": bridge.commands,
             "harness_cls": _session_ref(harness),
             "harness_config_cls": _session_ref(harness.config),
             "harness_config": harness.config.model_dump(mode="json"),

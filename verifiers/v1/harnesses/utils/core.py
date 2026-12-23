@@ -1,7 +1,6 @@
 """Chat loop and interception hook for bundled chat programs."""
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -11,9 +10,8 @@ import stat
 import sys
 import traceback
 from collections import defaultdict
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -42,9 +40,7 @@ from verifiers.v1.harnesses.utils.compaction import (
     estimated_tokens,
     is_context_overflow,
 )
-from verifiers.v1.harnesses.utils.execution_bridge import Bridge
 from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp
-from verifiers.v1.harnesses.utils.process_proxy import worker_events
 from verifiers.v1.runtimes.session_client import SessionClient
 
 
@@ -189,6 +185,7 @@ class ChatRequest:
     servers: dict
     compaction: dict | None
     workdir: str
+    browser_command: list[str] = field(default_factory=list)
 
 
 BASH_TIMEOUT = 300
@@ -224,91 +221,119 @@ exit "$status"
 """
 
 
-@asynccontextmanager
-async def open_worker(client: SessionClient, name: str) -> AsyncIterator[Bridge]:
-    """Open a registered worker and stop it on timeout or cancellation."""
-    bridge = Bridge(client, "raw", {})
-    await bridge.rpc("open", worker=name)
+async def _collect(stream: asyncio.StreamReader, output: ToolOutput) -> None:
+    while chunk := await stream.read(65536):
+        output.add(chunk)
+
+
+async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
     try:
-        yield bridge
-    finally:
-        with suppress(httpx.HTTPError, TimeoutError):
-            await asyncio.wait_for(bridge.rpc("release"), 5)
+        await asyncio.wait_for(proc.wait(), 3)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), 2)
 
 
-async def run_bash(
-    client: SessionClient, command: str, workdir: str, timeout: float = BASH_TIMEOUT
-) -> str:
-    """Run a command through the same workspace worker as the native harnesses."""
+async def run_bash(command: str, workdir: str, timeout: float = BASH_TIMEOUT) -> str:
+    """Run a command through the supervised workspace process relay."""
     # A missing workdir should fail the tool, not the worker.
     script = f"cd -- {shlex.quote(workdir)} || exit 1\n{command}"
-    launch = {"argv": ["bash", "-c", script], "cwd": "/", "null_stdin": True}
+    argv = ["bash", "-c", script]
     stdin = b""
     if len(data := script.encode()) > 65536:
         # One argument cannot hold this script. Parse all of it before running
         # it, so a command that reads stdin sees EOF and not the script.
-        launch.update(argv=["bash", "-s"], null_stdin=False)
+        argv = ["bash", "-s"]
         stdin = b"{ :\n" + data + b"\n\n} </dev/null\nexit $?\n"
     # Keep ordinary commands, including && and 2>&1, on the direct path.
     if re.search(r"(?<![&<>])&(?![&>])|[<>]\(", command):
-        launch["argv"] = ["bash", "-c", _DRAIN_BACKGROUND, "vf-shell", *launch["argv"]]
-    frames = [launch]
-    for start in range(0, len(stdin), 65536):
-        chunk = base64.b64encode(stdin[start : start + 65536]).decode()
-        frames.append({"stdin": chunk})
-    if stdin:
-        frames.append({"eof": True})
+        argv = ["bash", "-c", _DRAIN_BACKGROUND, "vf-shell", *argv]
     output = {"stdout": ToolOutput(), "stderr": ToolOutput()}
-    code = None
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd="/",
+        stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        async with (
-            asyncio.timeout(timeout),
-            open_worker(client, "process") as bridge,
-            asyncio.TaskGroup() as tasks,
-        ):
-            # The session stops the command if this stream disconnects.
-            connected = asyncio.Event()
-            tasks.create_task(bridge.stderr(connected))
-            await connected.wait()
-            for frame in frames:
-                await bridge.write(json.dumps(frame).encode() + b"\n")
-            async for event in worker_events(bridge):
-                if "error" in event:
-                    return f"error: {event['error']}"
-                code = event.get("exit", code)
-                for name in output.keys() & event.keys():
-                    output[name].add(base64.b64decode(event[name], validate=True))
+        async with asyncio.timeout(timeout), asyncio.TaskGroup() as tasks:
+            assert proc.stdout is not None and proc.stderr is not None
+            tasks.create_task(_collect(proc.stdout, output["stdout"]))
+            tasks.create_task(_collect(proc.stderr, output["stderr"]))
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin)
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    proc.stdin.close()
+            code = await proc.wait()
     except TimeoutError:
+        await asyncio.shield(_stop_process(proc))
         return f"error: command timed out after {timeout:g} seconds"
-    if code is None:
-        raise RuntimeError("workspace exited without reporting status")
+    except BaseException:
+        await asyncio.shield(_stop_process(proc))
+        raise
+    if code == 125 and "workspace execution unavailable:" in str(output["stderr"]):
+        raise RuntimeError(str(output["stderr"]).strip())
     content = f"{output['stdout']}{output['stderr']}"
     return f"{content}\n[Command finished with exit code {code}]" if code else content
 
 
-async def run_browser(client: SessionClient, code: str) -> str:
-    """Run browser code in the interpreter the harness registered in the workspace."""
-
-    async def collect(chunks: AsyncIterator[bytes]) -> str:
-        output = ToolOutput()
-        async for chunk in chunks:
-            output.add(chunk)
-        return str(output)
-
+async def run_browser(browser_command: list[str], workdir: str, code: str) -> str:
+    """Run browser code in the workspace interpreter through the supervised relay."""
+    if not browser_command:
+        raise RuntimeError("browser worker was not configured")
+    argv = [
+        "sh",
+        "-ec",
+        'cd -- "$1" && shift && exec "$@"',
+        "vf-browser",
+        workdir,
+        *browser_command,
+    ]
+    outputs = [ToolOutput(), ToolOutput()]
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd="/",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        async with (
-            asyncio.timeout(BROWSER_TIMEOUT),
-            open_worker(client, "browser") as bridge,
-            asyncio.TaskGroup() as tasks,
-        ):
-            streams = [
-                tasks.create_task(collect(bridge.chunks(name)))
-                for name in ("stdout", "stderr")
-            ]
-            await bridge.write(json.dumps(code).encode() + b"\n")
+        async with asyncio.timeout(BROWSER_TIMEOUT), asyncio.TaskGroup() as tasks:
+            assert (
+                proc.stdout is not None
+                and proc.stderr is not None
+                and proc.stdin is not None
+            )
+            tasks.create_task(_collect(proc.stdout, outputs[0]))
+            tasks.create_task(_collect(proc.stderr, outputs[1]))
+            try:
+                proc.stdin.write(json.dumps(code).encode() + b"\n")
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                proc.stdin.close()
+            code_rc = await proc.wait()
     except TimeoutError:
+        await asyncio.shield(_stop_process(proc))
         return "error: browser command timed out"
-    return "".join(task.result() for task in streams) or "(no output)"
+    except BaseException:
+        await asyncio.shield(_stop_process(proc))
+        raise
+    if code_rc == 125 and "workspace execution unavailable:" in str(outputs[1]):
+        raise RuntimeError(str(outputs[1]).strip())
+    return "".join(map(str, outputs)) or "(no output)"
 
 
 EDIT_LIMIT = 10 * 1024 * 1024
@@ -401,9 +426,11 @@ async def execute_tool(
     elif not native:
         content = await call_mcp(servers, dispatch, name, arguments)
     elif name == "bash":
-        content = await run_bash(client, arguments["command"], args.workdir)
+        content = await run_bash(arguments["command"], args.workdir)
     elif name == "browser":
-        content = await run_browser(client, arguments["code"])
+        content = await run_browser(
+            args.browser_command, args.workdir, arguments["code"]
+        )
     else:
         content = await asyncio.to_thread(edit_file, args.workdir, arguments)
     return {"role": "tool", "tool_call_id": call.id, "content": content, "name": name}

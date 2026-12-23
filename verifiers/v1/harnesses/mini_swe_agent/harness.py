@@ -9,7 +9,6 @@ from verifiers.v1.harnesses.utils.launch import (
     stage_tool_program,
 )
 from verifiers.v1.runtimes import ProgramResult
-from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.oom import confined_agent_command
 from verifiers.v1.runtimes.runtime import run_control
 
@@ -31,9 +30,6 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
         **Harness._STOP_EXITS,
         REPEATED_FORMAT_ERROR_EXIT_CODE: "format_violation",
     }
-
-    async def setup_worker(self, connection: ExecutionConnection) -> None:
-        await connection.register_process_worker()
 
     async def launch(self, env: ExecutionEnv) -> ProgramResult:
         if self.config.disabled_tools:

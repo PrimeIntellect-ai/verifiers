@@ -704,9 +704,7 @@ async def _build_daemon_session(
     ws_runtime = ws_backend.bind(env=ws_info["env"]).with_user(
         ws_info["user"], ws_info["home"]
     )
-    bridge = ExecutionConnection(ws_runtime)
-    for name, (argv, env) in boot["workers"].items():
-        bridge.register(name, argv, env)
+    bridge = ExecutionConnection(ws_runtime, worker=ws_info.get("exec_worker"))
 
     # Only hook-bearing tasks send their data, configuration and state into the VM.
     if "task_cls" in boot:

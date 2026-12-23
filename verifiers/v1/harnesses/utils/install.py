@@ -87,6 +87,10 @@ async def install_python_worker_bundle(
     await worker_install.install_worker(
         runtime, directory=directory, files=executables, build=build
     )
-    # Preserve the task's PATH precedence while making kernel tools available.
+    return python_worker_command(f"{directory}/venv")
+
+
+def python_worker_command(venv_dir: str) -> list[str]:
+    """Preserve the task's PATH precedence while making kernel tools available."""
     launch = 'export VIRTUAL_ENV="$0" PATH="${PATH:+$PATH:}$0/bin"; exec "$0/bin/python" -I -u "$@"'
-    return ["sh", "-ec", launch, f"{directory}/venv"]
+    return ["sh", "-ec", launch, venv_dir]

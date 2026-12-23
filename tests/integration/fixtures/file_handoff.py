@@ -80,9 +80,6 @@ else:
     class FileHandoffHarness(vf.Harness):
         NEEDS_WORKSPACE_FS = True
 
-        async def setup_worker(self, connection):
-            await connection.register_process_worker()
-
         async def launch(self, env):
             command = await stage_program(
                 env.harness, python_program(Path(__file__)), {}

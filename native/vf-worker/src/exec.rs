@@ -32,6 +32,10 @@ const CHUNK: usize = 65536;
 // A full input window, base64 encoded, plus the JSON envelope.
 const FRAME_LIMIT: usize = LIMIT.div_ceil(3) * 4 + 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct Launch {
     argv: Vec<String>,
@@ -44,6 +48,8 @@ struct Launch {
     // Programs such as rg read a pipe, even an empty one, instead of their cwd.
     #[serde(default)]
     null_stdin: bool,
+    #[serde(default = "default_true")]
+    keep_detached: bool,
     #[serde(default)]
     files: Vec<Descriptor>,
     #[serde(default)]
@@ -201,10 +207,15 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     cmd.arg0(argv0)
         .args(&launch.argv[1..])
         .current_dir(&launch.cwd);
-    // Cleanup stops only this worker's own group. Whatever outlives the command,
-    // such as a service the agent started for the grader, stays in the workspace.
+    // Cleanup stops only this worker's own group unless keep_detached is false.
+    // Services an agent starts for the grader stay in the workspace.
     if let Ok(marker) = std::env::var("VF_EXEC_ID") {
-        cmd.env("VF_EXEC_ID", format!("{marker}:{}", getpgrp()));
+        let value = if launch.keep_detached {
+            format!("{marker}:{}", getpgrp())
+        } else {
+            marker
+        };
+        cmd.env("VF_EXEC_ID", value);
     }
     let pty = if let Some(size) = launch.pty {
         cmd.envs(&launch.terminal_settings);
