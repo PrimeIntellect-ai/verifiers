@@ -4,6 +4,8 @@ import hashlib
 import json
 from typing import Literal
 
+from pydantic import Field
+
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
@@ -81,6 +83,12 @@ class PrimeAgentHarnessConfig(HarnessConfig):
     """The API Prime Agent speaks to the model's provider, e.g. `openai-completions` for an
     OpenAI-compatible endpoint that serves only chat completions. Unset, Prime Agent picks the
     provider's native API (Responses for `openai`)."""
+    model_input: list[Literal["text", "image", "video"]] = Field(
+        default_factory=lambda: ["text", "image"]
+    )
+    """The media the model accepts, written as its `input` in Prime Agent's `models.json`. Set
+    `["text"]` for a text-only model: Prime Agent then sends it no image parts, and
+    `attach_image` reports that the model cannot see."""
     dialect: Literal["auto"] = "auto"
 
 
@@ -230,7 +238,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                         {
                             "id": model,
                             "reasoning": reasoning,
-                            "input": ["text", "image"],
+                            "input": self.config.model_input,
                         }
                     ],
                 }
