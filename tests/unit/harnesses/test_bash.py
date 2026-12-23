@@ -323,18 +323,49 @@ async def test_script_larger_than_one_argument(timed):
 async def test_session_end_keeps_services_and_stops_attached_commands(
     bridge, timed, new_length
 ):
-    # The grader can check services (both same-group and setsid-daemonized) left running.
-    service, daemon_service, in_flight = new_length(), new_length(), new_length()
+    # The grader can check services (both same-group and setsid-daemonized) left running,
+    # even when a finished worker exited before its stdout stream was ever read.
+    service, daemon_service, unread_service, in_flight = (
+        new_length(),
+        new_length(),
+        new_length(),
+        new_length(),
+    )
     await timed(f"nohup sleep {service} >/dev/null 2>&1 &")
     await timed(f"setsid sleep {daemon_service} >/dev/null 2>&1 </dev/null &")
+    await bridge.handle({"operation": "open", "process_id": "unread-svc"})
+    unread_launch = (
+        json.dumps(
+            {
+                "argv": [
+                    "sh",
+                    "-c",
+                    f"nohup sleep {unread_service} >/dev/null 2>&1 &",
+                ],
+                "cwd": str(bridge.runtime.backend.workdir),
+                "null_stdin": True,
+            }
+        )
+        + "\n"
+    ).encode()
+    await bridge.handle(
+        {
+            "operation": "write",
+            "process_id": "unread-svc",
+            "seq": 1,
+            "data": __import__("base64").b64encode(unread_launch).decode(),
+        }
+    )
+    while await bridge.workers["unread-svc"].process.poll() is None:
+        await asyncio.sleep(0.02)
     task = asyncio.create_task(timed(f"sleep {in_flight}; echo done"))
     while not running(f"^sleep {in_flight}$"):
         await asyncio.sleep(0.05)
     # Simulate an ungraceful worker crash (SIGKILL of `vf-worker exec` itself):
     # `_STOP` must still reap the attached `setsid()` command group while keeping
     # finished commands' background and daemonized services alive.
-    for w in bridge.workers.values():
-        if w.name == "process":
+    for pid_key, w in bridge.workers.items():
+        if w.name == "process" and pid_key != "unread-svc":
             await w.process.kill()
             await w.process.wait()
     await bridge.aclose()
@@ -342,6 +373,7 @@ async def test_session_end_keeps_services_and_stops_attached_commands(
     assert gone(f"sleep {in_flight}")
     assert running(f"^sleep {service}$")
     assert running(f"^sleep {daemon_service}$")
+    assert running(f"^sleep {unread_service}$")
 
 
 async def test_login_hook_launch_preserves_stdin_and_mismatched_launch_relays(

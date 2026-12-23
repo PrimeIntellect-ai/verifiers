@@ -467,7 +467,7 @@ fn relay(
     stop: &SignalFd,
     child_events: &SignalFd,
     keep_detached: bool,
-) -> Result<Option<i32>> {
+) -> Result<(Option<i32>, bool)> {
     let [stdin, stdout, stderr] = terminal.as_ref().map_or([false; 3], |t| t.fds);
     let mut input = Input {
         writer: match &terminal {
@@ -507,6 +507,7 @@ fn relay(
     let mut announced_done = !keep_detached;
     let mut sent_done = !keep_detached;
     let mut stop_requested = false;
+    let mut cancelled = false;
     loop {
         let status = child.try_wait()?;
         if status.is_some() {
@@ -514,6 +515,7 @@ fn relay(
             // TERM can stop the leader without stopping its children. Do not
             // wait for a backpressured output stream to finish group cleanup.
             if std::mem::take(&mut input.cancelled) {
+                cancelled = true;
                 announced_done = true;
                 sent_done = true;
                 signal_group(pid, Signal::SIGKILL)?;
@@ -522,7 +524,7 @@ fn relay(
                 events.extend(b"{\"detached_ready\":true}\n");
             }
         } else if !input.transfer(requests, pid, streams[2].1.as_ref())? {
-            return Ok(None);
+            return Ok((None, cancelled));
         }
         if events.is_empty() || status.is_some() {
             for (name, stream, pty) in &mut streams {
@@ -535,20 +537,21 @@ fn relay(
         }
         match send(&transport, &mut events) {
             Ok(()) => (),
-            Err(Errno::EPIPE) => return Ok(None),
+            Err(Errno::EPIPE) => return Ok((None, cancelled)),
             Err(err) => return Err(err.into()),
         }
         if announced_done && events.is_empty() {
             sent_done = true;
         }
         if stop_requested && (status.is_none() || sent_done) {
-            return Ok(None);
+            return Ok((None, cancelled));
         }
         if let Some(status) = status
             && events.is_empty()
         {
-            return Ok(Some(
-                status.code().unwrap_or_else(|| -status.signal().unwrap()),
+            return Ok((
+                Some(status.code().unwrap_or_else(|| -status.signal().unwrap())),
+                cancelled,
             ));
         }
         if input.drain && input.pending.is_empty() && events.is_empty() {
@@ -591,7 +594,7 @@ fn relay(
                 .iter()
                 .any(|fd| fd.revents().unwrap().intersects(disconnected))
         {
-            return Ok(None);
+            return Ok((None, cancelled));
         }
         if watch[3].any() == Some(true) {
             child_events.read_signal()?;
@@ -635,7 +638,7 @@ fn execute(
     files: &Files,
     requests: &mut StdinLock<'_>,
     signals: SigSet,
-) -> Result<(Option<i32>, Vec<Value>)> {
+) -> Result<(Option<i32>, Vec<Value>, bool)> {
     let dir = launch
         .output_dir
         .as_ref()
@@ -662,17 +665,17 @@ fn execute(
         &child_events,
         launch.keep_detached,
     );
-    if !matches!(result, Ok(Some(_))) {
+    if !matches!(result, Ok((Some(_), _))) {
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
         child.wait()?;
     }
     fcntl(io::stdout(), F_SETFL(OFlag::empty()))?;
-    let status = result?;
+    let (status, cancelled) = result?;
     let events = match (status, dir) {
         (Some(0), Some(dir)) => outputs(dir, launch.output_limit.unwrap_or(LIMIT))?,
         _ => Vec::new(),
     };
-    Ok((status, events))
+    Ok((status, events, cancelled))
 }
 
 pub fn run() -> Result<()> {
@@ -681,7 +684,7 @@ pub fn run() -> Result<()> {
     requests.by_ref().take(LIMIT as u64).read_line(&mut line)?;
     if !line.ends_with('\n') {
         ensure!(line.len() < LIMIT, "oversized workspace launch");
-        return Ok(());
+        std::process::exit(130);
     }
     let launch: Launch = serde_json::from_str(&line)?;
     let files = inputs(&launch, &mut requests)?;
@@ -695,8 +698,8 @@ pub fn run() -> Result<()> {
         let _ = fs::remove_dir_all(path);
     }
     signals.thread_unblock()?;
-    let (Some(status), events) = result? else {
-        return Ok(());
+    let (Some(status), events, cancelled) = result? else {
+        std::process::exit(130);
     };
     for event in events {
         writeln!(io::stdout(), "{event}")?;
@@ -711,5 +714,8 @@ pub fn run() -> Result<()> {
         writeln!(io::stdout(), "{}", json!({"offsets": offsets}))?;
     }
     writeln!(io::stdout(), "{}", json!({"exit": status}))?;
+    if cancelled {
+        std::process::exit(2);
+    }
     Ok(())
 }

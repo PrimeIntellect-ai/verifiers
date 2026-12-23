@@ -69,13 +69,25 @@ class _StreamBuffer:
     skip_line: bool = False
 
     async def read(self, process: RuntimeProcess, stream: str) -> None:
+        if self.reader is None:
+            self.reader = getattr(process, stream)
+        pull = asyncio.create_task(anext(self.reader, None))
         try:
-            if self.reader is None:
-                self.reader = getattr(process, stream)
-            chunk = await anext(self.reader, None)
+            chunk = await pull
         except asyncio.CancelledError:
-            # Detach before a checkpoint. Readers resume on the new transport.
-            return
+            # Detach before a checkpoint. Keep a chunk that `pull` already popped.
+            if not pull.done():
+                pull.cancel()
+                with contextlib.suppress(BaseException):
+                    await pull
+                return
+            if pull.cancelled():
+                return
+            if (err := pull.exception()) is not None:
+                if isinstance(err, Exception):
+                    self.error = err
+                return
+            chunk = pull.result()
         except Exception as exc:  # noqa: BLE001 - surface the same failure to every reader
             self.error = exc
             return
@@ -109,10 +121,16 @@ class _Worker:
     name: str
     process: RuntimeProcess
     streams: dict[str, _StreamBuffer] = field(default_factory=dict)
+    on_completed: Callable[[], None] | None = None
     input_seq: int = 0
     input_digest: bytes = b""
     last_write: asyncio.Task[dict] | None = None
     proxy_owner: object | None = None
+
+    def _record_exit(self, code: int | None) -> None:
+        if code == 0 and self.on_completed is not None:
+            self.on_completed()
+            self.on_completed = None
 
     def _drain_pipes(self) -> list[asyncio.Task[None]]:
         """Pull output into `_StreamBuffer` while reaping `self.process` so a full OS
@@ -134,7 +152,9 @@ class _Worker:
         pumps = self._drain_pipes()
         try:
             await self.process.kill()
-            return {"exit_code": await self.process.wait()}
+            code = await self.process.wait()
+            self._record_exit(code)
+            return {"exit_code": code}
         finally:
             for pump in pumps:
                 pump.cancel()
@@ -142,7 +162,9 @@ class _Worker:
 
     async def stop(self) -> None:
         """Let a process worker stop its command's group before it exits."""
-        if await self.process.poll() is not None:
+        code = await self.process.poll()
+        if code is not None:
+            self._record_exit(code)
             return
         pumps = self._drain_pipes()
         try:
@@ -150,12 +172,12 @@ class _Worker:
                 await self.process.terminate()
                 try:
                     async with asyncio.timeout(2):
-                        await self.process.wait()
+                        self._record_exit(await self.process.wait())
                     return
                 except TimeoutError:
                     pass
             await self.process.kill()
-            await self.process.wait()
+            self._record_exit(await self.process.wait())
         finally:
             for pump in pumps:
                 pump.cancel()
@@ -309,18 +331,17 @@ class ExecutionConnection:
                         seq = self._next_seq
                         self._unfinished.add(seq)
                     process = await self._spawn(argv, seq=seq)
+                    done_cb = (
+                        (lambda s=seq: self._unfinished.discard(s)) if seq > 0 else None
+                    )
                     streams = (
-                        {
-                            "stdout": _StreamBuffer(
-                                on_detached_ready=lambda s=seq: (
-                                    self._unfinished.discard(s)
-                                )
-                            )
-                        }
-                        if seq > 0
+                        {"stdout": _StreamBuffer(on_detached_ready=done_cb)}
+                        if done_cb is not None
                         else {}
                     )
-                    worker = _Worker(kind, process, streams=streams)
+                    worker = _Worker(
+                        kind, process, streams=streams, on_completed=done_cb
+                    )
                     if self.closed:
                         await worker.stop()
                         raise HarnessError("split execution bridge is closed")
@@ -378,7 +399,7 @@ class ExecutionConnection:
                     with contextlib.suppress(TimeoutError):
                         async with asyncio.timeout(0.5):
                             code = await worker.process.wait()
-                if not late_input or code != 0:
+                if not late_input or code not in (0, 2):
                     raise
             return {}
 
@@ -393,7 +414,10 @@ class ExecutionConnection:
             raise HarnessError("split execution requires a process_id")
         operation = body.get("operation")
         if operation == "wait":
-            return {"exit_code": await self._worker(process_id).process.wait()}
+            worker = self._worker(process_id)
+            code = await worker.process.wait()
+            worker._record_exit(code)
+            return {"exit_code": code}
         if operation == "kill":
             task = self._mutate(self._worker(process_id).kill())
         elif operation == "open":
@@ -471,6 +495,8 @@ class ExecutionConnection:
                 "Timed out waiting for split workers to exit",
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
+        for worker in list(self.workers.values()):
+            worker._record_exit(await worker.process.poll())
         self.workers.clear()
         if self._marker is not None:
             # Run as the worker's user, without sourcing task BASH_ENV or task PATH.
