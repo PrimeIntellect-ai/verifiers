@@ -75,19 +75,18 @@ class _StreamBuffer:
         try:
             chunk = await pull
         except asyncio.CancelledError:
-            # Detach before a checkpoint. Keep any chunk that `pull` resolves with.
+            # Detach before a checkpoint. Keep only non-empty bytes `pull` resolved
+            # with; never record a detach EOF or cleanup exception on the stream.
             if not pull.done():
                 pull.cancel()
                 while not pull.done():
                     with contextlib.suppress(BaseException):
                         await pull
-            if pull.cancelled():
-                return
-            if (err := pull.exception()) is not None:
-                if isinstance(err, Exception):
-                    self.error = err
+            if pull.cancelled() or pull.exception() is not None:
                 return
             chunk = pull.result()
+            if not chunk:
+                return
         except Exception as exc:  # noqa: BLE001 - surface the same failure to every reader
             self.error = exc
             return
