@@ -1280,13 +1280,14 @@ class Rollout:
             ]
             self._session.fork_captured_keys.update(added_keys)
             entered_cycle = False
-            entered_post = False
             if boundary == "pre_compaction":
                 self._session.compaction_cycles.add(scope)
                 entered_cycle = True
             elif boundary == "post_compaction":
+                # Consume this cycle's post-compaction slot even if snapshot capture
+                # fails: capture failure is non-fatal, so the model call still proceeds
+                # and a later turn in the same cycle is no longer the compaction boundary.
                 self._session.post_compaction_captured.add(scope)
-                entered_post = True
             try:
                 checkpoint = await self._take_snapshot(pinned=True, wait_capture=True)
             except Exception:
@@ -1306,8 +1307,6 @@ class Rollout:
                     self._session.fork_captured_keys.discard(key)
                 if entered_cycle:
                     self._session.compaction_cycles.discard(scope)
-                if entered_post:
-                    self._session.post_compaction_captured.discard(scope)
                 return
             checkpoint.session["fork_tag"] = boundary
             self.fork_checkpoints.append(checkpoint)

@@ -1018,6 +1018,89 @@ async def test_compaction_fork_points_snapshot_failure_is_non_fatal_and_rolls_ba
     assert run._session.compaction_cycles == set()
 
 
+async def test_post_compaction_snapshot_failure_blocks_later_turn_until_next_cycle():
+    from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
+    from verifiers.v1.harnesses.utils.compaction import (
+        CHECKPOINT_COMPACTION_PROMPT,
+        POST_COMPACTION_FRAMING,
+    )
+    from verifiers.v1.types import SystemMessage
+
+    run, backend, hs = _make_idle_memory_rollout(memory=True)
+    run.harness = BashHarness(BashHarnessConfig())
+    run._checkpointing = RolloutCheckpointConfig(
+        pre_compaction=True, post_compaction=True
+    )
+    hs._program = {"pid": 123}
+    hs.memory_state = lambda: hs._program  # type: ignore[method-assign]
+
+    real_take_snapshot = run._take_snapshot
+    fail_once = True
+
+    async def _flaky_snapshot(*args, **kwargs):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("transient snapshot failure")
+        return await real_take_snapshot(*args, **kwargs)
+
+    run._take_snapshot = _flaky_snapshot  # type: ignore[method-assign]
+
+    sys_msg = SystemMessage(content="system")
+    post_msgs = [
+        sys_msg,
+        UserMessage(content=POST_COMPACTION_FRAMING + "\n\nsummary 1"),
+    ]
+
+    # First post_compaction request fails snapshot capture, but still consumes this
+    # cycle's post_compaction slot.
+    await run._on_before_turn(post_msgs, ("retry:post-1",), None)
+    assert backend.snapshots_taken == 0
+    assert run.fork_checkpoints == []
+    assert "" in run._session.post_compaction_captured
+
+    # Later turn in the same compaction cycle must NOT capture a mis-tagged
+    # post_compaction checkpoint even though snapshot capture now works.
+    await run._on_before_turn(
+        [
+            *post_msgs,
+            AssistantMessage(content="continued after compaction"),
+            UserMessage(content="next turn"),
+        ],
+        ("retry:post-1-turn2",),
+        None,
+    )
+    assert backend.snapshots_taken == 0
+    assert run.fork_checkpoints == []
+
+    # A new pre_compaction cycle resets post_compaction_captured so the next cycle's
+    # first post_compaction boundary captures normally.
+    await run._on_before_turn(
+        [
+            *post_msgs,
+            AssistantMessage(content="more work"),
+            UserMessage(content=CHECKPOINT_COMPACTION_PROMPT),
+        ],
+        ("retry:pre-2",),
+        None,
+    )
+    assert backend.snapshots_taken == 1
+    assert len(run.fork_checkpoints) == 1
+    assert run.fork_checkpoints[0].session is not None
+    assert run.fork_checkpoints[0].session["fork_tag"] == "pre_compaction"
+    assert "" not in run._session.post_compaction_captured
+
+    await run._on_before_turn(
+        [sys_msg, UserMessage(content=POST_COMPACTION_FRAMING + "\n\nsummary 2")],
+        ("retry:post-2",),
+        None,
+    )
+    assert backend.snapshots_taken == 2
+    assert len(run.fork_checkpoints) == 2
+    assert run.fork_checkpoints[1].session is not None
+    assert run.fork_checkpoints[1].session["fork_tag"] == "post_compaction"
+
+
 async def test_compaction_fork_points_respect_config_flags_and_memory_gate():
     from verifiers.v1.harnesses.bash.harness import BashHarness, BashHarnessConfig
     from verifiers.v1.harnesses.utils.compaction import (
