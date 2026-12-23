@@ -235,6 +235,7 @@ class StirrupACPAgent:
                 {"kind": "model_transport", "details": str(error)}
             ) from error
         except asyncio.CancelledError:
+            self.history = self.session.accepted_history
             return PromptResponse(stop_reason="cancelled")
         finally:
             self.current = None

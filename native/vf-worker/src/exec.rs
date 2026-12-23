@@ -12,7 +12,7 @@ use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::{Mode, fchmod, fstat};
-use nix::unistd::{Pid, Whence, dup2, getpgrp, lseek, read, setsid, write};
+use nix::unistd::{Pid, Whence, dup2, lseek, read, setsid, write};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -259,11 +259,11 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     cmd.arg0(argv0)
         .args(&launch.argv[1..])
         .current_dir(&launch.cwd);
-    // Cleanup stops only this worker's own group unless keep_detached is false.
-    // Services an agent starts for the grader stay in the workspace.
+    // Cleanup stops attached command groups (`marker:worker_pid`) when the worker
+    // dies ungracefully while preserving services left behind by finished commands.
     if let Ok(marker) = std::env::var("VF_EXEC_ID") {
         let value = if launch.keep_detached {
-            format!("{marker}:{}", getpgrp())
+            format!("{marker}:{}", nix::unistd::getpid())
         } else {
             marker
         };

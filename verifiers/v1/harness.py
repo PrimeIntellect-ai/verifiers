@@ -93,10 +93,13 @@ def _read_skill(
 
 async def _skill_files(
     workspace: Runtime, source: SkillSource, dest: str
-) -> tuple[deque[tuple[str, bytes]], list[str], list[str]]:
+) -> tuple[deque[tuple[str, bytes]], list[str], list[str], bool]:
     """Read a skill once, preserving executable files and empty folders across sandboxes."""
     if not isinstance(source, dict):
-        return await asyncio.to_thread(_read_skill, source, dest)
+        uploads, scripts, empty_dirs = await asyncio.to_thread(
+            _read_skill, source, dest
+        )
+        return uploads, scripts, empty_dirs, False
 
     from verifiers.v1.runtimes.worker_install import workspace_worker
 
@@ -107,6 +110,7 @@ async def _skill_files(
     uploads: deque[tuple[str, bytes]] = deque()
     scripts: list[str] = []
     empty_dirs: list[str] = []
+    same_dir = False
     stderr_chunks: list[bytes] = []
 
     async def read_stderr() -> None:
@@ -117,14 +121,19 @@ async def _skill_files(
                 size += len(chunk)
 
     def add_line(raw_line: bytes, total: int, count: int) -> tuple[int, int]:
+        nonlocal same_dir
         if not raw_line:
+            return total, count
+        parsed = json.loads(raw_line)
+        if isinstance(parsed, dict) and parsed.get("same_dir") is True:
+            same_dir = True
             return total, count
         count += 1
         if count > _MAX_SKILL_ENTRIES:
             raise ValueError(
                 f"runtime skill {source['runtime']!r} exceeds {_MAX_SKILL_ENTRIES} entries"
             )
-        rel, executable, content = json.loads(raw_line)
+        rel, executable, content = parsed
         rel = os.fsdecode(rel.encode("latin1"))
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in rel:
@@ -181,7 +190,7 @@ async def _skill_files(
         raise RuntimeError(
             f"installing runtime skills from {source['runtime']!r} failed: {err_text}"
         )
-    return uploads, scripts, empty_dirs
+    return uploads, scripts, empty_dirs, same_dir
 
 
 @dataclass(frozen=True, repr=False)
@@ -377,15 +386,16 @@ class Harness(ABC, Generic[ConfigT]):
         if self.config.skills and not mounted:
             self.readable_roots = (*self.readable_roots, dest)
         for skill in self.config.skills:
+            uploads, scripts, empty_dirs, same_workspace_dir = await _skill_files(
+                env.workspace, skill, dest
+            )
             # A relative discovery directory on the shared mount needs only
             # one copy. Never copy a workspace skill over its own source.
             targets = [] if mounted else [env.harness]
-            if not isinstance(skill, dict) or PurePosixPath(skill["runtime"]) != root:
+            if not same_workspace_dir:
                 targets.append(env.workspace)
-            uploads, scripts, empty_dirs = await _skill_files(
-                env.workspace, skill, dest
-            )
-            if empty_dirs:
+            uploaded_paths = [path for path, _ in uploads]
+            if empty_dirs and targets:
                 for runtime in targets:
                     result = await runtime.run(["mkdir", "-p", "--", *empty_dirs], {})
                     if result.exit_code:
@@ -411,13 +421,24 @@ class Harness(ABC, Generic[ConfigT]):
                         failure = result
             if failure is not None:
                 raise failure
-            if scripts:
+            if uploaded_paths and targets:
                 for runtime in targets:
-                    result = await runtime.run(["chmod", "+x", "--", *scripts], {})
-                    if result.exit_code:
-                        raise HarnessError(
-                            f"cannot mark skill files executable: {result.stderr}"
-                        )
+                    for offset in range(0, len(uploaded_paths), _UPLOAD_BATCH):
+                        chunk = uploaded_paths[offset : offset + _UPLOAD_BATCH]
+                        result = await runtime.run(["chmod", "a-x", "--", *chunk], {})
+                        if result.exit_code:
+                            raise HarnessError(
+                                f"cannot reset skill file permissions: {result.stderr}"
+                            )
+            if scripts and targets:
+                for runtime in targets:
+                    for offset in range(0, len(scripts), _UPLOAD_BATCH):
+                        chunk = scripts[offset : offset + _UPLOAD_BATCH]
+                        result = await runtime.run(["chmod", "+x", "--", *chunk], {})
+                        if result.exit_code:
+                            raise HarnessError(
+                                f"cannot mark skill files executable: {result.stderr}"
+                            )
         return dest
 
     async def _check_result(

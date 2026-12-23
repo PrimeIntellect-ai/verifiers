@@ -371,8 +371,13 @@ class DockerBackend(RuntimeBackend):
         container = await self._inspect_container()
         workdir = self.config.workdir
         assert workdir is not None
-        # Create a missing workdir, owned by the image's execution user.
-        setup = 'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi'
+        # Create a missing workdir, or claim a freshly mounted workspace volume,
+        # owned by the image's execution user.
+        setup = (
+            'mkdir -p "$1" && chown "$2" "$1"'
+            if self._owns_workspace_volume
+            else 'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi'
+        )
         user = container["User"] or "0"
         command = ("sh", "-c", setup, "workspace-directory", workdir, user)
         await _checked(

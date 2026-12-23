@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 import uuid
@@ -24,20 +25,60 @@ _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 
 _STOP = """
 marker=$1
+workers=" "
+groups=" "
 for proc in /proc/[0-9]*; do
-    marked= group=
+    pid=${proc#/proc/}
+    marked= owner=
     while IFS= read -r -d '' entry; do
         case "$entry" in
             "$marker") marked=1; break;;
-            "$marker":*) marked=1; group=${entry##*:}; break;;
+            "$marker":*) marked=1; owner=${entry##*:}; break;;
         esac
     done 2>/dev/null < "$proc/environ"
     [ -n "$marked" ] || continue
-    if [ -n "$group" ]; then
+    if [ -z "$owner" ]; then
+        workers="$workers$pid "
         read -r stat 2>/dev/null < "$proc/stat" || continue
         stat=${stat##*) }
         set -- $stat
-        [ "$3" = "$group" ] || continue
+        groups="$groups$3 "
+    fi
+done
+for proc in /proc/[0-9]*; do
+    pid=${proc#/proc/}
+    marked= owner=
+    while IFS= read -r -d '' entry; do
+        case "$entry" in
+            "$marker":*) marked=1; owner=${entry##*:}; break;;
+        esac
+    done 2>/dev/null < "$proc/environ"
+    [ -n "$marked" ] || continue
+    read -r stat 2>/dev/null < "$proc/stat" || continue
+    stat=${stat##*) }
+    set -- $stat
+    case "$workers" in
+        *" $owner "*) groups="$groups$3 ";;
+        *) [ "$pid" = "$3" ] && groups="$groups$3 ";;
+    esac
+done
+for proc in /proc/[0-9]*; do
+    marked= owner=
+    while IFS= read -r -d '' entry; do
+        case "$entry" in
+            "$marker") marked=1; break;;
+            "$marker":*) marked=1; owner=${entry##*:}; break;;
+        esac
+    done 2>/dev/null < "$proc/environ"
+    [ -n "$marked" ] || continue
+    if [ -n "$owner" ]; then
+        read -r stat 2>/dev/null < "$proc/stat" || continue
+        stat=${stat##*) }
+        set -- $stat
+        case "$groups" in
+            *" $3 "*) ;;
+            *) continue ;;
+        esac
     fi
     kill -9 "${proc#/proc/}" 2>/dev/null
 done
@@ -323,11 +364,15 @@ class ExecutionConnection:
             try:
                 await worker.process.write(data)
             except (ConnectionError, SandboxError):
-                # A short command can finish before a pipe EOF or resize
-                # arrives. Only a clean worker exit guarantees the final
-                # frame (which carries the command's own exit status).
+                # A short command can finish before a pipe EOF, drain, or resize
+                # arrives; wait briefly for SIGCHLD if the pipe closed first.
                 late_input = worker.name == "process" and seq > 1
-                if not late_input or await worker.process.poll() != 0:
+                code = await worker.process.poll() if late_input else None
+                if late_input and code is None:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(0.5):
+                            code = await worker.process.wait()
+                if not late_input or code != 0:
                     raise
             return {}
 

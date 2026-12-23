@@ -44,7 +44,7 @@ _FS_CONCURRENCY = 16
 _MAX_CACHED_CHILDREN = 65536
 _FUSE_SUBPROCESS_MEMORY_BYTES = 512 * 1024 * 1024
 FUSE_OP_TIMEOUT = 5.0
-_RETRYABLE_READS = {"stat", "fstat", "statfs", "readdir", "readlink", "read"}
+_RETRYABLE_READS = {"access", "stat", "fstat", "statfs", "readdir", "readlink", "read"}
 _NO_CACHE_CHANGE = _RETRYABLE_READS | {"fsync", "release"}
 _CREATE_OR_TRUNCATE = os.O_CREAT | os.O_TRUNC
 _READ_HELD = b"paused\n"
@@ -506,8 +506,11 @@ def _make_fuse_ops(
             return _to_fuse_stat(st)
 
         def access(self, path: str, amode: int) -> int:
-            if path != "/":
-                self.getattr(path)
+            if amode == os.F_OK:
+                if path != "/":
+                    self.getattr(path)
+                return 0
+            self._rpc("access", path, mode=amode)
             return 0
 
         def readdir(self, path: str, fh: int) -> list[str]:
@@ -676,12 +679,21 @@ class WorkspaceFuseMount:
         # Disconnects and invalid frames both end this private connection.
         with (
             contextlib.closing(writer),
-            contextlib.suppress(ConnectionError, ValueError, TypeError),
+            contextlib.suppress(ConnectionError, OSError, ValueError, TypeError),
         ):
             while raw := await reader.readline():
-                reply = await self._request(reader, writer, **json.loads(raw))
+                request = json.loads(raw)
+                reply = await self._request(reader, writer, **request)
                 writer.writelines((reply, b"\n"))
-                await writer.drain()
+                try:
+                    await writer.drain()
+                except (ConnectionError, OSError):
+                    if request.get("op") == "open":
+                        with contextlib.suppress(ValueError, TypeError):
+                            result = json.loads(reply)
+                            if result.get("ok") and "fh" in result:
+                                self.fs.defer_release(result["fh"])
+                    raise
 
     async def listen(self) -> Path:
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="vf-fuse-"))

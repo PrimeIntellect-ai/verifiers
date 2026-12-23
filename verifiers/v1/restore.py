@@ -503,7 +503,7 @@ def episode_restore_point(
                 )
             if key in scoring_boxes:
                 child, box = scoring_boxes[key]
-                workspace = restore_entry(child)["snapshots"][WORKSPACE]
+                workspace = _entry_snapshots(restore_entry(child))[WORKSPACE]
                 own = getattr(trace.agent.runtime, "id", None)
                 try:
                     point = scoring_point(trace, workspace, own_box=box == own)
@@ -524,7 +524,7 @@ def episode_restore_point(
     snapshots = {}
     for entry in entries:
         if entry["state"] == "running":
-            for part in restore_entry(entry["trace"])["snapshots"].values():
+            for part in _entry_snapshots(restore_entry(entry["trace"])).values():
                 snapshots.setdefault(part["id"], part)
     point = {
         "episode_point": EPISODE_POINT_VERSION,
@@ -555,6 +555,12 @@ def restorable(trace: Trace, checkpoint: Checkpoint) -> dict[str, Any]:
             "retry_usage": trace._retry_usage.copy(),
         }
     return data
+
+
+def _entry_snapshots(entry: dict[str, Any]) -> dict[str, Any]:
+    if "snapshots" in entry:
+        return entry["snapshots"]
+    return {WORKSPACE: entry["snapshot"]}
 
 
 def restore_entry(trace: dict[str, Any]) -> dict[str, Any]:

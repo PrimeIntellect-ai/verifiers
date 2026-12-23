@@ -329,11 +329,17 @@ async def test_session_end_keeps_services_and_stops_attached_commands(
     task = asyncio.create_task(timed(f"sleep {in_flight}; echo done"))
     while not running(f"^sleep {in_flight}$"):
         await asyncio.sleep(0.05)
+    # Simulate an ungraceful worker crash (SIGKILL of `vf-worker exec` itself):
+    # `_STOP` must still reap the attached `setsid()` command group while keeping
+    # the finished command's background service alive.
+    for w in bridge.workers.values():
+        if w.name == "process":
+            await w.process.kill()
+            await w.process.wait()
     await bridge.aclose()
+    await asyncio.gather(task, return_exceptions=True)
     assert gone(f"sleep {in_flight}")
     assert running(f"^sleep {service}$")
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_login_hook_launch_preserves_stdin_and_mismatched_launch_relays(
@@ -585,12 +591,26 @@ async def test_runtime_skills_preserve_empty_dirs_and_bound_file_size(tmp_path):
         run_sh.write_text("#!/bin/sh\necho ok\n")
         run_sh.chmod(0o755)
 
-        uploads, scripts, empty_dirs = await _skill_files(
+        uploads, scripts, empty_dirs, same_dir = await _skill_files(
             ws, {"runtime": str(src)}, "/dest/skills"
         )
+        assert not same_dir
         assert empty_dirs == ["/dest/skills/cache"]
         assert scripts == ["/dest/skills/bin/run.sh"]
         assert dict(uploads) == {"/dest/skills/bin/run.sh": b"#!/bin/sh\necho ok\n"}
+
+        # A lexical alias pointing at the same workspace directory reports same_dir=True.
+        alias = ws.backend.workdir / "alias-skill"
+        alias.symlink_to(src)
+        _, _, _, alias_same = await _skill_files(ws, {"runtime": str(alias)}, str(src))
+        assert alias_same
+
+        # A FIFO inside the skill directory is skipped without blocking.
+        os.mkfifo(src / "pipe.fifo")
+        uploads2, _, _, _ = await _skill_files(
+            ws, {"runtime": str(src)}, "/dest/skills"
+        )
+        assert dict(uploads2) == {"/dest/skills/bin/run.sh": b"#!/bin/sh\necho ok\n"}
 
         big = src / "huge.bin"
         with big.open("wb") as f:

@@ -1,39 +1,86 @@
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nix::unistd::{AccessFlags, access};
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::{Mode, fstat};
+use nix::unistd::AccessFlags;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
 const MAX_SKILL_FILE: u64 = 16 * 1024 * 1024;
 const MAX_SKILL_TOTAL: u64 = 64 * 1024 * 1024;
 const MAX_SKILL_ENTRIES: usize = 16_384;
 
+fn open_confined_dir(root_fd: &OwnedFd, rel: &Path) -> Result<Option<OwnedFd>> {
+    let mut dir = root_fd.try_clone()?;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Ok(None);
+        };
+        let Ok(next) = openat(
+            &dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Ok(None);
+        };
+        dir = next;
+    }
+    Ok(Some(dir))
+}
+
 fn visit(
     root: &Path,
+    root_fd: &OwnedFd,
     dest: &Path,
-    folder: &Path,
-    stack: &mut Vec<PathBuf>,
+    dir_fd: &OwnedFd,
+    rel_prefix: &Path,
+    stack: &mut Vec<(u64, u64)>,
     total: &mut u64,
     entries: &mut usize,
 ) -> Result<bool> {
     *entries += 1;
-    ensure!(*entries <= MAX_SKILL_ENTRIES, "runtime skill has too many entries");
+    ensure!(
+        *entries <= MAX_SKILL_ENTRIES,
+        "runtime skill has too many entries"
+    );
     let mut emitted = false;
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        let Ok(target) = path.canonicalize() else {
+    let proc_dir = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(dir_fd));
+    for entry in fs::read_dir(proc_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let rel_path = rel_prefix.join(&name);
+        let candidate = root.join(&rel_path);
+        let Ok(target) = candidate.canonicalize() else {
             continue;
         };
-        if !target.starts_with(root) || target == dest || stack.contains(&target) {
+        let Ok(target_rel) = target.strip_prefix(root) else {
+            continue;
+        };
+        if target == dest {
             continue;
         }
         if target.is_dir() {
-            stack.push(target);
-            if !visit(root, dest, &path, stack, total, entries)? {
+            let Some(child_fd) = open_confined_dir(root_fd, target_rel)? else {
+                continue;
+            };
+            let st = fstat(&child_fd)?;
+            let id = (st.st_dev, st.st_ino);
+            if stack.contains(&id) {
+                continue;
+            }
+            stack.push(id);
+            if !visit(
+                root, root_fd, dest, &child_fd, &rel_path, stack, total, entries,
+            )? {
                 *entries += 1;
-                ensure!(*entries <= MAX_SKILL_ENTRIES, "runtime skill has too many entries");
-                let relative = crate::fs::name(path.strip_prefix(root)?.as_os_str());
+                ensure!(
+                    *entries <= MAX_SKILL_ENTRIES,
+                    "runtime skill has too many entries"
+                );
+                let relative = crate::fs::name(rel_path.as_os_str());
                 *total = total.saturating_add(relative.len() as u64);
                 ensure!(
                     *total <= MAX_SKILL_TOTAL,
@@ -47,19 +94,56 @@ fn visit(
             stack.pop();
             emitted = true;
         } else if target.is_file() {
+            // Open O_NONBLOCK with O_NOFOLLOW from a confined parent descriptor so a
+            // concurrent replacement with a FIFO or symlink never blocks or escapes.
+            let opened = if entry.file_type()?.is_symlink() {
+                let parent_rel = target_rel.parent().unwrap_or_else(|| Path::new(""));
+                let (Some(file_name), Some(parent_fd)) =
+                    (target_rel.file_name(), open_confined_dir(root_fd, parent_rel)?)
+                else {
+                    continue;
+                };
+                openat(
+                    &parent_fd,
+                    file_name,
+                    OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+            } else {
+                openat(
+                    dir_fd,
+                    name.as_os_str(),
+                    OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+            };
+            let Ok(fd) = opened else {
+                continue;
+            };
+            let st = fstat(&fd)?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                continue;
+            }
             *entries += 1;
-            ensure!(*entries <= MAX_SKILL_ENTRIES, "runtime skill has too many entries");
-            let meta = fs::metadata(&target)?;
-            ensure!(meta.len() <= MAX_SKILL_FILE, "runtime skill file exceeds 16 MiB");
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            File::open(&target)?
+            ensure!(
+                *entries <= MAX_SKILL_ENTRIES,
+                "runtime skill has too many entries"
+            );
+            ensure!(
+                st.st_size >= 0 && st.st_size as u64 <= MAX_SKILL_FILE,
+                "runtime skill file exceeds 16 MiB"
+            );
+            let proc_fd = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
+            let executable = nix::unistd::access(proc_fd.as_str(), AccessFlags::X_OK).is_ok();
+            let mut buf = Vec::with_capacity(st.st_size as usize);
+            File::from(fd)
                 .take(MAX_SKILL_FILE + 1)
                 .read_to_end(&mut buf)?;
             ensure!(
                 buf.len() as u64 <= MAX_SKILL_FILE,
                 "runtime skill file exceeds 16 MiB"
             );
-            let relative = crate::fs::name(path.strip_prefix(root)?.as_os_str());
+            let relative = crate::fs::name(rel_path.as_os_str());
             *total = total
                 .saturating_add(buf.len() as u64)
                 .saturating_add(relative.len() as u64);
@@ -67,7 +151,6 @@ fn visit(
                 *total <= MAX_SKILL_TOTAL,
                 "runtime skill directory exceeds 64 MiB"
             );
-            let executable = access(&target, AccessFlags::X_OK).is_ok();
             let data = STANDARD.encode(&buf);
             println!("{}", serde_json::to_string(&(relative, Some(executable), data))?);
             emitted = true;
@@ -79,13 +162,24 @@ fn visit(
 pub fn run(root: &str, dest: &str) -> Result<()> {
     let root = fs::canonicalize(root)?;
     let dest = fs::canonicalize(dest).or_else(|_| std::path::absolute(dest))?;
+    if root == dest {
+        println!("{}", serde_json::json!({"same_dir": true}));
+    }
+    let root_fd = open(
+        &root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let st = fstat(&root_fd)?;
     let mut total = 0;
     let mut entries = 0;
     visit(
         &root,
+        &root_fd,
         &dest,
-        &root,
-        &mut vec![root.clone()],
+        &root_fd,
+        Path::new(""),
+        &mut vec![(st.st_dev, st.st_ino)],
         &mut total,
         &mut entries,
     )?;

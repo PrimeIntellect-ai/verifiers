@@ -205,9 +205,14 @@ async def _lan_group(
             vm.lan = network_id, tags
         if _can_gang(vms):
             await PrimeBackend.start_gang(vms)
+            for vm in vms:
+                await stack.enter_async_context(keepalive(vm))
         else:
-            await run_concurrently(*(vm.start() for vm in vms))
-        for vm in vms:
-            await stack.enter_async_context(keepalive(vm))
+
+            async def start_and_keepalive(vm: PrimeBackend) -> None:
+                await vm.start()
+                await stack.enter_async_context(keepalive(vm))
+
+            await run_concurrently(*(start_and_keepalive(vm) for vm in vms))
         logger.debug("Joined private LAN %s with %d VMs", network_id, len(vms))
         yield network_id

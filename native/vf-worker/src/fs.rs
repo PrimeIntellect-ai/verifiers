@@ -11,7 +11,8 @@ use nix::sys::statvfs::fstatvfs;
 use nix::sys::time::TimeSpec;
 use nix::sys::uio::{pread, pwrite};
 use nix::unistd::{
-    Gid, Uid, UnlinkatFlags, dup, fchownat, fdatasync, fsync, ftruncate, symlinkat, unlinkat,
+    AccessFlags, Gid, Uid, UnlinkatFlags, dup, faccessat, fchownat, fdatasync, fsync, ftruncate,
+    symlinkat, unlinkat,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -272,11 +273,25 @@ impl Worker {
         let flags = OFlag::from_bits_retain(q.flags);
         let mode = Mode::from_bits_truncate(q.mode);
         let exclusive = flags.contains(OFlag::O_CREAT | OFlag::O_EXCL);
-        let follow = matches!(op, "readdir" | "chmod" | "truncate") || (op == "open" && !exclusive);
+        let follow = matches!(op, "access" | "readdir" | "chmod" | "truncate")
+            || (op == "open" && !exclusive);
         let p = path(&q.path)?;
         let (dir, base) = self.resolve(&p, follow)?;
         let base = base.as_os_str();
         match op {
+            "access" => {
+                let mut mask = AccessFlags::empty();
+                if q.mode & (libc::R_OK as u32) != 0 {
+                    mask |= AccessFlags::R_OK;
+                }
+                if q.mode & (libc::W_OK as u32) != 0 {
+                    mask |= AccessFlags::W_OK;
+                }
+                if q.mode & (libc::X_OK as u32) != 0 {
+                    mask |= AccessFlags::X_OK;
+                }
+                faccessat(dir, base, mask, AtFlags::empty())?;
+            }
             "stat" => {
                 let mut reply = json!({"st": metadata(fstatat(&dir, base, NOFOLLOW)?)});
                 if let Some(parent) = p.parent() {

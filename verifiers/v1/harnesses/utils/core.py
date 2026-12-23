@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shlex
 import stat
 import sys
@@ -251,9 +250,7 @@ async def run_bash(command: str, workdir: str, timeout: float = BASH_TIMEOUT) ->
         # it, so a command that reads stdin sees EOF and not the script.
         argv = ["bash", "-s"]
         stdin = b"{ :\n" + data + b"\n\n} </dev/null\nexit $?\n"
-    # Keep ordinary commands, including && and 2>&1, on the direct path.
-    if re.search(r"(?<![&<>])&(?![&>])|[<>]\(", command):
-        argv = ["bash", "-c", _DRAIN_BACKGROUND, "vf-shell", *argv]
+    argv = ["bash", "-c", _DRAIN_BACKGROUND, "vf-shell", *argv]
     output = {"stdout": ToolOutput(), "stderr": ToolOutput()}
     proc = await asyncio.create_subprocess_exec(
         *argv,
