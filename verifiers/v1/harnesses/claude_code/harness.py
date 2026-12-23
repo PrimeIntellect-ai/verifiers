@@ -6,16 +6,10 @@ from functools import partial
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, PinnedVersion
-from verifiers.v1.errors import HarnessError
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.claude_code import proxy
-from verifiers.v1.harnesses.utils.launch import (
-    MountedACPHarness,
-    ProcessProxyConfig,
-    local_exec,
-    stage_process_proxy,
-)
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.pi import install_wrapper
 from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
 from verifiers.v1.types import AssistantMessage, Message
@@ -27,7 +21,7 @@ CLAUDE_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/claude-agent-acp"
 
 
-class ClaudeCodeHarnessConfig(ProcessProxyConfig):
+class ClaudeCodeHarnessConfig(HarnessConfig):
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
     version: PinnedVersion = "2.1.353"
     """Claude Code release used by the harness image."""
@@ -79,6 +73,11 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "settings.json", {"permissions": permissions, "disableAllHooks": True}
         )
         await self.install_skills(env)
+        # Claude tells the model to Read a background command's output file.
+        scratch = f"{env.agent_dir}/tmp"
+        self.readable_roots = (*self.readable_roots, scratch)
+        # Claude checks for a local renderer before it starts one.
+        await install_wrapper(env, "bin/pdftoppm", ["/bin/false"])
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
         claude = CLAUDE_BIN.format(**versions)
         # Monitor and Workflow can start code outside the Bash gate.
@@ -99,33 +98,17 @@ class ClaudeCodeHarness(MountedACPHarness[ClaudeCodeHarnessConfig]):
             "ANTHROPIC_MODEL": env.ctx.model,
             "CLAUDE_CODE_EXECUTABLE": claude,
             "CLAUDE_CONFIG_DIR": env.agent_dir,
+            "CLAUDE_CODE_TMPDIR": scratch,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             # Discovering deferred tools changes the tool schema mid-trace.
             "ENABLE_TOOL_SEARCH": "false",
             "DISABLE_AUTOUPDATER": "1",
             "IS_SANDBOX": "1",
         }
-        if self._proxy:
-            if self.config.version != "2.1.353":
-                raise HarnessError(
-                    "native process routing requires Claude Code 2.1.353"
-                )
-            # Claude checks for an executable file before it calls execve.
-            # The supervisor intercepts this path; never render locally.
-            renderer = ["/bin/false"]
-            if self._proxy is True:
-                command = await stage_process_proxy(env, proxy)
-                process_env["CLAUDE_CODE_SHELL_PREFIX"] = await install_wrapper(
-                    env, "workspace-shell", [*command, "bash"]
-                )
-                renderer = [*command, "pdftoppm"]
-            await install_wrapper(env, "bin/pdftoppm", renderer)
-            process_env["PATH"] = f"{env.agent_dir}/bin:/usr/local/bin:/usr/bin:/bin"
         return await self._acp(
             env,
             ["node", ACP_BIN.format(**versions)],
             process_env,
-            local_exec("root", "claude", claude, prefix=True),
             adapter=proxy,
             prompt=prompt or "",
             system_prompt=system_prompt,

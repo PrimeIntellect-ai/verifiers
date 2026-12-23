@@ -22,7 +22,7 @@ def _publish(path: Path, data: bytes) -> None:
 async def shell(client: SessionClient, root: Path, script: str) -> int:
     # Claude appends this redirection to its generated script. Redirect only
     # that final report, never a path mentioned inside the user's command.
-    match = re.search(r" && pwd -P >\| (/tmp/claude-[0-9a-f]+-cwd)\Z", script)
+    match = re.search(r" && pwd -P >\| (/\S+/claude-[0-9a-f]+-cwd)\Z", script)
     scratch = None
     if match:
         scratch = f"/tmp/vf-{uuid.uuid4().hex}"
@@ -81,16 +81,12 @@ async def render(
 async def execute(
     client: SessionClient, root: Path, config: Path, argv: list[str]
 ) -> int:
-    if argv[0] == "--exec":
-        _, _, exe, _, *args = argv
-        if Path(exe).name == "pdftoppm":
-            return await render(client, root, config, args)
-        if Path(exe).name == "bash" and args and args[-1].endswith("-cwd"):
-            return await shell(client, root, args[-1])
-        return await relay_exec(client, root, argv[1:])
-    if argv[0] == "bash":
-        return await shell(client, root, argv[1])
-    return await render(client, root, config, argv[1:])
+    _, exe, _, *args = argv
+    if Path(exe).name == "pdftoppm":
+        return await render(client, root, config, args)
+    if Path(exe).name == "bash" and args and args[-1].endswith("-cwd"):
+        return await shell(client, root, args[-1])
+    return await relay_exec(client, root, argv)
 
 
 if __name__ == "__main__":

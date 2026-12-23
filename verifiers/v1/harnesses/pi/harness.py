@@ -4,15 +4,9 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, PinnedVersion
-from verifiers.v1.errors import HarnessError
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import (
-    MountedACPHarness,
-    ProcessProxyConfig,
-    local_exec,
-    stage_process_proxy,
-)
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.pi import install_wrapper, prepare_pi_args
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.types import Message
@@ -28,7 +22,7 @@ ACP_COMMAND = ["node", ACP_BIN]
 GATE_EXTENSION = (Path(__file__).resolve().parent / "gate.mjs").read_text()
 
 
-class PiHarnessConfig(ProcessProxyConfig):
+class PiHarnessConfig(HarnessConfig):
     version: PinnedVersion = "1.10.0"
     """Pi release used by the harness image."""
     dialect: Literal[
@@ -74,14 +68,6 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         args, prompt = await prepare_pi_args(
             self, env, api_key=f"${KEY_VAR}", base_url=base_url, api=api, compat=compat
         )
-        if self._proxy and self.config.version != "1.10.0":
-            raise HarnessError("native process routing requires Pi 1.10.0")
-        if self._proxy is True:
-            command = await stage_process_proxy(env)
-            shell = await install_wrapper(
-                env, "workspace-shell", [*command, "/bin/bash"]
-            )
-            await env.write_agent_file("settings.json", {"shellPath": shell})
         if env.mcp:
             mcp = {"mcpServers": self.config.mcp_servers(env.mcp, exposure="direct")}
             await env.write_agent_file("mcp.json", mcp)
@@ -90,9 +76,6 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
         gate_path = await env.write_agent_file("gate.mjs", GATE_EXTENSION)
         pi = ["node", PI_BIN, "--no-approve", *args, "--extension", gate_path]
         wrapper = await install_wrapper(env, "pi", pi)
-        # Match the image's pi-acp session launcher exactly:
-        # https://github.com/svkozak/pi-acp/blob/v0.0.36/src/pi-rpc/process.ts#L260
-        rpc = ["--mode", "rpc", "--no-themes"]
         return await self._acp(
             env,
             ACP_COMMAND,
@@ -102,8 +85,6 @@ class PiHarness(MountedACPHarness[PiHarnessConfig]):
                 "PI_OFFLINE": "1",
                 "PI_ACP_PI_COMMAND": wrapper,
             },
-            local_exec("root", "launcher", wrapper, *rpc),
-            local_exec("launcher", "pi", *pi, *rpc),
             prompt=prompt,
             # Pi reads the task-scoped MCP configuration from its agent directory.
             mcp={},

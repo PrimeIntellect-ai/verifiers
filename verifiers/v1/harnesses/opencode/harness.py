@@ -5,13 +5,11 @@ import json
 from pathlib import Path
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import DialectName, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import (
     MountedACPHarness,
-    SyscallProxyConfig,
-    local_exec,
     stage_node_gate,
 )
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -23,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 MCP_READY = (HERE / "mcp-ready.js").read_bytes()
 
 
-class OpenCodeHarnessConfig(SyscallProxyConfig):
+class OpenCodeHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2.6.6"
     """OpenCode 2 release used by the harness image."""
     dialect: DialectName = "chat_completions"
@@ -73,7 +71,7 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             permissions.append({"action": tool, "resource": "*", "effect": "deny"})
         gate_dir = f"{root}/config/tool-gate"
         writes = [
-            stage_node_gate(env, gate_dir, HERE / "gate.js", shell=self.HARNESS_TARGET),
+            stage_node_gate(env, gate_dir, HERE / "gate.js"),
         ]
         if system_prompt:
             writes.append(
@@ -116,11 +114,11 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
             "update": "disable",
             "share": "disabled",
             "snapshots": False,
+            # Git and the file tools both need to see a new worktree.
+            "worktree": {"directory": ".opencode/worktrees"},
             "plugins": plugins,
         }
         modules = f"{OPENCODE_DIR}/{self.config.version}/node_modules"
-        server = f"{modules}/@opencode/cli/bin/opencode.exe"
-        pty = f"{root}/cache/opencode/bin/opencode-pty/0.6.0-3a781ac5ff8bc189/opencode-pty"
         return await self._acp(
             env,
             [f"{modules}/.bin/opencode", "acp"],
@@ -135,8 +133,6 @@ class OpenCodeHarness(MountedACPHarness[OpenCodeHarnessConfig]):
                 "OPENCODE_DISABLE_AUTOUPDATE": "1",
                 "OPENCODE_DISABLE_MODELS_FETCH": "1",
             },
-            local_exec("root", "server", server, "serve", "--stdio", "--port", "0"),
-            local_exec("server", "pty", pty, "daemon", "--runtime-dir", prefix=True),
             prompt=prompt,
             ready_file=f"{gate_dir}/ready",
         )

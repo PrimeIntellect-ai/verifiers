@@ -25,10 +25,6 @@ from verifiers.v1.harnesses.utils import (
     mcp,
     process_proxy,
 )
-from verifiers.v1.harnesses.utils.remote_shell import (
-    WorkspaceShellTools,
-    shell_tool_names,
-)
 from verifiers.v1.runtimes import ProgramResult, session_client
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.oom import confined_agent_command
@@ -38,7 +34,14 @@ from verifiers.v1.types import Messages
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
 
 CHAT_PROGRAM = python_program(
-    core, session_client, mcp, compaction, errors, chat_stream
+    core,
+    session_client,
+    mcp,
+    compaction,
+    errors,
+    chat_stream,
+    execution_bridge,
+    process_proxy,
 )
 
 
@@ -55,12 +58,6 @@ class CompactionConfig(BaseConfig):
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
-def _native_tools(env: ExecutionEnv, shell: str | None) -> list[str]:
-    if not shell or "process" in env.bridge.commands:
-        return []
-    return sorted(shell_tool_names(shell))
-
-
 async def stage_tool_program(
     env: ExecutionEnv, target: str, *, python: str | None = None, **options
 ) -> list[str]:
@@ -73,21 +70,19 @@ async def stage_tool_program(
         {
             "api_key": env.secret,
             "gate_url": env.gate_url,
-            "native_tools": _native_tools(env, name),
             **options,
         },
+        # Only programs in private directories run under the supervisor.
+        prefix=f"{env.agent_dir}/{name}",
         python=python,
     )
 
 
-async def stage_node_gate(
-    env: ExecutionEnv, root: str, plugin: Path, *, shell: str | None = None
-) -> None:
+async def stage_node_gate(env: ExecutionEnv, root: str, plugin: Path) -> None:
     """Install a native plugin and its private connection settings in the harness."""
     settings = {
         "url": env.gate_url,
         "secret": env.secret,
-        "native": _native_tools(env, shell),
         # OpenClaw loads a private copy of the plugin in a different directory.
         "readyFile": f"{root}/ready",
     }
@@ -122,23 +117,22 @@ async def worker_command(
     )
 
 
-class SyscallProxyConfig(HarnessConfig):
-    process_proxy: Literal[False, "syscall"] = False
-    """Experimental Linux x86-64 routing of child execs to the workspace."""
-
-
-class ProcessProxyConfig(HarnessConfig):
-    process_proxy: bool | Literal["syscall"] = False
-    """Route supported native tool subprocesses through the workspace execution bridge."""
-
-
-async def stage_process_proxy(
-    env: ExecutionEnv, adapter: ModuleType | None = None
+async def stage_supervisor(
+    env: ExecutionEnv,
+    command: list[str],
+    *launches: list[str],
+    shared: Sequence[str] = (),
+    adapter: ModuleType | None = None,
 ) -> list[str]:
+    """Run a native agent here and its child programs in the workspace.
+
+    `launches` lists the exact hook and launcher commands that use system programs.
+    `shared` directories exist on both sides, so their programs run in the workspace.
+    """
     modules = [process_proxy, execution_bridge, session_client]
     if adapter is not None:
         modules.insert(0, adapter)
-    return await stage_program(
+    relay = await stage_program(
         env.harness,
         python_program(*modules),
         {
@@ -149,33 +143,15 @@ async def stage_process_proxy(
         },
         prefix=f"{env.agent_dir}/proxy",
     )
-
-
-# Source role, executable, exact argv (or a prefix for dynamic launchers), destination role.
-LocalExec = tuple[str, str, list[str] | dict[str, list[str]], str]
-
-
-def local_exec(
-    source: str, target: str, command: str, *args: str, prefix: bool = False
-) -> LocalExec:
-    """Pin both argv[0] and the executable path in the dedicated CLI images."""
-    bindir = "/usr/local/bin" if command in ("node", "python3") else "/usr/bin"
-    path = command if command.startswith("/") else f"{bindir}/{command}"
-    argv = [path if source == "init" else command, *args]
-    return source, path, {"prefix": argv} if prefix else argv, target
-
-
-async def stage_supervisor(
-    env: ExecutionEnv,
-    command: list[str],
-    edges: Sequence[LocalExec] = (),
-    adapter: ModuleType | None = None,
-) -> list[str]:
-    """Bundle the evaluator's launch policy with the supervisor, outside argv and PATH."""
-    relay = await stage_process_proxy(env, adapter)
+    # The kernel starts the relay without a PATH lookup.
     relay[0] = "/usr/local/bin/python3" if relay[0] == "python3" else relay[0]
-    root = local_exec("init", "root", *command)
-    policy = {"edges": [root, *edges], "relay": [*relay, "--exec"]}
+    policy = {
+        "command": command,
+        "launches": launches,
+        "private": [f"{env.agent_dir}/", "/var/tmp/vf-"],
+        "shared": [f"{path}/" for path in shared],
+        "relay": relay,
+    }
     data = io.BytesIO(python_program(Path(__file__).with_name("exec_supervisor.py")))
     with zipfile.ZipFile(data, "a") as app:
         app.writestr("policy.json", json.dumps(policy))
@@ -185,48 +161,31 @@ async def stage_supervisor(
 
 
 class MountedACPHarness(ACPHarness[ConfigT]):
-    """Native files use the mounted workspace. Shell commands run in the workspace."""
+    """Native files use the mounted workspace. Child programs run in the workspace."""
 
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_TOOL_INTERCEPTION = True
+    REQUIRES_SAMPLED_TOOLS = True
     NEEDS_WORKSPACE_FS = True
     SUPPORTS_SKILLS = True
 
-    @property
-    def _proxy(self) -> bool | Literal["syscall"]:
-        if isinstance(self.config, (SyscallProxyConfig, ProcessProxyConfig)):
-            return self.config.process_proxy
-        return False
-
     async def setup_worker(self, connection: ExecutionConnection) -> None:
-        if self._proxy:
-            await connection.register_process_worker()
-
-    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
-        handler = WorkspaceShellTools(
-            connection.runtime,
-            self.HARNESS_TARGET.replace("-", "_"),
-            tuple(self.config.disabled_tools or ()),
-        )
-        if self._proxy:
-            # Still require a sampled, approved call. Leave execution to the
-            # native tool so the gate doesn't also run the command itself.
-            handler.native_tools = frozenset()
-        return handler
+        await connection.register_process_worker()
 
     async def _acp(
         self,
         env: ExecutionEnv,
         command: list[str],
         process_env: dict[str, str],
-        *edges: LocalExec,
+        *launches: list[str],
         adapter: ModuleType | None = None,
         **session,
     ) -> ACPConfig:
         """Apply common CLI launch settings after staging the agent's own files."""
-        if self._proxy == "syscall":
-            command = await stage_supervisor(env, command, edges, adapter)
+        command = await stage_supervisor(
+            env, command, *launches, shared=self.readable_roots, adapter=adapter
+        )
         # Agents which consumed the system prompt themselves pass the user prompt.
         if "prompt" not in session:
             session["system_prompt"], session["prompt"] = self.resolve_prompt(env.data)
@@ -284,7 +243,8 @@ async def launch_chat_program(
         model=env.ctx.model,
         messages=messages,
         tools=list(tools),
-        edit_root=env.workspace.info.workdir if "edit" in tools else None,
+        # Only containers have a workdir, and only they run native tools.
+        workdir=(env.workspace.info.workdir or "/") if tools else "/",
         compaction=policy.model_dump(exclude_none=True) if policy is not None else None,
         servers=config.mcp_servers(env.mcp, timeout=config.tool_timeout),
     )

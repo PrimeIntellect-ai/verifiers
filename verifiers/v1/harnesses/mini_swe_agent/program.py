@@ -52,15 +52,10 @@ def execute(self, action, cwd="", *, timeout=None):
     )
     if verdict["action"] == "allow":
         return native_execute(self, action, cwd=cwd, timeout=timeout)
+    # A hook can supply a synthetic result without executing a command.
     content = verdict["message"]["content"]
-    try:
-        output = json.loads(content)
-    except (TypeError, ValueError):
-        output = None
-    if not isinstance(output, dict) or not output.pop("_vf_shell_result", False):
-        # A hook can supply a synthetic result without executing a command.
-        text = content if isinstance(content, str) else json.dumps(content)
-        output = {"output": text, "returncode": 0, "exception_info": ""}
+    text = content if isinstance(content, str) else json.dumps(content)
+    output = {"output": text, "returncode": 0, "exception_info": ""}
     self._check_finished(output)
     return output
 
@@ -79,6 +74,7 @@ for setting in (
     # https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L68-L74
     "agent.context.context_class=full",
     f"environment.timeout={config.timeout}",
+    f"environment.cwd={config.workdir}",
     "model.cost_tracking=ignore_errors",
     "model.model_kwargs.custom_llm_provider=openai",
     "model.model_kwargs.parallel_tool_calls=true",

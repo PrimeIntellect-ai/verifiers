@@ -128,7 +128,7 @@ async def _launch(bridge: Bridge, launch: dict, stdin: bool) -> None:
     files = launch.get("files", [])
     if sum(f["size"] for f in files) > 64 * 1024 * 1024:
         raise ValueError("workspace input files exceeded limit")
-    data = json.dumps(launch).encode() + b"\n"
+    data = json.dumps({**launch, "null_stdin": not stdin}).encode() + b"\n"
     for item in files:
         offset = 0
         while offset < item["size"]:
@@ -139,13 +139,11 @@ async def _launch(bridge: Bridge, launch: dict, stdin: bool) -> None:
             await bridge.write(data + chunk)
             data = b""
             offset += len(chunk)
-    if not stdin:
-        data += b'{"eof":true}\n'
     if data:
         await bridge.write(data)
 
 
-async def _events(bridge: Bridge) -> AsyncIterator[dict]:
+async def worker_events(bridge: Bridge) -> AsyncIterator[dict]:
     buf = bytearray()
     async for chunk in bridge.chunks("stdout"):
         buf.extend(chunk)
@@ -287,7 +285,7 @@ async def run_process(
                 sources.append(tasks.create_task(_input(bridge, drained)))
             if terminal is not None:
                 sources.append(tasks.create_task(_resize(bridge, changed, terminal)))
-            async for event in _events(bridge):
+            async for event in worker_events(bridge):
                 if "handoff" in event and token:
                     await asyncio.to_thread(_handoff, handles, token)
                     token = None
@@ -388,12 +386,7 @@ def run_proxy(
 
 if __name__ == "__main__":
 
-    async def execute(client, root, config, argv):
-        if argv[0] == "--exec":
-            return await relay_exec(client, root, argv[1:])
-        status, _ = await run_process(
-            client, {"argv": argv, "cwd": os.getcwd()}, root=root
-        )
-        return status
+    async def execute(client, root, _config, args):
+        return await relay_exec(client, root, args)
 
     run_proxy(execute)

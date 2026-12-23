@@ -41,7 +41,6 @@ from verifiers.v1.harnesses.utils.compaction import (
     CODEX_COMPACTION_PROMPT,
     POST_COMPACTION_FRAMING,
     bound_tool_message,
-    truncate_tool_output,
 )
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import InterceptRecord, ModelCall, Trace
@@ -61,7 +60,7 @@ from verifiers.v1.utils.decorators import discover_decorated, invoke
 from verifiers.v1.utils.logging import LogScope, current_scope, enter_scope, get_logger
 
 if TYPE_CHECKING:
-    from verifiers.v1.harness import Harness, RemoteToolHandler
+    from verifiers.v1.harness import Harness
     from verifiers.v1.task import Task
 
 logger = get_logger(__name__)
@@ -349,6 +348,7 @@ class RolloutSession:
     """One-shot acknowledgement when a resumed harness reaches model inference."""
     log_scope: LogScope = field(default_factory=current_scope)
     gates_tools: bool = False
+    requires_sampled_tools: bool = False
     """Without a `/tool` gate a pre-execution rewrite must end the rollout."""
     client: Client | None = None
     """The server shares one connection pool per endpoint across rollouts."""
@@ -371,7 +371,6 @@ class RolloutSession:
         default_factory=dict
     )
     """Pre-execution policy only. None permits the call. The receipt caches its result."""
-    remote_tool_handler: "RemoteToolHandler | None" = None
     execution_bridge: ExecutionConnection | None = None
     workspace_auth_provider: Callable[[], Awaitable[dict[str, Any]]] | None = field(
         default=None, repr=False
@@ -466,6 +465,7 @@ class RolloutSession:
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False:
                 skip_scoring[_hook_name(fn)] = None if skip is True else float(skip)
         self.gates_tools = harness.SUPPORTS_TOOL_INTERCEPTION
+        self.requires_sampled_tools = harness.REQUIRES_SAMPLED_TOOLS
         self.tool_gate_can_deny = harness.can_gate_tool
         self.check_tool_call = harness.check_tool_call
         return skip_scoring
@@ -1243,11 +1243,11 @@ class RolloutSession:
                 self.codex_non_compactions.add(node)
             self._link_codex_handoff(node)
         intercepted = bool(self.request_interceptors or self.request_stops)
-        if not intercepted and not self.remote_tool_handler:
+        if not intercepted and not self.requires_sampled_tools:
             return None
         if not isinstance(assistant, AssistantMessage) or not assistant.tool_calls:
             return None
-        if self.remote_tool_handler is not None and not self.gates_tools:
+        if self.requires_sampled_tools and not self.gates_tools:
             raise HarnessError("split tool execution requires a harness tool gate")
         legacy = self._legacy_codex_gate and dialect == "responses"
         known_path = graph.path_node_ids(self.trace, node)
@@ -1319,23 +1319,11 @@ class RolloutSession:
 
     @staticmethod
     def _decision_payload(
-        verdict: ToolMessage | None, *, action: Literal["deny", "result"] = "deny"
+        verdict: ToolMessage | None,
     ) -> dict:
         if verdict is None:
             return {"action": "allow"}
-        return {"action": action, "message": verdict.model_dump(exclude_none=True)}
-
-    async def _execute_sampled_tool(self, leaf: int, call: ToolCall) -> dict:
-        assert self.remote_tool_handler is not None
-        verdict = await self.remote_tool_handler(call)
-        if verdict.tool_call_id != call.id or verdict.name != call.name:
-            raise HarnessError("remote tool handler returned the wrong call")
-        if isinstance(verdict.content, str):
-            verdict = verdict.model_copy(
-                update={"content": truncate_tool_output(verdict.content)}
-            )
-        self.pinned_tool_results[leaf, call.id] = verdict
-        return self._decision_payload(verdict, action="result")
+        return {"action": "deny", "message": verdict.model_dump(exclude_none=True)}
 
     async def _tool_once(
         self,
@@ -1427,27 +1415,21 @@ class RolloutSession:
                 if (name is None or call.name == name)
                 and same_arguments(call, arguments)
             ] or matches
-        handler = self.remote_tool_handler
         if len(matches) == 1:
             leaf, call = matches[0]
-            if handler is not None and name is not None and name != call.name:
+            if self.requires_sampled_tools and name not in (None, call.name):
                 raise HarnessError("split tool gate call differs from the sampled call")
             key: ToolResultKey = (leaf, call.id)
             self.gated_tools.add(key)
-            verdict = self.tool_decisions.get(key)
-            if verdict is None and handler is not None:
-                native_tools = handler.native_tools
-                if native_tools is None or call.name in native_tools:
-                    if key not in self.tool_decisions:
-                        raise HarnessError("split tool gate has no policy decision")
-                    return await self._tool_once(leaf, call, self._execute_sampled_tool)
-            return self._decision_payload(verdict)
+            if self.requires_sampled_tools and key not in self.tool_decisions:
+                raise HarnessError("split tool gate has no policy decision")
+            return self._decision_payload(self.tool_decisions.get(key))
         if matches or not name or (self.codex_version and name in ("exec", "wait")):
             raise HarnessError(
                 f"tool gate asked about {tool_call_id!r}, which matches "
                 f"{len(matches)} proposed calls"
             )
-        if handler is not None:
+        if self.requires_sampled_tools:
             raise HarnessError("split tool gate received an unsampled call")
         if self._legacy_codex_gate and self.open_legacy_execs:
             leaves = self._legacy_nested_candidates(

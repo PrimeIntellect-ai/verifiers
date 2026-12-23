@@ -15,9 +15,7 @@ from typing import (
     Any,
     ClassVar,
     Generic,
-    Protocol,
     TypeVar,
-    runtime_checkable,
 )
 
 from verifiers.v1.clients import ModelContext
@@ -40,7 +38,7 @@ from verifiers.v1.errors import (
 from verifiers.v1.runtimes import Program, ProgramResult, Runtime
 from verifiers.v1.runtimes.base import collect_process, require_separate_harness
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Message, Messages, ToolCall, ToolMessage
+from verifiers.v1.types import Message, Messages, ToolCall
 from verifiers.v1.utils.decorators import discover_decorated, score_metrics
 from verifiers.v1.utils.logging import get_logger
 
@@ -115,18 +113,6 @@ async def _skill_files(
     return uploads, scripts
 
 
-@runtime_checkable
-class RemoteToolHandler(Protocol):
-    """Workspace-side native tool executor for split harnesses."""
-
-    @property
-    def native_tools(self) -> frozenset[str] | None: ...
-
-    async def __call__(self, call: ToolCall) -> ToolMessage: ...
-
-    async def aclose(self) -> None: ...
-
-
 @dataclass(frozen=True, repr=False)
 class ExecutionEnv:
     """The harness side of a rollout. Only the bridge can select the workspace.
@@ -188,6 +174,9 @@ class Harness(ABC, Generic[ConfigT]):
     `env.gate_url`) before executing each tool call, so a request hook can
     deny a call and the model sees the policy's result in its place. Without the gate
     a pre-execution rewrite can only end the rollout."""
+    REQUIRES_SAMPLED_TOOLS: ClassVar[bool] = False
+    """Whether the gate refuses calls the model did not sample. Leave this off for
+    programs whose tools make nested calls."""
     SUPPORTS_RESUME: ClassVar[bool] = False
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
@@ -225,7 +214,9 @@ class Harness(ABC, Generic[ConfigT]):
 
     def __init__(self, config: ConfigT) -> None:
         self.config = config
-        self.skill_roots: tuple[str, ...] = ()
+        self.readable_roots: tuple[str, ...] = ()
+        """Harness directories open to native read tools, such as skills. Programs in
+        them run in the workspace."""
 
     @property
     def needs_workspace_fs(self) -> bool:
@@ -300,10 +291,6 @@ class Harness(ABC, Generic[ConfigT]):
     async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Provision and register native processes in the workspace before launch."""
 
-    def remote_tools(self, connection: ExecutionConnection) -> RemoteToolHandler | None:
-        """Bind workspace tools to the connection prepared by setup_worker()."""
-        return None
-
     def can_gate_tool(self, call: ToolCall) -> bool:
         """Whether this native call can consume a policy replacement at its gate."""
         return self.SUPPORTS_TOOL_INTERCEPTION
@@ -317,7 +304,7 @@ class Harness(ABC, Generic[ConfigT]):
         root = PurePosixPath(dest)
         mounted = self.needs_workspace_fs and not root.is_absolute()
         if self.config.skills and self.needs_workspace_fs and not mounted:
-            self.skill_roots = (*self.skill_roots, dest)
+            self.readable_roots = (*self.readable_roots, dest)
         for skill in self.config.skills:
             # A relative discovery directory on the shared mount needs only
             # one copy. Never copy a workspace skill over its own source.

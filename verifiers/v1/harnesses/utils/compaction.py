@@ -106,6 +106,31 @@ async def discover_threshold(client: AsyncOpenAI, model: str) -> int | None:
     return None
 
 
+class ToolOutput:
+    """Keep the beginning and end of a stream within the tool output budget."""
+
+    # Leave room for the exit code inside the tool message budget.
+    LIMIT = TOOL_OUTPUT_MAX_BYTES - 256
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.size = 0
+
+    def add(self, chunk: bytes) -> None:
+        half = self.LIMIT // 2
+        self.size += len(chunk)
+        self.data.extend(chunk)
+        del self.data[half:-half]
+
+    def __str__(self) -> str:
+        data = self.data.copy()
+        if self.size > len(data):
+            note = f"\n[... output truncated from {self.size} bytes ...]\n".encode()
+            keep = (self.LIMIT - len(note)) // 2
+            data[keep:-keep] = note
+        return data.decode(errors="replace")
+
+
 def compactable(messages: list[dict]) -> bool:
     """Whether compaction can reclaim anything - some history beyond the task exists."""
     first_user = next(

@@ -4,11 +4,10 @@ from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.client import EvalClientConfig
-from verifiers.v1.configs.harness import DialectName, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import (
     MountedACPHarness,
-    SyscallProxyConfig,
     stage_tool_program,
 )
 from verifiers.v1.harnesses.utils.replay import strip_text
@@ -17,7 +16,7 @@ from verifiers.v1.types import Message
 HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}"
 
 
-class HermesAgentHarnessConfig(SyscallProxyConfig):
+class HermesAgentHarnessConfig(HarnessConfig):
     version: PinnedVersion = "v1.0.8"
     """Hermes Agent Git release tag used by the harness image."""
     use_bundled_skill: bool = False

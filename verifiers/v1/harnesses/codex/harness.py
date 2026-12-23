@@ -9,16 +9,10 @@ from typing import Literal
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.configs.harness import PinnedVersion
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import (
-    SyscallProxyConfig,
-    local_exec,
-    stage_node_gate,
-    stage_supervisor,
-    worker_command,
-)
+from verifiers.v1.harnesses.utils.launch import stage_node_gate, worker_command
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.worker_install import install_worker
 from verifiers.v1.trace import Trace
@@ -42,7 +36,7 @@ GATE_HANDLER = {
 }
 
 
-class CodexHarnessConfig(SyscallProxyConfig):
+class CodexHarnessConfig(HarnessConfig):
     # Codex accepts no other wire API:
     # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/model-provider-info/src/lib.rs#L122
     dialect: Literal["responses"] = "responses"
@@ -85,15 +79,8 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         if failure and failure["severity"] == "error":
             raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
 
-    @property
-    def needs_workspace_fs(self) -> bool:
-        return bool(self.config.process_proxy)
-
     async def setup_worker(self, connection: ExecutionConnection) -> None:
         """Install the static musl Codex binary in the worker sandbox without Node or npm."""
-        if self.config.process_proxy:
-            await connection.register_process_worker()
-            return
         target_root = connection.runtime.with_user(None)
         arch = (await target_root.run(["uname", "-m"], {})).stdout.strip()
         if not (vendor := _LINUX_VENDOR.get(arch)):
@@ -121,26 +108,10 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         system_prompt, prompt = self.resolve_prompt(env.data)
         process_env = await self.build_env(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        command = ["node", ACP_BIN.format(**versions)]
-        if self.config.process_proxy:
-            npm = f"{PACKAGES_DIR.format(**versions)}/node_modules/@openai"
-            cli = f"{npm}/codex/bin/codex.js"
-            native = f"{npm}/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-            setup = "--codex-run-as-process-setup"
-            hook = str(GATE_HANDLER["command"])
-            gate = f"{env.agent_dir}/tool-gate/index.mjs"
-            edges = [
-                local_exec("root", "npm", "/usr/local/bin/node", cli, "app-server"),
-                local_exec("npm", "app", native, "app-server"),
-                local_exec("app", "setup", "/proc/self/exe", setup, prefix=True),
-                local_exec("app", "hook", "/bin/bash", "-c", hook),
-                local_exec("hook", "gate", "node", gate),
-            ]
-            command = await stage_supervisor(env, command, edges)
         air = {"version": 1, "capabilities": ["sessionFailure"]}
         return ACPConfig(
             env=process_env,
-            command=command,
+            command=["node", ACP_BIN.format(**versions)],
             prompt=prompt,
             # Codex reads MCP servers from the config written by build_env().
             mcp={},
@@ -151,8 +122,6 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         )
 
     async def _configure_worker(self, env: ExecutionEnv) -> None:
-        if self.config.process_proxy:
-            return
         # The pinned native environment provider routes every filesystem and
         # process operation through this stdio worker. Removing the local
         # environment also prevents explicit environment_id="local" fallback.

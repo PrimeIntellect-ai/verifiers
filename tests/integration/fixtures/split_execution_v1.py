@@ -8,7 +8,7 @@ from verifiers.v1.types import AssistantMessage, Request, ToolMessage
 
 
 class SplitExecutionData(vf.TaskData):
-    scenario: Literal["files", "loss", "boundary"] = "files"
+    scenario: Literal["files", "loss", "boundary", "tools"] = "files"
 
 
 class SplitExecutionTask(vf.Task[SplitExecutionData]):
@@ -19,6 +19,12 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
         if self.data.scenario == "boundary":
             setup = "useradd -m vf-agent; chown vf-agent .; umask 077; echo before > private.txt"
             result = await runtime.run(["sh", "-ec", setup], {})
+            assert result.exit_code == 0, result.stderr
+            return
+        if self.data.scenario == "tools":
+            await runtime.write("src/app.py", b"def needle():\n    return 1\n")
+            commit = "git init -q; git add -A; git -c user.name=t -c user.email=t@t commit -qm init"
+            result = await runtime.run(["sh", "-ec", commit], {})
             assert result.exit_code == 0, result.stderr
             return
         await runtime.write("input.txt", b"workspace-only-input\n")
@@ -32,7 +38,7 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
     @vf.intercept
     def deny_blocked_file(self, request: Request) -> Request | None:
         if (
-            self.data.scenario != "boundary"
+            self.data.scenario not in ("boundary", "tools")
             or len(request.messages) < 2
             or not isinstance(request.messages[-1], ToolMessage)
             or not isinstance(request.messages[-2], AssistantMessage)
@@ -50,6 +56,9 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
     async def workspace_files(self, runtime: vf.Runtime, trace: vf.Trace) -> float:
         if self.data.scenario == "loss":
             raise AssertionError("a lost workspace must not be graded")
+        if self.data.scenario == "tools":
+            blocked = await runtime.run(["test", "-e", "blocked.txt"], {})
+            return float(blocked.exit_code == 1)
         if self.data.scenario == "boundary":
             content = await runtime.read("work.txt")
             blocked = await runtime.run(["sh", "-c", "test ! -e blocked.txt"], {})
@@ -77,7 +86,7 @@ class SplitExecutionTask(vf.Task[SplitExecutionData]):
 
 
 class SplitExecutionConfig(vf.TasksetConfig):
-    scenario: Literal["files", "loss", "boundary"] = "files"
+    scenario: Literal["files", "loss", "boundary", "tools"] = "files"
 
 
 class SplitExecutionTaskset(vf.Taskset[SplitExecutionTask, SplitExecutionConfig]):

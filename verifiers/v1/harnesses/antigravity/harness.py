@@ -4,13 +4,11 @@ import shlex
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPTurn, JsonObject
-from verifiers.v1.configs.harness import DialectName, PinnedVersion
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import (
     MountedACPHarness,
-    SyscallProxyConfig,
-    local_exec,
     stage_tool_program,
 )
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
@@ -67,7 +65,7 @@ for root in (workspace, *workspace.parents):
 """
 
 
-class AntigravityHarnessConfig(SyscallProxyConfig):
+class AntigravityHarnessConfig(HarnessConfig):
     version: PinnedVersion = ANTIGRAVITY_RELEASE
     """Antigravity CLI release (`<version>-<build>`) to install, pinned for reproducibility."""
     dialect: Literal["gemini_generate_content", "chat_completions"] = "chat_completions"
@@ -180,8 +178,7 @@ class AntigravityHarness(MountedACPHarness[AntigravityHarnessConfig]):
             env,
             command,
             process_env,
-            local_exec("root", "hook", "sh", "-c", gate),
-            ("hook", "/usr/local/bin/python3", gate_program, "gate"),
+            ["sh", "-c", gate],
             prompt=prompt,
             session_meta={"antigravity": meta} if meta else None,
         )

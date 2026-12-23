@@ -24,14 +24,13 @@ When using native file tools, choose an absolute working directory such as `/app
 
 | Harness | Workspace access |
 | --- | --- |
-| Bash | Shell via `/tool`, mounted files for `edit` |
-| Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity | Mounted files for native tools, workspace shell for commands |
-| Stirrup | Workspace shell, mounted skills and output files |
-| Mini-SWE-Agent, Browser Use | Workspace commands via `/tool` |
-| Codex, RLM, Prime Agent | Dedicated workspace workers via `/execution` |
+| Claude Code, Pi, OpenCode, Kimi Code, DeepSeek, OpenClaw, Hermes Agent, Antigravity, Stirrup | Native tools on mounted files, child programs through the process proxy |
+| Mini-SWE-Agent | Native shell through the process proxy, no mount |
+| Bash | Shell worker, mounted files for `edit` |
+| Codex, RLM, Prime Agent, Browser Use | Dedicated workspace worker |
 | Null | Optional task MCP servers |
 
-DeepSeek uses a fresh Bash shell for each command. Include any required `cd` and `export` in the same command. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
+All of these run commands over the same `/execution` channel. `/tool` only decides whether a call may run. Claude Code ignores project and local settings in the mounted directory and disables startup hooks.
 
 The evaluator uploads one static Linux executable for the Prime filesystem, process proxy and runtime skill reader. These features need no Python in the workspace. The worker supports x86-64 and Arm64, on both glibc and musl images. The harness VM still runs Python and FUSE. The mount keeps files open across renames and replacements and uses direct I/O, so run programs that require shared `mmap` through the workspace shell.
 
@@ -47,25 +46,25 @@ Prime starts workspace commands through `/bin/bash`. When building a worker imag
 
 The evaluator still uses `uv` to build Python workers and to supply an interpreter for extracting other tool archives on images without `tar` or `gzip`. It caches the results, so the workspace can keep outbound network access disabled. RLM installs Python skills in the workspace kernel. To include a skill and its dependencies in an offline bundle, provide its directory on the evaluator. A `{runtime: path}` skill with a `pyproject.toml` builds in the workspace during setup.
 
-Request interceptors check calls before execution without changing the transport. A native gate can return a replacement tool result; where a tool has no such gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode. RLM's framed connection always checks its execution gate and preserves nano-rlm's capability-checked, cell-scoped supervisor callbacks. RLM uses the same standard-input and output streams as the other workers. Detached jobs stay alive in the workspace for grading after the session closes. Prime Agent workers block supervisor callbacks.
+Request interceptors check calls before execution without changing the transport. A native gate can return a policy message in place of the tool result; where a tool has no such gate, a blocked call ends the rollout before delivery. Codex Code Mode is rejected when request interception is active because its nested `write_stdin` calls have no upstream gate. OpenCode and OpenClaw expose direct tools instead of Code Mode. RLM's framed connection always checks its execution gate and preserves nano-rlm's capability-checked, cell-scoped supervisor callbacks. RLM uses the same standard-input and output streams as the other workers. Detached jobs stay alive in the workspace for grading after the session closes. Prime Agent workers block supervisor callbacks.
 
 The default coding tools, skills, composed services, and separate MCP servers are supported. Harbor task-local MCP servers run in the workspace and use the execution relay to reach the harness. Adapters reject optional tools they cannot isolate, including agent delegation, provider integrations, and interactive questions; an unsupported tool never falls back to running in the harness sandbox.
 
-### Native process proxy (experimental)
+### Native process proxy
 
-Set `process_proxy = "syscall"` to keep the harness's native tools while routing their child programs to the workspace. This is opt-in on Antigravity, Claude Code, Codex, DeepSeek, Hermes Agent, Kimi Code, mini-swe-agent, OpenClaw, OpenCode, Pi, and Stirrup. The default routes in the table above are unchanged.
+Third-party CLI harnesses keep their native tools, and their child programs run in the workspace. A supervisor follows the harness process tree. It leaves a program in the harness VM in three cases:
 
-```toml
-[env.agent.harness]
-id = "claude-code"
-process_proxy = "syscall"
-```
+- The program is installed or staged under a private harness directory (`/var/tmp/vf-*` or the rollout's agent directory).
+- `node`, `python3`, `setsid` or `prlimit` starts such a program.
+- The adapter lists the exact command, as OpenClaw does for its gateway health check.
 
-The harness VM must support Linux x86-64, `ptrace` of child processes, and seccomp filters. A supervisor follows the harness process tree. Only the harness entry point and specific launcher, helper, and gate invocations run locally. Other `exec` calls start a relay in place of the child. The relay sends the executable, arguments, and current directory over `/execution`. The command inherits the workspace environment, not the harness's credentials. Codex uses this route instead of its dedicated exec server.
+Every other `exec` starts a relay in place of the child, including programs in skill directories. The relay sends the executable, arguments, and current directory over `/execution`. The command inherits the workspace environment, not the harness's credentials.
+
+The harness VM must run Linux on x86-64 or Arm64 and support `ptrace` of child processes and seccomp filters.
 
 Keep the supervisor's `PATH` when launching tools by name. It uses directory aliases so the workspace can look up `python3` in its own `PATH` even if the launcher first calls `which`. If a launcher replaces `PATH` or resolves the alias to `/usr/bin/python3`, the supervisor sees the same call as an explicit path and runs that exact path in the workspace. To find a workspace-only tool that the launcher checks before `exec`, run the lookup inside a workspace shell.
 
-`/tool` still checks proposed calls. On approval, the native tool runs once, without a replacement shell command from the gate. The relay forwards terminal or pipe I/O and exit status, and stops the attached process group on cancellation. If the harness kills the relay outright, the server allows two seconds for a stream reconnect before stopping the group. Detached processes can survive until rollout cleanup.
+On approval from `/tool`, the native tool runs once. The relay forwards terminal or pipe I/O and exit status, and stops the attached process group on cancellation. If the harness kills the relay outright, the server allows two seconds for a stream reconnect before stopping the group. Detached processes can survive until rollout cleanup.
 
 For interactive shells, the workspace terminal handles input and echo. The proxy forwards only the terminal settings the harness changes for its child (`TERM`, `PAGER`, `GIT_PAGER`, `PS1`, `PROMPT_COMMAND`). DeepSeek uses its shell prompt to detect when the remote command finishes. The local relay can accept input even while that command is running.
 
@@ -77,7 +76,7 @@ Claude Code runs `pdftoppm` in the workspace for PDF page reads. Install Poppler
 
 The supervisor routes process launches. It does not move in-process code, mirror the harness's private filesystem, or forward arbitrary sockets. Tools that exchange private paths still need an adapter such as Claude's. Keep the two VMs separate: tracing is not an isolation boundary. Recheck launcher rules when upgrading a harness.
 
-Claude Code 2.1.353 and Pi 1.10.0 also accept `process_proxy = true` to use explicit launch hooks instead of syscall tracing. Those hooks cover the shell and, on Claude Code, `pdftoppm`.
+Claude Code's `Read` and `Write` refuse paths outside the shared mount, such as `/tmp`, because its shell and its file tools see different copies there. It can still read the output files of its own background commands. Kimi Code and OpenCode run their own `rg` in the harness VM against the mounted files. OpenCode creates worktrees under `.opencode/worktrees` in the working directory, so both Git and its file tools can see them.
 
 ## A minimal harness implementation
 
@@ -126,6 +125,6 @@ Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Client
 
 ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 
-Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Return a `RemoteToolHandler` from `def remote_tools(self, connection)` to handle model tool calls. This method runs alongside the tool gate in the Prime harness VM or on the evaluator for Docker. For example, `WorkspaceShellTools` runs shell commands on `connection.runtime` while the harness reads and edits files through the mount.
+Register workspace processes in `async def setup_worker(self, connection)`. This runs once on the evaluator and receives the rollout's `ExecutionConnection`, also available as `env.bridge`. Call `connection.register_process_worker()` to let the harness start workspace commands, then wrap the agent's command with `stage_supervisor` to route its child programs there. Subclasses of `MountedACPHarness` get both. Set `REQUIRES_SAMPLED_TOOLS` to refuse tool calls the model did not make.
 
 For programs that speak the Agent Client Protocol (ACP), you can subclass `vf.ACPHarness` in [`acp/__init__.py`](../verifiers/v1/acp/__init__.py). If a harness deterministically reformats earlier messages when re-sending conversation history (for example, dropping whitespace-only text blocks), override `replay_view(message, dialect)` so replayed turns match the existing trace branch rather than forking the message graph.

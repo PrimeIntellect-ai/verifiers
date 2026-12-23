@@ -12,7 +12,7 @@ use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::fstat;
-use nix::unistd::{Pid, Whence, dup2, lseek, read, setsid, write};
+use nix::unistd::{Pid, Whence, dup2, getpgrp, lseek, read, setsid, write};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -41,6 +41,9 @@ struct Launch {
     pty_fds: Option<[bool; 3]>,
     #[serde(default)]
     terminal_settings: HashMap<String, String>,
+    // Programs such as rg read a pipe, even an empty one, instead of their cwd.
+    #[serde(default)]
+    null_stdin: bool,
     #[serde(default)]
     files: Vec<Descriptor>,
     #[serde(default)]
@@ -198,6 +201,11 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     cmd.arg0(argv0)
         .args(&launch.argv[1..])
         .current_dir(&launch.cwd);
+    // Cleanup stops only this worker's own group. Whatever outlives the command,
+    // such as a service the agent started for the grader, stays in the workspace.
+    if let Ok(marker) = std::env::var("VF_EXEC_ID") {
+        cmd.env("VF_EXEC_ID", format!("{marker}:{}", getpgrp()));
+    }
     let pty = if let Some(size) = launch.pty {
         cmd.envs(&launch.terminal_settings);
         let pty = openpty(Some(&winsize(size)), None)?;
@@ -217,7 +225,12 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
             None => Ok(Stdio::piped()),
         }
     };
-    cmd.stdin(stdio(0)?).stdout(stdio(1)?).stderr(stdio(2)?);
+    let stdin = if launch.null_stdin {
+        Stdio::null()
+    } else {
+        stdio(0)?
+    };
+    cmd.stdin(stdin).stdout(stdio(1)?).stderr(stdio(2)?);
     // Drop the original slave before fork.
     let terminal = pty.map(|p| Terminal {
         master: p.master,

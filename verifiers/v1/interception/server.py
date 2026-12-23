@@ -628,11 +628,8 @@ def register_session_routes(
             if tool:
                 await session.flowing.wait()
             return _error(error)
-        if tool:
-            if result.get("action") == "allow" and session.workspace_root:
-                result = await _check_tool_paths(session, body, result)
-            if on_result is not None and result.get("action") == "result":
-                on_result()
+        if tool and result.get("action") == "allow" and session.workspace_root:
+            result = await _check_tool_paths(session, body, result)
         await session.flowing.wait()
         return web.json_response(result)
 
@@ -647,7 +644,7 @@ def register_session_routes(
 
 
 async def _check_tool_paths(session: RolloutSession, body: dict, verdict: dict) -> dict:
-    from verifiers.v1.harnesses.utils.remote_shell import validate_workspace_tool_paths
+    from verifiers.v1.harnesses.utils.tool_paths import validate_workspace_tool_paths
 
     assert session.workspace_root
     name = body.get("name")

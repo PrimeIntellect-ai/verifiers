@@ -1,7 +1,9 @@
 """Contract tests for the Antigravity harness configuration and setup."""
 
+import io
 import json
 import shlex
+import zipfile
 from dataclasses import replace
 
 import pytest
@@ -38,7 +40,9 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     data = vf.TaskData(idx=0, prompt="task", system_prompt="Be concise.")
     env = make_exec_env(runtime, data=data)
     acp = await harness.prepare_acp(env)
-    assert acp.command[:2] == [harness._bin(), "acp"]
+    with zipfile.ZipFile(io.BytesIO(runtime.files[acp.command[-1]])) as supervisor:
+        policy = json.loads(supervisor.read("policy.json"))
+    assert policy["command"][:2] == [harness._bin(), "acp"]
     assert acp.env["AGY_LLM_GATEWAY_URL"] == "http://127.0.0.1:9999"
     assert acp.env["AGY_LLM_GATEWAY_API_KEY"] == "secret"
     assert acp.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] == expected_wire

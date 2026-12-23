@@ -16,7 +16,8 @@ from conftest import (
     scripted_chat_reply,
     serve_scripted_model,
 )
-from grid import HARNESSES, grid, runtimes_grid
+from grid import grid, mark, runtimes_grid
+from split_execution_v1 import SplitExecutionData, SplitExecutionTask
 
 import verifiers.v1 as vf
 from verifiers.v1.cli.run import run_episodes
@@ -29,7 +30,6 @@ from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.tasksets.harbor.toolset import HarborMCPAdapter, HarborMCPConfig
 from verifiers.v1.types import ToolMessage
-from verifiers.v1.utils.loaders import harness_config_type
 from verifiers.v1.utils.prime import load_prime_config
 
 TIMEOUTS = {"setup": 900, "rollout": 300, "scoring": 60}
@@ -157,26 +157,6 @@ server.run()
 )
 async def test_split_execution(run, harness, harness_runtime):
     """The harness VM runs the agent. Its tools use the workspace's files and environment."""
-    await _check_split_execution(run, harness, harness_runtime)
-
-
-@pytest.mark.parametrize(
-    "harness,harness_runtime",
-    grid(
-        [
-            {"id": name, "process_proxy": "syscall"}
-            for name in HARNESSES
-            if "process_proxy" in harness_config_type(name).model_fields
-        ],
-        needs=("shell",),
-    ),
-    indirect=True,
-)
-async def test_split_syscall_execution(run, harness, harness_runtime):
-    await _check_split_execution(run, harness, harness_runtime)
-
-
-async def _check_split_execution(run, harness, harness_runtime):
     runtime = {**harness_runtime, "workdir": "/workspace"}
     if harness.id in {"claude-code", "codex", "pi", "rlm", "prime-agent"}:
         # Exercise the worker adapters and prebuilt worker bundles on an image that ships neither Python nor tar.
@@ -220,8 +200,7 @@ async def test_split_workspace_loss(run, harness, harness_runtime):
 
 @pytest.mark.prime
 @pytest.mark.pi
-@pytest.mark.parametrize("process_proxy", [True, "syscall"])
-async def test_split_workspace_loss_keeps_training_tokens(run, tmp_path, process_proxy):
+async def test_split_workspace_loss_keeps_training_tokens(run, tmp_path):
     """Only the vLLM replies are scripted. The final action powers off the Prime workspace."""
     from transformers import AutoTokenizer
 
@@ -271,7 +250,7 @@ async def test_split_workspace_loss_keeps_training_tokens(run, tmp_path, process
     async with serve_scripted_model(generate) as endpoint:
         (episode,) = await run(
             "split-execution-v1",
-            harness=PiHarnessConfig(id="pi", process_proxy=process_proxy),
+            harness=PiHarnessConfig(id="pi"),
             taskset_overrides={"scenario": "loss"},
             runtime={"type": "prime", "workdir": "/workspace", "idle_timeout": 300},
             env={
@@ -336,11 +315,150 @@ async def test_native_child_inherits_workspace_files():
     assert trace.info["fuse_stats"]["ops"]["handoff"] == 5
 
 
+def _find(reply, pattern):
+    match = re.search(pattern, json.dumps(reply))
+    assert match, reply
+    return match[1]
+
+
+def _agy(command, wait=5000):
+    return {"CommandLine": command, "WaitMsBeforeAsync": wait, "toolSummary": "Check"}
+
+
+def _hermes_process(action, **args):
+    pattern = r"(proc_\w+)"
+    return lambda r: {"action": action, "session_id": _find(r[5], pattern), **args}
+
+
+def _openclaw_process(action, **args):
+    pattern = r"session ([\w:-]+)"
+    return lambda r: {"action": action, "sessionId": _find(r[3], pattern), **args}
+
+
+# Each harness's own tools, with the text the model must receive. The first call is
+# denied by the task's policy. The rest cover what broke when a shell command was
+# replaced: search programs, terminals, background jobs, and changed directories.
+NATIVE_TOOLS = {
+    "antigravity": [
+        ("run_command", _agy("touch blocked.txt"), "POLICY_BLOCKED"),
+        ("run_command", _agy("cat src/app.py"), "def needle"),
+        ("run_command", _agy("sleep 30", wait=500), "background task"),
+        ("manage_task", {"Action": "list"}, "currently running"),
+    ],
+    "claude-code": [
+        ("Bash", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        (
+            "Bash",
+            {"command": "echo finished", "run_in_background": True},
+            "in background",
+        ),
+        ("Bash", {"command": "sleep 2; grep -rn needle src"}, "src/app.py:1"),
+        ("Read", lambda r: {"file_path": _find(r[1], r"(/\S+\.output)")}, "finished"),
+        ("EnterWorktree", {"name": "probe"}, "Created worktree"),
+        ("Bash", {"command": "pwd"}, "/workspace/.claude/worktrees/probe"),
+    ],
+    "deepseek": [
+        ("bash", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("bash", {"command": "cd src && export KEEP=1"}, "exit code 0"),
+        ("bash", {"command": "echo $PWD:$KEEP"}, "/workspace/src:1"),
+    ],
+    "hermes-agent": [
+        ("terminal", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("search_files", {"pattern": "needle"}, "src/app.py"),
+        ("search_files", {"pattern": "*.py", "target": "files"}, "src/app.py"),
+        ("write_file", {"path": "new.txt", "content": "native"}, "bytes_written"),
+        ("terminal", {"command": "cat new.txt"}, "native"),
+        (
+            "terminal",
+            {"command": "read x; echo got:$x", "background": True, "pty": True},
+            "session_id",
+        ),
+        ("process_manage", _hermes_process("submit", data="hello"), "ok"),
+        ("terminal", {"command": "sleep 2; echo waited"}, "waited"),
+        ("process_manage", _hermes_process("log"), "got:hello"),
+    ],
+    "kimi-code": [
+        ("Bash", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("Glob", {"pattern": "**/*.py"}, "src/app.py"),
+        ("Grep", {"pattern": "needle"}, "src/app.py"),
+        (
+            "Bash",
+            {"command": "sleep 60", "run_in_background": True, "description": "job"},
+            "running",
+        ),
+        ("Bash", {"command": "cat src/app.py"}, "def needle"),
+        # Kimi can end its turn on TaskStop before the model sees the result.
+        ("TaskList", {}, "active_background_tasks: 1"),
+    ],
+    "mini-swe-agent": [
+        ("bash", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("bash", {"command": "cd src && cat app.py"}, "def needle"),
+    ],
+    "openclaw": [
+        ("exec", {"title": "a", "command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("write", {"path": "new.txt", "content": "native"}, "wrote"),
+        ("exec", {"title": "b", "command": "cat new.txt"}, "native"),
+        (
+            "exec",
+            {
+                "title": "c",
+                "command": "read x; echo got:$x",
+                "background": True,
+                "pty": True,
+            },
+            "still running",
+        ),
+        ("process", _openclaw_process("write", data="hello\n"), "Wrote"),
+        ("exec", {"title": "d", "command": "sleep 2; echo waited"}, "waited"),
+        ("process", _openclaw_process("log"), "got:hello"),
+    ],
+    "opencode": [
+        ("shell", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("glob", {"pattern": "**/*.py"}, "/workspace/src/app.py"),
+        ("grep", {"pattern": "needle"}, "Found 1 matches"),
+        ("shell", {"command": "sleep 30", "background": True}, "background"),
+        ("opencode_worktree_create", {"name": "probe"}, "Created worktree"),
+        ("shell", {"command": "git worktree list"}, "worktrees/probe"),
+    ],
+    "pi": [
+        ("bash", {"command": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        (
+            "edit",
+            {
+                "path": "src/app.py",
+                "edits": [{"oldText": "return 1", "newText": "return 2"}],
+            },
+            "replaced",
+        ),
+        ("bash", {"command": "cat src/app.py"}, "return 2"),
+    ],
+    "stirrup": [
+        ("code_exec", {"cmd": "touch blocked.txt"}, "POLICY_BLOCKED"),
+        ("code_exec", {"cmd": "cat src/app.py"}, "def needle"),
+    ],
+}
+
+
+@pytest.mark.prime
+@pytest.mark.usefixtures("live_ctx")
+@pytest.mark.parametrize("name", [pytest.param(n, marks=mark(n)) for n in NATIVE_TOOLS])
+async def test_native_tools_act_on_the_workspace(name):
+    steps = NATIVE_TOOLS[name]
+    data = SplitExecutionData(prompt="Check the workspace.", scenario="tools")
+    replies = await _run_native_tools(
+        SplitExecutionTask(data),
+        {"id": name},
+        [(tool, args) for tool, args, _ in steps],
+        image="python:3.11",  # The task needs git.
+    )
+    for (tool, _, expected), reply in zip(steps, replies, strict=True):
+        assert expected in json.dumps(reply), (tool, reply)
+
+
 @pytest.mark.prime
 @pytest.mark.claude_code
 @pytest.mark.usefixtures("live_ctx")
-@pytest.mark.parametrize("process_proxy", [True, "syscall"])
-async def test_native_shell_keeps_cwd_and_cancels_workspace_command(process_proxy):
+async def test_native_shell_keeps_cwd_and_cancels_workspace_command():
     """Observe what the model actually receives through Claude's native tools."""
 
     class Example(vf.Task):
@@ -368,12 +486,12 @@ async def test_native_shell_keeps_cwd_and_cancels_workspace_command(process_prox
             },
         ),
         ("Bash", {"command": "sleep 1; test -f started && cat done"}),
-        ("TaskStop", {}),
+        ("TaskStop", lambda r: {"task_id": _find(r[5], r"background with ID: (\w+)")}),
         ("Bash", {"command": "sleep 8; test ! -f late && echo cancelled"}),
     ]
     replies = await _run_native_tools(
         Example(vf.TaskData(prompt="Check the workspace.")),
-        {"id": "claude-code", "process_proxy": process_proxy},
+        {"id": "claude-code"},
         steps,
     )
     assert "relative-content" in replies[1]["content"]
@@ -397,7 +515,7 @@ async def test_deepseek_waits_for_remote_shell_prompt():
     ]
     replies = await _run_native_tools(
         vf.Task(vf.TaskData(prompt="Check the workspace.")),
-        {"id": "deepseek", "process_proxy": "syscall"},
+        {"id": "deepseek"},
         [("bash", {"command": cmd}) for cmd in commands],
     )
     for reply, expected in zip(replies, ["5000", "/workspace/sub:cat:"], strict=True):
@@ -408,8 +526,9 @@ async def test_deepseek_waits_for_remote_shell_prompt():
         ]
 
 
-async def _run_native_tools(task, harness, steps):
-    replies = []
+async def _run_native_tools(task, harness, steps, image="python:3.11-slim"):
+    """Call the tools in turn and return what the model received for each."""
+    replies = {}
 
     class ToolStream(AnthropicDialect):
         def stream_events(self, raw):
@@ -446,21 +565,25 @@ async def _run_native_tools(task, harness, steps):
             ]
 
     def sample(path, body):
-        index = sum(m["role"] == "assistant" for m in body["messages"])
-        if index:
-            replies.append(
-                next(
-                    b
-                    for b in body["messages"][-1]["content"]
-                    if b["type"] == "tool_result"
-                )
-            )
-        if index < len(steps):
+        messages = body["messages"]
+        index = sum(m["role"] == "assistant" for m in messages)
+        for message in messages:
+            content = message.get("content")
+            for block in content if isinstance(content, list) else []:
+                if block["type"] == "tool_result":
+                    replies[int(block["tool_use_id"].split("_")[1])] = block
+            if message["role"] == "tool":
+                replies[int(message["tool_call_id"].split("_")[1])] = message
+        calling = index < len(steps) and body.get("tools")
+        if calling:
             tool, args = steps[index]
-            if tool == "TaskStop":
-                match = re.search(r"background with ID: (\w+)", replies[5]["content"])
-                assert match, replies[5]
-                args = {"task_id": match[1]}
+            args = args(replies) if callable(args) else args
+        if not path.endswith("/messages"):
+            call = {"tool": tool, "arguments": args} if calling else {}
+            return ChatDialect(), scripted_chat_reply(
+                body["model"], call_id=f"call_{index}", **call
+            )
+        if calling:
             block = {
                 "type": "tool_use",
                 "id": f"toolu_{index}",
@@ -475,7 +598,7 @@ async def _run_native_tools(task, harness, steps):
             "role": "assistant",
             "model": body["model"],
             "content": [block],
-            "stop_reason": "tool_use" if index < len(steps) else "end_turn",
+            "stop_reason": "tool_use" if calling else "end_turn",
             "stop_sequence": None,
             "usage": {"input_tokens": 100, "output_tokens": 8},
         }
@@ -483,23 +606,30 @@ async def _run_native_tools(task, harness, steps):
     async with serve_scripted_model(sample) as endpoint:
         agent = vf.Agent(
             vf.AgentConfig(
-                model="claude-sonnet-4-6",
+                model={
+                    "claude-code": "claude-sonnet-4-6",
+                    "deepseek": "claude-sonnet-4-6",
+                    "openclaw": "anthropic/claude-sonnet-4-6",
+                }.get(harness["id"], "openai/scripted"),
                 harness=harness,
                 runtime=vf.PrimeConfig(
-                    workdir="/workspace", idle_timeout=300, labels=["vf-ci"]
+                    image=image,
+                    workdir="/workspace",
+                    idle_timeout=300,
+                    labels=["vf-ci"],
                 ),
                 client=vf.EvalClientConfig(**endpoint, api_key_var=""),
                 max_turns=len(steps) + 2,
                 checkpoint=None,
-                timeout={"setup": 180, "rollout": 90},
+                timeout={"setup": 180, "rollout": 180},
                 retries={"max_retries": 0},
             )
         )
         trace = await agent.run(task)
     assert trace.ok and not trace.is_timeout, trace.errors
     assert trace.agent.runtime.id != trace.agent.harness_runtime.id
-    assert len(replies) == len(steps)
-    return replies
+    assert trace.reward == 1.0 or not trace.rewards
+    return [replies[i] for i in range(len(steps))]
 
 
 @pytest.mark.parametrize("provider", ["docker", "prime"])

@@ -1,7 +1,6 @@
 """The bash tool returns when bash exits, even if a background job holds its pipes."""
 
 import asyncio
-import json
 import os
 import resource
 import subprocess
@@ -10,10 +9,15 @@ import uuid
 
 import pytest
 
+import verifiers.v1 as vf
+from verifiers.v1.clients import EvalClientConfig
 from verifiers.v1.harnesses.utils.compaction import bound_tool_message
-from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
+from verifiers.v1.harnesses.utils.core import run_bash
+from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.runtimes import SubprocessConfig, provision_runtime
-from verifiers.v1.types import ToolCall
+from verifiers.v1.runtimes.execution import ExecutionConnection
+from verifiers.v1.runtimes.session_client import SessionClient
+from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
 
 NOTE = "[A background process is still running. Later output is omitted.]\n"
 
@@ -52,21 +56,36 @@ def gone(pattern: str, within: float = 3) -> bool:
 
 
 @pytest.fixture
-async def timed():
+async def bridge():
     async with provision_runtime(SubprocessConfig()) as workspace:
-        tools = WorkspaceShellTools(workspace, "bash")
+        connection = ExecutionConnection(workspace)
+        await connection.register_process_worker()
+        yield connection
+        await connection.aclose()
 
-        async def run(command: str, **options) -> tuple[float, str]:
-            call = ToolCall(
-                id="tool",
-                name="bash",
-                arguments=json.dumps({"command": command, **options}),
-            )
-            start = time.monotonic()
-            reply = await tools(call)
-            return time.monotonic() - start, reply.content
 
-        yield run
+@pytest.fixture
+async def timed(bridge):
+    session = RolloutSession(
+        ModelRoute(ModelContext(model="unused", client=EvalClientConfig())),
+        vf.Trace(
+            agent=vf.AgentInfo(config=vf.AgentConfig()),
+            task=vf.TraceTask(type="Task", data=vf.TaskData(prompt="x")),
+        ),
+        execution_bridge=bridge,
+    )
+    async with InterceptionServer() as server:
+        slot = server.register(session)
+        async with SessionClient(server.base_url, slot.model_secret) as client:
+
+            async def run(command: str, **options) -> tuple[float, str]:
+                start = time.monotonic()
+                workdir = str(bridge.runtime.backend.workdir)
+                out = await run_bash(client, command, workdir, **options)
+                return time.monotonic() - start, out
+
+            yield run
+        server.unregister(slot)
 
 
 @pytest.mark.parametrize(
@@ -190,3 +209,30 @@ async def test_foreground_output_and_order_are_unchanged(timed):
     elapsed, out = await timed("echo a; echo b >&2; echo c")
     assert out == "a\nc\nb\n"
     assert elapsed < 0.4
+
+
+async def test_stdin_is_not_a_pipe(timed):
+    # rg and similar tools search stdin instead of the directory if it is a pipe.
+    _, out = await timed("readlink /proc/self/fd/0")
+    assert out == "/dev/null\n"
+
+
+async def test_script_larger_than_one_argument(timed):
+    _, out = await timed(f"x={'a' * 200_000}; echo ${{#x}}; cat; exit 3")
+    assert out == "200000\n\n[Command finished with exit code 3]"
+
+
+async def test_session_end_keeps_services_and_stops_attached_commands(
+    bridge, timed, new_length
+):
+    # The grader can check a service the agent left running.
+    service, in_flight = new_length(), new_length()
+    await timed(f"nohup sleep {service} >/dev/null 2>&1 &")
+    task = asyncio.create_task(timed(f"sleep {in_flight}; echo done"))
+    while not running(f"^sleep {in_flight}$"):
+        await asyncio.sleep(0.05)
+    await bridge.aclose()
+    assert gone(f"sleep {in_flight}")
+    assert running(f"^sleep {service}$")
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)

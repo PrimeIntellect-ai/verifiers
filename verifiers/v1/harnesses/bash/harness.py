@@ -3,7 +3,6 @@ from typing import Literal
 
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harnesses.utils.launch import ChatHarness, CompactionConfig
-from verifiers.v1.harnesses.utils.remote_shell import WorkspaceShellTools
 from verifiers.v1.runtimes.execution import ExecutionConnection
 
 # Frames the model as a coding agent and names its tools (a pure-text chat loop gets no
@@ -29,18 +28,18 @@ class BashHarnessConfig(HarnessConfig):
 
 class BashHarness(ChatHarness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
+    REQUIRES_SAMPLED_TOOLS = True
+
+    def _enabled(self, tool: str) -> bool:
+        patterns = self.config.disabled_tools or ()
+        return not any(fnmatch.fnmatchcase(tool, pattern) for pattern in patterns)
 
     @property
     def needs_workspace_fs(self) -> bool:
-        return self.config.edit and not any(
-            fnmatch.fnmatchcase("edit", pattern)
-            for pattern in self.config.disabled_tools or ()
-        )
+        return self.config.edit and self._enabled("edit")
 
-    def remote_tools(self, connection: ExecutionConnection) -> WorkspaceShellTools:
-        return WorkspaceShellTools(
-            connection.runtime, "bash", tuple(self.config.disabled_tools or ())
-        )
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        await connection.register_process_worker()
 
     def _launch_system_prompt(self, system: str | None) -> str:
         preamble = BASH_SYSTEM_PROMPT
@@ -49,5 +48,7 @@ class BashHarness(ChatHarness[BashHarnessConfig]):
         return "\n\n".join(p for p in (preamble, system) if p)
 
     def _chat_options(self):
-        tools = ["bash", "edit"] if self.needs_workspace_fs else ["bash"]
+        tools = ["bash"] if self._enabled("bash") else []
+        if self.needs_workspace_fs:
+            tools.append("edit")
         return None, tools, self.config.compaction

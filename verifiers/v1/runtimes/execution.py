@@ -99,6 +99,20 @@ class _Worker:
         await self.process.kill()
         return {"exit_code": await self.process.wait()}
 
+    async def stop(self) -> None:
+        """Let a process worker stop its command's group before it exits."""
+        if await self.process.poll() is not None:
+            return
+        if self.name == "process":
+            await self.process.terminate()
+            try:
+                async with asyncio.timeout(2):
+                    await self.process.wait()
+                return
+            except TimeoutError:
+                pass
+        await self.kill()
+
 
 class ExecutionConnection:
     """Serve registered workers in the Prime harness VM or on the local evaluator.
@@ -259,14 +273,7 @@ class ExecutionConnection:
         async with self._open_lock:
             if process_id in self._released:
                 return {}
-            worker = self._worker(process_id)
-            if await worker.process.poll() is None:
-                await worker.process.terminate()
-                try:
-                    async with asyncio.timeout(2):
-                        await worker.process.wait()
-                except TimeoutError:
-                    await worker.kill()
+            await self._worker(process_id).stop()
             self._released.add(process_id)
             del self.workers[process_id]
             return {}
@@ -352,9 +359,8 @@ class ExecutionConnection:
         try:
             async with asyncio.timeout(10):
                 await asyncio.gather(*tasks, return_exceptions=True)
-                procs = [w.process for w in self.workers.values()]
-                await asyncio.gather(*(p.kill() for p in procs), return_exceptions=True)
-                await asyncio.gather(*(p.wait() for p in procs), return_exceptions=True)
+                stops = (worker.stop() for worker in self.workers.values())
+                await asyncio.gather(*stops, return_exceptions=True)
         except TimeoutError:
             logger.warning(
                 "Timed out waiting for split workers to exit",

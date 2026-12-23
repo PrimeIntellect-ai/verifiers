@@ -1,14 +1,18 @@
 """Chat loop and interception hook for bundled chat programs."""
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import re
+import shlex
 import stat
 import sys
 import traceback
 from collections import defaultdict
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -31,13 +35,16 @@ from verifiers.v1.harnesses.utils.compaction import (
     CompactionFailed,
     CompactionFormatViolation,
     Compactor,
+    ToolOutput,
     bound_tool_message,
     compactable,
     discover_threshold,
     estimated_tokens,
     is_context_overflow,
 )
+from verifiers.v1.harnesses.utils.execution_bridge import Bridge
 from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp
+from verifiers.v1.harnesses.utils.process_proxy import worker_events
 from verifiers.v1.runtimes.session_client import SessionClient
 
 
@@ -181,7 +188,127 @@ class ChatRequest:
     tools: list[str]
     servers: dict
     compaction: dict | None
-    edit_root: str | None
+    workdir: str
+
+
+BASH_TIMEOUT = 300
+BROWSER_TIMEOUT = 3600
+# A background descendant can keep the command's pipes open. Give
+# process substitutions half a second to finish, then drain any remaining
+# output inside the workspace so the job can keep writing without SIGPIPE.
+_DRAIN_BACKGROUND = r"""
+cat=$(command -pv cat) || exec "$@"
+relay() {
+    set +e
+    "$cat" <&0 &
+    copy=$!
+    trap 'kill "$copy" 2>/dev/null; wait "$copy" 2>/dev/null; exec "$cat" >/dev/null 2>&1' USR1
+    wait "$copy"
+}
+# Keep the two streams separate. Only the command should inherit both writers.
+exec 3> >(relay)
+out=$!
+exec 4> >(relay 3>&- >&2)
+err=$!
+status=0
+"$@" >&3 2>&4 3>&- 4>&- || status=$?
+exec 3>&- 4>&-
+for _ in {1..10}; do
+    kill -0 "$out" "$err" 2>/dev/null || exit "$status"
+    command -p sleep .05
+done
+if kill -USR1 "$out" "$err" 2>/dev/null; then
+    echo '[A background process is still running. Later output is omitted.]' >&2
+fi
+exit "$status"
+"""
+
+
+@asynccontextmanager
+async def open_worker(client: SessionClient, name: str) -> AsyncIterator[Bridge]:
+    """Open a registered worker and stop it on timeout or cancellation."""
+    bridge = Bridge(client, "raw", {})
+    await bridge.rpc("open", worker=name)
+    try:
+        yield bridge
+    finally:
+        with suppress(httpx.HTTPError, TimeoutError):
+            await asyncio.wait_for(bridge.rpc("release"), 5)
+
+
+async def run_bash(
+    client: SessionClient, command: str, workdir: str, timeout: float = BASH_TIMEOUT
+) -> str:
+    """Run a command through the same workspace worker as the native harnesses."""
+    # A missing workdir should fail the tool, not the worker.
+    script = f"cd -- {shlex.quote(workdir)} || exit 1\n{command}"
+    launch = {"argv": ["bash", "-c", script], "cwd": "/", "null_stdin": True}
+    stdin = b""
+    if len(data := script.encode()) > 65536:
+        # One argument cannot hold this script. Parse all of it before running
+        # it, so a command that reads stdin sees EOF and not the script.
+        launch.update(argv=["bash", "-s"], null_stdin=False)
+        stdin = b"{ :\n" + data + b"\n\n} </dev/null\nexit $?\n"
+    # Keep ordinary commands, including && and 2>&1, on the direct path.
+    if re.search(r"(?<![&<>])&(?![&>])|[<>]\(", command):
+        launch["argv"] = ["bash", "-c", _DRAIN_BACKGROUND, "vf-shell", *launch["argv"]]
+    frames = [launch]
+    for start in range(0, len(stdin), 65536):
+        chunk = base64.b64encode(stdin[start : start + 65536]).decode()
+        frames.append({"stdin": chunk})
+    if stdin:
+        frames.append({"eof": True})
+    output = {"stdout": ToolOutput(), "stderr": ToolOutput()}
+    code = None
+    try:
+        async with (
+            asyncio.timeout(timeout),
+            open_worker(client, "process") as bridge,
+            asyncio.TaskGroup() as tasks,
+        ):
+            # The session stops the command if this stream disconnects.
+            connected = asyncio.Event()
+            tasks.create_task(bridge.stderr(connected))
+            await connected.wait()
+            for frame in frames:
+                await bridge.write(json.dumps(frame).encode() + b"\n")
+            async for event in worker_events(bridge):
+                if "error" in event:
+                    return f"error: {event['error']}"
+                code = event.get("exit", code)
+                for name in output.keys() & event.keys():
+                    output[name].add(base64.b64decode(event[name], validate=True))
+    except TimeoutError:
+        return f"error: command timed out after {timeout:g} seconds"
+    if code is None:
+        raise RuntimeError("workspace exited without reporting status")
+    content = f"{output['stdout']}{output['stderr']}"
+    return f"{content}\n[Command finished with exit code {code}]" if code else content
+
+
+async def run_browser(client: SessionClient, code: str) -> str:
+    """Run browser code in the interpreter the harness registered in the workspace."""
+
+    async def collect(chunks: AsyncIterator[bytes]) -> str:
+        output = ToolOutput()
+        async for chunk in chunks:
+            output.add(chunk)
+        return str(output)
+
+    try:
+        async with (
+            asyncio.timeout(BROWSER_TIMEOUT),
+            open_worker(client, "browser") as bridge,
+            asyncio.TaskGroup() as tasks,
+        ):
+            streams = [
+                tasks.create_task(collect(bridge.chunks(name)))
+                for name in ("stdout", "stderr")
+            ]
+            await bridge.write(json.dumps(code).encode() + b"\n")
+    except TimeoutError:
+        return "error: browser command timed out"
+    return "".join(task.result() for task in streams) or "(no output)"
 
 
 EDIT_LIMIT = 10 * 1024 * 1024
@@ -259,19 +386,26 @@ async def execute_tool(
     action = decision["action"]
     if action == "stop":
         raise RuntimeError(decision["reason"])
-    if action in ("deny", "result"):
+    if action == "deny":
         return decision["message"]
-    edit = name == "edit" and args.edit_root
     if action != "allow":
-        raise RuntimeError("remote tool gate allowed local execution")
-    if not edit and name not in dispatch:
+        raise RuntimeError(f"unknown tool gate action {action!r}")
+    native = name in args.tools
+    required = {"bash": "command", "browser": "code"}.get(name) if native else None
+    if not native and name not in dispatch:
         content = f"error: unknown tool {name!r}"
     elif not isinstance(arguments, dict):
         content = "error: tool arguments must be a JSON object; resend with valid JSON"
-    elif edit:
-        content = await asyncio.to_thread(edit_file, edit, arguments)
-    else:
+    elif required and not isinstance(arguments.get(required), str):
+        content = f"error: {name} requires a string {required!r} argument"
+    elif not native:
         content = await call_mcp(servers, dispatch, name, arguments)
+    elif name == "bash":
+        content = await run_bash(client, arguments["command"], args.workdir)
+    elif name == "browser":
+        content = await run_browser(client, arguments["code"])
+    else:
+        content = await asyncio.to_thread(edit_file, args.workdir, arguments)
     return {"role": "tool", "tool_call_id": call.id, "content": content, "name": name}
 
 

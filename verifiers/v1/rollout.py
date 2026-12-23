@@ -779,10 +779,10 @@ class Rollout:
 
                     if isinstance(program, ACPHarnessSession):
                         session.check_volume_paths = program.check_volume_paths
-                if skill_roots := harness.skill_roots:
-                    session.allowed_tool_roots = skill_roots
+                if readable_roots := harness.readable_roots:
+                    session.allowed_tool_roots = readable_roots
                     if remote is not None and not live:
-                        await remote.configure(allowed_tool_roots=skill_roots)
+                        await remote.configure(allowed_tool_roots=readable_roots)
 
         async def prepare_and_reconnect() -> None:
             # Serialize initial policy installation with tunnel replacements.
@@ -944,10 +944,6 @@ class Rollout:
         else:
             # Only local providers serve workspace RPCs on the evaluator.
             self._session.execution_bridge = bridge
-            handler = self.harness.remote_tools(bridge)
-            if handler is not None:
-                self._session.remote_tool_handler = handler
-                self._stack.push_async_callback(handler.aclose)
         return bridge
 
     async def steer(self, message: str, *, message_id: str | None = None) -> dict:

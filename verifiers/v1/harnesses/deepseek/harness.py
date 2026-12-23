@@ -5,16 +5,16 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import PinnedVersion
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
-from verifiers.v1.harnesses.utils.launch import MountedACPHarness, SyscallProxyConfig
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 
 DEEPSEEK_DIR = "/var/tmp/vf-deepseek-{version}"
 USAGE_COMPAT = (Path(__file__).parent / "usage.mjs").read_bytes()
 GATE = (Path(__file__).parent / "gate.mjs").read_bytes()
 
 
-class DeepSeekHarnessConfig(SyscallProxyConfig):
+class DeepSeekHarnessConfig(HarnessConfig):
     # The `deepseek-official` route speaks Anthropic messages:
     # https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/llm/llm-deepseek/src/messages-api.ts#L14-L17
     dialect: Literal["anthropic_messages"] = "anthropic_messages"
@@ -37,14 +37,6 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
             {"id": "sdk-app-startup", "disabled": True},
             {"id": "sdk-jsonrpc-server", "disabled": True},
         ]
-        if not self._proxy:
-            # One working directory for the FUSE mount and shell. Do not
-            # advertise session state that workspace commands cannot preserve.
-            description = "Run a fresh Bash command in the workspace. Use cd and export in the same command. Shell state does not persist."
-            patches += [
-                {"id": "tool-working-directory", "disabled": True},
-                {"id": "persistent-bash", "config": {"description": description}},
-            ]
         acp = {
             "id": "acp",
             "name": "@deepseek-ai/dsh-acp",
@@ -57,14 +49,11 @@ class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
             {"id": "session-log-deepseek", "disabled": True},
             {"id": "plugin-package-inventory-deepseek", "disabled": True},
             {"insert": [startup, acp]},
-        ]
-        if self._proxy:
             # The local foreground process is the relay: it polls stdin even
             # while the remote command runs. Rely on DSH's prompt marker until
             # sdk-minimal's 300s command deadline, not the local stdin probe.
-            patches.append(
-                {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}}
-            )
+            {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}},
+        ]
         if system_prompt:
             system = {
                 "includeHarnessIdentity": False,

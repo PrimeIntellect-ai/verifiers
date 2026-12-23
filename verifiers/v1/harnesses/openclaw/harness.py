@@ -6,14 +6,10 @@ from pathlib import Path
 from typing import Literal
 
 from verifiers.v1.acp import ACPConfig
-from verifiers.v1.configs.harness import PinnedVersion
-from verifiers.v1.errors import HarnessError
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.harness import ExecutionEnv
 from verifiers.v1.harnesses.utils.launch import (
-    LocalExec,
     MountedACPHarness,
-    SyscallProxyConfig,
-    local_exec,
     stage_node_gate,
 )
 from verifiers.v1.runtimes import Runtime
@@ -74,7 +70,7 @@ wait "$acp"
 ]
 
 
-class OpenClawHarnessConfig(SyscallProxyConfig):
+class OpenClawHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2026.12.17"
     """OpenClaw release used by the harness image."""
     dialect: Literal["auto"] = "auto"
@@ -107,61 +103,6 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             )
             self._cataloged[model] = result.exit_code == 0
         return self._cataloged[model]
-
-    async def _launchers(
-        self, env: ExecutionEnv, process_env: dict[str, str]
-    ) -> list[LocalExec]:
-        # The gateway owns a broker and a process-group anchor. Their IPC
-        # stays local; the command spawned by the anchor crosses /execution.
-        node = "/usr/local/bin/node"
-        cli = process_env["VF_OPENCLAW_BIN"]
-        ready = f"http://127.0.0.1:{process_env['OPENCLAW_GATEWAY_PORT']}/readyz"
-        dist = f"{OPENCLAW_PACKAGE.format(version=self.config.version)}/dist"
-        script = f"import {{CLI_PARENT_BOUND_PRELOAD as data}} from '{dist}/../cli-parent-lifetime.mjs'; console.log(data)"
-        preload = await env.harness.run([node, "--input-type=module", "-e", script], {})
-        if preload.exit_code:
-            raise HarnessError("Cannot identify OpenClaw's ACP launcher")
-        session = f"agent:main:acp-bridge:{env.trace.id}"
-        acp = ["acp", "--verbose", "--session", session, "--no-prefix-cwd"]
-        flags = [
-            "--import",
-            preload.stdout.strip(),
-            "--disable-warning=ExperimentalWarning",
-        ]
-        broker = f"{dist}/process/spawn-broker/worker.js"
-        anchor = f"{dist}/process/supervisor/service-child-group-anchor.js"
-        limited_anchor = ["/usr/bin/prlimit", "--core=0:0", "--", node, anchor]
-        state = f"{dist}/state/openclaw-state-ownership.worker.js"
-        schema = f"{dist}/state/openclaw-agent-schema-inspection.worker.js"
-        database = f"{env.agent_dir}/state/openclaw.sqlite"
-        readonly = f"{dist}/infra/sqlite-readonly-location.worker.js"
-        probe = ["curl", "-fs", "--noproxy", "*", "--max-time", "2", ready]
-        edges = [
-            local_exec("root", "health", *probe),
-            local_exec("root", "delay", "sleep", "1"),
-            local_exec("root", "log", "tail", "-100", f"{env.agent_dir}/gateway.log"),
-            local_exec("acp", "bridge", node, *flags, cli, *acp),
-            local_exec("gateway", "broker", node, broker),
-            local_exec("broker", "anchor", node, anchor),
-            local_exec("gateway", "prlimit", *limited_anchor),
-            local_exec("prlimit", "anchor", node, anchor),
-            local_exec("gateway", "state", node, state, database),
-            local_exec("gateway", "schema", node, schema),
-            local_exec("gateway", "schema", node, schema, "--preload-state-schema"),
-        ]
-        reader = [readonly, "--openclaw-sqlite-readonly-child", "session"]
-        for src in ("gateway", "broker", "acp"):
-            for args in (reader, [*reader, "--openclaw-sqlite-readonly-ready"]):
-                edges.append(local_exec(src, "readonly", node, *args))
-        for args in (["gateway", "run"], acp):
-            role = args[0]
-            edges += [
-                local_exec("root", "setsid", "setsid", cli, *args),
-                local_exec("setsid", "env", cli, *args),
-                local_exec("env", role, "node", cli, *args),
-                local_exec(role, role, node, cli, *args),
-            ]
-        return edges
 
     async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         provider, _, model_id = env.ctx.model.partition("/")
@@ -233,12 +174,12 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             # OpenClaw's npm install resolves bundled skills at <package>/skills.
             # The host gate permits reads here, just as for uploaded skills.
             package = OPENCLAW_PACKAGE.format(version=self.config.version)
-            self.skill_roots = (*self.skill_roots, f"{package}/skills")
+            self.readable_roots = (*self.readable_roots, f"{package}/skills")
         else:
             config.setdefault("skills", {})["allowBundled"] = []
         plugin = Path(__file__).with_name("gate.mjs")
         await asyncio.gather(
-            stage_node_gate(env, gate_dir, plugin, shell=self.HARNESS_TARGET),
+            stage_node_gate(env, gate_dir, plugin),
             env.write_agent_file("execution-gate/openclaw.plugin.json", GATE_MANIFEST),
             env.write_agent_file("openclaw.json", config),
             self.install_skills(env),
@@ -253,14 +194,20 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
             "NO_COLOR": "1",
             "OPENCLAW_GATEWAY_PORT": "18789",
         }
-        edges = await self._launchers(env, process_env) if self._proxy else []
+        # The launcher script waits for its gateway with these system programs.
+        ready = f"http://127.0.0.1:{process_env['OPENCLAW_GATEWAY_PORT']}/readyz"
+        launches = (
+            ["curl", "-fs", "--noproxy", "*", "--max-time", "2", ready],
+            ["sleep", "1"],
+            ["tail", "-100", f"{env.agent_dir}/gateway.log"],
+        )
         # OpenClaw rejects ACP per-session MCP declarations; the isolated Gateway
         # config owns the equivalent task-scoped server definitions.
         return await self._acp(
             env,
             OPENCLAW_COMMAND,
             process_env,
-            *edges,
+            *launches,
             ready_file=f"{gate_dir}/ready",
             mcp={},
         )

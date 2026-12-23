@@ -146,7 +146,7 @@ class Bridge:
             return await self.write(packet)
         if action == "stop":
             text = verdict.get("reason")
-        elif action in ("deny", "result"):
+        elif action == "deny":
             text = verdict.get("message", {}).get("content", "")
         else:
             raise RuntimeError(f"Unknown tool gate action {action!r}")

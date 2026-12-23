@@ -114,6 +114,16 @@ RUN dir="/var/tmp/vf-kimi-code" \
       "@moonshot-ai/kimi-code@${VERSION}" \
  && test -f "$dir/node_modules/.bin/kimi" && test -x "$dir/node_modules/.bin/kimi" \
  && npm cache clean --force \
+ && case "$(uname -m)" in \
+      x86_64) target=x86_64-unknown-linux-musl; sha=253ad0fd5fef0d64cba56c70dccdacc1916d4ed70ad057cc525fcdb0c3bbd2a7 ;; \
+      aarch64|arm64) target=aarch64-unknown-linux-gnu; sha=15f8cc2fab12d88491c54d49f38589922a9d6a7353c29b0a0856727bcdf80754 ;; \
+      *) exit 1 ;; \
+    esac \
+ && curl -fsSL --retry 5 --retry-all-errors "https://github.com/BurntSushi/ripgrep/releases/download/15.0.0/ripgrep-15.0.0-${target}.tar.gz" -o /tmp/rg.tar.gz \
+ && echo "$sha  /tmp/rg.tar.gz" | sha256sum -c - \
+ && mkdir -p "$dir/bin" \
+ && tar -xzf /tmp/rg.tar.gz --strip-components=1 -C "$dir/bin" "ripgrep-15.0.0-${target}/rg" \
+ && rm -f /tmp/rg.tar.gz \
  && chmod -R a+rX "$dir"
 USER 10001
 
