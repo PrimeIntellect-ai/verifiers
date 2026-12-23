@@ -25,42 +25,15 @@ _MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024
 
 _STOP = """
 marker=$1
+id=${marker#VF_EXEC_ID=}
 workers=" "
-groups=" "
 for proc in /proc/[0-9]*; do
     pid=${proc#/proc/}
-    marked= owner=
     while IFS= read -r -d '' entry; do
         case "$entry" in
-            "$marker") marked=1; break;;
-            "$marker":*) marked=1; owner=${entry##*:}; break;;
+            "$marker") workers="$workers$pid "; break;;
         esac
     done 2>/dev/null < "$proc/environ"
-    [ -n "$marked" ] || continue
-    if [ -z "$owner" ]; then
-        workers="$workers$pid "
-        read -r stat 2>/dev/null < "$proc/stat" || continue
-        stat=${stat##*) }
-        set -- $stat
-        groups="$groups$3 "
-    fi
-done
-for proc in /proc/[0-9]*; do
-    pid=${proc#/proc/}
-    marked= owner=
-    while IFS= read -r -d '' entry; do
-        case "$entry" in
-            "$marker":*) marked=1; owner=${entry##*:}; break;;
-        esac
-    done 2>/dev/null < "$proc/environ"
-    [ -n "$marked" ] || continue
-    read -r stat 2>/dev/null < "$proc/stat" || continue
-    stat=${stat##*) }
-    set -- $stat
-    case "$workers" in
-        *" $owner "*) groups="$groups$3 ";;
-        *) [ "$pid" = "$3" ] && groups="$groups$3 ";;
-    esac
 done
 for proc in /proc/[0-9]*; do
     marked= owner=
@@ -71,17 +44,15 @@ for proc in /proc/[0-9]*; do
         esac
     done 2>/dev/null < "$proc/environ"
     [ -n "$marked" ] || continue
-    if [ -n "$owner" ]; then
-        read -r stat 2>/dev/null < "$proc/stat" || continue
-        stat=${stat##*) }
-        set -- $stat
-        case "$groups" in
-            *" $3 "*) ;;
+    if [ -n "$owner" ] && [ ! -e "/tmp/.vf-exec-$id-$owner" ]; then
+        case "$workers" in
+            *" $owner "*) ;;
             *) continue ;;
         esac
     fi
     kill -9 "${proc#/proc/}" 2>/dev/null
 done
+rm -f "/tmp/.vf-exec-$id-"* 2>/dev/null
 exit 0
 """
 

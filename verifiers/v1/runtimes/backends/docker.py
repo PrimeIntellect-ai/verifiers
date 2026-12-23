@@ -119,6 +119,9 @@ def can_share_workdir(workdir: str, mounts: Iterable[str]) -> bool:
     )
 
 
+_IMAGE_DIRS: dict[tuple[str, str], bool] = {}
+
+
 async def image_workdir(image: str) -> str:
     """Find the directory a workspace volume must seed from the task image."""
     inspect = ("image", "inspect", "--format={{.Config.WorkingDir}}", image)
@@ -128,6 +131,33 @@ async def image_workdir(image: str) -> str:
     reason = f"Cannot resolve WORKDIR for {image}"
     await _checked(reason, "pull", image)
     return await _checked(reason, *inspect) or "/app"
+
+
+async def _image_has_dir(image: str, path: str) -> bool:
+    """Check whether `path` already exists in `image` before a volume masks it."""
+    inspect = ("image", "inspect", "--format={{.Id}}", image)
+    result = await cli("docker", *inspect)
+    if result.exit_code:
+        await _checked(f"Cannot pull {image}", "pull", image)
+        image_id = await _checked(f"Cannot inspect {image}", *inspect)
+    else:
+        image_id = result.stdout.strip()
+    key = (image_id, path)
+    if key not in _IMAGE_DIRS:
+        probe = await cli(
+            "docker",
+            "run",
+            "--rm",
+            "--network=none",
+            "--entrypoint=sh",
+            image,
+            "-c",
+            '[ -d "$1" ]',
+            "image-dir",
+            path,
+        )
+        _IMAGE_DIRS[key] = probe.exit_code == 0
+    return _IMAGE_DIRS[key]
 
 
 class ContainerProcess(RuntimeProcess):
@@ -341,12 +371,17 @@ class DockerBackend(RuntimeBackend):
         readonly = ("readonly", "bind-recursive=readonly", "bind-propagation=rprivate")
         for target, bind in config.mounts.items():
             mount("bind", bind.source, target, *(readonly if bind.read_only else ()))
+        claim_volume_workdir = False
         if self._workspace_volume is not None:
             target = config.workdir or await image_workdir(config.image)
             if not can_share_workdir(target, config.mounts):
                 self._workspace_volume = None
                 self._owns_workspace_volume = False
             else:
+                if self._owns_workspace_volume:
+                    claim_volume_workdir = not await _image_has_dir(
+                        config.image, target
+                    )
                 # Only the workspace image can seed an empty volume.
                 flags = () if self._owns_workspace_volume else ("volume-nocopy",)
                 mount("volume", self._workspace_volume, target, *flags)
@@ -371,11 +406,11 @@ class DockerBackend(RuntimeBackend):
         container = await self._inspect_container()
         workdir = self.config.workdir
         assert workdir is not None
-        # Create a missing workdir, or claim a freshly mounted workspace volume,
-        # owned by the image's execution user.
+        # Create a missing workdir (or claim an empty volume mounted over a missing
+        # directory) without overwriting the ownership of a seeded image directory.
         setup = (
             'mkdir -p "$1" && chown "$2" "$1"'
-            if self._owns_workspace_volume
+            if claim_volume_workdir
             else 'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi'
         )
         user = container["User"] or "0"

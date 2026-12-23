@@ -23,7 +23,7 @@ from stirrup import Agent
 from stirrup.clients import chat_completions_client as _stirrup_cc
 from stirrup.core.agent import SessionAgent
 from stirrup.core.exceptions import OutputTokenLimitError
-from stirrup.core.models import ToolMessage, UserMessage
+from stirrup.core.models import ToolMessage, UserMessage, tool_call_blocks
 from stirrup.tools import LocalCodeExecToolProvider, WebToolProvider
 from stirrup.tools.mcp import MCPConfig, MCPToolProvider
 
@@ -116,6 +116,8 @@ class RuntimeCodeExecToolProvider(LocalCodeExecToolProvider):
 
 _RAW_REASONING_KEY = "_vf_raw_reasoning"
 _raw_reasoning: ContextVar[dict] = ContextVar(_RAW_REASONING_KEY)
+_step_assistant: ContextVar = ContextVar("_vf_step_assistant", default=None)
+_step_tools: ContextVar = ContextVar("_vf_step_tools", default=None)
 _orig_to_openai_messages = _stirrup_cc.to_openai_messages
 
 
@@ -159,6 +161,7 @@ class _ReasoningChatClient(_stirrup_cc.ChatCompletionsClient):
         result = await super().generate(messages, tools)
         if raw := _raw_reasoning.get():
             result.metadata[_RAW_REASONING_KEY] = raw
+        _step_assistant.set(result)
         return result
 
 
@@ -174,7 +177,7 @@ class RuntimeSessionAgent(SessionAgent):
             decision = await asyncio.to_thread(gate, name, args, call_id)
             if decision["action"] != "allow":
                 content = decision["message"]["content"]
-                return ToolMessage(
+                msg = ToolMessage(
                     content=content
                     if isinstance(content, str)
                     else json.dumps(content),
@@ -182,13 +185,45 @@ class RuntimeSessionAgent(SessionAgent):
                     name=name,
                     success=False,
                 )
-        return await super().run_tool(tool_call, run_metadata)
+                if (completed := _step_tools.get()) is not None:
+                    completed[call_id] = msg
+                return msg
+        msg = await super().run_tool(tool_call, run_metadata)
+        if (completed := _step_tools.get()) is not None:
+            completed[tool_call.tool_call_id] = msg
+        return msg
 
     async def step(self, messages, *args, **kwargs):
-        self.accepted_history = list(messages[1:])
-        result = await super().step(messages, *args, **kwargs)
+        base = list(messages[1:])
+        self.accepted_history = base
+        completed: dict[str, ToolMessage] = {}
+        tok_a = _step_assistant.set(None)
+        tok_t = _step_tools.set(completed)
+        try:
+            result = await super().step(messages, *args, **kwargs)
+        except asyncio.CancelledError:
+            if (assistant := _step_assistant.get()) is not None:
+                calls = sorted(
+                    tool_call_blocks(assistant.blocks),
+                    key=lambda tc: tc.name in self._finish_tools,
+                )
+                partial = [
+                    completed.get(tc.tool_call_id)
+                    or ToolMessage(
+                        content="Tool execution cancelled.",
+                        tool_call_id=tc.tool_call_id,
+                        name=tc.name,
+                        success=False,
+                    )
+                    for tc in calls
+                ]
+                self.accepted_history = [*base, assistant, *partial]
+            raise
+        finally:
+            _step_assistant.reset(tok_a)
+            _step_tools.reset(tok_t)
         assistant, tools, _ = result
-        self.accepted_history.extend([assistant, *tools])
+        self.accepted_history = [*base, assistant, *tools]
         return result
 
     async def summarize_messages(self, messages, *args, **kwargs):

@@ -208,10 +208,15 @@ async def _lan_group(
             for vm in vms:
                 await stack.enter_async_context(keepalive(vm))
         else:
+            stack_lock = asyncio.Lock()
+
+            async def enter_keepalive(vm: PrimeBackend) -> None:
+                async with stack_lock:
+                    await stack.enter_async_context(keepalive(vm))
 
             async def start_and_keepalive(vm: PrimeBackend) -> None:
                 await vm.start()
-                await stack.enter_async_context(keepalive(vm))
+                await run_shielded(enter_keepalive(vm))
 
             await run_concurrently(*(start_and_keepalive(vm) for vm in vms))
         logger.debug("Joined private LAN %s with %d VMs", network_id, len(vms))

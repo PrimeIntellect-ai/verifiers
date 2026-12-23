@@ -1,10 +1,11 @@
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fstat};
 use nix::unistd::AccessFlags;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -18,15 +19,16 @@ fn open_confined_dir(root_fd: &OwnedFd, rel: &Path) -> Result<Option<OwnedFd>> {
         let std::path::Component::Normal(name) = part else {
             return Ok(None);
         };
-        let Ok(next) = openat(
+        match openat(
             &dir,
             name,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
-        ) else {
-            return Ok(None);
-        };
-        dir = next;
+        ) {
+            Ok(next) => dir = next,
+            Err(Errno::ENOENT | Errno::ELOOP | Errno::ENOTDIR) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(Some(dir))
 }
@@ -53,8 +55,20 @@ fn visit(
         let name = entry.file_name();
         let rel_path = rel_prefix.join(&name);
         let candidate = root.join(&rel_path);
-        let Ok(target) = candidate.canonicalize() else {
-            continue;
+        let is_symlink = entry.file_type()?.is_symlink();
+        let target = match candidate.canonicalize() {
+            Ok(t) => t,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || (is_symlink
+                        && matches!(
+                            err.raw_os_error(),
+                            Some(libc::ELOOP | libc::ENOTDIR)
+                        )) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
         };
         let Ok(target_rel) = target.strip_prefix(root) else {
             continue;
@@ -96,7 +110,7 @@ fn visit(
         } else if target.is_file() {
             // Open O_NONBLOCK with O_NOFOLLOW from a confined parent descriptor so a
             // concurrent replacement with a FIFO or symlink never blocks or escapes.
-            let opened = if entry.file_type()?.is_symlink() {
+            let opened = if is_symlink {
                 let parent_rel = target_rel.parent().unwrap_or_else(|| Path::new(""));
                 let (Some(file_name), Some(parent_fd)) =
                     (target_rel.file_name(), open_confined_dir(root_fd, parent_rel)?)
@@ -117,8 +131,10 @@ fn visit(
                     Mode::empty(),
                 )
             };
-            let Ok(fd) = opened else {
-                continue;
+            let fd = match opened {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT | Errno::ELOOP | Errno::ENXIO) => continue,
+                Err(err) => return Err(err.into()),
             };
             let st = fstat(&fd)?;
             if st.st_mode & libc::S_IFMT != libc::S_IFREG {
