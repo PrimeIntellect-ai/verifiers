@@ -74,6 +74,15 @@ _OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
 
 BASE_LABELS: list[str] = []
 
+_MIN_NOFILE = """
+soft=$(ulimit -Sn) || exit 125
+if [ "$soft" != unlimited ] && [ "$soft" -lt "$1" ]; then
+    ulimit -Sn "$1" || exit 125
+fi
+shift
+exec "$@"
+"""
+
 
 @dataclass
 class _SharedClient:
@@ -847,6 +856,12 @@ class PrimeBackend(RuntimeBackend):
             policy.get("deny"),
         )
 
+    def _command(self, argv: list[str]) -> str:
+        # Each sandbox session starts a new process, so a setup-time ulimit won't persist.
+        if (limit := self.config.min_nofile) is not None:
+            argv = ["sh", "-c", _MIN_NOFILE, "nofile", str(limit), *argv]
+        return shlex.join(argv)
+
     async def run(
         self,
         runtime: Runtime,
@@ -862,7 +877,7 @@ class PrimeBackend(RuntimeBackend):
             process = await self._client.open_process(
                 self.info.id,
                 "exec "
-                + shlex.join(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
+                + self._command(["sh", "-c", 'exec "$@" < /dev/null', "sh", *argv]),
                 working_dir=self.config.workdir,
                 env=runtime.process_env(env),
                 user=runtime.user,
@@ -962,7 +977,7 @@ class PrimeBackend(RuntimeBackend):
         try:
             process = await self._client.open_process(
                 self.info.id,
-                shlex.join(argv),
+                self._command(argv),
                 working_dir=self.config.workdir,
                 env=runtime.process_env(env),
                 user=runtime.user,
@@ -976,7 +991,7 @@ class PrimeBackend(RuntimeBackend):
     ) -> None:
         await self._awake.wait()
         # A server-owned job runs without a client stream for its whole life.
-        command = f"exec {shlex.join(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
+        command = f"exec {self._command(argv)} > {shlex.quote(log)} 2>&1 < /dev/null"
         try:
             await self._client.start_background_job(
                 self.info.id,

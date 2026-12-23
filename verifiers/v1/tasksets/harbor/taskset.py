@@ -61,6 +61,17 @@ HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
 MAX_VERIFIER_OUTPUT_CHARS = 16 * 1024
+# A service started by test.sh can keep the session pipes open after timeout(1)
+# exits. Capture the two diagnostic tails without waiting for those descendants.
+_TIMED_TEST = """
+logs=$(mktemp -d) || exit 125
+trap 'rm -rf -- "$logs"' EXIT
+timeout -k 8s "$@" >"$logs/out" 2>"$logs/err"
+status=$?
+tail -c 65536 "$logs/out"
+tail -c 65536 "$logs/err" >&2
+exit "$status"
+"""
 REWARD_JSON_ADAPTER = TypeAdapter(
     dict[str, float],
     config=ConfigDict(strict=True, allow_inf_nan=False),
@@ -74,6 +85,9 @@ REWARD_SCALAR_ADAPTER = TypeAdapter(
 class HarborTaskConfig(TaskConfig):
     reward_key: str = Field("reward", min_length=1)
     """Named verifier value used as the training reward; other values remain metrics."""
+    enforce_test_timeout: bool = False
+    """Also enforce the task's verifier deadline on test.sh inside the guest (GNU timeout).
+    This lets the outer scoring timeout include extra time for provisioning and staging."""
     mcp_servers: list[dict] = Field(default_factory=list)
     """Task-declared connections, bound from HarborData during construction."""
 
@@ -511,9 +525,14 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     ) -> float | dict[str, float]:
         # By absolute path, in the runtime's configured workdir: Harbor execs the
         # script the same way, and scripts do grade the agent's work at `$PWD`.
-        # The reward file is authoritative even when the script exits nonzero.
+        # A completed script can report a valid reward even with a nonzero exit.
+        argv = ["bash", "/tests/test.sh"]
+        seconds = self.data.timeout.scoring
+        timed = self.config.enforce_test_timeout and seconds is not None
+        if timed:
+            argv = ["bash", "-c", _TIMED_TEST, "verifier", str(seconds), *argv]
         result = await runtime.run(
-            ["bash", "/tests/test.sh"],
+            argv,
             resolve_env(
                 {
                     key: value
@@ -529,6 +548,10 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             "stdout_truncated": len(result.stdout) > MAX_VERIFIER_OUTPUT_CHARS,
             "stderr_truncated": len(result.stderr) > MAX_VERIFIER_OUTPUT_CHARS,
         }
+        if timed and result.exit_code in (124, 137):
+            raise TaskError(
+                f"Harbor verifier timed out or was killed (exit {result.exit_code})"
+            )
         scores = await self.read_reward_json(runtime)
         if scores is None:
             try:
