@@ -1,23 +1,15 @@
-name: Publish harness images
+name: Publish rlm harness image for PR 3580
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - images/harness/Dockerfile
-      - .github/workflows/harness-image.yml
-      - pyproject.toml
-      - verifiers/v1/configs/deployment.py
-      - verifiers/v1/harness.py
-      - verifiers/v1/harnesses/**
-      - verifiers/v1/utils/loaders.py
+    branches: [florian/publish-rlm-3580]
 
 permissions:
   contents: read
 
 jobs:
   targets:
+    if: github.event.created
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
@@ -34,22 +26,24 @@ jobs:
           for hid in builtin_harness_ids():
               h = load_harness(harness_config_type(hid)(id=hid))
               target = h.HARNESS_TARGET
-              build_args = []
-              if target != "base":
-                  version = getattr(h.config, "version", None) or getattr(h.config, "commit", None)
-                  if version:
-                      build_args.append(f"VERSION={version}")
+              if target != "rlm":
+                  continue
+              version = getattr(h.config, "version", None) or getattr(h.config, "commit", None)
+              assert version == "6befbd33a877f01193bbb1227f8346f811d1c13a", version
               images[target] = {
                   "target": target,
                   "image": h.harness_image("docker"),
                   "prime_image": h.harness_image("prime").rsplit("/", 1)[-1],
-                  "build_args": "\n".join(build_args),
+                  "build_args": f"VERSION={version}",
               }
+          assert len(images) == 1, images
+          assert images["rlm"]["prime_image"] == "verifiers-harness-rlm:6befbd33a877f01193bbb122"
           print("matrix=" + json.dumps({"include": list(images.values())}))
           PY
 
   publish:
     needs: targets
+    name: GHCR / ${{ matrix.target }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -75,9 +69,16 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ matrix.image }}
+      - name: Verify Linux platforms on GHCR
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker buildx imagetools inspect --raw "$IMAGE" | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
 
   publish-prime:
     needs: [targets, publish]
+    name: Prime / ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -97,10 +98,7 @@ jobs:
           PRIME_REGISTRY_USERNAME: ${{ github.actor }}
           PRIME_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -z "${PRIME_API_KEY:-}" ]; then
-            echo "PRIME_API_KEY not set; skipping Prime image publish"
-            exit 0
-          fi
+          : "${PRIME_API_KEY:?PRIME_API_KEY required}"
           # push-bulk cannot authenticate to private GHCR packages. Keep the job
           # alive until Prime finishes pulling: its GHCR token expires on exit.
           uv run --no-project --with prime-sandboxes==0.5.25 python - <<'PY'
@@ -110,11 +108,32 @@ jobs:
 
           name, tag = os.environ['IMAGE'].rsplit(':', 1)
           client = ImageClient()
+          rows = client.list(search='verifiers-harness-').data
+          team, = {
+              r.team_id
+              for r in rows
+              if r.team_id and r.display_ref == 'prime/primeintellect/verifiers-harness-base:v1'
+          }
+          if any(
+              r.team_id == team
+              and r.image_name == name
+              and r.image_tag == tag
+              and r.status == 'COMPLETED'
+              for r in rows
+          ):
+              print(f'{name}:{tag} is already available')
+              raise SystemExit(0)
           build = client.transfer_image(
-              os.environ['SOURCE'], image_name=name, image_tag=tag,
-              team_id=os.environ['PRIME_TEAM_ID'] or None, visibility=ImageVisibility.PUBLIC,
-              registry_auth=RegistryAuth(server='ghcr.io', username=os.environ['PRIME_REGISTRY_USERNAME'],
-                                         password=os.environ['PRIME_REGISTRY_PASSWORD']),
+              os.environ['SOURCE'],
+              image_name=name,
+              image_tag=tag,
+              team_id=team,
+              visibility=ImageVisibility.PUBLIC,
+              registry_auth=RegistryAuth(
+                  server='ghcr.io',
+                  username=os.environ['PRIME_REGISTRY_USERNAME'],
+                  password=os.environ['PRIME_REGISTRY_PASSWORD'],
+              ),
           )
           print(f'Building {build.full_image_path} ({build.build_id})', flush=True)
           while (status := client.get_build_status(build.build_id)['status']) != 'COMPLETED':
