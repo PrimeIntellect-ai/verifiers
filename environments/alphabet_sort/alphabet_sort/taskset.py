@@ -124,17 +124,27 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
         )
         rng = random.Random(SEED)
         entries = load_dataset(DATASET, split=c.split)
-        idx = 0
+        minimum = c.min_turns * c.min_names_per_turn
+        retry = False
         while True:
-            pass_start = idx
+            feasible = False
+            yielded = False
             for entry in entries:
                 names = list(dict.fromkeys(n.replace(" ", "") for n in entry["names"]))
+                # Draw before checking capacity to preserve the seeded stream.
                 counts = [
                     rng.randint(c.min_names_per_turn, c.max_names_per_turn)
                     for _ in range(rng.randint(c.min_turns, c.max_turns))
                 ]
-                if len(names) < sum(counts):
+                if len(names) < minimum:
                     continue
+                feasible = True
+                if len(names) < sum(counts):
+                    if not retry:
+                        continue
+                    # After an empty pass, guarantee progress on the first viable row.
+                    counts = [c.min_names_per_turn] * c.min_turns
+                retry = False
                 by_first = rng.choice([True, False])
                 label = "FIRST" if by_first else "LAST"
 
@@ -203,9 +213,10 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
                     ),
                     c.task,
                 )
-                idx += 1
-            if idx == pass_start:
+                yielded = True
+            if not feasible:
                 raise ValueError(
                     "no source name list is long enough for the configured turns - "
-                    "lower min/max_turns or min/max_names_per_turn"
+                    "lower min_turns or min_names_per_turn"
                 )
+            retry = not yielded
