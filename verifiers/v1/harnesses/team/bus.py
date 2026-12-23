@@ -45,7 +45,7 @@ _IdempotencyPayload = tuple[str, str, tuple[int, ...], int | None]
 def _canonicalize_resource(resource: str) -> str:
     """Normalize a canonical resource identifier (e.g. `./src/auth.py` -> `src/auth.py`)."""
     if not isinstance(resource, str):
-        raise ValueError("resource identifier must be a string")
+        raise TypeError("resource identifier must be a string")
     cleaned = resource.strip()
     if not cleaned:
         raise ValueError("resource identifier must be non-empty")
@@ -209,9 +209,9 @@ class TeamBus:
         )
 
     def is_globally_quiescent(self) -> bool:
-        """True when every peer is idle/done and no unread messages remain pending."""
+        """True when every peer is done or idle with no unread messages pending."""
         return all(
-            st.status in ("idle", "done") and not st.unread
+            st.status == "done" or (st.status == "idle" and not st.unread)
             for st in self.peers.values()
         )
 
@@ -651,10 +651,16 @@ class TeamBus:
         supersedes_targets: list[str] = []
         if norm_supersedes is not None:
             old_msg = self.messages_by_seq[norm_supersedes]
+            unread_holders = {
+                pid
+                for pid, st in self.peers.items()
+                if any(m.seq == norm_supersedes for m in st.unread)
+            }
             affected: set[str] = {
                 old_msg.sender,
                 *self.readers_by_seq.get(norm_supersedes, ()),
                 *self.referencers_by_seq.get(norm_supersedes, ()),
+                *unread_holders,
             }
             affected.discard(sender)
             already = set(explicit_recipients)
@@ -869,6 +875,12 @@ class TeamBus:
             else []
         )
         messages_sent = sum(st.sent_count for st in self.peers.values())
+        now = self._now_clock()
+        active_resources = sum(
+            1
+            for lease in self.leases.values()
+            if not self._is_lease_expired(lease, now_clock=now)
+        )
         return {
             "size": size,
             "messages_sent": messages_sent,
@@ -879,7 +891,7 @@ class TeamBus:
             "resource_claims": self.resource_claims,
             "resource_conflicts": self.resource_conflicts,
             "lease_expirations": self.lease_expirations,
-            "active_resources": len(self.list_resources()),
+            "active_resources": active_resources,
             "silent_peers": silent_peers,
             "silent_peer_rate": len(silent_peers) / size if size > 1 else 0.0,
             "silent_team": messages_sent == 0 if size > 1 else False,
@@ -896,6 +908,13 @@ class TeamBus:
 
 class _RetryIdempotentDispatch(Exception):
     """Internal signal telling an overlapping retry to re-run after caller 1 was cancelled."""
+
+
+class _NoSignalServer(uvicorn.Server):
+    """In-process uvicorn server that leaves process signal handlers untouched."""
+
+    def install_signal_handlers(self) -> None:
+        return None
 
 
 class TeamMCPServer:
@@ -1274,6 +1293,12 @@ class TeamMCPServer:
                         and m.sender_node is not None
                         and m.sender_node not in peer_state.delivered_senders
                     }
+                    added_readers = {
+                        m.seq
+                        for m in included
+                        if m.sender != peer_id
+                        and peer_id not in bus.readers_by_seq.get(m.seq, ())
+                    }
                     bus.mark_delivered(peer_id, included)
                     if len(included) < len(unread):
                         bus.requeue_unread(peer_id, unread[len(included) :])
@@ -1287,6 +1312,10 @@ class TeamMCPServer:
                     except BaseException:
                         peer_state.delivered_seqs.difference_update(added_seqs)
                         peer_state.delivered_senders.difference_update(added_senders)
+                        for seq in added_readers:
+                            readers = bus.readers_by_seq.get(seq)
+                            if readers is not None:
+                                readers.discard(peer_id)
                         bus.requeue_unread(peer_id, included)
                         raise
                     return
@@ -1320,8 +1349,7 @@ class TeamMCPServer:
             log_level="error",
             access_log=False,
         )
-        server = uvicorn.Server(config)
-        setattr(server, "install_signal_handlers", lambda: None)
+        server = _NoSignalServer(config)
         self._server = server
         self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
@@ -1411,21 +1439,40 @@ class TeamMCPServer:
                     receipt_obj["supersedes"] = msg.supersedes
                     receipt_obj["notified"] = recipients
                 receipt = json.dumps(receipt_obj)
+                if len(receipt.encode("utf-8")) > self.bus.max_response_bytes:
+                    # Keep the receipt compact even with large reference/recipient lists.
+                    if "references" in receipt_obj:
+                        receipt_obj["references"] = list(msg.references[:10])
+                        receipt_obj["references_count"] = len(msg.references)
+                    if "notified" in receipt_obj:
+                        receipt_obj["notified"] = recipients[:10]
+                    if isinstance(receipt_obj["to"], list) and len(recipients) > 10:
+                        receipt_obj["to"] = recipients[:10]
+                    receipt = json.dumps(receipt_obj)
                 if piggyback:
-                    remaining_budget = max(
-                        512,
-                        self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2,
+                    remaining_budget = (
+                        self.bus.max_response_bytes - len(receipt.encode("utf-8")) - 2
                     )
-                    rendered, included, _ = format_messages_bounded(
-                        piggyback,
-                        max_bytes=remaining_budget,
-                        preview_chars=self.bus.notification_preview_chars,
-                        superseded_by=self.bus.superseded_by,
-                    )
-                    self.bus.mark_delivered(peer_id, included)
-                    if len(included) < len(piggyback):
-                        self.bus.requeue_unread(peer_id, piggyback[len(included) :])
-                    response = f"{receipt}\n\n{rendered}"
+                    if remaining_budget >= 256:
+                        rendered, included, _ = format_messages_bounded(
+                            piggyback,
+                            max_bytes=remaining_budget,
+                            preview_chars=self.bus.notification_preview_chars,
+                            superseded_by=self.bus.superseded_by,
+                        )
+                        if included:
+                            self.bus.mark_delivered(peer_id, included)
+                            if len(included) < len(piggyback):
+                                self.bus.requeue_unread(
+                                    peer_id, piggyback[len(included) :]
+                                )
+                            response = f"{receipt}\n\n{rendered}"
+                        else:
+                            self.bus.requeue_unread(peer_id, piggyback)
+                            response = receipt
+                    else:
+                        self.bus.requeue_unread(peer_id, piggyback)
+                        response = receipt
                 else:
                     response = receipt
                 if idem_key is not None:

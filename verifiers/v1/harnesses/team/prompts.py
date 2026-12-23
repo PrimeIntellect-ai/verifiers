@@ -43,7 +43,12 @@ def _format_message_with_status(
         attrs.append(f'to="{msg.to}"')
     attrs.append(f'type="{msg.kind}"')
     if msg.references:
-        refs = ",".join(str(r) for r in msg.references)
+        max_shown_refs = 10
+        if len(msg.references) > max_shown_refs:
+            shown = ",".join(str(r) for r in msg.references[:max_shown_refs])
+            refs = f"{shown},...(+{len(msg.references) - max_shown_refs})"
+        else:
+            refs = ",".join(str(r) for r in msg.references)
         attrs.append(f'references="{refs}"')
     if msg.supersedes is not None:
         attrs.append(f'supersedes="{msg.supersedes}"')
@@ -111,9 +116,9 @@ def _fit_single_message(
         if preview_chars is not None
         else total - start
     )
-    lo = 0
+    lo = 1 if total > start else 0
     best = _format_message_with_status(
-        msg, max_chars=0, offset_chars=start, superseded_by=superseded_by
+        msg, max_chars=lo, offset_chars=start, superseded_by=superseded_by
     )
     while lo <= hi:
         mid = (lo + hi) // 2

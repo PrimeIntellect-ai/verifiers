@@ -878,7 +878,7 @@ class TeamHarnessSession(HarnessSession):
                     or (pid not in self._cancelled_stateful_peers)
                 )
                 if run_initial:
-                    await _execute_peer_turn(messages if is_followup else messages)
+                    await _execute_peer_turn(messages)
 
                 while (
                     not bus.closed
@@ -897,7 +897,15 @@ class TeamHarnessSession(HarnessSession):
                     ):
                         if incoming:
                             bus.requeue_unread(pid, incoming)
-                        bus.set_status(pid, "done")
+                        if self.trace.stop_condition is not None:
+                            bus.pause_turn()
+                            bus.set_status(pid, "done")
+                        elif bus.closed:
+                            bus.set_status(pid, "done")
+                        else:
+                            # Outer turn paused cleanly (quiescence or finalization); keep
+                            # status "idle" so held resource leases survive follow-up turns.
+                            bus.set_status(pid, "idle")
                         return
                     wake_text, included, _ = format_messages_bounded(
                         incoming,
@@ -909,11 +917,19 @@ class TeamHarnessSession(HarnessSession):
                     if len(included) < len(incoming):
                         bus.requeue_unread(pid, incoming[len(included) :])
                     await _execute_peer_turn(wake_text)
-                bus.set_status(pid, "done")
+                if self.trace.stop_condition is not None:
+                    bus.pause_turn()
+                    bus.set_status(pid, "done")
+                elif bus.closed:
+                    bus.set_status(pid, "done")
+                else:
+                    bus.set_status(pid, "idle")
             except asyncio.CancelledError:
                 if is_stateful and in_stateful_turn:
                     self._cancelled_stateful_peers.add(pid)
-                bus.set_status(pid, "done")
+                bus.set_status(
+                    pid, "idle" if (bus.turn_paused and not bus.closed) else "done"
+                )
                 raise
             except Exception:
                 bus.set_status(pid, "done")
@@ -1034,9 +1050,23 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         return getattr(runtime, "backend", runtime)
 
     def _inner_config(self) -> HarnessConfig:
+        updates: dict[str, Any] = {}
         merged_skills = _merge_skills(self.config.skills, self.config.harness.skills)
         if merged_skills != list(self.config.harness.skills):
-            return self.config.harness.model_copy(update={"skills": merged_skills})
+            updates["skills"] = merged_skills
+        if self.config.disabled_tools:
+            merged_disabled = list(
+                dict.fromkeys(
+                    [
+                        *(self.config.harness.disabled_tools or ()),
+                        *self.config.disabled_tools,
+                    ]
+                )
+            )
+            if merged_disabled != list(self.config.harness.disabled_tools or ()):
+                updates["disabled_tools"] = merged_disabled
+        if updates:
+            return self.config.harness.model_copy(update=updates)
         return self.config.harness
 
     def _inner_for(self, runtime: Runtime) -> Harness:
@@ -1058,27 +1088,27 @@ class TeamHarness(Harness[TeamHarnessConfig]):
         return load_harness(self._inner_config())
 
     @property
-    def APPENDS_SYSTEM_PROMPT(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def APPENDS_SYSTEM_PROMPT(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.APPENDS_SYSTEM_PROMPT)
 
     @property
-    def SUPPORTS_MCP(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def SUPPORTS_MCP(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.SUPPORTS_MCP)
 
     @property
-    def SUPPORTS_TOOL_INTERCEPTION(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def SUPPORTS_TOOL_INTERCEPTION(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.SUPPORTS_TOOL_INTERCEPTION)
 
     @property
-    def EXECUTES_CODE(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def EXECUTES_CODE(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.EXECUTES_CODE)
 
     @property
-    def SUPPORTS_SKILLS(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def SUPPORTS_SKILLS(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.SUPPORTS_SKILLS)
 
     @property
-    def NEEDS_CONTAINER(self) -> bool:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
+    def NEEDS_CONTAINER(self) -> bool:  # type: ignore[override]  # ty: ignore[invalid-attribute-override]
         return bool(self.inner.NEEDS_CONTAINER)
 
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:

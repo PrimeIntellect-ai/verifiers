@@ -3,16 +3,18 @@
 When `workspace_mode="isolated"`, each peer runs inside its own isolated working directory
 provisioned under the runtime's temp directory:
 
-- If the canonical workspace is a clean git repository with a valid `HEAD`, each peer gets
-  a detached `git worktree` (preserving full `git diff` / `git status` / `git log` inside
-  the peer directory while keeping canonical `HEAD` and working tree untouched).
-- Otherwise (non-git workspace or dirty git repo with uncommitted task setup files), each
-  peer gets an isolated snapshot copy with a SHA-256 base file manifest.
+- If the canonical workspace is a clean git repository root with a valid `HEAD` and no
+  ignored files omitted by worktrees, each peer gets a detached `git worktree` (preserving
+  full `git diff` / `git status` / `git log` inside the peer directory while keeping
+  canonical `HEAD` and working tree untouched).
+- Otherwise (non-git workspace, subdirectory checkout, dirty repo, or repo with ignored
+  setup files), each peer gets an isolated snapshot copy (excluding `.git`) with a
+  content+mode SHA-256 base file manifest.
 
 Peers merge their changes back into the canonical workspace through the serialized
 `publish_workspace` tool, which enforces base-hash conflict detection (rejecting conflicts
-without corrupting the canonical workspace) and optionally runs `publish_check_cmd` as an
-atomic gate with full rollback on failure.
+without corrupting the canonical workspace) and optionally validates changes via
+`publish_check_cmd` in a disposable staging copy before touching the canonical workspace.
 """
 
 from __future__ import annotations
@@ -34,13 +36,24 @@ logger = get_logger(__name__)
 
 # Embedded helper run inside the target runtime (works across Subprocess, Docker, Prime, etc.).
 _MANIFEST_SCRIPT = r"""
-import hashlib, json, os, sys
+import hashlib, json, os, stat, sys
 
 root = sys.argv[1]
 manifest = {}
 for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-    dirnames[:] = [d for d in dirnames if d != ".git"]
     rel_dir = os.path.relpath(dirpath, root)
+    kept_dirs = []
+    for d in dirnames:
+        if d == ".git":
+            continue
+        full_d = os.path.join(dirpath, d)
+        rel_d = d if rel_dir == "." else os.path.join(rel_dir, d)
+        rel_d = rel_d.replace(os.sep, "/")
+        if os.path.islink(full_d):
+            manifest[rel_d] = "symlink:" + os.readlink(full_d)
+        else:
+            kept_dirs.append(d)
+    dirnames[:] = kept_dirs
     for name in filenames:
         if rel_dir == "." and name == ".git":
             continue
@@ -54,7 +67,8 @@ for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             with open(full, "rb") as f:
                 while chunk := f.read(65536):
                     h.update(chunk)
-            manifest[rel] = h.hexdigest()
+            mode = stat.S_IMODE(os.lstat(full).st_mode)
+            manifest[rel] = f"file:{mode:o}:{h.hexdigest()}"
 print(json.dumps(manifest))
 """
 
@@ -64,6 +78,8 @@ import os, shutil, sys
 src, dst = sys.argv[1], sys.argv[2]
 os.makedirs(dst, exist_ok=True)
 for entry in os.listdir(src):
+    if entry == ".git":
+        continue
     s = os.path.join(src, entry)
     d = os.path.join(dst, entry)
     if os.path.islink(s):
@@ -75,7 +91,7 @@ for entry in os.listdir(src):
 """
 
 _PUBLISH_SCRIPT = r"""
-import hashlib, json, os, shutil, stat, subprocess, sys
+import hashlib, json, os, shutil, stat, subprocess, sys, tempfile
 
 payload_path = sys.argv[1]
 with open(payload_path, "r", encoding="utf-8") as f:
@@ -86,12 +102,24 @@ peer_dir = payload["peer_dir"]
 base_manifest = payload["base_manifest"]
 paths_filter = payload.get("paths")
 check_cmd = payload.get("publish_check_cmd")
+stage_parent = payload.get("stage_parent")
 
 def scan(root):
     out = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
         rel_dir = os.path.relpath(dirpath, root)
+        kept_dirs = []
+        for d in dirnames:
+            if d == ".git":
+                continue
+            full_d = os.path.join(dirpath, d)
+            rel_d = d if rel_dir == "." else os.path.join(rel_dir, d)
+            rel_d = rel_d.replace(os.sep, "/")
+            if os.path.islink(full_d):
+                out[rel_d] = "symlink:" + os.readlink(full_d)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for name in filenames:
             if rel_dir == "." and name == ".git":
                 continue
@@ -105,7 +133,8 @@ def scan(root):
                 with open(full, "rb") as fh:
                     while chunk := fh.read(65536):
                         h.update(chunk)
-                out[rel] = h.hexdigest()
+                mode = stat.S_IMODE(os.lstat(full).st_mode)
+                out[rel] = f"file:{mode:o}:{h.hexdigest()}"
     return out
 
 def match_filter(rel_path, filters):
@@ -113,43 +142,39 @@ def match_filter(rel_path, filters):
         return True
     for flt in filters:
         norm = flt.rstrip("/")
-        if rel_path == norm or rel_path.startswith(norm + "/"):
+        if norm == "." or rel_path == norm or rel_path.startswith(norm + "/"):
             return True
     return False
 
-def snapshot_entry(path):
-    if os.path.islink(path):
-        return ("symlink", os.readlink(path), None)
-    if os.path.isfile(path):
-        with open(path, "rb") as fh:
-            data = fh.read()
-        mode = stat.S_IMODE(os.lstat(path).st_mode)
-        return ("file", data, mode)
-    return ("missing", None, None)
-
-def restore_entry(path, entry):
-    kind, data, mode = entry
+def remove_path(path):
     if os.path.islink(path) or os.path.isfile(path):
         os.unlink(path)
-    if kind == "missing":
-        return
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    if kind == "symlink":
-        os.symlink(data, path)
-    elif kind == "file":
-        with open(path, "wb") as fh:
-            fh.write(data)
-        if mode is not None:
-            os.chmod(path, mode)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
 
-def copy_entry(src, dst):
-    if os.path.islink(dst) or os.path.isfile(dst):
-        os.unlink(dst)
-    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+def ensure_parent_dirs(root, rel):
+    parts = rel.split("/")[:-1]
+    cur = root
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or os.path.isfile(cur):
+            os.unlink(cur)
+        os.makedirs(cur, exist_ok=True)
+
+def copy_entry(src, dst_root, rel):
+    dst = os.path.join(dst_root, rel)
+    ensure_parent_dirs(dst_root, rel)
+    remove_path(dst)
     if os.path.islink(src):
         os.symlink(os.readlink(src), dst)
     else:
         shutil.copy2(src, dst)
+
+def apply_changes(target_root, changed, deleted):
+    for rel in deleted:
+        remove_path(os.path.join(target_root, rel))
+    for rel in changed:
+        copy_entry(os.path.join(peer_dir, rel), target_root, rel)
 
 peer_manifest = scan(peer_dir)
 canonical_manifest = scan(canonical_dir)
@@ -204,27 +229,28 @@ if conflicts:
     }))
     sys.exit(0)
 
-touched = sorted(set(peer_changed) | set(peer_deleted))
-backups = {rel: snapshot_entry(os.path.join(canonical_dir, rel)) for rel in touched}
-
-try:
-    for rel in peer_changed:
-        copy_entry(os.path.join(peer_dir, rel), os.path.join(canonical_dir, rel))
-    for rel in peer_deleted:
-        target = os.path.join(canonical_dir, rel)
-        if os.path.islink(target) or os.path.isfile(target):
-            os.unlink(target)
-
-    if check_cmd:
+# Validate `publish_check_cmd` in a disposable staging copy so failed checks never
+# leave side effects or partial writes anywhere in `canonical_dir`.
+if check_cmd:
+    stage_dir = tempfile.mkdtemp(prefix=".stage-", dir=stage_parent)
+    try:
+        for entry in os.listdir(canonical_dir):
+            s = os.path.join(canonical_dir, entry)
+            d = os.path.join(stage_dir, entry)
+            if os.path.islink(s):
+                os.symlink(os.readlink(s), d)
+            elif os.path.isdir(s):
+                shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True)
+            else:
+                shutil.copy2(s, d)
+        apply_changes(stage_dir, peer_changed, peer_deleted)
         proc = subprocess.run(
             ["sh", "-c", check_cmd],
-            cwd=canonical_dir,
+            cwd=stage_dir,
             capture_output=True,
             text=True,
         )
         if proc.returncode != 0:
-            for rel, entry in backups.items():
-                restore_entry(os.path.join(canonical_dir, rel), entry)
             print(json.dumps({
                 "ok": False,
                 "error": "publish_check_cmd failed",
@@ -233,16 +259,13 @@ try:
                 "stderr": proc.stderr[-4000:],
             }))
             sys.exit(0)
-except Exception as exc:
-    for rel, entry in backups.items():
-        try:
-            restore_entry(os.path.join(canonical_dir, rel), entry)
-        except Exception:
-            pass
-    print(json.dumps({"ok": False, "error": f"publish failed: {exc}"}))
-    sys.exit(0)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+apply_changes(canonical_dir, peer_changed, peer_deleted)
 
 # Update peer base manifest and sync clean non-conflicting canonical updates back into peer_dir.
+touched = set(peer_changed) | set(peer_deleted)
 new_base = dict(base_manifest)
 for rel in peer_changed:
     new_base[rel] = peer_manifest[rel]
@@ -259,7 +282,7 @@ for rel, ch in canonical_after.items():
         continue
     peer_dirty = peer_manifest.get(rel) != base_manifest.get(rel)
     if not peer_dirty and ch != base_manifest.get(rel):
-        copy_entry(os.path.join(canonical_dir, rel), os.path.join(peer_dir, rel))
+        copy_entry(os.path.join(canonical_dir, rel), peer_dir, rel)
         new_base[rel] = ch
         synced.append(rel)
 
@@ -268,9 +291,7 @@ for rel in list(base_manifest):
         continue
     peer_dirty = peer_manifest.get(rel) != base_manifest.get(rel)
     if not peer_dirty and rel not in canonical_after:
-        target = os.path.join(peer_dir, rel)
-        if os.path.islink(target) or os.path.isfile(target):
-            os.unlink(target)
+        remove_path(os.path.join(peer_dir, rel))
         new_base.pop(rel, None)
         synced.append(rel)
 
@@ -494,7 +515,7 @@ class TeamWorkspaceManager:
 
     async def setup(self, peer_ids: list[str]) -> None:
         """Provision one isolated directory per peer (git worktree or snapshot copy)."""
-        pwd_res = await self.runtime.run(["pwd"], {})
+        pwd_res = await self.runtime.run(["pwd", "-P"], {})
         if pwd_res.exit_code != 0 or not pwd_res.stdout.strip():
             raise RuntimeError(
                 f"failed to determine canonical workspace path: {pwd_res.stderr.strip()}"
@@ -505,8 +526,9 @@ class TeamWorkspaceManager:
             ["sh", "-c", f"mkdir -p {shlex.quote(self.root_dir)}"], {}
         )
 
-        # Use git worktrees only when the canonical workspace is a clean git repo with HEAD.
-        # Dirty git repos (uncommitted task setup files) and non-git workspaces use exact snapshots.
+        # Use git worktrees only when the canonical workspace is the git repo root with
+        # a valid HEAD and no modified, untracked, or ignored files (ignored files are not
+        # checked out by `git worktree add`, which would otherwise look like deletions).
         git_check = await self.runtime.run(
             [
                 "sh",
@@ -514,7 +536,8 @@ class TeamWorkspaceManager:
                 (
                     "git rev-parse --is-inside-work-tree >/dev/null 2>&1 "
                     "&& git rev-parse --verify HEAD >/dev/null 2>&1 "
-                    '&& test -z "$(git status --porcelain)"'
+                    '&& test "$(pwd -P)" = "$(git rev-parse --show-toplevel)" '
+                    '&& test -z "$(git status --porcelain --ignored)"'
                 ),
             ],
             {},
@@ -585,6 +608,7 @@ class TeamWorkspaceManager:
                 "base_manifest": self._peer_base_manifests[peer_id],
                 "paths": validated_paths,
                 "publish_check_cmd": self.publish_check_cmd,
+                "stage_parent": self.root_dir,
             }
             await self.runtime.write(payload_path, json.dumps(payload).encode("utf-8"))
             try:

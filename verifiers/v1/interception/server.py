@@ -978,11 +978,13 @@ class InterceptionServer(Interception):
                     body.get("messages"), list
                 ):
                     cached_last = (
-                        session.last_request_by_peer.get(peer, ((), []))
+                        session.last_request_by_peer.get(peer, ([], []))
                         if peer is not None
                         else session.last_request
                     )
-                    model_request = dialect.parse_request(body, cached_last)
+                    model_request = ChatDialect.parse_request(
+                        dialect, body, cached_last
+                    )
                     parsed_cache = (
                         [
                             dict(raw) if isinstance(raw, dict) else raw

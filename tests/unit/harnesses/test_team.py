@@ -22,6 +22,7 @@ from verifiers.v1.harnesses import (
 )
 from verifiers.v1.harnesses.team.bus import TeamBus, TeamMCPServer
 from verifiers.v1.harnesses.team.harness import _peer_endpoint
+from verifiers.v1.harnesses.team.prompts import format_messages_bounded
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.rollout import Rollout, RolloutTimeouts
 from verifiers.v1.session import RolloutLimits
@@ -2367,3 +2368,191 @@ async def test_team_harness_isolated_workspace_end_to_end_bash() -> None:
     finally:
         await interception.stop()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_team_bus_edge_cases_quiescence_supersedes_unread_budget_and_type_error() -> (
+    None
+):
+    """Regression tests for PR #3533 review findings on TeamBus & prompts."""
+    # 1) Non-string resource raises TypeError.
+    bus = TeamBus(["peer_0", "peer_1", "peer_2"], max_response_bytes=400)
+    with pytest.raises(TypeError, match="string"):
+        bus.claim_resource("peer_0", 123)  # type: ignore[arg-type]
+
+    # 2) A `done` peer with unread messages must NOT block global quiescence.
+    await bus.send_message("peer_0", "peer_1", "unread for done peer")
+    bus.set_status("peer_1", "done")
+    bus.set_status("peer_2", "idle")
+    bus.set_status("peer_0", "idle")
+    assert bus.peers["peer_1"].unread
+    assert bus.is_globally_quiescent() is True
+
+    # 3) Superseding a message notifies peers that still have it unread.
+    bus2 = TeamBus(["peer_0", "peer_1", "peer_2"], max_response_bytes=350)
+    m1, _, _ = await bus2.send_message("peer_0", "all", "initial claim")
+    assert any(m.seq == m1.seq for m in bus2.peers["peer_1"].unread)
+    _, sup_recipients, _ = await bus2.send_message(
+        "peer_2", "board", "actually corrected", supersedes=m1.seq
+    )
+    assert "peer_0" in sup_recipients
+    assert "peer_1" in sup_recipients
+
+    # 4) `send_message` receipt + piggyback strictly stays within `max_response_bytes`,
+    # and `format_messages_bounded` advances even with many references.
+    server = TeamMCPServer(bus2)
+    await server.start()
+    try:
+        refs = []
+        for i in range(15):
+            msg, _, _ = await bus2.send_message("peer_0", "board", f"note {i}")
+            refs.append(msg.seq)
+        # Queue a piggyback message for peer_0.
+        await bus2.send_message("peer_1", "peer_0", "x" * 200)
+        resp = await server._dispatch(
+            "peer_0",
+            "send_message",
+            {"to": "board", "text": "citing many", "references": refs},
+        )
+        assert len(resp.encode("utf-8")) <= bus2.max_response_bytes
+
+        # Formatting a message with many references within a tight budget must still advance.
+        big_ref_msg = bus2.history[-1]
+        rendered, included, remaining = format_messages_bounded(
+            [big_ref_msg], max_bytes=200
+        )
+        assert len(included) == 1
+        assert remaining == 0
+        assert rendered
+    finally:
+        await server.stop()
+
+    # 5) `summary()` is pure / read-only and does not mutate `lease_expirations`.
+    now = [0.0]
+    bus3 = TeamBus(
+        ["peer_0", "peer_1"], clock=lambda: now[0], resource_lease_seconds=10.0
+    )
+    bus3.claim_resource("peer_0", "src/a.py")
+    now[0] = 20.0
+    s = bus3.summary()
+    assert s["active_resources"] == 0
+    assert s["lease_expirations"] == 0
+    assert "src/a.py" in bus3.leases
+
+
+@pytest.mark.asyncio
+async def test_team_workspace_edge_cases_ignored_files_paths_dot_chmod_dir_symlink_and_staging_isolation() -> (
+    None
+):
+    """Regression tests for workspace isolation edge cases: ignored git files,
+    `paths=['.']`, chmod-only changes, directory symlinks, dir<->file replacements,
+    and side-effect-free `publish_check_cmd` staging."""
+    from verifiers.v1.harnesses.team.workspace import TeamWorkspaceManager
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+
+    # 1) Git repo with ignored `.env` falls back to snapshot and preserves `.env`.
+    backend_ign = SubprocessBackend(SubprocessConfig())
+    await backend_ign.start()
+    try:
+        rt = backend_ign.bind()
+        init_res = await rt.run(
+            [
+                "sh",
+                "-c",
+                (
+                    "git init -q && git config user.email test@example.com "
+                    "&& git config user.name Test && echo '.env' > .gitignore "
+                    "&& echo 'SECRET=1' > .env && echo 'a=1' > app.py "
+                    "&& git add .gitignore app.py && git commit -q -m init"
+                ),
+            ],
+            {},
+        )
+        assert init_res.exit_code == 0
+        wm = TeamWorkspaceManager(rt, "trace-git-ignored")
+        await wm.setup(["peer_0"])
+        assert wm.backend_kind == "snapshot"
+        rt0 = wm.wrap_runtime("peer_0", rt)
+        await rt0.write("app.py", b"a=2\n")
+        pub = await wm.publish("peer_0", paths=["."])
+        assert pub["ok"] is True
+        assert pub["published"] == ["app.py"]
+        assert (await rt.read(".env")) == b"SECRET=1\n"
+        assert (await rt.read("app.py")) == b"a=2\n"
+        await wm.cleanup()
+    finally:
+        await backend_ign.stop()
+
+    # 2) chmod-only, directory symlink, dir<->file transition, and staging check isolation.
+    backend_edge = SubprocessBackend(SubprocessConfig())
+    await backend_edge.start()
+    try:
+        rt = backend_edge.bind()
+        await rt.write("run.sh", b"#!/bin/sh\necho hi\n")
+        await rt.run(
+            ["sh", "-c", "mkdir -p target_dir replace_me && echo x > replace_me/f.txt"],
+            {},
+        )
+
+        wm = TeamWorkspaceManager(
+            rt,
+            "trace-ws-edges",
+            # Side-effecting failing check: writes marker file before failing.
+            publish_check_cmd=(
+                "echo dirty > .check_side_effect && test ! -f fail.flag"
+            ),
+        )
+        await wm.setup(["peer_0"])
+        rt0 = wm.wrap_runtime("peer_0", rt)
+
+        # Failing check must leave canonical completely clean (no `.check_side_effect`!).
+        await rt0.write("fail.flag", b"1\n")
+        bad = await wm.publish("peer_0")
+        assert bad["ok"] is False
+        assert bad["error"] == "publish_check_cmd failed"
+        assert (
+            await rt.run(["test", "!", "-e", ".check_side_effect"], {})
+        ).exit_code == 0
+        assert (await rt.run(["test", "!", "-e", "fail.flag"], {})).exit_code == 0
+
+        # Remove fail.flag, apply chmod +x, dir symlink, and dir -> file replacement.
+        await rt0.run(
+            [
+                "sh",
+                "-c",
+                (
+                    "rm -f fail.flag && chmod +x run.sh "
+                    "&& ln -s target_dir dir_link "
+                    "&& rm -rf replace_me && echo 'now a file' > replace_me"
+                ),
+            ],
+            {},
+        )
+        good = await wm.publish("peer_0")
+        assert good["ok"] is True
+        assert "run.sh" in good["published"]
+        assert "dir_link" in good["published"]
+        assert "replace_me" in good["published"]
+        assert (await rt.run(["test", "-x", "run.sh"], {})).exit_code == 0
+        assert (await rt.run(["test", "-L", "dir_link"], {})).exit_code == 0
+        assert (await rt.read("replace_me")) == b"now a file\n"
+        # Side effect from check ran only inside staging, never in canonical.
+        assert (
+            await rt.run(["test", "!", "-e", ".check_side_effect"], {})
+        ).exit_code == 0
+
+        await wm.cleanup()
+    finally:
+        await backend_edge.stop()
+
+
+def test_team_inner_config_forwards_disabled_tools() -> None:
+    """Wrapper `disabled_tools` is merged into the inner harness config."""
+    cfg = TeamHarnessConfig(
+        size=2,
+        disabled_tools=["web_search", "read_file"],
+        harness=BashHarnessConfig(id="bash", disabled_tools=["read_file"]),
+    )
+    harness = TeamHarness(cfg)
+    inner_cfg = harness._inner_config()
+    assert inner_cfg.disabled_tools == ["read_file", "web_search"]
