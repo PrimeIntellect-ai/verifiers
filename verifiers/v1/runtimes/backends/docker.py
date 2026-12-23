@@ -227,6 +227,7 @@ class DockerBackend(RuntimeBackend):
         self._cut = False
         # Borrowing an initially open workspace still requires a firewall during the run.
         self.filter_workspace = False
+        self.workspace_reserved = False
         # Shared workspace volume for split Docker deployments: the workspace
         # container seeds and owns this named Docker volume at `workdir`, and the
         # sibling harness container mounts the same volume at `workdir` so harnesses

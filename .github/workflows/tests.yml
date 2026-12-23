@@ -154,7 +154,9 @@ jobs:
           - behavior: Parallel
             tests: tests/integration/test_parallel.py
           - behavior: Scoring Network
-            tests: tests/integration/test_scoring_network.py
+            # Docker pairs share the runner's RAM. Only the admission test races them.
+            tests: tests/integration/test_scoring_network.py tests/integration/test_docker_memory.py
+            workers: 1
           - behavior: Skills
             tests: tests/integration/test_skills.py
           - behavior: Limits

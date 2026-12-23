@@ -1,0 +1,148 @@
+"""Docker admission uses real engine limits. The test containers only sleep."""
+
+import asyncio
+import math
+import shutil
+
+import pytest
+
+import verifiers.v1 as vf
+from verifiers.v1.errors import SandboxError
+from verifiers.v1.runtimes import DockerBackend, provision_runtime
+from verifiers.v1.runtimes.backends.docker import cli
+from verifiers.v1.runtimes.deployment import HarnessSpec
+
+pytestmark = pytest.mark.docker
+
+
+@pytest.fixture
+async def capacity():
+    if not shutil.which("docker"):
+        pytest.skip("needs Docker")
+    info = await cli("docker", "info", "--format={{.MemTotal}}")
+    if info.exit_code:
+        pytest.skip("needs a reachable Docker daemon")
+    return int(info.stdout) / 1024**3
+
+
+async def test_docker_rejects_oversized_pair_before_seeding_volume(capacity):
+    # On the 7.84 GiB benchmark host even the first 4+4 GiB pair must fail.
+    memory = max(1, math.floor(capacity) + 1 - 4)
+    task = vf.Task(
+        vf.TaskData(
+            prompt="Do nothing",
+            image="invalid image",
+            resources=vf.TaskResources(memory=memory),
+        )
+    )
+    config = vf.AgentConfig(
+        model="unused", harness={"id": "bash"}, runtime=vf.DockerConfig()
+    )
+    async with vf.Agent(config) as agent:
+        trace = await agent.run(task)
+    assert trace.last_error and trace.last_error.type == "SandboxError"
+    assert f"requested {memory + 4:.2f} GiB" in trace.last_error.message
+    assert f"{capacity:.2f} GiB available" in trace.last_error.message
+    assert trace.agent.runtime is not None and trace.agent.runtime.id is None
+    assert trace.agent.harness_runtime is None
+
+
+async def test_docker_concurrent_admission_and_release(capacity):
+    if capacity < 5:
+        pytest.skip("needs room for one harness and workspace")
+    # Make each pair fit by itself, but never together, even on large CI hosts.
+    config = vf.DockerConfig(memory=capacity - 4)
+    deployments = [DockerBackend(config).deploy() for _ in range(2)]
+    try:
+        results = await asyncio.gather(
+            *(d.start() for d in deployments), return_exceptions=True
+        )
+        assert results.count(None) == 1, results
+        (error,) = [r for r in results if r is not None]
+        assert isinstance(error, SandboxError) and "0.00 GiB available" in str(error)
+        winner = deployments[results.index(None)]
+        assert winner.harness_backend is not None
+        harness = winner.harness_backend.info.id
+        workspace = winner.execution_backend.info.id
+        assert harness and workspace and harness != workspace
+        limits = await cli(
+            "docker", "inspect", "--format={{.HostConfig.Memory}}", harness, workspace
+        )
+        assert [int(size) for size in limits.stdout.split()] == [
+            4 * 1024**3,
+            (capacity - 4) * 1024**3,
+        ]
+    finally:
+        await asyncio.gather(*(d.close() for d in deployments))
+
+    # A partial startup failure after the workspace starts must free the full pair.
+    failed = DockerBackend(config).deploy()
+    with pytest.raises(SandboxError, match="invalid reference format"):
+        await failed.start(
+            HarnessSpec(image=lambda _: "bad image", needs_workspace_fs=True)
+        )
+    await failed.execution_backend.verify_stopped()
+
+    # Keep the workspace reservation across borrows, but never charge it twice.
+    async with provision_runtime(config) as workspace:
+        borrowed = workspace.backend.deploy(borrowed_runtime=workspace)
+        try:
+            await borrowed.start()
+            assert borrowed.harness_backend and borrowed.harness_backend.info.id
+        finally:
+            await borrowed.close()
+        assert (await workspace.run(["true"], {})).exit_code == 0
+
+
+async def test_docker_cancellation_releases_pair(capacity):
+    if capacity < 6:
+        pytest.skip("needs room for a default pair")
+    started = asyncio.Event()
+
+    class HoldSetup(vf.Task):
+        async def setup(self, trace, runtime):
+            started.set()
+            await asyncio.Future()
+
+    async with vf.Agent(
+        vf.AgentConfig(model="unused", runtime=vf.DockerConfig())
+    ) as agent:
+        attempt = asyncio.create_task(agent.run(HoldSetup(vf.TaskData(prompt="Hold"))))
+        try:
+            await asyncio.wait_for(started.wait(), 120)
+        finally:
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await attempt
+
+    # Even a one-byte leak would prevent this exact fit. No memory is allocated.
+    pair = DockerBackend(vf.DockerConfig(memory=capacity - 4)).deploy()
+    try:
+        await pair.start()
+    finally:
+        await pair.close()
+
+
+async def test_docker_compose_accounts_for_service_limits(capacity, tmp_path):
+    if capacity < 6 or (await cli("docker", "compose", "version")).exit_code:
+        pytest.skip("needs Compose and room for one small pair")
+    spec = vf.ComposeSpec(directory=str(tmp_path), file="compose.yaml")
+    (tmp_path / spec.file).write_text(
+        "services:\n"
+        "  main: {image: 'python:3.11-slim'}\n"
+        "  cache:\n"
+        "    image: python:3.11-slim\n"
+        "    command: sleep infinity\n"
+        "    deploy: {resources: {limits: {memory: 128M}}}\n"
+    )
+    policy = vf.DeploymentConfig(trust_compose=True)
+    full = DockerBackend(vf.DockerConfig(memory=capacity - 4))
+    with pytest.raises(SandboxError, match="services 0.125"):
+        await full.deploy(spec=spec, config=policy).start()
+    small = DockerBackend(vf.DockerConfig(memory=1)).deploy(spec=spec, config=policy)
+    try:
+        await small.start()
+        assert small.workspace.info.memory == 1
+        assert small.target("cache").info.memory == 0.125
+    finally:
+        await small.close()

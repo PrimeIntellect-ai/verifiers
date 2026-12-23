@@ -20,6 +20,12 @@ from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import DockerBackend, DockerConfig, PrimeConfig
 from verifiers.v1.runtimes.backends.docker import can_share_workdir, cli, image_workdir
 from verifiers.v1.runtimes.base import SERVICE_PORT
+from verifiers.v1.runtimes.docker_memory import (
+    DEFAULT_WORKSPACE_GIB,
+    GIB,
+    reserve_memory,
+    workspace_bytes,
+)
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 
@@ -248,6 +254,7 @@ async def compose_services(
     trust_compose: bool = False,
     setup_timeout: float | None = None,
     workspace_volume: str | None = None,
+    harness_memory: int = 0,
 ) -> AsyncIterator[tuple[dict[str, DockerBackend], Callable[[], Awaitable[str]]]]:
     """Own one Compose attempt and lend its services until the context exits."""
     if not isinstance(config, DockerConfig):
@@ -301,6 +308,31 @@ async def compose_services(
             if config.workdir is not None:
                 main["working_dir"] = config.workdir
             overlay: dict[str, Any] = {"services": {workspace: main}}
+            sizes: dict[str, int] = {}
+            if harness_memory:
+                # Compose config normalizes both limit spellings to bytes. Apply
+                # a hard limit to every unbounded service before `up` can run it.
+                for name, service in services.items():
+                    resources = service.get("deploy", {}).get("resources", {})
+                    limit = service.get("mem_limit") or resources.get("limits", {}).get(
+                        "memory"
+                    )
+                    if name == workspace and config.memory is not None:
+                        sizes[name] = workspace_bytes(config.memory)
+                    elif limit and int(limit) > 0:
+                        sizes[name] = int(limit)
+                    else:
+                        sizes[name] = DEFAULT_WORKSPACE_GIB * GIB
+                        overlay["services"].setdefault(name, {})["mem_limit"] = sizes[
+                            name
+                        ]
+                await project.stack.enter_async_context(
+                    reserve_memory(
+                        workspace=sizes[workspace],
+                        harness=harness_memory,
+                        services=sum(sizes.values()) - sizes[workspace],
+                    )
+                )
             if workspace_volume:
                 service = services[workspace]
                 workdir = config.workdir or service.get("working_dir")
@@ -351,8 +383,13 @@ async def compose_services(
             for line in containers.splitlines():
                 container, service = line.split()
                 url = service_url if service == workspace else None
+                service_config = config
+                if sizes:
+                    service_config = config.model_copy(
+                        update={"memory": sizes[service] / GIB}
+                    )
                 backends[service] = await stack.enter_async_context(
-                    DockerBackend.attach(config, container, service_url=url)
+                    DockerBackend.attach(service_config, container, service_url=url)
                 )
             if workspace not in backends:
                 raise SandboxError(f"Compose requires workspace service {workspace!r}")

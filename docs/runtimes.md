@@ -280,6 +280,22 @@ Multi-VM Prime deployments (`ServicesSpec`, native Compose, and independent tool
 
 To validate an isolated task without calling a model, finalize the submission, collect its artifacts, and call `vf.grade_submission(task, trace, runtime)`. This runs the task's normal grader, verifier image, timeouts, and retries in a fresh verification target without taking ownership of the supplied solver runtime. As in a rollout, the verifier derives from the agent's runtime config on the trace (`trace.agent.config.runtime`), not from the solver's resolved config, so the solver task's requirements, such as its network policy, don't carry over. Inside `Task.validate`, request `trace` by name for vf-validate's trace, which records its runtime config.
 
+## Sizing Docker rollouts
+
+Docker containers on the same daemon share RAM. Verifiers reserves the **sum of the hard limits** before starting either container. Even one 4 GiB harness plus a 4 GiB workspace exceeds a 7.84 GiB host. For a task that fits in 2 GiB, this configuration reserves 6 GiB and leaves 1.84 GiB for the host:
+
+```toml
+[env.agent.runtime]
+type = "docker"
+memory = 2
+```
+
+`memory` sets the workspace limit in GiB. The harness always gets 4 GiB. With no runtime override, the workspace uses its task limit, then its Compose limit, then 2 GiB. Local Compose sidecars count too, at their declared hard limits or 2 GiB each. `agent.provision()` and `provision_runtime()` reserve a workspace once for its lifetime. Each borrower adds only its own harness.
+
+Verifiers checks the daemon's `docker info` memory total, less other Verifiers reservations across all processes and run IDs. If the request exceeds the remaining budget, setup fails with a `SandboxError` showing the requested and available GiB. Reduce workspace memory or concurrency, or give Docker more RAM. Leave room for the OS and unrelated workloads: Docker reports total RAM, not current free RAM or every enclosing cgroup limit. This check does not apply to Prime.
+
+Verifiers stores reservations in empty Docker volumes labeled `verifiers.memory`. It releases them after teardown, including failed and cancelled starts. Do not prune these volumes while runs are active. After a process or daemon crash, check `docker volume ls --filter label=verifiers.memory` for stale reservations or `vf-memory-lock`. Remove stale entries only after confirming no launches or containers still depend on them.
+
 ## Network policies
 
 A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and `block`) combines with the runtime's own rules (`runtime.allow` and `runtime.block`) to control what the sandbox can reach once the agent starts:
