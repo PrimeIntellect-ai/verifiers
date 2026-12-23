@@ -74,6 +74,18 @@ def resolve_runtime_config(
     return config
 
 
+def reject_subprocess_agent_runtime(
+    runtime_type: str, *, borrowed: bool = False
+) -> None:
+    """Refuse local host subprocess execution for any agent rollout."""
+    if runtime_type == "subprocess":
+        kind = "a borrowed subprocess runtime" if borrowed else "the subprocess runtime"
+        raise ValueError(
+            f"Agent rollouts cannot use {kind}; use Docker or Prime "
+            "(--env.agent.runtime.type docker or prime)."
+        )
+
+
 def validate_pairing(
     harness: Harness,
     task_cls: type[Task],
@@ -86,6 +98,7 @@ def validate_pairing(
     emptiness matters — task-declared and shared servers alike mean MCP is in play.
     (Hosting a user is interaction-scoped, not task-scoped — `Agent.interaction`
     checks the harness can resume an exchange.)"""
+    reject_subprocess_agent_runtime(runtime_config.type)
     if not harness.SUPPORTS_MCP and tools:
         raise ValueError(
             f"Harness {harness.config.id!r} does not support MCP tools, but the run "

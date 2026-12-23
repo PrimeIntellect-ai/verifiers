@@ -545,12 +545,12 @@ def test_checkpointing_is_on_by_default():
 def test_unsupported_checkpointing_warns_once(caplog, monkeypatch):
     monkeypatch.setattr(agent_module, "_checkpointing_warned", set())
     for _ in range(2):
-        assert gated("bash", vf.SubprocessConfig())._checkpointing() is None
+        assert gated("bash", vf.DockerConfig())._checkpointing() is None
         assert gated("browser-use", vf.PrimeConfig())._checkpointing() is None
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == [
         (
-            "rollout checkpointing is off: the 'subprocess' runtime takes no memory "
+            "rollout checkpointing is off: the 'docker' runtime takes no memory "
             "snapshots; a failed rollout retries from the start"
         ),
         (

@@ -70,10 +70,13 @@ print(json.dumps([open("/proc/sys/kernel/random/boot_id").read().strip(), os.rea
 
 
 @pytest.mark.parametrize(
-    "harness_runtime", runtimes_grid(("subprocess", "prime")), indirect=True
+    "harness_runtime", runtimes_grid(("docker", "prime")), indirect=True
 )
 async def test_harbor_mcp_runs_in_borrowed_workspace(harness_runtime):
-    if harness_runtime["type"] == "prime":
+    if harness_runtime["type"] == "docker":
+        if shutil.which("docker") is None or (await cli("docker", "info")).exit_code:
+            pytest.skip("Docker CLI or daemon unavailable")
+    elif harness_runtime["type"] == "prime":
         if not (os.environ.get("PRIME_API_KEY") or load_prime_config().get("api_key")):
             pytest.skip("Prime sandbox credentials unavailable")
         harness_runtime = {**harness_runtime, "labels": ["vf-ci"]}

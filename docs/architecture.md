@@ -8,12 +8,12 @@ The orchestrator and workers are managed by verifiers themselves and thus are le
 
 A model in its harness solving a task produces a **rollout**. Each rollout has an independent trace and runtime state. verifiers supports several [runtimes](runtimes.md) that you can use for most tasksets:
 
-- The `subprocess` runtime runs rollouts in local Python subprocesses. It is meant for debugging, since processes share your machine and can have side effects on one another (such as altering a harness's config files).
+- The `subprocess` runtime runs non-agent commands (`vf-validate`, `vf-debug`, and host-side MCP tool servers) in local subprocesses. Agent rollouts reject `subprocess` because host processes share the evaluator's machine and credentials.
 - The `docker` runtime runs rollouts in Docker containers on your local machine.
 - The `prime` runtime runs rollouts in remote Prime sandboxes. It is meant for production workloads like training or high-concurrency evaluation.
 - A `custom` runtime loads another provider from your own package, without upstreaming it. See [runtime plugins](runtimes.md#runtime-plugins).
 
-The `subprocess` and `docker` runtimes are for quick local testing without billing, and support fewer features. `subprocess` refuses tasks that need an image, a network policy, or Compose services. Docker runs Compose services only for trusted tasks, with unrestricted networking. On Linux, an unrestricted Docker container shares the host network. On other platforms, Docker containers reach host services through `host.docker.internal`. A Docker container with a network policy runs on the bridge network, and its traffic goes through a verifiers proxy that enforces the policy.
+`docker` is for quick local rollout testing without billing, while `subprocess` is limited to non-agent validation, debugging, and host tool servers (`subprocess` also refuses tasks that need an image, a network policy, or Compose services). Docker runs Compose services only for trusted tasks, with unrestricted networking. On Linux, an unrestricted Docker container shares the host network. On other platforms, Docker containers reach host services through `host.docker.internal`. A Docker container with a network policy runs on the bridge network, and its traffic goes through a verifiers proxy that enforces the policy.
 
 Docker and Prime run the harness and the task workspace in separate sandboxes. The harness sends model requests through the **interception server**. Docker uses the evaluator’s authenticated relay for workspace tools. On Prime, the harness VM handles workspace tools locally and sends model turns to the evaluator through [Prime Tunnel](https://docs.primeintellect.ai/sandboxes/tunnel).
 

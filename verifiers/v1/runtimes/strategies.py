@@ -29,8 +29,13 @@ def _prepare_harness_backend(
     checkpoint, GPU, mounts or environment."""
     if spec is None:
         return None
+    from verifiers.v1.utils.compile import reject_subprocess_agent_runtime
+
     backend = d.execution_backend
     workspace = config = backend.config
+    reject_subprocess_agent_runtime(
+        workspace.type, borrowed=d.borrowed_runtime is not None
+    )
     if isinstance(workspace, (DockerConfig, PrimeConfig)):
         if spec.needs_workspace_fs:
             try:

@@ -172,6 +172,13 @@ class Deployment:
 
     async def _start_task(self, harness: HarnessSpec | None = None) -> None:
         """Validation and grading only need task resources."""
+        if harness is not None:
+            from verifiers.v1.utils.compile import reject_subprocess_agent_runtime
+
+            reject_subprocess_agent_runtime(
+                self.execution_backend.type,
+                borrowed=self.borrowed_runtime is not None,
+            )
         try:
             await self._strategy.start(self, harness)
             if harness is not None:

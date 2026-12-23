@@ -2,12 +2,12 @@
 cell is skipped.
 
 Each behavior module fixes one task and fans it over `grid(...)`: every bundled harness
-on Prime, the production runtime. The basic single- and multi-turn behaviors also run
-on the host (`subprocess`), which needs no container. Docker cells run on the CI
-runner itself and make the jobs too slow, so the Docker runtime is covered by
-`tests/unit/test_runtimes.py` instead. Every reason a cell cannot run derives
-from a capability the code declares, never from a list of names, so the grid follows
-the code.
+on Prime, the production runtime (`RUNTIMES` keeps `subprocess` cells explicitly skipped
+because agent rollouts reject `subprocess`). Docker cells run on the CI runner itself and
+make the jobs too slow, so the Docker runtime is covered by
+`tests/unit/test_runtimes.py` and targeted split-execution tests instead. Every reason a
+cell cannot run derives from a capability or runtime rule the code declares, never from a
+list of harness names, so the grid follows the code.
 
 A harness without a capability the behavior needs is collected as a skip with its
 reason (`Harness.EXECUTES_CODE`, `SUPPORTS_MCP`, `SUPPORTS_SKILLS`, resume support via
@@ -172,6 +172,8 @@ def unsupported(
 ) -> str | None:
     """Why this cell cannot run, or None when it can: a capability the behavior needs
     that the harness or the runtime does not declare."""
+    if runtime == "subprocess":
+        return "agent rollouts cannot use the subprocess runtime"
     name = harness_id(harness)
     cls = harness_class(name)
     if "shell" in needs and not cls.EXECUTES_CODE:

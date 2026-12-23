@@ -49,7 +49,11 @@ from verifiers.v1.trace import Error, Trace
 from verifiers.v1.types import AssistantMessage, Messages, ToolMessage, UserMessage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import validate_artifact_mounts
-from verifiers.v1.utils.compile import resolve_runtime_config, validate_pairing
+from verifiers.v1.utils.compile import (
+    reject_subprocess_agent_runtime,
+    resolve_runtime_config,
+    validate_pairing,
+)
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger, scope, short_id
 from verifiers.v1.utils.retries import RetryState, backoff
@@ -556,6 +560,7 @@ class Agent:
                 "AgentConfig.model is unset; an Agent needs a pinned model "
                 "(inside an env the run's own model fills it in)"
             )
+        reject_subprocess_agent_runtime(config.runtime.type)
         # Resolve the unpinned identity fields into the config: it is the agent's
         # full identity — what stamps onto every trace (`AgentInfo.config`).
         harness = config.harness
@@ -1009,6 +1014,9 @@ class Agent:
     ) -> dict:
         """Resolve one run's runtime config, pairing checks, timeouts,
         interception — shared by `run` and `interaction`."""
+        if runtime is not None:
+            reject_subprocess_agent_runtime(runtime.type, borrowed=True)
+        reject_subprocess_agent_runtime(self.runtime_config.type)
         shared_tools = dict(shared_tools or {})
         harness = self.harness
         skills = [*task.data.skills, *harness.config.skills]
@@ -1052,6 +1060,7 @@ class Agent:
     async def provision(self, task: Task | None = None) -> AsyncIterator[Runtime]:
         """Provision (and on exit tear down) a box from this agent's runtime
         policy, resolved for `task` when given; share it via `run(..., runtime=runtime)`."""
+        reject_subprocess_agent_runtime(self.runtime_config.type)
         config = (
             resolve_runtime_config(self.runtime_config, task, self._warned_resources)
             if task is not None

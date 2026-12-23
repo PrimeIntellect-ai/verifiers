@@ -2,6 +2,7 @@
 before any runtime is provisioned. The integration grid refuses the same cells."""
 
 import pytest
+from test_runtimes import plugin
 
 import verifiers.v1 as vf
 from verifiers.v1.runtimes import DockerConfig, SubprocessConfig
@@ -18,20 +19,26 @@ class BoxedTask(vf.Task):
     NEEDS_CONTAINER = True
 
 
-def test_in_house_loops_run_on_the_host() -> None:
-    validate_pairing(harness("null"), vf.Task, SubprocessConfig())
+def test_subprocess_is_rejected_for_every_agent_harness() -> None:
+    for harness_id in ("null", "bash", "codex"):
+        with pytest.raises(ValueError, match="use Docker or Prime"):
+            validate_pairing(harness(harness_id), vf.Task, SubprocessConfig())
+
+
+def test_in_house_loops_run_on_imageless_custom_runtime() -> None:
+    validate_pairing(harness("null"), vf.Task, plugin())
 
 
 def test_agent_programs_need_a_container() -> None:
     for harness_id in ("bash", "codex"):
         with pytest.raises(ValueError, match="needs a container runtime"):
-            validate_pairing(harness(harness_id), vf.Task, SubprocessConfig())
+            validate_pairing(harness(harness_id), vf.Task, plugin())
         validate_pairing(harness(harness_id), vf.Task, DockerConfig())
 
 
 def test_a_boxed_task_needs_a_container() -> None:
     with pytest.raises(ValueError, match="BoxedTask needs a container runtime"):
-        validate_pairing(harness("null"), BoxedTask, SubprocessConfig())
+        validate_pairing(harness("null"), BoxedTask, plugin())
     validate_pairing(harness("bash"), BoxedTask, DockerConfig())
 
 

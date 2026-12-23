@@ -68,6 +68,7 @@ class Env(ABC, Generic[ConfigT]):
     task the agent actually receives — an env-minted task carries its own needs."""
 
     def __init__(self, config: ConfigT) -> None:
+        from verifiers.v1.utils.compile import reject_subprocess_agent_runtime
         from verifiers.v1.utils.loaders import load_harness, load_taskset
 
         config_cls = concrete_type(type(self), EnvConfig, origin=Env) or EnvConfig
@@ -97,6 +98,8 @@ class Env(ABC, Generic[ConfigT]):
                 "(`solver: vf.AgentConfig = vf.AgentConfig()`) — the field name is "
                 "the agent's name. The single-agent case is SingleAgentEnv."
             )
+        for seat in agent_config_fields(config).values():
+            reject_subprocess_agent_runtime(seat.runtime.type)
         # Serving resources, live only inside `serving()`; the env's agents borrow them.
         self._shared_tools: dict[str, SharedToolServer] = {}
         self._interception: Interception | None = None

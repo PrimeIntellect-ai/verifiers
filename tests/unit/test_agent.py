@@ -930,3 +930,100 @@ async def test_acp_invalid_followup_prompt_preserves_running_session():
     with pytest.raises(ValueError, match="user messages only"):
         await session._run([AssistantMessage(content="not a user")], None)
     assert session._running and not stopped
+
+
+async def test_agent_rollout_rejects_subprocess_before_setup_or_startup(monkeypatch):
+    """Agent construction, env construction, borrowed subprocess runtimes, and agent
+    deployments all fail fast with a Docker/Prime message before `backend.start()` or
+    `task.setup()` runs, while non-agent task deployments still start."""
+    from verifiers.v1.runtimes import make_backend, provision_runtime
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    started_backends = 0
+    orig_sub_start = SubprocessBackend.start
+
+    async def count_sub_start(self) -> None:
+        nonlocal started_backends
+        started_backends += 1
+        await orig_sub_start(self)
+
+    monkeypatch.setattr(SubprocessBackend, "start", count_sub_start)
+
+    # 1. Agent & Env construction fail before starting any backend.
+    for harness_id in ("null", "bash"):
+        with pytest.raises(ValueError, match="use Docker or Prime"):
+            vf.Agent(
+                vf.AgentConfig(
+                    model="m",
+                    harness={"id": harness_id},
+                    runtime={"type": "subprocess"},
+                )
+            )
+    with pytest.raises(ValueError, match="use Docker or Prime"):
+        vf.load_environment(
+            vf.SingleAgentEnvConfig(
+                taskset={"id": "reverse-text"},
+                agent={"harness": {"id": "null"}, "runtime": {"type": "subprocess"}},
+            )
+        )
+    sub_deploy = make_backend(vf.SubprocessConfig()).deploy()
+    with pytest.raises(ValueError, match="use Docker or Prime"):
+        await sub_deploy.start()
+    assert started_backends == 0
+
+    # 2. Non-agent task deployment (`_start_task()` with `harness=None`) still works,
+    #    and borrowing that live subprocess runtime into `run`, `start`, `interaction`,
+    #    or `Deployment.start` fails fast before `task.setup` or harness startup.
+    await sub_deploy._start_task()
+    try:
+        assert started_backends == 1
+    finally:
+        await sub_deploy.close()
+
+    async with provision_runtime(vf.SubprocessConfig()) as borrowed:
+        before_borrow = started_backends
+        setup_called = False
+
+        class GuardedTask(vf.Task):
+            async def setup(self, runtime: vf.Runtime) -> None:
+                nonlocal setup_called
+                setup_called = True
+
+        deploy_started = False
+        orig_deploy_start = Deployment.start
+
+        async def fail_if_agent_deploy_starts(self, *args, **kwargs):
+            nonlocal deploy_started
+            deploy_started = True
+            return await orig_deploy_start(self, *args, **kwargs)
+
+        monkeypatch.setattr(Deployment, "start", fail_if_agent_deploy_starts)
+        agent = vf.Agent(vf.AgentConfig(model="m", harness={"id": "null"}))
+        task = GuardedTask(vf.TaskData(prompt="hi"))
+
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await agent.run(task, runtime=borrowed)
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await agent.start(task, runtime=borrowed).wait()
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            async with agent.interaction(task, runtime=borrowed):
+                pass
+
+        assert not setup_called
+        assert not deploy_started
+        assert started_backends == before_borrow
+
+        monkeypatch.setattr(Deployment, "start", orig_deploy_start)
+        borrowed_deploy = Deployment(borrowed.backend, borrowed_runtime=borrowed)
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await borrowed_deploy.start()
+        assert started_backends == before_borrow

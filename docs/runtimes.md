@@ -10,7 +10,7 @@ Every runtime runs commands, reads and writes files, and starts background servi
 
 - **`prime`** runs the harness and workspace in separate Prime VMs. It uses your Prime Intellect credentials, supports high-concurrency evaluation and training, and enforces hard `disk` limits.
 - **`docker`** runs the harness and task workspace in separate local containers. CPU, memory, and GPU limits depend on the host. GPU pass-through requires the NVIDIA Container Toolkit.
-- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Use it for trusted local tasks with the `null` harness.
+- **`subprocess`** runs commands directly on the evaluator host, with full access to local files, processes, and networking. Agent rollouts reject `subprocess`; it is used for host-side tool servers, task validation (`vf-validate`), and local task debugging (`vf-debug`).
 - **`custom`** loads a runtime from your own package. See [runtime plugins](#runtime-plugins).
 
 Each runtime declares its features through its backend's class attributes, and network policy support through its config. Before it provisions anything, the framework refuses a run that needs a feature the runtime does not declare. The error names the runtime and the missing feature.
