@@ -4300,7 +4300,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.4.1"
+version = "0.4.2.dev26"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4311,9 +4311,9 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b3/17/2b1c13ae2e194860ff7d1b77d2e35085e25dce9faf3694f80b01eccfb239/renderers-0.4.1.tar.gz", hash = "sha256:53ca5ffddfe985310e122d3df047a5301e23141e1d5dbfe06a1bbbe4818cb55f", size = 516305, upload-time = "2026-12-21T20:05:15.456Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bc/8c/02357d94b3406e3d3231a8cbdc95f2faefdbfb88fc13a40d0456da8eac81/renderers-0.4.2.dev26.tar.gz", hash = "sha256:56bee18d583486ab2d4b575ac182807f633c0c2de9e4f215a2155c41a6357b26", size = 629414, upload-time = "2026-12-22T08:02:36.894Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/19/5a/069667e42e147972478a0d0ef557e01d258300c5e1614989597f3b9bfbe8/renderers-0.4.1-py3-none-any.whl", hash = "sha256:89184224b9eb06cd241bc8e992a0a8dcb09b1a6b353819816c6c6016007bde06", size = 295814, upload-time = "2026-12-21T20:05:13.845Z" },
+    { url = "https://files.pythonhosted.org/packages/23/c3/c8b09f6cd9350a6e417e795a9ffbaa55d164eb454c0b0a2df72754747159/renderers-0.4.2.dev26-py3-none-any.whl", hash = "sha256:fae14cab8ec5a67dbfccebe51351e810a0d1769bffdc5d36a378d12a570539c8", size = 264449, upload-time = "2026-12-22T08:02:35.354Z" },
 ]
 
 [package.optional-dependencies]
@@ -5220,7 +5220,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.1" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev26" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },

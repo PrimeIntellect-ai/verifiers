@@ -463,14 +463,17 @@ class TrainClient(Client):
                 renderer.mm_token_type_id_map if is_multimodal(renderer) else None
             )
             has_images = _has_multimodal_content(prompt)
-            process_multimodal = not has_images
-            if has_images and not getattr(
-                renderer, "supports_process_multimodal", False
-            ):
+            if has_images and not is_multimodal(renderer):
                 raise NotImplementedError(
-                    f"{type(renderer).__name__} does not support process_multimodal=False"
+                    f"{type(renderer).__name__} does not support images"
                 )
-            render_kwargs = {} if process_multimodal else {"process_multimodal": False}
+            # vLLM processes the images. Renderers without this option never do it.
+            render_kwargs = (
+                {"process_multimodal": False}
+                if has_images
+                and getattr(renderer, "supports_process_multimodal", False)
+                else {}
+            )
             bridge_kwargs = dict(render_kwargs)
             if getattr(renderer, "supports_previous_tool_call_ids", False):
                 # Templates that order tool results by the assistant's calls need the call
@@ -527,11 +530,11 @@ class TrainClient(Client):
                     prompt_attribution=prompt_attribution,
                     tools=wire_tools,
                     sampling_params=sampling_params,
-                    process_multimodal=process_multimodal,
                     cache_salt=cache_salt,
                     extra_headers={SESSION_ID_HEADER: session_id}
                     if session_id
                     else None,
+                    **render_kwargs,
                 )
             except OverlongPromptError as e:
                 # The renderer's pre-flight overflow never reached the provider: a
