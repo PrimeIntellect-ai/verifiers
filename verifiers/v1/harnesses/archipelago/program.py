@@ -1,12 +1,13 @@
-"""Expose Mercor's ReAct Toolbelt agent loop as a rollout-scoped ACP agent over stdio.
+"""Expose Mercor's Archipelago ReAct Toolbelt agent loop as a rollout-scoped ACP agent over stdio.
 
-Runs inside Archipelago's isolated `.venv` provisioned by `ReactToolbeltHarness.setup`,
+Runs inside Archipelago's isolated `.venv` provisioned by `ArchipelagoHarness.setup`,
 preserving MCP tool registration, model stream failure handling, and ATIF-v1.7
 trajectory export.
 """
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -80,8 +81,7 @@ from runner.utils.sandbox_files import (  # ty: ignore[unresolved-import]
     SandboxUploadError,
 )
 
-DEFAULT_TRAJECTORY_DIR = Path("/logs/agent")
-TURN_METADATA_KEY = "ai.mercor.react-toolbelt/turn-v1"
+TURN_METADATA_KEY = "ai.mercor.archipelago/turn-v1"
 _MODEL_TRANSPORT_ERRORS = (
     OpenAIAPIError,
     litellm.APIError,
@@ -312,16 +312,17 @@ def to_atif(
     }
 
 
-def _resolve_trajectory_dir(configured: str | None) -> Path | None:
-    if configured is not None:
-        path = Path(configured)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    try:
-        DEFAULT_TRAJECTORY_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
+def _resolve_trajectory_dir(configured: str | None, *, optional: bool) -> Path | None:
+    if configured is None:
         return None
-    return DEFAULT_TRAJECTORY_DIR
+    path = Path(configured)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if optional:
+            return None
+        raise
+    return path
 
 
 def _write_trajectory(
@@ -332,15 +333,26 @@ def _write_trajectory(
     extra: dict[str, Any],
     *,
     write_answer: bool,
+    optional: bool,
 ) -> None:
     if trajectory_dir is None:
         return
     trajectory = to_atif(messages, model, final_answer, extra)
-    (trajectory_dir / "trajectory.json").write_text(
-        json.dumps(trajectory, indent=2, default=str)
-    )
-    if write_answer:
-        (trajectory_dir / "final_answer.md").write_text(final_answer or "")
+    try:
+        (trajectory_dir / "trajectory.json").write_text(
+            json.dumps(trajectory, indent=2, default=str)
+        )
+        if write_answer:
+            (trajectory_dir / "final_answer.md").write_text(final_answer or "")
+        else:
+            (trajectory_dir / "final_answer.md").unlink(missing_ok=True)
+    except OSError as exc:
+        if not optional:
+            raise
+        print(
+            f"Skipping optional trajectory export to {trajectory_dir}: {exc}",
+            file=sys.stderr,
+        )
 
 
 class _EmptyMCPClient:
@@ -382,6 +394,7 @@ class Session:
             asyncio.Queue()
         )
         self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._active_turn: asyncio.Task[dict[str, Any]] | None = None
         self.worker = asyncio.create_task(self.run())
 
     def _build_agent(self) -> ReActAgent:
@@ -435,7 +448,10 @@ class Session:
     ) -> dict[str, Any]:
         args = self.args
         agent_config = json.loads(args.agent_config) or {}
-        trajectory_dir = _resolve_trajectory_dir(args.trajectory_dir)
+        trajectory_optional = bool(args.trajectory_dir_optional)
+        trajectory_dir = _resolve_trajectory_dir(
+            args.trajectory_dir, optional=trajectory_optional
+        )
         agent.messages.append({"role": "user", "content": prompt})
         agent._finalized = False
         agent._final_answer = None
@@ -535,6 +551,7 @@ class Session:
                     agent._final_answer or output.final_answer,
                     extra,
                     write_answer=False,
+                    optional=trajectory_optional,
                 )
                 raise
         except asyncio.CancelledError:
@@ -553,6 +570,7 @@ class Session:
                 agent._final_answer or output.final_answer,
                 extra,
                 write_answer=False,
+                optional=trajectory_optional,
             )
             raise
         except Exception as exc:
@@ -577,6 +595,7 @@ class Session:
                 agent._final_answer,
                 extra,
                 write_answer=False,
+                optional=trajectory_optional,
             )
             raise
 
@@ -595,10 +614,11 @@ class Session:
             answer or None,
             extra,
             write_answer=status not in {"error", "cancelled"},
+            optional=trajectory_optional,
         )
         if status == "error":
             raise RuntimeError(
-                f"ReAct Toolbelt runner status error: {output.error or 'unknown error'}"
+                f"Archipelago runner status error: {output.error or 'unknown error'}"
             )
         if status == "cancelled":
             return {
@@ -632,9 +652,20 @@ class Session:
                 self.ready.set_result(None)
                 while item := await self.queue.get():
                     prompt, current = item
+                    turn_task = asyncio.create_task(
+                        self._run_turn(agent, client, prompt)
+                    )
+                    self._active_turn = turn_task
                     try:
-                        outcome = await self._run_turn(agent, client, prompt)
+                        outcome = await turn_task
                     except asyncio.CancelledError:
+                        if not turn_task.done():
+                            turn_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await turn_task
+                        worker_task = asyncio.current_task()
+                        if worker_task is not None and worker_task.cancelling():
+                            raise
                         if not current.done():
                             current.set_result(
                                 {
@@ -644,12 +675,15 @@ class Session:
                                 }
                             )
                         current = None
-                        return
+                        continue
                     except Exception as error:  # noqa: BLE001 - preserve the original error before MCP teardown can group it
                         if not current.done():
                             current.set_exception(error)
                         current = None
                         return
+                    finally:
+                        if self._active_turn is turn_task:
+                            self._active_turn = None
                     if not current.done():
                         current.set_result(outcome)
                     current = None
@@ -669,23 +703,28 @@ class Session:
         finally:
             if not self.ready.done():
                 self.ready.set_exception(
-                    RuntimeError("ReAct Toolbelt session closed during setup")
+                    RuntimeError("Archipelago session closed during setup")
                 )
             while not self.queue.empty():
                 item = self.queue.get_nowait()
                 if item is not None and not item[1].done():
-                    item[1].set_exception(
-                        RuntimeError("ReAct Toolbelt session is closed")
-                    )
+                    item[1].set_exception(RuntimeError("Archipelago session is closed"))
 
     async def prompt(self, text: str) -> dict[str, Any]:
         if self.worker.done():
-            raise RuntimeError("ReAct Toolbelt session is closed")
+            raise RuntimeError("Archipelago session is closed")
         future: asyncio.Future[dict[str, Any]] = (
             asyncio.get_running_loop().create_future()
         )
         await self.queue.put((text, future))
         return await asyncio.shield(future)
+
+    async def cancel_turn(self) -> None:
+        turn_task = self._active_turn
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            with contextlib.suppress(BaseException):
+                await turn_task
 
     async def close(self, *, cancel: bool = False) -> None:
         if cancel:
@@ -695,7 +734,7 @@ class Session:
         await self.worker
 
 
-class ReactToolbeltACPAgent:
+class ArchipelagoACPAgent:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.sessions: dict[str, Session] = {}
@@ -733,13 +772,13 @@ class ReactToolbeltACPAgent:
                 raise RequestError.invalid_params(
                     {
                         "details": (
-                            "ReAct Toolbelt supports non-empty append systemPrompt only"
+                            "Archipelago supports non-empty append systemPrompt only"
                         )
                     }
                 )
             if any(block.type != "text" for block in system_prompt.content):
                 raise RequestError.invalid_params(
-                    {"details": "ReAct Toolbelt accepts text systemPrompt blocks only"}
+                    {"details": "Archipelago accepts text systemPrompt blocks only"}
                 )
             prompt_text = "\n\n".join(block.text for block in system_prompt.content)
 
@@ -748,7 +787,7 @@ class ReactToolbeltACPAgent:
         for server in mcp_servers or []:
             if getattr(server, "type", None) != "http":
                 raise RequestError.invalid_params(
-                    {"details": "ReAct Toolbelt accepts HTTP MCP servers only"}
+                    {"details": "Archipelago accepts HTTP MCP servers only"}
                 )
             servers[server.name] = server.url
             server_headers[server.name] = {
@@ -774,7 +813,7 @@ class ReactToolbeltACPAgent:
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> Any:
         if not prompt or any(block.type != "text" for block in prompt):
             raise RequestError.invalid_params(
-                {"details": "ReAct Toolbelt accepts text prompts only"}
+                {"details": "Archipelago accepts text prompts only"}
             )
         try:
             outcome = await self.session(session_id).prompt(
@@ -802,7 +841,7 @@ class ReactToolbeltACPAgent:
         )
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
-        await self.session(session_id).close(cancel=True)
+        await self.session(session_id).cancel_turn()
 
     async def close_session(self, session_id: str, **kwargs: Any) -> Any:
         session = self.sessions.pop(session_id, None)
@@ -825,6 +864,7 @@ async def main() -> None:
     parser.add_argument("--extra-args", default="{}")
     parser.add_argument("--disabled-tools", default="[]")
     parser.add_argument("--trajectory-dir", default=None)
+    parser.add_argument("--trajectory-dir-optional", action="store_true")
     args = parser.parse_args()
 
     # Reserve stdout for ACP JSON-RPC packets; route loguru and prints to stderr.
@@ -833,7 +873,7 @@ async def main() -> None:
     _surface_stream_failures()
     _patch_llm_runtime()
 
-    agent = ReactToolbeltACPAgent(args)
+    agent = ArchipelagoACPAgent(args)
     reader, writer = await stdio_streams()
     with redirect_stdout(sys.stderr):
         try:

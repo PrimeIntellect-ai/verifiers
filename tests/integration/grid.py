@@ -50,7 +50,7 @@ HARNESSES: list[str | dict] = [
     "claude-code",
     "hermes-agent",
     "stirrup",
-    "react-toolbelt",
+    "archipelago",
     "deepseek",
     # Prime rejects the `prompt_cache_key` Kimi sends on chat completions.
     {"id": "kimi-code", "dialect": "responses"},
@@ -107,7 +107,7 @@ FORKS = {
     # its paired item id, so the replayed tool call differs from the sampled one.
     "openclaw": "https://github.com/openclaw/openclaw/blob/v2026.12.17/packages/ai/src/transports/openai-responses-tool-call-id-shape.ts#L21-L51",
     # Dynamic toolbelt mutates advertised tools via toolbelt_add_tool/toolbelt_remove_tool.
-    "react-toolbelt": "https://github.com/Mercor-Intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/agents/runner/agents/react_toolbelt_agent/main.py#L604-L607",
+    "archipelago": "https://github.com/Mercor-Intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/agents/runner/agents/react_toolbelt_agent/main.py#L604-L607",
 }
 
 

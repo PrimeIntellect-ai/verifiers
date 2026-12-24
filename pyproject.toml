@@ -238,7 +238,7 @@ markers = [
     "opencode: integration cells on the OpenCode harness",
     "hermes_agent: integration cells on the hermes-agent harness",
     "stirrup: integration cells on the Stirrup harness",
-    "react_toolbelt: integration cells on the ReAct Toolbelt harness",
+    "archipelago: integration cells on the Archipelago harness",
     "deepseek: integration cells on the DeepSeek minimal harness",
     "rlm: integration cells on the rlm harness",
     "kimi_code: integration cells on the kimi-code harness",

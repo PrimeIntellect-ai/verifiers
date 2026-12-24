@@ -26,7 +26,7 @@ async def test_single_turn(run, harness, harness_runtime):
                 "finish"
                 if harness.id == "stirrup"
                 else "final_answer"
-                if harness.id == "react-toolbelt"
+                if harness.id == "archipelago"
                 else False
             )
         },
@@ -36,7 +36,7 @@ async def test_single_turn(run, harness, harness_runtime):
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.num_turns == 1
     assert trace.stop_condition == "agent_completed"
-    if harness.id in {"stirrup", "react-toolbelt"}:
+    if harness.id in {"stirrup", "archipelago"}:
         # Verify native completion rather than a task stop cutting off the loop.
         tool_name = "finish" if harness.id == "stirrup" else "final_answer"
         assert any(
