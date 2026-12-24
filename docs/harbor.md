@@ -143,7 +143,7 @@ For a grader with different variable names, map them to `base_url` or `api_key` 
 
 ## Task-declared MCP servers
 
-When a Harbor task declares `mcp_servers` in `task.toml`, a Harbor-specific adapter exposes them inside the task runtime and passes an HTTP MCP endpoint to the harness (which requires a harness that supports MCP).
+When a Harbor task declares `mcp_servers` in `task.toml`, the harness connects to an authenticated MCP endpoint on its own loopback interface. The evaluator relays requests to the task workspace, where commands run and service URLs resolve under the task’s network policy. This requires a harness with MCP support.
 
 The bridge supports `stdio`, `sse`, and `streamable-http` servers, forwarding their tools and schemas automatically without any task-specific wrapper code. For `stdio` servers, make sure the server command and its dependencies are installed in the image or during task `setup`; URL-based entries connect to an existing service rather than launching one.
 
@@ -161,7 +161,7 @@ One behavioral difference from `harbor run` is worth noting: **A failing collect
 
 Setting `[verifier].environment_mode = "separate"` grades the task in a fresh container that the agent never touched ([Harbor verifier docs](https://www.harborframework.com/docs/tasks/verifier)). The rollout lifecycle collects the solver's declared artifacts and `/logs/artifacts/` while its deployment is alive, stops the workspace before collecting sidecar evidence, tears down the solver deployment, and provisions a fresh grading target. It then restores the artifacts, stages the verifier tests, and records the resulting rewards and metrics onto the solver's trace. Setup, artifact restoration, and scoring retry in fresh targets according to `agent.scoring.retries` (defaulting to two retries) before failing the attempt.
 
-A `[verifier.environment]` that relies on `tests/Dockerfile` without a pre-built `docker_image` must be built, pushed to a registry, and referenced via `docker_image` (or `verifier_image`). Setting `ignore_dockerfile = true` falls back to running the verifier inside the solver's image and logs a warning since that diverges from the task's declared verifier environment. Setting `ignore_separate_verifier = true` forces every task back into shared grading inside the solver's container, trading grading isolation for a single sandbox per task.
+A `[verifier.environment]` that relies on `tests/Dockerfile` without a pre-built `docker_image` must be built, pushed to a registry, and referenced via `docker_image` (or `verifier_image`). Setting `ignore_dockerfile = true` falls back to running the verifier inside the solver's image and logs a warning since that diverges from the task's declared verifier environment. Setting `ignore_separate_verifier = true` runs grading in the solver’s workspace. The harness still runs in its own sandbox.
 
 ## Limitations
 

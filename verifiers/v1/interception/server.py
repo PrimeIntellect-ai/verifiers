@@ -23,11 +23,18 @@ import itertools
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Mapping,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import NoReturn
+from typing import Any
 
 import httpx
 from aiohttp import web
@@ -35,7 +42,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
 
 from verifiers.v1 import graph
-from verifiers.v1.clients import Client, resolve_client
+from verifiers.v1.clients import Client, ModelContext, resolve_client
 from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
 from verifiers.v1.configs.client import (
@@ -53,18 +60,31 @@ from verifiers.v1.dialects.base import (
 )
 from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.errors import (
+    HarnessError,
     ProviderError,
     RolloutError,
     TaskError,
     TunnelError,
 )
 from verifiers.v1.interception.base import Interception, Slot
+from verifiers.v1.interception.launcher import _symbol_ref
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
+from verifiers.v1.mcp.auth import authorized
+from verifiers.v1.runtimes.session_client import (
+    STREAM_ERROR,
+    STREAM_HEADER,
+    STREAM_READY,
+)
 from verifiers.v1.semantic import ACPInfo, extract_acp_info, routing_session_id
-from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
-from verifiers.v1.trace import Error, ModelCall, PolicyEvent, TimeSpan
-from verifiers.v1.types import FinishReason, Response, ToolMessage, Usage
+from verifiers.v1.session import (
+    IdempotentRequest,
+    ReplayResponse,
+    RolloutSession,
+    StopVerdict,
+)
+from verifiers.v1.trace import Error, InterceptRecord, ModelCall, PolicyEvent, TimeSpan
+from verifiers.v1.types import Messages, Request, Response, ToolMessage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger, isolated
@@ -90,9 +110,9 @@ HASH_INLINE_MAX = 1024**2  # 1 MiB
 # 0 on the first attempt, incremented on each retry of the same request.
 RETRY_COUNT_HEADER = "x-stainless-retry-count"
 SERVER_HEADER = "x-vf-interception"
-"""Marks every response as this server's own, so a box's relay can tell an answer of
-the server (a 404 for an unknown path) from the error page of a tunnel edge that could
-not reach it (`relay/server.py`)."""
+"""Marks every response as this server's own, so a harness session daemon can tell an
+answer of the server (a 404 for an unknown path) from the error page of a tunnel edge
+that could not reach it (`GatewayClient`)."""
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_CACHE_TTL_SECONDS = 600
 IDEMPOTENCY_CACHE_MAX_COMPLETED = 16
@@ -109,12 +129,134 @@ _HOP_HEADERS = {
 }
 
 
+def _error(
+    message: str | Exception, status: int = 400, dialect: Dialect | None = None
+) -> web.Response:
+    """Keep the native error classification consistent with its HTTP status."""
+    body = (
+        dialect.error_body(str(message), status_code=status)
+        if dialect
+        else {"error": str(message)}
+    )
+    return web.json_response(body, status=status)
+
+
+def _failure(
+    label: str, error: Exception, dialect: Dialect | None = None, status: int = 502
+) -> web.Response:
+    logger.warning("%s failed - %s: %s", label, type(error).__name__, clip(str(error)))
+    return _error(error, status, dialect)
+
+
+def _http_client(
+    connect: float, keepalive: int, limit: int | None = None
+) -> httpx.AsyncClient:
+    """Long-lived streams take the consumer's timeout, never environment proxies."""
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(None, connect=connect),
+        limits=httpx.Limits(max_connections=limit, max_keepalive_connections=keepalive),
+        trust_env=False,
+    )
+
+
 @dataclass
 class _MCPRoute:
     session: RolloutSession
     url: str
+    secret: str
     client: httpx.AsyncClient
     handlers: set[asyncio.Task] = field(default_factory=set)
+
+
+async def _while_connected(
+    request: web.Request, forward: Coroutine[Any, Any, web.StreamResponse]
+) -> web.StreamResponse:
+    """Cancel an idle stream as soon as the caller disconnects."""
+    pending = asyncio.create_task(forward)
+    try:
+        while not pending.done():
+            await asyncio.wait({pending}, timeout=0.25)
+            if request.transport is None or request.transport.is_closing():
+                raise asyncio.CancelledError
+        return await pending
+    finally:
+        pending.cancel()
+        await run_shielded(asyncio.gather(pending, return_exceptions=True))
+
+
+def _hop_headers(headers: httpx.Headers) -> set[str]:
+    return _HOP_HEADERS | {
+        v.strip() for v in headers.get("connection", "").lower().split(",")
+    }
+
+
+def _forward_headers(request: web.Request, *exclude: str) -> httpx.Headers:
+    # aiohttp decodes the body. HTTPX supplies the upstream host and framing.
+    headers = httpx.Headers(request.raw_headers)
+    framing = {"host", "content-length", "content-encoding", "expect"}
+    for name in _hop_headers(headers) | framing | set(exclude):
+        headers.pop(name, None)
+    return headers
+
+
+class _MCPConnectError(ConnectionError):
+    """A tool VM connection failed before sending the request."""
+
+
+async def _forward_mcp(
+    request: web.Request,
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    secret: str | None = None,
+    tool_vm: str | None = None,
+    body: bytes | None = None,
+    drain: bool = False,
+) -> web.StreamResponse:
+    # Forward only this request's headers, never cookies from another VM.
+    headers = _forward_headers(request)
+    if secret is not None:
+        headers["Authorization"] = f"Bearer {secret}"
+    content = body or b""
+    if body is None and request.can_read_body:
+        content = request.content.iter_any()
+    upstream = httpx.Request(request.method, url, headers=headers, content=content)
+    try:
+        response = await client.send(upstream, stream=True)
+    except httpx.TransportError as error:
+        # Only a failed connection can safely be retried (no request sent).
+        message = "MCP backend unavailable"
+        if tool_vm is not None:
+            if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+                raise _MCPConnectError(str(error)) from error
+            message = f"tool VM {tool_vm!r} error: {error}"
+        status = 504 if isinstance(error, httpx.TimeoutException) else 502
+        return _error(message, status)
+
+    stream = web.StreamResponse(status=response.status_code)
+    chunks = response.aiter_raw()
+    try:
+        blocked = _hop_headers(response.headers)
+        for name, value in response.headers.multi_items():
+            if name.lower() not in blocked:
+                stream.headers.add(name, value)
+        await stream.prepare(request)
+        async for chunk in chunks:
+            await stream.write(chunk)
+        await stream.write_eof()
+    except ConnectionError:
+        if not drain:
+            raise
+        # The caller left, but the tool may still be changing workspace state.
+        async for _ in chunks:
+            pass
+    except httpx.TransportError:
+        # Never deliver a truncated MCP stream as a successful response.
+        if request.transport is not None:
+            request.transport.close()
+    finally:
+        await run_shielded(response.aclose())
+    return stream
 
 
 def _codex_request_kind(headers: Mapping[str, str], body: dict) -> str | None:
@@ -140,28 +282,482 @@ def is_retried_request(headers: Mapping[str, str]) -> bool:
         return False
 
 
-def _body_digest(raw: bytes) -> bytes:
-    return hashlib.blake2b(raw, digest_size=16).digest()
-
-
-async def _request_digest(raw: bytes) -> bytes:
+async def _request_digest(request: web.Request) -> bytes:
     """Digest a request body for the retry-replay guard. Hash a small body inline; offload a
     large one to a thread so it does not stall every multiplexed rollout on the event loop
     (blake2b releases the GIL, so the thread runs the hash off the loop)."""
-    if len(raw) <= HASH_INLINE_MAX:
-        return _body_digest(raw)
-    return await asyncio.to_thread(_body_digest, raw)
+    # read() caches the wire body. Free that copy before a long model call.
+    raw = await request.read()
+    request._read_bytes = None
+
+    def digest() -> bytes:
+        return hashlib.blake2b(raw, digest_size=16).digest()
+
+    return digest() if len(raw) <= HASH_INLINE_MAX else await asyncio.to_thread(digest)
 
 
 async def _mark_response(request: web.Request, response: web.StreamResponse) -> None:
     response.headers[SERVER_HEADER] = "1"
 
 
-def _error_response(dialect: Dialect, message: str, *, status: int) -> web.Response:
-    """Keep the native error classification consistent with its HTTP status."""
-    return web.json_response(
-        dialect.error_body(message, status_code=status), status=status
+async def _setup_runner(
+    app: web.Application, stack: contextlib.AsyncExitStack
+) -> web.AppRunner:
+    # URLs can carry capabilities; don't expose them in access logs.
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    stack.push_async_callback(runner.cleanup)
+    return runner
+
+
+def _bearer_token(request: web.Request) -> str:
+    """Return the single `Authorization: Bearer <token>` value, or `""`."""
+    auth_headers = request.headers.getall("Authorization", [])
+    if len(auth_headers) != 1 or not auth_headers[0].startswith("Bearer "):
+        return ""
+    return auth_headers[0].removeprefix("Bearer ")
+
+
+def _mediate_session_capabilities(
+    session: RolloutSession, dialect: Dialect, body: dict
+) -> tuple[dict, list[str]]:
+    source = session.network_policy_source
+    policy = source() if source is not None else session.network_policy
+    if not policy.network_restricted:
+        return body, []
+    mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
+    paths = list(dict.fromkeys(capabilities))
+    if paths:
+        logger.warning(
+            "Removed provider content or capabilities that the network policy "
+            "blocks or cannot enforce paths=%s",
+            ",".join(paths),
+        )
+    return mediated, paths
+
+
+@dataclass(frozen=True)
+class _IdempotentAttempt:
+    session: RolloutSession
+    keys: tuple[str, ...]
+    request: IdempotentRequest
+
+    def remember(self, reply: web.Response) -> web.Response:
+        self.request.response = _capture_response(reply)
+        self.request.completed_at = time.monotonic()
+        return reply
+
+    async def deliver(self, reply: web.Response) -> web.Response:
+        # Holds can last minutes. The replay window starts when the box
+        # can receive the reply, including errors, after any checkpoint.
+        await self.session.flowing.wait()
+        self.request.sent = True
+        self.request.completed_at = time.monotonic()
+        return reply
+
+
+@dataclass
+class _PreparedTurn:
+    exchange: "ModelExchange"
+    turn: graph.PendingTurn
+    body: dict
+    policy_paths: list[str]
+    original: Request
+    history: Messages
+
+    async def commit(
+        self,
+        response: Response,
+        events: bytes | None,
+        *,
+        call: ModelCall | None = None,
+        on_commit: Callable[[Response, list[InterceptRecord], StopVerdict | None], None]
+        | None = None,
+    ) -> web.Response:
+        """Run response hooks and commit the graph, tool gates and replay as one unit."""
+        exchange = self.exchange
+        attempt, dialect = exchange.attempt, exchange.dialect
+        session = attempt.session
+        sampled = response
+        response, rewrites, stopped = await session.rewrite_response(response)
+        if rewrites:
+            # Discard the original provider stream after editing the message.
+            raw = response.raw
+            assert raw is not None
+            dialect.rewrite_response(raw, response.message.content or "")
+            response = dialect.parse_response(dialect.validate_response(raw))
+            response.raw = raw
+            # Re-parsing loses training streams. Restore them for finish-only
+            # edits, never for text that the model didn't sample.
+            if sampled.tokens is not None and response.message == sampled.message:
+                response.tokens = sampled.tokens
+            events = None
+        # A gateway call has already committed on the evaluator.
+        if call is None and session.stopped:
+            return _error(
+                f"rollout stopped: {session.trace.stop_condition}", 400, dialect
+            )
+        with session.committing():
+            node = attempt.request.node = self.turn.commit(response)
+            session.commit_rewrites(
+                self.turn,
+                session.trace.nodes[node].parent,
+                rewrites,
+                node,
+                pre_request=self.original,
+                replay_key=attempt.keys[0],
+            )
+            if call is not None:
+                call.node = node
+                session.record_call(call)
+            if stopped is None:
+                headers = exchange.request.headers
+                thread_id = headers.get("thread-id") or headers.get("thread_id")
+                stopped = await session.gate_tool_calls(
+                    node,
+                    self.turn.dialect,
+                    self.history,
+                    codex_thread_id=thread_id,
+                    codex_request_kind=exchange.codex_request_kind,
+                )
+            if on_commit is not None:
+                on_commit(response, rewrites, stopped)
+            if stopped is not None:
+                session.trace.stop(stopped[0], info=stopped[1])
+                return _error(f"rollout stopped: {stopped[0]}", dialect=dialect)
+            return exchange.complete(response, events)
+
+
+async def _prepare_request(
+    exchange: "ModelExchange",
+    body: dict,
+    report_stop: Callable[..., Awaitable[None]] | None,
+) -> _PreparedTurn | web.Response:
+    """Run the same limits and hooks on both providers before calling the model."""
+    attempt, dialect = exchange.attempt, exchange.dialect
+    session, replay_key = attempt.session, attempt.keys[0]
+    if session.stopped:
+        await session.flowing.wait()
+        return _error(f"rollout stopped: {session.trace.stop_condition}", 400, dialect)
+    try:
+        messages = body.get("messages")
+        if isinstance(dialect, ChatDialect) and isinstance(messages, list):
+            original = dialect.parse_request(body, session.last_request)
+            session.last_request = (
+                [dict(raw) if isinstance(raw, dict) else raw for raw in messages],
+                list(original.messages),
+            )
+        else:
+            original = dialect.parse_request(body)
+    except ValueError as error:
+        await session.flowing.wait()
+        return _error(error, dialect=dialect)
+
+    try:
+        if refused := await session.refused():
+            await session.flowing.wait()
+            if report_stop:
+                await report_stop(condition=refused, info=session.trace.stop_info)
+            return _error(f"rollout stopped: {refused}", dialect=dialect)
+        request, records, stopped = await session.rewrite_request(
+            original, dialect=dialect.name
+        )
+        session.stage_rewrites(replay_key, records)
+        history = original.messages
+        # Only pinned tool results are reapplied to the harness's own messages.
+        if stopped is None and request != original:
+            dialect.rewrite_request(body, original, request)
+            history = [
+                after if isinstance(after, ToolMessage) else before
+                for before, after in zip(history, request.messages, strict=True)
+            ]
+    except RolloutError:
+        raise
+    except Exception as error:
+        raise TaskError(
+            f"model boundary hook failed: {type(error).__name__}: {error}"
+        ) from error
+
+    if stopped is None:
+        try:
+            body, paths = _mediate_session_capabilities(session, dialect, body)
+            # Restricted mediation can mutate the body without reporting paths.
+            prompt = request
+            if records or paths or session.network_policy.network_restricted:
+                prompt = dialect.parse_request(body)
+            turn = graph.prepare_turn(
+                session.trace, prompt.messages, prompt.tools, dialect.name
+            )
+        except ValueError as error:
+            await session.flowing.wait()
+            return _error(error, dialect=dialect)
+        return _PreparedTurn(exchange, turn, body, paths, request, history)
+
+    # Never commit a stop partway through a checkpoint.
+    await session.flowing.wait()
+    condition, info = stopped
+    turn = graph.prepare_turn(
+        session.trace, request.messages, request.tools, dialect.name
     )
+    node = turn.commit_prompt()
+    session.commit_rewrites(turn, node, replay_key=replay_key)
+    session.trace.stop(condition, info=info)
+    if report_stop:
+        await report_stop(
+            condition=condition,
+            info=info,
+            path=graph.path_node_ids(session.trace, node) if node is not None else [],
+            prompt=[m.model_dump(mode="json") for m in request.messages],
+            tools=[t.model_dump(mode="json") for t in request.tools or ()],
+            dialect=dialect.name,
+        )
+    return _error(f"rollout stopped: {condition}", dialect=dialect)
+
+
+async def _read_object(
+    request: web.Request, dialect: Dialect | None = None
+) -> dict | web.Response:
+    try:
+        raw = await request.read()
+        try:
+            body = from_json(raw)
+        except ValueError:
+            # Some model SDKs escape unpaired surrogates in tool output.
+            if dialect is None:
+                raise
+            body = json.loads(raw)
+    except (ConnectionError, ValueError):
+        return _error("incomplete or invalid request", dialect=dialect)
+    if not isinstance(body, dict):
+        return _error("expected an object", dialect=dialect)
+    return body
+
+
+SessionHandler = Callable[
+    [web.Request, RolloutSession, dict], Awaitable[web.StreamResponse]
+]
+
+
+ModelHandler = Callable[
+    [web.Request, RolloutSession, Dialect], Awaitable[web.StreamResponse]
+]
+
+
+def register_session_routes(
+    app: web.Application,
+    sessions: Mapping[str, RolloutSession],
+    *,
+    turn: ModelHandler,
+    metadata: ModelHandler,
+    on_result: Callable[[], None] | None = None,
+    gateway: "InterceptionServer | None" = None,
+) -> None:
+    """Authenticate each call against a live session before reading its body."""
+    app.on_response_prepare.append(_mark_response)
+    app.middlewares.append(_resolve_attempt)
+
+    async def model(
+        request: web.Request, *, dialect: Dialect | None = None, aux: bool = False
+    ) -> web.StreamResponse:
+        # /v1/models is shared by every dialect. Try each SDK's auth header.
+        for wire in (dialect,) if dialect else DIALECTS:
+            session = sessions.get(wire.secret(request.headers))
+            if session is not None:
+                break
+        else:
+            return _error("unauthorized", 401, dialect)
+        if session.released:
+            return _error("rollout concluded", 409, dialect)
+        session.adopt(asyncio.current_task())
+        if aux:
+            return await metadata(request, session, wire)
+        if session.workspace_auth_provider is not None:
+            return _error("unauthorized", 401, dialect)
+        return await turn(request, session, wire)
+
+    for dialect in DIALECTS:
+        for route in dialect.routes:
+            app.router.add_post(route, partial(model, dialect=dialect))
+        for route in dialect.aux_routes:
+            app.router.add_post(route, partial(model, dialect=dialect, aux=True))
+    app.router.add_get("/v1/models", partial(model, aux=True))
+
+    async def serve(
+        request: web.Request, *, handler: SessionHandler | None = None
+    ) -> web.StreamResponse:
+        token = _bearer_token(request)
+        session = sessions.get(token) if token else None
+        # A Prime daemon is the sole consumer of its gateway token. Agent
+        # tokens only authorize local tool and worker calls.
+        if (
+            session is None
+            or session.judge_only
+            or request.path.startswith("/gateway/")
+            != (session.workspace_auth_provider is not None)
+        ):
+            return _error("unauthorized", 401)
+        if session.released:
+            return _error("rollout concluded", 409)
+        session.adopt(asyncio.current_task())
+        if handler is None:
+            return await _stream_execution_response(request, session, on_result)
+        body = await _read_object(request)
+        if isinstance(body, web.Response):
+            return body
+        return await handler(request, session, body)
+
+    async def worker(
+        request: web.Request, session: RolloutSession, body: dict
+    ) -> web.Response:
+        """Tools and worker RPCs on either host or VM wait for the same checkpoint gate."""
+        tool = request.path == "/tool"
+        if not tool and session.execution_bridge is None:
+            return _error("execution unavailable", 409)
+        await session.flowing.wait()
+        try:
+            if tool:
+                # A verdict's hooks can write to the trace. A snapshot waits until they finish.
+                with session.committing():
+                    result = await session.decide_tool(
+                        str(body.get("tool_call_id", "")),
+                        body.get("name"),
+                        body.get("arguments"),
+                        codex_thread_id=body.get("codex_thread_id"),
+                    )
+            else:
+                assert session.execution_bridge is not None
+                result = await session.execution_bridge.handle(body)
+                if on_result is not None and body.get("operation") == "release":
+                    on_result()
+        except RolloutError as error:
+            session.error = error
+            if tool:
+                await session.flowing.wait()
+            return _error(error)
+        if tool and result.get("action") == "allow" and session.workspace_root:
+            result = await _check_tool_paths(session, body, result)
+        await session.flowing.wait()
+        return web.json_response(result)
+
+    posts: dict[str, SessionHandler] = {"/tool": worker, "/execution": worker}
+    if gateway:
+        from verifiers.v1.interception.gateway import gateway_routes
+
+        posts.update(gateway_routes(gateway))
+    for path, handler in posts.items():
+        app.router.add_post(path, partial(serve, handler=handler))
+    app.router.add_get("/execution/stream", serve)
+
+
+async def _check_tool_paths(session: RolloutSession, body: dict, verdict: dict) -> dict:
+    from verifiers.v1.harnesses.utils.tool_paths import validate_workspace_tool_paths
+
+    assert session.workspace_root
+    name = body.get("name")
+    reason = await validate_workspace_tool_paths(
+        body.get("arguments"),
+        session.workspace_root,
+        tool_name=str(name) if name is not None else None,
+        allowed_roots=session.allowed_tool_roots,
+        check_volume=session.check_volume_paths,
+    )
+    if reason is None:
+        return verdict
+    return {
+        "action": "deny",
+        "message": {
+            "role": "tool",
+            "tool_call_id": str(body.get("tool_call_id", "")),
+            "name": name,
+            "content": f"error: {reason}",
+        },
+    }
+
+
+async def _stream_execution_response(
+    request: web.Request,
+    session: RolloutSession,
+    on_result: Callable[[], None] | None,
+) -> web.StreamResponse:
+    """Stream worker stdout/stderr chunks continuously as length-prefixed binary frames.
+
+    Frame format: `[8-byte big-endian seq][4-byte big-endian len][payload bytes]`,
+    terminated by `(seq=0, len=0)` on clean EOF, `(seq=1<<63, len=0)` for ready/ack,
+    or `(seq=(1<<64)-1, len=len(msg))` + UTF-8 error message on terminal error.
+    """
+    bridge = session.execution_bridge
+    if bridge is None:
+        return _error("execution unavailable", 409)
+    process_id = request.query.get("process_id", "")
+    stream_name = request.query.get("stream", "")
+    try:
+        after_seq = int(request.query.get("after_seq", "0"))
+    except ValueError:
+        return _error("invalid after_seq")
+    if not process_id or stream_name not in ("stdout", "stderr"):
+        return _error("invalid stream parameters")
+
+    response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+    chunks = bridge.iter_stream(process_id, stream_name, after_seq=after_seq)
+    worker = bridge.workers.get(process_id)
+    owner = object()
+    if worker and worker.name == "process" and stream_name == "stderr":
+        worker.proxy_owner = owner
+
+    async def release_disconnected() -> None:
+        # SIGKILL bypasses the proxy's finally block. A reconnect takes over
+        # ownership; a paused checkpoint must not consume the reconnect window.
+        while True:
+            await session.flowing.wait()
+            await asyncio.sleep(2)
+            if session.flowing.is_set():
+                break
+        if (
+            worker
+            and worker.proxy_owner is owner
+            and bridge.workers.get(process_id) is worker
+        ):
+            try:
+                await bridge.handle({"operation": "release", "process_id": process_id})
+                if on_result:
+                    on_result()
+            except RolloutError as error:
+                session.error = error
+
+    async def forward() -> web.StreamResponse:
+        await session.flowing.wait()
+        await response.prepare(request)
+        # Flush headers through intermediaries even before the first worker output.
+        await response.write(STREAM_HEADER.pack(STREAM_READY, 0))
+        async with contextlib.aclosing(chunks):
+            async for seq, chunk in chunks:
+                await session.flowing.wait()
+                header = STREAM_HEADER.pack(seq, len(chunk))
+                await response.write(header + chunk)
+        await response.write(STREAM_HEADER.pack(0, 0))
+        await response.write_eof()
+        return response
+
+    try:
+        return await _while_connected(request, forward())
+    except (ConnectionResetError, asyncio.CancelledError) as exc:
+        if worker and worker.proxy_owner is owner and not session.released:
+            session.adopt(asyncio.create_task(release_disconnected()))
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+    except RolloutError as error:
+        logger.warning(
+            "Execution stream failed process_id=%s stream=%s - %s: %s",
+            process_id,
+            stream_name,
+            type(error).__name__,
+            clip(str(error)),
+        )
+        msg = b"execution stream failed"
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await response.write(STREAM_HEADER.pack(STREAM_ERROR, len(msg)) + msg)
+            await response.write_eof()
+    return response
 
 
 def _completion_response(completion: dict | None) -> web.Response:
@@ -175,57 +771,350 @@ def _completion_response(completion: dict | None) -> web.Response:
 
 def _capture_response(response: web.Response) -> ReplayResponse:
     body = response.body
-    if body is None:
-        data = b""
-    elif isinstance(body, bytes):
-        data = body
-    elif isinstance(body, bytearray):
-        data = bytes(body)
-    else:
+    if body is not None and not isinstance(body, (bytes, bytearray)):
         raise TypeError("coalesced interception responses must have a byte body")
     return ReplayResponse(
-        status=response.status,
-        body=data,
-        content_type=response.headers["Content-Type"],
+        response.status, bytes(body or b""), response.headers["Content-Type"]
     )
-
-
-def _replay_response(response: ReplayResponse) -> web.Response:
-    return web.Response(
-        body=response.body,
-        status=response.status,
-        headers={"Content-Type": response.content_type},
-    )
-
-
-@dataclass(frozen=True)
-class _IdempotentAttempt:
-    session: RolloutSession
-    keys: tuple[str, ...]
-    request: IdempotentRequest
-    future: asyncio.Future[ReplayResponse | None]
 
 
 _IDEMPOTENT_ATTEMPT = web.RequestKey("idempotent_attempt", _IdempotentAttempt)
 
 
+async def _claim_turn(
+    request: web.Request,
+    session: RolloutSession,
+    dialect: Dialect | None = None,
+    streaming: bool = False,
+) -> _IdempotentAttempt | web.StreamResponse:
+    """Reserve a logical turn before any await can start a second upstream call.
+
+    A gateway retries with a stable key. A harness SDK may send a fresh key on
+    retry, so remember its body too, but never merge independent identical prompts.
+    """
+    digest = await _request_digest(request)
+    _prune_idempotent_requests(session, time.monotonic())
+    binding = (request.path, digest)
+    records = session.idempotent_requests
+    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
+    digest_key = f"retry:{request.path}:{digest.hex()}"
+    explicit = f"explicit:{key}" if dialect else f"gw:{key}"
+    keys = (explicit,) if key else ()
+    if dialect or not key:
+        keys += (digest_key,)
+    record = records.get(explicit) if key else None
+    if record is None and is_retried_request(request.headers):
+        record = records.get(digest_key)
+
+    if record is not None:
+        if record.binding != binding:
+            return _error(
+                "Idempotency-Key was reused with a different request", 400, dialect
+            )
+
+        async def replay() -> web.Response:
+            reply = record.response
+            if reply is None and record.inflight is not None:
+                reply = await asyncio.shield(record.inflight)
+            if reply is None:
+                return _error("upstream attempt failed", 503, dialect)
+            response = web.Response(
+                body=reply.body,
+                status=reply.status,
+                headers={"Content-Type": reply.content_type},
+            )
+            return await _IdempotentAttempt(session, keys, record).deliver(response)
+
+        if record.response is None and (streaming or dialect is None):
+            return await _buffered_stream(request, dialect, replay())
+        return await replay()
+
+    future = asyncio.get_running_loop().create_future()
+    record = IdempotentRequest(binding=binding, inflight=future)
+    for name in keys:
+        records[name] = record
+    attempt = _IdempotentAttempt(session, keys, record)
+    request[_IDEMPOTENT_ATTEMPT] = attempt
+    return attempt
+
+
+def _codex_probe_reply(
+    dialect: Dialect, body: dict, path: str, item: dict, events: list[tuple[str, dict]]
+) -> web.Response:
+    model = str(body.get("model") or "codex-probe")
+    resp = {
+        "id": f"resp_{secrets.token_hex(6)}",
+        "object": "response",
+        "status": "completed",
+        "model": model,
+        "output": [item],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    if not dialect.streaming(body, path):
+        return web.json_response(resp)
+    head = {**resp, "status": "in_progress", "output": []}
+    full = [("response.created", {"response": head}), *events]
+    full.append(("response.completed", {"response": resp}))
+    chunks = [
+        f"data: {json.dumps({'type': kind, 'sequence_number': i, **data})}\n\n".encode()
+        for i, (kind, data) in enumerate(full)
+    ]
+    chunks.append(b"data: [DONE]\n\n")
+    return web.Response(body=b"".join(chunks), content_type="text/event-stream")
+
+
+def _codex_probe_text(
+    dialect: Dialect, body: dict, path: str, text: str
+) -> web.Response:
+    item_id = f"msg_{secrets.token_hex(6)}"
+    part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+    item = {
+        "id": item_id,
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [part],
+    }
+    common = {"output_index": 0, "item_id": item_id, "content_index": 0}
+    events = [
+        (
+            "response.output_item.added",
+            {"output_index": 0, "item": {**item, "content": []}},
+        ),
+        ("response.content_part.added", {**common, "part": {**part, "text": ""}}),
+        ("response.output_text.delta", {**common, "delta": text, "logprobs": []}),
+        ("response.output_text.done", {**common, "text": text, "logprobs": []}),
+        ("response.content_part.done", {**common, "part": part}),
+        ("response.output_item.done", {"output_index": 0, "item": item}),
+    ]
+    return _codex_probe_reply(dialect, body, path, item, events)
+
+
+def _handle_codex_gate_probe(
+    request: web.Request, session: RolloutSession, dialect: Dialect, body: dict
+) -> web.Response:
+    probe = session.codex_gate_probe
+    assert probe is not None
+    raw_input = body.get("input")
+    items = (
+        [{"role": "user", "content": raw_input}]
+        if isinstance(raw_input, str)
+        else (raw_input if isinstance(raw_input, list) else [])
+    )
+    user_texts = [
+        part.get("text", "") if isinstance(part, dict) else str(part)
+        for item in items
+        if isinstance(item, dict) and item.get("role") == "user"
+        for part in (
+            item["content"]
+            if isinstance(item.get("content"), list)
+            else [item.get("content", "")]
+        )
+    ]
+    if dialect.name != "responses" or not any(probe.prompt in t for t in user_texts):
+        reason = "Codex model turn arrived before PreToolUse tool gate verification"
+        session.error = HarnessError(reason)
+        return _error(reason, 400, dialect)
+
+    outputs = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("type") in ("function_call_output", "custom_tool_call_output")
+        and item.get("call_id") == probe.call_id
+    ]
+    if not outputs:
+        tools = {
+            str(t.get("name")): t.get("type", "function")
+            for t in (body.get("tools") or ())
+            if isinstance(t, dict) and t.get("name")
+        }
+        cmd = f"printf '%s%s' 'vf_probe_ran_' '{probe.run_nonce}'"
+        if "exec_command" in tools:
+            name, kind, payload = "exec_command", "function", json.dumps({"cmd": cmd})
+        elif "shell_command" in tools:
+            name, kind, payload = (
+                "shell_command",
+                "function",
+                json.dumps({"command": cmd}),
+            )
+        elif "shell" in tools:
+            name, kind, payload = (
+                "shell",
+                "function",
+                json.dumps({"command": ["sh", "-c", cmd]}),
+            )
+        elif "apply_patch" in tools:
+            patch = (
+                "*** Begin Patch\n*** Update File: __vf_nonexistent_probe__\n"
+                "@@\n-x\n+y\n*** End Patch\n"
+            )
+            kind = "custom" if tools["apply_patch"] == "custom" else "function"
+            payload = patch if kind == "custom" else json.dumps({"patch": patch})
+            name = "apply_patch"
+        else:
+            probe.verified = True
+            return _codex_probe_text(dialect, body, request.path, "vf_gate_verified")
+
+        probe.gated = False
+        item_id = f"fc_{secrets.token_hex(6)}"
+        if kind == "custom":
+            item = {
+                "id": item_id,
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": probe.call_id,
+                "name": name,
+                "input": payload,
+            }
+            events = [
+                (
+                    "response.output_item.added",
+                    {
+                        "output_index": 0,
+                        "item": {**item, "status": "in_progress", "input": ""},
+                    },
+                ),
+                (
+                    "response.custom_tool_call_input.delta",
+                    {"output_index": 0, "item_id": item_id, "delta": payload},
+                ),
+                (
+                    "response.custom_tool_call_input.done",
+                    {"output_index": 0, "item_id": item_id, "input": payload},
+                ),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+            ]
+        else:
+            item = {
+                "id": item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": probe.call_id,
+                "name": name,
+                "arguments": payload,
+            }
+            events = [
+                (
+                    "response.output_item.added",
+                    {
+                        "output_index": 0,
+                        "item": {**item, "status": "in_progress", "arguments": ""},
+                    },
+                ),
+                (
+                    "response.function_call_arguments.delta",
+                    {"output_index": 0, "item_id": item_id, "delta": payload},
+                ),
+                (
+                    "response.function_call_arguments.done",
+                    {"output_index": 0, "item_id": item_id, "arguments": payload},
+                ),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+            ]
+        return _codex_probe_reply(dialect, body, request.path, item, events)
+
+    raw_out = outputs[-1].get("output")
+    output = raw_out if isinstance(raw_out, str) else json.dumps(raw_out)
+    problems = []
+    if not probe.gated:
+        problems.append("local tool gate was not consulted")
+    if f"vf_probe_denied_{probe.deny_nonce}" not in output:
+        problems.append("PreToolUse denial was not enforced")
+    if f"vf_probe_ran_{probe.run_nonce}" in output:
+        problems.append("denied probe command executed")
+    if problems:
+        reason = f"Codex PreToolUse tool gate probe failed: {'; '.join(problems)}"
+        session.error = HarnessError(reason)
+        return _codex_probe_text(
+            dialect, body, request.path, f"vf_gate_failed:{reason}"
+        )
+
+    probe.verified = True
+    return _codex_probe_text(dialect, body, request.path, "vf_gate_verified")
+
+
+async def _begin_harness_request(
+    request: web.Request,
+    session: RolloutSession,
+    dialect: Dialect,
+    *,
+    evaluator: "InterceptionServer | None" = None,
+    report_stop: Callable[..., Awaitable[None]] | None = None,
+) -> _PreparedTurn | web.StreamResponse:
+    """Parse the agent's wire format and run policy once, wherever the agent connects."""
+    body = await _read_object(request, dialect)
+    if isinstance(body, web.Response):
+        return body
+    if session.codex_gate_probe is not None and not session.codex_gate_probe.verified:
+        return _handle_codex_gate_probe(request, session, dialect, body)
+    codex_request_kind = (
+        _codex_request_kind(request.headers, body)
+        if session.codex_version and dialect.name == "responses"
+        else None
+    )
+
+    # Keep one context for the entire turn, even if the next call changes route.
+    ctx = session.ctx
+    model = ctx.model or dialect.request_model(request, body)
+    if not isinstance(model, str) or not model:
+        return _error("model is required", dialect=dialect)
+    body = dialect.apply_overrides(
+        body, model, ctx.sampling, authoritative=not session.judge_only
+    )
+    client = None
+    if evaluator is not None:
+        session.route.dialect = dialect
+        session.client = client = evaluator._client(ctx.client)
+        # Order before parsing so rewrites and replay use the same message positions.
+        body = await client.order_request(dialect, body, ctx.sampling)
+    streaming = dialect.streaming(body, request.path)
+    try:
+        acp, headers = extract_acp_info(request.headers)
+    except ValueError as error:
+        return _error(error, dialect=dialect)
+    # The interception key must never become a provider idempotency key.
+    for key in list(headers):
+        if key.lower() == IDEMPOTENCY_KEY_HEADER.lower():
+            del headers[key]
+    attempt = await _claim_turn(request, session, dialect, streaming)
+    if isinstance(attempt, web.StreamResponse):
+        return attempt
+    if session.released:
+        return _error("rollout concluded", 409, dialect)
+    exchange = ModelExchange(
+        request,
+        attempt,
+        client,
+        ctx,
+        dialect,
+        streaming,
+        headers,
+        acp,
+        codex_request_kind,
+    )
+    if session.judge_only:
+        return await exchange.score(body)
+    return await _prepare_request(exchange, body, report_stop)
+
+
 def _finish_idempotent_attempt(
     request: web.Request, response: ReplayResponse | None
 ) -> None:
-    attempt = request.get(_IDEMPOTENT_ATTEMPT)
+    attempt = request.pop(_IDEMPOTENT_ATTEMPT, None)
     if attempt is None:
         return
     record = attempt.request
-    if record.inflight is attempt.future:
-        record.inflight = None
-    if record.response is None:
-        for key in attempt.keys:
-            if attempt.session.idempotent_requests.get(key) is record:
-                attempt.session.idempotent_requests.pop(key)
-    if not attempt.future.done():
-        attempt.future.set_result(response)
+    future, record.inflight = record.inflight, None
+    if future is not None and not future.done():
+        future.set_result(response)
     if record.response is not None:
         _prune_idempotent_requests(attempt.session, time.monotonic())
+    else:
+        entries = attempt.session.idempotent_requests
+        for key in attempt.keys:
+            if entries.get(key) is record:
+                del entries[key]
 
 
 def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
@@ -253,28 +1142,16 @@ def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
     )
     recent = itertools.islice(reversed(nodes), max(0, len(nodes) - oldest - 1))
     parents = {node.parent for node in recent}
-    expired = []
-    completed = []
-    for key, request in requests.items():
-        if request.response is None or request.inflight is not None:
-            continue
-        if (
-            request.node is not None
-            and request.node < len(nodes)
-            and request.node not in parents
-        ):
-            continue
-        completed_at = request.completed_at or 0.0
-        if now - completed_at >= IDEMPOTENCY_CACHE_TTL_SECONDS:
-            expired.append(key)
-        else:
-            completed.append((key, completed_at))
-    for key in expired:
-        del requests[key]
+    completed = {
+        key: entry.completed_at or 0.0
+        for key, entry in requests.items()
+        if entry.response is not None
+        and entry.inflight is None
+        and (entry.node is None or entry.node >= len(nodes) or entry.node in parents)
+    }
     excess = len(completed) - IDEMPOTENCY_CACHE_MAX_COMPLETED
-    if excess > 0:
-        completed.sort(key=lambda item: item[1])
-        for key, _ in completed[:excess]:
+    for index, key in enumerate(sorted(completed, key=completed.__getitem__)):
+        if index < excess or now - completed[key] >= IDEMPOTENCY_CACHE_TTL_SECONDS:
             del requests[key]
 
 
@@ -307,12 +1184,211 @@ async def _collect_stream(
         await reply.close()
 
 
+@dataclass
+class ModelExchange:
+    """One model exchange. Only the evaluator holds a provider client."""
+
+    request: web.Request
+    attempt: _IdempotentAttempt
+    client: Client | None
+    ctx: ModelContext
+    dialect: Dialect
+    streaming: bool
+    headers: dict[str, str]
+    acp: ACPInfo | None
+    codex_request_kind: str | None = None
+
+    async def fetch(
+        self, body: dict, turn: graph.PendingTurn | None = None
+    ) -> tuple[Response, bytes | None]:
+        assert self.client is not None
+        session_id = routing_session_id(
+            self.attempt.session.trace.id,
+            self.acp.agent_session_id if self.acp else None,
+        )
+        if self.streaming and not isinstance(self.ctx.client, TrainClientConfig):
+            reply = await self.client.relay(
+                self.dialect, body, headers=self.headers, session_id=session_id
+            )
+            return await _collect_stream(self.dialect, reply)
+        response = await self.client.get_response(
+            self.dialect,
+            body,
+            self.ctx.sampling,
+            headers=self.headers,
+            session_id=session_id,
+            turn=turn,
+        )
+        return response, None
+
+    async def score(self, body: dict) -> web.StreamResponse:
+        body, paths = _mediate_session_capabilities(
+            self.attempt.session, self.dialect, body
+        )
+        return await self.sample(body, None, paths)
+
+    def complete(self, response: Response, events: bytes | None) -> web.Response:
+        """Preserve the provider stream, or frame a generated or rewritten reply once."""
+        if not self.streaming:
+            return self.attempt.remember(_completion_response(response.raw))
+        if events is None:
+            events = b"".join(self.dialect.stream_events(response.raw or {}))
+        reply = web.Response(body=events, content_type="text/event-stream")
+        return self.attempt.remember(reply)
+
+    def record(
+        self,
+        body: dict,
+        paths: list[str],
+        started: float,
+        response: Response | None,
+        error: BaseException | None,
+    ) -> ModelCall:
+        """Record each real exchange once, including cancellations and provider errors."""
+        sampling = None
+        try:
+            sampling = self.dialect.parse_sampling(body)
+        except ValidationError:
+            # Malformed provider options must not mask the provider's own error.
+            logger.warning("Could not record call settings", exc_info=True)
+        call = ModelCall(
+            node=self.attempt.request.node,
+            model=body.get("model"),
+            sampling=sampling,
+            endpoint=self._endpoint(body),
+            finish_reason=response.finish_reason if response else None,
+            usage=response.usage if response else None,
+            time=TimeSpan(start=started, end=time.time()),
+            error=None if error is None else Error.from_exception(error),
+            policy=PolicyEvent(code=PROVIDER_CAPABILITY_POLICY_CODE, paths=paths)
+            if paths
+            else None,
+            acp=self.acp,
+        )
+        self.attempt.session.record_call(call)
+        return call
+
+    def _endpoint(self, body: dict) -> str:
+        model = str(body.get("model") or "")
+        return self.dialect.resolve_upstream_path(model, streaming=self.streaming)
+
+    def _record_score(
+        self,
+        body: dict,
+        paths: list[str],
+        started: float,
+        response: Response | None,
+        error: BaseException | None,
+    ) -> None:
+        # Scoring shares the transport and replay, not the solver graph or limits.
+        if self.attempt.session.released:
+            return
+        trace = self.attempt.session.trace
+        if response is not None:
+            trace.record_judge_call(
+                name="scoring_judge", request=body, response=response
+            )
+        diagnostics = trace.info.setdefault("scoring_diagnostics", {})
+        diagnostics.setdefault("judge", []).append(
+            {
+                "model": body["model"],
+                "endpoint": self._endpoint(body),
+                "duration": time.time() - started,
+                "policy_paths": paths,
+                "error": str(error) if error is not None else None,
+            }
+        )
+        trace.notify()
+
+    async def sample(
+        self,
+        body: dict,
+        turn: graph.PendingTurn | None,
+        paths: list[str],
+        *,
+        hooks: _PreparedTurn | None = None,
+        needs_raw: bool = False,
+    ) -> web.StreamResponse:
+        # On Prime the daemon has already applied request hooks and will run
+        # response hooks. The evaluator returns the original provider reply.
+        dialect = self.dialect if hooks or turn is None else None
+        session = self.attempt.session
+        record = self._record_score if turn is None else self.record
+        if turn is not None:
+            session.trace.preview(turn, turn.tail)
+            if session.on_turn_input is not None:
+                on_input, session.on_turn_input = session.on_turn_input, None
+                on_input()
+
+        async def execute() -> web.Response:
+            if turn is not None:
+                session.error = None
+            response = None
+            error = None
+            started = time.time()
+            try:
+                response, events = await self.fetch(body, turn)
+                if session.released:
+                    kind = "scoring" if turn is None else "rollout"
+                    return _error(f"{kind} concluded", 409, dialect)
+                if turn is None:
+                    return self.complete(response, events)
+                if hooks is not None:
+                    return await hooks.commit(response, events)
+                with session.committing():
+                    self.attempt.request.node = turn.commit(response)
+            except BaseException as exc:
+                error = exc
+                if not isinstance(exc, Exception):
+                    raise
+                label = "Judge call" if turn is None else "Model call"
+                if turn is not None:
+                    if not isinstance(exc, RolloutError):
+                        return _failure(label, exc, dialect)
+                    session.error = exc
+                return _failure(label, exc, dialect, getattr(exc, "status_code", 502))
+            finally:
+                if turn is not None and self.attempt.request.node is None:
+                    turn.abandon()
+                call = record(body, paths, started, response, error)
+
+            from verifiers.v1.interception.gateway import gateway_reply
+
+            assert call is not None
+            return self.attempt.remember(
+                gateway_reply(response, events, call, needs_raw)
+            )
+
+        async def answer() -> web.Response:
+            reply = await execute()
+            return reply if turn is None else await self.attempt.deliver(reply)
+
+        if self.streaming or dialect is None:
+            return await _buffered_stream(self.request, dialect, answer())
+        return await answer()
+
+
+@web.middleware
+async def _resolve_attempt(request: web.Request, handler) -> web.StreamResponse:
+    """Resolve coalesced retries on completion, cancellation or failure. Keep-alive
+    reuses one task; isolate each request's log scope until it adopts the session."""
+    replay = None
+    try:
+        with isolated():
+            response = await handler(request)
+        if _IDEMPOTENT_ATTEMPT in request and isinstance(response, web.Response):
+            replay = _capture_response(response)
+        return response
+    finally:
+        _finish_idempotent_attempt(request, replay)
+
+
 async def _buffered_stream(
     request: web.Request,
-    dialect: Dialect,
+    dialect: Dialect | None,
     pending: Awaitable[web.Response],
 ) -> web.StreamResponse:
-    """Serve a turn to an SSE client once it is committed, keeping the connection alive
+    """Serve SSE to a harness or NDJSON to a gateway client, keeping the connection alive
     while it is produced. A result within the grace period is served as is; after it the
     stream is committed and sent the dialect's keepalives, so neither a proxy's timeout
     nor a client's own idle timeout cuts a long turn. Once committed, a failure is framed
@@ -324,9 +1400,10 @@ async def _buffered_stream(
         done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_GRACE_SECONDS)
         if done:
             return task.result()
+        media = "text/event-stream" if dialect else "application/x-ndjson"
         stream = web.StreamResponse(
             headers={
-                "Content-Type": "text/event-stream",
+                "Content-Type": media,
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
@@ -337,54 +1414,47 @@ async def _buffered_stream(
             await stream.prepare(request)
             first = True
             while not task.done():
-                await stream.write(dialect.stream_keepalive(first))
+                ping = (
+                    dialect.stream_keepalive(first)
+                    if dialect
+                    else b'{"type":"keepalive"}\n'
+                )
+                await stream.write(ping)
                 first = False
                 await asyncio.wait({task}, timeout=KEEPALIVE_INTERVAL_SECONDS)
         except ConnectionResetError:
             # A reader that goes away mid-turn is the failure a tunnel or proxy drop looks
             # like from here; its retry (if any) coalesces onto this turn.
             connected = False
-            logger.warning(
-                "Lost the stream reader after %s",
-                format_time(time.monotonic() - started),
-            )
-        response = await task
-        replay = _capture_response(response)
+            elapsed = format_time(time.monotonic() - started)
+            logger.warning("Lost the stream reader after %s", elapsed)
+        replay = _capture_response(await task)
         # Release coalesced retries now rather than after the write to this reader.
         _finish_idempotent_attempt(request, replay)
-        if connected:
-            try:
-                await stream.write(
-                    replay.body
-                    if response.status < 400
-                    else dialect.stream_error(
-                        from_json(replay.body), status_code=response.status
-                    )
-                )
-                await stream.write_eof()
-            except ConnectionResetError:
-                logger.warning(
-                    "Lost the stream reader before the turn was served after %s",
-                    format_time(time.monotonic() - started),
-                )
-        return stream
+        if not connected:
+            return stream
+        status, body = replay.status, replay.body
+        if dialect is None:
+            # The gateway reply is already JSON. Wrap it without parsing it again.
+            body = b'{"type":"result","status":%d,"body":%s}\n' % (status, body)
+        elif status >= 400:
+            body = dialect.stream_error(from_json(body), status_code=status)
     finally:
         if not task.done():
-            logger.info(
-                "Cancelled the streamed turn after %s",
-                format_time(time.monotonic() - started),
-            )
+            elapsed = format_time(time.monotonic() - started)
+            logger.info("Cancelled the streamed turn after %s", elapsed)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-
-
-@web.middleware
-async def _isolate_log_scope(request: web.Request, handler) -> web.StreamResponse:
-    """A keep-alive connection serves its requests in one task: each request starts
-    unscoped, and its handler enters its rollout's scope when it adopts the session."""
-    with isolated():
-        return await handler(request)
+    try:
+        await stream.write(body)
+        await stream.write_eof()
+    except ConnectionResetError:
+        elapsed = format_time(time.monotonic() - started)
+        logger.warning(
+            "Lost the stream reader before the turn was served after %s", elapsed
+        )
+    return stream
 
 
 class InterceptionServer(Interception):
@@ -416,7 +1486,7 @@ class InterceptionServer(Interception):
         self._replacing: asyncio.Task | None = None
         self._lost_again = False
         """A tunnel was lost while a replacement was under way: replace it once more."""
-        self._tunnel_stack: contextlib.AsyncExitStack | None = None
+        self._tunnel_stack = contextlib.AsyncExitStack()
         """Holds the current tunnel open, apart from the server's stack so that a
         replacement closes the tunnel it replaces."""
         if self.tunnel is not None:
@@ -445,18 +1515,15 @@ class InterceptionServer(Interception):
                 movable = True
         if not movable:
             return
+        self._lost_again = True
         if self._replacing is None or self._replacing.done():
             self._replacing = asyncio.create_task(self._replace_tunnels())
-        else:
-            self._lost_again = True
 
     async def _replace_tunnels(self) -> None:
         """Replace the tunnel until no loss arrived while a replacement was under way."""
-        while True:
+        while self._lost_again:
             self._lost_again = False
             await self._replace_tunnel()
-            if not self._lost_again:
-                return
 
     async def _replace_tunnel(self) -> None:
         """Open a new tunnel to this server and reroute its movable rollouts to it. A
@@ -492,13 +1559,12 @@ class InterceptionServer(Interception):
                 )
                 session.release()
 
-        await asyncio.gather(
-            *(
-                move(session)
-                for session in list(self.sessions.values())
-                if session.reroute is not None and not session.released
-            )
-        )
+        movable = [
+            move(session)
+            for session in self.sessions.values()
+            if session.reroute is not None and not session.released
+        ]
+        await asyncio.gather(*movable)
 
     async def stop(self) -> None:
         if self._replacing is not None:
@@ -526,62 +1592,58 @@ class InterceptionServer(Interception):
             self._client_stack.push_async_callback(client.close)
         return client
 
-    def register(self, session: RolloutSession) -> tuple[str, str]:
+    def register(self, session: RolloutSession) -> Slot:
         """Register separate capabilities for model inference and private task state, and
         assign the session its server-owned model client."""
         if not self.healthy:
             raise TunnelError("interception tunnel lost")
         session.client = self._client(session.ctx.client)
-        model_secret = secrets.token_urlsafe(16)
-        state_secret = secrets.token_urlsafe(16)
-        self.sessions[model_secret] = session
+        slot = Slot(self, secrets.token_urlsafe(16), secrets.token_urlsafe(16))
+        self.sessions[slot.model_secret] = session
         if not session.judge_only:
-            self.state_sessions[state_secret] = session
+            self.state_sessions[slot.state_secret] = session
             self.state_routes[session.trace.id] = session
-            session.proxy_mcp = partial(self.proxy_mcp, model_secret)
-        return model_secret, state_secret
+        return slot
 
-    def unregister(self, model_secret: str, state_secret: str) -> None:
-        session = self.sessions.pop(model_secret, None)
-        self.state_sessions.pop(state_secret, None)
-        if session is not None:
-            if not session.judge_only:
-                session.proxy_mcp = None
-                self.state_routes.pop(session.trace.id, None)
-                for capability, route in list(self.mcp_routes.items()):
-                    if route.session is session:
-                        del self.mcp_routes[capability]
-            # The rollout concluded; its trace is sealed. Cancel straggler handlers
-            # (aiohttp keeps them alive past client death) so a slow upstream call
-            # can't commit a late turn onto the concluded trace.
-            session.release()
+    def unregister(self, slot: Slot) -> None:
+        session = self.sessions.pop(slot.model_secret, None)
+        self.state_sessions.pop(slot.state_secret, None)
+        if session is None:
+            return
+        if not session.judge_only:
+            self.state_routes.pop(session.trace.id, None)
+            for capability, route in list(self.mcp_routes.items()):
+                if route.session is session:
+                    del self.mcp_routes[capability]
+        # The rollout concluded; its trace is sealed. Cancel straggler handlers
+        # (aiohttp keeps them alive past client death) so a slow upstream call
+        # can't commit a late turn onto the concluded trace.
+        session.release()
 
     @asynccontextmanager
     async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
-        model_secret, state_secret = self.register(session)
+        slot = self.register(session)
         try:
-            yield self.base_url, model_secret, state_secret
+            yield slot
         finally:
-            self.unregister(model_secret, state_secret)
+            self.unregister(slot)
 
     @asynccontextmanager
-    async def proxy_mcp(self, model_secret: str, url: str) -> AsyncIterator[str]:
-        """Expose one fixed host backend with its own capability, revoked before reuse.
+    async def proxy_mcp(
+        self, model_secret: str, url: str, secret: str
+    ) -> AsyncIterator[str]:
+        """Expose one fixed host backend with a scoped path and bearer credential.
 
-        All harnesses accept URLs, including ACP consumers. A fresh URL capability
-        grants only this MCP endpoint, never the private task/state or model channels.
+        All harnesses accept URLs, including ACP consumers. The path and credential
+        grant only this MCP endpoint, never the private task/state or model channels.
         Only the launcher can register destinations; request paths cannot select one.
         """
         session = self.sessions[model_secret]
         capability = secrets.token_urlsafe(32)
         # Long-lived MCP streams use the consumer's timeout and rollout cancellation.
         # No redirects, environment proxies, cookies from other routes, or retries.
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(None, connect=5.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=8),
-            trust_env=False,
-        ) as client:
-            route = _MCPRoute(session, url, client)
+        async with _http_client(connect=5, keepalive=8) as client:
+            route = _MCPRoute(session, url, secret, client)
             self.mcp_routes[capability] = route
             try:
                 yield f"{self.base_url.rstrip('/')}/mcp/{capability}"
@@ -594,104 +1656,24 @@ class InterceptionServer(Interception):
 
     async def handle_mcp(self, request: web.Request) -> web.StreamResponse:
         route = self.mcp_routes.get(request.match_info["capability"])
-        if route is None or route.session.released:
-            return web.json_response({"error": "unauthorized"}, status=401)
+        if (
+            route is None
+            or route.session.released
+            or not authorized(request.raw_headers, route.secret)
+        ):
+            return _error("unauthorized", 401)
         handler = asyncio.current_task()
         assert handler is not None
         route.session.adopt(handler)
         route.handlers.add(handler)
-        pending = asyncio.create_task(self._forward_mcp(request, route))
         try:
-            # Model handlers intentionally survive disconnects for coalesced retries.
-            # MCP handlers must instead close even an idle SSE stream on disconnect.
-            while not pending.done():
-                await asyncio.wait({pending}, timeout=0.25)
-                if request.transport is None or request.transport.is_closing():
-                    raise asyncio.CancelledError
-            return await pending
+            # Never replace the registered URL's signed state query with the caller's.
+            forward = _forward_mcp(
+                request, route.client, route.url, secret=route.secret
+            )
+            return await _while_connected(request, forward)
         finally:
-            pending.cancel()
-            await run_shielded(asyncio.gather(pending, return_exceptions=True))
             route.handlers.discard(handler)
-
-    async def _forward_mcp(
-        self, request: web.Request, route: _MCPRoute
-    ) -> web.StreamResponse:
-        headers = httpx.Headers(request.headers.items())
-        blocked = _HOP_HEADERS | set(
-            map(str.strip, headers.get("connection", "").lower().split(","))
-        )
-        # aiohttp decodes incoming bodies; HTTPX supplies backend Host and framing.
-        for name in blocked | {"host", "content-length", "content-encoding"}:
-            headers.pop(name, None)
-        upstream = httpx.Request(
-            request.method,
-            httpx.URL(route.url).copy_with(
-                query=request.rel_url.raw_query_string.encode()
-            ),
-            headers=headers,
-            content=request.content.iter_any() if request.can_read_body else b"",
-        )
-        stream = web.StreamResponse()
-        response = None
-        try:
-            # send(Request) forwards only this request's headers, without stored cookies.
-            response = await route.client.send(upstream, stream=True)
-            stream.set_status(response.status_code)
-            blocked = _HOP_HEADERS | set(
-                map(
-                    str.strip, response.headers.get("connection", "").lower().split(",")
-                )
-            )
-            for name, value in response.headers.multi_items():
-                if name.lower() not in blocked:
-                    stream.headers.add(name, value)
-            await stream.prepare(request)
-            async for chunk in response.aiter_raw():
-                await stream.write(chunk)
-            await stream.write_eof()
-            return stream
-        except httpx.TransportError as error:
-            if stream.prepared:
-                # A truncated response is a failed call, never a successful partial result.
-                if request.transport is not None:
-                    request.transport.close()
-                return stream
-            return web.json_response(
-                {"error": "MCP backend unavailable"},
-                status=504 if isinstance(error, httpx.TimeoutException) else 502,
-            )
-        finally:
-            if response is not None:
-                await run_shielded(response.aclose())
-
-    def _handler_for(self, dialect: Dialect):
-        """Bind a route's dialect to the request handler — the route the SDK posts to is what
-        selects the wire format (see `dialects.DIALECTS`)."""
-
-        async def handler(request: web.Request) -> web.StreamResponse:
-            session = self.sessions.get(dialect.secret(request.headers))
-            try:
-                with session.waits() if session else contextlib.nullcontext():
-                    response = await self.handle_request(request, dialect)
-            except BaseException:
-                _finish_idempotent_attempt(request, None)
-                raise
-            replay = (
-                _capture_response(response)
-                if isinstance(response, web.Response)
-                else None
-            )
-            _finish_idempotent_attempt(request, replay)
-            return response
-
-        return handler
-
-    def _aux_handler_for(self, dialect: Dialect, route: str):
-        async def handler(request: web.Request) -> web.Response:
-            return await self.handle_aux(request, dialect, route)
-
-        return handler
 
     async def handle_health(self, request: web.Request) -> web.Response:
         response = web.Response(text="ok")
@@ -699,727 +1681,100 @@ class InterceptionServer(Interception):
         return response
 
     async def start(self) -> None:
-        app = web.Application(
-            client_max_size=MAX_REQUEST_BODY, middlewares=[_isolate_log_scope]
-        )
-        app.on_response_prepare.append(_mark_response)
+        app = web.Application(client_max_size=MAX_REQUEST_BODY)
         app.router.add_get(HEALTH_PATH, self.handle_health)
-        for dialect in DIALECTS:
-            for route in dialect.routes:
-                app.router.add_post(route, self._handler_for(dialect))
-            for aux in dialect.aux_routes:
-                app.router.add_post(aux, self._aux_handler_for(dialect, aux))
-        app.router.add_get("/v1/models", self.handle_models)
+        register_session_routes(
+            app,
+            self.sessions,
+            turn=self.handle_request,
+            metadata=self.handle_aux,
+            gateway=self,
+        )
         # Tool servers use a state-only capability; the model bearer cannot reach these.
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
-        app.router.add_post("/tool", self.handle_tool)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
         app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
-        # MCP paths are bearer capabilities, so do not write them to access logs.
-        self.runner = web.AppRunner(app, access_log=None)
-        await self.runner.setup()
-        self.stack.push_async_callback(self.runner.cleanup)
+        self.runner = await _setup_runner(app, self.stack)
         # Without a tunnel, local URL translation reaches an ephemeral loopback port.
         # Otherwise the tunnel determines the bind address and publishes it.
+        self.host = self.tunnel.bind_host if self.tunnel else "127.0.0.1"
+        bind_port = self.tunnel.bind_port if self.tunnel else 0
+        await web.TCPSite(self.runner, self.host, bind_port).start()
+        self.port = self.runner.addresses[0][1]
+        address = f"http://{self.host}:{self.port}"
+        logger.info("Started interception server url=%s", address)
+        self.stack.callback(logger.info, "Stopped interception server url=%s", address)
         if self.tunnel is None:
-            self.host, bind_port = "127.0.0.1", 0
+            self.base_url = address
         else:
-            self.host, bind_port = self.tunnel.bind_host, self.tunnel.bind_port
-        site = web.TCPSite(self.runner, self.host, bind_port)
-        await site.start()
-        self.port = site._server.sockets[0].getsockname()[1]  # actual bound port
-        logger.info(
-            "Started interception server url=http://%s:%d", self.host, self.port
-        )
-        self.stack.callback(
-            logger.info,
-            "Stopped interception server url=http://%s:%d",
-            self.host,
-            self.port,
-        )
-        if self.tunnel is None:
-            self.base_url = f"http://127.0.0.1:{self.port}"
-        else:
-            self.stack.push_async_callback(self._close_tunnel)
+            self.stack.push_async_callback(self._tunnel_stack.aclose)
             self.base_url = await self._expose()
 
     async def _expose(self) -> str:
         """Open a tunnel to this server. The tunnel it replaces is closed first: a lost
         tunnel's frpc would otherwise run until the server stops."""
         assert self.tunnel is not None
-        await self._close_tunnel()
-        stack = contextlib.AsyncExitStack()
-        url = await stack.enter_async_context(self.tunnel.expose(self.port))
-        self._tunnel_stack = stack
-        return url
-
-    async def _close_tunnel(self) -> None:
-        stack, self._tunnel_stack = self._tunnel_stack, None
-        if stack is not None:
-            await stack.aclose()
-
-    def _fail(
-        self,
-        session: RolloutSession,
-        dialect: Dialect,
-        error: RolloutError,
-    ) -> web.Response:
-        """Stash a model-turn-adjacent failure so the rollout re-raises it as the real
-        cause, and report it to the harness as an HTTP error."""
-        session.error = error
-        logger.warning("Failed turn - %s: %s", type(error).__name__, clip(str(error)))
-        return _error_response(
-            dialect, str(error), status=getattr(error, "status_code", 502)
+        await self._tunnel_stack.aclose()
+        return await self._tunnel_stack.enter_async_context(
+            self.tunnel.expose(self.port)
         )
-
-    async def _abort(self, session: RolloutSession, error: RolloutError) -> NoReturn:
-        """End the rollout's segment with a request hook's failure. The harness gets no
-        reply: the rollout cancels its turn, and releasing the session cancels this
-        handler."""
-        logger.warning(
-            "rollout %s failed: %s: %s", session.trace.id, type(error).__name__, error
-        )
-        session.abort(error)
-        await asyncio.get_running_loop().create_future()
-        raise AssertionError("unreachable")
-
-    def mediate_capabilities(
-        self, session: RolloutSession, dialect: Dialect, body: dict
-    ) -> tuple[dict, list[str]]:
-        policy = (
-            session.network_policy_source()
-            if session.network_policy_source is not None
-            else session.network_policy
-        )
-        if not policy.network_restricted:
-            return body, []
-        mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
-        capabilities = list(dict.fromkeys(capabilities))
-        if capabilities:
-            logger.warning(
-                "Removed provider content or capabilities that the network policy "
-                "blocks or cannot enforce paths=%s",
-                ",".join(capabilities),
-            )
-        return mediated, capabilities
-
-    async def handle_tool(self, request: web.Request) -> web.Response:
-        """`POST /tool`: the harness's gate asks whether to run a tool call — its
-        `{tool_call_id, name, arguments}` in, the verdict of `RolloutSession.decide_tool`
-        out. The model bearer keys it: it never alters what the model already received."""
-        session = self.sessions.get(
-            request.headers.get("Authorization", "").removeprefix("Bearer ")
-        )
-        if session is None or session.judge_only:
-            return web.json_response({"error": "unauthorized"}, status=401)
-        session.adopt(asyncio.current_task())
-        if session.released:
-            return web.json_response({"error": "rollout concluded"}, status=409)
-        body = from_json(await request.read())
-        with session.waits():
-            await session.flowing.wait()
-            try:
-                # A verdict's request hooks can write to the trace while a snapshot
-                # begins: it records the trace only once they are done, and the box
-                # gets the verdict only once it runs again.
-                with session.committing():
-                    verdict = await session.decide_tool(
-                        str(body.get("tool_call_id", "")),
-                        body.get("name"),
-                        body.get("arguments"),
-                        codex_thread_id=body.get("codex_thread_id"),
-                    )
-            except RolloutError as error:
-                session.error = error
-                await session.flowing.wait()
-                return web.json_response({"error": str(error)}, status=400)
-            await session.flowing.wait()
-            return web.json_response(verdict)
-
-    def record_call(
-        self,
-        session: RolloutSession,
-        dialect: Dialect,
-        request: dict | None,
-        started: float,
-        *,
-        node: int | None = None,
-        streaming: bool = False,
-        finish_reason: "FinishReason" = None,
-        usage: "Usage | None" = None,
-        error: BaseException | None = None,
-        policy_paths: list[str] | None = None,
-        acp: ACPInfo | None = None,
-    ) -> None:
-        """Append one provider exchange to the trace's per-call records (`Trace.calls`):
-        the model + effective settings that went upstream, timing, and — when the call
-        committed no turn — the error, coupled to the exchange that raised it. Called
-        once per real exchange; replayed/coalesced SDK retries never reach it."""
-        if (
-            session.released
-        ):  # the trace is sealed — a straggler exchange isn't recorded
-            return
-        sampling = None
-        if request is not None:
-            try:
-                sampling = dialect.parse_sampling(request)
-            except ValidationError:
-                # A malformed harness knob must not kill recording (this runs in the
-                # exchange's `finally`); the provider rejects the request on its own.
-                logger.warning("Could not record call settings", exc_info=True)
-        call = ModelCall(
-            node=node,
-            model=request.get("model") if request is not None else None,
-            sampling=sampling,
-            endpoint=dialect.resolve_upstream_path(
-                str(request.get("model") or ""), streaming=streaming
-            )
-            if request is not None
-            else dialect.upstream_path,
-            finish_reason=finish_reason,
-            usage=usage,
-            time=TimeSpan(start=started, end=time.time()),
-            error=None if error is None else Error.from_exception(error),
-            policy=PolicyEvent(
-                code=PROVIDER_CAPABILITY_POLICY_CODE,
-                paths=policy_paths,
-            )
-            if policy_paths
-            else None,
-            acp=acp,
-        )
-        session.trace.calls.append(call)
-        if not session.judge_only and session.limits.turn_capped(call):
-            session.trace.stop("max_turn_tokens")
-        session.trace.notify()
 
     async def handle_request(
-        self, request: web.Request, dialect: Dialect
+        self, request: web.Request, session: RolloutSession, dialect: Dialect
     ) -> web.StreamResponse:
-        session = self.sessions.get(dialect.secret(request.headers))
-        if session is None:
-            logger.warning("Rejected an unauthorized request")
-            return _error_response(dialect, "unauthorized", status=401)
-        session.adopt(asyncio.current_task())
-        started = time.monotonic()
         try:
-            raw = await request.read()
-        except ConnectionError:
-            # Client dropped mid-upload.
+            prepared = await _begin_harness_request(
+                request, session, dialect, evaluator=self
+            )
+        except RolloutError as error:
+            # End the segment on hook failure without replying to the harness.
+            # Releasing the session cancels this handler.
             logger.warning(
-                "Lost the request body after %s received=%d/%s bytes",
-                format_time(time.monotonic() - started),
-                request.content.total_bytes,
-                request.content_length or "?",
+                "rollout %s failed: %s: %s",
+                session.trace.id,
+                type(error).__name__,
+                error,
             )
-            raise
-        try:
-            body = from_json(raw)
-        except ValueError:
-            body = json.loads(raw)
-        codex_request_kind = (
-            _codex_request_kind(request.headers, body)
-            if session.codex_version and dialect.name == "responses"
-            else None
+            session.abort(error)
+            return await asyncio.get_running_loop().create_future()
+        if isinstance(prepared, web.StreamResponse):
+            return prepared
+        return await prepared.exchange.sample(
+            prepared.body, prepared.turn, prepared.policy_paths, hooks=prepared
         )
-        # One context for the whole request: a route updated while it is in flight applies
-        # from the next request, never to half of this one.
-        ctx = session.ctx
-        session.route.dialect = dialect
-        session.client = client = self._client(ctx.client)
-        model = ctx.model or dialect.request_model(request, body)
-        if not isinstance(model, str) or not model:
-            return _error_response(dialect, "model is required", status=400)
-        body = dialect.apply_overrides(
-            body, model, ctx.sampling, authoritative=not session.judge_only
-        )
-        # Before parsing: rewrites, replay and the trace all address messages by position.
-        body = await client.order_request(dialect, body, ctx.sampling)
-        streaming = dialect.streaming(body, request.path)
-        # A streamed request is served whole once its turn commits: the eval client's
-        # provider stream is read to the end, and the train client generates the response.
-        relay = streaming and not isinstance(ctx.client, TrainClientConfig)
-        req_hash = await _request_digest(raw)
-        # Keep `read()` for aiohttp's size guard, then release its cache and our local
-        # alias after parsing so the wire body does not survive model inference.
-        request._read_bytes = None
-        del raw
-        try:
-            acp, upstream_headers = extract_acp_info(request.headers)
-        except ValueError as error:
-            return _error_response(dialect, str(error), status=400)
-        upstream_session_id = routing_session_id(
-            session.trace.id, acp.agent_session_id if acp is not None else None
-        )
-        logger.debug(
-            "Received %s request stream=%s retry=%s",
-            request.path,
-            streaming,
-            request.headers.get(RETRY_COUNT_HEADER, "0"),
-        )
-        # Graph atomicity under retries: one logical buffered call must commit at most
-        # one turn. An explicit key identifies that call directly; only the SDK's retry
-        # marker activates body-digest replay, since an unmarked repeated body can be a
-        # legitimate later turn. A call is recorded under both: a box's relay keys each
-        # request it forwards, and the SDK's own retry of it comes with a new key.
-        retried = is_retried_request(request.headers)
-        idempotent: IdempotentRequest | None = None
-        idempotency_key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
-        binding = (request.path, req_hash)
-        digest_key = f"retry:{request.path}:{req_hash.hex()}"
-        keys: tuple[str, ...] = (digest_key,)
-        if idempotency_key:
-            keys = (f"explicit:{idempotency_key}", digest_key)
-            # This key identifies the harness-to-interception hop. The server owns its
-            # replay semantics, and the body has since been rewritten with rollout model
-            # and sampling overrides, so never expose the local key to the provider.
-            upstream_headers = {
-                name: value
-                for name, value in upstream_headers.items()
-                if name.lower() != IDEMPOTENCY_KEY_HEADER.lower()
-            }
-        # The request's own key: the explicit one when the harness sent it.
-        replay_key = keys[0]
-
-        now = time.monotonic()
-        _prune_idempotent_requests(session, now)
-        if idempotency_key:
-            idempotent = session.idempotent_requests.get(keys[0])
-        if idempotent is None and retried:
-            idempotent = session.idempotent_requests.get(digest_key)
-        if idempotent is not None and idempotent.binding != binding:
-            return _error_response(
-                dialect,
-                "Idempotency-Key was reused with a different request",
-                status=400,
-            )
-        if idempotent is not None and idempotent.response is not None:
-            logger.debug("Replayed an idempotent request")
-            idempotent.completed_at = now
-            await session.flowing.wait()
-            idempotent.sent = True
-            idempotent.completed_at = time.monotonic()
-            return _replay_response(idempotent.response)
-
-        if not session.judge_only:
-            try:
-                if isinstance(dialect, ChatDialect) and isinstance(
-                    body.get("messages"), list
-                ):
-                    model_request = dialect.parse_request(body, session.last_request)
-                    session.last_request = (
-                        [
-                            dict(raw) if isinstance(raw, dict) else raw
-                            for raw in body["messages"]
-                        ],
-                        list(model_request.messages),
-                    )
-                else:
-                    model_request = dialect.parse_request(body)
-            except ValueError as error:
-                # Like a reply, an error must not reach a box a snapshot is stopping.
-                await session.flowing.wait()
-                return _error_response(dialect, str(error), status=400)
-        if session.released:
-            return _error_response(dialect, "rollout concluded", status=409)
-        if not session.judge_only and session.stopped:
-            await session.flowing.wait()
-            return _error_response(
-                dialect, f"rollout stopped: {session.trace.stop_condition}", status=400
-            )
-        if idempotent is None:
-            idempotent = IdempotentRequest(binding=binding)
-        for key in keys:
-            session.idempotent_requests[key] = idempotent
-
-        async def coalesced(
-            inflight: "asyncio.Future[ReplayResponse | None]",
-        ) -> web.Response:
-            logger.debug("Coalesced a retry onto the in-flight turn")
-            response = await asyncio.shield(inflight)
-            if response is None:
-                return _error_response(dialect, "upstream attempt failed", status=503)
-            await session.flowing.wait()
-            idempotent.sent = True
-            idempotent.completed_at = time.monotonic()
-            return _replay_response(response)
-
-        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.StreamResponse]:
-            if streaming:
-                return _buffered_stream(request, dialect, pending)
-            return pending
-
-        if idempotent.inflight is not None:
-            return await respond(coalesced(idempotent.inflight))
-        future: asyncio.Future[ReplayResponse | None] = (
-            asyncio.get_running_loop().create_future()
-        )
-        idempotent.inflight = future
-        request[_IDEMPOTENT_ATTEMPT] = _IdempotentAttempt(
-            session=session,
-            keys=keys,
-            request=idempotent,
-            future=future,
-        )
-
-        def serve(response: Response, events: bytes | None) -> web.Response:
-            if streaming:
-                # The committed turn as SSE: the provider's own events when relayed
-                # unchanged, else framed from the response (training generates it whole,
-                # and a hook may have rewritten a relayed one).
-                served = web.Response(
-                    body=events
-                    if events is not None
-                    else b"".join(dialect.stream_events(response.raw or {})),
-                    content_type="text/event-stream",
-                )
-            else:
-                served = _completion_response(response.raw)
-            idempotent.response = _capture_response(served)
-            idempotent.completed_at = time.monotonic()
-            return served
-
-        async def call_upstream(
-            body: dict, turn: graph.PendingTurn | None = None
-        ) -> tuple[Response, bytes | None]:
-            if relay:
-                reply = await client.relay(
-                    dialect,
-                    body,
-                    headers=upstream_headers,
-                    session_id=upstream_session_id,
-                )
-                return await _collect_stream(dialect, reply)
-            return (
-                await client.get_response(
-                    dialect,
-                    body,
-                    ctx.sampling,
-                    headers=upstream_headers,
-                    session_id=upstream_session_id,
-                    turn=turn,
-                ),
-                None,
-            )
-
-        if session.judge_only:
-            body, policy_paths = self.mediate_capabilities(session, dialect, body)
-
-            async def sample_judge() -> web.Response:
-                call_response: Response | None = None
-                error: BaseException | None = None
-                started = time.time()
-                try:
-                    call_response, events = await call_upstream(body)
-                    if session.released:
-                        return _error_response(dialect, "scoring concluded", status=409)
-                    return serve(call_response, events)
-                except Exception as e:  # noqa: BLE001 - surface as an API error
-                    error = e
-                    logger.warning(
-                        "Judge call failed - %s: %s", type(e).__name__, clip(str(e))
-                    )
-                    return _error_response(
-                        dialect, str(e), status=getattr(e, "status_code", 502)
-                    )
-                except BaseException as e:
-                    error = e
-                    raise
-                finally:
-                    if not session.released:
-                        if call_response is not None:
-                            session.trace.record_judge_call(
-                                name="scoring_judge",
-                                request=body,
-                                response=call_response,
-                            )
-                        session.trace.info.setdefault(
-                            "scoring_diagnostics", {}
-                        ).setdefault("judge", []).append(
-                            {
-                                "model": body["model"],
-                                "endpoint": dialect.resolve_upstream_path(
-                                    str(body.get("model") or ""), streaming=streaming
-                                ),
-                                "duration": time.time() - started,
-                                "policy_paths": policy_paths,
-                                "error": str(error) if error is not None else None,
-                            }
-                        )
-                        session.trace.notify()
-
-            return await respond(sample_judge())
-
-        try:
-            refused = await session.refused()
-            if refused is not None:
-                await session.flowing.wait()
-                return _error_response(
-                    dialect, f"rollout stopped: {refused}", status=400
-                )
-            original_request = model_request
-            harness_history = original_request.messages
-            model_request, request_rewrites, stopped = await session.rewrite_request(
-                model_request, dialect=dialect.name
-            )
-            session.stage_rewrites(replay_key, request_rewrites)
-            # A pinned tool result changes the request without a fresh record.
-            if stopped is None and model_request != original_request:
-                dialect.rewrite_request(body, original_request, model_request)
-                # Match future receipts against the prompt the harness will replay.
-                # It retains its own user messages. We reapply pinned tool results.
-                harness_history = [
-                    after if isinstance(after, ToolMessage) else before
-                    for before, after in zip(
-                        original_request.messages, model_request.messages, strict=True
-                    )
-                ]
-        except RolloutError as error:
-            return await self._abort(session, error)
-        except Exception as error:  # noqa: BLE001 - surface task hook failures
-            return await self._abort(
-                session,
-                TaskError(
-                    f"model boundary hook failed: {type(error).__name__}: {error}"
-                ),
-            )
-        except BaseException:
-            raise
-        if stopped is not None:
-            # After any snapshot under way: it records the trace from before the stop,
-            # and the box it stops has not seen the stop either.
-            await session.flowing.wait()
-            stop_name, stop_info = stopped
-            turn = graph.prepare_turn(
-                session.trace, model_request.messages, model_request.tools, dialect.name
-            )
-            session.commit_rewrites(
-                turn, turn.commit_prompt(), request_rewrites, replay_key=replay_key
-            )
-            session.trace.stop(stop_name, info=stop_info)
-            return _error_response(dialect, f"rollout stopped: {stop_name}", status=400)
-
-        pre_mediation_request = model_request
-        try:
-            body, policy_paths = self.mediate_capabilities(session, dialect, body)
-            # Restricted mediation can mutate the body without reporting policy paths.
-            if request_rewrites or session.network_policy.network_restricted:
-                model_request = dialect.parse_request(body)
-            turn = graph.prepare_turn(
-                session.trace, model_request.messages, model_request.tools, dialect.name
-            )
-        except ValueError as error:
-            await session.flowing.wait()
-            return _error_response(dialect, str(error), status=400)
-        except RolloutError as error:
-            await session.flowing.wait()
-            return self._fail(session, dialect, error)
-        # The tail is what the harness added since the last turn (tool results, user
-        # turns): live watchers see it now rather than with the model's reply.
-        session.trace.preview(turn, turn.tail)
-        if session.on_turn_input is not None:
-            on_input, session.on_turn_input = session.on_turn_input, None
-            on_input()
-
-        async def sample() -> web.Response:
-            session.error = None
-            call_response: Response | None = None
-            events: bytes | None = None
-            served: web.Response | None = None
-            node: int | None = None
-            error: Exception | None = None
-            started = time.time()
-            try:
-                try:
-                    call_response, events = await call_upstream(body, turn)
-                    usage = call_response.usage
-                    logger.debug(
-                        "Served turn in %s tool_calls=%d%s",
-                        format_time(time.time() - started),
-                        len(call_response.message.tool_calls or []),
-                        f" input_tokens={usage.input_tokens}"
-                        f" output_tokens={usage.completion_tokens}"
-                        if usage is not None
-                        else "",
-                    )
-                    if session.released:  # concluded while sampling — seal holds
-                        return _error_response(dialect, "rollout concluded", status=409)
-                    response_rewrites = []
-                    stopped = None
-                    if session.response_interceptors or session.response_stops:
-                        sampled = call_response
-                        (
-                            call_response,
-                            response_rewrites,
-                            stopped,
-                        ) = await session.rewrite_response(call_response)
-                        if response_rewrites:
-                            events = None
-                            assert call_response.raw is not None
-                            dialect.rewrite_response(
-                                call_response.raw, call_response.message.content or ""
-                            )
-                            raw_response = call_response.raw
-                            call_response = dialect.parse_response(
-                                dialect.validate_response(raw_response)
-                            )
-                            call_response.raw = raw_response
-                            # Re-parsing the wire reply loses training streams. A
-                            # finish-only edit still delivers the sampled message.
-                            # Never attach the old tokens to replacement text.
-                            if (
-                                sampled.tokens is not None
-                                and call_response.message == sampled.message
-                            ):
-                                call_response.tokens = sampled.tokens
-                    if session.stopped:
-                        return _error_response(
-                            dialect,
-                            f"rollout stopped: {session.trace.stop_condition}",
-                            status=400,
-                        )
-                    # A snapshot records the trace only outside this block: a reply on
-                    # the trace is then always one a box can be sent again.
-                    with session.committing():
-                        node = turn.commit(call_response)
-                        idempotent.node = node
-                        session.commit_rewrites(
-                            turn,
-                            session.trace.nodes[node].parent,
-                            request_rewrites,
-                            response_rewrites,
-                            node,
-                            pre_request=pre_mediation_request,
-                            replay_key=replay_key,
-                        )
-                        if stopped is None:
-                            stopped = await session.gate_tool_calls(
-                                node,
-                                dialect.name,
-                                harness_history,
-                                codex_request_kind=codex_request_kind,
-                                codex_thread_id=(
-                                    request.headers.get("thread-id")
-                                    or request.headers.get("thread_id")
-                                ),
-                            )
-                        if stopped is not None:
-                            stop_name, stop_info = stopped
-                            session.trace.stop(stop_name, info=stop_info)
-                            return _error_response(
-                                dialect, f"rollout stopped: {stop_name}", status=400
-                            )
-                        served = serve(call_response, events)
-                except RolloutError as e:
-                    # Stash the real cause; the rollout re-raises it after the harness returns.
-                    # Relay the provider's status so the harness SDK retries 5xx/429 and not 4xx.
-                    error = e
-                    session.error = e
-                    logger.warning(
-                        "Model call failed - %s: %s", type(e).__name__, clip(str(e))
-                    )
-                    return _error_response(
-                        dialect, str(e), status=getattr(e, "status_code", 502)
-                    )
-                except Exception as e:  # noqa: BLE001 - surface as an API error
-                    error = e
-                    logger.warning(
-                        "Model call failed - %s: %s", type(e).__name__, clip(str(e))
-                    )
-                    return _error_response(dialect, str(e), status=502)
-                except BaseException as e:
-                    # A cancelled exchange (harness disconnect, shutdown) is still
-                    # recorded, coupled to its cancellation.
-                    error = e
-                    raise
-            finally:
-                if node is None:
-                    turn.abandon()
-                # The turn's one per-exchange record: settings, timing, outcome,
-                # and the error that ended it (if any).
-                self.record_call(
-                    session,
-                    dialect,
-                    body,
-                    started,
-                    node=node,
-                    streaming=streaming,
-                    finish_reason=call_response.finish_reason
-                    if call_response
-                    else None,
-                    usage=call_response.usage if call_response else None,
-                    error=error,
-                    policy_paths=policy_paths,
-                    acp=acp,
-                )
-            assert served is not None
-            return served
-
-        async def answer() -> web.Response:
-            reply = await sample()
-            # A memory snapshot under way must not see this reply reach the box, be it
-            # the turn's reply or an error.
-            await session.flowing.wait()
-            idempotent.sent = True
-            # The checkpoint's replay window counts from the send: a hold can keep a
-            # finished reply back for minutes.
-            idempotent.completed_at = time.monotonic()
-            return reply
-
-        return await respond(answer())
 
     async def handle_aux(
-        self, request: web.Request, dialect: Dialect, route: str
+        self, request: web.Request, session: RolloutSession, dialect: Dialect
     ) -> web.Response:
-        """A non-model-turn side request (an `aux_route`, e.g. Anthropic's `count_tokens`):
-        relayed as native JSON, never recorded on the trace."""
-        session = self.sessions.get(dialect.secret(request.headers))
-        if session is None:
-            return _error_response(dialect, "unauthorized", status=401)
-        session.adopt(asyncio.current_task())
-        logger.debug("Received %s request", route)
+        """Model metadata and token counts never produce a trace turn."""
+        if request.method != "POST":
+            return await self.handle_models(session, dialect)
         try:
             body = await request.json()
             ctx = session.ctx
             model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
-            body = self.mediate_capabilities(session, dialect, body)[0]
-            result = await self._client(ctx.client).relay_aux(
-                dialect,
-                dialect.resolve_upstream_path(model, route=route),
-                body,
-                headers=request.headers,
+            body = _mediate_session_capabilities(session, dialect, body)[0]
+            client = self._client(ctx.client)
+            path = dialect.resolve_upstream_path(model, route=request.path)
+            result = await client.relay_aux(
+                dialect, path, body, headers=request.headers
             )
         except RolloutError as e:
             # An aux call isn't a model turn, so don't clobber a pending turn error.
             session.error = session.error or e
-            logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
-            return _error_response(
-                dialect, str(e), status=getattr(e, "status_code", 502)
-            )
+            return _failure("Aux call", e, dialect, getattr(e, "status_code", 502))
         except Exception as e:  # noqa: BLE001 - surface auxiliary relay failures
-            logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
-            return _error_response(dialect, str(e), status=502)
+            return _failure("Aux call", e, dialect)
         return web.json_response(result)
 
-    async def handle_models(self, request: web.Request) -> web.Response:
-        """`GET /v1/models`: relay the upstream model listing so agent loops can read a
-        provider context-window extension (e.g. vLLM's `max_model_len`). The path is shared
-        by every dialect; only the auth carrier differs, so the bearer is tried per dialect.
-        A pure relay from the session's endpoint config — never recorded on the trace, and a
-        failure never fails the rollout."""
-        for dialect in DIALECTS:
-            session = self.sessions.get(dialect.secret(request.headers))
-            if session is not None:
-                break
-        else:
-            return web.json_response({"error": "unauthorized"}, status=401)
-        session.adopt(asyncio.current_task())
-        logger.debug("Received /v1/models request")
+    async def handle_models(
+        self, session: RolloutSession, dialect: Dialect
+    ) -> web.Response:
         config = session.ctx.client
         headers = httpx.Headers(resolve_headers(config))
         headers.update(dialect.auth_headers(resolve_api_key(config)))
@@ -1433,10 +1788,7 @@ class InterceptionServer(Interception):
                 join_url(config.base_url, "/v1/models"), headers=headers
             )
         except httpx.HTTPError as e:
-            logger.warning(
-                "Models call failed - %s: %s", type(e).__name__, clip(str(e))
-            )
-            return _error_response(dialect, str(e), status=502)
+            return _failure("Models call", e, dialect)
         return web.Response(
             body=upstream.content,
             status=upstream.status_code,
@@ -1447,8 +1799,7 @@ class InterceptionServer(Interception):
         self, request: web.Request, *, allow_service: bool = False
     ) -> RolloutSession | None:
         """Resolve a private state bearer, or a trusted shared server plus route id."""
-        auth = request.headers.get("Authorization", "")
-        secret = auth[len("Bearer ") :] if auth.startswith("Bearer ") else ""
+        secret = _bearer_token(request)
         session = self.state_sessions.get(secret)
         if session is None and allow_service and secret in self.state_service_secrets:
             session = self.state_routes.get(
@@ -1463,12 +1814,11 @@ class InterceptionServer(Interception):
         `@vf.tool` call, so it sees writes from the other servers)."""
         session = self._session_for(request, allow_service=True)
         if session is None:
-            return web.json_response({"error": "unauthorized"}, status=401)
+            return _error("unauthorized", 401)
         logger.debug("Received GET /state request")
-        state = session.trace.state
         return web.Response(
             # TypeAdapter emits UTF-8 bytes directly, avoiding a JSON str copy in aiohttp.
-            body=session.state_adapter.dump_json(state),
+            body=session.state_adapter.dump_json(session.trace.state),
             content_type="application/json",
             charset="utf-8",
         )
@@ -1478,14 +1828,11 @@ class InterceptionServer(Interception):
         `setup_task` for this rollout — keyed by its private state bearer."""
         session = self._session_for(request)
         if session is None:
-            return web.json_response({"error": "unauthorized"}, status=401)
+            return _error("unauthorized", 401)
         logger.debug("Received GET /task request")
         task = session.trace.task.data
         return web.json_response(
-            {
-                "cls": f"{type(task).__module__}:{type(task).__qualname__}",
-                "task": task.model_dump_json(),
-            }
+            {"cls": _symbol_ref(task), "task": task.model_dump_json()}
         )
 
     async def handle_state_put(self, request: web.Request) -> web.Response:
@@ -1494,21 +1841,17 @@ class InterceptionServer(Interception):
         its own `@stop` (run in `RolloutSession.refused` before each model call)."""
         session = self._session_for(request, allow_service=True)
         if session is None:
-            return web.json_response({"error": "unauthorized"}, status=401)
+            return _error("unauthorized", 401)
         logger.debug("Received PUT /state request")
-        state_cls = type(session.trace.state)
-        raw = await request.read()
         try:
-            new_state = session.state_adapter.validate_json(raw)
+            new_state = session.state_adapter.validate_json(await request.read())
         except ValidationError as e:
-            # Reject malformed, over-nested, or mismatched state before it enters the shared channel.
             logger.warning("Rejected PUT /state - %s", clip(str(e)))
-            return web.json_response(
-                {"error": f"invalid state PUT for {state_cls.__name__}: {e}"},
-                status=400,
+            return _error(
+                f"invalid state PUT for {type(session.trace.state).__name__}: {e}"
             )
         await session.flowing.wait()
         if session.released:  # the trace is sealed — a straggler write must not land
-            return web.json_response({"error": "rollout concluded"}, status=409)
+            return _error("rollout concluded", 409)
         session.trace.state = new_state
         return web.json_response({"ok": True})

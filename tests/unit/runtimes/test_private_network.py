@@ -1,11 +1,13 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.errors import ToolsetError
+from verifiers.v1.interception import Slot
 from verifiers.v1.mcp import launch
 from verifiers.v1.runtimes import (
     DockerBackend,
@@ -16,9 +18,7 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.backends import prime
 from verifiers.v1.runtimes.strategies import (
-    _ColocatedDeployment,
     _ContainerDeployment,
-    _deployment_strategy,
     _PrivateNetworkDeployment,
 )
 
@@ -40,7 +40,7 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
     ]
     vms = private_network.tool_vms
     assert vms(toolsets, PrimeConfig(), borrowed=False) == {"atlas": ATLAS}
-    # Without an owned Prime workspace, servers keep their published port.
+    # A task-scoped remote server requires an owned Prime workspace.
     for workspace, borrowed in [
         (DockerConfig(), False),
         (PrimeConfig(), True),
@@ -54,23 +54,24 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         )
 
 
-def test_the_deployment_joins_tool_vms_over_a_private_network():
+def test_the_deployment_joins_tool_vms_over_a_private_network(monkeypatch):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    workspace = PrimeBackend(PrimeConfig())
     assert isinstance(
-        _deployment_strategy(PrimeBackend, None, {"atlas": ATLAS}),
+        workspace.deploy(tool_vms={"atlas": ATLAS})._strategy,
         _PrivateNetworkDeployment,
     )
-    assert isinstance(
-        _deployment_strategy(PrimeBackend, None, {}), _ColocatedDeployment
-    )
+    assert isinstance(workspace.deploy()._strategy, _PrivateNetworkDeployment)
     spec = vf.ComposeSpec("task")
-    assert isinstance(_deployment_strategy(DockerBackend, spec), _ContainerDeployment)
+    docker = DockerBackend(DockerConfig())
+    assert isinstance(docker.deploy(spec=spec)._strategy, _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
     workspace = SimpleNamespace(config=DockerConfig())
 
     async def enter():
-        async with private_network.private_network(workspace, {"atlas": ATLAS}, None):
+        async with private_network.private_network(workspace, {"atlas": ATLAS}):
             pass
 
     with pytest.raises(TypeError, match="needs the workspace on Prime, not docker"):
@@ -98,7 +99,7 @@ def boot(monkeypatch, members):
     async def leased_client():
         yield FakeLanClient(events)
 
-    async def start_gang(cls, backends, **kwargs):
+    async def start_gang(cls, backends):
         for backend in backends:
             events.append(("boot", backend.name, backend.config, backend.lan))
         raise RuntimeError("booted")
@@ -109,7 +110,7 @@ def boot(monkeypatch, members):
     workspace = PrimeBackend(PrimeConfig(allow=[]), name="ws")
 
     async def enter():
-        async with private_network.private_network(workspace, members, workspace.start):
+        async with private_network.private_network(workspace, members):
             pass
 
     with pytest.raises(RuntimeError, match="booted"):
@@ -154,26 +155,47 @@ def test_a_tool_vm_keeps_only_its_state_channel_and_the_harness_its_routes():
         def host_url(url):
             return url.replace("http://127.0.0.1:9000", "https://tunnel.example")
 
-        return SimpleNamespace(prepare_execution=prepare_execution, host_url=host_url)
+        @asynccontextmanager
+        async def workspace_network(policy, routes, *, borrowed=False):
+            applied.append((f"{name}:workspace", routes))
+            yield
+
+        return SimpleNamespace(
+            prepare_execution=prepare_execution,
+            host_url=host_url,
+            workspace_network=workspace_network,
+            config=PrimeConfig(),
+        )
 
     strategy = _PrivateNetworkDeployment()
+    main = backend("main")
     deployment = SimpleNamespace(
-        target_backends={"main": backend("main"), "forth": backend("forth")}
+        harness_backend=backend("harness"),
+        execution_backend=main,
+        borrowed_runtime=None,
+        resources=AsyncExitStack(),
+        target_backends={"main": main, "forth": backend("forth")},
     )
     # The harness reaches the model and a remote tool server; the tool VM needs neither.
     routes = ["https://tunnel.example/v1", "https://tools.example/mcp"]
     asyncio.run(
         strategy.prepare_execution(
-            deployment, routes, state_route="http://127.0.0.1:9000/state"
+            deployment,
+            routes,
+            state_route="http://127.0.0.1:9000/state",
+            control_routes=["https://tunnel.example"],
         )
     )
     assert sorted(applied) == [
         ("forth", ["https://tunnel.example/state"]),
-        ("main", routes),
+        ("harness", routes),
+        ("main:workspace", ["https://tunnel.example"]),
     ]
 
 
 def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
+    from verifiers.v1.runtimes.deployment import Deployment
+
     events = []
 
     async def stop():
@@ -184,35 +206,53 @@ def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
         raise RuntimeError("network deletion failed")
 
     strategy = _PrivateNetworkDeployment()
-    strategy._services = SimpleNamespace(aclose=aclose)
-    deployment = SimpleNamespace(execution_backend=SimpleNamespace(stop=stop))
+    deployment = Deployment.__new__(Deployment)
+    deployment.resources = AsyncExitStack()
+    deployment.resources.push_async_callback(aclose)
+    deployment._strategy = strategy
+    deployment.borrowed_runtime = None
+    deployment.harness_backend = None
+    deployment.execution_backend = SimpleNamespace(stop=stop)  # type: ignore[assignment]
 
     # As Compose stops its workspace, before finalize_services reads the targets.
-    asyncio.run(strategy.stop_execution(deployment))
+    asyncio.run(deployment.stop_execution())
     assert events == ["workspace stopped"]
 
     # A failed tool VM or network release neither skips the workspace's nor raises.
     events.clear()
-    asyncio.run(strategy.prepare_verifier(deployment))
-    assert events == ["workspace stopped", "tool VMs released"]
+    asyncio.run(deployment.prepare_verifier())
+    assert events == ["tool VMs released"]
 
 
-def served_url(monkeypatch, server, **kwargs):
+def served_url(monkeypatch, server, *, hosts=None, placements=(), services=()):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    workspace = PrimeBackend(PrimeConfig())
+    deployment = workspace.deploy(
+        spec=vf.ServicesSpec(dict.fromkeys(services, ATLAS)) if services else None,
+        tool_vms=dict.fromkeys(placements, FORTH),
+    )
+    deployment.hosts = hosts or {}
+    deployment.target_backends = {
+        "main": workspace,
+        **{name: PrimeBackend(ATLAS) for name in (*placements, *services)},
+    }
+
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
         return 1234
 
+    monkeypatch.setattr(launch, "write_route", AsyncMock())
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
 
     async def url():
-        async with launch._serve(server, **kwargs) as served:
+        slot = Slot(SimpleNamespace(base_url="https://host"), "model", "s1")
+        async with launch.serve(server, deployment=deployment, slot=slot) as served:
             return served.url
 
     return asyncio.run(url())
 
 
 def test_a_tool_server_on_its_own_vm_is_reached_by_its_lan_name(monkeypatch):
-    runtime = SimpleNamespace(is_local=False, host_url=lambda url: url)
     # Its restricted runtime is enforced on its own VM, so it is not refused.
     server = toolset("forth", runtime=FORTH)
     assert (
@@ -220,28 +260,27 @@ def test_a_tool_server_on_its_own_vm_is_reached_by_its_lan_name(monkeypatch):
             monkeypatch,
             server,
             hosts={"forth": "sb1.sandbox.internal"},
-            placements={"forth": runtime},
+            placements={"forth"},
         )
         == "http://sb1.sandbox.internal:1234/mcp"
     )
-    # A Compose service keeps its name.
-    compose = toolset("echo", service="tools")
-    assert served_url(monkeypatch, compose, services={"tools": runtime}) == (
-        "http://tools:1234/mcp"
+    # A server in a declared service uses its private address too.
+    server = toolset("echo", service="tools")
+    url = served_url(
+        monkeypatch, server, services={"tools"}, hosts={"tools": "sb2.sandbox.internal"}
     )
+    assert url == "http://sb2.sandbox.internal:1234/mcp"
 
 
 @pytest.mark.parametrize("service", ["main", "forth"])
 def test_an_explicit_service_needs_a_task_service_spec(monkeypatch, service):
     # Without a service spec, these are targets for independent tool placement.
-    runtime = SimpleNamespace(is_local=False, host_url=lambda url: url)
     with pytest.raises(ToolsetError, match="services define it"):
         served_url(
             monkeypatch,
             toolset("echo", service=service),
-            services={},
             hosts={"forth": "sb1.sandbox.internal"},
-            placements={"forth": runtime},
+            placements={"forth"},
         )
 
 
@@ -296,24 +335,25 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
         async with launch.serve_shared([restricted_tool], harness_is_local=False):
             pass
 
-    consumer = PrimeBackend(PrimeConfig(), name="ws")
-    consumer.info.id = "ws-sb"
+    consumer = PrimeBackend(PrimeConfig(), name="harness")
+    consumer.info.id = "harness-sb"
     async with launch.serve_shared([shared_tool], harness_is_local=False) as servers:
-        assert servers["atlas"].url == "http://tool-sb.sandbox.internal:4321/mcp"
-        assert servers["atlas"].network_id == "net1"
-        async with launch.serve_tools([], consumer.bind(), shared=servers) as urls:
-            assert urls == {"atlas": "http://tool-sb.sandbox.internal:4321/mcp"}
+        shared = servers["atlas"]
+        assert shared.network_id == "net1"
+        slot = Slot(SimpleNamespace(), "model", "state")
+        async with shared.connect(consumer.bind(), slot) as endpoint:
+            assert endpoint.url == "http://tool-sb.sandbox.internal:4321/mcp"
 
     assert events == [
         ("network", [("tag:consumer", "tag:tool")]),
         ("boot", ("net1", ["tool"])),
-        ("join", "net1", "ws-sb", ["consumer"]),
+        ("join", "net1", "harness-sb", ["consumer"]),
         ("stop", "tool-sb"),
         "network deleted",
     ]
 
 
-async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypatch):
+async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
     starts = []
 
     async def serve_in_runtime(server, runtime, **options):
@@ -321,12 +361,13 @@ async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypat
         return 4321
 
     @asynccontextmanager
-    async def expose(self, port):
-        yield "https://tunnel.example"
+    async def proxy(token, url, secret):
+        assert token == "model"
+        assert url == "http://127.0.0.1:4321/mcp"
+        assert secret == starts[-1]
+        yield "https://tunnel.example/mcp"
 
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
-    monkeypatch.setattr(launch.PrimeTunnel, "__init__", lambda self, config=None: None)
-    monkeypatch.setattr(launch.PrimeTunnel, "expose", expose)
 
     class LocalTool(vf.Toolset[vf.SharedToolsetConfig, vf.State]):
         pass
@@ -334,32 +375,33 @@ async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypat
     server = LocalTool(vf.SharedToolsetConfig())
     server.TOOL_PREFIX = "echo"
 
-    # Local consumer: no tunnel and no bearer credential.
-    async with launch.serve(server, harness_is_local=True) as local_url:
-        assert starts[-1] == ""
-        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local_url}) == {}
+    async with launch.serve(server) as local:
+        assert starts[-1] and local.secret == starts[-1]
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local}) == {
+            "echo": {"Authorization": f"Bearer {local.secret}"}
+        }
 
-    # Remote consumer without proxy_mcp: tunneled and protected with a bearer token.
-    async with launch.serve_shared([server], harness_is_local=False) as shared:
+    slot = Slot(SimpleNamespace(proxy_mcp=proxy), "model", "state")
+    async with (
+        launch.serve_shared([server], harness_is_local=False) as shared,
+        shared["echo"].connect(SimpleNamespace(is_local=False), slot) as endpoint,
+    ):
         secret = starts[-1]
-        assert secret
-        assert shared["echo"].mcp_secret == secret
-        remote_harness = SimpleNamespace(is_local=False, host_url=lambda url: url)
-        async with launch.serve_tools([], remote_harness, shared=shared) as urls:
-            assert urls["echo"] == "https://tunnel.example/mcp"
-            assert secret not in urls["echo"]
-            assert vf.HarnessConfig().resolve_mcp_headers(urls) == {
-                "echo": {"Authorization": f"Bearer {secret}"}
-            }
+        assert secret and endpoint.secret == secret
+        assert endpoint.url == "https://tunnel.example/mcp"
+        assert secret not in endpoint.url
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": endpoint}) == {
+            "echo": {"Authorization": f"Bearer {secret}"}
+        }
 
 
 def test_mcp_bearer_authorization_helper():
-    from verifiers.v1.mcp.server import _authorized
+    from verifiers.v1.mcp.auth import authorized
 
-    assert _authorized([(b"Authorization", b"Bearer s3cr3t")], "s3cr3t")
-    assert not _authorized([], "s3cr3t")
-    assert not _authorized([(b"Authorization", b"Bearer wrong")], "s3cr3t")
-    assert not _authorized(
+    assert authorized([(b"Authorization", b"Bearer s3cr3t")], "s3cr3t")
+    assert not authorized([], "s3cr3t")
+    assert not authorized([(b"Authorization", b"Bearer wrong")], "s3cr3t")
+    assert not authorized(
         [(b"Authorization", b"Bearer s3cr3t"), (b"authorization", b"Bearer s3cr3t")],
         "s3cr3t",
     )

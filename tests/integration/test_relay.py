@@ -20,7 +20,8 @@ import verifiers.v1 as vf
 from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.harnesses.bash import BashHarnessConfig
 from verifiers.v1.interception import InterceptionServer
-from verifiers.v1.interception.relay import Relay
+from verifiers.v1.interception.launcher import HarnessSessionHandle
+from verifiers.v1.runtimes.runtime import run_control
 from verifiers.v1.utils.prime import load_prime_config
 
 pytestmark = pytest.mark.skipif(
@@ -185,14 +186,14 @@ async def test_rollout_survives_a_replaced_tunnel():
 async def test_a_dead_relay_is_named_in_the_trace(monkeypatch):
     """The relay exits while a model call waits: the harness dies on the dropped
     connection, and the trace records `RelayError`, not `HarnessError`."""
-    relays: list[Relay] = []
-    connect = Relay.connect
+    relays: list[HarnessSessionHandle] = []
+    start = HarnessSessionHandle.start
 
-    async def recording(self, upstream, tokens):
+    async def recording(self, **kwargs):
+        await start(self, **kwargs)
         relays.append(self)
-        return await connect(self, upstream, tokens)
 
-    monkeypatch.setattr(Relay, "connect", recording)
+    monkeypatch.setattr(HarnessSessionHandle, "start", recording)
     async with HeldModel() as model, InterceptionServer(requires_tunnel=True) as server:
         agent = vf.make_agent(
             vf.AgentConfig(
@@ -206,10 +207,13 @@ async def test_a_dead_relay_is_named_in_the_trace(monkeypatch):
         run = asyncio.create_task(agent.run(vf.Task(vf.TaskData(idx=0, prompt="Go."))))
         await asyncio.wait_for(model.held.wait(), 600)
         (relay,) = relays
-        await relay.runtime.run(["sh", "-c", f'kill -9 "$(cat {relay.pid_path})"'], {})
+        result = await run_control(
+            relay.runtime, ["sh", "-c", 'kill -9 "$(cat "$1")"', "sh", relay.pid_path]
+        )
+        assert result.exit_code == 0, result.stderr
         trace = await asyncio.wait_for(run, 600)
         model.release.set()
 
     assert not trace.ok
     assert [error.type for error in trace.errors] == ["RelayError"]
-    assert "the relay exited" in trace.errors[0].message
+    assert "the harness session server exited" in trace.errors[0].message

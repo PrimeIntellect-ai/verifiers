@@ -29,6 +29,7 @@ class FailingSegmentRollout:
     _turn = Rollout._turn
     _segment_agent_time = Rollout._segment_agent_time
     timeout = Rollout.timeout
+    _workspace_lost = Rollout._workspace_lost
 
 
 def make_trace() -> vf.Trace:
@@ -305,13 +306,14 @@ async def test_legacy_codex_exec_requires_a_denied_nested_call(namespace):
         assert verdict["message"]["tool_call_id"] == child
         assert verdict["message"]["content"] == "Blocked by policy."
 
-    restored = code_mode_session("0.172.0")
-    restored.trace = session.trace
-    restored.restore(session.checkpoint())
-    assert (await restored.decide_tool("exec-d", "Bash", {}, codex_thread_id="root"))[
+    # The gate and its outstanding decisions stay in the snapshotted harness.
+    session.hold()
+    assert await session.wait_settled()
+    session.resume()
+    assert (await session.decide_tool("exec-d", "Bash", {}, codex_thread_id="root"))[
         "action"
     ] == "allow"
-    rewritten, _, _ = await restored.rewrite_request(receipt, dialect="responses")
+    rewritten, _, _ = await session.rewrite_request(receipt, dialect="responses")
     assert rewritten.messages[-1].content == "Blocked by policy."
 
 
@@ -343,15 +345,16 @@ async def test_legacy_yielded_exec_keeps_its_thread_until_wait_finishes():
     stopped, _ = await propose_tools(session, [blocked], label="overlap", thread="root")
     assert stopped is not None and stopped[0] == "block_reviewed"
 
-    restored = code_mode_session("0.172.0")
-    restored.trace = session.trace
-    restored.restore(session.checkpoint())
+    # The gate and its outstanding decisions stay in the snapshotted harness.
+    session.hold()
+    assert await session.wait_settled()
+    session.resume()
     wait = vf.ToolCall(id="join", name="wait", arguments='{"cell_id":"first-cell"}')
-    _, finished = await propose_tools(restored, [wait], label="join", thread="root")
-    await restored.rewrite_request(finished, dialect="responses")
-    assert not restored.open_legacy_execs
+    _, finished = await propose_tools(session, [wait], label="join", thread="root")
+    await session.rewrite_request(finished, dialect="responses")
+    assert not session.open_legacy_execs
     stopped, _ = await propose_tools(
-        restored, [blocked], label="after join", thread="root"
+        session, [blocked], label="after join", thread="root"
     )
     assert stopped is None
 
@@ -593,6 +596,7 @@ def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run.trace = trace
     run._opened = True
     run._closed = False
+    run._lost = None
     run._failed = False
     run._attempt = 0
     run._failure = None
@@ -600,7 +604,7 @@ def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run.runtime = None
     run._agent_time_remaining = time_remaining
     run._agent_time_spent = 0.0
-    run._memory = False
+    run.unsaveable = "no snapshots"
     run._snapshot_timer = None
     run._segment_start = None
     run._deadline = None
@@ -611,7 +615,7 @@ def make_rollout(trace: vf.Trace, session, time_remaining=None):
     run._unheld.set()
     run._timeouts = RolloutTimeouts()
     run._harness_session = session
-    run._relay = None
+    run._remote_session = None
     run.deployment = SimpleNamespace(run=lambda turn: turn)
     run._session = SimpleNamespace(
         request_interceptors=[],
@@ -764,3 +768,262 @@ async def test_task_nudge_loop_errors_and_timeout(monkeypatch):
     time_remaining = 0.02
     timed_out = await agent.run(SlowTask(data))
     assert timed_out.stop_condition == "agent_timeout" and not timed_out.errors
+
+
+async def test_codex_startup_probe_fails_closed_before_first_model_turn():
+    """Codex rejects model turns until its startup PreToolUse probe hits `/tool`,
+    is denied locally, and does not execute in the workspace."""
+    import httpx
+
+    from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
+    from verifiers.v1.interception import InterceptionServer
+
+    harness = CodexHarness(CodexHarnessConfig(id="codex"))
+    task = vf.Task(vf.TaskData(prompt="solve"))
+
+    async def make_session(server: InterceptionServer):
+        session = RolloutSession(
+            ModelRoute(ModelContext(model="gpt-5", client=EvalClientConfig())),
+            make_trace(),
+        )
+        session.bind_hooks(task, harness)
+        slot = server.register(session)
+        return session, slot
+
+    async with InterceptionServer() as server, httpx.AsyncClient() as http:
+        base = f"http://127.0.0.1:{server.port}"
+
+        # 1. Mismatched hook launch: `/tool` is never called and the probe runs.
+        session_bad, slot_bad = await make_session(server)
+        headers_bad = {"Authorization": f"Bearer {slot_bad.model_secret}"}
+        probe_bad = session_bad.codex_gate_probe
+        assert probe_bad is not None
+
+        # Real turn before probe verification is refused immediately.
+        early = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={"model": "gpt-5", "stream": False, "input": "real prompt"},
+        )
+        assert early.status_code == 400
+        assert isinstance(session_bad.error, HarnessError)
+        session_bad.error = None
+
+        r1 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": probe_bad.prompt,
+                "tools": [{"type": "function", "name": "exec_command"}],
+            },
+        )
+        assert r1.status_code == 200
+        fc = r1.json()["output"][0]
+        assert fc["call_id"] == probe_bad.call_id
+
+        # Simulate fail-open hook: skip `/tool` and report probe output as executed.
+        r2 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_bad,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": [
+                    {"role": "user", "content": probe_bad.prompt},
+                    fc,
+                    {
+                        "type": "function_call_output",
+                        "call_id": fc["call_id"],
+                        "output": f"vf_probe_ran_{probe_bad.run_nonce}",
+                    },
+                ],
+            },
+        )
+        text_bad = r2.json()["output"][0]["content"][0]["text"]
+        assert text_bad.startswith("vf_gate_failed:")
+        assert not probe_bad.verified
+        assert isinstance(session_bad.error, HarnessError)
+        assert "local tool gate was not consulted" in str(session_bad.error)
+        assert "denied probe command executed" in str(session_bad.error)
+        assert not session_bad.trace.nodes and not session_bad.trace.calls
+        server.unregister(slot_bad)
+
+        # 2. Matched hook launch: `/tool` denies the probe and command does not run.
+        session_ok, slot_ok = await make_session(server)
+        headers_ok = {"Authorization": f"Bearer {slot_ok.model_secret}"}
+        probe_ok = session_ok.codex_gate_probe
+        assert probe_ok is not None
+
+        p1 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_ok,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": probe_ok.prompt,
+                "tools": [{"type": "function", "name": "exec_command"}],
+            },
+        )
+        fc_ok = p1.json()["output"][0]
+        gate = await http.post(
+            f"{base}/tool",
+            headers=headers_ok,
+            json={
+                "tool_call_id": fc_ok["call_id"],
+                "name": "Bash",
+                "arguments": {"command": "probe"},
+            },
+        )
+        verdict = gate.json()
+        assert verdict["action"] == "deny"
+
+        p2 = await http.post(
+            f"{base}/v1/responses",
+            headers=headers_ok,
+            json={
+                "model": "gpt-5",
+                "stream": False,
+                "input": [
+                    {"role": "user", "content": probe_ok.prompt},
+                    fc_ok,
+                    {
+                        "type": "function_call_output",
+                        "call_id": fc_ok["call_id"],
+                        "output": f"Command blocked by PreToolUse hook: {verdict['message']['content']}",
+                    },
+                ],
+            },
+        )
+        assert p2.json()["output"][0]["content"][0]["text"] == "vf_gate_verified"
+        assert probe_ok.verified
+        assert session_ok.error is None
+        assert not session_ok.trace.nodes and not session_ok.trace.calls
+        server.unregister(slot_ok)
+
+
+async def test_acp_invalid_followup_prompt_preserves_running_session():
+    """An invalid follow-up message raises `ValueError` before stopping the live ACP session."""
+    from verifiers.v1.acp import ACPConfig, ACPHarnessSession
+    from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
+
+    harness = CodexHarness(CodexHarnessConfig(id="codex"))
+    env = SimpleNamespace(
+        agent_dir="/tmp/vf-acp-test",
+        trace=make_trace(),
+        restored_program=None,
+    )
+    session = ACPHarnessSession(
+        harness,
+        env,  # type: ignore[arg-type]
+        ACPConfig(env={}, command=["true"], prompt="initial"),
+    )
+    session._running = True
+    stopped = False
+
+    async def fake_stop(*, graceful: bool) -> None:
+        nonlocal stopped
+        stopped = True
+
+    session._stop = fake_stop  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="user messages only"):
+        await session._run([AssistantMessage(content="not a user")], None)
+    assert session._running and not stopped
+
+
+async def test_agent_rollout_rejects_subprocess_before_setup_or_startup(monkeypatch):
+    """Agent construction, env construction, borrowed subprocess runtimes, and agent
+    deployments all fail fast with a Docker/Prime message before `backend.start()` or
+    `task.setup()` runs, while non-agent task deployments still start."""
+    from verifiers.v1.runtimes import make_backend, provision_runtime
+    from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+    from verifiers.v1.runtimes.deployment import Deployment
+
+    started_backends = 0
+    orig_sub_start = SubprocessBackend.start
+
+    async def count_sub_start(self) -> None:
+        nonlocal started_backends
+        started_backends += 1
+        await orig_sub_start(self)
+
+    monkeypatch.setattr(SubprocessBackend, "start", count_sub_start)
+
+    # 1. Agent & Env construction fail before starting any backend.
+    for harness_id in ("null", "bash"):
+        with pytest.raises(ValueError, match="use Docker or Prime"):
+            vf.Agent(
+                vf.AgentConfig(
+                    model="m",
+                    harness={"id": harness_id},
+                    runtime={"type": "subprocess"},
+                )
+            )
+    with pytest.raises(ValueError, match="use Docker or Prime"):
+        vf.load_environment(
+            vf.SingleAgentEnvConfig(
+                taskset={"id": "reverse-text"},
+                agent={"harness": {"id": "null"}, "runtime": {"type": "subprocess"}},
+            )
+        )
+    sub_deploy = make_backend(vf.SubprocessConfig()).deploy()
+    with pytest.raises(ValueError, match="use Docker or Prime"):
+        await sub_deploy.start()
+    assert started_backends == 0
+
+    # 2. Non-agent task deployment (`_start_task()` with `harness=None`) still works,
+    #    and borrowing that live subprocess runtime into `run`, `start`, `interaction`,
+    #    or `Deployment.start` fails fast before `task.setup` or harness startup.
+    await sub_deploy._start_task()
+    try:
+        assert started_backends == 1
+    finally:
+        await sub_deploy.close()
+
+    async with provision_runtime(vf.SubprocessConfig()) as borrowed:
+        before_borrow = started_backends
+        setup_called = False
+
+        class GuardedTask(vf.Task):
+            async def setup(self, runtime: vf.Runtime) -> None:
+                nonlocal setup_called
+                setup_called = True
+
+        deploy_started = False
+        orig_deploy_start = Deployment.start
+
+        async def fail_if_agent_deploy_starts(self, *args, **kwargs):
+            nonlocal deploy_started
+            deploy_started = True
+            return await orig_deploy_start(self, *args, **kwargs)
+
+        monkeypatch.setattr(Deployment, "start", fail_if_agent_deploy_starts)
+        agent = vf.Agent(vf.AgentConfig(model="m", harness={"id": "null"}))
+        task = GuardedTask(vf.TaskData(prompt="hi"))
+
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await agent.run(task, runtime=borrowed)
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await agent.start(task, runtime=borrowed).wait()
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            async with agent.interaction(task, runtime=borrowed):
+                pass
+
+        assert not setup_called
+        assert not deploy_started
+        assert started_backends == before_borrow
+
+        monkeypatch.setattr(Deployment, "start", orig_deploy_start)
+        borrowed_deploy = Deployment(borrowed.backend, borrowed_runtime=borrowed)
+        with pytest.raises(
+            ValueError, match="borrowed subprocess runtime.*use Docker or Prime"
+        ):
+            await borrowed_deploy.start()
+        assert started_backends == before_borrow

@@ -2,12 +2,12 @@
 cell is skipped.
 
 Each behavior module fixes one task and fans it over `grid(...)`: every bundled harness
-on Prime, the production runtime. The basic single- and multi-turn behaviors also run
-on the host (`DEBUG_RUNTIMES`), which needs no container. Docker cells run on the CI
-runner itself and make the jobs too slow, so the Docker runtime is covered by
-`tests/unit/test_runtimes.py` instead. Every reason a cell cannot run derives
-from a capability the code declares, never from a list of names, so the grid follows
-the code.
+on Prime, the production runtime (`RUNTIMES` keeps `subprocess` cells explicitly skipped
+because agent rollouts reject `subprocess`). Docker cells run on the CI runner itself and
+make the jobs too slow, so the Docker runtime is covered by
+`tests/unit/test_runtimes.py` and targeted split-execution tests instead. Every reason a
+cell cannot run derives from a capability or runtime rule the code declares, never from a
+list of harness names, so the grid follows the code.
 
 A harness without a capability the behavior needs is collected as a skip with its
 reason (`Harness.EXECUTES_CODE`, `SUPPORTS_MCP`, `SUPPORTS_SKILLS`, resume support via
@@ -36,31 +36,21 @@ from pydantic import TypeAdapter
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harness import Harness
 from verifiers.v1.runtimes import PrimeBackend, RuntimeConfig, backend_cls
-from verifiers.v1.utils.loaders import harness_class, harness_config_type
+from verifiers.v1.utils.loaders import (
+    builtin_harness_ids,
+    harness_class,
+    harness_config_type,
+)
 
-HARNESSES: list[str | dict] = [
-    "null",
-    "bash",
-    "rlm",
-    "antigravity",
+HARNESSES = [name for name in builtin_harness_ids() if name != "browser-use"]
+RUNTIMES = ("subprocess", "prime")
+CI_DEFAULTS = {
     # CI's self-hosted Dynamo endpoint rejects the Responses `web_search` tool.
-    {"id": "codex", "web_search": "disabled"},
-    "claude-code",
-    "hermes-agent",
-    "stirrup",
-    "deepseek",
+    "codex": {"web_search": "disabled"},
     # Prime rejects the `prompt_cache_key` Kimi sends on chat completions.
-    {"id": "kimi-code", "dialect": "responses"},
-    "pi",
-    "openclaw",
-    "opencode",
-    "mini-swe-agent",
-    "prime-agent",
-]
-DEBUG_RUNTIMES = ("subprocess",)
-RUNTIMES = (*DEBUG_RUNTIMES, "prime")
+    "kimi-code": {"dialect": "responses"},
+}
 
 # The runtime features a behavior can need, as `needs` names them.
 RUNTIME_FEATURES = {
@@ -157,46 +147,24 @@ def mark(name: str) -> pytest.MarkDecorator:
     return getattr(pytest.mark, name.replace("-", "_"))
 
 
-def runtime_config(runtime: str, harness: str | dict | None = None) -> dict:
-    config: dict = {"type": runtime}
-    program = harness is not None and harness_class(harness_id(harness)).NEEDS_CONTAINER
-    # Prime's default 1 CPU / 2 GB is too small to install and run an agent CLI.
-    if runtime == "prime" and program:
-        config.update(cpu=2.0, memory=4.0)
-    return config
-
-
-def runtime_cls(runtime: str) -> type:
-    return backend_cls(
-        TypeAdapter(RuntimeConfig).validate_python(runtime_config(runtime))
-    )
+_RUNTIME = TypeAdapter(RuntimeConfig)
 
 
 def supports(runtime: str, feature: str) -> bool:
     """Whether the runtime declares `feature`: a backend flag, or, for a network policy,
     a config that inherits `NetworkPolicyConfig`."""
+    config = _RUNTIME.validate_python({"type": runtime})
     if feature == "network":
-        config = TypeAdapter(RuntimeConfig).validate_python(runtime_config(runtime))
         return isinstance(config, NetworkPolicyConfig)
     if feature == "services":
-        return issubclass(runtime_cls(runtime), PrimeBackend)
+        return issubclass(backend_cls(config), PrimeBackend)
     flag = {
         "container": "SUPPORTS_TASK_IMAGES",
         "user": "SUPPORTS_USER_SWITCHING",
         "compose": "SUPPORTS_COMPOSE",
         "memory": "SUPPORTS_MEMORY_SNAPSHOTS",
     }[feature]
-    return getattr(runtime_cls(runtime), flag)
-
-
-def resumes(cls: type[Harness]) -> bool:
-    """The same rule as `Agent.interaction`: transcript replay, a native resume, or a
-    rollout-scoped session."""
-    return (
-        cls.SUPPORTS_RESUME
-        or cls.session is not Harness.session
-        or cls.resume is not Harness.resume
-    )
+    return getattr(backend_cls(config), flag)
 
 
 def unsupported(
@@ -204,6 +172,8 @@ def unsupported(
 ) -> str | None:
     """Why this cell cannot run, or None when it can: a capability the behavior needs
     that the harness or the runtime does not declare."""
+    if runtime == "subprocess":
+        return "agent rollouts cannot use the subprocess runtime"
     name = harness_id(harness)
     cls = harness_class(name)
     if "shell" in needs and not cls.EXECUTES_CODE:
@@ -212,18 +182,15 @@ def unsupported(
         return f"{name} does not support MCP tools"
     if "skills" in needs and not cls.SUPPORTS_SKILLS:
         return f"{name} has no native skill support"
-    if "resume" in needs and not resumes(cls):
+    if "resume" in needs and not cls.supports_interaction():
         return f"{name} cannot resume an exchange"
     if "memory" in needs and not cls.SUPPORTS_MEMORY_RESTORE:
         return f"{name} cannot continue from a memory snapshot"
-    runtime_needs = (*(("container",) if cls.NEEDS_CONTAINER else ()), *needs)
+    runtime_needs = (*(("container",) if cls.EXECUTES_CODE else ()), *needs)
     for feature in runtime_needs:
         if feature in RUNTIME_FEATURES and not supports(runtime, feature):
             return f"{runtime} does not support {RUNTIME_FEATURES[feature]}"
-    dialect = harness_config_type(name).model_fields["dialect"].default
-    if isinstance(harness, dict):
-        dialect = harness.get("dialect", dialect)
-    return CI_MODEL_GAPS.get((name, dialect))
+    return None
 
 
 def cell_marks(
@@ -255,32 +222,37 @@ def grid(
     harness or the runtime rules the behavior out."""
     cells = []
     for harness in harnesses:
+        name = harness_id(harness)
+        if name in CI_DEFAULTS:
+            options = harness if isinstance(harness, dict) else {}
+            harness = {"id": name, **CI_DEFAULTS[name], **options}
         for runtime in runtimes:
             marks = [
-                mark(harness_id(harness)),
+                mark(name),
                 mark(runtime),
                 *cell_marks(harness, runtime, needs),
             ]
             cells.append(
                 pytest.param(
                     harness,
-                    runtime_config(runtime, harness),
+                    runtime,
                     marks=marks,
-                    id=f"{harness_id(harness)}-in-{runtime}",
+                    id=f"{name}-in-{runtime}",
                 )
             )
     return cells
 
 
 def dialects(harness: str) -> tuple[str, ...]:
-    """The dialects the harness config can select besides its default. Empty when the
+    """The dialects the harness config can select besides its CI default. Empty when the
     program speaks one dialect or picks its own."""
     field = harness_config_type(harness).model_fields["dialect"]
+    default = CI_DEFAULTS.get(harness, {}).get("dialect", field.default)
     return tuple(
         value
         for arg in get_args(field.annotation)
         for value in get_args(arg) or (arg,)
-        if value != field.default
+        if value != default
     )
 
 
@@ -321,14 +293,12 @@ def skip_harness(cells: list, harness: str, reason: str) -> list:
 def placements(
     harness_runtimes: tuple[str, ...] = ("prime",),
     tool_runtimes: tuple[str, ...] = ("subprocess", "prime"),
-    *,
-    shared: bool = False,
 ) -> list:
     """`(harness_runtime, tool_runtime)` cells for a tool server placed in a native
     service VM beside the harness (`service`), or in its own runtime
     (on Prime beside a Prime harness, a VM on the rollout's private network). A
     `subprocess` tool runtime is a server on the host, reached from the sandbox through
-    the tunnel. A `shared` Prime server runs once per eval on its own LAN."""
+    the tunnel. A shared Prime server runs once per eval on its own LAN."""
     cells = []
     for harness_runtime in harness_runtimes:
         for tool_runtime in tool_runtimes:

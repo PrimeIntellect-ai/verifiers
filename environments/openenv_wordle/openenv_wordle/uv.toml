@@ -1,0 +1,2 @@
+[exclude-newer-package]
+opentelemetry-api = "2026-12-04T17:00:00Z"

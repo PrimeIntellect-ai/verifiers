@@ -1,8 +1,7 @@
 """RLM over ACP, with MCP tools exposed as pre-imported IPython skills."""
 
 import hashlib
-import secrets
-import shlex
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import (
@@ -15,24 +14,27 @@ from pydantic import (
 )
 from pydantic_config import BaseConfig
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.install import (
+    install_python_worker_bundle,
+    python_worker_command,
+)
+from verifiers.v1.harnesses.utils.launch import stage_supervisor, stdio_gate_command
 from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
+from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.logging import get_logger
-
-logger = get_logger(__name__)
+from verifiers.v1.utils.logging import clip
 
 BuiltinSkill = Literal["bash", "edit", "fetch", "search"]
 BuiltinTool = Literal["bash", "edit", "fetch", "ipython"]
 
-RLM_REPO = "github.com/PrimeIntellect-ai/nano-rlm.git"
-RLM_CACHE_DIR = "/tmp/vf-rlm"
-RLM_STATE_DIR = "/tmp/vf-rlm-state"
+RLM_TARBALL_URL = "https://github.com/PrimeIntellect-ai/nano-rlm/archive"
+RLM_CACHE_DIR = "/var/tmp/vf-rlm"
+EXECUTOR_DIR = "/var/tmp/agent-tools/rlm-worker-{digest}"
+WORKER_PYTHON_VERSION = "3.14"
 RLM_RUNTIME_METADATA_KEY = "ai.prime.rlm/runtime-v1"
 RLM_SESSION_METADATA_KEY = "ai.prime.rlm/session-v1"
 
@@ -83,7 +85,7 @@ class RLMHarnessConfig(HarnessConfig):
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
-    builtin_skills: list[BuiltinSkill] = Field(default_factory=lambda: ["edit"])
+    builtin_skills: list[BuiltinSkill] = Field(default=["edit"])
     """Built-in rlm skills to enable (the contract's `skills`); `["edit"]` by default,
     `[]` enables none. The base `skills` field takes SKILL.md paths."""
     builtin_tools: list[BuiltinTool] | None = None
@@ -150,166 +152,181 @@ class RLMHarnessConfig(HarnessConfig):
 
 
 class RLMHarness(ACPHarness[RLMHarnessConfig]):
+    HARNESS_TARGET = "rlm"
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-    _skills_install_dir: str | None = None
+    SUPPORTS_TOOL_INTERCEPTION = True
+    _python_skills: str | None = None
+    _worker_python: list[str] | None = None
 
-    async def setup(self, runtime: Runtime) -> None:
-        if self.config.skills:
-            # Editable skill packages and uv's tool environment must belong to this run.
-            self._skills_install_dir = runtime.temp_path(
-                f"rlm-skills-{secrets.token_hex(16)}", env=self.config.resolved_env
-            )
-            await self.install_skills(runtime, f"{self._skills_home()}/skills")
-        directory = self._install_dir()
-        binary = f"{directory}/bin/rlm"
-        checkout = f"{directory}/checkout"
-        ready = f"{directory}/.ready"
-        # install.sh installs the Python skill packages under $RLM_HOME/skills.
-        home = self._skills_home()
-        home_env = f"RLM_HOME={shlex.quote(home)} " if home else ""
-        # install.sh fetches curl/uv itself; add git only when the image lacks it.
-        install = (
-            f"rm -f {shlex.quote(ready)} && "
-            "(command -v git >/dev/null 2>&1 || "
-            "{ apt-get update -qq && apt-get install -y -qq git; } || dnf install -y -q git || apk add --no-cache git && "
-            f"rm -rf {shlex.quote(checkout)} && git clone https://{RLM_REPO} {shlex.quote(checkout)} && "
-            f"git -C {shlex.quote(checkout)} checkout {shlex.quote(self.config.version)} && "
-            # The editable install needs the files, not the history; agents searching
-            # their workspace for a repository must not find the harness's own.
-            f"rm -rf {shlex.quote(checkout + '/.git')} && "
-            # Unmanaged: install.sh's uv installer then writes no receipt under root's
-            # $HOME/.config/uv, which a task image can point at the agent's workspace.
-            f"{home_env}UV_INSTALL_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_UNMANAGED_INSTALL={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_BIN_DIR={shlex.quote(directory + '/bin')} "
-            f"UV_TOOL_DIR={shlex.quote(directory + '/tools')} "
-            f"RLM_CHECKOUT_PATH={shlex.quote(checkout)} bash {shlex.quote(checkout + '/install.sh')} && "
-            f"touch {shlex.quote(ready)})"
-        )
-        logger.debug("Ensuring rlm %s is installed", self.config.version)
-        env = self.config.resolved_env.copy()
-        extra_uv_args = env.get("RLM_EXTRA_UV_ARGS", "")
-        env["RLM_EXTRA_UV_ARGS"] = f"{extra_uv_args} --with mcp~=1.28".strip()
-        await ensure_installed(
-            runtime,
-            directory=directory,
-            ready=f"[ -f {shlex.quote(ready)} ] && [ -x {shlex.quote(binary)} ]",
-            install=install,
-            env=env,
-            label="rlm",
-        )
-        await super().setup(runtime)
+    def _worker_cache_id(self, skill_packages: list[Path]) -> str:
+        hasher = hashlib.sha256(f"rlm:{self.config.version}\0".encode())
+        for pkg in skill_packages:
+            hasher.update(f"skill:{pkg.name}\0".encode())
+            for file in sorted(pkg.rglob("*")):
+                if file.is_file():
+                    hasher.update(f"{file.relative_to(pkg).as_posix()}\0".encode())
+                    hasher.update(file.read_bytes())
+                    hasher.update(b"\0")
+        return hasher.hexdigest()[:24]
 
-    def _runtime_metadata(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        system_prompt: str | None,
-    ) -> JsonObject:
-        compaction = self.config.compaction
-        policy_knobs: dict[str, Any] = {
-            "max_depth": self.config.max_depth,
-            "max_concurrent_subagents": self.config.max_concurrent_subagents,
-            "max_subagent_calls": self.config.max_subagent_calls,
-            "delegation_prompt": self.config.delegation_prompt,
-            "exec_timeout": self.config.exec_timeout,
-            "allow_git": self.config.allow_git,
-            "network_guidance": self._network_guidance(runtime),
-            "max_total_turns": self.config.max_total_turns,
-            "max_total_tokens": self.config.max_total_tokens or None,
-            "max_tool_output_bytes": self.config.max_tool_output_bytes,
-        }
-        if self.config.vision:
-            policy_knobs["vision"] = True
-        if self.config.training_mode:
-            policy_knobs["training_mode"] = True
-        if isinstance(compaction, bool):
-            policy_knobs["compaction"] = compaction
-        elif compaction is not None:
-            policy_knobs["compaction"] = True
-            policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
-            policy_knobs["max_compactions"] = compaction.max_compactions
-            policy_knobs["max_compaction_attempts"] = compaction.max_attempts
-        appends = [
-            text
-            for text in (system_prompt, self.config.append_to_system_prompt)
-            if text
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        workspace = connection.runtime
+        skill_packages = [
+            skill.resolve()
+            for skill in self.config.skills
+            if isinstance(skill, Path) and (skill / "pyproject.toml").is_file()
         ]
+        directory = EXECUTOR_DIR.format(digest=self._worker_cache_id(skill_packages))
+        python = await install_python_worker_bundle(
+            workspace.with_user(None),
+            directory=directory,
+            python_version=WORKER_PYTHON_VERSION,
+            requirements=lambda _: [
+                f"rlm @ {RLM_TARBALL_URL}/{self.config.version}.tar.gz",
+                "mcp~=1.28",
+                *map(str, skill_packages),
+            ],
+        )
+        # Never build or import workspace packages in the harness. Only the
+        # IPython worker needs them, and it advertises its tools by name.
+        runtime_skills = [
+            skill["runtime"] for skill in self.config.skills if isinstance(skill, dict)
+        ]
+        if runtime_skills:
+            # Editable installs must never mutate the reusable workspace bundle.
+            home = connection.worker_home
+            python[-1] = f"{home}/venv"
+            script = """
+                cache=$1; home=$2; shift 2
+                mkdir -m 700 "$home"
+                ln -s "$cache/py" "$home/py"
+                dir="$home/venv"
+                cp -R "$cache/venv" "$dir"
+                for root do
+                    for skill in "$root" "$root"/*; do
+                        [ -f "$skill/pyproject.toml" ] || continue
+                        "$dir/bin/uv" pip install --python "$dir/bin/python" -e "$skill"
+                    done
+                done
+            """
+            result = await workspace.run(
+                ["sh", "-ec", script, "sh", directory, home, *runtime_skills], {}
+            )
+            if result.exit_code:
+                raise RuntimeError(
+                    f"RLM skill installation failed: {clip(result.stderr)}"
+                )
+        if skill_packages or runtime_skills:
+            discover = "from rlm.tools.skills import get_installed_skills; print(*get_installed_skills())"
+            result = await workspace.run([*python, "-c", discover], {})
+            names = result.stdout.split()
+            if result.exit_code or not all(name.isidentifier() for name in names):
+                raise RuntimeError(f"RLM skill discovery failed: {clip(result.stderr)}")
+            if names:
+                self._python_skills = (
+                    f"Async tools pre-imported in IPython: {', '.join(names)}. "
+                    "Use help(tool) for its signature."
+                )
+        self._worker_python = python
+
+    def _policy(self, runtime: Runtime) -> dict[str, Any]:
+        # Omit unset options so nano-rlm supplies its own defaults.
+        policy = self.config.model_dump(
+            include={
+                "max_depth",
+                "max_concurrent_subagents",
+                "max_subagent_calls",
+                "delegation_prompt",
+                "exec_timeout",
+                "allow_git",
+                "network_guidance",
+                "max_total_turns",
+                "max_total_tokens",
+                "max_tool_output_bytes",
+            },
+            exclude_none=True,
+        )
+        network = runtime.config
+        if isinstance(network, NetworkPolicyConfig) and not network.allow:
+            policy.setdefault("network_guidance", False)
+        if self.config.max_total_tokens == 0:
+            policy["max_total_tokens"] = None  # explicit null means unbounded
+        if self.config.vision:
+            policy["vision"] = True
+        if self.config.training_mode:
+            policy["training_mode"] = True
+        compaction = self.config.compaction
+        if isinstance(compaction, bool):
+            policy["compaction"] = compaction
+        elif compaction is not None:
+            options = compaction.model_dump(exclude_none=True)
+            if "max_attempts" in options:
+                options["max_compaction_attempts"] = options.pop("max_attempts")
+            policy.update(compaction=True, **options)
+        return policy
+
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        config = self.config
+        system_prompt, prompt = self.resolve_prompt(env.data)
+        home = env.bridge.worker_home
+        await self.install_skills(env, f"{home}/skills")
+        python = self._worker_python
+        if python is None:
+            skill_packages = [
+                skill.resolve()
+                for skill in config.skills
+                if isinstance(skill, Path) and (skill / "pyproject.toml").is_file()
+            ]
+            directory = EXECUTOR_DIR.format(
+                digest=self._worker_cache_id(skill_packages)
+            )
+            python = python_worker_command(f"{directory}/venv")
+        worker_argv = ["env", f"RLM_HOME={home}", *python, "-m", "rlm.execution"]
+        process_env = {**config.resolved_env, "RLM_HOME": home}
+        provider = {"base_url": env.endpoint, "api_key": env.secret}
+        if config.provider_max_retries is not None:
+            provider["max_retries"] = config.provider_max_retries
+        appends = (system_prompt, config.append_to_system_prompt, self._python_skills)
         payload = {
-            "session_id": trace.id,
-            "model": ctx.model,
-            "provider": {
-                "base_url": endpoint,
-                "api_key": secret,
-                **(
-                    {"max_retries": self.config.provider_max_retries}
-                    if self.config.provider_max_retries is not None
-                    else {}
-                ),
-            },
-            # None = passthrough: the key stays off the wire and nano-rlm's own
-            # default applies.
-            "policy": {
-                **{k: v for k, v in policy_knobs.items() if v is not None},
-                # explicit null: nano-rlm reads it as unbounded (its own default is 1M)
-                **(
-                    {"max_total_tokens": None}
-                    if self.config.max_total_tokens == 0
-                    else {}
-                ),
-            },
+            "session_id": env.trace.id,
+            "model": env.ctx.model,
+            "provider": provider,
+            "policy": self._policy(env.workspace),
             "system_prompt_path": None,
-            "append_to_system_prompt": "\n\n".join(appends) or None,
-            "subagent_append_to_system_prompt": (
-                self.config.subagent_append_to_system_prompt
+            "append_to_system_prompt": "\n\n".join(filter(None, appends)) or None,
+            "subagent_append_to_system_prompt": config.subagent_append_to_system_prompt,
+            "leaf_append_to_system_prompt": config.leaf_append_to_system_prompt,
+            "skills": list(config.builtin_skills),
+            "kernel_env": dict(env.workspace.env),
+            "execution_command": await stdio_gate_command(
+                env, worker_argv, protocol="rlm"
             ),
-            "leaf_append_to_system_prompt": self.config.leaf_append_to_system_prompt,
-            "skills": list(self.config.builtin_skills),
-            "kernel_env": dict(runtime.env),
-            "search_api_key": self.config.resolved_env.get("SERPER_API_KEY"),
+            "execution_cwd": env.workspace.info.workdir,
+            "search_api_key": process_env.get("SERPER_API_KEY"),
         }
+        network = env.workspace.config
         if (
-            "search" in self.config.builtin_skills
-            and isinstance(runtime.config, NetworkPolicyConfig)
-            and runtime.config.block
+            isinstance(network, NetworkPolicyConfig)
+            and network.block
+            and "search" in config.builtin_skills
         ):
-            payload["network_block"] = runtime.config.block
-        if self.config.builtin_tools is not None:
-            payload["builtin_tools"] = list(self.config.builtin_tools)
-        return {RLM_RUNTIME_METADATA_KEY: payload}
-
-    def _network_guidance(self, runtime: Runtime) -> bool | None:
-        if self.config.network_guidance is not None:
-            return self.config.network_guidance
-        # The rollout's runtime config already carries the task's network policy.
-        policy = runtime.config
-        if isinstance(policy, NetworkPolicyConfig) and not policy.allow:
-            return False
-        return None
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_prompt(data)
+            payload["network_block"] = network.block
+        if config.builtin_tools is not None:
+            payload["builtin_tools"] = list(config.builtin_tools)
+        version = hashlib.sha256(config.version.encode()).hexdigest()
+        command = await stage_supervisor(
+            env,
+            [f"{RLM_CACHE_DIR}-{version}/bin/rlm", "--acp"],
+            shared=self.readable_roots,
+        )
         return ACPConfig(
-            env={**self.config.resolved_env, "RLM_HOME": self._home(trace)},
-            command=[f"{self._install_dir()}/bin/rlm", "--acp"],
+            env=process_env,
+            command=command,
             prompt=prompt,
-            session_meta=self._runtime_metadata(
-                ctx, trace, runtime, endpoint, secret, system_prompt
-            ),
+            required_agent_metadata="ai.prime.rlm/execution-v1",
+            session_meta={RLM_RUNTIME_METADATA_KEY: payload},
         )
 
     def _consume_snapshot(self, trace: Trace, metadata: dict[str, Any]) -> None:
@@ -330,24 +347,3 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
     def acp_close_result(self, trace: Trace, response_metadata: dict[str, Any]) -> None:
         if RLM_SESSION_METADATA_KEY in response_metadata:
             self._consume_snapshot(trace, response_metadata)
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await runtime.run(["rm", "-rf", f"{RLM_STATE_DIR}/{trace.id}"], {})
-        if self._skills_install_dir is not None:
-            await remove_dir(
-                runtime, self._skills_install_dir, "RLM skill installation"
-            )
-
-    def _home(self, trace: Trace) -> str:
-        return self._skills_home() or f"{RLM_STATE_DIR}/{trace.id}/home"
-
-    def _skills_home(self) -> str | None:
-        """rlm's home for a run that carries skills: they sit in its `skills/`, where
-        rlm installs and lists them, so the install and the process share it."""
-        if self._skills_install_dir is None:
-            return None
-        return f"{self._skills_install_dir}/home"
-
-    def _install_dir(self) -> str:
-        cache_key = hashlib.sha256(self.config.version.encode()).hexdigest()
-        return self._skills_install_dir or f"{RLM_CACHE_DIR}-{cache_key}"

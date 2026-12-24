@@ -1,28 +1,17 @@
 """DeepSeek's minimal coding agent, driven through its native ACP bridge."""
 
-import json
+import asyncio
 from pathlib import Path
 from typing import Literal
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 
 DEEPSEEK_DIR = "/var/tmp/vf-deepseek-{version}"
 USAGE_COMPAT = (Path(__file__).parent / "usage.mjs").read_bytes()
 GATE = (Path(__file__).parent / "gate.mjs").read_bytes()
-INSTALL = r"""
-set -e
-export PATH="/var/tmp/vf-node/bin:$PATH"
-npm install --prefix "$AGENT_DEEPSEEK_DIR" --no-audit --no-fund \
-    "@deepseek-ai/dsh@$AGENT_DEEPSEEK_VERSION" >/dev/null
-touch "$AGENT_DEEPSEEK_DIR/.ready"
-"""
 
 
 class DeepSeekHarnessConfig(HarnessConfig):
@@ -33,120 +22,72 @@ class DeepSeekHarnessConfig(HarnessConfig):
     """DeepSeek CLI release, pinned to its shipped sdk-minimal composition."""
 
 
-class DeepSeekHarness(ACPHarness[DeepSeekHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_TOOL_INTERCEPTION = True
+class DeepSeekHarness(MountedACPHarness[DeepSeekHarnessConfig]):
+    HARNESS_TARGET = "deepseek"
+    SUPPORTS_SKILLS = False
 
-    async def setup(self, runtime: Runtime) -> None:
-        await ensure_node(runtime)
-        directory = DEEPSEEK_DIR.format(version=self.config.version)
-        await ensure_installed(
-            runtime,
-            directory=directory,
-            ready=f"test -f {directory}/.ready",
-            install=INSTALL,
-            env={
-                "AGENT_DEEPSEEK_DIR": directory,
-                "AGENT_DEEPSEEK_VERSION": self.config.version,
-            },
-            label="DeepSeek Harness",
-        )
-        await super().setup(runtime)
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ACPConfig:
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
         if self.config.disabled_tools:
             raise ValueError("DeepSeek minimal ACP does not support disabling tools")
 
-        home = f"/tmp/vf-deepseek/{trace.id}"
-        system_prompt, prompt = self.resolve_prompt(data)
+        system_prompt, prompt = self.resolve_prompt(env.data)
         # Keep the upstream minimal tree; replace only its SDK stdio front door.
         # https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/bundle/sdk-minimal
-        patches = [
+        patches: list[dict] = [
             {"id": "sdk-app-startup", "disabled": True},
             {"id": "sdk-jsonrpc-server", "disabled": True},
+        ]
+        acp = {
+            "id": "acp",
+            "name": "@deepseek-ai/dsh-acp",
+            "inject": ["acpAppStartup"],
+            "config": {"provider": "deepseek-official", "model": env.ctx.model},
+        }
+        startup = {"id": "acp-app-startup", "name": "@deepseek-ai/dsh-acp-app"}
+        patches += [
             # Provider metadata is captured by verifiers, not uploaded by DSH.
             {"id": "session-log-deepseek", "disabled": True},
             {"id": "plugin-package-inventory-deepseek", "disabled": True},
-            {
-                "insert": [
-                    {
-                        "id": "acp-app-startup",
-                        "name": "@deepseek-ai/dsh-acp-app",
-                    },
-                    {
-                        "id": "acp",
-                        "name": "@deepseek-ai/dsh-acp",
-                        "inject": ["acpAppStartup"],
-                        "config": {"provider": "deepseek-official", "model": ctx.model},
-                    },
-                ]
-            },
+            {"insert": [startup, acp]},
+            # The local foreground process is the relay: it polls stdin even
+            # while the remote command runs. Rely on DSH's prompt marker until
+            # sdk-minimal's 300s command deadline, not the local stdin probe.
+            {"id": "terminal-bash", "config": {"exactProbeAfterMs": 300_000}},
         ]
         if system_prompt:
-            patches.append(
-                {
-                    "id": "system-prompt",
-                    "config": {
-                        "includeHarnessIdentity": False,
-                        "includeRuntimeContext": False,
-                        "personaPrefix": "You are a helpful software engineer assistant."
-                        + "\n\n"
-                        + system_prompt,
-                    },
-                }
-            )
-        patch_path = f"{home}/acp.patch.json"
+            system = {
+                "includeHarnessIdentity": False,
+                "includeRuntimeContext": False,
+                "personaPrefix": f"You are a helpful software engineer assistant.\n\n{system_prompt}",
+            }
+            patches.append({"id": "system-prompt", "config": system})
+        approval = {"id": "vf-approval", "name": "@deepseek-ai/dsh-user-approval"}
+        gate = {"id": "vf-tool-gate", "name": f"{env.agent_dir}/gate.mjs"}
+        patches.append({"insert": [approval, gate]})
         # JSON is valid YAML and preserves arbitrary task prompt text verbatim.
-        await runtime.write(patch_path, json.dumps(patches).encode())
-        usage_path = f"{home}/usage.mjs"
-        await runtime.write(usage_path, USAGE_COMPAT)
-        return ACPConfig(
-            command=[
-                f"{NODE_BIN_DIR}/node",
+        _, patch, usage = await asyncio.gather(
+            env.write_agent_file("gate.mjs", GATE),
+            env.write_agent_file("acp.patch.json", patches),
+            env.write_agent_file("usage.mjs", USAGE_COMPAT),
+        )
+        root = DEEPSEEK_DIR.format(version=self.config.version)
+        cli = f"{root}/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        return await self._acp(
+            env,
+            [
+                "node",
                 "--import",
-                usage_path,
-                f"{DEEPSEEK_DIR.format(version=self.config.version)}/node_modules/@deepseek-ai/dsh/lib/bin.js",
+                usage,
+                cli,
                 "--profile",
                 "sdk-minimal",
                 "--patch",
-                patch_path,
+                patch,
             ],
-            env={
-                **self.config.resolved_env,
-                "DSH_HOME": home,
-                "DEEPSEEK_BASE_URL": endpoint,
-                "DEEPSEEK_API_KEY": secret,
+            {
+                "DSH_HOME": env.agent_dir,
+                "DEEPSEEK_BASE_URL": env.endpoint,
+                "DEEPSEEK_API_KEY": env.secret,
             },
             prompt=prompt,
         )
-
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        home = config.env["DSH_HOME"]
-        gate_path = f"{home}/gate.mjs"
-        await runtime.write(gate_path, GATE)
-        patch_path = f"{home}/acp.patch.json"
-        patches = json.loads(await runtime.read(patch_path))
-        patches.append(
-            {
-                "insert": [
-                    {"id": "vf-approval", "name": "@deepseek-ai/dsh-user-approval"},
-                    {"id": "vf-tool-gate", "name": gate_path},
-                ]
-            }
-        )
-        await runtime.write(patch_path, json.dumps(patches).encode())
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, f"/tmp/vf-deepseek/{trace.id}", "DeepSeek state")

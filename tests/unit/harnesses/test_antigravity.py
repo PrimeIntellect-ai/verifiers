@@ -1,14 +1,17 @@
 """Contract tests for the Antigravity harness configuration and setup."""
 
+import io
 import json
+import shlex
+import zipfile
+from dataclasses import replace
 
 import pytest
-from test_prompt_transport import RecordingRuntime
+from test_prompt_transport import RecordingRuntime, make_exec_env
 
 import verifiers.v1 as vf
 from verifiers.v1 import graph
 from verifiers.v1.acp import ACPTurn
-from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harnesses import AntigravityHarness, AntigravityHarnessConfig
 from verifiers.v1.harnesses.antigravity.harness import DISABLED_UTILITY_MODEL
@@ -35,16 +38,11 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     harness = AntigravityHarness(AntigravityHarnessConfig(dialect=dialect))
     runtime = RecordingRuntime()
     data = vf.TaskData(idx=0, prompt="task", system_prompt="Be concise.")
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-
-    non_gemini = ModelContext(model="openai/test-model", client=EvalClientConfig())
-    acp = await harness.prepare_acp(
-        non_gemini, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
-    )
-    assert acp.command[:2] == [harness._bin(), "acp"]
+    env = make_exec_env(runtime, data=data)
+    acp = await harness.prepare_acp(env)
+    with zipfile.ZipFile(io.BytesIO(runtime.files[acp.command[-1]])) as supervisor:
+        policy = json.loads(supervisor.read("policy.json"))
+    assert policy["command"][:2] == [harness._bin(), "acp"]
     assert acp.env["AGY_LLM_GATEWAY_URL"] == "http://127.0.0.1:9999"
     assert acp.env["AGY_LLM_GATEWAY_API_KEY"] == "secret"
     assert acp.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] == expected_wire
@@ -56,20 +54,13 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
         "antigravity": {"systemPrompt": {"append": "Be concise."}}
     }
 
-    gemini = ModelContext(model="google/gemini-3.8-flash", client=EvalClientConfig())
     acp_gemini = await harness.prepare_acp(
-        gemini, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
+        make_exec_env(runtime, model="google/gemini-3.8-flash", data=data)
     )
     assert acp_gemini.env["AGY_LLM_GATEWAY_MODELS"] == "google/gemini-3.8-flash"
 
     with_mcp = await harness.prepare_acp(
-        non_gemini,
-        trace,
-        runtime,
-        "http://127.0.0.1:9999/v1",
-        "secret",
-        {"echo": "http://127.0.0.1:9998/mcp"},
-        data,
+        replace(env, mcp={"echo": vf.MCPEndpoint("http://127.0.0.1:9998/mcp")})
     )
     assert with_mcp.session_meta == {
         "antigravity": {
@@ -79,72 +70,37 @@ async def test_antigravity_gateway_wire_protocol_and_title_suppression(
     }
 
 
-async def test_antigravity_web_search_default_on_and_toggle() -> None:
+async def _disabled_tools(**options) -> list[str]:
+    harness = AntigravityHarness(AntigravityHarnessConfig(**options))
     runtime = RecordingRuntime()
-    data = vf.TaskData(idx=0, prompt="task")
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="google/gemini-3.8-flash", client=EvalClientConfig())
+    env = make_exec_env(runtime, model="google/gemini-3.8-flash")
+    await harness.prepare_acp(env)
+    root = env.agent_dir
+    hooks = json.loads(runtime.files[f"{root}/gemini/config/hooks.json"])
+    (hook,) = hooks["vf-tool-gate"]["PreToolUse"]
+    assert hook["matcher"] == "*"
+    command = hook["hooks"][0]["command"]
+    config = json.loads(runtime.files[shlex.split(command)[-1]])
+    assert config["gate_url"] == env.gate_url and config["api_key"] == env.secret
+    return config["disabled"]
 
-    default_harness = AntigravityHarness(AntigravityHarnessConfig())
-    await default_harness.prepare_acp(
-        ctx, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
-    )
-    state_dir = default_harness.state_dir(trace)
-    hooks = json.loads(runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode())
-    assert "vf-disabled-tools" not in hooks
 
-    disabled_harness = AntigravityHarness(AntigravityHarnessConfig(web_search=False))
-    await disabled_harness.prepare_acp(
-        ctx, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
-    )
-    hooks_disabled = json.loads(
-        runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode()
-    )
-    assert (
-        hooks_disabled["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
-        == "^(search_web)$"
-    )
+async def test_antigravity_web_search_default_on_and_toggle() -> None:
+    assert await _disabled_tools() == ["run_workflow"]
+    assert await _disabled_tools(web_search=False) == ["run_workflow", "search_web"]
 
 
 async def test_antigravity_disabled_tools_and_tool_gate_hooks() -> None:
-    harness = AntigravityHarness(
-        AntigravityHarnessConfig(disabled_tools=["run_command"])
-    )
-    runtime = RecordingRuntime()
-    data = vf.TaskData(idx=0, prompt="task")
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=data),
-    )
-    ctx = ModelContext(model="google/gemini-3.8-flash", client=EvalClientConfig())
-    acp = await harness.prepare_acp(
-        ctx, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
-    )
-    await harness.gate_tools(acp, runtime, "http://127.0.0.1:9999/tool", "secret")
-
-    state_dir = harness.state_dir(trace)
-    hooks = json.loads(runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode())
-    assert hooks["vf-disabled-tools"]["PreToolUse"][0]["matcher"] == "^(run_command)$"
-    assert hooks["vf-tool-gate"]["PreToolUse"][0]["matcher"] == "*"
-    assert acp.env["VF_AGY_GATE_URL"] == "http://127.0.0.1:9999/tool"
-    assert acp.env["VF_AGY_GATE_SECRET"] == "secret"
-
-    both_harness = AntigravityHarness(
-        AntigravityHarnessConfig(disabled_tools=["run_command"], web_search=False)
-    )
-    await both_harness.prepare_acp(
-        ctx, trace, runtime, "http://127.0.0.1:9999/v1", "secret", {}, data
-    )
-    hooks_both = json.loads(
-        runtime.files[f"{state_dir}/gemini/config/hooks.json"].decode()
-    )
-    assert (
-        hooks_both["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
-        == "^(run_command|search_web)$"
-    )
+    disabled = ["run_command"]
+    assert await _disabled_tools(disabled_tools=disabled) == [
+        "run_command",
+        "run_workflow",
+    ]
+    assert await _disabled_tools(disabled_tools=disabled, web_search=False) == [
+        "run_command",
+        "run_workflow",
+        "search_web",
+    ]
 
 
 def test_antigravity_acp_turn_result_surfaces_model_and_transport_errors() -> None:

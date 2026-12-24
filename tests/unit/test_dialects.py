@@ -1042,3 +1042,52 @@ def test_claude_reply_that_filled_the_context_window_is_truncated(streamed):
     )
     trace.calls.append(vf.ModelCall(finish_reason=response.finish_reason))
     assert trace.is_truncated
+
+
+def test_chat_message_deduplicates_repeated_call_ids_and_merges_fragments():
+    """Providers that repeat the full `tool_calls[i].id` on every delta chunk keep
+    one ID on the non-trace path while fragmented IDs still concatenate."""
+    from verifiers.v1.dialects.chat_stream import ChatMessage
+
+    repeated = ChatMessage()
+    repeated.add(
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {"name": "fn", "arguments": '{"x":'},
+                }
+            ],
+        }
+    )
+    repeated.add(
+        {
+            "tool_calls": [
+                {"index": 0, "id": "call_abc", "function": {"arguments": "1}"}}
+            ]
+        }
+    )
+    assert repeated.build()["tool_calls"][0] == {
+        "id": "call_abc",
+        "type": "function",
+        "function": {"name": "fn", "arguments": '{"x":1}'},
+    }
+
+    fragmented = ChatMessage()
+    fragmented.add(
+        {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_",
+                    "type": "function",
+                    "function": {"name": "fn", "arguments": "{}"},
+                }
+            ]
+        }
+    )
+    fragmented.add({"tool_calls": [{"index": 0, "id": "xyz"}]})
+    assert fragmented.build()["tool_calls"][0]["id"] == "call_xyz"

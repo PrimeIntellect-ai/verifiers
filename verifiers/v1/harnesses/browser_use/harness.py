@@ -5,18 +5,12 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import model_validator
 
-from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
-from verifiers.v1.harnesses.utils import mcp
-from verifiers.v1.harnesses.utils.launch import bundle_program, launch_chat_program
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.utils.install import install_python_worker_bundle
+from verifiers.v1.harnesses.utils.launch import ChatHarness
+from verifiers.v1.runtimes.execution import ExecutionConnection
 
-PROGRAM_SOURCE = bundle_program(
-    (Path(__file__).resolve().parent / "program.py").read_text(), mcp
-)
+PROGRAM_SOURCE = Path(__file__).with_name("program.py").read_text()
 
 # The helper names and persistence rules the model needs to use the local tool.
 BROWSER_SYSTEM_PROMPT = """You are a browser automation agent. Your `browser` tool executes Python code that controls a real Chromium over CDP through browser-harness; its helpers are pre-imported.
@@ -33,6 +27,8 @@ Finding elements: prefer the accessibility tree over screenshots. cdp("Accessibi
 
 class BrowserUseHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
+    version: PinnedVersion = "0.1.13"
+    """browser-harness release to install, pinned for reproducibility."""
     browser: Literal["chromium", "cdp"] = "chromium"
     """`chromium` launches locally; `cdp` attaches to `cdp_url` without owning it."""
 
@@ -52,62 +48,48 @@ class BrowserUseHarnessConfig(HarnessConfig):
         return self
 
 
-class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_RESUME = True
-    # The browser tool executes model-authored Python through a third-party daemon.
-    NEEDS_CONTAINER = True
+class BrowserUseHarness(ChatHarness[BrowserUseHarnessConfig]):
+    REQUIRES_SAMPLED_TOOLS = True
+    KEEP_DETACHED = False
+    _browser_argv: list[str] | None = None
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
+    async def setup_worker(self, connection: ExecutionConnection) -> None:
+        workspace = connection.runtime
+        python = await install_python_worker_bundle(
+            workspace.with_user(None),
+            directory=f"/var/tmp/agent-tools/browser-{self.config.version}",
+            python_version="3.14",
+            requirements=lambda _: [f"browser-harness=={self.config.version}"],
+        )
+        url = self.config.cdp_url
+        endpoint = workspace.host_url(url) if url else ""
+        if url and endpoint != url and urlsplit(url).scheme in ("http", "https"):
+            # A Docker loopback callback must also route the advertised WebSocket.
+            async with httpx.AsyncClient(trust_env=False) as client:
+                version = await client.get(f"{url.rstrip('/')}/json/version")
+                endpoint = workspace.host_url(
+                    version.raise_for_status().json()["webSocketDebuggerUrl"]
+                )
+        extra_env = [
+            f"{key}={value}"
+            for key, value in self.config.resolved_env.items()
+            if key in ("BH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH")
+        ]
+        prefix = ["env", *extra_env] if extra_env else []
+        self._browser_argv = [
+            *prefix,
+            *python,
+            "-c",
+            PROGRAM_SOURCE,
+            connection.worker_home,
+            endpoint,
+        ]
+
+    def _browser_command(self) -> list[str]:
+        return list(self._browser_argv or ())
 
     def _launch_system_prompt(self, system: str | None) -> str:
         return "\n\n".join(p for p in (BROWSER_SYSTEM_PROMPT, system) if p)
 
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
-        system_prompt = self._launch_system_prompt(system_prompt)
-        env = {**self.config.resolved_env}
-        state = f".vf-browser-{trace.id}"
-        args = [
-            f"--browser={self.config.browser}",
-            # A resumed segment reuses this trace's browser and profile.
-            f"--state-dir={state}",
-        ]
-        if self.config.cdp_url:
-            cdp_url = runtime.host_url(self.config.cdp_url)
-            if cdp_url != self.config.cdp_url and urlsplit(
-                self.config.cdp_url
-            ).scheme in ("http", "https"):
-                # CDP discovery returns a host-side WebSocket URL; translate that too.
-                async with httpx.AsyncClient() as client:
-                    response = await client.get(
-                        f"{self.config.cdp_url.rstrip('/')}/json/version"
-                    )
-                    response.raise_for_status()
-                cdp_url = runtime.host_url(response.json()["webSocketDebuggerUrl"])
-            args.append(f"--cdp-url={cdp_url}")
-        return await launch_chat_program(
-            PROGRAM_SOURCE,
-            self.config,
-            ctx,
-            trace,
-            runtime,
-            endpoint,
-            secret,
-            mcp_urls,
-            system_prompt,
-            prompt,
-            extra_args=args,
-            env=env,
-        )
+    def _chat_options(self):
+        return None, ["browser"], None

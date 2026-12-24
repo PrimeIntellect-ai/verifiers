@@ -1,24 +1,23 @@
-import json
-from pathlib import Path
 from typing import Literal
 
 from pydantic import PositiveInt, model_validator
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import remove_dir
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.launch import (
+    MountedACPHarness,
+    stage_tool_program,
+)
 
-PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
+STIRRUP_DIR = "/var/tmp/vf-stirrup"
+STIRRUP_PYTHON = f"{STIRRUP_DIR}/venv/bin/python"
 
 
 class StirrupHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: PinnedVersion = "1a5d5e282a5a7e993f53382bb27da283ab39d6cf"
-    """Stirrup Git revision to install, pinned for reproducibility."""
+    """Stirrup Git revision used by the harness image."""
     context_window_tokens: PositiveInt = 128_000
     """Model context capacity used by Stirrup's native history summarization."""
 
@@ -29,51 +28,27 @@ class StirrupHarnessConfig(HarnessConfig):
         return self
 
 
-class StirrupHarness(ACPHarness[StirrupHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_SKILLS = True
+class StirrupHarness(MountedACPHarness[StirrupHarnessConfig]):
+    HARNESS_TARGET = "stirrup"
 
-    def _source(self) -> str:
-        return PROGRAM_SOURCE.replace("{version}", self.config.version)
-
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(self._source(), self.config.resolved_env)
-        await super().setup(runtime)
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ACPConfig:
-        system_prompt, prompt = self.resolve_text_prompt(data)
-        state_dir = f"/tmp/vf-stirrup-{trace.id}"
-        skills_dir = f"{state_dir}/skills"
-        await self.install_skills(runtime, skills_dir)
-        program = await runtime.prepare_uv_script(
-            self._source(), self.config.resolved_env, activate=False
-        )
-        return ACPConfig(
-            env=self.config.resolved_env,
-            command=[
-                *program,
-                f"--base-url={endpoint}",
-                f"--api-key={secret}",
-                f"--model={ctx.model}",
-                f"--context-window-tokens={self.config.context_window_tokens}",
-                f"--max-tokens={ctx.sampling.max_tokens or 8192}",
-                f"--skills-dir={skills_dir}",
-                f"--tool-timeout={self.config.tool_timeout}",
-                "--disabled-tools=" + json.dumps(self.config.disabled_tools or []),
-            ],
-            prompt=prompt,
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        system_prompt, prompt = self.resolve_text_prompt(env.data)
+        program = await stage_tool_program(
+            env,
+            self.HARNESS_TARGET,
+            python=STIRRUP_PYTHON,
+            base_url=env.endpoint,
+            model=env.ctx.model,
+            context_window_tokens=self.config.context_window_tokens,
+            max_tokens=env.ctx.sampling.max_tokens or 8192,
+            skills_dir="skills" if self.config.skills else None,
             system_prompt=system_prompt,
+            servers=self.config.mcp_servers(
+                env.mcp,
+                timeout=self.config.tool_timeout,
+                sse_read_timeout=self.config.tool_timeout,
+            ),
+            disabled_tools=self.config.disabled_tools or [],
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, f"/tmp/vf-stirrup-{trace.id}", "Stirrup skills")
+        await self.install_skills(env, "skills")
+        return await self._acp(env, program, {}, prompt=prompt, mcp={})
