@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from functools import cache
 from pathlib import Path
-
-from pydantic import TypeAdapter
-from pydantic_core import from_json, to_json
+from typing import Any
 
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.state import StateT
@@ -15,12 +12,43 @@ from verifiers.v1.task import DataT
 from verifiers.v1.trace import EXCLUDE_FIELDS, AgentConfigT, Trace
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import save_artifacts
-from verifiers.v1.utils.blobs import externalize_blobs
+from verifiers.v1.utils.blobs import DATA_IMAGE_PREFIX, store_data_uri
 
 TRACES_FILE = "traces.jsonl"
-type_adapter = cache(TypeAdapter)
 # Training arrays serialize as raw bytes for a binary wire, which JSON can't hold.
 RECORD_EXCLUDE = {"traces": {"__all__": EXCLUDE_FIELDS}}
+
+
+def _externalize_uris(value: Any, blobs_dir: Path, cache: dict[str, str]) -> Any:
+    """Replace inline raster `data:image/` URIs with blob refs, sharing `cache` across calls."""
+    if isinstance(value, str):
+        if not value.startswith(DATA_IMAGE_PREFIX):
+            return value
+        if (cached := cache.get(value)) is not None:
+            return cached
+        result = store_data_uri(blobs_dir, value)
+        if result is not value:
+            cache[value] = result
+        return result
+    if isinstance(value, dict):
+        out = value
+        for key, child in value.items():
+            mapped = _externalize_uris(child, blobs_dir, cache)
+            if mapped is not child:
+                if out is value:
+                    out = dict(value)
+                out[key] = mapped
+        return out
+    if isinstance(value, list):
+        out = value
+        for index, child in enumerate(value):
+            mapped = _externalize_uris(child, blobs_dir, cache)
+            if mapped is not child:
+                if out is value:
+                    out = list(value)
+                out[index] = mapped
+        return out
+    return value
 
 
 def _prepare_episode(
@@ -30,14 +58,15 @@ def _prepare_episode(
     blobs_dir: Path | None = None,
 ) -> bytes:
     """Serialize one rollout episode and write its per-trace artifacts."""
-    # Preserve fields declared by typed Trace subclasses nested in the episode.
-    data = type_adapter(type(episode)).dump_json(
-        episode, exclude_none=True, exclude=RECORD_EXCLUDE
-    )
-    if blobs_dir is not None and b"data:image/" in data:
-        data = to_json(
-            externalize_blobs(from_json(data), blobs_dir), inf_nan_mode="null"
-        )
+    if blobs_dir is None:
+        data = episode.to_json()
+    else:
+        cache: dict[str, str] = {}
+
+        def transform(record: dict[str, Any]) -> dict[str, Any]:
+            return _externalize_uris(record, blobs_dir, cache)
+
+        data = episode._encode_json(transform=transform)
     for trace in episode.traces:
         if trace.state.artifacts:
             if trace.id == ".." or Path(trace.id).parts != (trace.id,):
