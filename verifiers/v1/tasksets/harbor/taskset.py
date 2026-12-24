@@ -30,6 +30,7 @@ import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -50,6 +51,7 @@ from verifiers.v1.utils.artifacts import (
     Artifact,
     collect,
 )
+from verifiers.v1.utils.atif import ATIF_V1_PATH, ATIF_V2_PATH, encode_atif
 from verifiers.v1.utils.decorators import reward
 from verifiers.v1.utils.env import resolve_env
 from verifiers.v1.utils.logging import get_logger
@@ -76,6 +78,14 @@ class HarborTaskConfig(TaskConfig):
     """Named verifier value used as the training reward; other values remain metrics."""
     mcp_servers: list[dict] = Field(default_factory=list)
     """Task-declared connections, bound from HarborData during construction."""
+    trajectory_source: Literal["harness", "verifiers"] = "harness"
+    """Where verifier-facing ATIF files under ``/logs/agent/`` come from. ``"harness"``
+    leaves trajectory export to the harness program; ``"verifiers"`` exports the
+    recorded ``vf.Trace`` into the grading runtime before ``/tests/test.sh`` runs."""
+    trajectory_format: Literal["v1", "v2", "both"] = "v1"
+    """ATIF wire format(s) written when ``trajectory_source == "verifiers"``:
+    ``"v1"`` writes ``/logs/agent/trajectory.json`` (ATIF-v1.8 JSON), ``"v2"`` writes
+    ``/logs/agent/trajectory.atif.jsonl`` (ATIF-v2.0 NDJSON), and ``"both"`` writes both."""
 
 
 class HarborConfig(TasksetConfig):
@@ -364,13 +374,23 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 )
         for service, source_runtime in runtimes.items():
             used = sum(len(data or b"") for data in trace.state.artifacts.values())
+            artifacts: list[Artifact] = [
+                artifact
+                for artifact in self.data.artifacts
+                if artifact.service == service
+            ]
+            if self.config.trajectory_source == "verifiers" and service == "main":
+                # Verifiers exports ATIF directly into the grading box, so skip
+                # collecting any harness-written trajectory files from the solver.
+                skipped = {ATIF_V1_PATH, ATIF_V2_PATH}
+                artifacts = [
+                    artifact
+                    for artifact in artifacts
+                    if artifact.source.rstrip("/") not in skipped
+                ]
             collected = await collect(
                 source_runtime,
-                [
-                    artifact
-                    for artifact in self.data.artifacts
-                    if artifact.service == service
-                ],
+                artifacts,
                 max_bytes=self.data.artifact_max_bytes - used,
                 sweep=service == "main",
             )
@@ -393,7 +413,53 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         ):
             raise TaskError("Harbor artifacts cannot restore into /tests")
         await self.stage_tests(runtime, wipe=self.data.verifier is not None)
+        await self.stage_trajectory(trace, runtime)
         self.verifier_staged = True
+
+    async def stage_trajectory(self, trace: Trace, runtime: Runtime) -> None:
+        """Export ``trace`` to ``/logs/agent/`` when ``trajectory_source == "verifiers"``."""
+        if self.config.trajectory_source != "verifiers":
+            return
+        targets: list[tuple[str, bytes]] = []
+        try:
+            if self.config.trajectory_format in ("v1", "both"):
+                targets.append((ATIF_V1_PATH, encode_atif(trace, version="v1")))
+            if self.config.trajectory_format in ("v2", "both"):
+                targets.append((ATIF_V2_PATH, encode_atif(trace, version="v2")))
+        except ValueError as exc:
+            raise TaskError(f"Harbor ATIF trajectory export failed: {exc}") from exc
+
+        total_bytes = sum(len(payload) for _, payload in targets) + sum(
+            len(data or b"") for data in trace.state.artifacts.values()
+        )
+        if total_bytes > self.data.artifact_max_bytes:
+            raise TaskError(
+                "Harbor ATIF trajectory and artifacts exceed artifact_max_bytes"
+            )
+
+        setup = (
+            runtime.with_user("root")
+            if runtime.backend.SUPPORTS_USER_SWITCHING
+            else runtime
+        )
+        prepare = (
+            f"mkdir -p /logs/agent && chmod 777 /logs/agent && "
+            f"rm -f {ATIF_V1_PATH} {ATIF_V2_PATH}"
+        )
+        result = await setup.run(["sh", "-c", prepare], {})
+        if result.exit_code:
+            raise TaskError(
+                f"staging trajectory directory failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+        for path, payload in targets:
+            await setup.write(path, payload)
+        chmod = await setup.run(["chmod", "a+r", *(path for path, _ in targets)], {})
+        if chmod.exit_code:
+            raise TaskError(
+                f"staging trajectory permissions failed (exit {chmod.exit_code}): "
+                f"{(chmod.stderr or chmod.stdout).strip()[-500:]}"
+            )
 
     async def stage_tests(self, runtime: Runtime, wipe: bool = False) -> None:
         """Use a dedicated verifier image's tests, or stage the task package's tests.
@@ -504,6 +570,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 await runtime.set_network(NetworkPolicyConfig())
             if not self.verifier_staged:
                 await self.stage_tests(runtime)
+                await self.stage_trajectory(trace, runtime)
         return await self.run_verifier(runtime, trace)
 
     async def run_verifier(
