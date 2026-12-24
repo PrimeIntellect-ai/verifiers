@@ -112,6 +112,16 @@ def test_match_lists_extend_from_files(tmp_path) -> None:
     assert idxs(finite().select(config)) == list(range(8))
 
 
+def test_match_files_ignore_utf8_bom(tmp_path) -> None:
+    names = tmp_path / "names.txt"
+    names.write_text("t1\nt2\n", encoding="utf-8-sig")
+    assert idxs(finite().exclude(files={"names": names})) == [0, *range(3, 10)]
+
+    positions = tmp_path / "idx.txt"
+    positions.write_text("0:2\n5\n", encoding="utf-8-sig")
+    assert idxs(finite().include(files={"idx": positions})) == [0, 1, 5]
+
+
 def test_unmatched_entries_warn(caplog) -> None:
     with caplog.at_level(logging.WARNING):
         assert idxs(finite().include(names=["t1", "typo"], idx=[42])) == [1]
