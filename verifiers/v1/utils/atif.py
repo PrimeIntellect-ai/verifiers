@@ -1034,6 +1034,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         parent_step_id: int | None = None
         parent_steps_excluded: bool | None = None
         delta_prefix_steps = 0
+        copied_prefix_steps = 0
 
         if not is_root:
             # Find the emitted trajectory sharing the longest physical node prefix.
@@ -1077,6 +1078,8 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                     if unmodified_prefix < len(folded_steps):
                         parent_steps_excluded = True
                         delta_prefix_steps = unmodified_prefix
+                    else:
+                        copied_prefix_steps = unmodified_prefix
             else:
                 # Disjoint root (e.g. compaction continuation or subagent): check semantic parents.
                 for node_idx in path:
@@ -1110,11 +1113,9 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                 seen_action_ids=seen_action_ids,
             )
             if (
-                not is_root
-                and not parent_steps_excluded
+                copied_prefix_steps > 0
                 and parent_tid is not None
-                and parent_step_id is not None
-                and step_id <= parent_step_id
+                and step_id <= copied_prefix_steps
             ):
                 step_dict["original_trajectory_id"] = parent_tid
                 step_dict["original_trajectory_reason"] = parent_reason or "fork"

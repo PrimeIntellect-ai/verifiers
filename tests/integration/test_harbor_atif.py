@@ -82,6 +82,16 @@ compacted = trajs[2]["trajectory"]
 assert compacted["parent_trajectory_id"] == trajs[0]["trajectory_id"]
 assert compacted["parent_reason"] == "compaction"
 assert compacted["status"] == "completed"
+# Disjoint continuation steps are native, not copied parent steps, and keep their metrics.
+compacted_steps = [
+    rec["step"]
+    for rec in records
+    if rec["type"] == "step" and rec["trajectory_id"] == trajs[2]["trajectory_id"]
+]
+assert all("original_trajectory_id" not in step for step in compacted_steps)
+assert compacted["final_metrics"]["total_input_tokens"] == 60
+assert compacted["final_metrics"]["total_output_tokens"] == 12
+assert not Path("/tmp/symlink-target/trajectory.json").exists()
 
 Path("/logs/verifier/reward.json").write_text(json.dumps({"reward": 1.0}))
 EOF
@@ -101,7 +111,9 @@ EOF
 
 
 class BranchingHarness(vf.Harness):
-    """Records a multi-branch trace and plants a harness trajectory file in /logs/agent."""
+    """Records a multi-branch trace and plants a harness trajectory (or symlink) in /logs/agent."""
+
+    plant_symlink: bool = False
 
     async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
         t0 = 1761847200.0
@@ -219,21 +231,38 @@ class BranchingHarness(vf.Harness):
                 time=vf.TimeSpan(start=t0 + 6.5, end=t0 + 7.0),
             ),
         ]
-        await runtime.write(
-            vf.ATIF_V1_PATH,
-            b'{"schema_version":"ATIF-v1.7","extra":{"marker":"from-harness"}}',
-        )
+        if self.plant_symlink:
+            await runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    (
+                        "mkdir -p /tmp/symlink-target /logs && rm -rf /logs/agent && "
+                        "ln -s /tmp/symlink-target /logs/agent"
+                    ),
+                ],
+                {},
+            )
+        else:
+            await runtime.write(
+                vf.ATIF_V1_PATH,
+                b'{"schema_version":"ATIF-v1.7","extra":{"marker":"from-harness"}}',
+            )
         return await runtime.run(["true"], {})
 
 
-async def _run_harbor_task(task: HarborTask) -> vf.Trace:
+async def _run_harbor_task(
+    task: HarborTask, *, plant_symlink: bool = False
+) -> vf.Trace:
     config = vf.AgentConfig(
         model="test-model",
         runtime=vf.DockerConfig(),
         timeout=TimeoutConfig(setup=180, finalize=30, scoring=120),
     )
     async with vf.Agent(config) as agent:
-        agent.harness = BranchingHarness(vf.HarnessConfig(id="atif-e2e"))
+        harness = BranchingHarness(vf.HarnessConfig(id="atif-e2e"))
+        harness.plant_symlink = plant_symlink
+        agent.harness = harness
         return await agent.run(task)
 
 
@@ -255,7 +284,7 @@ async def test_harbor_stages_verifiers_atif_v1_and_v2(tmp_path, mode):
             trajectory_format="both",
         ),
     )
-    trace = await _run_harbor_task(task)
+    trace = await _run_harbor_task(task, plant_symlink=(mode == "shared"))
     assert trace.ok, trace.errors
     assert trace.reward == 1.0
     assert vf.ATIF_V1_PATH not in trace.state.artifacts

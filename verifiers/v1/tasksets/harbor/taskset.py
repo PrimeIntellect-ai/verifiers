@@ -442,9 +442,16 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             if runtime.backend.SUPPORTS_USER_SWITCHING
             else runtime
         )
+        # In shared grading, the agent controls /logs and /logs/agent; replace any
+        # symlink or non-directory at either component so chmod and writes never
+        # follow an agent-planted symlink outside /logs/agent.
         prepare = (
-            f"mkdir -p /logs/agent && chmod 777 /logs/agent && "
-            f"rm -f {ATIF_V1_PATH} {ATIF_V2_PATH}"
+            "for dir_path in /logs /logs/agent; do "
+            'if [ -L "$dir_path" ] || { [ -e "$dir_path" ] && [ ! -d "$dir_path" ]; }; '
+            'then rm -f "$dir_path" || exit 1; fi; '
+            'mkdir -p "$dir_path" || exit 1; '
+            "done && "
+            f"chmod 777 /logs/agent && rm -rf {ATIF_V1_PATH} {ATIF_V2_PATH}"
         )
         result = await setup.run(["sh", "-c", prepare], {})
         if result.exit_code:
