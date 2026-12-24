@@ -136,3 +136,29 @@ async def test_prompt_text_stays_off_argv(name):
         assert not any(sentinel.encode() in script for script in scripts)
         written = any(sentinel.encode() in data for data in runtime.files.values())
         assert written or sentinel in protocol, f"{sentinel} never reached the program"
+
+
+@pytest.mark.parametrize(
+    ("network", "expected"),
+    [
+        ({}, []),
+        ({"allow": []}, []),
+        ({"block": ["a.com"]}, ['--search-block=["a.com"]']),
+    ],
+)
+async def test_bash_search_hides_only_sites_blocked_by_name(network, expected):
+    config = BashHarnessConfig(search=True, env={"SERPER_API_KEY": "key"})
+    runtime = RecordingRuntime()
+    runtime.config = vf.DockerConfig(**network)
+    data = vf.TaskData(idx=0, prompt=TASK)
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    ctx = ModelContext(model="openai/test-model", client=EvalClientConfig())
+    session = await BashHarness(config).session(
+        ctx, trace, runtime, "http://127.0.0.1:1/v1", "secret", {}, data
+    )
+    await session.turn()
+    argv = next(argv for argv in runtime.argvs if "--search" in argv)
+    assert [arg for arg in argv if arg.startswith("--search-block")] == expected

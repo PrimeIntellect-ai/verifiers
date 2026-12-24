@@ -273,10 +273,12 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "kernel_env": dict(runtime.env),
             "search_api_key": self.config.resolved_env.get("SERPER_API_KEY"),
         }
+        # `["*"]` closes the network. It names no site to hide, and would hide every
+        # result of a search that something inside the closed network answers.
         if (
             "search" in self.config.builtin_skills
             and isinstance(runtime.config, NetworkPolicyConfig)
-            and runtime.config.block
+            and runtime.config.block not in ([], ["*"])
         ):
             payload["network_block"] = runtime.config.block
         if self.config.builtin_tools is not None:
