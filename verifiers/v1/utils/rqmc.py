@@ -159,24 +159,24 @@ def _record_rewards(record: Mapping[str, Any]) -> tuple[list[str], list[float]]:
             return [], []
 
         valid_traces = [t for t in traces if isinstance(t, Mapping)]
-        # Multi-agent episodes can run auxiliary agents (e.g. an agentic judge) or
-        # minted child tasks (e.g. proposer-solver) alongside the episode's task.
-        # Prefer traces that ran the episode's own task, then trainable traces.
-        episode_id_set = set(task_ids)
-        same_task = [
-            t
-            for t in valid_traces
-            if not (trace_ids := _task_identifiers(t.get("task")))
-            or episode_id_set.intersection(trace_ids)
-        ]
-        candidates = same_task or valid_traces
+        # Multi-agent episodes can run non-trainable auxiliary agents (e.g. an agentic
+        # judge or user simulator) or minted child tasks (e.g. proposer-solver).
+        # Filter to trainable traces first so non-trainable seats cannot shadow a
+        # transformed policy task, then prefer traces matching the episode's own task.
         trainable = [
             t
-            for t in candidates
+            for t in valid_traces
             if isinstance(agent := t.get("agent"), Mapping)
             and agent.get("trainable") is True
         ]
-        pool = trainable or candidates
+        candidates = trainable or valid_traces
+        episode_id_set = set(task_ids)
+        same_task = [
+            t
+            for t in candidates
+            if episode_id_set.intersection(_task_identifiers(t.get("task")))
+        ]
+        pool = same_task or candidates
         rewards = [r for t in pool if (r := _trace_reward(t)) is not None]
         return task_ids, rewards
 
@@ -325,7 +325,10 @@ def _load_json_scores(path: Path) -> dict[str, float]:
 def _load_jsonl_scores(paths: Iterable[Path]) -> dict[str, float]:
     totals: dict[str, float] = defaultdict(float)
     counts: dict[str, int] = defaultdict(int)
-    seen_records: set[str] = set()
+    # Episode/Trace IDs are stable across retries; keep the highest attempt seen
+    # per scored record ID so duplicate chunks don't double-count and later retries
+    # supersede earlier attempts.
+    by_id: dict[str, tuple[int, list[str], list[float]]] = {}
     for path in paths:
         for line in _iter_jsonl_lines(path):
             if not line.strip():
@@ -336,19 +339,35 @@ def _load_jsonl_scores(paths: Iterable[Path]) -> dict[str, float]:
                 continue
             if not isinstance(record, Mapping):
                 continue
-            record_id = record.get("id")
-            if isinstance(record_id, str) and record_id:
-                if record_id in seen_records:
-                    continue
-                seen_records.add(record_id)
             task_ids, rewards = _record_rewards(record)
             if not task_ids or not rewards:
+                continue
+            record_id = record.get("id")
+            if isinstance(record_id, str) and record_id:
+                raw_attempt = record.get("attempt")
+                attempt = (
+                    raw_attempt
+                    if isinstance(raw_attempt, int)
+                    and not isinstance(raw_attempt, bool)
+                    else 0
+                )
+                prev = by_id.get(record_id)
+                if prev is None or attempt >= prev[0]:
+                    by_id[record_id] = (attempt, task_ids, rewards)
                 continue
             episode_sum = sum(rewards)
             episode_count = len(rewards)
             for task_id in task_ids:
                 totals[task_id] += episode_sum
                 counts[task_id] += episode_count
+
+    for _, task_ids, rewards in by_id.values():
+        episode_sum = sum(rewards)
+        episode_count = len(rewards)
+        for task_id in task_ids:
+            totals[task_id] += episode_sum
+            counts[task_id] += episode_count
+
     return {task_id: totals[task_id] / counts[task_id] for task_id in totals}
 
 
