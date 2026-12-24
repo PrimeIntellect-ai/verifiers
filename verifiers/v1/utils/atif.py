@@ -308,7 +308,7 @@ def _v2_step_metrics(
 
 
 def _rollup_v2_final_metrics(
-    steps: list[dict[str, Any]],
+    steps: list[tuple[dict[str, Any], bool]],
     *,
     duration_ms: float | None = None,
 ) -> dict[str, Any] | None:
@@ -323,18 +323,19 @@ def _rollup_v2_final_metrics(
     has_output = False
     has_cache_read = False
     has_reasoning = False
-    has_cost = False
+    cost_complete = True
+    cost_count = 0
     llm_calls = 0
 
-    for step in steps:
+    for step, is_llm_call in steps:
         if step.get("original_trajectory_id") is not None:
             continue
         metrics = step.get("metrics")
-        if step.get("source") == "agent" and (
-            metrics is not None or step.get("stop_reason") is not None
-        ):
+        if is_llm_call:
             llm_calls += 1
         if not isinstance(metrics, dict):
+            if is_llm_call:
+                cost_complete = False
             continue
         if "input_tokens" in metrics:
             total_input += int(metrics["input_tokens"])
@@ -350,7 +351,9 @@ def _rollup_v2_final_metrics(
             has_reasoning = True
         if "cost_usd" in metrics:
             total_cost += float(metrics["cost_usd"])
-            has_cost = True
+            cost_count += 1
+        else:
+            cost_complete = False
 
     final: dict[str, Any] = {"total_steps": len(steps)}
     if llm_calls:
@@ -363,7 +366,7 @@ def _rollup_v2_final_metrics(
         final["total_cache_read_tokens"] = total_cache_read
     if has_reasoning and has_output and total_reasoning <= total_output:
         final["total_reasoning_tokens"] = total_reasoning
-    if has_cost:
+    if cost_complete and cost_count > 0:
         final["total_cost_usd"] = round(total_cost, 10)
         final["cost_source"] = "reported"
     if duration_ms is not None and duration_ms >= 0:
@@ -424,11 +427,12 @@ def _fold_node_sequence(
     node_ids: list[int],
     calls_by_node: dict[int, ModelCall],
 ) -> tuple[list[_FoldedStep], dict[int, int]]:
-    """Fold a linear sequence of ``trace.nodes`` indexes into logical ATIF steps.
+    """Fold a sequence of ``trace.nodes`` indexes into logical ATIF steps.
 
-    ``ToolMessage`` nodes attach as observations/outputs onto the most recent
-    preceding ``agent`` step whose ``tool_calls`` declare ``msg.tool_call_id``
-    (matching ATIF's colocated call + observation model). Returns the folded steps
+    ``ToolMessage`` nodes attach as observations/outputs onto the issuing
+    ``agent`` step resolved along the tool node's physical parent chain
+    (matching ATIF's colocated call + observation model without cross-attaching
+    reused ``tool_call_id``s across sibling branches). Returns the folded steps
     and a ``node_idx -> 1-based step_id`` index.
     """
     steps: list[_FoldedStep] = []
@@ -440,18 +444,24 @@ def _fold_node_sequence(
         if isinstance(msg, ToolMessage):
             target: _FoldedStep | None = None
             target_step_id = 0
-            for idx in range(len(steps) - 1, -1, -1):
-                candidate = steps[idx]
-                if (
-                    candidate.source == "agent"
-                    and isinstance(candidate.message, AssistantMessage)
-                    and candidate.message.tool_calls
-                ):
-                    call_ids = {tc.id for tc in candidate.message.tool_calls}
-                    if not msg.tool_call_id or msg.tool_call_id in call_ids:
-                        target = candidate
-                        target_step_id = idx + 1
-                        break
+            # Walk physical ancestors first so sibling branches that reuse the same
+            # tool_call_id never steal each other's tool results.
+            ancestor = node.parent
+            while ancestor is not None:
+                step_id = node_to_step.get(ancestor)
+                if step_id is not None:
+                    candidate = steps[step_id - 1]
+                    if (
+                        candidate.source == "agent"
+                        and isinstance(candidate.message, AssistantMessage)
+                        and candidate.message.tool_calls
+                    ):
+                        call_ids = {tc.id for tc in candidate.message.tool_calls}
+                        if not msg.tool_call_id or msg.tool_call_id in call_ids:
+                            target = candidate
+                            target_step_id = step_id
+                            break
+                ancestor = trace.nodes[ancestor].parent
             if target is not None:
                 target.tool_results.append((node_idx, msg, node.timestamp))
                 if node.timestamp and (
@@ -486,6 +496,18 @@ def _fold_node_sequence(
         end_ts = call.time.end if call is not None and call.time.end > 0 else start_ts
         if end_ts and start_ts and end_ts < start_ts:
             end_ts = start_ts
+        # New prompt nodes are stamped at turn commit (~call.time.end), which is
+        # later than call.time.start; cap immediately preceding non-agent steps to
+        # the model call's start time so the inference span stays intact and
+        # chronology remains non-decreasing.
+        if call is not None and call.time.start > 0:
+            for prev in reversed(steps):
+                if prev.source == "agent":
+                    break
+                if prev.timestamp and prev.timestamp > call.time.start:
+                    prev.timestamp = call.time.start
+                if prev.end_timestamp and prev.end_timestamp > call.time.start:
+                    prev.end_timestamp = call.time.start
         steps.append(
             _FoldedStep(
                 node_idx=node_idx,
@@ -564,19 +586,14 @@ def _append_root_reply_step(
     )
 
 
-def _ensure_monotonic_v2_timestamps(steps: list[dict[str, Any]]) -> None:
-    """Clamp minor out-of-order timestamps so ATIF v2.0 chronology stays non-decreasing."""
-    last_start: str | None = None
+def _ensure_valid_v2_timestamps(steps: list[dict[str, Any]]) -> None:
+    """Ensure every ATIF v2.0 step satisfies ``start_time <= end_time`` without shifting
+    recorded model-call ``start_time`` values forward."""
     for step in steps:
         start = step.get("start_time")
         end = step.get("end_time")
-        if start is not None and last_start is not None and start < last_start:
-            start = last_start
-            step["start_time"] = start
         if start is not None and end is not None and end < start:
             step["end_time"] = start
-        if start is not None:
-            last_start = start
 
 
 def _build_v1_step(
@@ -921,6 +938,24 @@ def _build_v2_step(
     return step
 
 
+@dataclass
+class _EmittedBranch:
+    """Metadata retained for each emitted ATIF v2.0 trajectory to resolve child lineage."""
+
+    tid: str
+    path: list[int]
+    folded_steps: list[_FoldedStep]
+    step_action_ids: dict[int, set[str]]
+    max_step: int
+
+
+def _step_matches_parent(child: _FoldedStep, parent: _FoldedStep) -> bool:
+    """True when child and parent folded steps carry the exact same node and tool results."""
+    return child.node_idx == parent.node_idx and [
+        res_node for res_node, _, _ in child.tool_results
+    ] == [res_node for res_node, _, _ in parent.tool_results]
+
+
 def _order_v2_branch_paths(trace: Trace[Any, Any, Any]) -> list[tuple[list[int], bool]]:
     """Order graph leaves for ATIF v2.0 emission, returning ``(path, is_final)``.
 
@@ -1010,12 +1045,19 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         environments.append(env_def)
 
     session_id = trace.id
-    traj_entries: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []
-    # Track emitted branches to resolve physical prefix parents and semantic parents.
-    emitted_paths: list[tuple[str, list[int], dict[int, int], int]] = []
+    traj_entries: list[
+        tuple[
+            str, dict[str, Any], list[dict[str, Any]], list[tuple[dict[str, Any], bool]]
+        ]
+    ] = []
+    # Track emitted branches to resolve physical prefix parents, action_ids, and semantic parents.
+    emitted_branches: list[_EmittedBranch] = []
     node_owner: dict[int, tuple[str, int]] = {}
     ancestors_by_tid: dict[str, list[str]] = {}
     children_by_tid: dict[str, list[str]] = {}
+    has_root_tools = any(
+        bool(trace.nodes[path[0]].tools) for path, _ in ordered_branches if path
+    )
     accepted_compaction_attempts = {
         link.node
         for node in trace.nodes
@@ -1035,15 +1077,17 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         parent_steps_excluded: bool | None = None
         delta_prefix_steps = 0
         copied_prefix_steps = 0
+        shared_node_set: set[int] = set()
+        inherited_action_ids: set[str] = set()
+        branch_step_action_ids: dict[int, set[str]] = {}
 
         if not is_root:
             # Find the emitted trajectory sharing the longest physical node prefix.
             best_shared = 0
-            best_parent: tuple[str, list[int], dict[int, int], int] | None = None
-            for candidate in emitted_paths:
-                _, cand_path, _, _ = candidate
+            best_parent: _EmittedBranch | None = None
+            for candidate in emitted_branches:
                 shared = 0
-                for a, b in zip(path, cand_path):
+                for a, b in zip(path, candidate.path):
                     if a != b:
                         break
                     shared += 1
@@ -1054,30 +1098,31 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
             parent_reason = _infer_branch_reason(trace, path, best_shared)
 
             if best_parent is not None and best_shared > 0:
-                cand_tid, _, cand_node_to_step, cand_max_step = best_parent
-                # Count how many full folded steps lie strictly inside the shared prefix.
-                # A ToolMessage in the suffix that attaches to a step in the shared prefix
-                # modifies that step, so the delta must start at or before that step.
-                shared_set = set(path[:best_shared])
+                shared_node_set = set(path[:best_shared])
+                # Only omit leading steps that are finalized identically on parent
+                # and child (same node AND same attached tool results).
                 unmodified_prefix = 0
-                for step_pos, folded_step in enumerate(folded_steps, 1):
-                    if folded_step.node_idx not in shared_set:
+                for step_pos, (child_step, parent_step) in enumerate(
+                    zip(folded_steps, best_parent.folded_steps), 1
+                ):
+                    if child_step.node_idx not in shared_node_set:
                         break
-                    if any(
-                        res_node not in shared_set
-                        for res_node, _, _ in folded_step.tool_results
-                    ):
-                        break
-                    if cand_node_to_step.get(folded_step.node_idx) != step_pos:
+                    if not _step_matches_parent(child_step, parent_step):
                         break
                     unmodified_prefix = step_pos
 
-                parent_tid = cand_tid
-                if unmodified_prefix > 0 and unmodified_prefix <= cand_max_step:
+                parent_tid = best_parent.tid
+                if unmodified_prefix > 0 and unmodified_prefix <= best_parent.max_step:
                     parent_step_id = unmodified_prefix
                     if unmodified_prefix < len(folded_steps):
                         parent_steps_excluded = True
                         delta_prefix_steps = unmodified_prefix
+                        # Seed seen_action_ids with every inherited prefix step's
+                        # action_ids so hydrated Delta trajectories never collide.
+                        for pref_step in range(1, delta_prefix_steps + 1):
+                            pref_ids = best_parent.step_action_ids.get(pref_step, set())
+                            branch_step_action_ids[pref_step] = set(pref_ids)
+                            inherited_action_ids.update(pref_ids)
                     else:
                         copied_prefix_steps = unmodified_prefix
             else:
@@ -1089,8 +1134,8 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                             break
                     if parent_tid is not None:
                         break
-                if parent_tid is None and emitted_paths:
-                    parent_tid = emitted_paths[0][0]
+                if parent_tid is None and emitted_branches:
+                    parent_tid = emitted_branches[0].tid
 
         tid = (
             trace.id
@@ -1099,11 +1144,13 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         )
 
         # Build step dicts (in delta mode, omit unchanged prefix steps 1..delta_prefix_steps).
-        seen_action_ids: set[str] = set()
+        seen_action_ids: set[str] = set(inherited_action_ids)
         serialized_steps: list[dict[str, Any]] = []
+        rollup_inputs: list[tuple[dict[str, Any], bool]] = []
         for step_id, folded_step in enumerate(folded_steps, 1):
             if step_id <= delta_prefix_steps:
                 continue
+            before_ids = set(seen_action_ids)
             step_dict = _build_v2_step(
                 step_id,
                 folded_step,
@@ -1112,16 +1159,32 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                 is_last=(step_id == len(folded_steps)),
                 seen_action_ids=seen_action_ids,
             )
+            branch_step_action_ids[step_id] = seen_action_ids - before_ids
+            # Mark steps whose primary node belongs to a physical ancestor already
+            # emitted on parent (copied full prefix, or a shared assistant step
+            # re-emitted because a suffix tool result diverged) so session rollups
+            # never double-count that inference's tokens or cost.
+            is_reemitted_shared = (
+                parent_tid is not None
+                and folded_step.node_idx is not None
+                and folded_step.node_idx in shared_node_set
+            )
             if (
                 copied_prefix_steps > 0
                 and parent_tid is not None
                 and step_id <= copied_prefix_steps
-            ):
+            ) or is_reemitted_shared:
                 step_dict["original_trajectory_id"] = parent_tid
                 step_dict["original_trajectory_reason"] = parent_reason or "fork"
+            is_llm_call = (
+                folded_step.source == "agent"
+                and folded_step.node_idx is not None
+                and (folded_step.sampled or folded_step.call is not None)
+            )
             serialized_steps.append(step_dict)
+            rollup_inputs.append((step_dict, is_llm_call))
 
-        _ensure_monotonic_v2_timestamps(serialized_steps)
+        _ensure_valid_v2_timestamps(serialized_steps)
 
         if parent_tid is not None:
             ancestors = [*ancestors_by_tid.get(parent_tid, []), parent_tid]
@@ -1131,10 +1194,12 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         ancestors_by_tid[tid] = ancestors
 
         traj_agent = dict(base_agent)
-        if path and trace.nodes[path[0]].tools:
+        if path and has_root_tools:
             branch_tools = _v2_tool_definitions(trace.nodes[path[0]].tools)
             if branch_tools:
                 traj_agent["tools"] = branch_tools
+            else:
+                traj_agent.pop("tools", None)
 
         start_times = [s["start_time"] for s in serialized_steps if "start_time" in s]
         end_times = [s["end_time"] for s in serialized_steps if "end_time" in s]
@@ -1195,7 +1260,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
         if environments:
             traj_body["environments"] = environments
         final_metrics = _rollup_v2_final_metrics(
-            serialized_steps, duration_ms=traj_duration_ms
+            rollup_inputs, duration_ms=traj_duration_ms
         )
         if final_metrics is not None:
             traj_body["final_metrics"] = final_metrics
@@ -1210,24 +1275,36 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                 traj_body["title"] = trace.task.data.name
             traj_body["extensions"] = {_EXTENSION_NAMESPACE: verifiers_ext}
 
-        traj_entries.append((tid, traj_body, serialized_steps))
+        traj_entries.append((tid, traj_body, serialized_steps, rollup_inputs))
         max_step = (
             serialized_steps[-1]["step_id"] if serialized_steps else delta_prefix_steps
         )
-        emitted_paths.append((tid, path, node_to_step, max_step))
+        emitted_branches.append(
+            _EmittedBranch(
+                tid=tid,
+                path=path,
+                folded_steps=folded_steps,
+                step_action_ids=branch_step_action_ids,
+                max_step=max_step,
+            )
+        )
         for node_idx, step_num in node_to_step.items():
             node_owner.setdefault(node_idx, (tid, step_num))
 
     # Populate child_trajectory_ids now that every branch has been linked.
-    for tid, traj_body, _ in traj_entries:
+    for tid, traj_body, _, _ in traj_entries:
         children = children_by_tid.get(tid)
         if children:
             traj_body["child_trajectory_ids"] = children
 
     # Build session rollup across all native steps in the trace.
-    all_steps = [step for _, _, steps in traj_entries for step in steps]
-    session_starts = [t["start_time"] for _, t, _ in traj_entries if "start_time" in t]
-    session_ends = [t["end_time"] for _, t, _ in traj_entries if "end_time" in t]
+    all_rollup_inputs = [
+        item for _, _, _, branch_inputs in traj_entries for item in branch_inputs
+    ]
+    session_starts = [
+        t["start_time"] for _, t, _, _ in traj_entries if "start_time" in t
+    ]
+    session_ends = [t["end_time"] for _, t, _, _ in traj_entries if "end_time" in t]
     session_start = (
         min(session_starts)
         if session_starts
@@ -1255,7 +1332,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
     if session_end is not None:
         session_body["end_time"] = session_end
     session_metrics = _rollup_v2_final_metrics(
-        all_steps, duration_ms=session_duration_ms
+        all_rollup_inputs, duration_ms=session_duration_ms
     )
     if session_metrics is not None:
         session_body["final_metrics"] = session_metrics
@@ -1268,7 +1345,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
 
     # Build lightweight manifest preview (omitting large catalogs like tools / system_instructions).
     manifest_trajectories: list[dict[str, Any]] = []
-    for tid, traj_body, _ in traj_entries:
+    for tid, traj_body, _, _ in traj_entries:
         preview_agent: dict[str, Any] = {"name": traj_body["agent"]["name"]}
         if "model" in traj_body["agent"]:
             preview_agent["model"] = {"name": traj_body["agent"]["model"]["name"]}
@@ -1311,7 +1388,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
     }
 
     records: list[dict[str, Any]] = [meta_record, session_record]
-    for tid, traj_body, steps in traj_entries:
+    for tid, traj_body, steps, _ in traj_entries:
         records.append(
             {
                 "type": "trajectory",

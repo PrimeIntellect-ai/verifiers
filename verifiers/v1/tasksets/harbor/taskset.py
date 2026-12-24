@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import io
 import json
+import posixpath
 import re
 import shutil
 import subprocess
@@ -382,11 +383,14 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             if self.config.trajectory_source == "verifiers" and service == "main":
                 # Verifiers exports ATIF directly into the grading box, so skip
                 # collecting any harness-written trajectory files from the solver.
+                workdir = PurePosixPath(
+                    getattr(source_runtime.config, "workdir", "") or "/"
+                )
                 skipped = {ATIF_V1_PATH, ATIF_V2_PATH}
                 artifacts = [
                     artifact
                     for artifact in artifacts
-                    if artifact.source.rstrip("/") not in skipped
+                    if posixpath.normpath(str(workdir / artifact.source)) not in skipped
                 ]
             collected = await collect(
                 source_runtime,
@@ -442,16 +446,17 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             if runtime.backend.SUPPORTS_USER_SWITCHING
             else runtime
         )
-        # In shared grading, the agent controls /logs and /logs/agent; replace any
-        # symlink or non-directory at either component so chmod and writes never
-        # follow an agent-planted symlink outside /logs/agent.
+        # In shared grading, the agent controls /logs and /logs/agent. Refuse a
+        # symlinked /logs (which stage_tests shares with /logs/verifier) and
+        # replace any symlink or non-directory at /logs/agent before chmod/write.
         prepare = (
-            "for dir_path in /logs /logs/agent; do "
-            'if [ -L "$dir_path" ] || { [ -e "$dir_path" ] && [ ! -d "$dir_path" ]; }; '
-            'then rm -f "$dir_path" || exit 1; fi; '
-            'mkdir -p "$dir_path" || exit 1; '
-            "done && "
-            f"chmod 777 /logs/agent && rm -rf {ATIF_V1_PATH} {ATIF_V2_PATH}"
+            "if [ -L /logs ] || { [ -e /logs ] && [ ! -d /logs ]; }; then "
+            'echo "/logs must be a real directory" >&2; exit 1; fi && '
+            "mkdir -p /logs && "
+            "if [ -L /logs/agent ] || { [ -e /logs/agent ] && [ ! -d /logs/agent ]; }; "
+            "then rm -f /logs/agent || exit 1; fi && "
+            "mkdir -p /logs/agent && chmod 777 /logs/agent && "
+            f"rm -rf {ATIF_V1_PATH} {ATIF_V2_PATH}"
         )
         result = await setup.run(["sh", "-c", prepare], {})
         if result.exit_code:
