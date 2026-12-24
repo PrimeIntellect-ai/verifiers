@@ -148,7 +148,7 @@ class ArchipelagoHarness(ACPHarness[ArchipelagoHarnessConfig]):
         ]
         if self.config.trajectory_dir is not None:
             command.append(f"--trajectory-dir={self.config.trajectory_dir}")
-        elif getattr(runtime, "SUPPORTS_TASK_IMAGES", False):
+        elif getattr(getattr(runtime, "backend", None), "SUPPORTS_TASK_IMAGES", False):
             command.append("--trajectory-dir=/logs/agent")
             command.append("--trajectory-dir-optional")
 

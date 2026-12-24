@@ -394,7 +394,9 @@ class Session:
             asyncio.Queue()
         )
         self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._active_future: asyncio.Future[dict[str, Any]] | None = None
         self._active_turn: asyncio.Task[dict[str, Any]] | None = None
+        self._pending_futures: list[asyncio.Future[dict[str, Any]]] = []
         self.worker = asyncio.create_task(self.run())
 
     def _build_agent(self) -> ReActAgent:
@@ -652,9 +654,15 @@ class Session:
                 self.ready.set_result(None)
                 while item := await self.queue.get():
                     prompt, current = item
+                    with contextlib.suppress(ValueError):
+                        self._pending_futures.remove(current)
+                    if current.done():
+                        current = None
+                        continue
                     turn_task = asyncio.create_task(
                         self._run_turn(agent, client, prompt)
                     )
+                    self._active_future = current
                     self._active_turn = turn_task
                     try:
                         outcome = await turn_task
@@ -684,6 +692,7 @@ class Session:
                     finally:
                         if self._active_turn is turn_task:
                             self._active_turn = None
+                            self._active_future = None
                     if not current.done():
                         current.set_result(outcome)
                     current = None
@@ -716,15 +725,44 @@ class Session:
         future: asyncio.Future[dict[str, Any]] = (
             asyncio.get_running_loop().create_future()
         )
+        self._pending_futures.append(future)
         await self.queue.put((text, future))
-        return await asyncio.shield(future)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            with contextlib.suppress(ValueError):
+                self._pending_futures.remove(future)
+            if not future.done():
+                future.set_result(
+                    {
+                        "reply": "",
+                        "stop_reason": "cancelled",
+                        "metadata": {"status": "cancelled"},
+                    }
+                )
+            if self._active_future is future:
+                await self._cancel_active_turn()
+            raise
 
-    async def cancel_turn(self) -> None:
+    async def _cancel_active_turn(self) -> None:
         turn_task = self._active_turn
         if turn_task is not None and not turn_task.done():
             turn_task.cancel()
             with contextlib.suppress(BaseException):
                 await turn_task
+
+    async def cancel_turn(self) -> None:
+        for future in list(self._pending_futures):
+            if not future.done():
+                future.set_result(
+                    {
+                        "reply": "",
+                        "stop_reason": "cancelled",
+                        "metadata": {"status": "cancelled"},
+                    }
+                )
+        self._pending_futures.clear()
+        await self._cancel_active_turn()
 
     async def close(self, *, cancel: bool = False) -> None:
         if cancel:
