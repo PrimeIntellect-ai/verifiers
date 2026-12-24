@@ -200,6 +200,8 @@ def response_from_generate(
             weight_versions=[WeightVersionSpan(**span) for span in spans]
             if (spans := result.get("weight_versions"))
             else None,
+            admission_version=result.get("admission_version"),
+            cache_salt=result.get("cache_salt"),
         ),
     )
 

@@ -1053,17 +1053,32 @@ class InterceptionServer(Interception):
                     session_id=upstream_session_id,
                 )
                 return await _collect_stream(dialect, reply)
-            return (
-                await client.get_response(
-                    dialect,
-                    body,
-                    ctx.sampling,
-                    headers=upstream_headers,
-                    session_id=upstream_session_id,
-                    turn=turn,
-                ),
-                None,
+            explicit_salt = getattr(ctx.sampling, "cache_salt", None)
+            sampling = ctx.sampling
+            if (
+                explicit_salt is None
+                and (retained_salt := session.cache_salts.get(upstream_session_id))
+                is not None
+            ):
+                sampling = ctx.sampling.model_copy(update={"cache_salt": retained_salt})
+            response = await client.get_response(
+                dialect,
+                body,
+                sampling,
+                headers=upstream_headers,
+                session_id=upstream_session_id,
+                turn=turn,
             )
+            if explicit_salt is None:
+                returned_salt = (
+                    response.tokens.cache_salt
+                    if response.tokens is not None
+                    and response.tokens.cache_salt is not None
+                    else response.cache_salt
+                )
+                if returned_salt is not None:
+                    session.cache_salts[upstream_session_id] = returned_salt
+            return response, None
 
         if session.judge_only:
             body, policy_paths = self.mediate_capabilities(session, dialect, body)

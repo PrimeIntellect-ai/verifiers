@@ -329,6 +329,12 @@ class TurnTokens(BaseModel):
     # Transient carrier (excluded): the engine's weight-version spans over the completion,
     # attributed to the assistant node by the turn's `commit`, then dropped.
     weight_versions: list[WeightVersionSpan] | None = Field(default=None, exclude=True)
+    # Transient carrier (excluded): the engine's weight version at request admission,
+    # attributed to the assistant node by the turn's `commit`, then dropped.
+    admission_version: str | None = Field(default=None, exclude=True)
+    # Transient carrier (excluded): the effective prefix-cache salt the engine used
+    # for this turn, retained by the session for subsequent turns, then dropped.
+    cache_salt: str | None = Field(default=None, exclude=True)
 
     @field_serializer("prompt_ids", "completion_ids", "completion_logprobs")
     def serialize_stream(self, values: list | np.ndarray) -> list:
@@ -349,3 +355,9 @@ class Response(BaseModel):
     """Transient carrier (excluded): the engine's weight-version spans over the completion,
     attributed to the assistant node by the turn's `commit`, then dropped. Chat-completions
     clients whose endpoint labels each choice set it; renderer turns carry theirs on `tokens`."""
+    admission_version: str | None = Field(default=None, exclude=True)
+    """Transient carrier (excluded): the engine's weight version at request admission,
+    attributed to the assistant node by the turn's `commit`, then dropped."""
+    cache_salt: str | None = Field(default=None, exclude=True)
+    """Transient carrier (excluded): the effective prefix-cache salt the engine used
+    for this turn, retained by the session for subsequent turns, then dropped."""

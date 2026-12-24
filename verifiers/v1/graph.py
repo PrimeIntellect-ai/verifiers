@@ -213,6 +213,9 @@ class MessageNode(BaseModel):
     """Engine weight-version spans over this node's sampled tokens (indexes into the
     completion, as vLLM returns them). Assistant nodes only; None when the engine labels
     none."""
+    admission_version: str | None = None
+    """Engine weight version at request admission. Assistant nodes only; None when the
+    engine reports none."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -1132,6 +1135,11 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
                 tokens.weight_versions
                 if tokens is not None
                 else response.weight_versions
+            ),
+            admission_version=(
+                tokens.admission_version
+                if tokens is not None
+                else response.admission_version
             ),
         )
     )

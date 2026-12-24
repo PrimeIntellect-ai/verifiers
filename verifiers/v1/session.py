@@ -398,6 +398,9 @@ class RolloutSession:
     abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     idempotent_requests: dict[str, IdempotentRequest] = field(default_factory=dict)
     """Explicit keys or marked SDK retries mapped to their replay state."""
+    cache_salts: dict[str, str] = field(default_factory=dict)
+    """Effective prefix-cache salt reported by the engine per upstream session id,
+    sent back on later turns when sampling does not configure an explicit salt."""
     released: bool = False
     """Set when the rollout unregisters the session: the trace is sealed (its conclusion is
     what scored and persisted), so a handler still in flight must not commit turns, record
@@ -529,6 +532,7 @@ class RolloutSession:
             ],
             "dialects": list(self.tool_dialects.items()),
             "prepared": {k: n for k, n in self.prepared_users.items() if n > 0},
+            "cache_salts": dict(self.cache_salts),
             "replays": {
                 key: (
                     *request.binding,
@@ -568,6 +572,7 @@ class RolloutSession:
             (node, dialect) for node, dialect in data.get("dialects", [])
         )
         self.prepared_users.update(data["prepared"])
+        self.cache_salts.update(data.get("cache_salts", {}))
         now = time.monotonic()
         for key, (path, digest, status, body, content_type) in data["replays"].items():
             self.idempotent_requests[key] = IdempotentRequest(
