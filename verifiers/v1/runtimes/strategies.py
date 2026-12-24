@@ -97,6 +97,8 @@ class _DirectDeployment:
     async def start(self, d, harness):
         pending = await self._workspace(d, harness)
         d.harness_backend = _prepare_harness_backend(d, harness)
+        if isinstance(d.harness_backend, DockerBackend):
+            d.harness_backend.memory_label = self._memory_label
         if d.harness_backend is not None:
             pending.append(d.harness_backend)
         await gather_owned(d.own(backend) for backend in pending)
@@ -109,7 +111,7 @@ class _DirectDeployment:
         docker = harness is not None and isinstance(workspace, DockerBackend)
         if docker:
             # Reserve the whole pair before even the volume-seeding workspace starts.
-            await d.resources.enter_async_context(
+            self._memory_label = await d.resources.enter_async_context(
                 reserve_workspace(
                     workspace,
                     harness=_HARNESS_MEMORY_GIB * GIB,
@@ -164,6 +166,7 @@ class _ContainerDeployment(_DirectDeployment):
         )
         d.target_backends = services
         d.execution_backend = services[d.spec.workspace]
+        self._memory_label = d.execution_backend.memory_label
         return []
 
     async def stop_execution(self, d):

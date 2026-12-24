@@ -294,7 +294,9 @@ memory = 2
 
 Verifiers checks the daemon's `docker info` memory total, less other Verifiers reservations across all processes and run IDs. If the request exceeds the remaining budget, setup fails with a `SandboxError` showing the requested and available GiB. Reduce workspace memory or concurrency, or give Docker more RAM. Leave room for the OS and unrelated workloads: Docker reports total RAM, not current free RAM or every enclosing cgroup limit. This check does not apply to Prime.
 
-Verifiers stores reservations in empty Docker volumes labeled `verifiers.memory`. It releases them after teardown, including failed and cancelled starts. Do not prune these volumes while runs are active. After a process or daemon crash, check `docker volume ls --filter label=verifiers.memory` for stale reservations or `vf-memory-lock`. Remove stale entries only after confirming no launches or containers still depend on them.
+Verifiers stores reservations in empty Docker volumes labeled `verifiers.memory`. It releases each reservation after Docker confirms that all associated containers are gone, including on failed or cancelled starts. Do not prune these volumes while runs are active.
+
+If teardown fails or a process crashes, check `docker volume ls --filter label=verifiers.memory` for stale reservations or `vf-memory-lock`. For each reservation, use `docker ps -a --filter label=verifiers.memory=<volume-name>` to find any remaining containers. Remove a stale volume only after confirming that no launches or containers still depend on it.
 
 ## Network policies
 

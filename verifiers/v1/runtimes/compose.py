@@ -309,6 +309,7 @@ async def compose_services(
                 main["working_dir"] = config.workdir
             overlay: dict[str, Any] = {"services": {workspace: main}}
             sizes: dict[str, int] = {}
+            memory_label = None
             if harness_memory:
                 # Compose config normalizes both limit spellings to bytes. Apply
                 # a hard limit to every unbounded service before `up` can run it.
@@ -326,13 +327,15 @@ async def compose_services(
                         overlay["services"].setdefault(name, {})["mem_limit"] = sizes[
                             name
                         ]
-                await project.stack.enter_async_context(
+                memory_label = await project.stack.enter_async_context(
                     reserve_memory(
                         workspace=sizes[workspace],
                         harness=harness_memory,
                         services=sum(sizes.values()) - sizes[workspace],
                     )
                 )
+                for name in services:
+                    overlay["services"].setdefault(name, {})["labels"] = [memory_label]
             if workspace_volume:
                 service = services[workspace]
                 workdir = config.workdir or service.get("working_dir")
@@ -394,6 +397,7 @@ async def compose_services(
             if workspace not in backends:
                 raise SandboxError(f"Compose requires workspace service {workspace!r}")
             backends[workspace]._workspace_volume = workspace_volume
+            backends[workspace].memory_label = memory_label
         yield backends, partial(compose, "stop", workspace, timeout=60)
     finally:
         await run_shielded(stack.aclose())

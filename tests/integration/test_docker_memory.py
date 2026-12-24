@@ -3,6 +3,7 @@
 import asyncio
 import math
 import shutil
+import uuid
 
 import pytest
 
@@ -121,6 +122,35 @@ async def test_docker_cancellation_releases_pair(capacity):
         await pair.start()
     finally:
         await pair.close()
+
+
+async def test_docker_failed_teardown_keeps_budget(capacity, monkeypatch):
+    if capacity < 5:
+        pytest.skip("needs room for a harness and workspace")
+    run_id = f"vf-test-{uuid.uuid4().hex}"
+    monkeypatch.setenv("VF_RUN_ID", run_id)
+    config = vf.DockerConfig(memory=capacity - 4)
+    pair = DockerBackend(config).deploy()
+    other = DockerBackend(config).deploy()
+    try:
+        await pair.start()
+        assert pair.harness_backend and pair.harness_backend.info.id
+        # Leave the real harness alive when teardown removes it by its old name.
+        renamed = await cli("docker", "rename", pair.harness_backend.info.id, run_id)
+        assert renamed.exit_code == 0, renamed.stderr
+        await pair.close()
+        assert (await cli("docker", "exec", run_id, "true")).exit_code == 0
+        with pytest.raises(SandboxError, match="0.00 GiB available"):
+            await other.start()
+    finally:
+        await other.close()
+        await pair.close()
+        await cli("docker", "rm", "--force", run_id)
+        volumes = await cli(
+            "docker", "volume", "ls", "-q", f"--filter=label=verifiers.run={run_id}"
+        )
+        for volume in volumes.stdout.split():
+            assert (await cli("docker", "volume", "rm", volume)).exit_code == 0
 
 
 async def test_docker_compose_accounts_for_service_limits(capacity, tmp_path):
