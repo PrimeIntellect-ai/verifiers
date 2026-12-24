@@ -15,7 +15,13 @@ from verifiers.v1.dialects import Dialect
 from verifiers.v1.graph import PendingTurn
 from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.session import ModelContext, ModelRoute, RolloutSession
-from verifiers.v1.types import AssistantMessage, Response, TurnTokens, Usage
+from verifiers.v1.types import (
+    AssistantMessage,
+    Response,
+    SamplerSupport,
+    TurnTokens,
+    Usage,
+)
 
 
 def _stub_config() -> TrainClientConfig:
@@ -212,3 +218,123 @@ async def test_session_preserves_explicit_caller_cache_salt():
 
         assert stub.received_salts == ["explicit-salt", "explicit-salt"]
         assert session.cache_salts == {}
+
+
+@pytest.mark.asyncio
+async def test_rejected_commit_does_not_retain_cache_salt_for_retry():
+    """A turn rejected at commit must not leave its salt in session.cache_salts."""
+
+    class _RejectThenInstallClient(Client):
+        def __init__(self) -> None:
+            self.version = "1:3"
+            self.received_salts: list[str | None] = []
+            self.attempts = 0
+
+        async def get_response(
+            self,
+            dialect: Dialect,
+            body: dict,
+            sampling: SamplingConfig,
+            session_id: str | None = None,
+            turn: PendingTurn | None = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> Response:
+            self.attempts += 1
+            self.received_salts.append(getattr(sampling, "cache_salt", None))
+            # First attempt returns a response that fails commit validation (mismatched sampler_support).
+            bad_support = (
+                SamplerSupport(
+                    ids=np.array([3], dtype=np.int32),
+                    counts=np.array([1, 1], dtype=np.int32),
+                    replayed=np.array([True, True], dtype=np.bool_),
+                )
+                if self.attempts == 1
+                else None
+            )
+            salt = f"engine-b:{self.version}"
+            content = f"a{self.attempts}"
+            return Response(
+                id=f"chatcmpl-{self.attempts}",
+                created=0,
+                model=body.get("model", "stub"),
+                message=AssistantMessage(content=content),
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=2, completion_tokens=1),
+                tokens=TurnTokens.model_construct(
+                    prompt_ids=np.array([1, 2], dtype=np.int32),
+                    completion_ids=np.array([3], dtype=np.int32),
+                    completion_logprobs=np.array([-0.1], dtype=np.float32),
+                    sampler_support=bad_support,
+                    admission_version=self.version,
+                    cache_salt=salt,
+                ),
+                raw={
+                    "id": f"chatcmpl-{self.attempts}",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body.get("model", "stub"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 2,
+                        "completion_tokens": 1,
+                        "total_tokens": 3,
+                    },
+                },
+            )
+
+        async def close(self) -> None:
+            return None
+
+    stub = _RejectThenInstallClient()
+    async with InterceptionServer() as server:
+        config = _stub_config()
+        server.clients[config.model_dump_json()] = stub
+        trace = vf.Trace(
+            agent=vf.AgentInfo(config=vf.AgentConfig()),
+            task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+        )
+        session = RolloutSession(
+            ModelRoute(ModelContext(model="stub", client=config)),
+            trace,
+        )
+        model_secret, _ = server.register(session)
+        url = f"{server.base_url}/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {model_secret}"}
+        first_body = {"model": "stub", "messages": [{"role": "user", "content": "u1"}]}
+
+        async with aiohttp.ClientSession() as http:
+            # First attempt returns salt engine-b:1:3, then fails commit validation with 502.
+            async with http.post(url, json=first_body, headers=headers) as resp:
+                assert resp.status == 502
+            assert session.cache_salts == {}
+            assert [node for node in trace.nodes if node.sampled] == []
+
+            # Engine installs version 1:4 before the SDK retries turn 1.
+            stub.version = "1:4"
+            retry_headers = {**headers, "x-stainless-retry-count": "1"}
+            async with http.post(url, json=first_body, headers=retry_headers) as resp:
+                assert resp.status == 200, await resp.text()
+                reply1 = (await resp.json())["choices"][0]["message"]["content"]
+
+            # Turn 2 sends the committed retry's salt, not the rejected attempt's salt.
+            second_body = {
+                "model": "stub",
+                "messages": [
+                    {"role": "user", "content": "u1"},
+                    {"role": "assistant", "content": reply1},
+                    {"role": "user", "content": "u2"},
+                ],
+            }
+            async with http.post(url, json=second_body, headers=headers) as resp:
+                assert resp.status == 200, await resp.text()
+
+        assert stub.received_salts == [None, None, "engine-b:1:4"]
+        assert session.cache_salts == {trace.id: "engine-b:1:4"}
+        sampled_nodes = [node for node in trace.nodes if node.sampled]
+        assert [node.admission_version for node in sampled_nodes] == ["1:4", "1:4"]

@@ -1042,6 +1042,8 @@ class InterceptionServer(Interception):
             idempotent.completed_at = time.monotonic()
             return served
 
+        explicit_salt = getattr(ctx.sampling, "cache_salt", None)
+
         async def call_upstream(
             body: dict, turn: graph.PendingTurn | None = None
         ) -> tuple[Response, bytes | None]:
@@ -1053,7 +1055,6 @@ class InterceptionServer(Interception):
                     session_id=upstream_session_id,
                 )
                 return await _collect_stream(dialect, reply)
-            explicit_salt = getattr(ctx.sampling, "cache_salt", None)
             sampling = ctx.sampling
             if (
                 explicit_salt is None
@@ -1061,24 +1062,17 @@ class InterceptionServer(Interception):
                 is not None
             ):
                 sampling = ctx.sampling.model_copy(update={"cache_salt": retained_salt})
-            response = await client.get_response(
-                dialect,
-                body,
-                sampling,
-                headers=upstream_headers,
-                session_id=upstream_session_id,
-                turn=turn,
+            return (
+                await client.get_response(
+                    dialect,
+                    body,
+                    sampling,
+                    headers=upstream_headers,
+                    session_id=upstream_session_id,
+                    turn=turn,
+                ),
+                None,
             )
-            if explicit_salt is None:
-                returned_salt = (
-                    response.tokens.cache_salt
-                    if response.tokens is not None
-                    and response.tokens.cache_salt is not None
-                    else response.cache_salt
-                )
-                if returned_salt is not None:
-                    session.cache_salts[upstream_session_id] = returned_salt
-            return response, None
 
         if session.judge_only:
             body, policy_paths = self.mediate_capabilities(session, dialect, body)
@@ -1251,6 +1245,15 @@ class InterceptionServer(Interception):
                     # the trace is then always one a box can be sent again.
                     with session.committing():
                         node = turn.commit(call_response)
+                        if explicit_salt is None:
+                            returned_salt = (
+                                call_response.tokens.cache_salt
+                                if call_response.tokens is not None
+                                and call_response.tokens.cache_salt is not None
+                                else call_response.cache_salt
+                            )
+                            if returned_salt is not None:
+                                session.cache_salts[upstream_session_id] = returned_salt
                         idempotent.node = node
                         session.commit_rewrites(
                             turn,
