@@ -244,6 +244,7 @@ class BranchingHarness(vf.Harness):
                 {},
             )
         else:
+            await runtime.write("/logs/agent/notes.txt", b"keep-me")
             await runtime.write(
                 vf.ATIF_V1_PATH,
                 b'{"schema_version":"ATIF-v1.7","extra":{"marker":"from-harness"}}',
@@ -271,12 +272,20 @@ async def test_harbor_stages_verifiers_atif_v1_and_v2(tmp_path, mode):
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "test.sh").write_text(VERIFY_VERIFIERS_SCRIPT)
+    artifacts = (
+        [
+            HarborArtifact(source=vf.ATIF_V1_PATH, required=False),
+            HarborArtifact(source="/logs/agent", required=False),
+        ]
+        if mode == "isolated"
+        else [HarborArtifact(source=vf.ATIF_V1_PATH, required=False)]
+    )
     task = HarborTask(
         HarborData(
             prompt="Inspect image and search.",
             task_dir=str(tmp_path),
             image=IMAGE,
-            artifacts=[HarborArtifact(source=vf.ATIF_V1_PATH, required=False)],
+            artifacts=artifacts,
             scoring=vf.ScoringConfig(mode=mode, retries=vf.RetryConfig(max_retries=0)),
         ),
         HarborTaskConfig(
@@ -288,6 +297,17 @@ async def test_harbor_stages_verifiers_atif_v1_and_v2(tmp_path, mode):
     assert trace.ok, trace.errors
     assert trace.reward == 1.0
     assert vf.ATIF_V1_PATH not in trace.state.artifacts
+    if mode == "isolated":
+        import io
+        import tarfile
+
+        archive = trace.state.artifacts["/logs/agent"]
+        assert archive is not None
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            names = set(tar.getnames())
+        assert "logs/agent/notes.txt" in names
+        assert "logs/agent/trajectory.json" not in names
+        assert "logs/agent/trajectory.atif.jsonl" not in names
 
 
 async def test_harbor_preserves_harness_trajectory_by_default(tmp_path):

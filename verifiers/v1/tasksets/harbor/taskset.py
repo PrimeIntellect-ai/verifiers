@@ -382,16 +382,34 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             ]
             if self.config.trajectory_source == "verifiers" and service == "main":
                 # Verifiers exports ATIF directly into the grading box, so skip
-                # collecting any harness-written trajectory files from the solver.
+                # collecting harness-written trajectory files from the solver
+                # (both direct declarations and ancestor directory artifacts).
                 workdir = PurePosixPath(
                     getattr(source_runtime.config, "workdir", "") or "/"
                 )
-                skipped = {ATIF_V1_PATH, ATIF_V2_PATH}
-                artifacts = [
-                    artifact
-                    for artifact in artifacts
-                    if posixpath.normpath(str(workdir / artifact.source)) not in skipped
-                ]
+                skipped = (
+                    PurePosixPath(ATIF_V1_PATH),
+                    PurePosixPath(ATIF_V2_PATH),
+                )
+                filtered: list[Artifact] = []
+                for artifact in artifacts:
+                    resolved = PurePosixPath(
+                        posixpath.normpath(str(workdir / artifact.source))
+                    )
+                    if resolved in skipped:
+                        continue
+                    extra_excludes = [
+                        str(target).lstrip("/")
+                        for target in skipped
+                        if target.is_relative_to(resolved)
+                        and str(target).lstrip("/") not in artifact.exclude
+                    ]
+                    if extra_excludes:
+                        artifact = artifact.model_copy(
+                            update={"exclude": [*artifact.exclude, *extra_excludes]}
+                        )
+                    filtered.append(artifact)
+                artifacts = filtered
             collected = await collect(
                 source_runtime,
                 artifacts,

@@ -311,8 +311,22 @@ def _rollup_v2_final_metrics(
     steps: list[tuple[dict[str, Any], bool]],
     *,
     duration_ms: float | None = None,
+    native_only: bool = False,
 ) -> dict[str, Any] | None:
-    if not steps:
+    """Compute ATIF v2 ``FinalMetrics`` from serialized step dicts.
+
+    When ``native_only`` is true (session rollups), steps with
+    ``original_trajectory_id`` are excluded from both ``total_steps`` and
+    token/cost/LLM-call totals so re-emitted shared steps are never
+    double-counted. Trajectory rollups pass ``native_only=False`` so every
+    serialized step in the trajectory is included.
+    """
+    included = [
+        (step, is_llm_call)
+        for step, is_llm_call in steps
+        if not (native_only and step.get("original_trajectory_id") is not None)
+    ]
+    if not included:
         return None
     total_input = 0
     total_output = 0
@@ -327,9 +341,7 @@ def _rollup_v2_final_metrics(
     cost_count = 0
     llm_calls = 0
 
-    for step, is_llm_call in steps:
-        if step.get("original_trajectory_id") is not None:
-            continue
+    for step, is_llm_call in included:
         metrics = step.get("metrics")
         if is_llm_call:
             llm_calls += 1
@@ -355,7 +367,7 @@ def _rollup_v2_final_metrics(
         else:
             cost_complete = False
 
-    final: dict[str, Any] = {"total_steps": len(steps)}
+    final: dict[str, Any] = {"total_steps": len(included)}
     if llm_calls:
         final["total_llm_calls"] = llm_calls
     if has_input:
@@ -497,17 +509,22 @@ def _fold_node_sequence(
         if end_ts and start_ts and end_ts < start_ts:
             end_ts = start_ts
         # New prompt nodes are stamped at turn commit (~call.time.end), which is
-        # later than call.time.start; cap immediately preceding non-agent steps to
-        # the model call's start time so the inference span stays intact and
-        # chronology remains non-decreasing.
+        # later than call.time.start; cap immediately preceding non-agent steps
+        # along this node's physical parent chain so the inference span stays
+        # intact without touching steps from earlier branches in flat v1 exports.
         if call is not None and call.time.start > 0:
-            for prev in reversed(steps):
-                if prev.source == "agent":
-                    break
-                if prev.timestamp and prev.timestamp > call.time.start:
-                    prev.timestamp = call.time.start
-                if prev.end_timestamp and prev.end_timestamp > call.time.start:
-                    prev.end_timestamp = call.time.start
+            ancestor = node.parent
+            while ancestor is not None:
+                prev_step_id = node_to_step.get(ancestor)
+                if prev_step_id is not None:
+                    prev = steps[prev_step_id - 1]
+                    if prev.source == "agent":
+                        break
+                    if prev.timestamp and prev.timestamp > call.time.start:
+                        prev.timestamp = call.time.start
+                    if prev.end_timestamp and prev.end_timestamp > call.time.start:
+                        prev.end_timestamp = call.time.start
+                ancestor = trace.nodes[ancestor].parent
         steps.append(
             _FoldedStep(
                 node_idx=node_idx,
@@ -945,6 +962,7 @@ class _EmittedBranch:
     tid: str
     path: list[int]
     folded_steps: list[_FoldedStep]
+    node_to_step: dict[int, int]
     step_action_ids: dict[int, set[str]]
     max_step: int
 
@@ -1112,8 +1130,17 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                     unmodified_prefix = step_pos
 
                 parent_tid = best_parent.tid
-                if unmodified_prefix > 0 and unmodified_prefix <= best_parent.max_step:
+                # Track the fork step (last shared node on the parent, including
+                # a shared assistant step whose tool results diverged) separately
+                # from the unchanged prefix omitted in Delta Mode.
+                fork_step = best_parent.node_to_step.get(path[best_shared - 1])
+                if fork_step is not None and 0 < fork_step <= best_parent.max_step:
+                    parent_step_id = fork_step
+                elif (
+                    unmodified_prefix > 0 and unmodified_prefix <= best_parent.max_step
+                ):
                     parent_step_id = unmodified_prefix
+                if unmodified_prefix > 0 and unmodified_prefix <= best_parent.max_step:
                     if unmodified_prefix < len(folded_steps):
                         parent_steps_excluded = True
                         delta_prefix_steps = unmodified_prefix
@@ -1284,6 +1311,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
                 tid=tid,
                 path=path,
                 folded_steps=folded_steps,
+                node_to_step=node_to_step,
                 step_action_ids=branch_step_action_ids,
                 max_step=max_step,
             )
@@ -1332,7 +1360,7 @@ def trace_to_atif_v2(trace: Trace[Any, Any, Any]) -> list[dict[str, Any]]:
     if session_end is not None:
         session_body["end_time"] = session_end
     session_metrics = _rollup_v2_final_metrics(
-        all_rollup_inputs, duration_ms=session_duration_ms
+        all_rollup_inputs, duration_ms=session_duration_ms, native_only=True
     )
     if session_metrics is not None:
         session_body["final_metrics"] = session_metrics
