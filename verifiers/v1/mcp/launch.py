@@ -22,7 +22,6 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.relay import write_route
 from verifiers.v1.interception.tunnel import PrimeTunnel
@@ -39,6 +38,7 @@ from verifiers.v1.mcp.toolset import BaseToolsetConfig, ToolsetTimeoutConfig
 from verifiers.v1.runtimes import (
     PrimeConfig,
     Runtime,
+    RuntimeBackend,
     backend_cls,
     provision_backend,
 )
@@ -691,6 +691,7 @@ async def _serve(
     own_vm = (placements or {}).get(server.server_name)
     async with contextlib.AsyncExitStack() as stack:
         host = None
+        owned_backend: RuntimeBackend | None = None
         if service is not None or own_vm is not None:
             if own_vm is not None:
                 runtime = own_vm
@@ -709,28 +710,19 @@ async def _serve(
                     "which needs a native Prime service VM"
                 )
         else:
-            if (
-                isinstance(cfg.runtime, NetworkPolicyConfig)
-                and cfg.runtime.network_restricted
-            ):
-                raise ToolsetError(
-                    f"server {server.server_name!r} restricts its runtime's network, "
-                    "which needs a Prime runtime of its own beside an owned Prime "
-                    "workspace (it then joins the rollout's private network); set "
-                    '`allow = ["*"]` on its runtime to open it'
-                )
             if not backend_cls(cfg.runtime).is_local:
                 raise ToolsetError(
                     f"server {server.server_name!r} runs in its own runtime, but the "
                     f"{cfg.runtime.type} runtime has no host-local service URL; use an "
                     "owned Prime workspace with a Prime tool VM, or a local tool runtime"
                 )
-            backend = await stack.enter_async_context(provision_backend(cfg.runtime))
-            runtime = backend.bind()
+            owned_backend = await stack.enter_async_context(
+                provision_backend(cfg.runtime)
+            )
+            runtime = owned_backend.bind()
 
-        state_url = (
-            runtime.host_url(f"{state_base.rstrip('/')}/state") if state_base else None
-        )
+        raw_state_url = f"{state_base.rstrip('/')}/state" if state_base else None
+        state_url = runtime.host_url(raw_state_url) if raw_state_url else None
         if own_vm is not None and server.server_name in (restored or {}):
             # The VM continues a memory snapshot and still runs the server, on its
             # first port: move it to this rollout's state channel.
@@ -770,6 +762,16 @@ async def _serve(
             if own_vm is not None and harness_runtime is not None
             else None,
         )
+        if owned_backend is not None and owned_backend.network_restricted:
+            # Setup and server startup ran online; enforce this runtime's policy now.
+            # Loopback callbacks rewritten by `host_url` are already permitted by their
+            # capability token; remote/tunnel state URLs stay in framework routes.
+            routes = (
+                [state_url]
+                if state_url is not None and state_url == raw_state_url
+                else []
+            )
+            await owned_backend.prepare_execution(routes)
         if host is not None:
             yield _ServedServer(f"http://{host}:{port}/mcp", runtime)
             return
@@ -837,6 +839,43 @@ class SharedToolServer:
     state_secret: str = field(default="", repr=False)
     mcp_secret: str = field(default="", repr=False)
     network_id: str | None = field(default=None, repr=False)
+    _route_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, repr=False, compare=False
+    )
+    _route_counts: dict[str, int] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _applied_routes: set[str] = field(default_factory=set, repr=False, compare=False)
+
+    @contextlib.asynccontextmanager
+    async def allow_state_route(self, url: str) -> AsyncIterator[None]:
+        """Keep `url`'s origin allowed on a restricted shared tool server while a
+        rollout uses it for `/state`."""
+        if self.runtime is None or not self.runtime.network_restricted:
+            yield
+            return
+        origin = urlsplit(url)._replace(path="", query="", fragment="").geturl()
+        async with self._route_lock:
+            self._route_counts[origin] = self._route_counts.get(origin, 0) + 1
+            if origin not in self._applied_routes:
+                active = [r for r, count in self._route_counts.items() if count > 0]
+                try:
+                    await self.runtime.backend.prepare_execution(active)
+                except BaseException:
+                    self._route_counts[origin] -= 1
+                    if self._route_counts[origin] == 0:
+                        del self._route_counts[origin]
+                    self._applied_routes.clear()
+                    raise
+                self._applied_routes.clear()
+                self._applied_routes.update(active)
+        try:
+            yield
+        finally:
+            async with self._route_lock:
+                self._route_counts[origin] -= 1
+                if self._route_counts[origin] == 0:
+                    del self._route_counts[origin]
 
 
 @contextlib.asynccontextmanager
@@ -876,6 +915,7 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                     secrets.token_urlsafe(24) if toolset._state_cls is not State else ""
                 )
                 network_id = None
+                shared_backend: RuntimeBackend | None = None
                 placements = {}
                 hosts = {}
                 if isinstance(cfg.runtime, PrimeConfig):
@@ -883,16 +923,11 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                         raise ToolsetError(
                             f"shared Prime server {name!r} requires a Prime harness runtime"
                         )
-                    if cfg.runtime.network_restricted:
-                        raise ToolsetError(
-                            f"shared Prime server {name!r} cannot enforce a per-rollout "
-                            "network policy; use a task-scoped tool server"
-                        )
-                    backend, network_id = await stack.enter_async_context(
+                    shared_backend, network_id = await stack.enter_async_context(
                         shared_tool_network(cfg.runtime)
                     )
-                    placements[name] = backend.bind()
-                    hosts[name] = lan_host(backend)
+                    placements[name] = shared_backend.bind()
+                    hosts[name] = lan_host(shared_backend)
                 served = await stack.enter_async_context(
                     _serve(
                         toolset,
@@ -902,6 +937,8 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
                         hosts=hosts,
                     )
                 )
+                if shared_backend is not None and shared_backend.network_restricted:
+                    await shared_backend.prepare_execution([])
                 servers[name] = SharedToolServer(
                     url=served.url,
                     local=served.runtime.is_local,
@@ -917,15 +954,12 @@ async def serve_shared(toolsets: list[Toolset], harness_is_local: bool = True):
 def _shared_url_for_rollout(
     server: SharedToolServer,
     visible_url: str,
-    state_base: str | None,
+    state_url: str | None,
     state_route: str,
 ) -> str:
     """Attach signed state coordinates; the shared server keeps its bearer private."""
     url = visible_url
-    if state_base and server.state_secret:
-        state_url = f"{state_base.rstrip('/')}/state"
-        if server.runtime is not None:
-            state_url = server.runtime.host_url(state_url)
+    if state_url and server.state_secret:
         parts = urlsplit(visible_url)
         query = dict(parse_qsl(parts.query))
         query[STATE_URL_PARAM] = state_url
@@ -975,8 +1009,20 @@ async def serve_tools(
                 await join_shared_tool_network(
                     server.network_id, harness_runtime.backend
                 )
+            raw_state_url = (
+                f"{state_base.rstrip('/')}/state"
+                if state_base and server.state_secret
+                else None
+            )
+            state_url = (
+                server.runtime.host_url(raw_state_url)
+                if raw_state_url is not None and server.runtime is not None
+                else raw_state_url
+            )
+            if state_url is not None and state_url == raw_state_url:
+                await stack.enter_async_context(server.allow_state_route(state_url))
             url = harness_runtime.host_url(server.url) if server.local else server.url
-            urls[name] = _shared_url_for_rollout(server, url, state_base, state_route)
+            urls[name] = _shared_url_for_rollout(server, url, state_url, state_route)
             logger.debug("Using shared tool server %s url=%s", name, server.url)
         for toolset in toolsets:
             name = toolset.server_name

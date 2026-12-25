@@ -90,3 +90,114 @@ async def test_a_tool_vm_keeps_its_own_egress_beside_a_restricted_workspace(
     assert isinstance(workspace["tool"], int), workspace
     assert workspace["public"] == "URLError"
     assert trace.info["tool"] == egress
+
+
+# Streamable-HTTP MCP call from inside the workspace VM (no extra packages needed).
+CALL_ROUNDTRIP = """
+import json, sys, urllib.request
+
+url, word = sys.argv[1], sys.argv[2]
+
+def rpc(body, session=None):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if session:
+        headers["Mcp-Session-Id"] = session
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        text = response.read().decode()
+        sid = response.headers.get("Mcp-Session-Id")
+    for line in text.splitlines():
+        if line.startswith("data: "):
+            return json.loads(line[6:]), sid
+    return json.loads(text), sid
+
+_, sid = rpc({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "probe", "version": "0"},
+    },
+})
+reply, _ = rpc({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "roundtrip", "arguments": {"word": word}},
+}, sid)
+print(json.dumps(reply))
+"""
+
+
+class SharedRoundtripHarness(vf.Harness):
+    SUPPORTS_MCP = True
+
+    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
+        result = await runtime.run(
+            ["python", "-c", CALL_ROUNDTRIP, mcp_urls["scratchpad"], "isolated-ok"],
+            {},
+        )
+        trace.info["rpc"] = {
+            "exit_code": result.exit_code,
+            "stdout": result.stdout.strip(),
+            "stderr": result.stderr.strip(),
+        }
+        return result
+
+
+async def test_a_restricted_shared_prime_tool_vm_reaches_state_but_not_the_internet():
+    class ProbeEnv(vf.SingleAgentEnv):
+        async def run(self, task, agents):
+            agents.agent.harness = SharedRoundtripHarness(vf.HarnessConfig())
+            await agents.agent.run(task)
+
+    env = ProbeEnv(
+        vf.SingleAgentEnvConfig.model_validate(
+            {
+                "taskset": {
+                    "id": "scratchpad",
+                    "tools": {
+                        "runtime": {
+                            "type": "prime",
+                            "labels": ["vf-integration"],
+                            "allow": [],
+                        }
+                    },
+                },
+                "agent": {
+                    "model": "unused",
+                    "runtime": {
+                        "type": "prime",
+                        "labels": ["vf-integration"],
+                        "allow": [],
+                    },
+                    "retries": CI_RETRIES.model_dump(),
+                    "timeout": {"setup": 900, "finalize": 120, "scoring": 60},
+                },
+            }
+        )
+    )
+    async with env.serving():
+        tool_runtime = env._shared_tools["scratchpad"].runtime
+        assert tool_runtime is not None
+        egress = await tool_runtime.run(
+            ["python", "-c", FETCH, "https://example.com"], {}
+        )
+        assert egress.stdout.strip() == "URLError"
+        episode = await env.run_episode(
+            env.taskset.load()[0],
+            vf.ModelContext(model="unused", client=vf.EvalClientConfig()),
+        )
+        egress_after = await tool_runtime.run(
+            ["python", "-c", FETCH, "https://example.com"], {}
+        )
+        assert egress_after.stdout.strip() == "URLError"
+    [trace] = episode.traces
+    assert trace.ok, trace.errors
+    assert trace.state.slot == "isolated-ok", trace.info["rpc"]
+    assert "isolated-ok" in trace.info["rpc"]["stdout"]

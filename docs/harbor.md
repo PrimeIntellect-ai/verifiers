@@ -115,7 +115,7 @@ A declared mode replaces the runtime's policy. A `task.toml` that declares no mo
 
 Task and harness setup runs online before network restrictions take effect. The policy is applied immediately before the agent launches and stays active through finalization and artifact collection, with model interception and MCP endpoints added automatically in allowlist and `no-network` modes.
 
-Grading follows Harbor's verifier phase policy: `[verifier].network_mode`, or the `[environment]` baseline when the verifier declares none. A separate verifier runs under it. A shared-box verifier grades under it when it restricts the network and the agent phase is restricted or undeclared, since the box must start with a policy to take one; otherwise shared grading opens the network. An undeclared agent phase on a runtime opened with `allow = ["*"]` cannot take the verifier's policy, so grading fails. A task's `scoring.network` replaces it.
+Grading follows Harbor's verifier phase policy: `[verifier].network_mode`, or the `[environment]` baseline when the verifier declares none. A separate verifier runs under it. A shared-box verifier grades under it when it restricts the network and the agent phase is restricted or undeclared; otherwise shared grading opens the network. On Docker, an undeclared agent phase on a runtime opened with `allow = ["*"]` cannot take a restricted verifier policy (Docker must start restricted), so grading fails; Prime enforces egress out of band and applies the verifier's policy to the running box. A task's `scoring.network` replaces it.
 
 Nonempty allowlists cannot be combined with blocklists (see [runtimes](runtimes.md#network-policies) for runtime support).
 

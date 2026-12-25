@@ -224,6 +224,7 @@ class PrimeBackend(RuntimeBackend):
     SUPPORTS_DISK_LIMIT: ClassVar[bool] = True
     SUPPORTS_COMPOSE: ClassVar[bool] = True
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = True
+    SUPPORTS_DYNAMIC_NETWORK_POLICY: ClassVar[bool] = True
 
     def __init__(self, config: PrimeConfig, name: str | None = None) -> None:
         ensure_prime_auth()
@@ -787,11 +788,18 @@ class PrimeBackend(RuntimeBackend):
     ) -> None:
         """Apply the host policy, or `network`, after setup and wait until the platform
         enforces it."""
-        if not self.network_restricted:
-            return
         config = network or self.config
         try:
             if routes is None:
+                if not self.network_restricted and self._applied_egress in (
+                    None,
+                    {"allow": ["*"]},
+                ):
+                    return
+                policy: dict[str, list[str]] = {"allow": ["*"]}
+            elif not config.network_restricted:
+                if self._applied_egress in (None, {"allow": ["*"]}):
+                    return
                 policy = {"allow": ["*"]}
             else:
                 hosts = list(

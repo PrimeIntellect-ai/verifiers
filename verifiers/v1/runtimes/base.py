@@ -244,6 +244,10 @@ class RuntimeBackend(ABC):
     """Whether `snapshot` captures the box's memory with its files, so a new box
     continues the processes of the old one (`restore_config`, `attach`)."""
 
+    SUPPORTS_DYNAMIC_NETWORK_POLICY: ClassVar[bool] = False
+    """Whether `prepare_execution(..., network=...)` can enforce a restricted policy on
+    a box that started open (`Runtime.set_network`)."""
+
     info: BaseRuntimeInfo
 
     def __init__(self, name: str | None = None) -> None:
@@ -473,10 +477,16 @@ class RuntimeBackend(ABC):
 
     async def prepare_setup(self) -> None:
         """Open egress for trusted setup when reusing a restricted runtime."""
-        if not self.network_restricted:
+        restricted = self.network_restricted or (
+            self.active_network is not None and self.active_network.network_restricted
+        )
+        if not restricted:
             return
-        if self._setup_claimed:
+        if self._setup_claimed or (
+            self.active_network is not None and self.active_network.network_restricted
+        ):
             await self.prepare_execution(None)
+            self.active_network = None
         self._setup_claimed = True
 
     async def prepare_execution(
