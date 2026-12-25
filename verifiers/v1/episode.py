@@ -127,12 +127,17 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         build: Callable[..., _Record],
         float_decimals: int | None,
         exclude: dict | set | None,
+        *,
+        transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> tuple[dict, Iterator[_Record]]:
         spec = record_exclude(self, merge_exclude(exclude))
         head = self.model_dump(
             mode="json", exclude=head_exclude(spec, "traces"), exclude_none=True
         )
+        if transform is not None:
+            head = transform(head)
         adapter = item_adapter(type(self), "traces")
+        extra = {"transform": transform} if transform is not None else {}
         traces = (
             build(
                 trace,
@@ -140,10 +145,24 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
                 mask,
                 float_decimals,
                 exclude_none=True,
+                **extra,
             )
             for trace, mask in record_items(self.traces, spec, "traces")
         )
         return head, traces
+
+    def _encode_json(
+        self,
+        float_decimals: int | None = RECORD_FLOAT_DECIMALS,
+        exclude: dict | set | None = None,
+        *,
+        transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> bytes:
+        head, traces = self._record_parts(
+            trace_json_parts, float_decimals, exclude, transform=transform
+        )
+        # One join at the end: joining per level would copy the whole record each time.
+        return b"".join(splice_json(head, "traces", traces))
 
     def to_record(
         self,
@@ -174,9 +193,7 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         a time instead, and releases the GIL about every millisecond, so other threads
         run in between and the stall no longer grows with the episode. The total work
         stays the same."""
-        head, traces = self._record_parts(trace_json_parts, float_decimals, exclude)
-        # One join at the end: joining per level would copy the whole record each time.
-        return b"".join(splice_json(head, "traces", traces))
+        return self._encode_json(float_decimals, exclude)
 
 
 WireEpisode = Episode[WireTaskData, State, WireAgentConfig]
