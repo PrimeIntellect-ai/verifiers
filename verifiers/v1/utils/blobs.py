@@ -18,7 +18,6 @@ import hashlib
 import os
 import re
 import tempfile
-import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -55,23 +54,6 @@ _EXT_TO_MIME: dict[str, str] = {
     "avif": "image/avif",
 }
 _BLOB_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpe?g|webp|gif|bmp|avif)$")
-
-_MAX_SEEN = 16_384
-_SEEN: set[Path] = set()
-_SEEN_LOCK = threading.Lock()
-
-
-def _remember(path: Path) -> bool:
-    """True if `path` was already confirmed on disk in this process."""
-    with _SEEN_LOCK:
-        return path in _SEEN
-
-
-def _mark(path: Path) -> None:
-    with _SEEN_LOCK:
-        if len(_SEEN) >= _MAX_SEEN:
-            _SEEN.clear()
-        _SEEN.add(path)
 
 
 def _has_symlink(blobs_dir: Path, shard: Path, target: Path) -> bool:
@@ -118,19 +100,16 @@ def store_data_uri(blobs_dir: Path, uri: str) -> str:
     target = shard / name
     if _has_symlink(blobs_dir, shard, target):
         return uri
-    cache_key = target.absolute()
-    if not _remember(cache_key):
-        if not target.is_file():
-            shard.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=shard)
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                os.replace(tmp, target)
-            except BaseException:
-                os.unlink(tmp)
-                raise
-        _mark(cache_key)
+    if not target.is_file():
+        shard.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=shard)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, target)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     return f"{BLOB_SCHEME}{name}"
 
 

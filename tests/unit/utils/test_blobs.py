@@ -102,6 +102,20 @@ async def test_image_blobs_externalize_validate_and_rehydrate(tmp_path: Path) ->
         rehydrate_blobs({"url": f"{BLOB_SCHEME}{'0' * 64}.png"}, run)
 
 
+def test_reusing_a_run_path_after_archiving_restores_its_images(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    image = {"url": "data:image/png;base64,aGk="}
+    first = externalize_blobs(image, run / BLOBS_DIR)
+    assert first["url"].startswith(BLOB_SCHEME)
+    assert rehydrate_blobs(first, run) == image
+
+    run.rename(tmp_path / "archive")
+    run.mkdir()
+    second = externalize_blobs(image, run / BLOBS_DIR)
+    assert second == first
+    assert rehydrate_blobs(second, run) == image
+
+
 def test_parse_rejects_non_base64_and_accepts_line_wrapped_base64(
     tmp_path: Path,
 ) -> None:
