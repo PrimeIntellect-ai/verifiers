@@ -82,6 +82,10 @@ def runtime(request) -> RuntimeConfig:
         data = {"type": "custom", "import_path": f"{__name__}.HostBackend"}
     elif spec.lstrip().startswith("{"):
         data = json.loads(spec)
+    elif spec == "docker":
+        # Parallel workers share a daemon. These shell and Python probes only
+        # need a small workspace, not the default rollout allocation.
+        data = {"type": "docker", "memory": 0.25}
     else:
         data = {"type": spec, **({"labels": ["vf-ci"]} if spec == "prime" else {})}
     return TypeAdapter(RuntimeConfig).validate_python(data)

@@ -14,9 +14,11 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
 from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec, ServicesSpec
+from verifiers.v1.runtimes.docker_memory import GIB, reserve_workspace
 from verifiers.v1.runtimes.private_network import keepalive, lan_host, private_network
 from verifiers.v1.utils.concurrency import gather_owned
 
+_HARNESS_MEMORY_GIB = 4
 _SYSTEM_DIRS = frozenset(
     ["bin", "dev", "etc", "lib", "lib64", "proc", "run", "sbin", "sys", "usr"]
 )
@@ -57,7 +59,7 @@ def _prepare_harness_backend(
             image=spec.image(workspace.type),
             workdir=d.workspace_root or workspace.workdir,
             cpu=1,
-            memory=4,
+            memory=_HARNESS_MEMORY_GIB,
             disk=4,
             **workspace.model_dump(
                 include={
@@ -95,6 +97,8 @@ class _DirectDeployment:
     async def start(self, d, harness):
         pending = await self._workspace(d, harness)
         d.harness_backend = _prepare_harness_backend(d, harness)
+        if isinstance(d.harness_backend, DockerBackend):
+            d.harness_backend.memory_label = self._memory_label
         if d.harness_backend is not None:
             pending.append(d.harness_backend)
         await gather_owned(d.own(backend) for backend in pending)
@@ -105,10 +109,17 @@ class _DirectDeployment:
         """Prepare the workspace, returning any backend still needing startup."""
         workspace = d.execution_backend
         docker = harness is not None and isinstance(workspace, DockerBackend)
+        if docker:
+            # Reserve the whole pair before even the volume-seeding workspace starts.
+            self._memory_label = await d.resources.enter_async_context(
+                reserve_workspace(
+                    workspace,
+                    harness=_HARNESS_MEMORY_GIB * GIB,
+                    borrowed=d.borrowed_runtime is not None,
+                )
+            )
         if d.borrowed_runtime is None:
             workspace.env = d.env
-            if docker:
-                workspace.filter_workspace = True
             if docker and harness.needs_workspace_fs:
                 # Seed from the task image first. Its resolved WORKDIR also
                 # determines where the harness mounts the shared volume.
@@ -116,10 +127,6 @@ class _DirectDeployment:
                 await d.own(workspace)
                 return []
             return [workspace]
-        if docker and not workspace._restricted:
-            raise SandboxError(
-                "borrowed Docker workspace cannot enforce the agent network policy; provision it with agent.provision() or provision_runtime()"
-            )
         return []
 
     async def stop_execution(self, d):
@@ -154,10 +161,12 @@ class _ContainerDeployment(_DirectDeployment):
                 d.env,
                 trust_compose=d.config.trust_compose,
                 workspace_volume=ws_volume,
+                harness_memory=_HARNESS_MEMORY_GIB * GIB if harness is not None else 0,
             )
         )
         d.target_backends = services
         d.execution_backend = services[d.spec.workspace]
+        self._memory_label = d.execution_backend.memory_label
         return []
 
     async def stop_execution(self, d):

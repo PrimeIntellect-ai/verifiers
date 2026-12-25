@@ -146,21 +146,29 @@ jobs:
           - behavior: Tool VMs
             tests: tests/integration/test_tool_vms.py
           - behavior: Split Execution
-            tests: tests/integration/test_split_execution.py
+            tests: tests/integration/test_split_execution.py -k "not docker"
           - behavior: Mounts
             tests: tests/integration/test_mounts.py
           - behavior: Sampling
             tests: tests/integration/test_sampling.py
+          # Two Docker pairs need 12 GiB. Run them serially on each daemon
+          # without serializing the Prime cases in Split Execution and Limits.
+          - behavior: Docker
+            tests: tests/integration/test_docker_memory.py tests/integration/test_split_execution.py -k docker
+            workers: 1
           - behavior: Parallel
             tests: tests/integration/test_parallel.py
+            workers: 1
           - behavior: Scoring Network
-            tests: tests/integration/test_scoring_network.py
+            tests: tests/integration/test_scoring_network.py tests/integration/test_limits.py::test_skip_scoring_on_stop
+            workers: 1
           - behavior: Skills
             tests: tests/integration/test_skills.py
           - behavior: Limits
-            tests: tests/integration/test_limits.py
+            tests: tests/integration/test_limits.py -k "not test_skip_scoring_on_stop"
           - behavior: Train Client
             tests: tests/integration/test_train_client.py
+            workers: 1
           - behavior: Rubric Judge
             tests: tests/integration/test_rubric_judge.py
           - behavior: Agentic Judge
@@ -227,7 +235,7 @@ jobs:
           key: wiki-search-${{ runner.os }}-${{ steps.wiki-corpus.outputs.revision }}-${{ hashFiles('uv.lock', 'environments/wiki_search/wiki_search/servers/wiki.py') }}
 
       - name: Build base harness image for Docker
-        if: matrix.behavior == 'Split Execution' || matrix.behavior == 'Scoring Network' || matrix.behavior == 'Parallel' || matrix.behavior == 'Limits' || matrix.behavior == 'Train Client'
+        if: matrix.behavior == 'Docker' || matrix.behavior == 'Scoring Network' || matrix.behavior == 'Parallel' || matrix.behavior == 'Train Client'
         run: docker build --target base --tag ghcr.io/primeintellect-ai/verifiers-harness-base:v1 -f images/harness/Dockerfile .
 
       - name: Run integration tests

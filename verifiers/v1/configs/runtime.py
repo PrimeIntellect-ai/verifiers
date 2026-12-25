@@ -173,7 +173,8 @@ class DockerConfig(NetworkPolicyConfig):
     cpu: float | None = None
     """Pin the container to this many CPU cores. None = unlimited."""
     memory: float | None = None
-    """Hard memory limit in GB. None = unlimited."""
+    """Workspace hard limit in GiB. Agent workspaces without a runtime, task or
+    Compose limit get 2 GiB. The harness reserves another 4 GiB."""
     gpu: str | None = None
     """GPU spec, e.g. "A100" or "2". Docker exposes that many GPUs (needs the nvidia
     container toolkit) and checks requested types with nvidia-smi. None = none."""

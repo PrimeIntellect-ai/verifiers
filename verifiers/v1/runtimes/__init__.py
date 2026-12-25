@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 
 from pydantic import Field
@@ -33,6 +33,7 @@ from verifiers.v1.runtimes.base import (
     Snapshot,
     register,
 )
+from verifiers.v1.runtimes.docker_memory import reserve_workspace
 from verifiers.v1.runtimes.runtime import Runtime
 
 RuntimeInfo = Annotated[
@@ -68,18 +69,16 @@ async def provision_backend(
 ) -> AsyncIterator[RuntimeBackend]:
     """Provision a box from `config` and tear it down on exit.
 
-    `start()` sits inside the `try`: a failed start may already hold a paid sandbox, so
-    it has to reach `stop()` (which is safe on a partially-started runtime)."""
+    Register `stop()` before `start()`: a failed start may already hold a paid sandbox."""
     backend = make_backend(config, name)
-    if workspace and isinstance(backend, DockerBackend):
-        backend.filter_workspace = True
-        backend.ensure_workspace_volume()
-    backend.env = dict(env or {})
-    try:
+    async with AsyncExitStack() as stack:
+        if workspace and isinstance(backend, DockerBackend):
+            await stack.enter_async_context(reserve_workspace(backend))
+            backend.ensure_workspace_volume()
+        backend.env = dict(env or {})
+        stack.push_async_callback(backend.stop)
         await backend.start()
         yield backend
-    finally:
-        await backend.stop()
 
 
 @asynccontextmanager
