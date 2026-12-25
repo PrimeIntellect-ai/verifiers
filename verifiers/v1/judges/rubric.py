@@ -62,6 +62,33 @@ def first_verdicts_object(text: str) -> dict | None:
     return None
 
 
+def _last_verdicts_object(text: str) -> dict | None:
+    """The final JSON object outside `<think>...</think>` carrying a `verdicts` key.
+
+    Anchors at the end of `text` (allowing only trailing whitespace and an optional closing
+    Markdown fence per `JSON_SUFFIX`) so earlier prose, math intervals like `[0, 1)`, or
+    unmatched braces before the answer never break parsing, while unclosed `<think>` blocks
+    and trailing prose or malformed JSON fail closed.
+    """
+    text = text.rstrip().removesuffix("```").rstrip()
+    if not text.endswith("}"):
+        return None
+    pos = text.rfind("{")
+    while pos != -1:
+        try:
+            obj = json.loads(text[pos:])
+        except json.JSONDecodeError:
+            pos = text.rfind("{", 0, pos)
+            continue
+        if not (isinstance(obj, dict) and "verdicts" in obj):
+            return None
+        prefix = text[:pos]
+        if prefix.rfind("<think>") > prefix.rfind("</think>"):
+            return None
+        return obj
+    return None
+
+
 class Criterion(BaseModel):
     name: str
     """Key for the criterion's metric (`<judge name>/<name>`) and its `weights` override."""
@@ -328,7 +355,7 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
         else:
             messages = cast(str, self.build_messages(**fields)) + JSON_SUFFIX
             result = await self.complete(messages, trace=trace)
-            obj = first_verdicts_object(result.text)
+            obj = _last_verdicts_object(result.text)
             if obj is None:
                 raise ValueError(
                     f"judge returned no verdicts JSON object: {result.text!r}"
