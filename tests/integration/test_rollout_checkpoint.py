@@ -505,7 +505,13 @@ async def test_another_owner_continues_a_tool_server_vm(
     (trace,) = episode.traces
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.has_restored and trace.attempt >= 2
-    assert sum(node.parent is None for node in trace.nodes) == 1
+    roots = [node for node in trace.nodes if node.parent is None]
+    if harness.id == "archipelago":
+        # Dynamic toolbelt adds MCP tools mid-run, creating a new root per distinct toolset.
+        tool_sets = [tuple(tool.name for tool in root.tools) for root in roots]
+        assert len(tool_sets) == len(set(tool_sets)), tool_sets
+    else:
+        assert len(roots) == 1
     # A server that started over would count from 1 again.
     assert counted(trace.state.ticks) and len(trace.state.ticks) > len(saved), (
         saved,

@@ -21,17 +21,26 @@ async def test_single_turn(run, harness, harness_runtime):
         runtime=harness_runtime,
         env={"agent": {"sampling": {"temperature": 0.0}}},
         max_turns=2,
-        taskset_overrides={"finish_tool": harness.id == "stirrup"},
+        taskset_overrides={
+            "finish_tool": (
+                "finish"
+                if harness.id == "stirrup"
+                else "final_answer"
+                if harness.id == "archipelago"
+                else False
+            )
+        },
     )
     (trace,) = episode.traces
     assert trace.num_branches == 1
     assert trace.ok, [error.message for error in trace.errors]
     assert trace.num_turns == 1
     assert trace.stop_condition == "agent_completed"
-    if harness.id == "stirrup":
+    if harness.id in {"stirrup", "archipelago"}:
         # Verify native completion rather than a task stop cutting off the loop.
+        tool_name = "finish" if harness.id == "stirrup" else "final_answer"
         assert any(
-            call.name == "finish"
+            call.name == tool_name
             for message in trace.assistant_messages
             for call in message.tool_calls or []
         )

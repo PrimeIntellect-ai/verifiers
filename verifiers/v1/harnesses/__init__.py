@@ -2,6 +2,10 @@ from verifiers.v1.harnesses.antigravity import (
     AntigravityHarness,
     AntigravityHarnessConfig,
 )
+from verifiers.v1.harnesses.archipelago import (
+    ArchipelagoHarness,
+    ArchipelagoHarnessConfig,
+)
 from verifiers.v1.harnesses.bash import BashHarness, BashHarnessConfig
 from verifiers.v1.harnesses.browser_use import (
     BrowserUseHarness,
@@ -36,6 +40,8 @@ from verifiers.v1.harnesses.stirrup import StirrupHarness, StirrupHarnessConfig
 __all__ = [
     "AntigravityHarness",
     "AntigravityHarnessConfig",
+    "ArchipelagoHarness",
+    "ArchipelagoHarnessConfig",
     "BashHarness",
     "BashHarnessConfig",
     "BrowserUseHarness",
