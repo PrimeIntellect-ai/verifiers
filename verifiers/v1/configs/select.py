@@ -173,19 +173,26 @@ def _parse_idx_item(item: int | str) -> int | str:
 
 class SelectConfig(BaseConfig):
     """The steps apply in a fixed order: `include` keeps tasks, `exclude` drops them,
-    then `shuffle`, `skip` and `limit` pick from what is left."""
+    then `rqmc_from` (or `shuffle`), `skip` and `limit` pick from what is left."""
 
     include: TaskMatchConfig = TaskMatchConfig()
     """Keep only the tasks this names. Empty keeps all."""
     exclude: TaskMatchConfig = TaskMatchConfig()
     """Drop the tasks this names."""
+    rqmc_from: Path | None = None
+    """Path to prior task scores (`traces.jsonl`, a results/trace directory, or a JSON
+    key-to-score mapping). When set, orders kept tasks with 1D Owen-scrambled dyadic
+    stratification over those scores under `seed`, taking precedence over `shuffle`.
+    Needs a finite stream: an infinite taskset must be bounded by closed `include.idx`
+    ranges first."""
     shuffle: bool = False
-    """Shuffle the kept tasks under `seed`. Needs a finite stream: an infinite taskset
-    must be bounded by closed `include.idx` ranges first."""
+    """Shuffle the kept tasks under `seed`. Ignored when `rqmc_from` is set. Needs a
+    finite stream: an infinite taskset must be bounded by closed `include.idx` ranges
+    first."""
     seed: int = 0
-    """Seed for `shuffle`, fixed so runs select the same tasks."""
+    """Seed for `rqmc_from` and `shuffle`, fixed so runs select the same tasks."""
     skip: int = Field(0, ge=0)
-    """Drop this many tasks after the shuffle."""
+    """Drop this many tasks after ordering."""
     limit: int | None = Field(None, ge=1)
     """Take at most this many tasks after `skip` (None = all)."""
 
