@@ -3,8 +3,8 @@
 import json
 
 import numpy as np
-import orjson
 import pytest
+from pydantic_core import from_json
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.agent import resolve_agent
@@ -12,7 +12,7 @@ from verifiers.v1.dialects.chat import ChatDialect
 from verifiers.v1.dialects.responses import ResponsesDialect, fold_assistant
 from verifiers.v1.graph import MessageNode, prepare_turn, round_stream
 from verifiers.v1.session import RolloutLimits
-from verifiers.v1.trace import EXCLUDE_FIELDS
+from verifiers.v1.trace import EXCLUDE_FIELDS, encode_record_json
 from verifiers.v1.types import AssistantMessage, UserMessage
 from verifiers.v1.utils.trace_store import write_episode
 
@@ -124,20 +124,16 @@ def test_record_streams_are_arrays_with_json_dump_content(float_decimals):
         nodes = (record["traces"][0] if "traces" in record else record)["nodes"]
         assert isinstance(nodes[1]["token_ids"], np.ndarray)
         assert isinstance(nodes[1]["loss_weights"]["policy"], np.ndarray)
-        assert orjson.loads(
-            orjson.dumps(record, option=orjson.OPT_SERIALIZE_NUMPY)
-        ) == orjson.loads(json.dumps(json_dump))
-    assert orjson.loads(tr.to_json(float_decimals)) == orjson.loads(
-        json.dumps(cases[0][1])
-    )
-    assert orjson.loads(episode.to_json(float_decimals)) == orjson.loads(
+        assert from_json(encode_record_json(record)) == from_json(json.dumps(json_dump))
+    assert from_json(tr.to_json(float_decimals)) == from_json(json.dumps(cases[0][1]))
+    assert from_json(episode.to_json(float_decimals)) == from_json(
         json.dumps(cases[1][1])
     )
     for record, encoded in (
         (tr.to_record(float_decimals), tr.to_json(float_decimals)),
         (episode.to_record(float_decimals), episode.to_json(float_decimals)),
     ):
-        assert encoded == orjson.dumps(record, option=orjson.OPT_SERIALIZE_NUMPY)
+        assert encoded == encode_record_json(record)
 
 
 def test_record_exclude_merges_with_the_record_excludes():
@@ -150,13 +146,11 @@ def test_record_exclude_merges_with_the_record_excludes():
     assert record["nodes"][1]["message"]["content"] == "a"
     assert "sampler_support" not in record["nodes"][1]
     assert record["nodes"][1]["token_ids"].tolist() == [4, 5, 6]
-    assert tr.to_json(exclude=exclude) == orjson.dumps(
-        record, option=orjson.OPT_SERIALIZE_NUMPY
-    )
+    assert tr.to_json(exclude=exclude) == encode_record_json(record)
     episode = vf.Episode(task=tr.task, traces=[tr, _streamed_trace()], ok=True)
     exclude = {"ok": True, "traces": {"__all__": exclude, 1: {"tools"}}}
-    assert episode.to_json(exclude=exclude) == orjson.dumps(
-        episode.to_record(exclude=exclude), option=orjson.OPT_SERIALIZE_NUMPY
+    assert episode.to_json(exclude=exclude) == encode_record_json(
+        episode.to_record(exclude=exclude)
     )
 
 
@@ -164,9 +158,7 @@ def test_episode_json_keeps_task_subclass_fields_like_its_record():
     tr = _streamed_trace()
     tr.task.data = MyTask(idx=0, prompt="q", answer="42")
     episode = vf.Episode(task=tr.task, traces=[tr], ok=True)
-    assert episode.to_json() == orjson.dumps(
-        episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
-    )
+    assert episode.to_json() == encode_record_json(episode.to_record())
 
 
 def test_record_run_stamps_the_episode_and_every_trace():
@@ -177,13 +169,11 @@ def test_record_run_stamps_the_episode_and_every_trace():
     run = vf.TrainRunInfo(id="run-1", work=work)
     episode.record_run(run)
 
-    record = orjson.loads(episode.to_json())
+    record = from_json(episode.to_json())
     expected = run.model_dump(mode="json", exclude_none=True)
     assert record["run"] == expected
     assert [trace["run"] for trace in record["traces"]] == [expected, expected]
-    assert episode.to_json() == orjson.dumps(
-        episode.to_record(), option=orjson.OPT_SERIALIZE_NUMPY
-    )
+    assert episode.to_json() == encode_record_json(episode.to_record())
     assert vf.Episode.model_validate(record).traces[1].run == run
 
 

@@ -69,6 +69,16 @@ def _sent_policy(config: RLMHarnessConfig, runtime_config) -> dict:
     return _sent_contract(config, runtime_config)["policy"]
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [({}, True), ({"training_mode": True}, True), ({"training_mode": False}, None)],
+)
+def test_rlm_defaults_to_training_mode_unless_disabled(overrides, expected):
+    config = RLMHarnessConfig(id="rlm", **overrides)
+    policy = _sent_policy(config, DockerConfig())
+    assert policy.get("training_mode") is expected
+
+
 @pytest.mark.parametrize("max_retries", [0, 30])
 def test_rlm_sends_provider_max_retries_when_set(max_retries):
     config = RLMHarnessConfig(id="rlm", provider_max_retries=max_retries)

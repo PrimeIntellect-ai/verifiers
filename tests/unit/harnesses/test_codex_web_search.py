@@ -1,5 +1,5 @@
-"""Codex sends its native `web_search` tool only when asked: self-hosted providers
-(vLLM, Dynamo) do not serve it, and Dynamo refuses a request that carries it."""
+"""Codex enables its native `web_search` tool in `"cached"` mode by default (matching
+Codex itself), and lets callers switch it to `"live"` or `"disabled"`."""
 
 import tomllib
 
@@ -13,10 +13,14 @@ from verifiers.v1.harnesses import CodexHarness, CodexHarnessConfig
 
 @pytest.mark.parametrize(
     "config,expected",
-    [({}, "disabled"), ({"web_search": "live"}, "live")],
-    ids=["default", "live"],
+    [
+        ({}, "cached"),
+        ({"web_search": "live"}, "live"),
+        ({"web_search": "disabled"}, "disabled"),
+    ],
+    ids=["default", "live", "disabled"],
 )
-async def test_codex_web_search_is_off_unless_asked(config, expected):
+async def test_codex_web_search_default_on_and_toggle(config, expected):
     harness = CodexHarness(CodexHarnessConfig(**config))
     runtime = RecordingRuntime()
     data = vf.TaskData(idx=0, prompt="task")

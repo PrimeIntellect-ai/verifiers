@@ -15,6 +15,7 @@ async def test_agentic_judge_shared_verifier(run, tmp_path):
                 "harness": {"id": "bash"},
                 "runtime": {"type": "prime", "block": ["example.com"]},
                 "scoring": {"mode": "shared"},
+                "timeout": {"rollout": 600, "scoring": 300},
             },
             "judge": {
                 "harness": {"id": "bash"},
@@ -61,6 +62,7 @@ async def test_env_id_agentic_judge(run, tmp_path):
                 "harness": {"id": "bash"},
                 "runtime": {"type": "prime", "block": ["example.com"]},
                 "scoring": {"mode": "isolated"},
+                "timeout": {"rollout": 600, "scoring": 300},
             },
             "judge": {
                 "harness": {"id": "bash"},

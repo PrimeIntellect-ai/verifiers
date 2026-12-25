@@ -12,7 +12,13 @@ from pydantic_config import BaseConfig
 ID = str
 """Plugin id: the name of an installed package exporting the plugin."""
 
-DialectName = Literal["chat_completions", "responses", "anthropic_messages"]
+DialectName = Literal[
+    "chat_completions",
+    "responses",
+    "anthropic_messages",
+    "gemini_interactions",
+    "gemini_generate_content",
+]
 """A model API wire format: a `Dialect.name`, and the values of the harness `dialect`
 setting."""
 
@@ -52,6 +58,13 @@ class HarnessConfig(BaseConfig):
                         f"MCP header environment variable {variable!r} is missing"
                     )
                 resolved[name][header] = value
+        for name, url in servers.items():
+            if secret := getattr(url, "mcp_secret", ""):
+                headers = resolved.setdefault(name, {})
+                for key in list(headers):
+                    if key.lower() == "authorization":
+                        del headers[key]
+                headers["Authorization"] = f"Bearer {secret}"
         return resolved
 
     tool_timeout: FiniteFloat = Field(600.0, gt=0)

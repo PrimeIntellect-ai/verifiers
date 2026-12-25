@@ -23,11 +23,13 @@ class GlossaryTask(vf.Task[GlossaryTaskData, vf.State, GlossaryTaskConfig]):
     def toolsets(cls, config: GlossaryTaskConfig) -> list[vf.Toolset]:
         return [GlossaryToolset(config.tools)]
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("looked_up")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def looked_up(self, trace: vf.Trace) -> float:
-        # The fact only reaches the answer if the model called the MCP tool.
-        last = trace.last_reply
-        return float(self.data.answer.lower() in (last or "").lower())
+        return float(self.data.answer.lower() in trace.last_reply.lower())
 
 
 class GlossaryConfig(vf.TasksetConfig):

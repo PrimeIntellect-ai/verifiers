@@ -73,6 +73,10 @@ class InterceptionTask(vf.Task[vf.TaskData, vf.State, InterceptionTaskConfig]):
         if "METRIC_ONLY" in (response.message.content or ""):
             trace.record_metric("response/metric_only", 1.0)
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("changed")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward
     async def changed(self, trace: vf.Trace) -> float:
         return float(

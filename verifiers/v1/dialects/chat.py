@@ -1,9 +1,8 @@
 """The OpenAI chat-completions dialect.
 
 Translates the OpenAI chat-completions wire format into vf types: requests (`parse_request`)
-and responses (`parse_response`). Reasoning extraction mirrors the v0 chat client's
-`parse_reasoning_content` — providers expose the model's reasoning under different keys, so
-read them in the same precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
+and responses (`parse_response`). Providers expose the model's reasoning under different keys,
+read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
 import json
@@ -12,7 +11,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any
-from urllib.parse import urlsplit
 
 from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion import Choice
@@ -93,22 +91,13 @@ class ChatRequestFilter(RequestFilter):
             if file.get("file_id"):
                 return f"{path}.file.file_id"
             data = file.get("file_data")
-            if data is None:
-                return None
-            if not isinstance(data, str):
-                return f"{path}.file.file_data"
-            try:
-                parsed = urlsplit(data)
-            except ValueError:
-                return f"{path}.file.file_data"
-            if (parsed.scheme or parsed.netloc) and self.blocked_url(data):
+            if data is not None and self.blocked_file_data(data):
                 return f"{path}.file.file_data"
         return None
 
 
-# Providers name the model's reasoning differently; read them in the v0 client's precedence.
-# `reasoning` (vLLM / Together / OpenRouter), `reasoning_content` (DeepSeek / Qwen / SGLang /
-# Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
+# Providers name the model's reasoning differently: `reasoning` (vLLM / Together / OpenRouter),
+# `reasoning_content` (DeepSeek / Qwen / SGLang / Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
 REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
@@ -198,9 +187,7 @@ def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
     return tools or None
 
 
-# --- vf -> chat wire ----------------------------------------------------------
-# `message_to_wire` (chat-only): used by the bash harness (a Messages prompt) and the train
-# client (its generate request). The proxy preserves its parsed native JSON independently and
+# `message_to_wire` (chat-only): the proxy preserves its parsed native JSON independently and
 # does not use this serializer.
 
 
@@ -622,4 +609,12 @@ class ChatDialect(Dialect[ChatCompletion]):
             for k, v in body.items()
             if not max_tokens_overridden or k not in max_token_keys
         }
+        # The eval owns the limit, the program owns the field: OpenAI reasoning models reject
+        # `max_tokens`, and some other providers accept only `max_tokens`.
+        if (
+            "max_tokens" in overrides
+            and "max_completion_tokens" in body
+            and "max_tokens" not in body
+        ):
+            overrides["max_completion_tokens"] = overrides.pop("max_tokens")
         return {**steered, **overrides, "model": model}

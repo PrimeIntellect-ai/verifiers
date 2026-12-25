@@ -43,9 +43,9 @@ class ValidateConfig(BaseConfig):
     untouched task (no reference answer, no agent). Scoring is the task's full rewards,
     configured judges included. Invalid when it already passes."""
     max_concurrent: int | None = Field(
-        128, validation_alias=AliasChoices("max_concurrent", "c")
+        128, ge=1, validation_alias=AliasChoices("max_concurrent", "c")
     )
-    """Max tasks validated in flight at once (and, for a container runtime, live sandboxes)."""
+    """Maximum simultaneous checks and live sandboxes. Use None for no limit."""
     verbose: bool = Field(False, validation_alias=AliasChoices("verbose", "v"))
     """Log at debug level instead of the default info."""
     output_dir: Path = Field(

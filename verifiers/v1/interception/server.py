@@ -1,10 +1,4 @@
-"""The interception server: harness chat-completions, caught and proxied.
-
-Every rollout runs an harness program whose OpenAI-style calls are caught here: a small
-localhost server routes each `POST /v1/chat/completions` to our `Client`, records the turn
-into the trace's message graph, and returns the result in OpenAI shape. We inject
-`OPENAI_BASE_URL`/`OPENAI_API_KEY` so the program's SDK talks to us. Both non-streaming and
-SSE requests are supported.
+"""The interception server: harness model and tool traffic, caught and proxied.
 
 One server multiplexes many rollouts: each rollout registers separate model and state
 capabilities, and the server routes each to the right session. So N rollouts need one
@@ -24,6 +18,8 @@ conversational happens here. Tools are handled out-of-band (run by the harness).
 import asyncio
 import contextlib
 import hashlib
+import io
+import itertools
 import json
 import secrets
 import time
@@ -40,7 +36,7 @@ from pydantic_core import PydanticSerializationError, from_json, to_json
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, resolve_client
-from verifiers.v1.clients.base import join_url
+from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
 from verifiers.v1.configs.client import (
     BaseClientConfig,
@@ -52,6 +48,7 @@ from verifiers.v1.configs.interception import InterceptionServerConfig
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.dialects.base import (
     PROVIDER_CAPABILITY_POLICY_CODE,
+    has_sse_data,
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
@@ -118,6 +115,22 @@ class _MCPRoute:
     url: str
     client: httpx.AsyncClient
     handlers: set[asyncio.Task] = field(default_factory=set)
+
+
+def _codex_request_kind(headers: Mapping[str, str], body: dict) -> str | None:
+    """Codex sends the same JSON turn metadata in a header and client_metadata."""
+    key = "x-codex-turn-metadata"
+    raw = headers.get(key)
+    client_metadata = body.get("client_metadata")
+    if raw is None and isinstance(client_metadata, dict):
+        raw = client_metadata.get(key)
+    if not isinstance(raw, str):
+        return None
+    try:
+        metadata = from_json(raw)
+    except ValueError:
+        return None
+    return metadata.get("request_kind") if isinstance(metadata, dict) else None
 
 
 def is_retried_request(headers: Mapping[str, str]) -> bool:
@@ -216,31 +229,53 @@ def _finish_idempotent_attempt(
 
 
 def _prune_idempotent_requests(session: RolloutSession, now: float) -> None:
-    """Expire and cap completed replays; active attempts are never evicted."""
-    completed = [
-        (key, request)
-        for key, request in session.idempotent_requests.items()
-        if request.response is not None and request.inflight is None
-    ]
-    for key, request in completed:
-        completed_at = request.completed_at or 0.0
+    """Expire and cap completed replays; active attempts are never evicted.
+
+    A reply that no later turn builds on is never evicted either: the agent may not have
+    received it, and its SDK retries the request only after the client's timeout, which
+    can be longer than the cache's lifetime. Without the replay, the retry would commit a
+    second reply under the same parent, and the lost reply would end its own branch.
+    """
+    requests = session.idempotent_requests
+    # When the cache fits and nothing has expired, we need no graph walk.
+    if len(requests) <= IDEMPOTENCY_CACHE_MAX_COMPLETED and all(
+        request.response is None
+        or now - (request.completed_at or 0.0) < IDEMPOTENCY_CACHE_TTL_SECONDS
+        for request in requests.values()
+    ):
+        return
+    nodes = session.trace.nodes
+    # A committed reply can only have children appended after it. Restrict
+    # the walk to the suffix following the oldest cached reply.
+    oldest = min(
+        (r.node for r in requests.values() if r.node is not None),
+        default=len(nodes),
+    )
+    recent = itertools.islice(reversed(nodes), max(0, len(nodes) - oldest - 1))
+    parents = {node.parent for node in recent}
+    expired = []
+    completed = []
+    for key, request in requests.items():
+        if request.response is None or request.inflight is not None:
+            continue
         if (
-            now - completed_at >= IDEMPOTENCY_CACHE_TTL_SECONDS
-            and session.idempotent_requests.get(key) is request
+            request.node is not None
+            and request.node < len(nodes)
+            and request.node not in parents
         ):
-            session.idempotent_requests.pop(key)
-    completed = [
-        (key, request)
-        for key, request in completed
-        if session.idempotent_requests.get(key) is request
-    ]
+            continue
+        completed_at = request.completed_at or 0.0
+        if now - completed_at >= IDEMPOTENCY_CACHE_TTL_SECONDS:
+            expired.append(key)
+        else:
+            completed.append((key, completed_at))
+    for key in expired:
+        del requests[key]
     excess = len(completed) - IDEMPOTENCY_CACHE_MAX_COMPLETED
     if excess > 0:
-        for key, request in sorted(
-            completed, key=lambda item: item[1].completed_at or 0.0
-        )[:excess]:
-            if session.idempotent_requests.get(key) is request:
-                session.idempotent_requests.pop(key)
+        completed.sort(key=lambda item: item[1])
+        for key, _ in completed[:excess]:
+            del requests[key]
 
 
 async def _collect_stream(
@@ -249,21 +284,21 @@ async def _collect_stream(
     """Read a relayed provider stream whole: the assembled response and the events to serve
     for it. Comment-only events (the provider's own keepalives) are dropped; the served
     stream sends its own."""
-    events = bytearray()
+    events = io.BytesIO()
     parser = dialect.stream_parser()
     saw_terminal = False
     try:
         async for chunk in reply.chunks:
-            if not any(line.startswith(b"data:") for line in chunk.splitlines()):
+            if not has_sse_data(chunk):
                 continue
-            events += chunk
+            events.write(chunk)
             saw_terminal |= dialect.is_terminal_event(chunk)
             if parser.on_done is not None and is_sse_done_event(chunk):
                 parser.on_done()
             parser.feed(chunk)
         if not saw_terminal:
             raise ProviderError("upstream stream ended before its terminal event")
-        return parser.finish(), bytes(events)
+        return parser.finish(), events.getvalue()
     except RolloutError:
         raise
     except Exception as e:  # a malformed provider stream
@@ -276,7 +311,6 @@ async def _buffered_stream(
     request: web.Request,
     dialect: Dialect,
     pending: Awaitable[web.Response],
-    trace_id: str,
 ) -> web.StreamResponse:
     """Serve a turn to an SSE client once it is committed, keeping the connection alive
     while it is produced. A result within the grace period is served as is; after it the
@@ -368,6 +402,8 @@ class InterceptionServer(Interception):
         super().__init__(requires_tunnel=requires_tunnel)
         self.sessions: dict[str, RolloutSession] = {}
         self.clients: dict[str, Client] = {}
+        self._client_stack = contextlib.AsyncExitStack()
+        self._models: httpx.AsyncClient | None = None
         self.state_sessions: dict[str, RolloutSession] = {}
         self.state_routes: dict[str, RolloutSession] = {}
         self.mcp_routes: dict[str, _MCPRoute] = {}
@@ -469,7 +505,14 @@ class InterceptionServer(Interception):
             self._replacing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._replacing
-        await super().stop()
+        # Lazy clients can be created after the listener starts. Stop accepting
+        # requests and drain the handlers before closing their upstream pools.
+        try:
+            async with self._client_stack:
+                await super().stop()
+        finally:
+            self.clients.clear()
+            self._models = None
 
     def _client(self, config: BaseClientConfig) -> Client:
         """The server-owned client for `config` — one per distinct endpoint config, shared
@@ -480,7 +523,7 @@ class InterceptionServer(Interception):
         client = self.clients.get(key)
         if client is None:
             client = self.clients[key] = resolve_client(config)
-            self.stack.push_async_callback(client.close)
+            self._client_stack.push_async_callback(client.close)
         return client
 
     def register(self, session: RolloutSession) -> tuple[str, str]:
@@ -787,6 +830,7 @@ class InterceptionServer(Interception):
                         str(body.get("tool_call_id", "")),
                         body.get("name"),
                         body.get("arguments"),
+                        codex_thread_id=body.get("codex_thread_id"),
                     )
             except RolloutError as error:
                 session.error = error
@@ -803,6 +847,7 @@ class InterceptionServer(Interception):
         started: float,
         *,
         node: int | None = None,
+        streaming: bool = False,
         finish_reason: "FinishReason" = None,
         usage: "Usage | None" = None,
         error: BaseException | None = None,
@@ -829,7 +874,11 @@ class InterceptionServer(Interception):
             node=node,
             model=request.get("model") if request is not None else None,
             sampling=sampling,
-            endpoint=dialect.upstream_path,
+            endpoint=dialect.resolve_upstream_path(
+                str(request.get("model") or ""), streaming=streaming
+            )
+            if request is not None
+            else dialect.upstream_path,
             finish_reason=finish_reason,
             usage=usage,
             time=TimeSpan(start=started, end=time.time()),
@@ -871,12 +920,17 @@ class InterceptionServer(Interception):
             body = from_json(raw)
         except ValueError:
             body = json.loads(raw)
+        codex_request_kind = (
+            _codex_request_kind(request.headers, body)
+            if session.codex_version and dialect.name == "responses"
+            else None
+        )
         # One context for the whole request: a route updated while it is in flight applies
         # from the next request, never to half of this one.
         ctx = session.ctx
         session.route.dialect = dialect
         session.client = client = self._client(ctx.client)
-        model = ctx.model or body.get("model")
+        model = ctx.model or dialect.request_model(request, body)
         if not isinstance(model, str) or not model:
             return _error_response(dialect, "model is required", status=400)
         body = dialect.apply_overrides(
@@ -884,7 +938,7 @@ class InterceptionServer(Interception):
         )
         # Before parsing: rewrites, replay and the trace all address messages by position.
         body = await client.order_request(dialect, body, ctx.sampling)
-        streaming = dialect.streaming(body)
+        streaming = dialect.streaming(body, request.path)
         # A streamed request is served whole once its turn commits: the eval client's
         # provider stream is read to the end, and the train client generates the response.
         relay = streaming and not isinstance(ctx.client, TrainClientConfig)
@@ -993,9 +1047,9 @@ class InterceptionServer(Interception):
             idempotent.completed_at = time.monotonic()
             return _replay_response(response)
 
-        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.Response]:
+        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.StreamResponse]:
             if streaming:
-                return _buffered_stream(request, dialect, pending, session.trace.id)
+                return _buffered_stream(request, dialect, pending)
             return pending
 
         if idempotent.inflight is not None:
@@ -1087,7 +1141,9 @@ class InterceptionServer(Interception):
                         ).setdefault("judge", []).append(
                             {
                                 "model": body["model"],
-                                "endpoint": dialect.upstream_path,
+                                "endpoint": dialect.resolve_upstream_path(
+                                    str(body.get("model") or ""), streaming=streaming
+                                ),
                                 "duration": time.time() - started,
                                 "policy_paths": policy_paths,
                                 "error": str(error) if error is not None else None,
@@ -1178,8 +1234,6 @@ class InterceptionServer(Interception):
             started = time.time()
             try:
                 try:
-                    # What actually goes upstream: the native body with the rollout's model +
-                    # sampling imposed — recorded raw on the trace, per call.
                     call_response, events = await call_upstream(body, turn)
                     usage = call_response.usage
                     logger.debug(
@@ -1196,6 +1250,7 @@ class InterceptionServer(Interception):
                     response_rewrites = []
                     stopped = None
                     if session.response_interceptors or session.response_stops:
+                        sampled = call_response
                         (
                             call_response,
                             response_rewrites,
@@ -1212,6 +1267,14 @@ class InterceptionServer(Interception):
                                 dialect.validate_response(raw_response)
                             )
                             call_response.raw = raw_response
+                            # Re-parsing the wire reply loses training streams. A
+                            # finish-only edit still delivers the sampled message.
+                            # Never attach the old tokens to replacement text.
+                            if (
+                                sampled.tokens is not None
+                                and call_response.message == sampled.message
+                            ):
+                                call_response.tokens = sampled.tokens
                     if session.stopped:
                         return _error_response(
                             dialect,
@@ -1222,6 +1285,7 @@ class InterceptionServer(Interception):
                     # the trace is then always one a box can be sent again.
                     with session.committing():
                         node = turn.commit(call_response)
+                        idempotent.node = node
                         session.commit_rewrites(
                             turn,
                             session.trace.nodes[node].parent,
@@ -1233,7 +1297,14 @@ class InterceptionServer(Interception):
                         )
                         if stopped is None:
                             stopped = await session.gate_tool_calls(
-                                node, dialect.name, harness_history
+                                node,
+                                dialect.name,
+                                harness_history,
+                                codex_request_kind=codex_request_kind,
+                                codex_thread_id=(
+                                    request.headers.get("thread-id")
+                                    or request.headers.get("thread_id")
+                                ),
                             )
                         if stopped is not None:
                             stop_name, stop_info = stopped
@@ -1275,6 +1346,7 @@ class InterceptionServer(Interception):
                     body,
                     started,
                     node=node,
+                    streaming=streaming,
                     finish_reason=call_response.finish_reason
                     if call_response
                     else None,
@@ -1312,12 +1384,13 @@ class InterceptionServer(Interception):
         try:
             body = await request.json()
             ctx = session.ctx
+            model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
             body = self.mediate_capabilities(session, dialect, body)[0]
             result = await self._client(ctx.client).relay_aux(
                 dialect,
-                route.removeprefix("/v1") if route.startswith("/v1/v1/") else route,
+                dialect.resolve_upstream_path(model, route=route),
                 body,
                 headers=request.headers,
             )
@@ -1351,14 +1424,14 @@ class InterceptionServer(Interception):
         headers = httpx.Headers(resolve_headers(config))
         headers.update(dialect.auth_headers(resolve_api_key(config)))
         try:
-            # Finite read timeout: a hung provider must not stall threshold discovery
-            # for the rollout's whole outer timeout - the loop falls back to no compaction.
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0, connect=5.0)
-            ) as client:
-                upstream = await client.get(
-                    join_url(config.base_url, "/v1/models"), headers=headers
+            if self._models is None:
+                # Bound threshold discovery so a hung provider can't stall the rollout.
+                self._models = shared_httpx(
+                    self._client_stack, timeout=httpx.Timeout(30.0, connect=5.0)
                 )
+            upstream = await self._models.get(
+                join_url(config.base_url, "/v1/models"), headers=headers
+            )
         except httpx.HTTPError as e:
             logger.warning(
                 "Models call failed - %s: %s", type(e).__name__, clip(str(e))

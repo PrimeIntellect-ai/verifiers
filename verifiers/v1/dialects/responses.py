@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
+    OPENAI_REASONING_PREFIXES,
     Dialect,
     RawRequest,
     RequestFilter,
@@ -28,6 +29,7 @@ from verifiers.v1.dialects.base import (
     append_user_notice,
     parse_sse_event,
     provider_domains,
+    terminal_sse_payload,
 )
 from verifiers.v1.errors import model_error
 from verifiers.v1.types import (
@@ -63,13 +65,7 @@ _KEEPALIVE_RESPONSE = {
 }
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
-# Byte markers for the terminal event types above, in both compact and spaced JSON, so the
-# interception server can cheaply spot the turn-ending event without parsing each delta.
-_TERMINAL_MARKERS = tuple(
-    marker.encode()
-    for event in FINAL_EVENTS
-    for marker in (f'"type":"{event}"', f'"type": "{event}"')
-)
+_TERMINAL_MARKERS = tuple(event.encode() for event in FINAL_EVENTS)
 # Sampling knobs the eval owns, in this format's shape (Responses uses `max_output_tokens`).
 _SAMPLING_KEYS = frozenset({"temperature", "top_p", "max_output_tokens", "max_tokens"})
 # Client tools return calls to the harness; every other type may execute at the provider.
@@ -197,7 +193,13 @@ class ResponsesRequestFilter(RequestFilter):
             if kind != "input_file" or url_field in value:
                 if self.blocked_url(value.get(url_field)):
                     return f"{path}.{url_field}"
-            elif not isinstance(value.get("file_data"), str):
+                if (
+                    kind == "input_file"
+                    and value.get("file_data") is not None
+                    and self.blocked_file_data(value["file_data"])
+                ):
+                    return f"{path}.file_data"
+            elif self.blocked_file_data(value.get("file_data")):
                 return f"{path}.file_data"
 
         if (
@@ -501,7 +503,9 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
     def is_terminal_event(self, chunk: bytes) -> bool:
         # A Responses client (e.g. codex) ends its turn on `response.completed`, before the
         # trailing `[DONE]`, so the turn-ending event is the final event, not the sentinel.
-        return any(marker in chunk for marker in _TERMINAL_MARKERS)
+        return (
+            terminal_sse_payload(chunk, _TERMINAL_MARKERS).get("type") in FINAL_EVENTS
+        )
 
     def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
@@ -766,7 +770,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         name = model.rsplit("/", 1)[-1]
         reasoning_model = (
             authoritative
-            and name.startswith(("gpt-5", "o1", "o3", "o4"))
+            and name.startswith(OPENAI_REASONING_PREFIXES)
             and "-chat" not in name
             and ("/" not in model or model.startswith("openai/"))
         )

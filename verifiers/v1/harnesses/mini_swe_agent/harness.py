@@ -21,7 +21,7 @@ PROGRAM_SOURCE = (
 
 class MiniSWEAgentHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
-    version: PinnedVersion = "2.4.6"
+    version: PinnedVersion = "3.1.0"
     """mini-swe-agent release to install, pinned for reproducibility."""
 
 
@@ -73,6 +73,11 @@ class MiniSWEAgentHarness(Harness[MiniSWEAgentHarnessConfig]):
             "mini",
             "-c",
             "agent.cost_limit=0",
+            # 3.1 compacts by default and needs the model's context window, which
+            # LiteLLM's registry lacks for most served models. Recheck:
+            # https://github.com/SWE-agent/mini-swe-agent/blob/v3.1.0/src/minisweagent/models/litellm_model.py#L68-L74
+            "-c",
+            "agent.context.context_class=full",
             # mini-SWE-agent's timeout is in whole seconds.
             "-c",
             f"environment.timeout={ceil(self.config.tool_timeout)}",

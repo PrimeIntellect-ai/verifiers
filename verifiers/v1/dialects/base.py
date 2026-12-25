@@ -11,7 +11,9 @@ A dialect is therefore mostly wire -> vf (`parse_request`/`parse_response`/`stre
 exception is `apply_overrides` (impose the eval's model + sampling in this format's shape).
 """
 
+import base64
 import json
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from glob import has_magic
@@ -41,6 +43,17 @@ CAPABILITY_NOTICE = (
     "Some request content or provider-side capabilities were omitted because they are "
     "blocked by the network policy or cannot enforce it."
 )
+OPENAI_REASONING_PREFIXES: tuple[str, ...] = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+_URL_SCHEME_RE = re.compile(r"[\x00-\x20]*[A-Za-z][A-Za-z0-9+.\t\r\n-]*:")
+_PROTOCOL_RELATIVE_RE = re.compile(r"[\x00-\x20]*/[\t\r\n]*/")
+
+
+def _is_raw_base64(value: str) -> bool:
+    try:
+        base64.b64decode(value.encode("ascii"), validate=True)
+        return True
+    except (ValueError, UnicodeEncodeError):
+        return False
 
 
 class RequestFilter:
@@ -66,6 +79,18 @@ class RequestFilter:
         if blocked:
             self.blocked_urls.append(value)
         return blocked
+
+    def blocked_file_data(self, value: object) -> bool:
+        """Whether an inline file_data value is invalid or carries a blocked URL."""
+        if not isinstance(value, str):
+            return True
+        if value.lower().startswith("data:"):
+            return False
+        if ":" in value and _URL_SCHEME_RE.match(value):
+            return self.blocked_url(value)
+        if _PROTOCOL_RELATIVE_RE.match(value):
+            return not _is_raw_base64(value)
+        return False
 
     def blocked(self, value, path: str) -> str | None:
         """Find the first forbidden part, treating nested content as one unit."""
@@ -221,26 +246,40 @@ def _error_type(status_code: int) -> str:
     return "server_error" if status_code >= 500 else "invalid_request_error"
 
 
+def has_sse_data(raw: bytes) -> bool:
+    """Match a data field at a line boundary without splitting the whole event."""
+    return (
+        raw.startswith(b"data:")
+        or raw.find(b"\ndata:") >= 0
+        or raw.find(b"\rdata:") >= 0
+    )
+
+
+def _sse_data(raw: bytes) -> bytes:
+    # A single data line can be sliced directly, even for a large JSON payload.
+    if (
+        raw.startswith(b"data: ")
+        and raw.endswith(b"\n\n")
+        and raw.find(b"\n") == len(raw) - 2
+        and raw.find(b"\r") == -1
+    ):
+        return raw[6:-2].strip()
+    return b"\n".join(
+        [line[5:].strip() for line in raw.splitlines() if line.startswith(b"data:")]
+    )
+
+
 def is_sse_done_event(raw: bytes) -> bool:
     """Whether one complete SSE event carries the DONE sentinel."""
     # Ordinary OpenAI events carry JSON objects; reject their hot path before splitting lines.
     if raw.startswith((b"data: {", b"data:{")):
         return False
-    data = b"\n".join(
-        line.removeprefix(b"data:").strip()
-        for line in raw.splitlines()
-        if line.startswith(b"data:")
-    )
-    return data == b"[DONE]"
+    return _sse_data(raw) == b"[DONE]"
 
 
 def parse_sse_event(raw: bytes) -> dict | None:
     """Parse one complete SSE event's JSON data payload, ignoring comments and sentinels."""
-    data = b"\n".join(
-        line.removeprefix(b"data:").strip()
-        for line in raw.splitlines()
-        if line.startswith(b"data:")
-    )
+    data = _sse_data(raw)
     if not data or data == b"[DONE]":
         return None
     try:
@@ -250,6 +289,19 @@ def parse_sse_event(raw: bytes) -> dict | None:
             "SSE JSON fast-path failed; falling back to stdlib with invalid UTF-8 replacement"
         )
         return json.loads(data.decode("utf-8", errors="replace"))
+
+
+def terminal_sse_payload(raw: bytes, markers: tuple[bytes, ...]) -> dict:
+    """Skip ordinary deltas cheaply. The caller checks the parsed field and its path."""
+    # JSON can spell a field or value with Unicode escapes, even in ASCII keys.
+    if b"\\u" not in raw and not any(marker in raw for marker in markers):
+        return {}
+    try:
+        event = parse_sse_event(raw)
+    except ValueError:
+        # The stream parser owns malformed-event diagnostics.
+        return {}
+    return event if isinstance(event, dict) else {}
 
 
 class StreamParser(ABC):
@@ -307,16 +359,35 @@ class Dialect(ABC, Generic[RespT]):
         (default: an `Authorization: Bearer` token; Anthropic uses `x-api-key`)."""
         return headers.get("Authorization", "").removeprefix("Bearer ")
 
-    def streaming(self, body: RawRequest) -> bool:
+    def request_model(self, request: Any, body: RawRequest) -> str | None:
+        """The model requested by the caller: usually `body['model']`, or extracted from
+        the URL path for dialects like Gemini `generateContent`."""
+        model = body.get("model")
+        return model if isinstance(model, str) and model else None
+
+    def streaming(self, body: RawRequest, path: str = "") -> bool:
         """Whether the request asks for a streamed (SSE) response."""
         return bool(body.get("stream"))
 
+    def resolve_upstream_path(
+        self, model: str, *, streaming: bool = False, route: str | None = None
+    ) -> str:
+        """The upstream provider path for this request. Defaults to `upstream_path`
+        (or `route` for an auxiliary request); dialects whose URL embeds the model or
+        streaming method override this."""
+        if route is not None:
+            return route.removeprefix("/v1") if route.startswith("/v1/v1/") else route
+        return self.upstream_path
+
+    def prepare_upstream_body(self, body: RawRequest) -> RawRequest:
+        """Return the JSON payload to send upstream. Defaults to `body`; dialects whose
+        routing metadata (e.g. `model`) lives in the URL rather than the body strip it here."""
+        return body
+
     def is_terminal_event(self, chunk: bytes) -> bool:
-        """Whether this complete SSE event ends the model's turn for the client. The
-        interception server withholds the terminal event (and anything after it) until the
-        turn is recorded, so a client that ends its turn on it can't race ahead to scoring
-        with the turn still uncommitted. Defaults to the `[DONE]` sentinel; a dialect whose
-        client ends on an earlier event (e.g. Responses' `response.completed`) overrides this."""
+        """Whether this complete SSE event ends the model's turn for the client.
+        Defaults to the `[DONE]` sentinel; a dialect whose client ends on an earlier
+        event (e.g. Responses' `response.completed`) overrides this."""
         return is_sse_done_event(chunk)
 
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
@@ -405,7 +476,4 @@ class Dialect(ABC, Generic[RespT]):
         *,
         authoritative: bool = True,
     ) -> RawRequest:
-        """Return `body` with `model` + `sampling` imposed in this protocol's shape.
-        When `authoritative` is true (eval rollouts), the program's sampling keys are
-        dropped and replaced by `sampling`; when false (packaged graders), unset
-        sampling keys in `sampling` preserve the caller's request."""
+        """Return `body` with `model` + `sampling` imposed in this protocol's shape."""

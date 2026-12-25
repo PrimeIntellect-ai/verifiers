@@ -8,7 +8,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import DOWNLOAD, ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import strip_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.runtimes.base import _ENSURE_UV
@@ -21,29 +21,30 @@ HERMES_DIR = "/var/tmp/vf-hermes-agent-{version}-{digest}"
 INSTALL = f"""
 set -e
 {_ENSURE_UV}
-command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-curl -fsSL "https://github.com/NousResearch/hermes-agent/archive/refs/tags/$AGENT_HERMES_VERSION.tar.gz" \\
-    | tar -xz --strip-components=1 -C "$AGENT_HERMES_DIR"
+{DOWNLOAD}
+download_release "$AGENT_HERMES_DIR" hermes.tar.gz --retry-max-time 60 \\
+    "https://github.com/NousResearch/hermes-agent/archive/refs/tags/$AGENT_HERMES_VERSION.tar.gz"
+tar -xzf "$download" --strip-components=1 -C "$AGENT_HERMES_DIR"
 # Replay reasoning_content and reasoning_details (not the duplicated `reasoning` alias) on custom routes.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L733
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/message_sanitization.py#L696
 sed -i '/^_REASONING_CARRIER_ROUTES: tuple = (/a\\
     (frozenset({{RC, RD}}), frozenset({{"custom"}}), ()),' "$AGENT_HERMES_DIR/agent/message_sanitization.py"
 grep -qF '(frozenset({{RC, RD}}), frozenset({{"custom"}}), ())' "$AGENT_HERMES_DIR/agent/message_sanitization.py"
 # Interception relays to the configured upstream; keep Claude on native and other unmatched models on minimax (signed + invalidation).
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_thinking_policy.py#L80-L91
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/anthropic_thinking_policy.py#L80-L95
 sed -i 's/_is_claude_platform_endpoint(url)),/_is_claude_platform_endpoint(url) or (isinstance(model, str) and "claude" in model.lower())),/' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 sed -i 's/), "third_party")/), "minimax")/' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 grep -qF '"claude" in model.lower()' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 grep -qF '), "minimax")' "$AGENT_HERMES_DIR/agent/anthropic_thinking_policy.py"
 # Preserve empty-string signatures (e.g. `signature: ""`) verbatim on Anthropic thinking replay without bypassing invalidation.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L301
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L571
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/anthropic_message_convert.py#L301
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/anthropic_message_convert.py#L571
 sed -i 's/if b.get("signature") else out/if isinstance(b.get("signature"), str) else out/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 sed -i 's/signed = b.get("data") if is_redacted else b.get("signature")/signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 grep -qF 'if isinstance(b.get("signature"), str) else out' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 grep -qF 'signed = bool(b.get("data")) if is_redacted else isinstance(b.get("signature"), str)' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 # Replay tool-call ids verbatim: the upstream minted them and takes them back, and rewriting Kimi's `functions.<name>:<n>` ids forks the trace.
-# Recheck: https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/anthropic_message_convert.py#L117
+# Recheck: https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/anthropic_message_convert.py#L117
 sed -i 's/return (re\\.sub(r"\\[^a-zA-Z0-9_-]", "_", tool_id) if tool_id else "") or "tool_0"/return tool_id or "tool_0"/' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 grep -qF 'return tool_id or "tool_0"' "$AGENT_HERMES_DIR/agent/anthropic_message_convert.py"
 uv sync --project "$AGENT_HERMES_DIR" --python 3.14 --locked --no-dev --extra acp --extra mcp --extra anthropic
@@ -53,7 +54,7 @@ INSTALL_DIGEST = hashlib.sha256(INSTALL.encode()).hexdigest()[:12]
 
 
 class HermesAgentHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "v0.23.2"
+    version: PinnedVersion = "v1.0.8"
     """Hermes Agent Git release tag to install, pinned for reproducibility."""
     use_bundled_skill: bool = False
     """Enable optional bundled skills; Hermes always includes its own operating manual."""
@@ -70,8 +71,8 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
 
     # Hermes strips stored assistant text and pads missing reasoning with " " on
     # routes requiring reasoning replay. Recheck on version bumps:
-    # https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/chat_completion_helpers.py#L1563
-    # https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/message_sanitization.py#L1007
+    # https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/chat_completion_helpers.py#L1549
+    # https://github.com/NousResearch/hermes-agent/blob/v1.0.8/agent/message_sanitization.py#L970
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return strip_text(message)
 
@@ -137,6 +138,9 @@ class HermesAgentHarness(ACPHarness[HermesAgentHarnessConfig]):
             "approvals": {"mode": "off"},
             # Session titles are UI metadata, not part of the agent conversation.
             "auxiliary": {"title_generation": {"enabled": False}},
+            # Summarize only when compaction runs, not speculatively in the background next
+            # to the turn's own requests.
+            "compression": {"prepare_ahead": False},
             "providers": {"openai": provider},
             # The gateway owns MCP connections and snapshots tools before the first turn.
             "mcp_discovery_timeout": self.config.tool_timeout,
