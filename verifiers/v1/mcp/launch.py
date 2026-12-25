@@ -845,7 +845,9 @@ class SharedToolServer:
     _route_counts: dict[str, int] = field(
         default_factory=dict, repr=False, compare=False
     )
-    _applied_routes: set[str] = field(default_factory=set, repr=False, compare=False)
+    _applied_routes: list[set[str] | None] = field(
+        default_factory=lambda: [set()], repr=False, compare=False
+    )
 
     @contextlib.asynccontextmanager
     async def allow_state_route(self, url: str) -> AsyncIterator[None]:
@@ -857,7 +859,8 @@ class SharedToolServer:
         origin = urlsplit(url)._replace(path="", query="", fragment="").geturl()
         async with self._route_lock:
             self._route_counts[origin] = self._route_counts.get(origin, 0) + 1
-            if origin not in self._applied_routes:
+            applied = self._applied_routes[0]
+            if applied is None or origin not in applied:
                 active = [r for r, count in self._route_counts.items() if count > 0]
                 try:
                     await self.runtime.backend.prepare_execution(active)
@@ -865,10 +868,9 @@ class SharedToolServer:
                     self._route_counts[origin] -= 1
                     if self._route_counts[origin] == 0:
                         del self._route_counts[origin]
-                    self._applied_routes.clear()
+                    self._applied_routes[0] = None
                     raise
-                self._applied_routes.clear()
-                self._applied_routes.update(active)
+                self._applied_routes[0] = set(active)
         try:
             yield
         finally:
@@ -880,8 +882,9 @@ class SharedToolServer:
                         self._route_counts[origin] = count
                         return
                     self._route_counts.pop(origin, None)
+                    applied = self._applied_routes[0]
                     if (
-                        origin not in self._applied_routes
+                        (applied is not None and origin not in applied)
                         or self.runtime is None
                         or self.runtime.backend.stopped
                     ):
@@ -890,10 +893,9 @@ class SharedToolServer:
                     try:
                         await self.runtime.backend.prepare_execution(active)
                     except BaseException:
-                        self._applied_routes.clear()
+                        self._applied_routes[0] = None
                         raise
-                    self._applied_routes.clear()
-                    self._applied_routes.update(active)
+                    self._applied_routes[0] = set(active)
 
             await run_shielded(release())
 

@@ -124,6 +124,32 @@ class _Callback:
     host_alias: str
 
 
+def _permits_stream(
+    policy: NetworkPolicy,
+    scheme: str,
+    host: str,
+    port: int,
+    connect: bool,
+    connected_ip: str | None,
+) -> bool:
+    if not policy.permits(scheme, host, port, connect=connect):
+        return False
+    if connected_ip is None:
+        return True
+    framework = any(
+        network_rule_matches(route, scheme, host, port) for route in policy.routes
+    )
+    if framework:
+        return True
+    resolved = ip_address(connected_ip)
+    target_address = getattr(resolved, "ipv4_mapped", None) or resolved
+    return not (
+        target_address.is_loopback
+        or target_address.is_unspecified
+        or (not policy.allow_non_global and not target_address.is_global)
+    )
+
+
 class EgressProxy:
     def __init__(self, policy: NetworkPolicy) -> None:
         self.policy = policy
@@ -131,7 +157,7 @@ class EgressProxy:
         self._callback_tokens: dict[_Callback, str] = {}
         self._handlers: set[asyncio.Task] = set()
         self._handler_targets: dict[
-            asyncio.Task, tuple[str, str, int, bool] | None
+            asyncio.Task, tuple[str, str, int, bool, str | None] | None
         ] = {}
         self.server: asyncio.Server | None = None
         self.port = 0
@@ -142,8 +168,7 @@ class EgressProxy:
         revoked = [
             handler
             for handler, target in list(self._handler_targets.items())
-            if target is not None
-            and not policy.permits(target[0], target[1], target[2], connect=target[3])
+            if target is not None and not _permits_stream(policy, *target)
         ]
         for handler in revoked:
             handler.cancel()
@@ -252,7 +277,7 @@ class EgressProxy:
                 and self.policy.permits(scheme, host, port, connect=connect)
             )
             self._handler_targets[handler] = (
-                None if callback is not None else (scheme, host, port, connect)
+                None if callback is not None else (scheme, host, port, connect, None)
             )
             addresses = []
             if permitted:
@@ -293,6 +318,7 @@ class EgressProxy:
                 await _drain(writer)
                 return
             tls = callback is not None and scheme == "https"
+            connected_ip: str | None = None
             for family, _, _, _, address in addresses:
                 try:
                     upstream_reader, upstream_writer = await asyncio.wait_for(
@@ -306,11 +332,17 @@ class EgressProxy:
                         ),
                         _HEADER_TIMEOUT,
                     )
+                    connected_ip = address[0]
                     break
                 except (OSError, TimeoutError):
                     continue
             if upstream_reader is None or upstream_writer is None:
                 raise ConnectionError(f"could not connect to {host}:{port}")
+            if callback is None:
+                target = (scheme, host, port, connect, connected_ip)
+                self._handler_targets[handler] = target
+                if not _permits_stream(self.policy, *target):
+                    return
             if connect:
                 response_started = True
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -321,11 +353,12 @@ class EgressProxy:
                         with contextlib.suppress(ValueError):
                             ip_address(host)
                             server_name = host
-                    if server_name is None or not self.policy.permits(
-                        "https", server_name, port, connect=True
-                    ):
+                    if server_name is None:
                         return
-                    self._handler_targets[handler] = ("https", server_name, port, True)
+                    target = ("https", server_name, port, True, connected_ip)
+                    self._handler_targets[handler] = target
+                    if not _permits_stream(self.policy, *target):
+                        return
                     upstream_writer.write(client_hello)
                     await _drain(upstream_writer)
                 await _relay(reader, writer, upstream_reader, upstream_writer)
