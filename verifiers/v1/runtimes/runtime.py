@@ -95,16 +95,17 @@ class Runtime:
     ) -> None:
         """Enforce `network` as given, in place of the policy the runtime started with,
         on the whole runtime rather than only this view; return once the provider
-        enforces it. Framework routes are only added when passed in `routes`. A runtime
-        that started without a policy can only stay open."""
+        enforces it. Framework routes are only added when passed in `routes`. Backends
+        without `SUPPORTS_DYNAMIC_NETWORK_POLICY` must start restricted to take one."""
         if not network.network_restricted:
             await self.backend.prepare_execution(None)
             self.backend.active_network = NetworkPolicyConfig(allow=["*"])
             return
         config = self.backend.config
-        if not self.backend.network_restricted or not isinstance(
-            config, NetworkPolicyConfig
-        ):
+        can_restrict = self.backend.network_restricted or getattr(
+            self.backend, "SUPPORTS_DYNAMIC_NETWORK_POLICY", False
+        )
+        if not can_restrict or not isinstance(config, NetworkPolicyConfig):
             raise SandboxError(
                 f"runtime {self.name!r} started without a network policy, so it cannot "
                 "take one"

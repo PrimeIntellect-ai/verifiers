@@ -245,8 +245,8 @@ def test_an_explicit_service_needs_a_task_service_spec(monkeypatch, service):
         )
 
 
-def test_a_restricted_runtime_without_a_private_network_is_refused(monkeypatch):
-    with pytest.raises(ToolsetError, match="joins the rollout's private network"):
+def test_a_prime_tool_runtime_without_a_private_network_is_refused(monkeypatch):
+    with pytest.raises(ToolsetError, match="has no host-local service URL"):
         served_url(monkeypatch, toolset("forth", runtime=FORTH))
 
 
@@ -270,6 +270,9 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     async def stop(backend):
         events.append(("stop", backend.info.id))
 
+    async def prepare_execution(backend, routes, network=None):
+        events.append(("egress", backend.config.allow, routes))
+
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
         assert options["state_file"] is None
@@ -279,21 +282,22 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     monkeypatch.setattr(PrimeBackend, "start", start)
     monkeypatch.setattr(PrimeBackend, "stop", stop)
+    monkeypatch.setattr(PrimeBackend, "prepare_execution", prepare_execution)
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
 
     class SharedTool(vf.Toolset[vf.SharedToolsetConfig, vf.State]):
+        pass
+
+    class StatefulState(vf.State):
+        count: int = 0
+
+    class StatefulSharedTool(vf.Toolset[vf.SharedToolsetConfig, StatefulState]):
         pass
 
     shared_tool = SharedTool(vf.SharedToolsetConfig(runtime=ATLAS))
     shared_tool.TOOL_PREFIX = "atlas"
     with pytest.raises(ToolsetError, match="requires a Prime harness runtime"):
         async with launch.serve_shared([shared_tool], harness_is_local=True):
-            pass
-
-    restricted_tool = SharedTool(vf.SharedToolsetConfig(runtime=FORTH))
-    restricted_tool.TOOL_PREFIX = "forth"
-    with pytest.raises(ToolsetError, match="per-rollout network policy"):
-        async with launch.serve_shared([restricted_tool], harness_is_local=False):
             pass
 
     consumer = PrimeBackend(PrimeConfig(), name="ws")
@@ -310,6 +314,46 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
         ("join", "net1", "ws-sb", ["consumer"]),
         ("stop", "tool-sb"),
         "network deleted",
+    ]
+
+    events.clear()
+    restricted_tool = StatefulSharedTool(vf.SharedToolsetConfig(runtime=FORTH))
+    restricted_tool.TOOL_PREFIX = "forth"
+    async with (
+        launch.serve_shared([restricted_tool], harness_is_local=False) as servers,
+        launch.serve_tools(
+            [],
+            consumer.bind(),
+            shared=servers,
+            state_base="https://t1.tunnel.example",
+            state_route="r1",
+        ),
+    ):
+        # A second rollout on the same tunnel host reuses the applied egress.
+        async with launch.serve_tools(
+            [],
+            consumer.bind(),
+            shared=servers,
+            state_base="https://t1.tunnel.example",
+            state_route="r2",
+        ):
+            pass
+        # A concurrent rollout on another tunnel host adds it without dropping t1.
+        async with launch.serve_tools(
+            [],
+            consumer.bind(),
+            shared=servers,
+            state_base="https://t2.tunnel.example",
+            state_route="r3",
+        ):
+            pass
+
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "egress"] == [
+        ("egress", [], []),
+        ("egress", [], ["https://t1.tunnel.example"]),
+        ("egress", [], ["https://t1.tunnel.example", "https://t2.tunnel.example"]),
+        ("egress", [], ["https://t1.tunnel.example"]),
+        ("egress", [], []),
     ]
 
 

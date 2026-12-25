@@ -273,9 +273,6 @@ async def test_local_service_url(runtime, monkeypatch) -> None:
             raise AssertionError("an unsupported runtime must be refused first")
 
         monkeypatch.setattr(launch, "provision_backend", provision)
-        if isinstance(runtime, NetworkPolicyConfig):
-            # An open runtime, so the network check doesn't refuse it first.
-            runtime = runtime.model_copy(update={"allow": ["*"], "block": []})
         server = SimpleNamespace(
             config=ToolsetConfig(runtime=runtime), server_name="tools"
         )

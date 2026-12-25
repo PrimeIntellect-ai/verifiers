@@ -224,6 +224,7 @@ class PrimeBackend(RuntimeBackend):
     SUPPORTS_DISK_LIMIT: ClassVar[bool] = True
     SUPPORTS_COMPOSE: ClassVar[bool] = True
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = True
+    SUPPORTS_DYNAMIC_NETWORK_POLICY: ClassVar[bool] = True
 
     def __init__(self, config: PrimeConfig, name: str | None = None) -> None:
         ensure_prime_auth()
@@ -240,6 +241,7 @@ class PrimeBackend(RuntimeBackend):
         # internal services have no internet egress from boot (including memory restores).
         self.boot_offline: bool = False
         self._applied_egress: dict[str, list[str]] | None = None
+        self._egress_touched: bool = False
         self._egress_lock = asyncio.Lock()
         self._awake = asyncio.Event()
         """Cleared while a memory snapshot stops the box: the platform refuses every
@@ -787,12 +789,10 @@ class PrimeBackend(RuntimeBackend):
     ) -> None:
         """Apply the host policy, or `network`, after setup and wait until the platform
         enforces it."""
-        if not self.network_restricted:
-            return
-        config = network or self.config
+        config = network or self.active_network or self.config
         try:
-            if routes is None:
-                policy = {"allow": ["*"]}
+            if routes is None or not config.network_restricted:
+                policy: dict[str, list[str]] = {"allow": ["*"]}
             else:
                 hosts = list(
                     dict.fromkeys(
@@ -806,9 +806,14 @@ class PrimeBackend(RuntimeBackend):
                     validate_egress_lists(entries, None)
                     policy = {"allow": entries} if entries else {"deny": ["*"]}
             async with self._egress_lock:
-                if policy == self._applied_egress:
+                if policy == self._applied_egress or (
+                    policy == {"allow": ["*"]}
+                    and not self._egress_touched
+                    and not self.network_restricted
+                ):
                     return
-                was_initial = self._applied_egress is None
+                was_initial = not self._egress_touched
+                self._egress_touched = True
                 self._applied_egress = None
                 if policy == {"deny": ["*"]} and self.boot_offline and was_initial:
                     # Booted with `network_allowlist=[]` (deny-all); confirm the platform has

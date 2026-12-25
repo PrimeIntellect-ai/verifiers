@@ -272,7 +272,7 @@ A task's policy (`TaskData.network`, a `vf.NetworkPolicyConfig` with `allow` and
 - `[]` blocks external egress and permits only connections required by verifiers (such as model API interception and MCP tool traffic).
 - A specific destination allowlist cannot be combined with a blocklist.
 
-Docker and Prime runtimes default to `allow = []`, so their agent reaches only verifiers' own connections. A task that needs the internet says so with its own policy, such as `network=vf.NetworkPolicyConfig(allow=["*"])`. A run opens it for every task with `allow = ["*"]` on the runtime. Local Compose and Docker tool servers can't enforce a policy, so they need `allow = ["*"]`.
+Docker and Prime runtimes default to `allow = []`, so their agent reaches only verifiers' own connections. A task that needs the internet says so with its own policy, such as `network=vf.NetworkPolicyConfig(allow=["*"])`. A run opens it for every task with `allow = ["*"]` on the runtime. Local Compose can't enforce a policy, so it needs `allow = ["*"]`.
 
 For example, to give the agent general internet access while blocking Hugging Face domains:
 
@@ -297,6 +297,6 @@ vf.TaskData(
 )
 ```
 
-Unset, isolated scoring runs under `TaskData.network` and shared scoring keeps the agent phase's network. Shared scoring can't restrict a runtime that started without a policy; use isolated scoring for that. A hook that needs a different policy at another point can call `runtime.set_network(policy)`, which enforces the policy as given on the whole runtime.
+Unset, isolated scoring runs under `TaskData.network` and shared scoring keeps the agent phase's network. On Docker, shared scoring can't restrict a container that started without a policy (use isolated scoring for that); Prime can apply a policy to a running box at any point. A hook that needs a different policy at another point can call `runtime.set_network(policy)`, which enforces the policy as given on the whole runtime.
 
 These egress rules govern processes inside the sandbox, not Python hooks running on the evaluator or tools running in separate containers. For provider-hosted server tools that execute outside the sandbox, verifiers forwards supported domain restrictions to web search tools and disables any provider tools it cannot constrain (see [Harbor network policies](harbor.md#network-policies)). By default, restricted runs also append a short notice to the agent's system prompt (or first user message when the harness cannot append a system prompt) explaining the network policy; pass `--no-env.agent.network-notice` if a benchmark requires the unmodified prompt verbatim.

@@ -4,20 +4,17 @@ verifier (isolated), in rollouts and in vf-validate, and a Harbor task's trusted
 lifts the policy unless scoring declares its network."""
 
 import json
+import os
 import shutil
 
 import pytest
+from conftest import CI_RETRIES
 
 import verifiers.v1 as vf
 from verifiers.v1.cli.validate import _run_check
 from verifiers.v1.configs.agent import TimeoutConfig
 from verifiers.v1.configs.cli.validate import ValidateConfig
 from verifiers.v1.tasksets.harbor.taskset import HarborData, HarborTask
-
-pytestmark = [
-    pytest.mark.docker,
-    pytest.mark.skipif(not shutil.which("docker"), reason="needs Docker"),
-]
 
 IMAGE = "python:3.11-slim"
 HOSTS = ["example.com", "pypi.org"]
@@ -71,6 +68,8 @@ async def run(task) -> vf.Trace:
     ],
     ids=["undeclared", "one-host", "open"],
 )
+@pytest.mark.docker
+@pytest.mark.skipif(not shutil.which("docker"), reason="needs Docker")
 async def test_scoring_network(mode, network, reachable):
     task = ProbeTask(
         vf.TaskData(
@@ -95,6 +94,8 @@ class ReachTask(vf.Task):
 
 
 @pytest.mark.parametrize("mode", ["shared", "isolated"])
+@pytest.mark.docker
+@pytest.mark.skipif(not shutil.which("docker"), reason="needs Docker")
 async def test_validate_scores_under_the_declared_network(mode):
     task = ReachTask(
         vf.TaskData(
@@ -122,6 +123,8 @@ class GoldReachTask(ReachTask):
         return trace.reward == 1.0
 
 
+@pytest.mark.docker
+@pytest.mark.skipif(not shutil.which("docker"), reason="needs Docker")
 async def test_validate_grades_a_submission_under_the_declared_network():
     task = GoldReachTask(
         vf.TaskData(
@@ -147,6 +150,8 @@ async def test_validate_grades_a_submission_under_the_declared_network():
     [(None, 1.0), (vf.NetworkPolicyConfig(allow=["pypi.org"]), 0.0)],
     ids=["trusted-default", "declared"],
 )
+@pytest.mark.docker
+@pytest.mark.skipif(not shutil.which("docker"), reason="needs Docker")
 async def test_harbor_grading_network(tmp_path, network, reward):
     tests = tmp_path / "tests"
     tests.mkdir()
@@ -173,3 +178,51 @@ async def test_harbor_grading_network(tmp_path, network, reward):
     trace = await run(task)
     assert trace.ok, trace.errors
     assert trace.reward == reward
+
+
+class AgentProbeHarness(vf.Harness):
+    async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
+        result = await runtime.run(["python", "-c", PROBE], {})
+        trace.info["agent_reachable"] = json.loads(result.stdout)
+        return result
+
+
+class OpenThenRestrictedProbeTask(vf.Task):
+    @vf.reward(weight=1.0)
+    async def probe(self, trace, runtime) -> float:
+        restricted = await runtime.run(["python", "-c", PROBE], {})
+        trace.info["scoring_reachable"] = json.loads(restricted.stdout)
+        await runtime.set_network(vf.NetworkPolicyConfig(allow=["*"]))
+        reopened = await runtime.run(["python", "-c", PROBE], {})
+        trace.info["reopened_reachable"] = json.loads(reopened.stdout)
+        return 1.0
+
+
+@pytest.mark.skipif(not os.environ.get("PRIME_API_KEY"), reason="needs PRIME_API_KEY")
+async def test_prime_shared_scoring_restricts_an_open_box():
+    """A Prime box that starts open (`allow=["*"]`) can still take a restricted shared
+    scoring policy and lift it again."""
+    task = OpenThenRestrictedProbeTask(
+        vf.TaskData(
+            prompt="Do nothing",
+            image=IMAGE,
+            scoring=vf.ScoringConfig(
+                mode="shared",
+                network=vf.NetworkPolicyConfig(allow=["example.com"]),
+                retries=vf.RetryConfig(max_retries=0),
+            ),
+        )
+    )
+    config = vf.AgentConfig(
+        model="unused",
+        runtime=vf.PrimeConfig(labels=["vf-integration"], allow=["*"]),
+        retries=CI_RETRIES,
+        timeout=TimeoutConfig(setup=300, finalize=60, scoring=120),
+    )
+    async with vf.Agent(config) as agent:
+        agent.harness = AgentProbeHarness(vf.HarnessConfig())
+        trace = await agent.run(task)
+    assert trace.ok, trace.errors
+    assert trace.info["agent_reachable"] == HOSTS
+    assert trace.info["scoring_reachable"] == ["example.com"]
+    assert trace.info["reopened_reachable"] == HOSTS
