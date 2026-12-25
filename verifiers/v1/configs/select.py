@@ -60,7 +60,8 @@ class TaskMatchConfig(BaseConfig):
         for field, path in self.files:
             if path is None:
                 continue
-            entries = filter(None, map(str.strip, path.read_text().splitlines()))
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+            entries = filter(None, map(str.strip, lines))
             if field == "idx":
                 self.idx.extend(_parse_idx_item(entry) for entry in entries)
             else:
