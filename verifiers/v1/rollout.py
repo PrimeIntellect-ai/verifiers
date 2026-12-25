@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import logging
 import time
 import uuid
@@ -10,6 +11,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter
 
 from verifiers.v1.clients import ModelRoute
 from verifiers.v1.configs.agent import AgentConfig, RolloutCheckpointConfig
@@ -326,6 +329,9 @@ class Rollout:
         it takes them."""
         self.save_skipped: str | None = None
         """Why the last `save` returned nothing."""
+        self.fork_checkpoints: list[Checkpoint] = []
+        """Pinned fork-point checkpoints captured by this attempt (`end_of_rollout`,
+        `pre_compaction`, `post_compaction`), kept pinned only on a final `trace.ok`."""
         self._state_unsaved: str | None = None
         """Why the newest snapshot could not record the task state, if it could not."""
         self._tools_busy = False
@@ -445,6 +451,7 @@ class Rollout:
         self._opened = True
         LIVE.add(self)
         self.trace.timing.boot.start = time.time()
+        has_box_restore = self._restore is not None and bool(self._restore.snapshots)
         if runtime is None:
             config = self.runtime_config
             name = self.trace.id
@@ -454,7 +461,7 @@ class Rollout:
                 name = f"{self.trace.id}-{uuid.uuid4().hex[:8]}"
                 # A rollout graded in a box of its own needs only a workspace: the
                 # snapshot is of the grading box.
-                if self._grading_box is None:
+                if has_box_restore and self._grading_box is None:
                     config = backend_cls(config).restore_config(
                         config, self._restore.workspace
                     )
@@ -475,7 +482,7 @@ class Rollout:
                 self.harness.config.name,
                 self.runtime_config.type,
             )
-        restored = self._restore is not None
+        restored = has_box_restore
         loop = asyncio.get_running_loop()
         setup_timeout: asyncio.Timeout | None = None
         setup_deadline = (
@@ -505,7 +512,8 @@ class Rollout:
                     runtime.config,
                     borrowed=self._borrowed_runtime is not None,
                 )
-                if self._restore is not None:
+                if restored:
+                    assert self._restore is not None
                     # Each continues its snapshot from the box's stop, still serving.
                     saved = self._restore.tool_snapshots()
                     if set(saved) != set(vms):
@@ -567,7 +575,7 @@ class Rollout:
                     self.trace.timing.setup.end = time.time()
                     return True
                 # A restored box already holds the task's setup.
-                if self._restore is None:
+                if not restored:
                     started = time.perf_counter()
                     async with boundary(TaskError, "task setup"):
                         await invoke(
@@ -581,6 +589,17 @@ class Rollout:
                     logger.debug(
                         "Set up task in %s", format_time(time.perf_counter() - started)
                     )
+                    if self._restore is not None and self._restore.session is not None:
+                        # Trace-only restore reran task.setup to provision a fresh runtime;
+                        # preserve the saved checkpoint's task state and trace info.
+                        self.trace.state = state_cls(type(self.task)).model_validate(
+                            self._restore.session["state"]
+                        )
+                        if "info" in self._restore.session:
+                            self.trace.info = copy.deepcopy(
+                                self._restore.session["info"]
+                            )
+                        self._session.restore(self._restore.session)
                 started = time.perf_counter()
                 async with (
                     boundary(HarnessError, "harness setup"),
@@ -627,6 +646,15 @@ class Rollout:
                     else None
                 )
                 self._memory = self.unsaveable is None and self._relay is not None
+                if (
+                    self._memory
+                    and self._checkpointing is not None
+                    and (
+                        self._checkpointing.pre_compaction
+                        or self._checkpointing.post_compaction
+                    )
+                ):
+                    self._session.on_before_turn = self._on_before_turn
                 if restored and not self._memory:
                     raise SandboxError(
                         "the rollout cannot continue from its memory snapshot"
@@ -690,7 +718,11 @@ class Rollout:
                 )
                 # The relays the restored harness reaches its tool server VMs by.
                 held = (
-                    self._restore.session["live"].get("tools", {}) if restored else {}
+                    self._restore.session["live"].get("tools", {})
+                    if restored
+                    and self._restore is not None
+                    and self._restore.session is not None
+                    else {}
                 )
                 self._urls = await self._stack.enter_async_context(
                     serve_tools(
@@ -1104,13 +1136,180 @@ class Rollout:
         self._hold_deadline = None
 
     async def restore(self) -> bool:
-        """Run the restored attempt's first segment: the box restored from the
-        checkpoint still runs the harness program, so this waits for it
-        (`HarnessSession.reattach`) instead of starting one."""
+        """Run the restored attempt's first segment: either wait for the running
+        harness program (`HarnessSession.reattach`), or continue from an idle
+        between-segment checkpoint (`Harness.resume`) with `resume_messages`."""
         checkpoint = self._restore
         assert checkpoint is not None and self._harness_session is not None
-        self._harness_session.reattach(self._live("program"))
-        return await self.step()
+        assert checkpoint.session is not None
+        live = checkpoint.session.get("live")
+        program = live.get("program") if isinstance(live, dict) else None
+        if program is not None:
+            self._harness_session.reattach(program)
+            return await self.step()
+        idle = live.get("idle") if isinstance(live, dict) else None
+        if idle is not None:
+            self._harness_session.reattach_idle(idle)
+        raw_messages = checkpoint.session.get("resume_messages")
+        if isinstance(raw_messages, str):
+            messages: Messages | None = [UserMessage(content=raw_messages)]
+        elif raw_messages:
+            messages = TypeAdapter(Messages).validate_python(raw_messages)
+        else:
+            messages = None
+        if not messages:
+            self.fail(
+                HarnessError(
+                    "idle checkpoint restore requires non-empty `resume_messages`"
+                ),
+                stage="agent",
+            )
+            return False
+        return await self.step(messages)
+
+    async def save_end_of_rollout(self) -> Checkpoint | None:
+        """Capture a pinned between-segment checkpoint once the agent completes
+        cleanly, recording `fork_tag = "end_of_rollout"` in its `Checkpoint.session`.
+
+        Stateful rollouts with memory snapshots snapshot the idle box (and tool VMs
+        plus any persistent harness session state); purely stateless chat rollouts
+        (no code execution, containers, services, shared tools, or tool servers)
+        emit a lightweight trace-only checkpoint with no VM snapshot.
+        """
+        if (
+            self._closed
+            or not self.ok
+            or not self.harness.SUPPORTS_RESUME
+            or self._harness_session is None
+        ):
+            return None
+        if self._memory:
+            async with self._snapshot_request:
+                checkpoint = await self._take_snapshot(
+                    pinned=True, allow_idle=True, wait_capture=True
+                )
+            if (
+                checkpoint is None
+                or checkpoint not in self.trace.checkpoints
+                or checkpoint.session is None
+            ):
+                return None
+            checkpoint.session["fork_tag"] = "end_of_rollout"
+            self.fork_checkpoints.append(checkpoint)
+            return checkpoint
+        if (
+            self.harness.EXECUTES_CODE
+            or self.harness.NEEDS_CONTAINER
+            or self._shared_tools
+            or (self.deployment is not None and self.deployment.spec is not None)
+            or bool(self._urls)
+        ):
+            return None
+        while not self._session.settled.is_set():
+            await self._session.settled.wait()
+        try:
+            data = self._session.checkpoint()
+        except Exception as e:  # noqa: BLE001 - task state values decide serializability
+            logger.warning(
+                "rollout %s skipped end-of-rollout fork point: its task state "
+                "cannot be serialized - %s: %s",
+                self.trace.id,
+                type(e).__name__,
+                e,
+            )
+            return None
+        data["fork_tag"] = "end_of_rollout"
+        now = time.time()
+        checkpoint = Checkpoint(
+            id=f"idle-{uuid.uuid4().hex}",
+            node=self._last_node(),
+            session=data,
+            agent_time=self._agent_time_spent,
+            snapshots={},
+            time=TimeSpan(start=now, end=now),
+            captured=now,
+            pinned=True,
+        )
+        self.trace.checkpoints.append(checkpoint)
+        self.fork_checkpoints.append(checkpoint)
+        return checkpoint
+
+    async def _on_before_turn(
+        self,
+        messages: Messages,
+        keys: tuple[str, ...],
+        agent_session_id: str | None = None,
+    ) -> None:
+        """Capture a pinned memory checkpoint at `pre_compaction` or `post_compaction`
+        boundaries immediately before upstream model sampling."""
+        boundary = self.harness.compaction_boundary(messages)
+        scope = agent_session_id or ""
+        if boundary == "pre_compaction":
+            self._session.post_compaction_captured.discard(scope)
+        else:
+            self._session.compaction_cycles.discard(scope)
+        if (
+            boundary is None
+            or self._closed
+            or not self._memory
+            or self._checkpointing is None
+        ):
+            return
+        if boundary == "pre_compaction" and not self._checkpointing.pre_compaction:
+            return
+        if boundary == "post_compaction" and not self._checkpointing.post_compaction:
+            return
+        async with self._snapshot_request:
+            if self._closed:
+                return
+            if (
+                boundary == "pre_compaction"
+                and scope in self._session.compaction_cycles
+            ):
+                return
+            if (
+                boundary == "post_compaction"
+                and scope in self._session.post_compaction_captured
+            ):
+                return
+            scoped_keys = [f"{len(scope)}:{scope}:{k}" for k in keys]
+            if any(k in self._session.fork_captured_keys for k in scoped_keys):
+                return
+            added_keys = [
+                k for k in scoped_keys if k not in self._session.fork_captured_keys
+            ]
+            self._session.fork_captured_keys.update(added_keys)
+            entered_cycle = False
+            if boundary == "pre_compaction":
+                self._session.compaction_cycles.add(scope)
+                entered_cycle = True
+            elif boundary == "post_compaction":
+                # Consume this cycle's post-compaction slot even if snapshot capture
+                # fails: capture failure is non-fatal, so the model call still proceeds
+                # and a later turn in the same cycle is no longer the compaction boundary.
+                self._session.post_compaction_captured.add(scope)
+            try:
+                checkpoint = await self._take_snapshot(pinned=True, wait_capture=True)
+            except Exception:
+                logger.warning(
+                    "rollout %s skipped %s fork point: snapshot failed",
+                    self.trace.id,
+                    boundary,
+                    exc_info=True,
+                )
+                checkpoint = None
+            if (
+                checkpoint is None
+                or checkpoint not in self.trace.checkpoints
+                or checkpoint.session is None
+            ):
+                for key in added_keys:
+                    self._session.fork_captured_keys.discard(key)
+                if entered_cycle:
+                    self._session.compaction_cycles.discard(scope)
+                return
+            checkpoint.session["fork_tag"] = boundary
+            self.fork_checkpoints.append(checkpoint)
 
     def _live(self, key: str) -> Any:
         """What continues the restored box (`Checkpoint.session`'s `live`)."""
@@ -1327,18 +1526,29 @@ class Rollout:
             self._end_hold()
             self._session.resume()
 
-    async def _take_snapshot(self, *, pinned: bool = False) -> Checkpoint | None:
+    async def _take_snapshot(
+        self,
+        *,
+        pinned: bool = False,
+        allow_idle: bool = False,
+        wait_capture: bool = False,
+    ) -> Checkpoint | None:
         """Hold replies and snapshot the box at a replayable trace boundary. Returns
         the checkpoint once the provider names the snapshot, before the box has
-        stopped. The rest of the capture goes on in the background (`_capture`)."""
+        stopped (or once the stop completes when `wait_capture=True`). The rest of
+        the capture goes on in the background (`_capture`)."""
         assert self.runtime is not None and self._relay is not None
         if self._harness_session is None:
             return None
         taken: asyncio.Future[Checkpoint] = asyncio.get_running_loop().create_future()
-        capture = asyncio.create_task(self._capture(taken, pinned))
+        capture = asyncio.create_task(
+            self._capture(taken, pinned, allow_idle=allow_idle)
+        )
         self._captures.add(capture)
         capture.add_done_callback(self._captures.discard)
         try:
+            if wait_capture:
+                return await capture
             await asyncio.wait({taken, capture}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             # Nobody gets the checkpoint: it is the rollout's own.
@@ -1350,7 +1560,11 @@ class Rollout:
         return taken.result()
 
     async def _capture(
-        self, taken: asyncio.Future[Checkpoint], pinned: bool
+        self,
+        taken: asyncio.Future[Checkpoint],
+        pinned: bool,
+        *,
+        allow_idle: bool = False,
     ) -> Checkpoint | None:
         """Take the snapshot `_take_snapshot` hands out through `taken`, and hold the
         box's replies until it runs again. A snapshot that fails after it was handed
@@ -1365,8 +1579,9 @@ class Rollout:
         deadline = loop.time() + TOOLS_REST_SECONDS
         # The pace is waited for before the box is held, not while, and so is the rest
         # of its tool calls: a busy box keeps no snapshot slot. The tool relays' drain
-        # below makes the stop safe if a call started meanwhile.
-        if not await self._tools_rest(deadline):
+        # below makes the stop safe if a call started meanwhile. Between segments
+        # (`allow_idle`), no program or tool call is running.
+        if not allow_idle and not await self._tools_rest(deadline):
             self._tools_busy = not self._closed
             return None
         held = AsyncExitStack()
@@ -1434,8 +1649,9 @@ class Rollout:
                 while not session.settled.is_set():
                     await session.settled.wait()
                 program = self._harness_session.memory_state()
-                if program is None:
+                if program is None and not allow_idle:
                     return None
+                idle = self._harness_session.idle_state() if program is None else None
                 node = self._last_node()
                 try:
                     data = session.checkpoint()
@@ -1454,11 +1670,14 @@ class Rollout:
                         )
                     self._state_unsaved = "its task state cannot be serialized"
                     return None
-                data["live"] = {
+                live: dict[str, Any] = {
                     "program": program,
                     "relay": self._relay.state,
                     "secret": self._secret,
                 }
+                if idle is not None:
+                    live["idle"] = idle
+                data["live"] = live
                 if self._tool_relays:
                     data["live"]["tools"] = {
                         name: {"relay": relay.state, "url": url}
@@ -1718,6 +1937,7 @@ class Rollout:
             return
         self._closed = True
         self._closing.set()
+        self._session.on_before_turn = None
         LIVE.discard(self)
         await self._settle_checkpoints(wait=False)
         if self._harness_session is not None:
@@ -1854,6 +2074,7 @@ class Rollout:
             return self.trace
         self._closed = True
         self._closing.set()
+        self._session.on_before_turn = None
         LIVE.discard(self)
         trace = self.trace
         skip = self._scoring_skip()

@@ -19,10 +19,12 @@ from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.harness import CompactionBoundary, match_compaction_boundary
 from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.types import Messages
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -149,9 +151,25 @@ class RLMHarnessConfig(HarnessConfig):
         return self
 
 
+_RLM_PRE_COMPACTION_PREFIX = (
+    "Create a concise continuation summary for the current task."
+)
+_RLM_POST_COMPACTION_PREFIX = (
+    "The earlier conversation was compacted. The summary below preserves task progress,"
+)
+
+
 class RLMHarness(ACPHarness[RLMHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
+
+    def compaction_boundary(self, messages: Messages) -> CompactionBoundary | None:
+        return match_compaction_boundary(
+            messages,
+            pre_prefix=_RLM_PRE_COMPACTION_PREFIX,
+            post_prefix=_RLM_POST_COMPACTION_PREFIX,
+        )
+
     SUPPORTS_SKILLS = True
     _skills_install_dir: str | None = None
 

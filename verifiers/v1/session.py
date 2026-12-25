@@ -395,6 +395,21 @@ class RolloutSession:
     response_stops: list[Callable] = field(default_factory=list)
     on_turn_input: Callable[[], None] | None = None
     """One-shot acknowledgement when a resumed harness reaches model inference."""
+    on_before_turn: (
+        Callable[[Messages, tuple[str, ...], str | None], Awaitable[None]] | None
+    ) = field(default=None, repr=False)
+    """Optional pre-inference hook (e.g. compaction fork-point checkpointing) run right
+    before upstream model sampling while the box waits on this request."""
+    fork_captured_keys: set[str] = field(default_factory=set)
+    """Replay keys whose fork boundary was already snapshotted (persisted across restore
+    so a restored child does not re-snapshot the replayed boundary request)."""
+    compaction_cycles: set[str] = field(default_factory=set)
+    """Agent scopes currently inside a compaction cycle (persisted across restore so
+    summary retries and restored pre-compaction replays do not take duplicate snapshots)."""
+    post_compaction_captured: set[str] = field(default_factory=set)
+    """Agent scopes whose post-compaction fork checkpoint was already captured for the
+    most recent compaction (persisted across restore so subsequent post-compaction turns
+    and restored replays do not take duplicate snapshots, cleared on the next pre_compaction)."""
     log_scope: LogScope = field(default_factory=current_scope)
     """The rollout's log scope, re-entered by the handler tasks that serve it."""
     gates_tools: bool = False
@@ -572,6 +587,9 @@ class RolloutSession:
             ],
             "dialects": list(self.tool_dialects.items()),
             "prepared": {k: n for k, n in self.prepared_users.items() if n > 0},
+            "fork_captured_keys": sorted(self.fork_captured_keys),
+            "compaction_cycles": sorted(self.compaction_cycles),
+            "post_compaction_captured": sorted(self.post_compaction_captured),
             "replays": {
                 key: (
                     *request.binding,
@@ -621,6 +639,9 @@ class RolloutSession:
             (node, dialect) for node, dialect in data.get("dialects", [])
         )
         self.prepared_users.update(data["prepared"])
+        self.fork_captured_keys.update(data.get("fork_captured_keys", ()))
+        self.compaction_cycles.update(data.get("compaction_cycles", ()))
+        self.post_compaction_captured.update(data.get("post_compaction_captured", ()))
         now = time.monotonic()
         for key, (path, digest, status, body, content_type) in data["replays"].items():
             self.idempotent_requests[key] = IdempotentRequest(
