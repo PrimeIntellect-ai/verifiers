@@ -155,7 +155,9 @@ class VerifierConfig(BaseModel):
     declared `[verifier.environment]`. A fresh copy inherits the agent box's resolved
     resources; a declared environment states its own, and what it omits falls back to
     the run's rather than to the agent's task-derived values."""
-    network: NetworkPolicyConfig = Field(default_factory=NetworkPolicyConfig)
+    network: NetworkPolicyConfig = Field(
+        default_factory=lambda: NetworkPolicyConfig(allow=["*"])
+    )
     """What the verifier may reach, from the verifier's network mode. `allow=["*"]` is
     unrestricted; `allow=[]` is Harbor's `no-network` / `allow_internet = false`."""
 
@@ -501,7 +503,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             # verifier must not inherit the agent phase's network restrictions (Harbor
             # test scripts install their tools).
             if self.scoring.network is None:
-                await runtime.set_network(NetworkPolicyConfig())
+                await runtime.set_network(NetworkPolicyConfig(allow=["*"]))
             if not self.verifier_staged:
                 await self.stage_tests(runtime)
         return await self.run_verifier(runtime, trace)
@@ -629,23 +631,26 @@ def harbor_network(network) -> NetworkPolicyConfig:
     from harbor.models.task.config import NetworkMode
 
     if network.network_mode == NetworkMode.PUBLIC:
-        return NetworkPolicyConfig()
+        return NetworkPolicyConfig(allow=["*"])
     return NetworkPolicyConfig(allow=list(network.allowed_hosts))
 
 
 def shared_grading_network(parsed) -> NetworkPolicyConfig | None:
     """The network a shared-box verifier grades under: Harbor's verifier phase policy,
     or the `[environment]` baseline when the phase declares none. None opens the box for
-    grading, as for a public verifier. A restricted verifier beside a public agent phase
-    also grades open: its box started without a policy, so it cannot take one."""
+    grading, as for a public verifier. A restricted verifier beside a declared public
+    agent phase also grades open: its box started without a policy, so it cannot take
+    one. An undeclared agent phase keeps the runtime's policy, so the box can."""
     from harbor.models.task.config import NetworkMode
 
     baseline = parsed.environment.resolve_baseline()
     grading = parsed.verifier.explicit_phase_policy() or baseline
     if grading.network_mode == NetworkMode.PUBLIC:
         return None
-    agent = parsed.agent.explicit_phase_policy() or baseline
-    if agent.network_mode == NetworkMode.PUBLIC:
+    agent = parsed.agent.explicit_phase_policy() or (
+        baseline if "network_mode" in parsed.environment.model_fields_set else None
+    )
+    if agent is not None and agent.network_mode == NetworkMode.PUBLIC:
         logger.warning(
             "Harbor task declares a %s verifier beside a public agent phase; shared "
             "grading cannot restrict a box that started open, so it grades with open "
@@ -870,7 +875,13 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         environment_dir,
         docker_image=image,
     )
-    network = parsed.agent.explicit_phase_policy() or environment.resolve_baseline()
+    # A task.toml that never states a network mode keeps the runtime's policy rather
+    # than Harbor's implicit `public`.
+    network = parsed.agent.explicit_phase_policy() or (
+        environment.resolve_baseline()
+        if "network_mode" in environment.model_fields_set
+        else None
+    )
     task, meta = parsed.task, parsed.metadata
     authors = (
         [Author(name=author.name, email=author.email) for author in task.authors]
@@ -904,7 +915,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         image=image,
         workdir=environment.workdir,
         agent_user=None if parsed.agent.user is None else str(parsed.agent.user),
-        network=harbor_network(network),
+        network=None if network is None else harbor_network(network),
         timeout=TaskTimeout(
             agent=agent_timeout * harbor_config.timeout_multiplier
             if agent_timeout is not None

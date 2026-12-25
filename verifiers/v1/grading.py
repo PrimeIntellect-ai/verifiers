@@ -120,8 +120,8 @@ def verifier_runtime(
 def scoring_network(
     base: RuntimeConfig, network: NetworkPolicyConfig
 ) -> NetworkPolicyConfig:
-    """`network` as the task's policy while scoring, combined with the runtime's own
-    rules the way `TaskData.network` is."""
+    """`network` as the task's policy while scoring, in place of the runtime's own rules
+    the way `TaskData.network` is."""
     if isinstance(base, NetworkPolicyConfig):
         return base.with_task_network_policy(network)
     if network.network_restricted:
@@ -156,7 +156,7 @@ async def scoring_session(
         if network is not None
         else runtime.config
         if isinstance(runtime.config, NetworkPolicyConfig)
-        else NetworkPolicyConfig()
+        else NetworkPolicyConfig(allow=["*"])
     )
     if policy.judge is None:
         if network is not None:

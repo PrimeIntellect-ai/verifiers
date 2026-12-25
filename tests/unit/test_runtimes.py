@@ -52,6 +52,7 @@ from verifiers.v1.runtimes.backends.subprocess import signal_process
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
 from verifiers.v1.runtimes.strategies import _deployment_strategy
 from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.generic import merge_defaults
 
 RUNTIMES = ["subprocess", "docker", "prime", "plugin"]
 SUPPORTED = {
@@ -272,6 +273,9 @@ async def test_local_service_url(runtime, monkeypatch) -> None:
             raise AssertionError("an unsupported runtime must be refused first")
 
         monkeypatch.setattr(launch, "provision_backend", provision)
+        if isinstance(runtime, NetworkPolicyConfig):
+            # An open runtime, so the network check doesn't refuse it first.
+            runtime = runtime.model_copy(update={"allow": ["*"], "block": []})
         server = SimpleNamespace(
             config=ToolsetConfig(runtime=runtime), server_name="tools"
         )
@@ -310,6 +314,10 @@ async def test_compose(runtime, tmp_path) -> None:
             _deployment_strategy(backend, ComposeSpec(directory="."))
         return
     skip_unavailable(runtime)
+    # Local Compose cannot enforce a policy, so it needs an open runtime.
+    runtime = type(runtime).model_validate(
+        {**runtime.model_dump(), "allow": ["*"], "block": []}
+    )
     (tmp_path / "docker-compose.yaml").write_text(
         "services:\n"
         "  main: {}\n"
@@ -352,6 +360,63 @@ async def test_local_compose_needs_trust() -> None:
     with pytest.raises(ValueError, match="does not enforce network policies"):
         async with compose_services(restricted, spec, {}, trust_compose=True):
             pass
+
+
+@pytest.mark.parametrize(
+    "config_class", [NetworkPolicyConfig, vf.DockerConfig, vf.PrimeConfig]
+)
+def test_egress_defaults_to_framework_only(config_class) -> None:
+    config = config_class()
+    assert (config.allow, config.block) == ([], ["*"])
+    assert config_class(block=["example.com"]).allow == ["*"]
+
+
+@pytest.mark.parametrize("runtime_type", ["docker", "prime"])
+@pytest.mark.parametrize(
+    "override,policy",
+    [
+        ({"allow": ["*"]}, (["*"], [])),
+        ({"block": ["example.com"]}, (["*"], ["example.com"])),
+        ({"allow": ["pypi.org"]}, (["pypi.org"], [])),
+    ],
+)
+def test_a_runtime_override_keeps_its_own_policy(
+    runtime_type, override, policy
+) -> None:
+    raw = {"runtime": {"type": runtime_type, **override}}
+    agent = vf.AgentConfig.model_validate(merge_defaults(vf.AgentConfig(), raw))
+    assert (agent.runtime.allow, agent.runtime.block) == policy
+
+
+@pytest.mark.parametrize(
+    "runtime_policy,task_network,policy",
+    [
+        ({}, None, ([], ["*"])),
+        ({"block": ["example.com"]}, None, (["*"], ["example.com"])),
+        ({}, NetworkPolicyConfig(allow=["*"]), (["*"], [])),
+        ({}, NetworkPolicyConfig(allow=["pypi.org"]), (["pypi.org"], [])),
+        ({"allow": ["*"]}, NetworkPolicyConfig(allow=[]), ([], ["*"])),
+        ({"allow": ["pypi.org"]}, NetworkPolicyConfig(allow=["*"]), (["*"], [])),
+        (
+            {"allow": ["pypi.org"]},
+            NetworkPolicyConfig(allow=["example.com"]),
+            (["example.com"], []),
+        ),
+        (
+            {"block": ["example.com"]},
+            NetworkPolicyConfig(allow=["pypi.org"]),
+            (["pypi.org"], []),
+        ),
+    ],
+)
+def test_a_task_policy_replaces_the_runtimes(
+    runtime_policy, task_network, policy
+) -> None:
+    config = resolve_runtime_config(
+        vf.PrimeConfig(**runtime_policy), task(network=task_network)
+    )
+    assert isinstance(config, vf.PrimeConfig)
+    assert (config.allow, config.block) == policy
 
 
 async def test_network_policies(runtime) -> None:

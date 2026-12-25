@@ -267,7 +267,8 @@ async def compose_services(
         )
     if config.network_restricted:
         raise ValueError(
-            "Local Compose does not enforce network policies; use ServicesSpec on Prime"
+            'Local Compose does not enforce network policies; set `allow = ["*"]` '
+            "on the Docker runtime, or use ServicesSpec on Prime"
         )
     if config.gpu:
         raise ValueError("Compose currently supports CPU tasks")

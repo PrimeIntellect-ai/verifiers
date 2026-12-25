@@ -162,6 +162,9 @@ def mark(name: str) -> pytest.MarkDecorator:
 
 def runtime_config(runtime: str, harness: str | dict | None = None) -> dict:
     config: dict = {"type": runtime}
+    if runtime in ("docker", "prime"):
+        # Some harnesses download in the agent phase; network tests set a task policy.
+        config["allow"] = ["*"]
     program = harness is not None and harness_class(harness_id(harness)).NEEDS_CONTAINER
     # Prime's default 1 CPU / 2 GB is too small to install and run an agent CLI.
     if runtime == "prime" and program:

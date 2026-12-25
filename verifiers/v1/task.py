@@ -117,12 +117,12 @@ class TaskData(BaseModel):
     skills: list[SkillSource] = Field(default_factory=list)
     """Skill sources installed before the harness's configured skills for this task."""
 
-    network: NetworkPolicyConfig = Field(default_factory=NetworkPolicyConfig)
-    """What the task's box may reach once the agent starts, combined with the runtime's
-    own rules: `allow=["*"]` leaves the runtime's allowlist unchanged, concrete allowlists
-    intersect with it, and blocklists merge. Unsupported intersections are rejected, and a
-    concrete allowlist cannot be combined with a blocklist. Prime runtimes accept
-    host-level entries; Docker framework routes take precedence."""
+    network: NetworkPolicyConfig | None = None
+    """What the task's box may reach once the agent starts; None keeps the runtime's
+    policy. A policy here replaces the runtime's own rules, so a task that needs the
+    internet sets `allow=["*"]`. A concrete allowlist cannot be combined with a
+    blocklist. Prime runtimes accept host-level entries; Docker framework routes take
+    precedence."""
 
     artifacts: list[Artifact] = Field(default_factory=list)
     """Paths collected from one runtime and restored at the same locations in another,

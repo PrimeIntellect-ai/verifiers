@@ -48,14 +48,15 @@ def resolve_runtime_config(
             f"the {config.type} runtime cannot run as another user; use a supported "
             "runtime"
         )
-    if task.data.network.network_restricted:
-        if not isinstance(config, NetworkPolicyConfig):
-            raise ValueError(
-                f"task {task.data.idx!r} requires a network policy, but the "
-                f"{config.type} runtime does not enforce network policies; use a "
-                "supported runtime"
-            )
-        config = config.with_task_network_policy(task.data.network)
+    network = task.data.network
+    if network is not None and isinstance(config, NetworkPolicyConfig):
+        config = config.with_task_network_policy(network)
+    elif network is not None and network.network_restricted:
+        raise ValueError(
+            f"task {task.data.idx!r} requires a network policy, but the "
+            f"{config.type} runtime does not enforce network policies; use a "
+            "supported runtime"
+        )
     for resource, value in task.data.resources.model_dump(exclude_none=True).items():
         spec = type(config).model_fields.get(resource)
         if spec is None:

@@ -99,7 +99,7 @@ class Runtime:
         that started without a policy can only stay open."""
         if not network.network_restricted:
             await self.backend.prepare_execution(None)
-            self.backend.active_network = NetworkPolicyConfig()
+            self.backend.active_network = NetworkPolicyConfig(allow=["*"])
             return
         config = self.backend.config
         if not self.backend.network_restricted or not isinstance(
