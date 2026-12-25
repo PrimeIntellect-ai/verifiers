@@ -2,6 +2,8 @@
 
 import base64
 import hashlib
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -128,3 +130,30 @@ def test_parse_rejects_non_base64_and_accepts_line_wrapped_base64(
     ref = externalize_blobs({"url": wrapped}, blobs_dir)["url"]
     assert ref == f"{BLOB_SCHEME}{hashlib.sha256(png).hexdigest()}.png"
     assert read_blob(run, ref) == read_blob(run, wrapped) == (png, "image/png")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_stored_blob_respects_umask(tmp_path: Path) -> None:
+    png = b"\x89PNG\r\n\x1a\numask-mode-payload"
+    sha = hashlib.sha256(png).hexdigest()
+    name = f"{sha}.png"
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+    prev_umask = os.umask(0o022)
+    try:
+        for run_name, mask, expected in (
+            ("u022", 0o022, 0o644),
+            ("u027", 0o027, 0o640),
+        ):
+            os.umask(mask)
+            blobs_dir = tmp_path / run_name / BLOBS_DIR
+            assert (
+                externalize_blobs({"url": data_uri}, blobs_dir)["url"]
+                == f"{BLOB_SCHEME}{name}"
+            )
+            shard = blobs_dir / sha[:2]
+            blob = shard / name
+            assert list(shard.iterdir()) == [blob]
+            assert stat.S_IMODE(blob.stat().st_mode) == expected
+    finally:
+        os.umask(prev_umask)
