@@ -177,6 +177,13 @@ if TYPE_CHECKING:
         UserMessage,
     )
     from verifiers.v1.utils.artifacts import ARTIFACTS_DIR, Artifact, collect, restore
+    from verifiers.v1.utils.atif import (
+        ATIF_V1_PATH,
+        ATIF_V2_PATH,
+        encode_atif,
+        trace_to_atif_v1,
+        trace_to_atif_v2,
+    )
     from verifiers.v1.utils.decorators import intercept, metric, reward, stop, tool
     from verifiers.v1.utils.generic import merge_defaults
     from verifiers.v1.utils.git import PATCH_CAP_BYTES, capture_patch, resolve_head
@@ -215,6 +222,8 @@ _NAME_TO_MODULE = {
     "ACPTurn": "verifiers.v1.acp",
     "ACP_SEMANTIC_EDGES_METADATA_KEY": "verifiers.v1.semantic",
     "ARTIFACTS_DIR": "verifiers.v1.utils.artifacts",
+    "ATIF_V1_PATH": "verifiers.v1.utils.atif",
+    "ATIF_V2_PATH": "verifiers.v1.utils.atif",
     "Agent": "verifiers.v1.agent",
     "AgentRun": "verifiers.v1.agent",
     "AgentConfig": "verifiers.v1.configs.agent",
@@ -361,6 +370,7 @@ _NAME_TO_MODULE = {
     "compare_stdout_results": "verifiers.v1.utils.score",
     "default_agent_harness": "verifiers.v1.configs.env",
     "default_harness_id": "verifiers.v1.utils.loaders",
+    "encode_atif": "verifiers.v1.utils.atif",
     "env_config_type": "verifiers.v1.utils.loaders",
     "environment_class": "verifiers.v1.utils.loaders",
     "extract_boxed_answer": "verifiers.v1.utils.score",
@@ -393,6 +403,8 @@ _NAME_TO_MODULE = {
     "task_type": "verifiers.v1.utils.loaders",
     "taskset_config_type": "verifiers.v1.utils.loaders",
     "tool": "verifiers.v1.utils.decorators",
+    "trace_to_atif_v1": "verifiers.v1.utils.atif",
+    "trace_to_atif_v2": "verifiers.v1.utils.atif",
     "verify_boxed_math_answer": "verifiers.v1.utils.score",
 }
 
@@ -577,6 +589,12 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "Artifact",
     "collect",
     "restore",
+    # ATIF trajectory export
+    "ATIF_V1_PATH",
+    "ATIF_V2_PATH",
+    "encode_atif",
+    "trace_to_atif_v1",
+    "trace_to_atif_v2",
     # scoring
     "compare_stdout_results",
     "extract_boxed_answer",

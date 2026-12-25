@@ -163,6 +163,24 @@ Setting `[verifier].environment_mode = "separate"` grades the task in a fresh co
 
 A `[verifier.environment]` that relies on `tests/Dockerfile` without a pre-built `docker_image` must be built, pushed to a registry, and referenced via `docker_image` (or `verifier_image`). Setting `ignore_dockerfile = true` falls back to running the verifier inside the solver's image and logs a warning since that diverges from the task's declared verifier environment. Setting `ignore_separate_verifier = true` forces every task back into shared grading inside the solver's container, trading grading isolation for a single sandbox per task.
 
+## ATIF trajectory export
+
+Some Harbor verifiers (such as RewardKit trajectory checks or benchmarks like APEX-Agents Pro) grade `/logs/agent/trajectory.json` or `/logs/agent/trajectory.atif.jsonl`. By default (`trajectory_source = "harness"`), `HarborTask` leaves trajectory files to the harness program running inside the sandbox.
+
+Set `trajectory_source = "verifiers"` on `HarborTaskConfig` (for example `--env.taskset.task.trajectory-source verifiers`) to export the recorded `vf.Trace` directly into the grading runtime before `/tests/test.sh` runs, so any Verifiers harness works with trajectory-grading verifiers:
+
+```toml
+[env.taskset.task]
+trajectory_source = "verifiers"
+trajectory_format = "both"  # "v1" (default), "v2", or "both"
+```
+
+- `v1` writes `/logs/agent/trajectory.json` in `ATIF-v1.8` single-document JSON (compatible with Harbor 0.24+ verifiers and `rubric_inputs.py` readers). Multi-branch traces emit each physical node once without duplicating shared prefixes.
+- `v2` writes `/logs/agent/trajectory.atif.jsonl` in `ATIF-v2.0` consolidated `trajectories` NDJSON (`meta` with `manifest`, `session`, `trajectory`, and `step` lines). Each branch in `trace.nodes` maps onto its own ATIF v2.0 `trajectory` with Delta Mode (`parent_steps_excluded: true`) for shared-prefix forks and semantic parent links for compaction/subagent roots.
+- `both` writes both files so a single grading box supports v1.x and v2.0 consumers simultaneously.
+
+The underlying converters are also exported directly as `vf.trace_to_atif_v1(trace)`, `vf.trace_to_atif_v2(trace)`, and `vf.encode_atif(trace, version="v1" | "v2")`.
+
 ## Limitations
 
 verifiers does not yet support every Harbor feature. The main current limitations are:
