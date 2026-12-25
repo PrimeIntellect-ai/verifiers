@@ -332,7 +332,7 @@ class EgressProxy:
                         ),
                         _HEADER_TIMEOUT,
                     )
-                    connected_ip = address[0]
+                    connected_ip = str(address[0])
                     break
                 except (OSError, TimeoutError):
                     continue
