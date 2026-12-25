@@ -114,7 +114,7 @@ class SolveTask(vf.Task[SolveData]):
             SolveData(
                 idx=proposer.task.data.idx,
                 prompt=str(proposed["problem"])
-                + "\n\nEnd your reply with just the final integer.",
+                + "\n\nEnd your reply with just the final integer on its own line.",
                 answer=str(answer),
             )
         )
@@ -125,8 +125,11 @@ class SolveTask(vf.Task[SolveData]):
 
     @vf.reward
     async def correct(self, trace: vf.Trace) -> float:
-        numbers = re.findall(r"-?\d+", trace.last_reply.replace(",", ""))
-        return 1.0 if numbers and numbers[-1] == self.data.answer else 0.0
+        # Matching the whole line keeps e.g. 1.2, 1/2 and 1e2 from scoring as 2.
+        final = trace.last_reply.rsplit("\n", 1)[-1].strip()
+        if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)", final):
+            return 0.0
+        return float(final.removeprefix("+").replace(",", "") == self.data.answer)
 
 
 class ProposerSolverEnvConfig(vf.EnvConfig):
