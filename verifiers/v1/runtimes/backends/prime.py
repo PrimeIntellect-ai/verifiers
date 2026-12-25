@@ -307,6 +307,10 @@ class PrimeBackend(RuntimeBackend):
                 options["network_denylist"] = list(self.config.block)
             else:
                 options["network_allowlist"] = list(self.config.allow)
+        elif not self.config.checkpoint and not self.network_restricted:
+            # Ask for allow-all explicitly: the platform's default for requests
+            # without a list is moving to deny-all (platform#10025).
+            options["network_denylist"] = []
         labels = [*BASE_LABELS, *self.config.labels, scope]
         return CreateSandboxRequest(
             name=self.name,
