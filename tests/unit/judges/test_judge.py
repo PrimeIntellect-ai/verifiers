@@ -164,6 +164,14 @@ async def test_config_prompt_overrides_class_template(
         vf.ReferenceJudge(vf.ReferenceJudgeConfig(prompt=tmp_path / "missing.txt"))
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_multilingual_judge_prompt(tmp_path, encoding):
+    file = tmp_path / "judge.txt"
+    file.write_text("उत्तर: {answer}", encoding=encoding)
+    judge = vf.ReferenceJudge(vf.ReferenceJudgeConfig(prompt=file))
+    assert judge.build_messages(answer="Paris") == "उत्तर: Paris"
+
+
 async def test_error_attribution(monkeypatch, tmp_path, make_trace):
     # The policy: a MODEL failure scores 0.0; a JUDGE failure errors the rollout (raises
     # out of Task.score as a TaskError) so training skips the sample instead of

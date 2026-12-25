@@ -70,7 +70,9 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
     def __init__(self, config: TasksetConfigT) -> None:
         self.config = config
         override = config.system_prompt
-        self.system_prompt = override.read_text() if override is not None else None
+        self.system_prompt = (
+            override.read_text(encoding="utf-8-sig") if override is not None else None
+        )
 
     @abstractmethod
     def load(self) -> Iterable[TaskT]:
