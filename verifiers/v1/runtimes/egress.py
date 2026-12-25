@@ -130,8 +130,25 @@ class EgressProxy:
         self._callbacks: dict[str, _Callback] = {}
         self._callback_tokens: dict[_Callback, str] = {}
         self._handlers: set[asyncio.Task] = set()
+        self._handler_targets: dict[
+            asyncio.Task, tuple[str, str, int, bool] | None
+        ] = {}
         self.server: asyncio.Server | None = None
         self.port = 0
+
+    async def set_policy(self, policy: NetworkPolicy) -> None:
+        """Apply `policy` and close any open non-callback stream it no longer permits."""
+        self.policy = policy
+        revoked = [
+            handler
+            for handler, target in list(self._handler_targets.items())
+            if target is not None
+            and not policy.permits(target[0], target[1], target[2], connect=target[3])
+        ]
+        for handler in revoked:
+            handler.cancel()
+        if revoked:
+            await asyncio.gather(*revoked, return_exceptions=True)
 
     def callback_url(self, url: str, host_alias: str = HOST_ALIAS) -> str:
         """Route one framework-owned host-loopback HTTP(S)/WebSocket origin."""
@@ -234,6 +251,9 @@ class EgressProxy:
                 (connect or scheme == "http")
                 and self.policy.permits(scheme, host, port, connect=connect)
             )
+            self._handler_targets[handler] = (
+                None if callback is not None else (scheme, host, port, connect)
+            )
             addresses = []
             if permitted:
                 framework = any(
@@ -305,6 +325,7 @@ class EgressProxy:
                         "https", server_name, port, connect=True
                     ):
                         return
+                    self._handler_targets[handler] = ("https", server_name, port, True)
                     upstream_writer.write(client_hello)
                     await _drain(upstream_writer)
                 await _relay(reader, writer, upstream_reader, upstream_writer)
@@ -521,6 +542,7 @@ class EgressProxy:
                 upstream_writer.close()
             writer.close()
             self._handlers.discard(handler)
+            self._handler_targets.pop(handler, None)
 
 
 async def _relay(

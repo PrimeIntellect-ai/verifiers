@@ -872,10 +872,30 @@ class SharedToolServer:
         try:
             yield
         finally:
-            async with self._route_lock:
-                self._route_counts[origin] -= 1
-                if self._route_counts[origin] == 0:
-                    del self._route_counts[origin]
+
+            async def release() -> None:
+                async with self._route_lock:
+                    count = self._route_counts.get(origin, 0) - 1
+                    if count > 0:
+                        self._route_counts[origin] = count
+                        return
+                    self._route_counts.pop(origin, None)
+                    if (
+                        origin not in self._applied_routes
+                        or self.runtime is None
+                        or self.runtime.backend.stopped
+                    ):
+                        return
+                    active = list(self._route_counts)
+                    try:
+                        await self.runtime.backend.prepare_execution(active)
+                    except BaseException:
+                        self._applied_routes.clear()
+                        raise
+                    self._applied_routes.clear()
+                    self._applied_routes.update(active)
+
+            await run_shielded(release())
 
 
 @contextlib.asynccontextmanager

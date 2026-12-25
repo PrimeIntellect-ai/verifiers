@@ -551,7 +551,9 @@ class DockerBackend(RuntimeBackend):
             for url in routes
         ]
         assert isinstance(self.config, NetworkPolicyConfig)
-        self._proxy.policy = NetworkPolicy(network or self.config, framework)
+        await self._proxy.set_policy(
+            NetworkPolicy(network or self.active_network or self.config, framework)
+        )
         if self._cut:
             return
         # Off Linux the host proxy has a real address; allow only its listening port.

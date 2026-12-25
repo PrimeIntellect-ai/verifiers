@@ -352,6 +352,8 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
         ("egress", [], []),
         ("egress", [], ["https://t1.tunnel.example"]),
         ("egress", [], ["https://t1.tunnel.example", "https://t2.tunnel.example"]),
+        ("egress", [], ["https://t1.tunnel.example"]),
+        ("egress", [], []),
     ]
 
 
