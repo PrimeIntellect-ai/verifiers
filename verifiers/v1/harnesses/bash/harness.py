@@ -105,7 +105,11 @@ class BashHarness(Harness[BashHarnessConfig]):
                     "(the host env or the harness config's env)"
                 )
             args += ["--search", f"--serper-key={serper_key}"]
-            if isinstance(runtime.config, NetworkPolicyConfig) and runtime.config.block:
+            # `["*"]` closes the network. It names no site to hide, and would hide every
+            # result of a search that something inside the closed network answers.
+            if isinstance(
+                runtime.config, NetworkPolicyConfig
+            ) and runtime.config.block not in ([], ["*"]):
                 args.append(f"--search-block={json.dumps(runtime.config.block)}")
         return await launch_chat_program(
             CHAT_PROGRAM_SOURCE,
