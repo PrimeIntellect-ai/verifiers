@@ -4,6 +4,7 @@ from verifiers.v1.mcp.launch import (
     serve_shared,
     serve_tools,
 )
+from verifiers.v1.mcp.offline_web import OfflineWebToolset, OfflineWebToolsetConfig
 from verifiers.v1.mcp.server import ServerBase
 from verifiers.v1.mcp.toolset import (
     SharedToolsetConfig,
@@ -13,6 +14,8 @@ from verifiers.v1.mcp.toolset import (
 )
 
 __all__ = [
+    "OfflineWebToolset",
+    "OfflineWebToolsetConfig",
     "ServerBase",
     "SharedToolServer",
     "SharedToolsetConfig",

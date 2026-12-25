@@ -12,6 +12,7 @@ from verifiers.v1.configs.runtime import (
     RuntimeConfig,
     SubprocessConfig,
 )
+from verifiers.v1.runtimes.autoworld import AutoworldSidecarConfig
 from verifiers.v1.runtimes.backends.custom import CustomRuntimeInfo, import_backend
 from verifiers.v1.runtimes.backends.docker import DockerBackend, DockerRuntimeInfo
 from verifiers.v1.runtimes.backends.prime import (
@@ -94,6 +95,7 @@ def runtime_is_local(config: RuntimeConfig) -> bool:
 
 
 __all__ = [
+    "AutoworldSidecarConfig",
     "BaseRuntimeInfo",
     "CustomRuntimeConfig",
     "CustomRuntimeInfo",
