@@ -2,6 +2,8 @@ import json
 import os
 from typing import Literal
 
+from pydantic import Field
+
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -43,6 +45,11 @@ class BashHarnessConfig(HarnessConfig):
     the agent's `bash` subprocesses don't inherit it. Results matching the runtime's
     network blocklist are excluded."""
 
+    command_timeout: float = Field(default=3600, gt=0)
+    """Seconds a single `bash` command may run before it is killed and the model is told it
+    timed out. Lower it so a command that never exits (a server run in the foreground, `curl`
+    without `--max-time`) does not hold the rollout, e.g. `--env.agent.harness.command_timeout 120`."""
+
     compaction: CompactionConfig | None = CompactionConfig()
     """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
     for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
@@ -81,7 +88,7 @@ class BashHarness(Harness[BashHarnessConfig]):
         system_prompt, prompt = self.resolve_prompt(data)
         system_prompt = self._launch_system_prompt(system_prompt)
         env = {**self.config.resolved_env}
-        args = ["--bash"]
+        args = ["--bash", f"--bash-timeout={self.config.command_timeout}"]
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
         args += compaction_args(self.config.compaction)
