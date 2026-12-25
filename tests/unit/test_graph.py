@@ -761,7 +761,10 @@ def test_prompt_supplied_assistant_messages_are_not_sampled_turns():
     assert trace.assistant_messages == [response]
 
 
-def test_malformed_routed_experts_leaves_graph_unchanged_and_allows_clean_retry():
+@pytest.mark.parametrize(
+    "shape", [[2, 1, 1], [1]], ids=["wrong_size", "missing_dimensions"]
+)
+def test_malformed_routed_experts_leaves_graph_unchanged_and_allows_clean_retry(shape):
     """A commit rejected for a malformed routed-experts payload must not leave orphan
     nodes in the trace or corrupt a subsequent retry into two trainable branches."""
     trace = vf.Trace(
@@ -771,7 +774,7 @@ def test_malformed_routed_experts_leaves_graph_unchanged_and_allows_clean_retry(
     user = vf.UserMessage(content="question")
     bad_payload = {
         "data": base64.b64encode(b"\x01").decode(),
-        "shape": [2, 1, 1],
+        "shape": shape,
         "start": 0,
     }
 

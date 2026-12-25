@@ -808,8 +808,10 @@ def _decode_routed_experts(payload: Any) -> tuple[np.ndarray, int] | None:
     arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
         payload["shape"]
     )
-    if arr.ndim < 1:
-        raise ValueError("routed_experts payload must have at least 1 dimension")
+    if arr.ndim != 3:
+        raise ValueError(
+            f"routed_experts must be [tokens, layers, top_k], got shape {arr.shape}"
+        )
     start = int(payload.get("start", 0) or 0)
     return arr, start
 
