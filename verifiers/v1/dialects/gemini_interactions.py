@@ -102,7 +102,14 @@ _MODEL_STEP_TYPES = frozenset(
 _SAFE_STEP_TYPES = frozenset(
     {"user_input", "model_output", "thought", "function_call", "function_result"}
 )
+_TURN_ROLES = frozenset({"user", "model", "assistant"})
 _CLIENT_TOOL_TYPES = frozenset({"function"})
+
+
+def _is_turn(value: dict[str, Any]) -> bool:
+    return (
+        "type" not in value and value.get("role") in _TURN_ROLES and "content" in value
+    )
 
 
 def _error_code(status_code: int) -> str:
@@ -231,7 +238,11 @@ def _append_interactions_notice(steps: list, *, blocked_urls: list[str]) -> list
         notice += "\nCircumventing this block is forbidden."
     part = {"type": "text", "text": notice}
     for step in steps:
-        if not isinstance(step, dict) or step.get("type") != "user_input":
+        if not isinstance(step, dict):
+            continue
+        if step.get("type") != "user_input" and not (
+            _is_turn(step) and step.get("role") == "user"
+        ):
             continue
         content = step.get("content")
         if isinstance(content, list):
@@ -267,7 +278,7 @@ class GeminiInteractionsRequestFilter(RequestFilter):
             elif not isinstance(value.get("data"), str):
                 return f"{path}.data"
             return None
-        if kind in ("user_input", "model_output"):
+        if kind in ("user_input", "model_output") or _is_turn(value):
             return self.blocked(value.get("content"), f"{path}.content")
         if kind == "thought":
             return self.blocked(value.get("summary"), f"{path}.summary")
@@ -690,6 +701,12 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
             if mediated.pop(field_name, None) is not None:
                 capabilities.append(field_name)
 
+        if (
+            request_filter.content(mediated, "system_instruction", "system_instruction")
+            and not mediated["system_instruction"]
+        ):
+            mediated.pop("system_instruction")
+
         raw_input = mediated.get("input")
         if isinstance(raw_input, list):
             if _is_step_list(raw_input):
@@ -700,16 +717,30 @@ class GeminiInteractionsDialect(Dialect[GeminiInteraction]):
                         safe_steps.append(step)
                         continue
                     kind = step.get("type")
-                    if kind in ("user_input", "model_output") and isinstance(
-                        step.get("content"), list
-                    ):
-                        request_filter.content(step, "content", f"{step_path}.content")
-                        safe_steps.append(step)
+                    if (
+                        kind in ("user_input", "model_output") or _is_turn(step)
+                    ) and isinstance(step.get("content"), list):
+                        if blocked := request_filter.blocked(
+                            {**step, "content": []}, step_path
+                        ):
+                            capabilities.append(blocked)
+                        else:
+                            request_filter.content(
+                                step, "content", f"{step_path}.content"
+                            )
+                            safe_steps.append(step)
                     elif kind == "function_result" and isinstance(
                         step.get("result"), list
                     ):
-                        request_filter.content(step, "result", f"{step_path}.result")
-                        safe_steps.append(step)
+                        if blocked := request_filter.blocked(
+                            {**step, "result": []}, step_path
+                        ):
+                            capabilities.append(blocked)
+                        else:
+                            request_filter.content(
+                                step, "result", f"{step_path}.result"
+                            )
+                            safe_steps.append(step)
                     elif blocked := request_filter.blocked(step, step_path):
                         capabilities.append(blocked)
                     else:
