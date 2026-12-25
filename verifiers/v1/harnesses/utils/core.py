@@ -800,6 +800,24 @@ async def gate_tool_call(
     return decision
 
 
+async def drain_team_inbox(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str]
+) -> str:
+    """Poll `TeamMCPServer`'s lightweight inbox drain endpoint so peers on harnesses
+    without native `steer()` receive incoming team messages right after each tool turn."""
+    try:
+        sep = "&" if "?" in url else "?"
+        response = await client.post(f"{url}{sep}drain_inbox=1", headers=headers)
+        if (
+            response.status_code == 200
+            and response.headers.get("x-vf-team-inbox") == "1"
+        ):
+            return response.text.strip()
+    except httpx.HTTPError:
+        return ""
+    return ""
+
+
 async def run_chat_loop(
     args: argparse.Namespace,
     compactor: "Compactor",
@@ -807,6 +825,10 @@ async def run_chat_loop(
     dispatch: dict,
     servers: dict,
     tool_client: httpx.AsyncClient | None,
+    *,
+    inbox_client: httpx.AsyncClient | None = None,
+    team_inbox_url: str = "",
+    team_inbox_headers: dict[str, str] | None = None,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
     while True:
@@ -881,6 +903,29 @@ async def run_chat_loop(
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+        if (
+            inbox_client is not None
+            and team_inbox_url
+            and messages
+            and messages[-1].get("role") == "tool"
+        ):
+            inbox_text = await drain_team_inbox(
+                inbox_client, team_inbox_url, team_inbox_headers or {}
+            )
+            if inbox_text:
+                notice = (
+                    "\n\n[Incoming team message(s) received while executing tools:]\n"
+                    f"{inbox_text}"
+                )
+                existing = messages[-1].get("content")
+                if isinstance(existing, list):
+                    messages[-1]["content"] = [
+                        *existing,
+                        {"type": "text", "text": notice},
+                    ]
+                else:
+                    messages[-1]["content"] = f"{existing or ''}{notice}"
+                tool_result_tokens += estimated_tokens(notice)
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
@@ -932,6 +977,20 @@ async def main() -> None:
         else None
     )
     config = json.loads(args.mcp_config or "{}")
+    team_cfg = (config.get("mcpServers") or {}).get("team")
+    team_inbox_url = (
+        team_cfg["url"]
+        if isinstance(team_cfg, dict) and isinstance(team_cfg.get("url"), str)
+        else ""
+    )
+    team_inbox_headers = (
+        dict(team_cfg.get("headers") or {}) if isinstance(team_cfg, dict) else {}
+    )
+    inbox_client = (
+        httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0))
+        if team_inbox_url
+        else None
+    )
     tools = [BASH_TOOL] if args.bash else []
     reserved = {"bash"} if args.bash else set()
     if args.edit:
@@ -940,44 +999,56 @@ async def main() -> None:
     if args.search:
         tools.append(SEARCH_TOOL)
         reserved.add("search")
-    async with AsyncExitStack() as mcp_stack:
-        if config.get("mcpServers"):
-            mcp_tools, dispatch, servers = await asyncio.wait_for(
-                connect_mcp(config, mcp_stack, reserved),
-                timeout=None if args.bash else 60,
+    try:
+        async with AsyncExitStack() as mcp_stack:
+            if config.get("mcpServers"):
+                mcp_tools, dispatch, servers = await asyncio.wait_for(
+                    connect_mcp(config, mcp_stack, reserved),
+                    timeout=None if args.bash else 60,
+                )
+            else:
+                mcp_tools, dispatch, servers = [], {}, {}
+            tools += mcp_tools
+            messages = (
+                [{"role": "system", "content": system_prompt}] if system_prompt else []
             )
-        else:
-            mcp_tools, dispatch, servers = [], {}, {}
-        tools += mcp_tools
-        messages = (
-            [{"role": "system", "content": system_prompt}] if system_prompt else []
-        )
-        messages.extend(initial)
-        compactor = Compactor(
-            client,
-            args.model,
-            tools,
-            args.compaction,
-            args.summarize_at_tokens,
-            args.compaction_attempts,
-        )
-        if compactor.enabled and compactor.threshold is None:
-            compactor.threshold = await discover_threshold(client, args.model)
-        # The initial conversation is the floor for checkpoint fallbacks: a first-turn
-        # checkpoint must never retry from an empty base.
-        compactor.note_good(messages)
-        try:
-            await run_chat_loop(
-                args, compactor, messages, dispatch, servers, tool_client
+            messages.extend(initial)
+            compactor = Compactor(
+                client,
+                args.model,
+                tools,
+                args.compaction,
+                args.summarize_at_tokens,
+                args.compaction_attempts,
             )
-        except CompactionFormatViolation as error:
-            traceback.print_exc()
-            raise SystemExit(COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
-        except CompactionFailed as error:
-            traceback.print_exc()
-            raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
-    if tool_client is not None:
-        await tool_client.aclose()
+            if compactor.enabled and compactor.threshold is None:
+                compactor.threshold = await discover_threshold(client, args.model)
+            # The initial conversation is the floor for checkpoint fallbacks: a first-turn
+            # checkpoint must never retry from an empty base.
+            compactor.note_good(messages)
+            try:
+                await run_chat_loop(
+                    args,
+                    compactor,
+                    messages,
+                    dispatch,
+                    servers,
+                    tool_client,
+                    inbox_client=inbox_client,
+                    team_inbox_url=team_inbox_url,
+                    team_inbox_headers=team_inbox_headers,
+                )
+            except CompactionFormatViolation as error:
+                traceback.print_exc()
+                raise SystemExit(COMPACTION_FORMAT_VIOLATION_EXIT_CODE) from error
+            except CompactionFailed as error:
+                traceback.print_exc()
+                raise SystemExit(COMPACTION_FAILED_EXIT_CODE) from error
+    finally:
+        if inbox_client is not None:
+            await inbox_client.aclose()
+        if tool_client is not None:
+            await tool_client.aclose()
 
 
 # Inert on package import; the entry point once this module ends the bundled script.
