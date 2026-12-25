@@ -857,18 +857,39 @@ class SharedToolServer:
             yield
             return
         origin = urlsplit(url)._replace(path="", query="", fragment="").geturl()
+        backend = self.runtime.backend
+
+        async def reconcile() -> None:
+            if backend.stopped:
+                return
+            remaining = list(self._route_counts)
+            try:
+                await backend.prepare_execution(remaining)
+            except Exception:
+                self._applied_routes[0] = None
+                logger.warning(
+                    "Failed to reconcile egress routes on shared tool server %s",
+                    self.url,
+                    exc_info=True,
+                )
+                return
+            self._applied_routes[0] = set(remaining)
+
         async with self._route_lock:
             self._route_counts[origin] = self._route_counts.get(origin, 0) + 1
             applied = self._applied_routes[0]
             if applied is None or origin not in applied:
-                active = [r for r, count in self._route_counts.items() if count > 0]
+                active = list(self._route_counts)
                 try:
-                    await self.runtime.backend.prepare_execution(active)
+                    await backend.prepare_execution(active)
                 except BaseException:
-                    self._route_counts[origin] -= 1
-                    if self._route_counts[origin] == 0:
-                        del self._route_counts[origin]
+                    count = self._route_counts.get(origin, 0) - 1
+                    if count > 0:
+                        self._route_counts[origin] = count
+                    else:
+                        self._route_counts.pop(origin, None)
                     self._applied_routes[0] = None
+                    await run_shielded(reconcile())
                     raise
                 self._applied_routes[0] = set(active)
         try:
@@ -884,14 +905,12 @@ class SharedToolServer:
                     self._route_counts.pop(origin, None)
                     applied = self._applied_routes[0]
                     if (
-                        (applied is not None and origin not in applied)
-                        or self.runtime is None
-                        or self.runtime.backend.stopped
-                    ):
+                        applied is not None and origin not in applied
+                    ) or backend.stopped:
                         return
                     active = list(self._route_counts)
                     try:
-                        await self.runtime.backend.prepare_execution(active)
+                        await backend.prepare_execution(active)
                     except BaseException:
                         self._applied_routes[0] = None
                         raise
