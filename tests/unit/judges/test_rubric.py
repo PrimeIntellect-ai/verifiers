@@ -69,6 +69,18 @@ def test_rubric_config_weight_overrides_file(tmp_path):
     assert [c.weight for c in judge.criteria] == [1.0, 1.0]
 
 
+def test_rubric_rejects_overlapping_score_and_answer_metrics(tmp_path):
+    criteria = [
+        {"name": "quality", "text": "Accurate?", "choices": {"yes": 1, "no": 0}},
+        {"name": "quality/yes", "text": "Complete?"},
+    ]
+    with pytest.raises(ValueError, match="quality/yes"):
+        _ = rubric_judge(tmp_path, json.dumps(criteria), ".json").criteria
+
+    criteria[1]["name"] = "quality/detail"
+    assert len(rubric_judge(tmp_path, json.dumps(criteria), ".json").criteria) == 2
+
+
 def test_rubric_rejects_bad_files(tmp_path):
     with pytest.raises(ValueError, match="no criteria"):
         _ = rubric_judge(tmp_path, "").criteria
