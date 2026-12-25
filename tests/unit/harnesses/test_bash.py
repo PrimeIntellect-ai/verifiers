@@ -120,6 +120,33 @@ def test_job_writing_after_the_call_runs_to_completion(tmp_path):
         subprocess.run(["pkill", "-f", str(rc)], check=False)
 
 
+def test_job_keeps_its_pipes_after_the_chat_program_exits(tmp_path):
+    rc = tmp_path / "rc"
+    program = tmp_path / "program.py"
+    program.write_text(
+        f"program = {{'__name__': 'chat_program'}}\n"
+        f"exec(compile({CHAT_PROGRAM_SOURCE!r}, 'chat_program.py', 'exec'), program)\n"
+        f"result = program['run_bash']('(sleep 0.8; head -c 3000000 /dev/zero; "
+        f"echo $? > {rc}) &')\n"
+        f"print(repr(result), flush=True)\n"
+    )
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(program)],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr.decode()
+        assert completed.stdout.decode() == repr(NOTE) + "\n"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (rc.exists() and rc.read_text()):
+            time.sleep(0.05)
+        assert rc.read_text() == "0\n"
+    finally:
+        subprocess.run(["pkill", "-f", str(rc)], check=False)
+
+
 def test_timeout_closes_the_pipes(monkeypatch, length):
     # `; true` keeps bash from exec'ing the writer.
     ticker = f"import time\nwhile True: print({length}, flush=True); time.sleep(0.05)"
