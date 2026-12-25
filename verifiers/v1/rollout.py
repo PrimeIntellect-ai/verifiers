@@ -59,6 +59,7 @@ from verifiers.v1.trace import (
     TimeSpan,
     Trace,
     TraceTask,
+    record_security_event,
     tool_snapshot_key,
 )
 from verifiers.v1.types import Messages, Request, Response, SystemMessage, UserMessage
@@ -1835,6 +1836,15 @@ class Rollout:
         )
         return asyncio.get_running_loop().time() + budget
 
+    def _drain_security_events(self, trace: Trace) -> None:
+        if self.deployment is None:
+            return
+        for event in self.deployment.drain_security_events():
+            kind = str(event.get("kind", "security_event"))
+            count = int(event.get("_count", 1))
+            details = {k: v for k, v in event.items() if k not in ("kind", "_count")}
+            record_security_event(trace, kind, count=count, **details)
+
     async def close(self) -> Trace:
         """Finish the rollout: task `finalize` and per-rollout scoring (skipped when the
         run already failed, but a stopped run is complete and scores its partial
@@ -1870,6 +1880,7 @@ class Rollout:
             if not self._agent_finished():
                 await self._close_harness()
             self._session.flush_rewrites()
+            self._drain_security_events(trace)
             trace.notify()
             if not self._failed and self._opened:
                 assert runtime is not None
@@ -2106,6 +2117,7 @@ class Rollout:
                     e,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
+            self._drain_security_events(trace)
             teardown = time.perf_counter() - started
         timing = trace.timing
         spans = (
