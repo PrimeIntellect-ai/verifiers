@@ -16,6 +16,7 @@ from pydantic import (
     PlainSerializer,
     PrivateAttr,
     SerializationInfo,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     computed_field,
     field_serializer,
@@ -409,6 +410,170 @@ def _current_build() -> VersionInfo:
 
 
 AgentConfigT = TypeVar("AgentConfigT", bound=AgentConfig, default=AgentConfig)
+_MISSING = object()
+
+
+def _is_all(spec: Any) -> bool:
+    return spec is True or spec is ...
+
+
+def _field_excluded(key: Any, spec: Any, *, allow_all: bool = False) -> bool:
+    if _is_all(spec):
+        return True
+    if isinstance(spec, set):
+        return key in spec or (allow_all and "__all__" in spec)
+    if isinstance(spec, dict):
+        return _is_all(spec.get(key)) or (allow_all and _is_all(spec.get("__all__")))
+    return False
+
+
+def _field_included(key: Any, spec: Any, *, allow_all: bool = False) -> bool:
+    if spec is None or _is_all(spec):
+        return True
+    if isinstance(spec, set):
+        return key in spec or (allow_all and "__all__" in spec)
+    if isinstance(spec, dict):
+        if key in spec:
+            return spec[key] is not False
+        return allow_all and "__all__" in spec and spec["__all__"] is not False
+    return True
+
+
+def _combine_filter_specs(base: Any, override: Any) -> Any:
+    if base is None:
+        return override
+    if override is None:
+        return base
+    if _is_all(base) or _is_all(override):
+        return True
+    if isinstance(base, (dict, set)) and isinstance(override, (dict, set)):
+        return merge_exclude(base, override)
+    return override
+
+
+def _child_filter(spec: Any, *keys: Any) -> Any:
+    if not isinstance(spec, dict):
+        return None
+    result: Any = None
+    for key in keys:
+        result = _combine_filter_specs(result, spec.get(key))
+    return result
+
+
+def _preserve_significant_nones(
+    value: Any,
+    dumped: Any,
+    full: Any,
+    *,
+    by_alias: bool | None,
+    include: Any,
+    exclude: Any,
+) -> Any:
+    """Restore `None` values dropped by `exclude_none=True` when omitting them would
+    change reloading (required fields, fields whose default is not `None`, and
+    `extra="allow"` entries such as `WireHarnessConfig` overrides).
+
+    `full` is the same serialization with `exclude_none=False`. A key is restored
+    only if `full` has it, so Pydantic's own choices about which fields to emit
+    (declared vs. runtime type of nested models, include/exclude, exclude_unset,
+    `exclude_if`, `Field(exclude=True)`) carry over unchanged."""
+
+    def recurse(child: Any, dumped_child: Any, full_child: Any, *keys: Any):
+        _preserve_significant_nones(
+            child,
+            dumped_child,
+            full_child,
+            by_alias=by_alias,
+            include=_child_filter(include, *keys),
+            exclude=_child_filter(exclude, *keys),
+        )
+
+    if (
+        isinstance(value, BaseModel)
+        and isinstance(dumped, dict)
+        and isinstance(full, dict)
+    ):
+        model_cls = type(value)
+        use_alias = (
+            bool(model_cls.model_config.get("serialize_by_alias", False))
+            if by_alias is None
+            else by_alias
+        )
+        for name, field in model_cls.model_fields.items():
+            key = (
+                (field.serialization_alias or field.alias or name)
+                if use_alias
+                else name
+            )
+            if key not in full:
+                continue
+            attr = getattr(value, name, _MISSING)
+            if attr is _MISSING:
+                continue
+            if attr is None:
+                if key not in dumped and (
+                    field.is_required()
+                    or field.get_default(
+                        call_default_factory=True, validated_data=value.__dict__
+                    )
+                    is not None
+                ):
+                    dumped[key] = None
+            elif key in dumped:
+                recurse(attr, dumped[key], full[key], name)
+        if model_cls.model_config.get("extra") == "allow":
+            for name, attr in (value.model_extra or {}).items():
+                if name not in full:
+                    continue
+                if attr is None:
+                    dumped.setdefault(name, None)
+                elif name in dumped:
+                    recurse(attr, dumped[name], full[name], name)
+    elif (
+        isinstance(value, (list, tuple))
+        and isinstance(dumped, (list, tuple))
+        and isinstance(full, (list, tuple))
+    ):
+        # `exclude_none` keeps `None` items, so `dumped` and `full` align by index.
+        n = len(value)
+        dumped_iter = iter(zip(dumped, full))
+        for i, item in enumerate(value):
+            neg = i - n
+            if (
+                _field_excluded(i, exclude, allow_all=True)
+                or _field_excluded(neg, exclude, allow_all=True)
+                or not (
+                    _field_included(i, include, allow_all=True)
+                    or _field_included(neg, include, allow_all=True)
+                )
+            ):
+                continue
+            pair = next(dumped_iter, None)
+            if pair is None:
+                break
+            recurse(item, pair[0], pair[1], "__all__", i, neg)
+    elif (
+        isinstance(value, dict) and isinstance(dumped, dict) and isinstance(full, dict)
+    ):
+        for k, v in value.items():
+            if _field_excluded(k, exclude, allow_all=True) or not _field_included(
+                k, include, allow_all=True
+            ):
+                continue
+            dk = k if k in dumped else str(k)
+            if dk in dumped and dk in full:
+                recurse(v, dumped[dk], full[dk], "__all__", k)
+    return dumped
+
+
+@functools.cache
+def _declared_config_adapter(info_cls: type[BaseModel]) -> TypeAdapter[Any]:
+    """Serializer for `AgentInfo.config`'s declared type (the TypeVar's bound when
+    unparameterized), matching what Pydantic's own field `handler` uses."""
+    annotation = info_cls.model_fields["config"].annotation
+    if not isinstance(annotation, type):
+        annotation = getattr(annotation, "__bound__", None) or AgentConfig
+    return TypeAdapter(annotation)
 
 
 class AgentInfo(BaseModel, Generic[AgentConfigT]):
@@ -420,6 +585,49 @@ class AgentInfo(BaseModel, Generic[AgentConfigT]):
     """The env agent that produced this trace (the config field name, e.g. `solver`)."""
     trainable: bool = True
     """Whether this trace's tokens train the run's policy."""
+
+    @field_serializer("config", mode="wrap")
+    def _serialize_config(
+        self,
+        config: AgentConfigT,
+        handler: SerializerFunctionWrapHandler,
+        info: SerializationInfo,
+    ) -> Any:
+        # Pydantic wrap field serializers bind `handler` to the field's declared
+        # type and ignore `serialize_as_any=True` (used by `verifiers.v1.delta`).
+        options: dict[str, Any] = {
+            "mode": info.mode,
+            "include": None if _is_all(info.include) else info.include,
+            "exclude": None if _is_all(info.exclude) else info.exclude,
+            "context": info.context,
+            "by_alias": info.by_alias,
+            "exclude_unset": info.exclude_unset,
+            "exclude_defaults": info.exclude_defaults,
+            "round_trip": info.round_trip,
+        }
+        as_any = info.serialize_as_any and isinstance(config, BaseModel)
+        if as_any:
+            dumped = config.model_dump(
+                **options, exclude_none=info.exclude_none, serialize_as_any=True
+            )
+        else:
+            dumped = handler(config)
+        if not info.exclude_none:
+            return dumped
+        # The same serialization keeping `None`s: its keys are the fields Pydantic
+        # emitted for the declared types, so subclass-only fields stay out.
+        if as_any:
+            full = config.model_dump(**options, serialize_as_any=True)
+        else:
+            full = _declared_config_adapter(type(self)).dump_python(config, **options)
+        return _preserve_significant_nones(
+            config,
+            dumped,
+            full,
+            by_alias=info.by_alias,
+            include=info.include,
+            exclude=info.exclude,
+        )
 
 
 class TraceTask(BaseModel, Generic[DataT]):
