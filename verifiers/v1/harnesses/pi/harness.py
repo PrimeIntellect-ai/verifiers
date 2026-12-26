@@ -5,6 +5,8 @@ import shlex
 from pathlib import Path
 from typing import Literal
 
+from pydantic import PositiveInt
+
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import (
@@ -44,6 +46,8 @@ class PiHarnessConfig(HarnessConfig):
     ] = "chat_completions"
     supports_developer_role: bool | None = None
     """Override Pi's chat-completions role detection for custom model endpoints."""
+    context_window: PositiveInt | None = None
+    """Override the native model context window (in tokens) written to `models.json`."""
 
 
 class PiHarness(ACPHarness[PiHarnessConfig]):
@@ -125,6 +129,10 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
                 else {}
             ),
         }
+        if self.config.context_window is not None:
+            model_config["contextWindow"] = self.config.context_window
+        if ctx.sampling.max_tokens is not None:
+            model_config["maxTokens"] = ctx.sampling.max_tokens
         if (
             self.config.dialect == "chat_completions"
             and self.config.supports_developer_role is not None
