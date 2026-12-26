@@ -168,17 +168,21 @@ def test_a_nan_reward_is_an_error() -> None:
         trace.record_reward("judge", float("nan"))
 
 
-def test_failed_scoring_rolls_back_its_drop() -> None:
+@pytest.mark.parametrize("previous", [None, False])
+def test_failed_scoring_rolls_back_its_drop_and_verdict(previous) -> None:
     from verifiers.v1.grading import scoring_transaction
 
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         task=vf.TraceTask(type="HookTask", data=HookData(idx=0, prompt="abc")),
+        passed=previous,
     )
     with pytest.raises(RuntimeError), scoring_transaction(trace):
         trace.drop("judge: outcome=task_defect")
+        trace.passed = True
         raise RuntimeError("the judge failed")
     assert not trace.is_dropped
+    assert trace.passed is previous
 
 
 @pytest.mark.parametrize(
@@ -226,6 +230,30 @@ def signed_trace(task: vf.Task, *, correct: bool, ok: bool = True) -> vf.Trace:
         info={"correct": correct},
         ok=ok,
     )
+
+
+@pytest.mark.parametrize("verdict", [True, False])
+async def test_isolated_scoring_keeps_the_callback_verdict(verdict) -> None:
+    from verifiers.v1.grading import grade_task
+    from verifiers.v1.runtimes import make_backend
+
+    task = SignedTask(HookData(idx=0, prompt="abc"))
+    trace = signed_trace(task, correct=not verdict)
+    config = vf.SubprocessConfig()
+    policy = ScoringConfig(mode="isolated")
+    deployment = vf.Deployment(make_backend(config))
+
+    async def judge(result, runtime):
+        result.passed = verdict
+
+    await deployment.start()
+    try:
+        await grade_task(
+            task, trace, config, task.data.timeout, policy, deployment, on_score=judge
+        )
+    finally:
+        await deployment.close()
+    assert trace.passed is verdict
 
 
 async def test_rescore_stamps_passed() -> None:
