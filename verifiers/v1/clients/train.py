@@ -12,6 +12,7 @@ import numpy as np
 from openai import OpenAIError
 from openai.types import CompletionUsage
 from renderers import (
+    MalformedGenerateResponseError,
     OverlongPromptError,
     RenderedTokens,
     Renderer,
@@ -38,6 +39,7 @@ from verifiers.v1.types import (
     TurnTokens,
     Usage,
     WeightVersionSpan,
+    parse_sampled_logprobs,
 )
 from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.logging import get_logger, isolated
@@ -143,7 +145,12 @@ def response_from_generate(
     prompt_ids = np.asarray(result.get("prompt_ids") or (), dtype=np.int32)
     completion_ids = np.asarray(result.get("completion_ids") or (), dtype=np.int32)
     renderer_prompt_ids = result.get("renderer_prompt_ids")
-    completion_logprobs = result.get("completion_logprobs")
+    try:
+        completion_logprobs = parse_sampled_logprobs(
+            result.get("completion_logprobs", []), len(completion_ids)
+        )
+    except ValueError as exc:
+        raise ProviderError(str(exc)) from exc
     # Per-message token spans (the renderer's attribution) let the trace graph store each
     # message's tokens once; carried transiently on TurnTokens and consumed by turn.commit().
     attribution = result.get("prompt_attribution")
@@ -183,10 +190,7 @@ def response_from_generate(
             else None,
             bridged=bridged_turn is not None,
             completion_ids=completion_ids,
-            completion_logprobs=np.asarray(
-                () if completion_logprobs is None else completion_logprobs,
-                dtype=np.float32,
-            ),
+            completion_logprobs=completion_logprobs,
             message_spans=message_spans,
             is_content=np.asarray(attribution.is_content, dtype=np.bool_)
             if attribution is not None and attribution.is_content is not None
@@ -536,6 +540,8 @@ class TrainClient(Client):
                     else None,
                     **render_kwargs,
                 )
+            except MalformedGenerateResponseError as e:
+                raise ProviderError(str(e)) from e
             except OverlongPromptError as e:
                 # The renderer's pre-flight overflow never reached the provider: a
                 # deterministic 400, so the harness SDK never retries it.

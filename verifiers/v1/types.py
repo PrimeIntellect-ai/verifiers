@@ -291,6 +291,25 @@ class SamplerSupport:
         )
 
 
+def parse_sampled_logprobs(values: object, count: int) -> np.ndarray:
+    """Validate sampled evidence before widening it onto the full token stream."""
+    if isinstance(values, list):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
+            raise ValueError("Sampled logprobs must be real numbers")
+    elif not isinstance(values, np.ndarray) or values.dtype.kind not in "fiu":
+        raise ValueError("Expected an array or list of real sampled logprobs")
+    try:
+        with np.errstate(over="ignore"):
+            result = np.asarray(values, dtype=np.float32)
+    except OverflowError as exc:
+        raise ValueError("Sampled logprobs must fit in float32") from exc
+    if result.shape != (count,):
+        raise ValueError(f"Expected {count} sampled logprobs, got shape {result.shape}")
+    if not np.isfinite(result).all():
+        raise ValueError("Sampled logprobs must be finite")
+    return result
+
+
 class TurnTokens(BaseModel):
     """Training tokens from renderer tokenization or provider-returned token IDs."""
 

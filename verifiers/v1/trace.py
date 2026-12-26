@@ -48,6 +48,7 @@ from verifiers.v1.types import (
     ToolMessage,
     Usage,
     content_text,
+    parse_sampled_logprobs,
 )
 
 TRACE_VERSION = 1
@@ -645,7 +646,15 @@ class Branch(BaseModel):
     def logprobs(self) -> np.ndarray:
         """Per-token sampling logprobs aligned to `token_ids` — the node logprobs spread onto
         their sampled positions, 0.0 on every non-sampled token."""
-        return self.spread(lambda node: node.logprobs)
+
+        def sampled(node: MessageNode) -> np.ndarray:
+            if len(node.mask) != len(node.token_ids):
+                raise ValueError("Token IDs and sampling mask must have equal length")
+            return parse_sampled_logprobs(
+                node.logprobs, int(np.count_nonzero(node.mask))
+            )
+
+        return self.spread(sampled)
 
     @property
     def advantages(self) -> np.ndarray | None:

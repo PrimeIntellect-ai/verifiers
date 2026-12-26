@@ -1,7 +1,10 @@
 import random
 
 import numpy as np
+import pytest
 
+from verifiers.v1.clients.train import response_from_generate
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.graph import MessageNode
 from verifiers.v1.trace import Branch
 from verifiers.v1.types import AssistantMessage, UserMessage
@@ -92,7 +95,7 @@ def test_spread_matches_the_list_implementation():
         expected = np.asarray(
             spread_lists(nodes, lambda node: node.logprobs), np.float32
         )
-        got = branch.logprobs
+        got = branch.spread(lambda node: node.logprobs)
         assert got.dtype == np.float32 and np.array_equal(got, expected)
         assert branch.token_ids.dtype == np.int32
         assert len(branch.token_ids) == len(branch.sampled_mask) == len(got)
@@ -135,3 +138,31 @@ def test_committed_nodes_own_typed_arrays():
         assert node.mask.dtype == node.is_content.dtype == np.bool_
         assert node.logprobs.dtype == np.float32
         assert node.renderer_token_ids is None
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], [0.0, 0.0], [True], ["0"], [np.nan], [np.inf], [1e100], [[0.0]], None],
+)
+def test_invalid_sampled_evidence_is_a_provider_error(values):
+    with pytest.raises(ProviderError, match="logprobs"):
+        response_from_generate(
+            {"completion_ids": [42], "completion_logprobs": values}, "test"
+        )
+
+
+@pytest.mark.parametrize("values", [[], [0.0, 0.0], [np.nan]])
+def test_branch_rejects_invalid_evidence(values):
+    node = assistant(token_ids=[1, 2], mask=[False, True], logprobs=values)
+    with pytest.raises(ValueError, match="logprobs"):
+        _ = Branch(index=0, nodes=[node]).logprobs
+
+
+def test_sampled_zero_is_valid_and_scaffold_is_zero():
+    node = assistant(
+        token_ids=[1, 2, 3], mask=[True, False, True], logprobs=[0.0, -0.5]
+    )
+    assert Branch(index=0, nodes=[node]).logprobs.tolist() == [0.0, 0.0, -0.5]
+    node.mask = np.array([True])
+    with pytest.raises(ValueError, match="mask"):
+        _ = Branch(index=0, nodes=[node]).logprobs
