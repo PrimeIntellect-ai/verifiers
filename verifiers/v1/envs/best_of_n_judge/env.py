@@ -11,7 +11,6 @@ score averaged across them.
 import asyncio
 import random
 import shlex
-import statistics
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -284,10 +283,13 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
                 for _ in range(self.config.judges)
             ]
         rankings = [run.result() for run in judged]
+        # Sum whole half-wins and divide once: averaging rounded scores can split a tie.
+        units = 2 * (len(attempts) - 1)
         for attempt in attempts:
             if attempt.is_format_violation:
                 continue
-            score = statistics.fmean(ranking[attempt.id] for ranking in rankings)
+            half_wins = sum(round(ranking[attempt.id] * units) for ranking in rankings)
+            score = half_wins / (units * len(rankings))
             if self.config.score.task_weight != 1.0:
                 for reward in attempt.rewards.values():
                     if reward is not None:
