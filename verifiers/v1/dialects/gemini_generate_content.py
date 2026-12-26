@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict
 
@@ -149,6 +150,16 @@ def _get(mapping: Mapping[Any, Any], camel: str, snake: str, default: Any = None
 
 def _strip_models_prefix(model: str) -> str:
     return model.removeprefix("models/")
+
+
+def _upstream_model_name(model: str) -> str:
+    """The model name as it goes into the upstream URL. A name that could leave
+    `/models/` (a `.` or `..` segment, `?`, `#` or `%`) is encoded as one path segment;
+    other names, including `provider/model`, are kept as they are."""
+    name = _strip_models_prefix(model)
+    if any(c in name for c in "?#%") or {".", ".."} & set(name.split("/")):
+        return quote(name, safe="")
+    return name
 
 
 class GeminiUsageMetadata(BaseModel):
@@ -680,7 +691,7 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
     def resolve_upstream_path(
         self, model: str, *, streaming: bool = False, route: str | None = None
     ) -> str:
-        name = _strip_models_prefix(model)
+        name = _upstream_model_name(model)
         if route is not None:
             action = route.rsplit(":", 1)[-1]
             return f"/v1beta/models/{name}:{action}"

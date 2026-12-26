@@ -586,6 +586,17 @@ def test_gemini_generate_content_request_response_and_stream():
         == "/v1beta/models/gemini-3.8-flash:countTokens"
     )
     assert (
+        dialect.resolve_upstream_path(
+            "../../v1beta/cachedContents?x=",
+            route="/v1beta/models/{model:.+}:countTokens",
+        )
+        == "/v1beta/models/..%2F..%2Fv1beta%2FcachedContents%3Fx%3D:countTokens"
+    )
+    assert (
+        dialect.resolve_upstream_path("google/gemini-3.8-flash", streaming=False)
+        == "/v1beta/models/google/gemini-3.8-flash:generateContent"
+    )
+    assert (
         dialect.request_model(
             SimpleNamespace(
                 path="/v1beta/models/gemini-api://127.0.0.1:1/models/disabled:generateContent"
