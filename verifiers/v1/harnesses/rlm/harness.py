@@ -58,8 +58,11 @@ class CompactionConfig(BaseConfig):
     """Context compaction policy for the RLM agent loop."""
 
     summarize_at_tokens: PositiveInt | None = None
-    """Compact at this token count. When unset, compact when 16k tokens remain below the
-    model context window when the provider advertises it."""
+    """Compact at this token count. When unset, compact when the summary budget plus 8k
+    tokens remain below the model context window when the provider advertises it."""
+    summary_budget_tokens: PositiveInt | None = None
+    """Longest accepted summary, reasoning included; `None` = nano-rlm's default (24,576).
+    In training mode a longer summary ends the rollout with a format violation."""
     max_compactions: PositiveInt | None = None
     """Compactions per session before the engine stops compacting; `None` =
     nano-rlm's default."""
@@ -233,6 +236,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         elif compaction is not None:
             policy_knobs["compaction"] = True
             policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
+            policy_knobs["summary_budget_tokens"] = compaction.summary_budget_tokens
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
         appends = [
