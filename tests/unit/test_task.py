@@ -228,15 +228,20 @@ def signed_trace(task: vf.Task, *, correct: bool, ok: bool = True) -> vf.Trace:
     )
 
 
-async def test_rescore_stamps_passed() -> None:
+async def test_rescore_stamps_passed_until_rewind() -> None:
     task = SignedTask(HookData(idx=0, prompt="abc"))
     solved, unsolved = (signed_trace(task, correct=c) for c in (True, False))
     for trace in (solved, unsolved):
+        trace.checkpoints.append(vf.Checkpoint(id=trace.id, snapshots={}))
         await task.rescore(trace)
     assert (solved.reward, solved.passed) == (pytest.approx(0.4), True)
     assert (unsolved.reward, unsolved.passed) == (-0.6, False)
     # a task that does not override the hook gives no verdict
     assert vf.Task.passed(task, solved) is None
+
+    for trace in (solved, unsolved):
+        trace.rewind(trace.checkpoints[0])
+        assert trace.passed is None
 
 
 async def test_run_episode_stamps_passed_after_finalize() -> None:
