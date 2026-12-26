@@ -1,10 +1,34 @@
 """Asyncio helpers shared across the framework."""
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 T = TypeVar("T")
+K = TypeVar("K")
+
+
+def loop_resource(
+    resources: dict[asyncio.AbstractEventLoop, T], factory: Callable[[], T]
+) -> T:
+    """Reuse a resource within its event loop and discard closed loops on a miss."""
+    loop = asyncio.get_running_loop()
+    if loop not in resources:
+        for stale in list(resources):
+            if stale.is_closed():
+                resources.pop(stale, None)
+        resources[loop] = factory()
+    return resources[loop]
+
+
+def loop_lock(
+    locks: dict[asyncio.AbstractEventLoop, dict[K, asyncio.Lock]], key: K
+) -> asyncio.Lock:
+    """Return the lock for this key in the running loop."""
+    current = loop_resource(locks, dict)
+    if key not in current:
+        current[key] = asyncio.Lock()
+    return current[key]
 
 
 async def run_shielded(coro: Awaitable[T]) -> T:
@@ -12,11 +36,10 @@ async def run_shielded(coro: Awaitable[T]) -> T:
     the cancellation. A bare `asyncio.shield` is not enough: on cancellation it re-raises
     immediately while the inner task runs on orphaned — and the loop's shutdown then
     cancels that orphan mid-await anyway. This keeps awaiting (absorbing repeated task
-    cancellations) until `coro` finishes; the first CancelledError is re-raised after.
+    cancellations) until `coro` finishes, then re-raises the cancellation.
     If `coro` raises without a cancellation, the error propagates unchanged; with one,
     the cancellation wins and the error is chained under it (`from`), so it is never
-    silently lost. A second Ctrl-C that raises KeyboardInterrupt out of the event loop
-    itself is beyond any task-level shield — that path is the atexit backstop's job."""
+    silently lost."""
     task = asyncio.ensure_future(coro)
     cancelled: asyncio.CancelledError | None = None
     while not task.done():

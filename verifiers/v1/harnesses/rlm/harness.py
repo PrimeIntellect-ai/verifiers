@@ -87,16 +87,21 @@ class CompactionConfig(BaseConfig):
     nano-rlm's default."""
     max_attempts: PositiveInt | None = None
     """Summary-generation attempts within one compaction cycle; `None` =
-    nano-rlm's default (5). Set 1 for training without summary resampling."""
+    nano-rlm's default (5). Training mode uses one attempt."""
 
 
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="8f228311267cc694ecb25f63be2f14ca87a344ca", min_length=1
+        default="6befbd33a877f01193bbb1227f8346f811d1c13a", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
+    training_mode: bool = True
+    """Use one compaction attempt and disable automatic continuation nudges and
+    runtime coaching. A normal stop with an empty reply ends with a format
+    violation. Set false to allow summary retries, continuation nudges, and
+    runtime coaching."""
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
@@ -106,6 +111,9 @@ class RLMHarnessConfig(HarnessConfig):
     builtin_tools: list[BuiltinTool] | None = None
     """Native tool selection; None uses nano-rlm's default and is omitted from the
     runtime contract. Explicit selection requires a nano-rlm ref supporting it."""
+    vision: bool = False
+    """Send images from IPython and MCP tools to a vision-capable model. Requires a
+    nano-rlm version with the vision execution policy."""
     compaction: CompactionConfig | bool | None = None
     """Context compaction: a `[compaction]` section (or `true`) enables it with the
     given settings, `false` disables it (an overflowing session then fails), and
@@ -299,6 +307,10 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "max_total_tokens": self.config.max_total_tokens or None,
             "max_tool_output_bytes": self.config.max_tool_output_bytes,
         }
+        if self.config.vision:
+            policy_knobs["vision"] = True
+        if self.config.training_mode:
+            policy_knobs["training_mode"] = True
         if isinstance(compaction, bool):
             policy_knobs["compaction"] = compaction
         elif compaction is not None:

@@ -11,6 +11,10 @@ import verifiers.v1 as vf
 from verifiers.v1.acp import ACPHarness, ACPHarnessSession
 from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.harnesses import (
+    AntigravityHarness,
+    AntigravityHarnessConfig,
+    ArchipelagoHarness,
+    ArchipelagoHarnessConfig,
     BashHarness,
     BashHarnessConfig,
     BrowserUseHarness,
@@ -41,8 +45,6 @@ from verifiers.v1.harnesses import (
     RLMHarnessConfig,
     StirrupHarness,
     StirrupHarnessConfig,
-    Terminus2Harness,
-    Terminus2HarnessConfig,
 )
 from verifiers.v1.runtimes import ProgramResult
 
@@ -50,12 +52,13 @@ TASK = "VF_SENTINEL_TASK_7f3a"
 SYSTEM = "VF_SENTINEL_SYS_7f3a"
 
 HARNESSES = {
+    "antigravity": (AntigravityHarness, AntigravityHarnessConfig),
     "null": (NullHarness, NullHarnessConfig),
     "bash": (BashHarness, BashHarnessConfig),
     "browser_use": (BrowserUseHarness, BrowserUseHarnessConfig),
-    "terminus_2": (Terminus2Harness, Terminus2HarnessConfig),
     "mini_swe_agent": (MiniSWEAgentHarness, MiniSWEAgentHarnessConfig),
     "stirrup": (StirrupHarness, StirrupHarnessConfig),
+    "archipelago": (ArchipelagoHarness, ArchipelagoHarnessConfig),
     "pi": (PiHarness, PiHarnessConfig),
     "prime_agent": (PrimeAgentHarness, PrimeAgentHarnessConfig),
     "claude_code": (ClaudeCodeHarness, ClaudeCodeHarnessConfig),
@@ -87,7 +90,7 @@ class RecordingRuntime:
     async def prepare_uv_script(self, script, env=None, *, activate=True):
         return ["python", "/scripts/program.py"]
 
-    async def run(self, argv, env):
+    async def run(self, argv, env, *, program=None):
         self.argvs.append(list(argv))
         return ProgramResult(exit_code=0, stdout="/app\n", stderr="")
 

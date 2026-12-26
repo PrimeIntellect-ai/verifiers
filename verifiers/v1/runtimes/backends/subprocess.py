@@ -81,12 +81,13 @@ class SubprocessProcess(RuntimeProcess):
 
 # Shared across the worker's per-rollout runtimes, which use one host script cache.
 _UV_INTERPRETERS: dict[str, str] = {}
-_UV_LOCKS: dict[str, asyncio.Lock] = {}
+_UV_LOCKS: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = {}
+_UV_READY: set[str] = set()
+_UV_BOOTSTRAP_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
 
 class SubprocessBackend(RuntimeBackend):
     is_local: ClassVar[bool] = True
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = True
     # Share prepared script environments across the worker's per-rollout runtimes.
     scripts_dir: ClassVar[str] = str(CACHE_DIR / "runtimes" / "scripts")
 
@@ -94,6 +95,8 @@ class SubprocessBackend(RuntimeBackend):
         super().__init__(name)
         self.cache.uv_interpreters = _UV_INTERPRETERS
         self.cache.uv_locks = _UV_LOCKS
+        self.cache.uv_ready = _UV_READY
+        self.cache.uv_bootstrap_locks = _UV_BOOTSTRAP_LOCKS
         self.config = config
         self.info = SubprocessRuntimeInfo(**config.model_dump())
         self.workdir: Path | None = None
@@ -124,7 +127,7 @@ class SubprocessBackend(RuntimeBackend):
             stdout, stderr = await proc.communicate()
         finally:
             # If the await didn't finish, the caller cancelled it (e.g. the rollout's
-            # scoring_timeout / agent_timeout fired): communicate() leaves the process
+            # `timeout.scoring` / `timeout.agent` fired): communicate() leaves the process
             # running, so SIGKILL its whole group (start_new_session => pgid == pid) — otherwise
             # a hung child (a wedged uv/sympy verify) outlives the rollout and leaks CPU. A
             # no-op once it has exited on its own.

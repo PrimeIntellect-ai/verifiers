@@ -12,13 +12,13 @@ RESERVE_TOKENS = 16_384
 """Compact when this many tokens remain below the model context window."""
 
 COMPACTION_ATTEMPTS = 3
-"""Checkpoint attempts before compaction fails: a rejected request falls back to the
-last good snapshot; an empty or tool-calling reply is resampled."""
+"""Default summary replies per compaction before it fails: an empty, cut-off or
+tool-calling reply is resampled."""
 
 TOOL_OUTPUT_MAX_BYTES = 20_000
 """Middle-out truncation budget for one tool result before it enters the conversation."""
 
-CHECKPOINT_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+CODEX_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
 Include:
 - Current progress and key decisions made
@@ -26,7 +26,9 @@ Include:
 - What remains to be done (clear next steps)
 - Any critical data, examples, or references needed to continue
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work."""
+
+CHECKPOINT_COMPACTION_PROMPT = f"""{CODEX_COMPACTION_PROMPT}
 
 Reply with the summary as plain text. Do not call any tools - summarize from the conversation as it stands."""
 
@@ -70,6 +72,10 @@ CONTEXT_WINDOW_FIELDS = (
 
 class CompactionFailed(Exception):
     """Every checkpoint attempt failed - the caller ends the run cleanly instead."""
+
+
+class CompactionFormatViolation(CompactionFailed):
+    """The model answered every checkpoint attempt, but never with a usable summary."""
 
 
 def is_context_overflow(error: APIStatusError) -> bool:
@@ -117,7 +123,7 @@ def compactable(messages: list[dict]) -> bool:
 
 
 def bound_tool_message(message: dict) -> dict:
-    """Bound a tool message before it enters the conversation - rewrites included."""
+    """Bound a tool message before it enters the conversation."""
     content = message.get("content")
     if isinstance(content, str):
         return {**message, "content": truncate_tool_output(content)}
@@ -155,16 +161,16 @@ def context_tokens(completion) -> int:
 class Compactor:
     """Compact once and retry once when a model turn exhausts its context."""
 
-    def __init__(self, client, model, tools, enabled, threshold):
+    def __init__(self, client, model, tools, enabled, threshold, attempts):
         self.client = client
         self.model = model
         self.tools = tools
         self.enabled = enabled
         self.threshold = threshold
+        self.attempts = attempts
         self.compacted = False
         self.last_good = 0
-        """Message count of the newest state that passed a threshold check - by
-        definition a state with a full reserve of room, so a checkpoint over it fits."""
+        """Length of the fallback prefix. Adding a checkpoint can still overflow."""
 
     def reached(self, completion, extra_tokens: int = 0) -> bool:
         return (
@@ -197,8 +203,7 @@ class Compactor:
         else:
             choice = completion.choices[0]
             if not self.reached(completion):
-                # Usage-verified: this exact prompt was accepted with a full
-                # reserve of room, so it is a safe checkpoint fallback.
+                # This exact prompt was accepted below the threshold.
                 self.note_good(messages)
                 return completion, messages
             if choice.finish_reason != "length" or not compactable(messages):
@@ -208,7 +213,7 @@ class Compactor:
         try:
             completion = await chat(self.client, self.model, messages, self.tools)
         except APIStatusError as error:
-            # The rebuilt conversation is sized to fit, so this is out of moves.
+            # A large tool response may still exceed the available space.
             if is_context_overflow(error):
                 raise CompactionFailed(
                     "the rebuilt conversation still overflows"
@@ -217,12 +222,11 @@ class Compactor:
         return completion, messages
 
     async def compact(self, messages: list[dict]) -> list[dict]:
-        # A rejected checkpoint falls back to the last good snapshot (which has a
-        # full reserve of room, so it fits); an empty or tool-calling reply is
-        # resampled. Reasoning is never part of the summary.
-        system = [message for message in messages if message.get("role") == "system"]
+        # Retry an overflowing checkpoint once on a shorter prefix. Only model
+        # replies count toward the reply budget.
         base = messages
-        for _ in range(COMPACTION_ATTEMPTS):
+        replies = 0
+        while replies < self.attempts:
             checkpoint = [
                 *base,
                 {"role": "user", "content": CHECKPOINT_COMPACTION_PROMPT},
@@ -238,19 +242,31 @@ class Compactor:
             except APIStatusError as error:
                 if not is_context_overflow(error):
                     raise
+                if not 0 < self.last_good < len(base):
+                    raise CompactionFailed(
+                        "the checkpoint over the last good snapshot still overflows"
+                    ) from error
                 base = messages[: self.last_good]
                 continue
-            message = completion.choices[0].message
+            replies += 1
+            choice = completion.choices[0]
+            message = choice.message
             # Reasoning never enters the summary: only the reply's final text
             # counts, so a reply that lives entirely in the reasoning channel
-            # is resampled like an empty one.
+            # is resampled like an empty one, and so is one the length limit cut off.
             text = (message.content or "").strip()
-            if not message.tool_calls and text:
+            if choice.finish_reason == "stop" and not message.tool_calls and text:
                 framed = POST_COMPACTION_FRAMING + "\n\n" + text
-                rebuilt = [*system, {"role": "user", "content": framed}]
+                rebuilt = [
+                    message for message in base if message.get("role") == "system"
+                ]
+                rebuilt.append({"role": "user", "content": framed})
                 self.note_good(rebuilt)
+                # The summary cannot cover actions after the fallback prefix.
+                # Keep their calls and results together, with the original IDs.
+                rebuilt.extend(messages[len(base) :])
                 self.compacted = True
                 return rebuilt
-        raise CompactionFailed(
-            f"no usable summary after {COMPACTION_ATTEMPTS} attempts"
+        raise CompactionFormatViolation(
+            f"no usable summary after {self.attempts} attempts"
         )

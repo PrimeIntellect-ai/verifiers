@@ -1016,7 +1016,7 @@ async def test_kv_pressure_warning_and_live_limit_and_cached_tokens(monkeypatch:
                 json={
                     "status": "ok",
                     "result": {
-                        "turn_idx": 0,
+                        "turn_idx": body["expected_turn_idx"],
                         "completion_ids": comp,
                         "completion_logprobs": [-0.1, -0.1],
                         "finish_reason": "stop",
@@ -1169,9 +1169,11 @@ def test_context_overflow_provider_error_detection_and_clean_stop():
     stopped_reasons: list[str] = []
     failed_errors: list[Exception] = []
 
+    async def _fake_turn(_messages):
+        raise HarnessError("harness exited after HTTP 400")
+
     class _FakeHarnessSession:
-        async def turn(self, _messages):
-            raise HarnessError("harness exited after HTTP 400")
+        pass
 
     fake_trace = SimpleNamespace(
         num_turns=3,
@@ -1195,10 +1197,21 @@ def test_context_overflow_provider_error_detection_and_clean_stop():
         trace=fake_trace,
         _agent_time_remaining=None,
         deadline_at=None,
+        _memory=None,
+        _relay=None,
+        _turn=_fake_turn,
+        _snapshot_timer=None,
+        _segment_agent_time=lambda: 0.0,
+        _segment_start=None,
+        _deadline=None,
+        _hold_deadline=None,
+        _held_time=0.0,
+        _hold_started=None,
+        _agent_time_spent=0.0,
         _harness_session=_FakeHarnessSession(),
         _session=fake_session,
         deployment=object(),
-        fail=lambda err: failed_errors.append(err),
+        fail=lambda err, **_kw: failed_errors.append(err),
         timeout=lambda _kind: None,
     )
     cont = asyncio.run(Rollout.step(fake_rollout))  # type: ignore[arg-type]
@@ -1263,8 +1276,8 @@ def test_response_from_generate_filters_unclosed_and_unknown_tool_calls():
     assert resp_trunc.message.tool_calls is None
     assert resp_trunc.finish_reason == "length"
 
-    # RLMHarnessConfig default version includes nano-rlm PR #263 (8f22831)
-    assert RLMHarnessConfig().version == "8f228311267cc694ecb25f63be2f14ca87a344ca"
+    # nano-rlm PR #263 (8f22831) is an ancestor of the default version.
+    assert RLMHarnessConfig().version == "6befbd33a877f01193bbb1227f8346f811d1c13a"
 
 
 @pytest.mark.asyncio

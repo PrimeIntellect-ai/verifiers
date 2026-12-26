@@ -13,7 +13,14 @@ if TYPE_CHECKING:
     from pydantic_config import BaseConfig
 
     from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-    from verifiers.v1.agent import Agent, Agents, Interaction, Segment, make_agent
+    from verifiers.v1.agent import (
+        Agent,
+        AgentRun,
+        Agents,
+        Interaction,
+        Segment,
+        make_agent,
+    )
     from verifiers.v1.clients import (
         Client,
         ModelContext,
@@ -49,8 +56,8 @@ if TYPE_CHECKING:
         RuntimeConfig,
         SubprocessConfig,
     )
-    from verifiers.v1.configs.sampling import Sampling, SamplingConfig
-    from verifiers.v1.configs.scoring import ScoringConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+    from verifiers.v1.configs.scoring import ScoringConfig, ScoringJudgeConfig
     from verifiers.v1.configs.select import (
         SelectCLIConfig,
         SelectConfig,
@@ -71,6 +78,7 @@ if TYPE_CHECKING:
         HarnessError,
         InterceptionError,
         ProviderError,
+        RelayError,
         RolloutError,
         SandboxError,
         TaskError,
@@ -101,6 +109,7 @@ if TYPE_CHECKING:
         Runtime,
         RuntimeInfo,
         RuntimeProcess,
+        Snapshot,
     )
     from verifiers.v1.runtimes.compose import ComposeSpec
     from verifiers.v1.runtimes.deployment import Deployment, ServicesSpec
@@ -126,6 +135,7 @@ if TYPE_CHECKING:
         AgentInfo,
         AgentSpan,
         Branch,
+        Checkpoint,
         Error,
         EvalRunInfo,
         EvalWorkInfo,
@@ -206,6 +216,7 @@ _NAME_TO_MODULE = {
     "ACP_SEMANTIC_EDGES_METADATA_KEY": "verifiers.v1.semantic",
     "ARTIFACTS_DIR": "verifiers.v1.utils.artifacts",
     "Agent": "verifiers.v1.agent",
+    "AgentRun": "verifiers.v1.agent",
     "AgentConfig": "verifiers.v1.configs.agent",
     "AgentInfo": "verifiers.v1.trace",
     "AgentSpan": "verifiers.v1.trace",
@@ -216,6 +227,7 @@ _NAME_TO_MODULE = {
     "BaseConfig": "pydantic_config",
     "BindMount": "verifiers.v1.configs.runtime",
     "Branch": "verifiers.v1.trace",
+    "Checkpoint": "verifiers.v1.trace",
     "Client": "verifiers.v1.clients",
     "ClientConfig": "verifiers.v1.configs.client",
     "ComposeSpec": "verifiers.v1.runtimes.compose",
@@ -286,11 +298,12 @@ _NAME_TO_MODULE = {
     "RuntimeConfig": "verifiers.v1.configs.runtime",
     "RuntimeInfo": "verifiers.v1.runtimes",
     "RuntimeProcess": "verifiers.v1.runtimes",
-    "Sampling": "verifiers.v1.configs.sampling",
+    "Snapshot": "verifiers.v1.runtimes",
     "SamplingConfig": "verifiers.v1.configs.sampling",
     "SamplerSupport": "verifiers.v1.types",
     "SandboxError": "verifiers.v1.errors",
     "ScoringConfig": "verifiers.v1.configs.scoring",
+    "ScoringJudgeConfig": "verifiers.v1.configs.scoring",
     "ServicesSpec": "verifiers.v1.runtimes.deployment",
     "Segment": "verifiers.v1.agent",
     "SelectCLIConfig": "verifiers.v1.configs.select",
@@ -334,6 +347,7 @@ _NAME_TO_MODULE = {
     "TrainRunInfo": "verifiers.v1.trace",
     "TrainWorkInfo": "verifiers.v1.trace",
     "TunnelError": "verifiers.v1.errors",
+    "RelayError": "verifiers.v1.errors",
     "TurnTokens": "verifiers.v1.types",
     "Usage": "verifiers.v1.types",
     "UserMessage": "verifiers.v1.types",
@@ -394,7 +408,6 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "Messages",
     "Request",
     "Response",
-    "Sampling",
     "SamplingConfig",
     "SystemMessage",
     "TextContentPart",
@@ -438,6 +451,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "StateT",
     "MessageNode",
     "Branch",
+    "Checkpoint",
     "TurnTokens",
     "SamplerSupport",
     "Timing",
@@ -463,6 +477,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "TaskError",
     "InterceptionError",
     "TunnelError",
+    "RelayError",
     # clients
     "Client",
     "BaseClientConfig",
@@ -495,6 +510,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "RuntimeProcess",
     "RuntimeConfig",
     "RuntimeInfo",
+    "Snapshot",
     "ProgramResult",
     "SubprocessConfig",
     "DockerConfig",
@@ -517,6 +533,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "RetryRule",
     # agent
     "Agent",
+    "AgentRun",
     "Agents",
     "make_agent",
     # loaders
@@ -581,6 +598,7 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "DeploymentConfig",
     "ServicesSpec",
     "ScoringConfig",
+    "ScoringJudgeConfig",
 ]
 
 

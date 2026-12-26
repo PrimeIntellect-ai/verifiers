@@ -11,8 +11,8 @@ async def main() -> None:
     task = vf.Task(vf.TaskData(prompt=prompt))
     async with solver:
         trace = await solver.run(task)
-    answer = trace.assistant_messages[-1].content if trace.assistant_messages else None
-    print(answer)
+    messages = trace.assistant_messages
+    print(messages[-1].content if messages else None)
 
 
 if __name__ == "__main__":

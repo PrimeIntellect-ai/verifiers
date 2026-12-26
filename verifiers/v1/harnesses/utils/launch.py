@@ -14,6 +14,7 @@ from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harnesses.utils import compaction, core, mcp
 from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Messages
 from verifiers.v1.utils import network
@@ -48,6 +49,11 @@ class CompactionConfig(BaseConfig):
     summarize_at_tokens: PositiveInt | None = None
     """Compact at this token count. When unset, compact when 16k tokens remain below the
     model context window when the provider advertises it."""
+    max_attempts: PositiveInt | None = None
+    """Summary attempts within one compaction; `None` = the chat program's default (3). A
+    summary must be a complete, tool-free text reply, or it is resampled. When no attempt
+    gives one, the rollout stops as a `format_violation` (`compaction_failed` when the
+    conversation cannot be made to fit). Set 1 for training without summary resampling."""
 
 
 def compaction_args(compaction: CompactionConfig | None) -> list[str]:
@@ -57,6 +63,8 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
     args = ["--compaction"]
     if compaction.summarize_at_tokens is not None:
         args.append(f"--summarize-at-tokens={compaction.summarize_at_tokens}")
+    if compaction.max_attempts is not None:
+        args.append(f"--compaction-attempts={compaction.max_attempts}")
     return args
 
 
@@ -115,12 +123,17 @@ async def launch_chat_program(
             prompt_files.append(path)
             args.append(f"--system-prompt-file={path}")
         if mcp_urls:
+            mcp_headers = config.resolve_mcp_headers(mcp_urls)
             args.append(
                 "--mcp-config="
                 + json.dumps(
                     {
                         "mcpServers": {
-                            name: {"url": url, "timeout": config.tool_timeout}
+                            name: {
+                                "url": url,
+                                "headers": mcp_headers.get(name, {}),
+                                "timeout": config.tool_timeout,
+                            }
                             for name, url in mcp_urls.items()
                         }
                     }
@@ -143,7 +156,9 @@ async def launch_chat_program(
         program = await runtime.prepare_uv_script(
             source, config.resolved_env, activate=activate
         )
-        return await runtime.run([*program, *args], process_env)
+        return await runtime.run(
+            [*program, *args], process_env, program=current_program.get()
+        )
     finally:
         for path in prompt_files:
             try:

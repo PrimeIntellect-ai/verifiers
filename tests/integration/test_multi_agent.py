@@ -6,7 +6,7 @@ import json
 
 async def test_multi_agent_env(run):
     """An `Env` subclass shipped with its taskset (duet): two roles run the
-    task, `score()` episodes a sibling-dependent metric, and one episode carries
+    task, `finalize()` records a sibling-dependent metric, and one episode carries
     two role-stamped traces."""
     (episode,) = await run(
         "duet",
@@ -64,19 +64,18 @@ async def test_kuhn_poker_self_play(run):
         rollout_timeout=300,
     )
     traces = episode.traces
-    assert all(trace.num_branches == 1 for trace in traces)
     assert sorted(t.agent.name for t in traces) == ["player0", "player1"]
     payoffs = {t.agent.name: t.rewards["payoff"].score for t in traces}
     assert payoffs["player0"] + payoffs["player1"] == 0  # zero-sum
     assert abs(payoffs["player0"]) in (1.0, 2.0)
     for trace in traces:
         assert trace.ok
-        assert trace.info["kuhn"]["seat"] in (0, 1)
-    # A played-out hand has both seats speaking. A forfeit (the model never produced
-    # a legal move) still pays out zero-sum, but the hand dies mid-exchange, so only
-    # the seat that acted is guaranteed a turn — a hand where NOBODY spoke means the
-    # exchange machinery never ran at all.
-    if traces[0].info["kuhn"]["forfeited"] is None:
-        assert all(t.num_turns >= 1 for t in traces)
-    else:
-        assert any(t.num_turns >= 1 for t in traces)
+        hand = trace.info["kuhn"]
+        assert hand["seat"] in (0, 1)
+        # If Player 0 forfeits before making a move, Player 1 never receives a prompt.
+        if hand["seat"] == 1 and not hand["history"]:
+            assert hand["forfeited"] == 0
+            assert trace.num_branches == trace.num_turns == 0
+        else:
+            assert trace.num_branches == 1
+            assert trace.num_turns >= 1

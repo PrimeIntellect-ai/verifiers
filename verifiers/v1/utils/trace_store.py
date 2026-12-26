@@ -3,29 +3,41 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from functools import cache
 from pathlib import Path
 
 from pydantic import TypeAdapter
+from pydantic_core import from_json, to_json
 
-from verifiers.v1.episode import EnvInfo, Episode, WireEpisode
+from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.state import StateT
 from verifiers.v1.task import DataT
-from verifiers.v1.trace import AgentConfigT, Trace
+from verifiers.v1.trace import EXCLUDE_FIELDS, AgentConfigT, Trace
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import save_artifacts
+from verifiers.v1.utils.blobs import externalize_blobs
 
 TRACES_FILE = "traces.jsonl"
 type_adapter = cache(TypeAdapter)
+# Training arrays serialize as raw bytes for a binary wire, which JSON can't hold.
+RECORD_EXCLUDE = {"traces": {"__all__": EXCLUDE_FIELDS}}
 
 
-def write_episode(
-    results_dir: Path, episode: Episode[DataT, StateT, AgentConfigT]
-) -> None:
-    """Serialize and append one rollout episode in the worker thread."""
+def _prepare_episode(
+    results_dir: Path,
+    episode: Episode[DataT, StateT, AgentConfigT],
+    *,
+    blobs_dir: Path | None = None,
+) -> bytes:
+    """Serialize one rollout episode and write its per-trace artifacts."""
     # Preserve fields declared by typed Trace subclasses nested in the episode.
-    data = type_adapter(type(episode)).dump_json(episode, exclude_none=True)
+    data = type_adapter(type(episode)).dump_json(
+        episode, exclude_none=True, exclude=RECORD_EXCLUDE
+    )
+    if blobs_dir is not None and b"data:image/" in data:
+        data = to_json(
+            externalize_blobs(from_json(data), blobs_dir), inf_nan_mode="null"
+        )
     for trace in episode.traces:
         if trace.state.artifacts:
             if trace.id == ".." or Path(trace.id).parts != (trace.id,):
@@ -38,56 +50,64 @@ def write_episode(
                 trace.task.data.artifacts,
                 workdir=getattr(trace.agent.runtime, "workdir", None) or "/",
             )
+    return data + b"\n"
+
+
+def _append_line(results_dir: Path, line: bytes) -> None:
     with (results_dir / TRACES_FILE).open("ab") as f:
-        f.write(data + b"\n")
+        f.write(line)
 
 
-def read_episodes(results_dir: Path, trace_type: type) -> list[WireEpisode]:
-    """Load a run's saved rollouts from `traces.jsonl` with traces typed as
-    `trace_type` (`Trace[WireTaskData, ...]` reads any taskset's file without
-    importing it)."""
-    trace_adapter = type_adapter(trace_type)
-    episodes: list[WireEpisode] = []
-    with (results_dir / TRACES_FILE).open(encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            record = WireEpisode.model_validate({**row, "traces": []})
-            record.traces = [
-                trace_adapter.validate_python(trace) for trace in row["traces"]
-            ]
-            episodes.append(record)
-    return episodes
+def write_episode(
+    results_dir: Path,
+    episode: Episode[DataT, StateT, AgentConfigT],
+    *,
+    blobs_dir: Path | None = None,
+) -> None:
+    """Serialize and append one rollout episode."""
+    _append_line(
+        results_dir, _prepare_episode(results_dir, episode, blobs_dir=blobs_dir)
+    )
 
 
 async def append_episode(
     results_dir: Path,
     episode: Episode[DataT, StateT, AgentConfigT],
     lock: asyncio.Lock,
+    *,
+    blobs_dir: Path | None = None,
 ) -> None:
-    """Append one finished rollout episode without blocking the event loop. The run's
-    shared lock preserves whole-line ordering, and awaiting the worker preserves
-    per-episode durability."""
+    """Append one finished rollout episode without blocking the event loop. Serialization
+    and per-trace artifact writes run concurrently; the shared lock only serializes the
+    `traces.jsonl` append so whole lines stay intact."""
 
     async def persist() -> None:
+        line = await asyncio.to_thread(
+            _prepare_episode, results_dir, episode, blobs_dir=blobs_dir
+        )
         async with lock:
-            await asyncio.to_thread(write_episode, results_dir, episode)
+            await asyncio.to_thread(_append_line, results_dir, line)
 
-    # Run lock acquisition and the worker to completion even under cancellation, so
-    # finalized episodes are never lost mid-write (`run_shielded` re-raises the cancellation).
+    # Run preparation, lock acquisition, and the append to completion even under
+    # cancellation, so finalized episodes are never lost mid-write (`run_shielded`
+    # re-raises the cancellation).
     await run_shielded(persist())
 
 
 async def append_trace(
-    results_dir: Path, trace: Trace, lock: asyncio.Lock, env: str = ""
+    results_dir: Path,
+    trace: Trace,
+    lock: asyncio.Lock,
+    env: str = "",
+    *,
+    blobs_dir: Path | None = None,
 ) -> None:
-    """Append one finished trace as a single-agent rollout episode — debug and replay,
-    which complete trace-at-a-time, both go through here."""
+    """Append one finished trace as a single-agent rollout episode, for callers that
+    complete trace-at-a-time (debug)."""
     episode = Episode(
         env=EnvInfo(id=env),
         task=trace.task,
         traces=[trace],
         ok=trace.ok,
     )
-    await append_episode(results_dir, episode, lock)
+    await append_episode(results_dir, episode, lock, blobs_dir=blobs_dir)

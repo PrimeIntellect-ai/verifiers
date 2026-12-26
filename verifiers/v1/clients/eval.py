@@ -30,6 +30,8 @@ _BLOCKED_REQUEST_HEADERS = (
             # The harness uses this rollout secret to authenticate with the localhost server.
             # The dialect adds the actual provider authorization after filtering.
             "authorization",
+            "x-api-key",
+            "x-goog-api-key",
             # HTTPX recalculates these for the provider URL, JSON bytes, and supported decoders.
             "accept-encoding",
             "content-encoding",
@@ -61,8 +63,8 @@ _BLOCKED_REQUEST_HEADERS = (
 )
 
 
-# Atomic so one CRLF cannot backtrack into two line endings and split an event mid-field.
-_SSE_EVENT_END = re.compile(rb"(?>\r\n|\r|\n){2}")
+# Let the regex skip to CR/LF. The possessive optional LF keeps a CRLF together.
+_SSE_EVENT_END = re.compile(rb"(?:\r\n?+|\n)" * 2)
 
 
 class EvalClient(Client):
@@ -89,9 +91,11 @@ class EvalClient(Client):
         body = maybe_add_prompt_cache_control(
             dialect, body, self.base_url, self.cache_retention
         )
+        model = body.get("model") or ""
+        path = dialect.resolve_upstream_path(str(model), streaming=False)
         resp = await self._request(
-            join_url(self.base_url, dialect.upstream_path),
-            body,
+            join_url(self.base_url, path),
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, session_id),
         )
         # A corrupted response (e.g. an HTML error page or a truncated body on a
@@ -180,29 +184,39 @@ class EvalClient(Client):
         session_id: str | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> RelayReply:
-        # Relay complete SSE events so the interception server can safely insert keepalives
-        # between them. Error responses are mapped before any event is handed back.
+        # Error responses are mapped before any event is handed back.
         body = maybe_add_prompt_cache_control(
             dialect, body, self.base_url, self.cache_retention
         )
+        model = body.get("model") or ""
+        path = dialect.resolve_upstream_path(str(model), streaming=True)
         resp = await self._request(
-            join_url(self.base_url, dialect.upstream_path),
-            body,
+            join_url(self.base_url, path),
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, session_id),
             stream=True,
         )
 
         async def chunks():
-            buffer = bytearray()
-            search_from = 0
+            buffer = None
             async for chunk in resp.aiter_bytes():
-                buffer += chunk
-                while match := _SSE_EVENT_END.search(buffer, search_from):
-                    yield bytes(buffer[: match.end()])
-                    del buffer[: match.end()]
-                    search_from = 0
-                # A delimiter is at most four bytes and can straddle chunks.
-                search_from = max(0, len(buffer) - 3)
+                start = 0
+                if buffer:
+                    # Only the first event can straddle the previous chunk. A
+                    # four-byte delimiter may already have three bytes buffered.
+                    previous = len(buffer)
+                    buffer.extend(chunk)
+                    match = _SSE_EVENT_END.search(buffer, max(0, previous - 3))
+                    if match is None:
+                        continue
+                    yield bytes(memoryview(buffer)[: match.end()])
+                    start = match.end() - previous
+                    buffer = None
+                while match := _SSE_EVENT_END.search(chunk, start):
+                    yield chunk[start : match.end()]
+                    start = match.end()
+                if start < len(chunk):
+                    buffer = bytearray(chunk[start:])
             if buffer:
                 yield bytes(buffer)
 
@@ -222,7 +236,7 @@ class EvalClient(Client):
         # A side request (e.g. count_tokens): relay its native JSON and return the provider JSON.
         resp = await self._request(
             join_url(self.base_url, route),
-            body,
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, None),
         )
         return from_json(resp.content)

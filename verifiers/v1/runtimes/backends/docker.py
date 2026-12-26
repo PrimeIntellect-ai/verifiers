@@ -60,7 +60,8 @@ _PASS_LISTENER = r"""
 import array, socket
 control = socket.socket(socket.AF_UNIX)
 control.connect("/run/vf/control.sock")
-listener = socket.socket()
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 listener.bind(("127.0.0.1", 0))
 listener.listen()
 control.sendmsg([b"listener"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [listener.fileno()]))])
@@ -211,7 +212,6 @@ class DockerBackend(RuntimeBackend):
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
     SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True
     SUPPORTS_MEMORY_LIMIT: ClassVar[bool] = True
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = True
     SUPPORTS_COMPOSE: ClassVar[bool] = True
     is_local = True
 
@@ -287,11 +287,6 @@ class DockerBackend(RuntimeBackend):
 
     async def start(self) -> None:
         started = time.perf_counter()
-        # Compose keeps its authored workdir; only standalone containers default to /app.
-        self.config = self.config.model_copy(
-            update={"workdir": self.config.workdir or "/app"}
-        )
-        self.info.workdir = self.config.workdir
         try:
             version = await cli("docker", "version")
         except FileNotFoundError as e:
@@ -403,6 +398,9 @@ class DockerBackend(RuntimeBackend):
             )
         container = json.loads(inspected.stdout)
         self._image_env = dict(entry.split("=", 1) for entry in container["Env"] or [])
+        workdir = self.config.workdir or container.get("WorkingDir") or "/app"
+        self.config = self.config.model_copy(update={"workdir": workdir})
+        self.info.workdir = workdir
         # Create a missing workdir, owned by the image's execution user.
         made = await cli(
             "docker",
@@ -414,7 +412,7 @@ class DockerBackend(RuntimeBackend):
             "-c",
             'if [ ! -d "$1" ]; then mkdir -p "$1" && chown "$2" "$1"; fi',
             "workspace-directory",
-            self.config.workdir,
+            workdir,
             container["User"] or "0",
         )
         if made.exit_code != 0:
@@ -446,7 +444,7 @@ class DockerBackend(RuntimeBackend):
             return url
         return self._proxy.callback_url(url, self._proxy_host)
 
-    async def expose(self, port: int) -> str:
+    def local_service_url(self, port: int) -> str:
         if port != SERVICE_PORT or self._service_url is None:
             raise SandboxError(f"docker publishes only port {SERVICE_PORT}, not {port}")
         return self._service_url
@@ -682,6 +680,7 @@ class DockerBackend(RuntimeBackend):
         self, env: dict[str, str], *, stdin: bool, user: str | None
     ) -> list[str]:
         assert self._container is not None
+        assert self.config.workdir is not None
         return [
             "docker",
             "exec",

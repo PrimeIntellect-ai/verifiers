@@ -1,5 +1,6 @@
 """Expose NeMo Gym resource tools through Verifiers MCP."""
 
+from contextlib import nullcontext
 from typing import Any, cast
 
 import httpx
@@ -7,6 +8,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import Field
 
+from verifiers.v1.clients.base import shared_httpx
 from verifiers.v1.harnesses.utils.mcp import mcp_client
 from verifiers.v1.mcp import SharedToolsetConfig, Toolset
 from verifiers.v1.state import State
@@ -24,20 +26,46 @@ class NeMoGymState(State):
     direct_tools: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tool_names: list[str] = Field(default_factory=list)
 
-    async def post(self, path: str, body: dict[str, Any]) -> httpx.Response:
-        """POST to Gym while carrying this rollout's cookie session forward."""
-        async with httpx.AsyncClient(
-            headers=self.headers,
-            cookies=self.cookies,
-            timeout=self.request_timeout,
-        ) as client:
-            return await client.post(f"{self.resources_url}/{path}", json=body)
+    async def post(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> httpx.Response:
+        """Use this rollout's headers, cookies and timeout even on shared connections."""
+        async with (
+            nullcontext(client) if client is not None else httpx.AsyncClient() as http
+        ):
+            request = http.build_request(
+                "POST",
+                f"{self.resources_url}/{path}",
+                headers=self.headers,
+                cookies=self.cookies,
+                timeout=self.request_timeout,
+                json=body,
+            )
+            return await http.send(request)
+
+    def mcp_spec(self) -> dict[str, Any]:
+        return {
+            "url": self.mcp_url,
+            "headers": self.mcp_headers,
+            "timeout": self.request_timeout,
+            "connect_timeout": self.request_timeout,
+        }
 
 
 class NeMoGymToolset(Toolset[SharedToolsetConfig, NeMoGymState]):
     """Bridge rollout-specific Gym tools into the standard V1 MCP boundary."""
 
     TOOL_PREFIX = None
+    _http: httpx.AsyncClient | None = None
+
+    async def setup(self) -> None:
+        # The shared server serves many sessions. Task setup and verification
+        # run outside it and continue to own their one-off clients.
+        self._http = shared_httpx(self._exit_stack, timeout=self.state.request_timeout)
 
     def register(self, mcp: MCPServer) -> None:
         # MCPServer's protocol handlers call these public methods, so replacing them keeps the
@@ -48,14 +76,7 @@ class NeMoGymToolset(Toolset[SharedToolsetConfig, NeMoGymState]):
 
     async def list_tools(self) -> list[Tool]:
         if self.state.mcp_url is not None:
-            async with mcp_client(
-                {
-                    "url": self.state.mcp_url,
-                    "headers": self.state.mcp_headers,
-                    "timeout": self.state.request_timeout,
-                    "connect_timeout": self.state.request_timeout,
-                }
-            ) as client:
+            async with mcp_client(self.state.mcp_spec()) as client:
                 tools = (await client.list_tools()).tools
         else:
             tools = [
@@ -76,20 +97,13 @@ class NeMoGymToolset(Toolset[SharedToolsetConfig, NeMoGymState]):
         context: Context | None = None,
     ) -> CallToolResult:
         if self.state.mcp_url is not None:
-            async with mcp_client(
-                {
-                    "url": self.state.mcp_url,
-                    "headers": self.state.mcp_headers,
-                    "timeout": self.state.request_timeout,
-                    "connect_timeout": self.state.request_timeout,
-                }
-            ) as client:
+            async with mcp_client(self.state.mcp_spec()) as client:
                 return await client.call_tool(name, arguments)
 
         if name not in self.state.direct_tools:
             raise ValueError(f"unknown NeMo Gym tool: {name}")
 
-        response = await self.state.post(name, arguments)
+        response = await self.state.post(name, arguments, client=self._http)
         return CallToolResult(
             content=[TextContent(type="text", text=response.text)],
             is_error=not response.is_success,

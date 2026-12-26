@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
+from verifiers.v1.interception.relay import read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
@@ -84,6 +85,8 @@ async def _channel_request(
 STATE_URL_PARAM = "vf_state_url"
 STATE_ROUTE_PARAM = "vf_state_route"
 STATE_SIGNATURE_PARAM = "vf_state_signature"
+STATE_TOKEN = "state"
+"""The token of a state channel's route config (`VF_STATE_FILE`): its secret."""
 
 
 def state_signature(secret: str, url: str, route: str) -> str:
@@ -107,6 +110,24 @@ def _request_query(name: str) -> str | None:
     if len(values) > 1:
         raise ValueError(f"duplicate {name!r} state coordinate")
     return values[0] if values else None
+
+
+class MCPURL(str):
+    """A URL carrying a separate bearer credential for a tunneled MCP server."""
+
+    mcp_secret: str
+
+    def __new__(cls, url: str, secret: str):
+        value = super().__new__(cls, url)
+        value.mcp_secret = secret
+        return value
+
+
+def _authorized(headers: list[tuple[bytes, bytes]], secret: str) -> bool:
+    credentials = [value for name, value in headers if name.lower() == b"authorization"]
+    return len(credentials) == 1 and hmac.compare_digest(
+        credentials[0], f"Bearer {secret}".encode()
+    )
 
 
 def _die_with_parent() -> None:
@@ -148,9 +169,14 @@ class ServerBase(Generic[ConfigT, StateT]):
         return current if current is not None else self._inert_state  # type: ignore[return-value]
 
     def _state_channel(self) -> tuple[str | None, str, str | None]:
-        """Use an env channel, or authenticate the exact coordinates of a shared call."""
+        """Use an env channel, or authenticate the exact coordinates of a shared call.
+        A channel file replaces the env channel: a host that continues this server from
+        a memory snapshot rewrites it, as it moves a relay (`write_route`)."""
         url = os.environ.get("VF_STATE_URL")
         secret = os.environ.get("VF_STATE_SECRET", "")
+        if path := os.environ.get("VF_STATE_FILE"):
+            url, tokens = read_route(path)
+            secret = tokens[STATE_TOKEN]
         if url:
             return url, secret, None
         shared_url = _request_query(STATE_URL_PARAM)
@@ -250,8 +276,8 @@ class ServerBase(Generic[ConfigT, StateT]):
             finally:
                 _call_state.reset(token)
 
-        # MCPServer must advertise the wrapped tool's parameters, not `*args, **kwargs`.
-        wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        # Drop any copied __signature__ so inspect resolves the bound tool via __wrapped__.
+        wrapper.__dict__.pop("__signature__", None)
         return wrapper
 
     @property
@@ -283,11 +309,16 @@ class ServerBase(Generic[ConfigT, StateT]):
         from verifiers import __version__
 
         _die_with_parent()
+        mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
         host = os.environ.get("MCP_HOST", "127.0.0.1")
         # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
         # before setup so an expensive setup does not block port discovery.
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
+        # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
+        # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
         port_file = os.environ.get("MCP_PORT_FILE")
         if port_file:
@@ -324,8 +355,6 @@ class ServerBase(Generic[ConfigT, StateT]):
                         # See HEALTH_PATH.
                         return PlainTextResponse("ok", headers={"Connection": "close"})
 
-                    # Modern HTTP is inherently sessionless. Keep the legacy leg stateless too so
-                    # older agent clients can use the same reconnect-per-call endpoint.
                     mcp_app = mcp.streamable_http_app(
                         json_response=True,
                         stateless_http=True,
@@ -333,6 +362,16 @@ class ServerBase(Generic[ConfigT, StateT]):
                     )
 
                     async def app(scope, receive, send):
+                        if (
+                            mcp_secret
+                            and scope["type"] == "http"
+                            and scope.get("path") != HEALTH_PATH
+                            and not _authorized(scope.get("headers", []), mcp_secret)
+                        ):
+                            await PlainTextResponse("unauthorized", status_code=401)(
+                                scope, receive, send
+                            )
+                            return
                         query = (
                             parse_qs(
                                 scope.get("query_string", b"").decode(),

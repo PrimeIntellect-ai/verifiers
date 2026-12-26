@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import verifiers.v1 as vf
 from verifiers.v1.envs.agentic_judge.env import (
     HIDDEN_REASONING,
+    HINT_SECTION,
     VERDICT_FILE,
     JudgeTaskConfig,
     ScoreConfig,
@@ -26,7 +27,7 @@ from verifiers.v1.envs.agentic_judge.env import (
 )
 from verifiers.v1.envs.best_of_n import BestOfNEnv, BestOfNEnvConfig
 from verifiers.v1.runtimes import backend_cls
-from verifiers.v1.utils.artifacts import _validate_restore
+from verifiers.v1.utils.artifacts import _validated_copy
 
 ATTEMPTS_DIR = "/tmp/attempts"
 # Shuffles stay independent of the global `random`, which tasksets may seed.
@@ -41,11 +42,6 @@ never take a trace's word for an outcome you can check.
 ## The task the attempts were given
 
 {prompt}"""
-
-HINT_SECTION = """\
-## Hints
-
-{hint}"""
 
 WORKSPACE_NOTE = f"""\
 ## Your workspace
@@ -128,6 +124,10 @@ class RankTask(vf.Task):
         super().__init__(data)
         self.labels = labels
 
+    def passed(self, trace: vf.Trace) -> None:
+        # A judge's run ranks other traces; it has nothing to solve.
+        return None
+
     @staticmethod
     def record(attempt: vf.Trace) -> bytes:
         # This snapshot is evidence for verification, not its final outcome.
@@ -136,18 +136,21 @@ class RankTask(vf.Task):
         )
 
     async def setup(self, trace: vf.Trace, runtime: vf.Runtime) -> None:
-        # Archive bytes are the attempts': confine every member to its declared
-        # root before anything lands in the judge's box.
-        for attempt in self.labels.values():
+        # Archive bytes are the attempts': validate and rebuild every archive
+        # before anything lands in the judge's box.
+        rebuilt: dict[str, dict[str, bytes]] = {}
+        for label, attempt in self.labels.items():
+            archives: dict[str, bytes] = {}
             for source, archive in attempt.state.artifacts.items():
-                _validate_restore(source, archive)
+                validated = _validated_copy(source, archive)
+                if validated is not None:
+                    archives[source] = validated
+            rebuilt[label] = archives
         await runtime.run(["rm", "-rf", ATTEMPTS_DIR, VERDICT_FILE], env={})
         for label, attempt in self.labels.items():
             root = f"{ATTEMPTS_DIR}/{label}"
             await runtime.write(f"{root}/trace.json", self.record(attempt))
-            for source, archive in attempt.state.artifacts.items():
-                if archive is None:
-                    continue
+            for source, archive in rebuilt[label].items():
                 upload = f"/tmp/vf-attempt-{uuid.uuid4().hex}.tar"
                 await runtime.write(upload, archive)
                 target = shlex.quote(f"{root}/artifacts")
@@ -268,6 +271,9 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
         attempts = [run.result() for run in runs]
         for attempt in attempts:
             attempt.record_metric("task_reward", attempt.reward)
+            # The rank reward below says how an attempt compares, not whether it solved the task.
+            if attempt.ok:
+                attempt.passed = task.passed(attempt)
         if not all(attempt.ok for attempt in attempts):
             # A failed attempt already fails the episode, and trainers skip failed
             # episodes whole: a ranking of the rest would be spent for nothing.

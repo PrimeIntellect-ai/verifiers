@@ -25,6 +25,7 @@ import copy
 import itertools
 import random
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -54,8 +55,17 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
     transform: Transform | None = None
     """Iteration transform carried by the views (see `_view`)."""
     _bounded: bool | None = None
+    _tail: bytes = b"\x01"
+    """Possible positions modulo a period on an unbounded stream."""
     _ordered: bool = True
     """Whether the view still yields tasks in `load()` order (no shuffle yet)."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "__init__" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} must not override Taskset.__init__; implement load() instead"
+            )
 
     def __init__(self, config: TasksetConfigT) -> None:
         self.config = config
@@ -97,10 +107,16 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
             )
         # Positions arrive in increasing order until a shuffle, so reading can stop
         # past the last closed idx range.
-        stop = config.idx_stop if self._ordered else None
+        stop = config.idx_bound(tight=True) if self._ordered else None
         view = self._view(lambda tasks: _match(tasks, config, True, "include", stop))
-        if config.idx_stop is not None:
+        if stop is not None:
             view._bounded = True
+        elif not self.bounded:
+            view._tail = config.filter_tail(self._tail, keep=True)
+            if 1 not in view._tail:
+                raise ValueError(
+                    f"{type(self).__name__} is infinite - include leaves no matching positions in the tail"
+                )
         return view
 
     def exclude(self, **match: Any) -> Self:
@@ -108,12 +124,15 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
         position from some start on leaves an unbounded view nothing to yield past
         it, so that raises there."""
         config = TaskMatchConfig(**match)
-        if not self.bounded and config.idx_tail:
-            raise ValueError(
-                f"{type(self).__name__} is infinite - excluding an open idx range "
-                "drops every task after its start; exclude a closed range instead"
-            )
-        return self._view(lambda tasks: _match(tasks, config, False, "exclude", None))
+        view = self._view(lambda tasks: _match(tasks, config, False, "exclude", None))
+        if not self.bounded:
+            view._tail = config.filter_tail(self._tail, keep=False)
+            if 1 not in view._tail:
+                raise ValueError(
+                    f"{type(self).__name__} is infinite - excluding these open idx ranges "
+                    "eventually drops every task. Bound the source first."
+                )
+        return view
 
     def shuffle(self, seed: int = 0) -> Self:
         """A shuffled view under `seed` (materializes on iteration); raises on an
@@ -199,32 +218,48 @@ def _match(
     """The tasks `match` names (`keep`) or does not name, reading no further than
     position `stop`. Once reading ends, warns about entries that matched no task, as
     these are usually typos."""
-    ranges = match.idx_ranges()
+    # A file of individual positions can be as large as the taskset. Only slices
+    # need a range check for each task.
+    positions = {item for item in match.idx if isinstance(item, int)}
+    slices = sorted(dict(match.idx_slices()).items(), key=lambda pair: pair[1].start)
+    # Prefix maxima account for nested slices. A task can skip both slices that
+    # have ended and ones that have not started, even after a shuffle.
+    starts = [span.start for _, span in slices]
+    stops = list(itertools.accumulate((span.stop for _, span in slices), max))
     wanted = {"ids": set(match.ids), "keys": set(match.keys), "names": set(match.names)}
-    found: dict[str, set[str]] = {field: set() for field in wanted}
-    hit_ranges: set[int] = set()
+    missing_values = {field: values.copy() for field, values in wanted.items()}
+    hit_indices: set[int | str] = set()
     for task in tasks:
         idx = task.data.idx
         if stop is not None and idx >= stop:
             break
-        in_ranges = {i for i, r in enumerate(ranges) if idx in r}
-        hit_ranges |= in_ranges
-        values = {
-            "ids": task.data.id,
-            "keys": task.key if match.keys else None,
-            "names": task.data.name,
-        }
-        hits = [f for f, value in values.items() if value in wanted[f]]
-        for field in hits:
-            found[field].add(values[field])
-        if bool(hits or in_ranges) == keep:
+        matched = idx in positions
+        if matched:
+            hit_indices.add(idx)
+        candidates = slices
+        if len(slices) > 1 and not starts[-1] <= idx < stops[0]:
+            candidates = slices[bisect_right(stops, idx) : bisect_right(starts, idx)]
+        for item, span in candidates:
+            if idx in span:
+                hit_indices.add(item)
+                matched = True
+        if wanted["ids"] and task.data.id in wanted["ids"]:
+            missing_values["ids"].discard(task.data.id)
+            matched = True
+        if wanted["names"] and task.data.name in wanted["names"]:
+            missing_values["names"].discard(task.data.name)
+            matched = True
+        if wanted["keys"] and (key := task.key) in wanted["keys"]:
+            missing_values["keys"].discard(key)
+            matched = True
+        if matched == keep:
             yield task
         if stop is not None and idx + 1 >= stop:
             break
     missing: dict[str, list] = {
-        f: sorted(wanted[f] - found[f]) for f in wanted if wanted[f] - found[f]
+        field: sorted(values) for field, values in missing_values.items() if values
     }
-    if unmatched := [match.idx[i] for i in range(len(ranges)) if i not in hit_ranges]:
+    if unmatched := [item for item in match.idx if item not in hit_indices]:
         missing["idx"] = unmatched
     if missing:
         logger.warning("%s matched no task for %s", label, missing)
