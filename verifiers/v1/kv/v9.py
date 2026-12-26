@@ -76,8 +76,22 @@ def finalize(task,t):
         return
     t.record_reward('v9',1.)
 
+_SAFE_KV_SKILL_RE = None
+_SAFE_HOME_CACHE_RE = None
+
+
 def restricted(cell):
     import re
-    # Only the documented, literal KV skill file is public within the session.
-    clean=re.sub(r"""(['"])/tmp/vf-rlm-state/[0-9a-f]{32}/home/skills/kv/SKILL[.]md\1""","''",cell)
+    global _SAFE_KV_SKILL_RE, _SAFE_HOME_CACHE_RE
+    if _SAFE_KV_SKILL_RE is None:
+        # Allow literal documented KV SKILL.md (quoted or unquoted shell) and standard $HOME cache/config subpaths
+        # under the session's home dir without allowing path traversal ('..') or listing session root.
+        _SAFE_KV_SKILL_RE = re.compile(
+            r"/tmp/vf-rlm-state/[0-9a-f]{32}/home/skills/kv/SKILL[.]md(?![A-Za-z0-9._/-])"
+        )
+        _SAFE_HOME_CACHE_RE = re.compile(
+            r"/tmp/vf-rlm-state/[0-9a-f]{32}/home/[.](?:cache|config|local)(?:/(?!\.\.(?:/|[^A-Za-z0-9._-]|$))[A-Za-z0-9._-]+)*(?![A-Za-z0-9._/-])"
+        )
+    clean = _SAFE_KV_SKILL_RE.sub("", cell)
+    clean = _SAFE_HOME_CACHE_RE.sub("", clean)
     return bool(re.search(r'messages[.]jsonl|vf-rlm-state|RLM_SESSION_DIR|/logs/verifier(?:/|\b)|/r2e_tests(?:/|\b)|/tests/test[.]sh',clean,re.I))
