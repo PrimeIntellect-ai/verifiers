@@ -3,23 +3,28 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import hashlib
+import hmac
 import inspect
-import logging
 import os
-from typing import TYPE_CHECKING, Callable, ClassVar, Generic, TypeVar
+from collections.abc import Callable
+from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
+from urllib.parse import parse_qs
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
+from verifiers.v1.interception.relay import read_route
 from verifiers.v1.state import State, StateT, state_cls
-from verifiers.v1.utils.generic import generic_type
+from verifiers.v1.utils.generic import concrete_type
+from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from httpx import AsyncClient, Response
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 ConfigT = TypeVar("ConfigT", bound=BaseConfig)
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # State calls may cross a tunnel, so allow transient startup failures without hanging forever.
 STATE_TIMEOUT = 30.0  # seconds per request
@@ -31,6 +36,7 @@ async def _channel_request(
     url: str,
     secret: str,
     *,
+    route: str | None = None,
     content: bytes | None = None,
     client: AsyncClient | None = None,
 ) -> Response:
@@ -56,6 +62,8 @@ async def _channel_request(
         )
         async with manager as request_client:
             headers = {"Authorization": f"Bearer {secret}"}
+            if route:
+                headers["X-Verifiers-State-Route"] = route
             if content is not None:
                 headers["Content-Type"] = "application/json"
             resp = await request_client.request(
@@ -75,22 +83,51 @@ async def _channel_request(
 # Shared servers receive the calling rollout's state channel in URL parameters because one
 # process cannot carry a single rollout's channel in its environment.
 STATE_URL_PARAM = "vf_state_url"
-STATE_SECRET_PARAM = "vf_state_secret"
+STATE_ROUTE_PARAM = "vf_state_route"
+STATE_SIGNATURE_PARAM = "vf_state_signature"
+STATE_TOKEN = "state"
+"""The token of a state channel's route config (`VF_STATE_FILE`): its secret."""
+
+
+def state_signature(secret: str, url: str, route: str) -> str:
+    """Authenticate one exact shared-server state destination."""
+    message = f"vf-state-v1\0{url}\0{route}".encode()
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
 
 # A context variable isolates the state seen by concurrent calls on one shared server.
 _call_state: contextvars.ContextVar[State | None] = contextvars.ContextVar(
     "vf_call_state", default=None
 )
+_request_query_params: contextvars.ContextVar[dict[str, list[str]] | None] = (
+    contextvars.ContextVar("vf_request_query_params", default=None)
+)
 
 
 def _request_query(name: str) -> str | None:
-    from mcp.server.lowlevel.server import request_ctx
+    params = _request_query_params.get()
+    values = params.get(name, []) if params else []
+    if len(values) > 1:
+        raise ValueError(f"duplicate {name!r} state coordinate")
+    return values[0] if values else None
 
-    try:
-        request = request_ctx.get().request
-    except LookupError:
-        return None
-    return request.query_params.get(name) if request is not None else None
+
+class MCPURL(str):
+    """A URL carrying a separate bearer credential for a tunneled MCP server."""
+
+    mcp_secret: str
+
+    def __new__(cls, url: str, secret: str):
+        value = super().__new__(cls, url)
+        value.mcp_secret = secret
+        return value
+
+
+def _authorized(headers: list[tuple[bytes, bytes]], secret: str) -> bool:
+    credentials = [value for name, value in headers if name.lower() == b"authorization"]
+    return len(credentials) == 1 and hmac.compare_digest(
+        credentials[0], f"Bearer {secret}".encode()
+    )
 
 
 def _die_with_parent() -> None:
@@ -118,9 +155,6 @@ class ServerBase(Generic[ConfigT, StateT]):
     tools bare (no `<server>_` prefix); name collisions across servers are then the taskset
     author's concern."""
 
-    EXTRAS: ClassVar[tuple[str, ...]] = ()
-    """Package extras the server's module needs, applied at sandbox install."""
-
     def __init__(self, config: ConfigT) -> None:
         self.config = config
         self._state_cls = state_cls(type(self))
@@ -134,29 +168,45 @@ class ServerBase(Generic[ConfigT, StateT]):
         current = _call_state.get()
         return current if current is not None else self._inert_state  # type: ignore[return-value]
 
-    def _state_channel(self) -> tuple[str | None, str]:
-        """Prefer per-call coordinates for shared servers, then the process environment."""
-        url = _request_query(STATE_URL_PARAM) or os.environ.get("VF_STATE_URL")
-        secret = _request_query(STATE_SECRET_PARAM) or os.environ.get(
-            "VF_STATE_SECRET", ""
-        )
-        return url, secret
+    def _state_channel(self) -> tuple[str | None, str, str | None]:
+        """Use an env channel, or authenticate the exact coordinates of a shared call.
+        A channel file replaces the env channel: a host that continues this server from
+        a memory snapshot rewrites it, as it moves a relay (`write_route`)."""
+        url = os.environ.get("VF_STATE_URL")
+        secret = os.environ.get("VF_STATE_SECRET", "")
+        if path := os.environ.get("VF_STATE_FILE"):
+            url, tokens = read_route(path)
+            secret = tokens[STATE_TOKEN]
+        if url:
+            return url, secret, None
+        shared_url = _request_query(STATE_URL_PARAM)
+        route = _request_query(STATE_ROUTE_PARAM)
+        signature = _request_query(STATE_SIGNATURE_PARAM)
+        if not any((shared_url, route, signature)):
+            return None, "", None
+        if not secret or not shared_url or not route or not signature:
+            raise ValueError("invalid shared state coordinates")
+        if not hmac.compare_digest(
+            signature, state_signature(secret, shared_url, route)
+        ):
+            raise ValueError("invalid shared state coordinates")
+        return shared_url, secret, route
 
     async def _pull_state(self) -> State:
-        url, secret = self._state_channel()
+        url, secret, route = self._state_channel()
         if not url:
             return self._state_cls()
-        response = await _channel_request("GET", url, secret, client=self._state_client)
+        response = await _channel_request(
+            "GET", url, secret, route=route, client=self._state_client
+        )
         try:
             return self._state_adapter.validate_json(response.content)
         except ValidationError as e:
-            logger.warning(
-                "state pull rejected for %s: %s", self._state_cls.__name__, e
-            )
+            logger.warning("Rejected pulled %s state - %s", self._state_cls.__name__, e)
             raise
 
     async def _push_state(self, before: bytes) -> None:
-        url, secret = self._state_channel()
+        url, secret, route = self._state_channel()
         if not url:
             return
         state = _call_state.get()
@@ -165,7 +215,12 @@ class ServerBase(Generic[ConfigT, StateT]):
         if after == before:
             return
         await _channel_request(
-            "PUT", url, secret, content=after, client=self._state_client
+            "PUT",
+            url,
+            secret,
+            route=route,
+            content=after,
+            client=self._state_client,
         )
 
     async def _fetch_task(self, state_url: str | None, secret: str):
@@ -202,17 +257,27 @@ class ServerBase(Generic[ConfigT, StateT]):
             token = _call_state.set(state)
             try:
                 before = self._state_adapter.dump_json(state) if sync_state else None
-                result = fn(*args, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
+                try:
+                    result = fn(*args, **kwargs)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception as e:
+                    from mcp.server.mcpserver.exceptions import ToolError
+                    from mcp.shared.exceptions import MCPError
+
+                    if isinstance(e, (ToolError, MCPError)):
+                        raise
+                    # MCPServer withholds an unexpected exception's text from the client, but
+                    # tools raise to tell the model what went wrong.
+                    raise ToolError(str(e)) from e
                 if before is not None:
                     await self._push_state(before)
                 return result
             finally:
                 _call_state.reset(token)
 
-        # FastMCP must advertise the wrapped tool's parameters, not `*args, **kwargs`.
-        wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        # Drop any copied __signature__ so inspect resolves the bound tool via __wrapped__.
+        wrapper.__dict__.pop("__signature__", None)
         return wrapper
 
     @property
@@ -229,7 +294,8 @@ class ServerBase(Generic[ConfigT, StateT]):
     async def setup_task(self, task) -> None:
         """Initialize per-task state; taskset-scoped servers skip this hook."""
 
-    def _register(self, mcp: FastMCP) -> None:
+    def register(self, mcp: MCPServer) -> None:
+        """Register this server's MCP handlers."""
         raise NotImplementedError
 
     def _serve(self) -> None:
@@ -238,15 +304,22 @@ class ServerBase(Generic[ConfigT, StateT]):
         from pathlib import Path
 
         import uvicorn
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
+
+        from verifiers import __version__
 
         _die_with_parent()
+        mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
         host = os.environ.get("MCP_HOST", "127.0.0.1")
         # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
         # before setup so an expensive setup does not block port discovery.
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
+        # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
+        # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, int(os.environ.get("MCP_PORT", 0))))
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
         port_file = os.environ.get("MCP_PORT_FILE")
         if port_file:
             Path(port_file).write_text(str(sock.getsockname()[1]))
@@ -254,6 +327,9 @@ class ServerBase(Generic[ConfigT, StateT]):
         async def serve() -> None:
             import httpx
             from mcp.server.transport_security import TransportSecuritySettings
+            from starlette.responses import PlainTextResponse
+
+            from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 
             try:
                 async with (
@@ -262,19 +338,54 @@ class ServerBase(Generic[ConfigT, StateT]):
                 ):
                     self._state_client = client
                     await self.setup()
-                    await self._setup_task_from_channel(*self._state_channel())
+                    state_url, secret, _ = self._state_channel()
+                    await self._setup_task_from_channel(state_url, secret)
                     # These servers are reached through localhost or a tunnel, never a browser.
                     security = TransportSecuritySettings(
                         enable_dns_rebinding_protection=False
                     )
-                    mcp = FastMCP(
-                        self.server_name,
+                    mcp = MCPServer(
+                        self.server_name or type(self).__name__,
+                        version=__version__,
+                    )
+                    self.register(mcp)
+
+                    @mcp.custom_route(HEALTH_PATH, methods=["GET"])
+                    async def health(_request):
+                        # See HEALTH_PATH.
+                        return PlainTextResponse("ok", headers={"Connection": "close"})
+
+                    mcp_app = mcp.streamable_http_app(
                         json_response=True,
                         stateless_http=True,
                         transport_security=security,
                     )
-                    self._register(mcp)
-                    app = mcp.streamable_http_app()
+
+                    async def app(scope, receive, send):
+                        if (
+                            mcp_secret
+                            and scope["type"] == "http"
+                            and scope.get("path") != HEALTH_PATH
+                            and not _authorized(scope.get("headers", []), mcp_secret)
+                        ):
+                            await PlainTextResponse("unauthorized", status_code=401)(
+                                scope, receive, send
+                            )
+                            return
+                        query = (
+                            parse_qs(
+                                scope.get("query_string", b"").decode(),
+                                keep_blank_values=True,
+                            )
+                            if scope["type"] == "http"
+                            else None
+                        )
+                        token = _request_query_params.set(query)
+                        try:
+                            await mcp_app(scope, receive, send)
+                        finally:
+                            _request_query_params.reset(token)
+
                     server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
                     await server.serve(sockets=[sock])
             finally:
@@ -285,7 +396,7 @@ class ServerBase(Generic[ConfigT, StateT]):
     @classmethod
     def _config_cls(cls) -> type[BaseConfig]:
         """Resolve the server's config specialization through its MRO."""
-        if config_cls := generic_type(cls, BaseConfig):
+        if config_cls := concrete_type(cls, BaseConfig):
             return config_cls
         raise TypeError(
             f"{cls.__name__} must parameterize its config, e.g. Toolset[MyConfig]"

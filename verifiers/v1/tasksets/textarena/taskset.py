@@ -53,7 +53,10 @@ class TextArenaData(vf.TaskData):
 
 
 class TextArenaTask(vf.Task[TextArenaData, vf.State, vf.TaskConfig]):
-    pass
+    def passed(self, trace: vf.Trace) -> bool:
+        # TextArena rewards a win above 0 (a loss or failed puzzle at or below it).
+        reward = trace.rewards.get("game_reward")
+        return reward is not None and reward.score > 0
 
 
 class TextArenaEnvConfig(vf.EnvConfig):
@@ -107,7 +110,6 @@ class TextArenaTaskset(vf.Taskset[TextArenaTask, TextArenaConfig]):
         for i in itertools.count():
             yield TextArenaTask(
                 TextArenaData(
-                    idx=i,
                     name=f"{self.config.game}#{i}",
                     prompt=observation(i) if seed_specific else first,
                     system_prompt=SYSTEM_PROMPT,

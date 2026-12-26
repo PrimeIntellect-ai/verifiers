@@ -14,24 +14,14 @@ from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import TYPE_CHECKING, Self
 
-from pydantic_config import BaseConfig
-
 if TYPE_CHECKING:
     from verifiers.v1.session import RolloutSession
 
 
-class BaseInterceptionConfig(BaseConfig):
-    """Base for the interception types — the discriminated union's common type. Per-type
-    fields live on the subclasses (server's `tunnel`, static's `servers`, elastic's
-    `multiplex`)."""
-
-
-# (base_url, secret): the interception server's reachable base URL for this rollout, and the
-# bearer the harness/tool servers authenticate with. The harness reaches the model at
-# `{base_url}/v1`; tool servers reach this rollout's shared state at `{base_url}/state`
-# + `/task`. `base_url` is universally reachable — the interception is exposed (tunnel)
+# (base_url, model_secret, state_secret): model inference and task state deliberately use
+# separate capabilities. `base_url` is universally reachable — the interception is exposed
 # whenever any consumer is remote.
-Slot = tuple[str, str]
+Slot = tuple[str, str, str]
 
 
 class Interception(ABC):
@@ -40,8 +30,9 @@ class Interception(ABC):
     even if one teardown fails; `async with` wraps the two. Each rollout `acquire`s a slot
     and frees it on exit."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, requires_tunnel: bool = False) -> None:
         self.stack = AsyncExitStack()
+        self.requires_tunnel = requires_tunnel
 
     @abstractmethod
     async def start(self) -> None:

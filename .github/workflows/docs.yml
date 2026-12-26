@@ -1,0 +1,38 @@
+name: Docs
+
+on:
+  push:
+    tags:
+      # Sync v* tags except those containing "dev". Release candidates also match.
+      - 'v*'
+      - '!v*dev*'
+  workflow_dispatch:
+
+jobs:
+  trigger-docs-sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify docs commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Cannot sync docs for $GITHUB_SHA because it is not reachable from main"
+            exit 1
+          fi
+
+      - name: Trigger public-docs workflow
+        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
+        with:
+          token: ${{ secrets.DOCS_SYNC_PAT }}
+          repository: PrimeIntellect-ai/public-docs
+          event-type: docs-updated
+          client-payload: '{"repo": "verifiers", "ref": "${{ github.sha }}"}'
+

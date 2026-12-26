@@ -1,16 +1,20 @@
 import json
 import os
-from pathlib import Path
+from typing import Literal
 
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.configs.harness import HarnessConfig
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.harness import Harness
+from verifiers.v1.harnesses.utils.launch import (
+    CHAT_PROGRAM_SOURCE,
+    CompactionConfig,
+    compaction_args,
+    launch_chat_program,
+)
 from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.trace import Trace
 from verifiers.v1.task import TaskData
-
-PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
+from verifiers.v1.trace import Trace
 
 # Frames the model as a coding agent and names its local tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when the `edit` tool is enabled.
@@ -28,6 +32,7 @@ SEARCH_PROMPT = (
 
 
 class BashHarnessConfig(HarnessConfig):
+    dialect: Literal["chat_completions"] = "chat_completions"
     edit: bool = True
     """Offer the local `edit` tool (single-occurrence string replacement in a file) alongside
     `bash`. On by default; set `--env.agent.harness.edit false` for a bash-only agent."""
@@ -35,17 +40,32 @@ class BashHarnessConfig(HarnessConfig):
     search: bool = False
     """Offer a `search` tool (Google web results via serper.dev). Requires `SERPER_API_KEY` in the
     eval environment; the key is handed to the program over argv (like the interception secret) so
-    the agent's `bash` subprocesses don't inherit it."""
+    the agent's `bash` subprocesses don't inherit it. Results matching the runtime's
+    network blocklist are excluded."""
+
+    compaction: CompactionConfig | None = CompactionConfig()
+    """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
+    for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
 
 
 class BashHarness(Harness[BashHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_RESUME = True
+    SUPPORTS_MEMORY_RESTORE = True
+    SUPPORTS_TOOL_INTERCEPTION = True
     NEEDS_CONTAINER = False
 
     async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
+        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
+
+    def _launch_system_prompt(self, system: str | None) -> str:
+        fragments = [BASH_SYSTEM_PROMPT]
+        if self.config.edit:
+            fragments.append(EDIT_SYSTEM_PROMPT)
+        if self.config.search:
+            fragments.append(SEARCH_PROMPT)
+        return "\n\n".join(p for p in (" ".join(fragments), system) if p)
 
     async def launch(
         self,
@@ -56,23 +76,15 @@ class BashHarness(Harness[BashHarnessConfig]):
         secret: str,
         mcp_urls: dict[str, str],
         data: TaskData,
+        tool_interception_url: str | None = None,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
-        fragments = [BASH_SYSTEM_PROMPT]
-        if self.config.edit:
-            fragments.append(EDIT_SYSTEM_PROMPT)
-        if self.config.search:
-            fragments.append(SEARCH_PROMPT)
-        system_prompt = "\n\n".join(
-            p for p in (" ".join(fragments), system_prompt) if p
-        )
+        system_prompt = self._launch_system_prompt(system_prompt)
         env = {**self.config.resolved_env}
-        args = [
-            f"--base-url={endpoint}",
-            f"--api-key={secret}",
-            f"--model={ctx.model}",
-            f"--system-prompt={system_prompt}",
-        ]
+        args = ["--bash"]
+        if tool_interception_url:
+            args.append(f"--tool-interception-url={tool_interception_url}")
+        args += compaction_args(self.config.compaction)
         if self.config.edit:
             args.append("--edit")
         if self.config.search:
@@ -93,30 +105,20 @@ class BashHarness(Harness[BashHarnessConfig]):
                     "(the host env or the harness config's env)"
                 )
             args += ["--search", f"--serper-key={serper_key}"]
-        if mcp_urls:
-            # The program connects to the tool servers over HTTP; hand it a standard
-            # `mcpServers` URL config (the `mcp` client itself comes from the uv deps).
-            args.append(
-                "--mcp-config="
-                + json.dumps(
-                    {
-                        "mcpServers": {
-                            name: {"url": url} for name, url in mcp_urls.items()
-                        }
-                    }
-                )
-            )
-        if isinstance(prompt, str):
-            args.append(f"--prompt={prompt}")
-        elif prompt is not None:
-            # Base64 images can exceed exec limits, so hand Messages off through a file.
-            path = f".vf-initial-messages-{trace.id}.json"
-            await runtime.write(
-                path,
-                json.dumps([message_to_wire(m) for m in prompt]).encode(),
-            )
-            args.append(f"--initial-messages-file={path}")
-        program = await runtime.prepare_uv_script(
-            PROGRAM_SOURCE, self.config.resolved_env
+            if isinstance(runtime.config, NetworkPolicyConfig) and runtime.config.block:
+                args.append(f"--search-block={json.dumps(runtime.config.block)}")
+        return await launch_chat_program(
+            CHAT_PROGRAM_SOURCE,
+            self.config,
+            ctx,
+            trace,
+            runtime,
+            endpoint,
+            secret,
+            mcp_urls,
+            system_prompt,
+            prompt,
+            extra_args=args,
+            env=env,
+            activate=False,
         )
-        return await runtime.run_program([*program, *args], env)

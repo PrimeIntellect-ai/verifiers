@@ -1,58 +1,62 @@
-"""Run Claude Code against interception as an Anthropic Messages client."""
+"""Run Claude Code through the Claude Agent SDK ACP adapter."""
 
 import json
-import shlex
+from typing import Literal
 
-from pydantic import Field
-
+from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.node import NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
+from verifiers.v1.harnesses.utils.replay import drop_blank_text_blocks
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.types import Message
 
-CLAUDE_HOME = "/tmp/vf-claude-code-{version}"
-CLAUDE_BIN = f"{CLAUDE_HOME}/.local/bin/claude"
-CLAUDE_CONFIG_DIR = ".vf-claude"
-SKILLS_DIR = f"{CLAUDE_CONFIG_DIR}/skills"
-INSTALL = """
-set -e
-command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-curl -fsSL https://claude.ai/install.sh | HOME={home} bash -s {version}
-"""
+ACP_VERSION = "0.119.0"
+CLAUDE_CONFIG_ROOT = ".vf-claude"
+# Manual mode routes tool approvals to ACP. Auto needs a separate classifier.
+CLAUDE_PERMISSIONS = {"defaultMode": "default"}
 
 
 class ClaudeCodeHarnessConfig(HarnessConfig):
-    version: str = Field(default="2.1.214", pattern=r"^[A-Za-z0-9._+-]+$")
-    """Claude Code release to install; pinned for reproducibility."""
+    dialect: Literal["anthropic_messages"] = "anthropic_messages"
+    version: PinnedVersion = "2.1.353"
+    """Claude Code release to install, pinned for reproducibility."""
 
 
-class ClaudeCodeHarness(Harness[ClaudeCodeHarnessConfig]):
+class ClaudeCodeHarness(ACPHarness[ClaudeCodeHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
-    # images would require streaming inputs
-    SUPPORTS_RESUME = False
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    # Claude Code 2.1.327 filters each whitespace-only text block on replay.
+    def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
+        return drop_blank_text_blocks(message)
+
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(
+            f"/var/tmp/vf-claude-agent-acp-{self.config.version}-{ACP_VERSION}",
+            "packages",
+        )
 
     async def setup(self, runtime: Runtime) -> None:
-        await self.install_skills(runtime, SKILLS_DIR)
-        home = CLAUDE_HOME.format(version=self.config.version)
-        binary = CLAUDE_BIN.format(version=self.config.version)
-        script = INSTALL.format(version=self.config.version, home=home)
-        # Cache the pinned binary across local rollouts; Linux has flock, macOS has lockf.
-        install = shlex.quote(f"[ -x {binary} ] || ({script})")
-        guarded = (
-            f"mkdir -p {home} && "
-            f'"$(command -v flock || command -v lockf)" {home}/install.lock '
-            f"bash -o pipefail -c {install}"
+        await self._packages.install(
+            runtime,
+            {
+                "claude": f"@anthropic-ai/claude-code@{self.config.version}",
+                "claude-agent-acp": f"@agentclientprotocol/claude-agent-acp@{ACP_VERSION}",
+            },
+            label="Claude Agent ACP",
+            env=self.config.resolved_env,
+            scripts=True,
         )
-        result = await runtime.run(["sh", "-c", guarded], self.config.resolved_env)
-        if result.exit_code != 0:
-            detail = (result.stderr or result.stdout).strip()[-500:]
-            raise RuntimeError(f"Claude Code install failed: {detail}")
+        await super().setup(runtime)
 
-    async def launch(
+    async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
@@ -61,48 +65,62 @@ class ClaudeCodeHarness(Harness[ClaudeCodeHarnessConfig]):
         secret: str,
         mcp_urls: dict[str, str],
         data: TaskData,
-    ) -> ProgramResult:
-        system_prompt, instruction = self.resolve_text_prompt(data)
-        if ctx.client.base_url == "https://api.pinference.ai/api/v1":
-            # remove the /v1 from pinference
-            ctx.client.base_url = ctx.client.base_url.removesuffix("/v1")
+    ) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(data)
+        config_dir = self.config_dir(trace)
+        await runtime.write(
+            f"{config_dir}/settings.json",
+            json.dumps({"permissions": CLAUDE_PERMISSIONS}).encode(),
+        )
+        await self.install_skills(runtime, f"{config_dir}/skills")
+        packages = self._packages
+        session_meta = {
+            "claudeCode": {
+                "options": {
+                    "strictMcpConfig": True,
+                    "disallowedTools": self.config.disabled_tools or [],
+                    # Evaluations do not need a model-generated next-user prompt.
+                    "promptSuggestions": False,
+                    # A supplied title prevents the adapter's background title-model call.
+                    "extraArgs": {"name": trace.id},
+                }
+            },
+        }
         env = {
             **self.config.resolved_env,
-            # Claude appends /v1/messages; give it the interception root, not the model endpoint.
             "ANTHROPIC_BASE_URL": endpoint.removesuffix("/v1"),
             "ANTHROPIC_API_KEY": secret,
-            "CLAUDE_CONFIG_DIR": CLAUDE_CONFIG_DIR,
+            "ANTHROPIC_MODEL": ctx.model,
+            "CLAUDE_CODE_EXECUTABLE": packages.binary("claude"),
+            "CLAUDE_CONFIG_DIR": config_dir,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # Discovering deferred tools changes the tool schema mid-trace.
+            "ENABLE_TOOL_SEARCH": "false",
             "DISABLE_AUTOUPDATER": "1",
             "IS_SANDBOX": "1",
         }
-        argv = [
-            CLAUDE_BIN.format(version=self.config.version),
-            "--print",
-            "--dangerously-skip-permissions",
-            "--no-session-persistence",
-            "--model",
-            ctx.model,
-        ]
-        if system_prompt:
-            argv += ["--append-system-prompt", system_prompt]
-        argv += [
-            arg
-            for tool in self.config.disabled_tools or []
-            for arg in ("--disallowedTools", tool)
-        ]
-        mcp = {
-            "mcpServers": {
-                name: {"type": "http", "url": url} for name, url in mcp_urls.items()
-            }
-        }
-        mcp_path = f"{CLAUDE_CONFIG_DIR}/mcp.json"
-        await runtime.write(mcp_path, json.dumps(mcp).encode())
-        argv += [
-            "--mcp-config",
-            mcp_path,
-            "--strict-mcp-config",
-            "--",
-            instruction or "",
-        ]
-        return await runtime.run_program(argv, env)
+        return ACPConfig(
+            env=env,
+            command=packages.command("claude-agent-acp"),
+            prompt=prompt or "",
+            system_prompt=system_prompt,
+            session_meta=session_meta,
+        )
+
+    async def gate_tools(
+        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
+    ) -> None:
+        # An `ask` rule on every tool makes Claude Code raise a permission request for
+        # each call, read-only tools included; the ACP adapter hands it to the runner.
+        # `CLAUDE_CONFIG_DIR` holds the user settings, which the adapter loads by default.
+        await runtime.write(
+            f"{config.env['CLAUDE_CONFIG_DIR']}/settings.json",
+            json.dumps({"permissions": {**CLAUDE_PERMISSIONS, "ask": ["*"]}}).encode(),
+        )
+
+    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
+        await remove_dir(runtime, self.config_dir(trace), "Claude config")
+
+    @staticmethod
+    def config_dir(trace: Trace) -> str:
+        return f"{CLAUDE_CONFIG_ROOT}/{trace.id}"

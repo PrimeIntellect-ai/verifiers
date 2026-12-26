@@ -5,17 +5,27 @@ import json
 import math
 import re
 import tomllib
-from functools import cached_property
+from contextlib import nullcontext
+from functools import cached_property, partial
 from pathlib import Path
-from typing import cast
+from typing import Annotated, cast
 
-from pydantic import field_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
+from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
-from verifiers.v1.judge import Judge, JudgeView, judge_question, judge_response
+from verifiers.v1.judge import (
+    Judge,
+    JudgeView,
+    judge_answer,
+    judge_question,
+    judge_response,
+)
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.types import ID, StrictBaseModel
+from verifiers.v1.utils.aio import run_shielded
+
+CriterionWeight = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 RUBRIC_PROMPT = (Path(__file__).resolve().parent / "rubric.txt").read_text(
     encoding="utf-8"
@@ -23,7 +33,7 @@ RUBRIC_PROMPT = (Path(__file__).resolve().parent / "rubric.txt").read_text(
 
 # Appended to the prompt when `structured_output` is off, so the reply is JSON we can parse. Each
 # criterion carries a one-sentence `reason` written *before* the verdict (chain-of-thought), so the
-# verdict follows from it and the reasoning is auditable in `trace.info["judge"]`.
+# verdict follows from it and the reasoning is auditable in `trace.info["judge_calls"]`.
 JSON_SUFFIX = (
     "\n\nRespond with ONLY a JSON object and nothing else, in exactly this shape:\n"
     '{"verdicts": [{"name": "<criterion name>", "reason": "<one sentence citing specific '
@@ -32,10 +42,6 @@ JSON_SUFFIX = (
     "one-sentence reason grounded in the response, then set verdict to exactly one of the options "
     "listed in parentheses after that criterion."
 )
-
-
-def normalize_choice(choice: str, choices: list[str]) -> float:
-    return choices.index(choice) / (len(choices) - 1)
 
 
 def first_verdicts_object(text: str) -> dict | None:
@@ -56,24 +62,107 @@ def first_verdicts_object(text: str) -> dict | None:
     return None
 
 
-class Criterion(StrictBaseModel):
+class Criterion(BaseModel):
     name: str
     """Key for the criterion's metric (`<judge name>/<name>`) and its `weights` override."""
     text: str
-    weight: float = 1.0
+    weight: CriterionWeight = 1.0
     """The criterion's share of the reward (overridable per name via `weights` in config)."""
-    choices: list[str] = ["no", "yes"]
-    """Allowed answers, ordered **worst → best**: the first scores 0.0, the last 1.0, the rest
-    evenly spaced by rank. Default `["no", "yes"]` is a binary check. Needs >= 2, no duplicates."""
+    choices: list[str] | dict[str, float] = Field(
+        default_factory=lambda: ["no", "yes"], min_length=1
+    )
+    """Scored answers. A list is ordered **worst → best**: the first scores 0.0, the last 1.0,
+    the rest evenly spaced by rank (needs >= 2). A mapping gives each answer its own finite
+    score, in any order. Default `["no", "yes"]` is a binary check. No duplicates."""
+    drop: list[str] = Field(default_factory=list)
+    """Answers that drop the trace (`Trace.dropped`) instead of scoring it, whatever the
+    criterion's weight: a verdict the trace carries no reward signal for, such as a task
+    defect."""
 
     @field_validator("choices")
     @classmethod
-    def _check_choices(cls, v: list[str]) -> list[str]:
-        if len(v) < 2:
-            raise ValueError(f"`choices` needs at least two options, got {v}")
-        if len(set(v)) != len(v):
+    def _check_choices(
+        cls, v: list[str] | dict[str, float]
+    ) -> list[str] | dict[str, float]:
+        if isinstance(v, list) and len(set(v)) != len(v):
             raise ValueError(f"`choices` has duplicate options: {v}")
+        if isinstance(v, list) and len(v) < 2:
+            raise ValueError(f"a ranked `choices` list needs at least 2 options: {v}")
+        if isinstance(v, dict) and not all(math.isfinite(s) for s in v.values()):
+            raise ValueError(f"`choices` scores must be finite: {v}")
         return v
+
+    @model_validator(mode="after")
+    def _check_drop(self) -> "Criterion":
+        if len(set(self.drop)) != len(self.drop):
+            raise ValueError(f"`drop` has duplicate answers: {self.drop}")
+        if both := sorted(set(self.drop) & set(self.choices)):
+            raise ValueError(f"answers {both} are in both `choices` and `drop`")
+        if len(self.answers) < 2:
+            raise ValueError(f"criterion {self.name!r} needs at least 2 answers")
+        return self
+
+    @property
+    def answers(self) -> list[str]:
+        """Every answer the judge may give: the scored choices, then the drop answers."""
+        return [*self.choices, *self.drop]
+
+    def score(self, choice: str) -> float:
+        """The score of `choice`, one of `choices`."""
+        if isinstance(self.choices, dict):
+            return self.choices[choice]
+        return self.choices.index(choice) / (len(self.choices) - 1)
+
+    def render(self) -> str:
+        """The criterion as a prompt line, with its allowed answers."""
+        if isinstance(self.choices, dict):
+            return (
+                f"- {self.name}: {self.text} (answer one of: {', '.join(self.answers)})"
+            )
+        listing = f"answer one of, worst to best: {', '.join(self.choices)}"
+        if self.drop:
+            listing += f"; or one of: {', '.join(self.drop)}"
+        return f"- {self.name}: {self.text} ({listing})"
+
+
+def weighted_score(scores: dict[str, float], criteria: list[Criterion]) -> float:
+    """The criteria's weighted mean score, for a verdict that drops nothing (`drop_reason`).
+    Zero-weight criteria never contribute."""
+    weighted = [c for c in criteria if c.weight]
+    total = sum(c.weight for c in weighted)
+    return sum(c.weight * scores[c.name] for c in weighted) / total
+
+
+CRITERIA_ADAPTER = TypeAdapter(list[Criterion])
+
+
+def load_criteria(
+    path: Path, weights: dict[str, CriterionWeight] | None = None
+) -> list[Criterion]:
+    """Load a JSON or TOML rubric and apply validated config overrides."""
+    text = path.read_text(encoding="utf-8")
+    data = tomllib.loads(text) if path.suffix.lower() == ".toml" else json.loads(text)
+    items = data.get("criteria", []) if isinstance(data, dict) else data
+    criteria = CRITERIA_ADAPTER.validate_python(items)
+    if not criteria:
+        raise ValueError(f"rubric file '{path}' lists no criteria")
+    names = [criterion.name for criterion in criteria]
+    if len(set(names)) != len(names):
+        raise ValueError(f"rubric file '{path}' has duplicate criterion names")
+    overrides = weights or {}
+    if unknown := set(overrides) - set(names):
+        raise ValueError(
+            f"`weights` overrides name no criterion in '{path}': {sorted(unknown)}"
+        )
+    # These fresh models came from the file, so no other caller holds them.
+    for criterion in criteria:
+        criterion.weight = overrides.get(criterion.name, criterion.weight)
+    total = sum(criterion.weight for criterion in criteria)
+    if total == float("inf"):
+        raise ValueError(f"rubric '{path}' has a non-finite total criterion weight")
+    if total <= 0:
+        raise ValueError(f"rubric '{path}' has no positive criterion weight")
+    return criteria
 
 
 class RubricJudgeConfig(JudgeConfig):
@@ -82,7 +171,7 @@ class RubricJudgeConfig(JudgeConfig):
     path: Path
     """A `.toml` or `.json` file containing a `criteria` list. Relative paths resolve
     against the evaluation's working directory."""
-    weights: dict[str, float] = {}
+    weights: dict[str, CriterionWeight] = Field(default_factory=dict)
     """Per-criterion weight overrides by criterion name (config wins over the file)."""
     question_field: str = ""
     """Task field to fill the prompt's `{question}`; empty = the task's prompt rendered as
@@ -96,7 +185,7 @@ class RubricJudgeConfig(JudgeConfig):
     """How much of the rollout fills `{response}` (see `JudgeView`). Defaults to the whole
     transcript — rubric criteria typically grade the process (tool use, citations,
     intermediate steps), not just the final answer."""
-    max_criteria: int | None = None
+    max_criteria: int | None = Field(default=None, ge=1)
     """How many criteria to grade per judge call. `None` (default) grades all criteria in one
     call. `1` sends one call per criterion (n independent judges); `k` batches them k-at-a-time.
     Batches are graded concurrently and merged. Smaller batches trade more calls for focus/
@@ -109,14 +198,83 @@ class RubricJudgeConfig(JudgeConfig):
     handle either. Transient HTTP failures are already retried by the OpenAI client."""
 
 
-class CriterionVerdict(StrictBaseModel):
+class CriterionVerdict(BaseModel):
     name: str
     reason: str
     verdict: str
 
 
-class RubricVerdicts(StrictBaseModel):
+class RubricVerdicts(BaseModel):
     verdicts: list[CriterionVerdict]
+
+
+def score_verdicts(
+    verdicts: list[CriterionVerdict],
+    criteria: list[Criterion],
+    expected: str,
+) -> dict[str, float]:
+    """Validate a complete named verdict set and score each answer that scores: a criterion
+    answered with one of its `drop` answers has no score."""
+    by_criterion = {criterion.name: criterion for criterion in criteria}
+    answers: dict[str, str] = {}
+    for verdict in verdicts:
+        if verdict.name in answers:
+            raise ValueError(
+                f"judge answered criterion {verdict.name!r} more than once"
+            )
+        answers[verdict.name] = verdict.verdict
+    if answers.keys() != by_criterion.keys():
+        raise ValueError(
+            f"judge verdicts name {sorted(answers)}, expected {expected} "
+            f"{sorted(by_criterion)}"
+        )
+    scores: dict[str, float] = {}
+    for name, answer in answers.items():
+        criterion = by_criterion[name]
+        if answer not in criterion.answers:
+            raise ValueError(
+                f"judge answered {answer!r} for '{name}', expected one of "
+                f"{criterion.answers}"
+            )
+        if answer in criterion.choices:
+            scores[name] = criterion.score(answer)
+    return scores
+
+
+def criterion_metrics(
+    prefix: str,
+    verdicts: list[CriterionVerdict],
+    criteria: list[Criterion],
+    scores: dict[str, float],
+) -> dict[str, float]:
+    """Each criterion's score as `<prefix>/<name>` when it scored, and for a criterion with
+    scored choices (a mapping) or drop answers an indicator per answer,
+    `<prefix>/<name>/<answer>`, since several answers can share a score or have none."""
+    answers = {verdict.name: verdict.verdict for verdict in verdicts}
+    metrics: dict[str, float] = {}
+    for criterion in criteria:
+        if criterion.name in scores:
+            metrics[f"{prefix}/{criterion.name}"] = scores[criterion.name]
+        if isinstance(criterion.choices, dict) or criterion.drop:
+            for answer in criterion.answers:
+                metrics[f"{prefix}/{criterion.name}/{answer}"] = float(
+                    answers[criterion.name] == answer
+                )
+    return metrics
+
+
+def drop_reason(
+    prefix: str, verdicts: list[CriterionVerdict], criteria: list[Criterion]
+) -> str | None:
+    """`<prefix>: <name>=<answer>, ...` for each criterion answered with one of its `drop`
+    answers; None when the verdict drops nothing."""
+    answers = {verdict.name: verdict.verdict for verdict in verdicts}
+    dropped = [
+        f"{criterion.name}={answers[criterion.name]}"
+        for criterion in criteria
+        if answers[criterion.name] in criterion.drop
+    ]
+    return f"{prefix}: {', '.join(dropped)}" if dropped else None
 
 
 class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
@@ -125,56 +283,12 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
 
     @cached_property
     def criteria(self) -> list[Criterion]:
-        path = self.config.path
-        text = path.read_text(encoding="utf-8")
-        data = (
-            tomllib.loads(text) if path.suffix.lower() == ".toml" else json.loads(text)
-        )
-        items = data.get("criteria", []) if isinstance(data, dict) else data
-        criteria = [Criterion.model_validate(item) for item in items]
-        if not criteria:
-            raise ValueError(f"rubric file '{path}' lists no criteria")
-        names = [criterion.name for criterion in criteria]
-        if len(set(names)) != len(names):
-            raise ValueError(f"rubric file '{path}' has duplicate criterion names")
-        if unknown := set(self.config.weights) - set(names):
-            raise ValueError(
-                f"`weights` overrides name no criterion in '{path}': {sorted(unknown)}"
-            )
-        criteria = [
-            criterion.model_copy(
-                update={
-                    "weight": self.config.weights.get(criterion.name, criterion.weight)
-                }
-            )
-            for criterion in criteria
-        ]
-        if bad := [c.name for c in criteria if not 0 <= c.weight < math.inf]:
-            # A negative weight would invert a criterion (pushing the reward out of [0, 1]);
-            # NaN/inf (which json.loads accepts) would corrupt the weighted mean.
-            raise ValueError(
-                f"rubric '{path}' has negative or non-finite criterion weights: {bad}"
-            )
-        if sum(criterion.weight for criterion in criteria) <= 0:
-            raise ValueError(f"rubric '{path}' has no positive criterion weight")
-        return criteria
+        return load_criteria(self.config.path, self.config.weights)
 
-    async def grade_batch(
-        self, task: TaskData, trace: Trace, batch: list[Criterion]
-    ) -> dict[str, float]:
-        def render(c: Criterion) -> str:
-            return f"- {c.name}: {c.text} (answer one of, worst to best: {', '.join(c.choices)})"
-
+    def _inputs(self, task: TaskData, trace: Trace) -> tuple[str, str, str]:
         reference = ""
         if self.config.answer_field:
-            answer = getattr(task, self.config.answer_field, None)
-            if answer is None:
-                raise ValueError(
-                    f"rubric judge found no {self.config.answer_field!r} field on the task; "
-                    "point `answer_field` at the task's reference-answer field or leave it empty"
-                )
-            if isinstance(answer, (list, tuple)):
-                answer = "\n".join(str(item) for item in answer)
+            answer = judge_answer(task, self.config.answer_field, "rubric")
             # A clearly-announced section (leading blank separates it from the Task block; the
             # template's newline before Response closes it). Absent when `answer_field` is unset.
             # Fence longer than any backtick run in the answer, so a patch/markdown containing ```
@@ -187,12 +301,27 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
                 f"{fence}\n{answer}\n{fence}\n"
             )
 
-        fields = dict(
-            question=judge_question(task, self.config.question_field),
-            response=judge_response(trace, self.config.view),
-            criteria="\n".join(render(c) for c in batch),
-            reference=reference,
+        return (
+            judge_question(task, self.config.question_field),
+            judge_response(trace, self.config.view),
+            reference,
         )
+
+    async def grade_batch(
+        self, task: TaskData, trace: Trace, batch: list[Criterion]
+    ) -> list[CriterionVerdict]:
+        return await self._grade(trace, self._inputs(task, trace), batch)
+
+    async def _grade(
+        self, trace: Trace, inputs: tuple[str, str, str], batch: list[Criterion]
+    ) -> list[CriterionVerdict]:
+        question, response, reference = inputs
+        fields = {
+            "question": question,
+            "response": response,
+            "criteria": "\n".join(c.render() for c in batch),
+            "reference": reference,
+        }
         if self.config.structured_output:
             result = await self.evaluate(trace=trace, **fields)
             verdicts = cast(RubricVerdicts, result.parsed).verdicts
@@ -205,58 +334,57 @@ class RubricJudge(Judge[RubricVerdicts, RubricJudgeConfig]):
                     f"judge returned no verdicts JSON object: {result.text!r}"
                 )
             verdicts = RubricVerdicts.model_validate(obj).verdicts
-        # Exactly one verdict per criterion in the batch, matched by name — anything else is a
-        # judge failure and must error the rollout, not score the model (see `judge_verdict`).
-        by_criterion = {c.name: c for c in batch}
-        if sorted(v.name for v in verdicts) != sorted(by_criterion):
-            raise ValueError(
-                f"judge verdicts name {sorted(v.name for v in verdicts)}, expected the "
-                f"batch's {sorted(by_criterion)}"
-            )
-        scores: dict[str, float] = {}
-        for v in verdicts:
-            choices = by_criterion[v.name].choices
-            # An off-menu answer is a judge failure, not a zero score.
-            if v.verdict not in choices:
-                raise ValueError(
-                    f"judge answered {v.verdict!r} for '{v.name}', expected one of {choices}"
-                )
-            scores[v.name] = normalize_choice(v.verdict, choices)
-        return scores
+        # A malformed verdict is a judge failure and must error the rollout, not score the model.
+        scores = score_verdicts(verdicts, batch, "the batch's")
+        trace.record_metrics(
+            criterion_metrics(self.reward_name, verdicts, batch, scores)
+        )
+        return verdicts
 
-    async def score(self, task: TaskData, trace: Trace) -> float:
+    async def score(self, task: TaskData, trace: Trace) -> float | None:
+        """The weighted score, or None when an answer drops the trace."""
         criteria = self.criteria
         k = self.config.max_criteria
-        if k is not None and k < 1:
-            raise ValueError(f"`max_criteria` must be >= 1 or None, got {k}")
         batches = (
             [criteria]
             if k is None
             else [criteria[i : i + k] for i in range(0, len(criteria), k)]
         )
+        # Render the shared transcript and reference once per score. Overrides
+        # still get the original objects, including any custom view of the trace.
+        grade_batch = self.grade_batch
+        if (
+            len(batches) > 1
+            and getattr(grade_batch, "__func__", None) is _BUILTIN_GRADE_BATCH
+        ):
+            grade = partial(self._grade, trace, self._inputs(task, trace))
+        else:
+            grade = partial(grade_batch, task, trace)
+
         # Fan out one call per batch; if any fails, cancel the siblings so a judge failure
         # doesn't keep billing the remaining batches.
-        tasks = [
-            asyncio.ensure_future(self.grade_batch(task, trace, batch))
-            for batch in batches
-        ]
-        try:
-            results = await asyncio.gather(*tasks)
-        except BaseException:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-        by_name: dict[str, float] = {}
-        for batch_verdicts in results:
-            by_name.update(batch_verdicts)
-        for criterion in criteria:
-            trace.record_metric(
-                f"{self.reward_name}/{criterion.name}", by_name[criterion.name]
-            )
-        total = sum(criterion.weight for criterion in criteria)
-        return sum(c.weight * by_name[c.name] for c in criteria) / total
+        async with self._share_client() if len(batches) > 1 else nullcontext():
+            tasks = []
+            try:
+                for batch in batches:
+                    tasks.append(asyncio.ensure_future(grade(batch)))
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not isinstance(t, asyncio.Task) or not t.cancelling():
+                        t.cancel()
+                await run_shielded(asyncio.gather(*tasks, return_exceptions=True))
+                raise
+        verdicts = [verdict for batch_verdicts in results for verdict in batch_verdicts]
+        if (reason := drop_reason(self.reward_name, verdicts, criteria)) is not None:
+            trace.drop(reason)
+            return None
+        return weighted_score(
+            score_verdicts(verdicts, criteria, "the rubric's"), criteria
+        )
 
+
+_BUILTIN_GRADE_BATCH = RubricJudge.grade_batch
 
 __all__ = [
     "Criterion",
@@ -264,4 +392,7 @@ __all__ = [
     "RubricJudge",
     "RubricJudgeConfig",
     "RubricVerdicts",
+    "criterion_metrics",
+    "drop_reason",
+    "weighted_score",
 ]

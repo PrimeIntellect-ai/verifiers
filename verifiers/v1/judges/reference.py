@@ -9,18 +9,19 @@ from typing import cast
 
 from pydantic import model_validator
 
+from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import (
     Judge,
     JudgeResponse,
     JudgeView,
+    judge_answer,
     judge_question,
     judge_response,
     judge_verdict,
 )
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
-from verifiers.v1.types import ID
 
 REFERENCE_PROMPT = (Path(__file__).resolve().parent / "reference.txt").read_text(
     encoding="utf-8"
@@ -69,14 +70,7 @@ class ReferenceJudge(Judge[float, ReferenceJudgeConfig]):
         )
 
     async def score(self, task: TaskData, trace: Trace) -> float:
-        answer = getattr(task, self.config.answer_field, None)
-        if answer is None:
-            raise ValueError(
-                f"reference judge found no {self.config.answer_field!r} field on the task; "
-                "point `answer_field` at the task's reference-answer field"
-            )
-        if isinstance(answer, (list, tuple)):
-            answer = "\n".join(str(item) for item in answer)
+        answer = judge_answer(task, self.config.answer_field, "reference")
         response = judge_response(trace, self.config.view)
         if not response.strip():
             return 0.0  # nothing to grade — skip the (foregone) judge call

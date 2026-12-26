@@ -7,13 +7,26 @@ trace. `count_tokens` is relayed as native JSON (an `aux_route`), never recorded
 """
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 from anthropic.types import Message as AnthropicMessage
 from anthropic.types import Usage as AnthropicUsage
 
-from verifiers.v1.dialects.base import Dialect, StreamParser, parse_sse_event
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.sampling import SamplingConfig
+from verifiers.v1.dialects.base import (
+    Dialect,
+    RawRequest,
+    RequestFilter,
+    StreamParser,
+    append_user_notice,
+    parse_sse_event,
+    provider_domains,
+)
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
     ContentPart,
@@ -21,9 +34,8 @@ from verifiers.v1.types import (
     ImageUrlContentPart,
     ImageUrlSource,
     Messages,
+    Request,
     Response,
-    Sampling,
-    SamplingConfig,
     SystemMessage,
     TextContentPart,
     Tool,
@@ -34,19 +46,97 @@ from verifiers.v1.types import (
 )
 
 # Anthropic stop_reason -> vf finish_reason.
-STOP_REASONS = {
+STOP_REASONS: dict[str, FinishReason] = {
     "end_turn": "stop",
     "max_tokens": "length",
+    # The response filled the model's context window: Anthropic documents it as truncated.
+    "model_context_window_exceeded": "length",
     "tool_use": "tool_calls",
     "stop_sequence": "stop",
 }
-THINKING = ("thinking", "redacted_thinking")
+ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    502: "api_error",
+    529: "overloaded_error",
+}
+ERROR_STATUSES = {kind: status for status, kind in ERROR_TYPES.items()}
+
+
+# Claude may reorder mixed thinking block types between a response and its replay.
+# Native tool events share the final rank, preserving their relative order.
+THINKING_ORDER = {"redacted_thinking": 0, "thinking": 1}
+# These versioned tool families return calls to the harness; every other typed tool may execute
+# at the provider. Anchoring the pattern keeps new versions client-side without treating an
+# arbitrary dated provider tool as safe.
+_CLIENT_TOOL_TYPE = re.compile(r"(?:bash|text_editor|computer|memory)_\d{8}").fullmatch
+_WEB_TOOL_TYPE = re.compile(r"web_(?:search|fetch)_\d{8}").fullmatch
+_CONTENT_WRAPPERS = (
+    "tool_result",
+    "code_execution_tool_result",
+    "bash_code_execution_tool_result",
+    "text_editor_code_execution_tool_result",
+    "web_search_tool_result",
+    "web_fetch_tool_result",
+    "tool_search_tool_result",
+    "mcp_tool_result",
+    "advisor_tool_result",
+    "code_execution_result",
+    "bash_code_execution_result",
+    "encrypted_code_execution_result",
+    "web_fetch_result",
+)
+_SAFE_CONTENT_TYPES = (
+    "text",
+    "image",
+    "document",
+    "tool_reference",
+    "thinking",
+    "redacted_thinking",
+    "tool_use",
+    "search_result",
+    "server_tool_use",
+    "mid_conv_system",
+    "compaction",
+    "fallback",
+    "mcp_tool_use",
+    "web_search_result",
+    "web_search_tool_result_error",
+    "web_fetch_tool_result_error",
+    "tool_search_tool_search_result",
+    "tool_search_tool_result_error",
+    "code_execution_tool_result_error",
+    "bash_code_execution_tool_result_error",
+    "text_editor_code_execution_tool_result_error",
+    "text_editor_code_execution_create_result",
+    "text_editor_code_execution_str_replace_result",
+    "text_editor_code_execution_view_result",
+    "advisor_result",
+    "advisor_redacted_result",
+    "advisor_tool_result_error",
+)
+
+
+def _error_type(status_code: int) -> str:
+    return ERROR_TYPES.get(
+        status_code, "api_error" if status_code >= 500 else "invalid_request_error"
+    )
 
 
 def parse_content(content) -> str | list[ContentPart]:
     """Anthropic user-side content (text + image blocks) -> typed content parts."""
     if isinstance(content, str):
         return content
+    if (
+        isinstance(content, list)
+        and len(content) == 1
+        and content[0].get("type") == "text"
+    ):
+        return content[0].get("text", "")
     parts: list[ContentPart] = []
     for block in content or []:
         if block.get("type") == "text":
@@ -59,6 +149,103 @@ def parse_content(content) -> str | list[ContentPart]:
                 url = f"data:{source.get('media_type', '')};base64,{source.get('data', '')}"
             parts.append(ImageUrlContentPart(image_url=ImageUrlSource(url=url)))
     return parts
+
+
+class AnthropicRequestFilter(RequestFilter):
+    wrappers = _CONTENT_WRAPPERS
+
+    def tool(self, tool, path: str) -> dict | None:
+        kind = tool.get("type") if isinstance(tool, dict) else None
+        if isinstance(kind, str) and _WEB_TOOL_TYPE(kind):
+            callers = tool.get("allowed_callers")
+            filter_key = "blocked_domains" if self.policy.block else "allowed_domains"
+            other_key = "allowed_domains" if self.policy.block else "blocked_domains"
+            domains = (
+                provider_domains(self.policy, tool.get(filter_key))
+                # Anthropic does not support combining allow and block filters.
+                if tool.get(other_key) in (None, [])
+                and (
+                    callers is None or isinstance(callers, list) and "direct" in callers
+                )
+                else []
+            )
+            if domains:
+                web_tool = {**tool, filter_key: domains, "allowed_callers": ["direct"]}
+                web_tool.pop(other_key, None)
+                return web_tool
+        if isinstance(tool, dict) and (
+            (isinstance(kind, str) and _CLIENT_TOOL_TYPE(kind))
+            or (kind in (None, "custom") and "input_schema" in tool)
+        ):
+            return tool
+        self.capabilities.append(f"{path}.type")
+        return None
+
+    def blocked_part(self, value: dict, path: str) -> str | None:
+        kind = value.get("type")
+        if kind in ("image", "document"):
+            source_path = f"{path}.source"
+            source = value.get("source") or {}
+            if not isinstance(source, dict):
+                return source_path
+            source_kind = source.get("type")
+            if source_kind == "content":
+                return self.blocked(source.get("content"), f"{source_path}.content")
+            if source_kind == "url" and self.blocked_url(source.get("url")):
+                return f"{source_path}.url"
+            if source_kind == "file":
+                return (
+                    f"{source_path}.file_id"
+                    if source.get("file_id")
+                    else f"{source_path}.type"
+                )
+            if source_kind not in ("base64", "text", "url"):
+                return f"{source_path}.type"
+
+        if kind in (
+            "container_upload",
+            "code_execution_output",
+            "bash_code_execution_output",
+        ) and value.get("file_id"):
+            return f"{path}.file_id"
+        if kind in self.wrappers:
+            return self.blocked(value.get("content"), f"{path}.content")
+        return None if kind in _SAFE_CONTENT_TYPES else f"{path}.type"
+
+
+def content_to_wire(content) -> str | list[dict]:
+    """Typed text/image content in Anthropic's native request shape."""
+    if isinstance(content, str):
+        return content
+    blocks = []
+    for part in content:
+        if isinstance(part, TextContentPart):
+            blocks.append({"type": "text", "text": part.text})
+            continue
+        metadata, separator, data = part.image_url.url.partition(",")
+        if separator and metadata.startswith("data:") and metadata.endswith(";base64"):
+            blocks.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": metadata[5:-7],
+                        "data": data,
+                    },
+                }
+            )
+        else:
+            blocks.append(
+                {
+                    "type": "image",
+                    "source": {"type": "url", "url": part.image_url.url},
+                }
+            )
+    return blocks
+
+
+def _text_block_offsets(blocks: list[str]) -> list[int] | None:
+    return list(accumulate(map(len, blocks[:-1]))) or None
 
 
 def parse_messages(body: dict) -> Messages:
@@ -76,8 +263,11 @@ def parse_messages(body: dict) -> Messages:
                 if isinstance(content, str)
                 else content or []
             )
-            state = [block for block in blocks if block["type"] in THINKING]
-            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            state = [
+                block for block in blocks if block["type"] not in ("text", "tool_use")
+            ]
+            state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
+            text = [b.get("text", "") for b in blocks if b.get("type") == "text"]
             reasoning = "".join(
                 b.get("thinking", "") for b in blocks if b.get("type") == "thinking"
             )
@@ -85,6 +275,7 @@ def parse_messages(body: dict) -> Messages:
                 ToolCall(
                     id=b.get("id", ""),
                     name=b.get("name", ""),
+                    namespace=b.get("toolset_name"),
                     arguments=json.dumps(b.get("input") or {}),
                 )
                 for b in blocks
@@ -92,7 +283,8 @@ def parse_messages(body: dict) -> Messages:
             ]
             prompt.append(
                 AssistantMessage(
-                    content=text or None,
+                    content="".join(text) or None,
+                    text_block_offsets=_text_block_offsets(text),
                     reasoning_content=reasoning or None,
                     tool_calls=calls or None,
                     provider_state=state or None,
@@ -122,29 +314,31 @@ def parse_messages(body: dict) -> Messages:
 def response_from_wire(message: AnthropicMessage) -> Response:
     """An Anthropic `Message` -> a vf `Response` (its content blocks folded into one assistant
     message: text -> content, thinking -> reasoning, tool_use -> tool calls)."""
-    data = message.model_dump()
-    blocks = data.get("content") or []
-    state = [block for block in blocks if block["type"] in THINKING]
+    state: list[dict] = []
     content: list[str] = []
     reasoning: list[str] = []
     calls: list[ToolCall] = []
-    for block in blocks:
-        kind = block.get("type")
-        if kind == "text":
-            content.append(block.get("text", ""))
-        elif kind == "thinking":
-            reasoning.append(block.get("thinking", ""))
-        elif kind == "tool_use":
+    for block in message.content:
+        if block.type not in ("text", "tool_use"):
+            # SDK-inserted defaults are absent when the native response is replayed.
+            state.append(block.model_dump(exclude_unset=True))
+        if block.type == "text":
+            content.append(block.text)
+        elif block.type == "thinking":
+            reasoning.append(block.thinking)
+        elif block.type == "tool_use":
             calls.append(
                 ToolCall(
-                    id=block.get("id", ""),
-                    name=block.get("name", ""),
-                    arguments=json.dumps(block.get("input") or {}),
+                    id=block.id,
+                    name=block.name,
+                    namespace=block.toolset_name,
+                    arguments=json.dumps(block.input or {}),
                 )
             )
-    finish: FinishReason = STOP_REASONS.get(data.get("stop_reason") or "")
+    state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
+    finish = STOP_REASONS.get(message.stop_reason or "")
     provider_usage = message.usage
-    output_details = data.get("usage", {}).get("output_tokens_details")
+    output_details = provider_usage.model_dump().get("output_tokens_details")
     # Anthropic reports three disjoint input buckets. Cache writes are uncached work;
     # cache reads are the reusable subset exposed separately by vf.Usage.
     usage = Usage(
@@ -160,11 +354,12 @@ def response_from_wire(message: AnthropicMessage) -> Response:
         cost=getattr(provider_usage, "cost", None),
     )
     return Response(
-        id=data.get("id", ""),
+        id=message.id,
         created=0,
-        model=data.get("model", ""),
+        model=message.model,
         message=AssistantMessage(
             content="".join(content) or None,
+            text_block_offsets=_text_block_offsets(content),
             reasoning_content="".join(reasoning) or None,
             tool_calls=calls or None,
             provider_state=state or None,
@@ -189,6 +384,11 @@ class AnthropicStreamParser(StreamParser):
         if event is None:
             return
         kind = event.get("type")
+        if kind == "error":
+            # HTTP 200 streams can fail in-band; preserve the provider's cause and IDs.
+            detail = event.get("error") or {}
+            status = ERROR_STATUSES.get(detail.get("type"), 502)
+            raise ProviderError(json.dumps(event), status_code=status)
         if kind == "message_start":
             self.message = event.get("message") or {}
         elif kind == "content_block_start":
@@ -206,21 +406,14 @@ class AnthropicStreamParser(StreamParser):
                 "signature_delta",
             ):
                 field_name = delta_type.removesuffix("_delta")
-                fields = self.block_parts.get(index)
-                if fields is None:
-                    fields = {}
-                    self.block_parts[index] = fields
-                parts = fields.get(field_name)
-                if parts is None:
-                    parts = [block.get(field_name, "")]
-                    fields[field_name] = parts
+                parts = self.block_parts.setdefault(index, {}).setdefault(
+                    field_name, [block.get(field_name, "")]
+                )
                 parts.append(delta.get(field_name, ""))
             elif delta_type == "input_json_delta":
-                parts = self.partial_json.get(index)
-                if parts is None:
-                    parts = []
-                    self.partial_json[index] = parts
-                parts.append(delta.get("partial_json", ""))
+                self.partial_json.setdefault(index, []).append(
+                    delta.get("partial_json", "")
+                )
         elif kind == "message_delta":
             self.message.update(
                 {
@@ -241,7 +434,9 @@ class AnthropicStreamParser(StreamParser):
         for index, parts in self.partial_json.items():
             self.blocks[index]["input"] = json.loads("".join(parts) or "{}")
         self.message["content"] = [self.blocks[index] for index in sorted(self.blocks)]
-        return response_from_wire(self.validate_response(self.message))
+        response = response_from_wire(self.validate_response(self.message))
+        response.raw = self.message
+        return response
 
 
 class ModdedUsage(AnthropicUsage):
@@ -256,23 +451,87 @@ class ModdedAnthropicMessage(AnthropicMessage):
     usage: ModdedUsage  # type: ignore[assignment]
 
 
-class AnthropicDialect(Dialect[dict, AnthropicMessage]):
+class AnthropicDialect(Dialect[AnthropicMessage]):
+    name = "anthropic_messages"
     sampling_fields = frozenset(
         {
             "temperature",
             "top_p",
             "top_k",
             "max_tokens",
+            "service_tier",
             "stop_sequences",
             "thinking",
             "tool_choice",
             "output_config",
         }
     )
-    routes = ("/v1/messages",)
-    aux_routes = ("/v1/messages/count_tokens",)
+    routes = ("/v1/messages", "/v1/v1/messages")
+    aux_routes = ("/v1/messages/count_tokens", "/v1/v1/messages/count_tokens")
     upstream_path = "/v1/messages"
     response_type = ModdedAnthropicMessage
+
+    def mediate_external_capabilities(
+        self, body: RawRequest, policy: NetworkPolicyConfig
+    ) -> tuple[RawRequest, list[str]]:
+        mediated = body
+        request_filter = AnthropicRequestFilter(policy)
+        capabilities = request_filter.capabilities
+
+        for key in ("container", "mcp_servers"):
+            if mediated.pop(key, None):
+                capabilities.append(key)
+
+        if (
+            request_filter.content(mediated, "system", "system")
+            and not mediated["system"]
+        ):
+            mediated.pop("system")
+
+        for message_index, message in enumerate(mediated.get("messages") or []):
+            if not isinstance(message, dict):
+                continue
+            request_filter.content(
+                message,
+                "content",
+                f"messages[{message_index}].content",
+            )
+
+        tools = request_filter.tools(mediated.get("tools"))
+        if "tools" in mediated:
+            mediated["tools"] = tools
+
+        choice = mediated.get("tool_choice")
+        valid_choice = choice is None
+        if isinstance(choice, dict):
+            kind = choice.get("type")
+            valid_choice = (
+                kind == "none"
+                or bool(tools)
+                and (
+                    kind in ("auto", "any")
+                    or kind == "tool"
+                    and any(tool.get("name") == choice.get("name") for tool in tools)
+                )
+            )
+        if not valid_choice:
+            capabilities.append(
+                "tool_choice.type" if isinstance(choice, dict) else "tool_choice"
+            )
+            mediated.pop("tool_choice", None)
+
+        if capabilities:
+            append_user_notice(
+                mediated.setdefault("messages", []),
+                blocked_urls=request_filter.blocked_urls,
+            )
+        return mediated, capabilities
+
+    def is_terminal_event(self, chunk: bytes) -> bool:
+        return any(
+            line.removeprefix(b"event:").strip() == b"message_stop"
+            for line in chunk.splitlines()
+        )
 
     def auth_headers(self, api_key: str) -> dict[str, str]:
         return {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
@@ -281,31 +540,145 @@ class AnthropicDialect(Dialect[dict, AnthropicMessage]):
         # The SDK sends the key as `x-api-key`; an ANTHROPIC_AUTH_TOKEN arrives as Bearer.
         return headers.get("x-api-key") or super().secret(headers)
 
-    def error_body(self, message: str) -> dict:
+    def error_body(self, message: str, *, status_code: int = 400) -> dict:
         return {
             "type": "error",
-            "error": {"type": "invalid_request_error", "message": message},
+            "error": {"type": _error_type(status_code), "message": message},
         }
 
-    def parse_request(self, body: dict) -> tuple[Messages, list[Tool] | None]:
+    def stream_keepalive(self, first: bool) -> bytes:
+        # Anthropic's own keepalive; its SDKs skip it anywhere in the stream.
+        return b'event: ping\ndata: {"type": "ping"}\n\n'
+
+    def stream_error(self, error: dict, *, status_code: int | None = None) -> bytes:
+        # Once HTTP 200 is committed, clients classify retries from the SSE error type.
+        if status_code is not None:
+            kind = _error_type(status_code)
+            error = {**error, "error": {**error.get("error", {}), "type": kind}}
+        # The Anthropic SDKs raise only on a named `error` event.
+        return b"event: error\ndata: " + json.dumps(error).encode() + b"\n\n"
+
+    def parse_request(self, body: RawRequest) -> Request:
+        native_tools = body.get("tools") or []
+        if not isinstance(native_tools, list) or any(
+            not isinstance(tool, dict) for tool in native_tools
+        ):
+            raise ValueError("tools must be an array of objects")
         tools = [
-            Tool(
-                name=t["name"],
-                description=t.get("description", ""),
-                parameters=t.get("input_schema", {}),
+            Tool.model_validate(
+                {k: v for k, v in t.items() if k != "input_schema"}
+                | {
+                    "name": t.get("name") or t.get("mcp_server_name") or t.get("type"),
+                    "type": "function"
+                    if t.get("type") in (None, "custom")
+                    else t["type"],
+                    "parameters": t.get("input_schema") or {},
+                }
             )
-            for t in body.get("tools") or []
-            if "input_schema" in t  # skip server tools (web_search etc.)
+            for t in native_tools
         ] or None
-        return parse_messages(body), tools
+        return Request(messages=parse_messages(body), tools=tools)
 
     def parse_response(self, response: AnthropicMessage) -> Response:
         return response_from_wire(response)
 
+    def rewrite_request(self, body: dict, before: Request, after: Request) -> None:
+        original = [
+            m for m in before.messages if isinstance(m, (UserMessage, ToolMessage))
+        ]
+        rewritten = [
+            m for m in after.messages if isinstance(m, (UserMessage, ToolMessage))
+        ]
+        targets: list[tuple[dict, dict | None]] = []
+        for native in body.get("messages", []):
+            if native.get("role") == "assistant":
+                continue
+            content = native.get("content")
+            if isinstance(content, str):
+                targets.append((native, None))
+                continue
+            blocks = content or []
+            targets.extend(
+                (native, block)
+                for block in blocks
+                if block.get("type") == "tool_result"
+            )
+            if any(block.get("type") != "tool_result" for block in blocks):
+                targets.append((native, None))
+
+        for (native, block), old, new in zip(targets, original, rewritten, strict=True):
+            if old == new:
+                continue
+            if block is not None:
+                block["content"] = content_to_wire(new.content)
+                continue
+            replacement = content_to_wire(new.content)
+            if isinstance(native.get("content"), str):
+                native["content"] = replacement
+                continue
+            replacement = (
+                [{"type": "text", "text": replacement}]
+                if isinstance(replacement, str)
+                else replacement
+            )
+            blocks = native.get("content") or []
+            updated = []
+            inserted = False
+            for current in blocks:
+                if current.get("type") == "tool_result":
+                    updated.append(current)
+                elif not inserted:
+                    updated.extend(replacement)
+                    inserted = True
+            native["content"] = updated
+
+    def rewrite_response(self, raw: dict, text: str) -> None:
+        raw["content"] = [{"type": "text", "text": text}]
+        raw["stop_reason"] = "end_turn"
+        raw["stop_sequence"] = None
+
+    def stream_events(self, raw: dict) -> list[bytes]:
+        def event(kind: str, payload: dict) -> bytes:
+            return f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
+
+        text = raw["content"][0]["text"]
+        head = {**raw, "content": [], "stop_reason": None, "stop_sequence": None}
+        if isinstance(usage := head.get("usage"), dict):
+            head["usage"] = {**usage, "output_tokens": 0}
+        return [
+            event("message_start", {"type": "message_start", "message": head}),
+            event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text},
+                },
+            ),
+            event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            event(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": raw.get("usage") or {},
+                },
+            ),
+            event("message_stop", {"type": "message_stop"}),
+        ]
+
     def stream_parser(self) -> StreamParser:
         return AnthropicStreamParser(self.validate_response)
 
-    def parse_sampling(self, body: dict) -> Sampling:
+    def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
         # Lift `output_config.effort` (where `apply_overrides` puts the eval's
         # reasoning effort) onto the typed knob; keep any other output-config keys.
@@ -317,28 +690,32 @@ class AnthropicDialect(Dialect[dict, AnthropicMessage]):
                 settings["output_config"] = config
             else:
                 settings.pop("output_config")
-        return Sampling.model_validate(settings)
+        return SamplingConfig.model_validate(settings)
 
-    def apply_overrides(self, body: dict, model: str, sampling: SamplingConfig) -> dict:
-        # Preserve native fields except the eval's model + sampling. `temperature`/`top_p` are
-        # authoritative (always dropped, the eval's applied if set); `max_tokens` is required by
-        # the API, so the program's is kept unless the eval sets one.
+    def apply_overrides(
+        self,
+        body: RawRequest,
+        model: str,
+        sampling: SamplingConfig,
+        *,
+        authoritative: bool = True,
+    ) -> RawRequest:
+        # Preserve native fields except `model` + `sampling`. When `authoritative`,
+        # `temperature`/`top_p` are dropped unless set in `sampling`; `max_tokens` is
+        # required by the API, so the caller's is kept unless `sampling` sets one.
         s = sampling.model_dump(exclude_none=True)
-        overrides: dict = {"model": model}
-        if "temperature" in s:
-            overrides["temperature"] = s["temperature"]
-        if "top_p" in s:
-            overrides["top_p"] = s["top_p"]
-        if "max_tokens" in s:
-            overrides["max_tokens"] = s["max_tokens"]
-        if "reasoning_effort" in s:
+        reasoning_effort = s.pop("reasoning_effort", None)
+        sampling_output_config = s.pop("output_config", None)
+        overrides: dict = {**s, "model": model}
+        if sampling_output_config is not None or reasoning_effort is not None:
             overrides["output_config"] = {
                 **dict(body.get("output_config") or {}),
-                "effort": s["reasoning_effort"],
+                **dict(sampling_output_config or {}),
             }
+            if reasoning_effort is not None:
+                overrides["output_config"]["effort"] = reasoning_effort
+        drop = ("temperature", "top_p") if authoritative else ()
         steered = {
-            k: v
-            for k, v in body.items()
-            if k not in ("temperature", "top_p") and k not in overrides
+            k: v for k, v in body.items() if k not in drop and k not in overrides
         }
         return {**steered, **overrides}

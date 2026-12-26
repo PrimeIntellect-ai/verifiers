@@ -3,22 +3,23 @@
 The interception server runs on the host. Local runtimes use a host-local URL directly or
 through their runtime translation; remote runtimes need the port published outward. A
 `Tunnel` supplies the bind address and exposes that host port as a public URL. It is the
-host-side counterpart to `Runtime.expose`, which publishes a port inside a sandbox.
+host-side bridge for services consumed by remote runtimes.
 """
 
 import contextlib
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import ClassVar, Generic, TypeVar
 
-from pydantic_config import BaseConfig
-
-
-class BaseTunnelConfig(BaseConfig):
-    """Base for the tunnel types — the discriminated union's common type. Per-type fields
-    live on the subclasses (custom's `url`/`port`)."""
-
+from verifiers.v1.configs.interception import BaseTunnelConfig
 
 ConfigT = TypeVar("ConfigT", bound=BaseTunnelConfig)
+
+HEALTH_PATH = "/vf/health"
+"""What a tunneled service answers 2xx on, so a tunnel can tell whether requests reach it.
+Not `/healthz`: Prime tunnels answer that themselves, without reaching the service. The
+answer closes its connection, so each probe needs a new one through the tunnel: a probe
+riding a kept-alive connection passes while new connections hang."""
 
 
 class Tunnel(ABC, Generic[ConfigT]):
@@ -33,6 +34,8 @@ class Tunnel(ABC, Generic[ConfigT]):
 
     def __init__(self, config: ConfigT | None = None) -> None:
         self.config = config
+        self.on_gone: Callable[[], None] | None = None
+        """Called if the URL has stopped working and can never work again."""
 
     @property
     def bind_port(self) -> int:

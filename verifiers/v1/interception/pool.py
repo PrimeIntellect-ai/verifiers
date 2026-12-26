@@ -6,40 +6,31 @@ is rate-capped per API token — so one-tunnel-per-rollout caps how wide a remot
 server) can fan out. Each shared `InterceptionServer` multiplexes rollouts behind one
 tunnel; the harness is unchanged, authenticating with a per-rollout secret the server routes
 by. Two shapes: `ElasticInterceptionPool` warms one server, then grows on demand (`multiplex`
-rollouts each, always prime tunnels — the only kind the framework can mint) and fits both the
-bounded eval runner and the env server's unbounded request load; `StaticInterceptionPool` is a
+rollouts each, always prime tunnels — the only kind the framework can mint) and fits both a
+bounded eval runner and an unbounded request load; `StaticInterceptionPool` is a
 fixed set of servers (each with its own tunnel choice, e.g. bring-your-own endpoints), balanced
 least-loaded.
 """
 
 import asyncio
 import contextlib
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Literal
 
-from pydantic import Field
-
-from verifiers.v1.interception.base import BaseInterceptionConfig, Interception, Slot
-from verifiers.v1.interception.server import (
-    InterceptionServer,
+from verifiers.v1.configs.interception import (
+    ElasticInterceptionPoolConfig,
     InterceptionServerConfig,
+    PrimeTunnelConfig,
+    StaticInterceptionPoolConfig,
 )
-from verifiers.v1.interception.tunnel import PrimeTunnelConfig
+from verifiers.v1.errors import TunnelError
+from verifiers.v1.interception.base import Interception, Slot
+from verifiers.v1.interception.server import InterceptionServer
 from verifiers.v1.session import RolloutSession
+from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.logging import get_logger, isolated
 
-logger = logging.getLogger(__name__)
-
-
-class StaticInterceptionPoolConfig(BaseInterceptionConfig):
-    """A fixed set of interception servers, each configured like a `server` type; rollouts
-    land on the least-loaded one. The shape for multiple bring-your-own endpoints (one
-    `custom` tunnel per server)."""
-
-    type: Literal["static"] = "static"
-    servers: list[InterceptionServerConfig] = Field(min_length=1)
-    """One entry per server, each with its own `tunnel` choice."""
+logger = get_logger(__name__)
 
 
 class StaticInterceptionPool(Interception):
@@ -48,12 +39,16 @@ class StaticInterceptionPool(Interception):
     operator's call (it's the shape for pre-provisioned/bring-your-own endpoints)."""
 
     def __init__(
-        self, config: StaticInterceptionPoolConfig, requires_tunnel: bool = False
+        self,
+        config: StaticInterceptionPoolConfig,
+        requires_tunnel: bool = False,
+        state_service_secrets: tuple[str, ...] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(requires_tunnel=requires_tunnel)
         self.config = config
         self.servers = [
-            InterceptionServer(server, requires_tunnel) for server in config.servers
+            InterceptionServer(server, requires_tunnel, state_service_secrets)
+            for server in config.servers
         ]
 
     async def start(self) -> None:
@@ -64,20 +59,22 @@ class StaticInterceptionPool(Interception):
     async def acquire(self, session: RolloutSession) -> AsyncIterator[Slot]:
         # server.acquire registers before its first yield, so concurrent acquires see the
         # updated load before choosing their own least-loaded server.
-        server = min(self.servers, key=lambda s: s.load)
+        server = None
+        least = None
+        for candidate in self.servers:
+            if not candidate.healthy:
+                continue
+            load = candidate.load
+            if least is None or load < least:
+                server, least = candidate, load
+                if not load:
+                    break
+        if server is None:
+            raise TunnelError(
+                "no interception servers left: all their tunnels are gone"
+            )
         async with server.acquire(session) as slot:
             yield slot
-
-
-class ElasticInterceptionPoolConfig(BaseInterceptionConfig):
-    """An eagerly warmed interception server, then more grown on demand: `multiplex`
-    rollouts share one server (and, behind a remote consumer, one prime tunnel). The default."""
-
-    type: Literal["elastic"] = "elastic"
-    multiplex: int = Field(32, ge=1)
-    """Rollouts that share one interception server (and tunnel). N concurrent rollouts use
-    ~N/multiplex servers + tunnels instead of one each — key past the per-token tunnel cap.
-    1 = a server (+ tunnel) per rollout."""
 
 
 class ElasticInterceptionPool(Interception):
@@ -89,10 +86,11 @@ class ElasticInterceptionPool(Interception):
         self,
         config: ElasticInterceptionPoolConfig | None = None,
         requires_tunnel: bool = False,
+        state_service_secrets: tuple[str, ...] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(requires_tunnel=requires_tunnel)
         self.config = config or ElasticInterceptionPoolConfig()
-        self.requires_tunnel = requires_tunnel
+        self.state_service_secrets = state_service_secrets
         self.servers: list[InterceptionServer] = []
         self._lock = asyncio.Lock()
         self._warm_task: asyncio.Task[InterceptionServer] | None = None
@@ -105,26 +103,72 @@ class ElasticInterceptionPool(Interception):
             self._warm_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._warm_task
+            self._warm_task = None
+        # Own live servers in one place. Register their exits only at shutdown so
+        # a long-lived pool doesn't keep every retired server and its clients alive.
+        for server in self.servers:
+            self.stack.push_async_exit(server)
+        self.servers.clear()
         await super().stop()
+
+    async def _retire(self, server: InterceptionServer) -> None:
+        try:
+            await server.stop()
+        except BaseException:
+            # A failed stop still gets its original second chance at pool shutdown.
+            self.stack.push_async_callback(server.stop)
+            raise
+
+    async def _free_retired(self) -> None:
+        """Stop retired servers whose rollouts have left. A rollout still on one is using
+        its client, so that server waits for a later call. Claimed one at a time and
+        shielded: cancelling mid-stop finishes the claimed server without orphaning
+        the rest or racing concurrent acquires."""
+        while (
+            server := next(
+                (s for s in self.servers if not s.healthy and s.load == 0), None
+            )
+        ) is not None:
+            self.servers.remove(server)
+            try:
+                await run_shielded(self._retire(server))
+            except Exception:
+                logger.warning(
+                    "Failed to stop a retired interception server", exc_info=True
+                )
+
+    def _pick(self) -> InterceptionServer | None:
+        limit = self.config.multiplex
+        for server in self.servers:
+            if server.healthy and server.load < limit:
+                return server
+        return None
 
     async def _server(self) -> InterceptionServer:
         """A server with spare capacity — reuse one under `multiplex`, else bring up a new
-        one (its own tunnel, on `stack`, torn down with the pool). Acquires hold `_lock`;
-        the warm task runs before they reach this path."""
-        for server in self.servers:
-            if server.load < self.config.multiplex:
-                return server
+        one with its own tunnel. Acquires hold the lock only when growing.
+        The warm task runs before they reach this path."""
+        await self._free_retired()
+        if (server := self._pick()) is not None:
+            return server
         # Pin prime explicitly — the only tunnel kind that can be minted on demand.
         server = InterceptionServer(
-            InterceptionServerConfig(tunnel=PrimeTunnelConfig()), self.requires_tunnel
+            InterceptionServerConfig(tunnel=PrimeTunnelConfig()),
+            self.requires_tunnel,
+            self.state_service_secrets,
         )
-        await self.stack.enter_async_context(server)
-        self.servers.append(server)
-        logger.info(
-            "interception pool: %d server(s), multiplex=%d",
-            len(self.servers),
-            self.config.multiplex,
-        )
+        # The pool outlives the rollout that grows it: its server (and the tasks the
+        # server starts) log without that rollout's scope.
+        with isolated():
+            # __aenter__ unwinds a partial start. From here either retirement
+            # or pool shutdown owns the exit.
+            await server.__aenter__()
+            self.servers.append(server)
+            logger.info(
+                "Grew interception pool to %d server(s) multiplex=%d",
+                len(self.servers),
+                self.config.multiplex,
+            )
         return server
 
     @asynccontextmanager
@@ -133,11 +177,17 @@ class ElasticInterceptionPool(Interception):
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._warm_task)
             self._warm_task = None
-        # Register under the lock so concurrent acquires see each other's load.
-        async with self._lock:
-            server = await self._server()
-            secret = server.register(session)
+        await self._free_retired()
+        # Fast path: register synchronously on a healthy server with spare capacity,
+        # without waiting behind another rollout bringing up a new tunnel.
+        if (server := self._pick()) is not None:
+            model_secret, state_secret = server.register(session)
+        else:
+            # Register under the lock so concurrent grows see each other's load.
+            async with self._lock:
+                server = await self._server()
+                model_secret, state_secret = server.register(session)
         try:
-            yield server.base_url, secret
+            yield server.base_url, model_secret, state_secret
         finally:
-            server.unregister(secret)
+            server.unregister(model_secret, state_secret)

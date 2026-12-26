@@ -1,74 +1,97 @@
-"""Codex reaches interception as a Responses API provider using the session secret.
+"""Run Codex through its App Server-backed ACP adapter."""
 
-The static musl binary runs in Linux containers without additional runtime dependencies.
-"""
+import hashlib
+import json
+import tomllib
+from pathlib import Path
+from typing import Literal
 
-import base64
-import logging
-import re
-import shlex
+import tomli_w
 
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
-from verifiers.v1.runtimes import ProgramResult, Runtime
-from verifiers.v1.trace import Trace
-from verifiers.v1.types import TextContentPart
+from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.node import NODE_BIN_DIR, NodePackages
+from verifiers.v1.harnesses.utils.install import remove_dir
+from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
+from verifiers.v1.trace import Trace
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
-# The provider id we register on the fly via `-c` overrides — arbitrary, internal to codex.
-PROVIDER = "intercept"
-# The env var codex reads the provider api key (its bearer = the session secret) from.
-KEY_VAR = "CODEX_INTERCEPT_KEY"
+ACP_VERSION = "2.16.1"
 
-CODEX_DIR = "/tmp/vf-codex"
-CODEX_BIN = f"{CODEX_DIR}/bin/codex"
-SKILLS_DIR = ".agents/skills"
-INSTALL = r"""
-set -e
-mkdir -p {dir}/bin
-command -v curl >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq curl >/dev/null; }
-case "$(uname -m)" in aarch64|arm64) arch=aarch64 ;; *) arch=x86_64 ;; esac
-triple="${arch}-unknown-linux-musl"
-curl -fsSL "https://github.com/openai/codex/releases/download/rust-v{version}/codex-${triple}.tar.gz" | tar -xz -C {dir}/bin
-mv "{dir}/bin/codex-${triple}" {bin}
-chmod +x {bin}
-"""
+GATE_HOOK = (Path(__file__).resolve().parent / "gate.mjs").read_text()
+GATE_HANDLER = {
+    "type": "command",
+    "command": f'{NODE_BIN_DIR}/node "$CODEX_HOME/tool-gate.mjs"',
+    "timeout": 120,
+    "async": False,
+}
 
 
 class CodexHarnessConfig(HarnessConfig):
-    version: str = "0.144.5"
-    """Codex release to install (the `rust-v<version>` GitHub release); pinned for reproducibility."""
+    # Codex accepts no other wire API:
+    # https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/model-provider-info/src/lib.rs#L122
+    dialect: Literal["responses"] = "responses"
+    version: PinnedVersion = "0.179.0"
+    """Codex release to install, pinned for reproducibility."""
+    code_mode: bool = False
+    """Enable Code Mode when the model's metadata does not select its tool mode."""
     multi_agent: bool = False
     """Enable Codex's native multi-agent v2 tools."""
+    web_search: Literal["disabled", "cached", "live"] = "cached"
+    """Codex's native web search tool (Codex's own `web_search` setting). Defaults to
+    Codex's own `"cached"` mode; set `"disabled"` for self-hosted providers (vLLM,
+    Dynamo) that reject the Responses `web_search` tool."""
 
 
-class CodexHarness(Harness[CodexHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = False  # TODO
-    SUPPORTS_MCP = False  # TODO
-    SUPPORTS_RESUME = True
+class CodexHarness(ACPHarness[CodexHarnessConfig]):
+    APPENDS_SYSTEM_PROMPT = True
+    SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    def acp_turn_result(self, trace: Trace, result: ACPTurn) -> None:
+        # codex-acp returns terminal failures in metadata with stop_reason=end_turn; a
+        # `warning` is a retry it already recovered from.
+        failure = (
+            result.response_metadata.get("jetbrains", {})
+            .get("air", {})
+            .get("sessionFailure")
+        )
+        if failure and failure["severity"] == "error":
+            raise RuntimeError(f"Codex {failure['category']}: {failure['title']}")
+
+    @property
+    def _packages(self) -> NodePackages:
+        return NodePackages(
+            f"/var/tmp/vf-codex-{self.config.version}-{ACP_VERSION}", "acp"
+        )
 
     async def setup(self, runtime: Runtime) -> None:
-        await self.install_skills(runtime, SKILLS_DIR)
-        logger.info("codex: ensuring codex %s is installed", self.config.version)
-        script = (
-            INSTALL.replace("{version}", self.config.version)
-            .replace("{dir}", CODEX_DIR)
-            .replace("{bin}", CODEX_BIN)
+        logger.debug(
+            "Ensuring Codex %s and codex-acp %s are installed",
+            self.config.version,
+            ACP_VERSION,
         )
-        ensure = shlex.quote(f"[ -x {CODEX_BIN} ] || ({script})")
-        # Shared local runtimes may provision concurrently; only the first downloads.
-        guarded = (
-            f"mkdir -p {CODEX_DIR} && flock {CODEX_DIR}/install.lock sh -c {ensure}"
+        await self._packages.install(
+            runtime,
+            {
+                "codex-acp": f"@agentclientprotocol/codex-acp@{ACP_VERSION}",
+                "codex": f"@openai/codex@{self.config.version}",
+            },
+            label="codex",
+            env=self.config.resolved_env,
+            # Pin the adapter's bundled CLI across minor versions as well.
+            overrides={
+                "@agentclientprotocol/codex-acp": {"@openai/codex": self.config.version}
+            },
         )
-        install = await runtime.run(["sh", "-c", guarded], {})
-        if install.exit_code != 0:
-            raise RuntimeError(f"codex install failed: {install.stderr.strip()[-500:]}")
+        await super().setup(runtime)
 
-    async def launch(
+    async def prepare_acp(
         self,
         ctx: ModelContext,
         trace: Trace,
@@ -77,193 +100,128 @@ class CodexHarness(Harness[CodexHarnessConfig]):
         secret: str,
         mcp_urls: dict[str, str],
         data: TaskData,
-    ) -> ProgramResult:
-        task = data
-        if (
-            task.system_prompt is not None
-            and task.prompt is not None
-            and not isinstance(task.prompt, str)
-        ):
-            system_prompt, prompt = task.system_prompt, task.prompt
-        else:
-            system_prompt, prompt = self.resolve_prompt(task)
-        image_args: list[str] = []
-        image_dir = f".vf-codex-images-{trace.id}"
-        if prompt is not None and not isinstance(prompt, str):
-            # Codex seeds one initial turn, so Messages system text joins its prompt.
-            texts = [system_prompt] if system_prompt else []
-            image_index = 0
-            for message in prompt:
-                if message.role not in ("system", "user"):
-                    raise ValueError(
-                        "codex exec only supports system and user initial messages"
-                    )
-                parts = (
-                    [TextContentPart(text=message.content)]
-                    if isinstance(message.content, str)
-                    else message.content
-                )
-                for part in parts:
-                    if isinstance(part, TextContentPart):
-                        texts.append(part.text)
-                        continue
-                    metadata, separator, encoded = part.image_url.url.partition(",")
-                    media_type, *parameters = metadata.removeprefix("data:").split(";")
-                    if (
-                        not separator
-                        or not metadata.startswith("data:image/")
-                        or not any(p.lower() == "base64" for p in parameters)
-                    ):
-                        raise ValueError(
-                            "codex image prompts require base64 data:image URLs"
-                        )
-                    extension = re.sub(
-                        r"[^a-zA-Z0-9]+", "_", media_type.removeprefix("image/")
-                    ).strip("_")
-                    path = f"{image_dir}/image_{image_index}.{extension or 'image'}"
-                    await runtime.write(path, base64.b64decode(encoded))
-                    image_args += ["-i", path]
-                    image_index += 1
-            prompt = "\n\n".join(texts)
-        argv = [
-            CODEX_BIN,
-            "exec",
-            *self._config_args(ctx, endpoint),
-            *image_args,
-            "--",
-            prompt,
-        ]
-        try:
-            return await runtime.run_program(
-                argv, await self._env(trace, runtime, secret)
-            )
-        finally:
-            if image_args:
-                try:
-                    await runtime.run(["rm", "-rf", image_dir], {})
-                except Exception:
-                    # Runtime teardown is the fallback; preserve the rollout result.
-                    logger.warning(
-                        "failed to clean up Codex prompt images", exc_info=True
-                    )
+    ) -> ACPConfig:
+        system_prompt, prompt = self.resolve_prompt(data)
+        env = await self.build_env(ctx, trace, runtime, endpoint, secret, mcp_urls)
+        return ACPConfig(
+            env=env,
+            command=self._packages.command("codex-acp"),
+            prompt=prompt,
+            # Codex reads MCP servers from the config written by build_env().
+            mcp_urls={},
+            system_prompt=system_prompt,
+            # An untitled session starts a separate model turn to generate a UI title.
+            session_title=f"Verifiers rollout {trace.id}",
+            client_capabilities={
+                "_meta": {
+                    "jetbrains": {
+                        "air": {
+                            "version": 1,
+                            "capabilities": ["sessionFailure"],
+                        }
+                    }
+                }
+            },
+        )
 
-    async def resume(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-        messages,
-    ) -> ProgramResult:
-        """Native continuation: `codex exec resume --last` re-opens the session the
-        previous segment recorded — codex's own context, compaction included — and
-        takes the user's next turn. Nothing is replayed into its prompt (replaying
-        our view of the conversation would fight codex's own session state, which is
-        exactly why the default relaunch-resume is wrong for it). The rollout's
-        per-trace `CODEX_HOME` (see `_env`) makes `--last` unambiguous even when a
-        borrowed runtime hosts several rollouts."""
-        texts: list[str] = []
-        for message in messages:
-            if message.role != "user":
-                raise ValueError("codex resume takes user turns only")
-            parts = (
-                [TextContentPart(text=message.content)]
-                if isinstance(message.content, str)
-                else message.content
-            )
-            for part in parts:
-                if not isinstance(part, TextContentPart):
-                    raise ValueError(
-                        "codex resume supports text user turns only (images go in "
-                        "the opening prompt)"
-                    )
-                texts.append(part.text)
-        if trace.num_turns == 0:
-            return await self.launch(
-                ctx,
-                trace,
-                runtime,
-                endpoint,
-                secret,
-                mcp_urls,
-                data.model_copy(update={"prompt": messages}),
-            )
-        argv = [
-            CODEX_BIN,
-            "exec",
-            "resume",
-            "--last",
-            *self._config_args(ctx, endpoint),
-            "--",
-            "\n\n".join(texts),
-        ]
-        return await runtime.run_program(argv, await self._env(trace, runtime, secret))
+    async def gate_tools(
+        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
+    ) -> None:
+        # Codex asks its ACP client only when a command escapes the sandbox, and never in
+        # full access, so the gate is a PreToolUse hook instead.
+        await runtime.write(
+            f"{config.env['CODEX_HOME']}/tool-gate.mjs",
+            GATE_HOOK.replace("__URL__", json.dumps(url))
+            .replace("__SECRET__", json.dumps(secret))
+            .encode(),
+        )
+        # Codex keys hook trust by the config's canonical path, resolving symlinks.
+        home = await runtime.run(
+            ["sh", "-c", 'cd "$1" && pwd -P', "tool-gate", config.env["CODEX_HOME"]],
+            {},
+        )
+        if home.exit_code:
+            raise RuntimeError(f"could not resolve Codex home: {home.stderr}")
+        path = f"{home.stdout.strip()}/config.toml"
+        settings = tomllib.loads((await runtime.read(path)).decode())
+        # User hooks require a hash of Codex's normalized definition. Keeping the
+        # definition and its trust entry in this rollout's home avoids shared state.
+        identity = {"event_name": "pre_tool_use", "hooks": [GATE_HANDLER]}
+        digest = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        settings["hooks"] = {
+            "PreToolUse": [{"hooks": [GATE_HANDLER]}],
+            "state": {f"{path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"}},
+        }
+        await runtime.write(path, tomli_w.dumps(settings).encode())
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        home = self._home(trace)
-        result = await runtime.run(["rm", "-rf", home], {})
-        if result.exit_code != 0:
-            raise RuntimeError(
-                f"failed to clean up Codex home: {result.stderr.strip()[-500:]}"
-            )
+        await remove_dir(runtime, self.trace_home(trace), "Codex home")
 
     @staticmethod
-    def _home(trace: Trace) -> str:
+    def trace_home(trace: Trace) -> str:
         return f"/tmp/vf-codex-home-{trace.id}"
 
-    async def _env(self, trace: Trace, runtime: Runtime, secret: str) -> dict[str, str]:
-        # codex authenticates to the interception server with the session secret (its
-        # provider api key) and posts Responses calls to `{endpoint}/responses`. The
-        # per-trace CODEX_HOME scopes its recorded sessions to this rollout, so
-        # `exec resume --last` continues THIS exchange and never a neighbor's.
-        # codex refuses a home that doesn't exist, so make it before every segment.
-        home = self._home(trace)
-        await runtime.run(["mkdir", "-p", home], {})
+    async def build_env(
+        self,
+        ctx: ModelContext,
+        trace: Trace,
+        runtime: Runtime,
+        endpoint: str,
+        secret: str,
+        mcp_urls: dict[str, str],
+    ) -> dict[str, str]:
+        home = self.trace_home(trace)
+        await self.install_skills(runtime, f"{home}/skills")
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
+        # The app server and its ACP sessions must start with the same provider.
+        settings = {
+            "model_provider": "custom-gateway",
+            "model_providers": {
+                "custom-gateway": {
+                    "name": "Verifiers",
+                    "base_url": endpoint,
+                    "wire_api": "responses",
+                    "env_key": "CODEX_INTERCEPT_KEY",
+                    "http_headers": {"X-Client-Feature-ID": "codex"},
+                }
+            },
+            "features": {"mcp_2026_07_28": True},
+            "web_search": self.config.web_search,
+            "mcp_servers": {
+                name: {
+                    "url": url,
+                    "required": True,
+                    "omit_tools_from": ["deferred", "code_mode"],
+                    "http_headers": mcp_headers.get(name, {}),
+                    "startup_timeout_sec": 60.0,
+                    "tool_timeout_sec": self.config.tool_timeout,
+                }
+                for name, url in mcp_urls.items()
+            },
+        }
+        await runtime.write(f"{home}/config.toml", tomli_w.dumps(settings).encode())
+
+        features: dict[str, object] = {
+            "apps": False,
+            "plugins": False,
+            "code_mode": self.config.code_mode,
+            "multi_agent": False,
+            "multi_agent_v2": {"enabled": self.config.multi_agent},
+            **{tool: False for tool in self.config.disabled_tools or []},
+        }
+        config = {
+            "model": ctx.model,
+            "features": features,
+        }
         return {
             **self.config.resolved_env,
-            KEY_VAR: secret,
+            # A rollout has no interactive composer that needs suggested follow-ups.
+            "CODEX_ACP_PROMPT_SUGGESTIONS": "false",
+            "CODEX_CONFIG": json.dumps(config),
             "CODEX_HOME": home,
+            "CODEX_INTERCEPT_KEY": secret,
+            "INITIAL_AGENT_MODE": "agent-full-access",
+            "NO_BROWSER": "1",
         }
-
-    def _config_args(self, ctx: ModelContext, endpoint: str) -> list[str]:
-        # Values are Codex feature names such as `shell_tool`; Codex owns validation.
-        # https://developers.openai.com/codex/config-reference#features
-        tool_config = [
-            arg
-            for tool in self.config.disabled_tools or []
-            for arg in ("--disable", tool)
-        ]
-        # `-c` values parse as TOML, falling back to a raw string (so the url / `responses`
-        # come through literally); `requires_openai_auth=false` parses as a bool.
-        return [
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-            # Apps/plugins can flip on remotely and advertise definitions custom providers reject.
-            "--disable",
-            "apps",
-            "--disable",
-            "plugins",
-            "--disable",
-            "multi_agent",
-            # Preserve any user-supplied multi-agent v2 tool and limit settings.
-            "-c",
-            f"features.multi_agent_v2.enabled={str(self.config.multi_agent).lower()}",
-            "-m",
-            ctx.model,
-            "-c",
-            f"model_provider={PROVIDER}",
-            "-c",
-            f"model_providers.{PROVIDER}.name={PROVIDER}",
-            "-c",
-            f"model_providers.{PROVIDER}.base_url={endpoint}",
-            "-c",
-            f"model_providers.{PROVIDER}.env_key={KEY_VAR}",
-            "-c",
-            f"model_providers.{PROVIDER}.wire_api=responses",
-            "-c",
-            f"model_providers.{PROVIDER}.requires_openai_auth=false",
-            *tool_config,
-        ]

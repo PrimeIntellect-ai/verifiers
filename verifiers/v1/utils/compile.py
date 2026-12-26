@@ -1,20 +1,19 @@
 """Task x agent fit: what refuses before any work happens. `Agent.run` applies
-these per run, on the task the agent actually receives; `SingleAgentEnv` applies
-them at construction where the pairing is statically decidable."""
+these per run, on the task the agent actually receives."""
 
-import logging
 from collections.abc import Collection
 
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import Harness
 from verifiers.v1.runtimes import (
-    NetworkPolicyConfig,
     RuntimeConfig,
-    SubprocessConfig,
-    runtime_is_local,
+    backend_cls,
 )
 from verifiers.v1.task import Task
+from verifiers.v1.utils.artifacts import validate_artifact_mounts
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def resolve_runtime_config(
@@ -22,37 +21,41 @@ def resolve_runtime_config(
 ) -> RuntimeConfig:
     """Resolve a task's runtime config from `base`: inject the task's `image` (an
     image needs a container — refuse subprocess), apply its network policy, `workdir`,
-    and requested `resources` where the runtime supports them. Precedence: cli/toml >
-    task > default except that restrictions compose; an unsupported resource warns once
-    (deduped via `warned`)."""
+    and requested `resources` where the runtime supports them. A task image overrides the
+    runtime image. Workdir and resource requests only replace default values."""
     config = base
     updates: dict = {}
     if task.data.image is not None:
-        if isinstance(config, SubprocessConfig):
+        if not backend_cls(config).SUPPORTS_TASK_IMAGES:
             raise ValueError(
-                f"task {task.data.idx!r} requires image {task.data.image!r}, but the subprocess "
-                "runtime has no container; use the docker or prime runtime"
+                f"task {task.data.idx!r} requires image {task.data.image!r}, but the "
+                f"{config.type} runtime cannot run images; use a supported runtime"
             )
         updates["image"] = task.data.image
     workdir_spec = type(config).model_fields.get("workdir")
     if (
         task.data.workdir is not None
         and workdir_spec is not None
-        and getattr(config, "workdir") == workdir_spec.default
+        and config.workdir == workdir_spec.default
     ):
         updates["workdir"] = task.data.workdir
-    task_network_policy = "*" not in task.data.network_allow or bool(
-        task.data.network_block
-    )
-    if task_network_policy:
+    if (
+        task.data.agent_user is not None
+        and not backend_cls(config).SUPPORTS_USER_SWITCHING
+    ):
+        raise ValueError(
+            f"task {task.data.idx!r} runs its agent as {task.data.agent_user!r}, but "
+            f"the {config.type} runtime cannot run as another user; use a supported "
+            "runtime"
+        )
+    if task.data.network.network_restricted:
         if not isinstance(config, NetworkPolicyConfig):
             raise ValueError(
                 f"task {task.data.idx!r} requires a network policy, but the "
-                f"{config.type} runtime does not support framework-aware policies"
+                f"{config.type} runtime does not enforce network policies; use a "
+                "supported runtime"
             )
-        config = config.with_task_network_policy(
-            task.data.network_allow, task.data.network_block
-        )
+        config = config.with_task_network_policy(task.data.network)
     for resource, value in task.data.resources.model_dump(exclude_none=True).items():
         spec = type(config).model_fields.get(resource)
         if spec is None:
@@ -60,16 +63,15 @@ def resolve_runtime_config(
             if warned is not None and key not in warned:
                 warned.add(key)
                 logger.warning(
-                    "runtime %r doesn't support resource %r; ignoring it",
-                    config.type,
+                    "Ignoring resource %s - the %s runtime does not support it",
                     resource,
+                    config.type,
                 )
-        elif (
-            getattr(config, resource) == spec.default
-        ):  # still the default → task may set it
+        elif getattr(config, resource) == spec.default:
             updates[resource] = value
-        # else: cli/toml changed it from the default → it wins over the task
-    return config.model_copy(update=updates) if updates else config
+    config = config.model_copy(update=updates) if updates else config
+    validate_artifact_mounts(config, (a.source for a in task.data.artifacts))
+    return config
 
 
 def validate_pairing(
@@ -77,18 +79,19 @@ def validate_pairing(
     task_cls: type[Task],
     runtime_config: RuntimeConfig,
     *,
-    shared_tools: Collection = (),
+    tools: Collection = (),
 ) -> None:
     """Reject an impossible harness/task/runtime combination before any work happens.
-    Every check reads class-level facts, so a failure holds for every row the task
-    class can carry. For `shared_tools` only emptiness matters — declarations and
-    live servers alike mean MCP is in play. (Hosting a user is interaction-scoped,
-    not task-scoped — `Agent.interaction` checks the harness can resume an exchange.)"""
-    if not harness.SUPPORTS_MCP and (task_cls.tools or shared_tools):
+    A failure holds for every row the task class can carry. For `tools` only
+    emptiness matters — task-declared and shared servers alike mean MCP is in play.
+    (Hosting a user is interaction-scoped, not task-scoped — `Agent.interaction`
+    checks the harness can resume an exchange.)"""
+    if not harness.SUPPORTS_MCP and tools:
         raise ValueError(
-            f"Harness {harness.config.id!r} does not support MCP tools, but "
-            f"{task_cls.__name__} exposes tool servers (MCP). Run it with a harness that "
-            f"supports MCP (e.g. --env.agent.harness.id bash), or use tasks without tools."
+            f"Harness {harness.config.id!r} does not support MCP tools, but the run "
+            f"serves some ({task_cls.__name__}'s or the taskset's shared servers). Run "
+            f"it with a harness that supports MCP (e.g. --env.agent.harness.id bash), "
+            f"or use tasks without tools."
         )
     if not harness.SUPPORTS_SKILLS and harness.config.skills:
         raise ValueError(
@@ -96,37 +99,16 @@ def validate_pairing(
             "`skills` is set. Run them with a harness whose program discovers "
             "skills (e.g. --env.agent.harness.id claude-code)."
         )
-    if harness.NEEDS_CONTAINER and isinstance(runtime_config, SubprocessConfig):
+    container = backend_cls(runtime_config).SUPPORTS_TASK_IMAGES
+    if harness.NEEDS_CONTAINER and not container:
         raise ValueError(
             f"Harness {harness.config.id!r} needs a container runtime "
-            "(NEEDS_CONTAINER), but this run resolves to the subprocess runtime; "
-            "use --env.agent.runtime.type docker or prime."
+            f"(NEEDS_CONTAINER), but this run resolves to the {runtime_config.type} "
+            "runtime; use a supported runtime."
         )
-    if task_cls.NEEDS_CONTAINER and isinstance(runtime_config, SubprocessConfig):
+    if task_cls.NEEDS_CONTAINER and not container:
         raise ValueError(
             f"{task_cls.__name__} needs a container runtime (NEEDS_CONTAINER), but "
-            "this run resolves to the subprocess runtime; use "
-            "--env.<agent>.runtime.type docker or prime."
+            f"this run resolves to the {runtime_config.type} runtime; use a "
+            "supported runtime."
         )
-
-
-def cap_remote_harness_timeout(
-    harness_timeout: float | None, runtime_config: RuntimeConfig, task: Task
-) -> float | None:
-    """Remote sandboxes live at most 24 hours: cap the harness timeout there (with a
-    warning) so a long run times out cleanly instead of the provider killing the box
-    mid-run."""
-    if (
-        harness_timeout is not None
-        and harness_timeout > 24 * 60 * 60
-        and not runtime_is_local(runtime_config)
-    ):
-        logger.warning(
-            "task %r resolves to a %.1f-hour harness timeout, but %s sandboxes have a "
-            "maximum lifetime of 24 hours; capping it at 24 hours",
-            task.data.idx,
-            harness_timeout / (60 * 60),
-            runtime_config.type,
-        )
-        return 24 * 60 * 60
-    return harness_timeout

@@ -1,19 +1,16 @@
 """The judge plugin's config: an endpoint plus prompt/scoring knobs, and the
 `judges` entries plugged into a task config."""
 
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, SerializeAsAny, model_validator
+from pydantic import BaseModel, FiniteFloat, SerializeAsAny
 
-from verifiers.v1.clients import BaseClientConfig
-from verifiers.v1.types import ID, SamplingConfig
-from verifiers.v1.utils.install import env_name
-
-
-class JudgeSamplingConfig(SamplingConfig):
-    pass
+from verifiers.v1.configs.client import BaseClientConfig
+from verifiers.v1.configs.harness import ID
+from verifiers.v1.configs.sampling import SamplingConfig
 
 
 class JudgeConfig(BaseClientConfig):
@@ -21,18 +18,11 @@ class JudgeConfig(BaseClientConfig):
     """Plugin id; empty for a judge called directly by task code."""
     name: str = ""
     """Reward key override for a plugged judge."""
-    weight: float = 1.0
-    model: str = "openai/gpt-5.4-nano"
-    sampling: JudgeSamplingConfig = JudgeSamplingConfig()
-    prompt: str | None = None
-    prompt_file: Path | None = None
-    """Prompt file override, mutually exclusive with `prompt`."""
-
-    @model_validator(mode="after")
-    def check_prompt_source(self) -> "JudgeConfig":
-        if self.prompt is not None and self.prompt_file is not None:
-            raise ValueError("set `prompt` or `prompt_file`, not both")
-        return self
+    weight: FiniteFloat = 1.0
+    model: str = "openai/gpt-6-luna"
+    sampling: SamplingConfig = SamplingConfig()
+    prompt: Path | None = None
+    """File whose text overrides the judge's default prompt template."""
 
 
 Judges = list[SerializeAsAny[JudgeConfig]]
@@ -40,11 +30,11 @@ Judges = list[SerializeAsAny[JudgeConfig]]
 
 
 def judge_key(config: JudgeConfig) -> str:
-    return config.name or env_name(config.id)
+    return config.name or config.id
 
 
 def resolve_judges(entries: Sequence[Any]) -> list[JudgeConfig]:
-    from verifiers.v1.loaders import judge_config_type
+    from verifiers.v1.utils.loaders import judge_config_type
 
     resolved = []
     for entry in entries:
@@ -52,7 +42,7 @@ def resolve_judges(entries: Sequence[Any]) -> list[JudgeConfig]:
         if not raw.get("id"):
             raise ValueError(
                 "each `judges` entry needs an `id` (a judge plugin: `reference`, "
-                "`rubric`, a local package, or a hub `org/name` package)"
+                "`rubric`, `decision`, or an installed package)"
             )
         resolved.append(judge_config_type(raw["id"]).model_validate(raw))
     return resolved
@@ -63,10 +53,10 @@ def check_judges(entries: Sequence[JudgeConfig]) -> None:
         if not entry.id:
             raise ValueError(
                 "each `judges` entry needs an `id` (a judge plugin: `reference`, "
-                "`rubric`, a local package, or a hub `org/name` package)"
+                "`rubric`, `decision`, or an installed package)"
             )
-    keys = [judge_key(entry) for entry in entries]
-    if duplicates := {key for key in keys if keys.count(key) > 1}:
+    keys = Counter(map(judge_key, entries))
+    if duplicates := [key for key, count in keys.items() if count > 1]:
         raise ValueError(
             f"`judges` entries share a reward key {sorted(duplicates)}; set a "
             "distinct `name` on each to keep both verdicts"

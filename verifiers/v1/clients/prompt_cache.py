@@ -1,0 +1,287 @@
+"""Gateway-side prompt-cache markers for Anthropic models.
+
+Anthropic has no implicit prompt cache: a request only caches content when a
+block carries ``cache_control``. Verifiers relays harness-native bodies, and
+many harnesses send no marker, so Claude traffic through Prime Inference or
+OpenRouter pays full input price. When the caller sends no marker, mark the
+static prefix (last custom tool and last system/developer block) that repeats
+across rollouts; multi-turn requests also mark the latest message.
+
+Markers default to the five-minute cache (no ``ttl``). Set
+``cache_retention = "long"`` on the eval client, or ``PI_CACHE_RETENTION=long``,
+to emit ``ttl: "1h"`` instead; one-hour writes cost twice as much. ``"none"``
+disables injection entirely. Any caller marker wins over generation here.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from verifiers.v1.dialects.base import Dialect
+
+CacheRetention = Literal["none", "short", "long"]
+
+_CACHE_MARKERS = frozenset({"cache_control", "prompt_cache_breakpoint"})
+_ANTHROPIC_BLOCK_TYPES = frozenset({"text", "image", "tool_result", "document"})
+
+
+def _has_marker(value: Any) -> bool:
+    return isinstance(value, Mapping) and not _CACHE_MARKERS.isdisjoint(value)
+
+
+def _content_has_marker(content: Any) -> bool:
+    if isinstance(content, list):
+        return any(map(_has_marker, content))
+    return _has_marker(content)
+
+
+def _has_caller_marker(body: Mapping[str, Any]) -> bool:
+    """Only scan positions where Anthropic honors cache markers.
+
+    Tool-use inputs, tool arguments, metadata, and JSON schemas can contain a
+    ``cache_control`` key without being prompt-cache markers.
+    """
+    if _has_marker(body):
+        return True
+    if _content_has_marker(body.get("system")):
+        return True
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, Mapping):
+                continue
+            if _has_marker(message):
+                return True
+            content = message.get("content")
+            if _content_has_marker(content):
+                return True
+            if isinstance(content, list):
+                for block in content:
+                    if (
+                        isinstance(block, Mapping)
+                        and block.get("type") == "tool_result"
+                        and _content_has_marker(block.get("content"))
+                    ):
+                        return True
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if _has_marker(tool):
+                return True
+    return False
+
+
+def resolve_cache_retention(
+    cache_retention: CacheRetention | None,
+) -> CacheRetention:
+    """Use the explicit setting, then PI_CACHE_RETENTION, defaulting to short."""
+    if cache_retention is not None:
+        return cache_retention
+    env = os.environ.get("PI_CACHE_RETENTION", "").strip().casefold()
+    if env in {"none", "short", "long"}:
+        return env
+    return "short"
+
+
+def _cache_marker(retention: CacheRetention) -> dict[str, str]:
+    marker = {"type": "ephemeral"}
+    if retention == "long":
+        marker["ttl"] = "1h"
+    return marker
+
+
+def _is_anthropic_model(body: Mapping[str, Any]) -> bool:
+    model = body.get("model")
+    return isinstance(model, str) and model.casefold().startswith("anthropic/")
+
+
+def _is_gateway(base_url: str) -> bool:
+    hostname = urlsplit(base_url).hostname
+    if hostname is None:
+        return False
+    host = hostname.casefold()
+    return host in {"openrouter.ai", "pinference.ai"} or host.endswith(
+        (".openrouter.ai", ".pinference.ai")
+    )
+
+
+def _mark_last_tool(
+    body: dict[str, Any], *, anthropic: bool, marker: dict[str, str]
+) -> bool:
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return False
+    for index in range(len(tools) - 1, -1, -1):
+        tool = tools[index]
+        if not isinstance(tool, dict):
+            continue
+        if anthropic:
+            # Server tools (web search, computer use, ...) do not accept a
+            # cache marker; fall back to the last custom tool.
+            tool_type = tool.get("type")
+            if (tool_type is not None and tool_type != "custom") or "name" not in tool:
+                continue
+        elif tool.get("type") != "function":
+            continue
+        updated = list(tools)
+        updated[index] = {**tool, "cache_control": dict(marker)}
+        body["tools"] = updated
+        return True
+    return False
+
+
+def _mark_last_block(
+    message: dict[str, Any],
+    marker: dict[str, str],
+    block_types: frozenset[str] = frozenset({"text"}),
+) -> dict | None:
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        return {
+            **message,
+            "content": [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": dict(marker),
+                }
+            ],
+        }
+    if not isinstance(content, list):
+        return None
+    for index in range(len(content) - 1, -1, -1):
+        block = content[index]
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if not isinstance(block_type, str) or block_type not in block_types:
+            continue
+        if block_type == "text" and not (
+            isinstance(block.get("text"), str) and block["text"]
+        ):
+            continue
+        updated = list(content)
+        updated[index] = {**block, "cache_control": dict(marker)}
+        return {**message, "content": updated}
+    return None
+
+
+def _leading_instruction_indices(messages: list[Any]) -> range:
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") not in (
+            "system",
+            "developer",
+        ):
+            return range(index)
+    return range(len(messages))
+
+
+def _has_chat_history(messages: list[Any]) -> bool:
+    user_turns = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if not isinstance(role, str):
+            continue
+        if role == "user":
+            user_turns += 1
+            if user_turns > 1:
+                return True
+        elif role in {"assistant", "tool"}:
+            return True
+    return False
+
+
+def _mark_chat(body: dict[str, Any], marker: dict[str, str]) -> bool:
+    applied = _mark_last_tool(body, anthropic=False, marker=marker)
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return applied
+
+    updated_messages = None
+    for index in reversed(_leading_instruction_indices(messages)):
+        marked = _mark_last_block(messages[index], marker)
+        if marked is not None:
+            updated_messages = messages.copy()
+            updated_messages[index] = marked
+            break
+
+    last_message = messages[-1]
+    if (
+        isinstance(last_message, dict)
+        and last_message.get("role") in ("user", "tool")
+        and _has_chat_history(messages)
+    ):
+        marked = _mark_last_block(last_message, marker)
+        if marked is not None:
+            if updated_messages is None:
+                updated_messages = messages.copy()
+            updated_messages[-1] = marked
+
+    if updated_messages is not None:
+        body["messages"] = updated_messages
+        return True
+    return applied
+
+
+def _mark_anthropic_messages(body: dict[str, Any], marker: dict[str, str]) -> bool:
+    applied = _mark_last_tool(body, anthropic=True, marker=marker)
+
+    system = _mark_last_block({"content": body.get("system")}, marker)
+    if system is not None:
+        body["system"] = system["content"]
+        applied = True
+
+    messages = body.get("messages")
+    if (
+        isinstance(messages, list)
+        and len(messages) > 1
+        and isinstance(messages[-1], dict)
+        and messages[-1].get("role") == "user"
+        and any(isinstance(messages[i], dict) for i in range(len(messages) - 1))
+    ):
+        marked = _mark_last_block(messages[-1], marker, _ANTHROPIC_BLOCK_TYPES)
+        if marked is not None:
+            body["messages"] = messages.copy()
+            body["messages"][-1] = marked
+            applied = True
+    return applied
+
+
+def maybe_add_prompt_cache_control(
+    dialect: Dialect,
+    body: dict[str, Any],
+    base_url: str,
+    cache_retention: CacheRetention | None = None,
+) -> dict[str, Any]:
+    """Return a request body with prompt-cache markers when eligible.
+
+    Only Anthropic models on Prime Inference/OpenRouter are touched, and only
+    when the caller has not already set any cache marker. The original body is
+    left untouched; edited lists and blocks are copied.
+    """
+    if dialect.name not in {"anthropic_messages", "chat_completions"}:
+        return body
+    if not _is_gateway(base_url) or not _is_anthropic_model(body):
+        return body
+    retention = resolve_cache_retention(cache_retention)
+    if retention == "none":
+        return body
+    if _has_caller_marker(body):
+        return body
+
+    marker = _cache_marker(retention)
+    updated = dict(body)
+
+    applied = (
+        _mark_anthropic_messages(updated, marker)
+        if dialect.name == "anthropic_messages"
+        else _mark_chat(updated, marker)
+    )
+    return updated if applied else body

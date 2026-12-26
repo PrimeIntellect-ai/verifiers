@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from typing import Any, Self
 
 import httpx
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 import verifiers.v1 as vf
 
@@ -32,9 +32,9 @@ class OpenEnvConfig(vf.TasksetConfig):
     use_docker: bool = False
     """Use OpenEnv's Docker provider instead of the default UV provider. The engine
     runs host-side (in the eval process), so this needs Docker on the host."""
-    provider_kwargs: dict[str, Any] = {}
+    provider_kwargs: dict[str, Any] = Field(default_factory=dict)
     """Extra arguments for OpenEnv's provider (`GenericEnvClient.from_env`)."""
-    resets: list[dict[str, Any]] = [{}]
+    resets: list[dict[str, Any]] = Field(default_factory=lambda: [{}])
     """One finite task per set of arguments passed to OpenEnv's `reset`."""
 
     @model_validator(mode="after")
@@ -45,7 +45,9 @@ class OpenEnvConfig(vf.TasksetConfig):
 
 
 class OpenEnvTask(vf.Task[OpenEnvData]):
-    pass
+    def passed(self, trace: vf.Trace) -> None:
+        # Each OpenEnv env sums rewards on its own scale; a task for one env defines success.
+        return None
 
 
 def parse_action(message: str, action_schema: dict[str, Any]) -> dict[str, Any]:
@@ -141,7 +143,6 @@ class OpenEnvTaskset(vf.Taskset[OpenEnvTask, OpenEnvConfig]):
         for idx, reset in enumerate(config.resets):
             yield OpenEnvTask(
                 OpenEnvData(
-                    idx=idx,
                     name=f"{source}#{idx}",
                     prompt=None,
                     env=config.env,

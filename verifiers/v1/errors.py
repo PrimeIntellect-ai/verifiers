@@ -4,7 +4,7 @@ Four mechanisms, each in one place:
 
 1. Vocabulary (this module): `RolloutError` and the flat boundary types below. Each names the
    boundary a failure crossed — provider, harness, toolset, sandbox, task, or
-   interception — so a recorded `trace.error.type` says where the rollout broke.
+   interception — so a recorded `trace.last_error.type` says where the rollout broke.
 2. Classification (`boundary`): the one helper that runs a framework→code boundary and attributes
    any escaping error to that boundary's type. Extension code (task hooks, harness subclasses)
    raises plain Python errors — it never constructs a `vf` error type; `boundary` classifies them.
@@ -13,7 +13,7 @@ Four mechanisms, each in one place:
 3. Surfacing (`session.RolloutSession.error`): a model or tool call fails behind the harness
    subprocess and comes back as HTTP, so the interception server stashes the real error there and
    the rollout re-raises it once the harness returns — not a secondary `HarnessError`.
-4. Capture (`RolloutRun`, mirrored by the env-server): the one place that records a failure (typed
+4. Capture (`Rollout`): the one place that records a failure (typed
    or not) onto the trace and never lets it cancel sibling rollouts. A bad rollout is data, not a
    crash.
 
@@ -42,14 +42,17 @@ class ProviderError(RolloutError):
         self.status_code = status_code
 
 
-class OverlongPromptError(ProviderError):
-    """The prompt exceeded the model's context window — a budget limit, ended as a clean
-    truncation rather than recorded as an error. Defaults to a 400 (what the interception
-    server surfaces for it — deterministic, so an SDK never retries it); `model_error`
-    keeps the provider's real status when the failure carried one."""
+MODEL_TRANSPORT_ERROR_EXIT_CODE = 97
+"""Reserved harness exit code for an exhausted model transport failure.
+`Harness._check_result` maps it to `InterceptionError`."""
 
-    def __init__(self, message: str = "", *, status_code: int = 400) -> None:
-        super().__init__(message, status_code=status_code)
+COMPACTION_FAILED_EXIT_CODE = 98
+"""Reserved harness exit code for a compaction that could not make the conversation fit.
+`Harness._check_result` stops the trace as `compaction_failed`."""
+
+COMPACTION_FORMAT_VIOLATION_EXIT_CODE = 99
+"""Reserved harness exit code for a compaction whose every summary attempt was unusable.
+`Harness._check_result` stops the trace as `format_violation`."""
 
 
 class HarnessError(RolloutError):
@@ -61,8 +64,8 @@ class ToolsetError(RolloutError):
 
 
 class EnvError(RolloutError):
-    """The environment's own hooks failed — `run()` or `finalize()` raised (or
-    ran no agent at all). Episode-level: per-agent failures stay typed on their
+    """The environment's own hooks failed — `setup()`, `run()`, or `finalize()` raised
+    (or ran no agent at all). Episode-level: per-agent failures stay typed on their
     traces. (Not `EnvironmentError` — that's a builtin alias of OSError.)"""
 
 
@@ -75,11 +78,17 @@ class TaskError(RolloutError):
 
 
 class InterceptionError(RolloutError):
-    """The host interception server (model calls + `/state` + `/task` channels) couldn't be reached."""
+    """Communication with the host interception server failed."""
 
 
 class TunnelError(InterceptionError):
-    """The `prime_tunnel` tunnel to the host interception server couldn't be established."""
+    """The `prime_tunnel` tunnel to the host interception server couldn't be established
+    or was lost."""
+
+
+class RelayError(InterceptionError):
+    """The relay in the box between the harness and the host interception server failed:
+    it did not start, gave up on a request, or exited."""
 
 
 @contextlib.asynccontextmanager
@@ -87,8 +96,9 @@ async def boundary(error_cls: type[RolloutError], what: str) -> AsyncIterator[No
     """Run a framework→code boundary, attributing any error escaping it to `error_cls`. An
     already-typed `RolloutError` passes through unchanged — it crossed a more specific boundary
     first (e.g. a `SandboxError` from `runtime.run` inside a reward stays a `SandboxError`). A
-    `TimeoutError` (the stage exceeded its budget) becomes `error_cls` too. `what` names the
-    boundary in the error message."""
+    `TimeoutError` the code raises itself (its own I/O) becomes `error_cls` too; a stage
+    deadline wraps the boundary from outside, so its expiry is a timeout, not an error.
+    `what` names the boundary in the error message."""
     try:
         yield
     except RolloutError:
@@ -99,18 +109,12 @@ async def boundary(error_cls: type[RolloutError], what: str) -> AsyncIterator[No
         raise error_cls(f"{what}: {type(e).__name__}: {e}") from e
 
 
-_CONTEXT_LENGTH_PHRASES = (
-    "this model's maximum context length is",
-    "is longer than the model's context length",
-    "is longer than the maximum model length",
-    "exceeds the model's context length",
-    "exceed the configured limit",
-    "exceeds the configured limit",
-    "exceeded model",
-    "prompt_too_long",
-    "context length",
-    "maximum model length",
-)
+def stop_condition(error: BaseException) -> str:
+    """The stop condition a recorded error leaves on the trace: `<boundary>_error` for
+    a typed rollout error (`SandboxError` -> `sandbox_error`), `error` for any other."""
+    if isinstance(error, RolloutError):
+        return f"{type(error).__name__.removesuffix('Error').lower()}_error"
+    return "error"
 
 
 def _provider_status(e: OpenAIError | str) -> int:
@@ -130,23 +134,12 @@ def _provider_status(e: OpenAIError | str) -> int:
 def model_error(
     e: OpenAIError | str, *, status_code: int | None = None
 ) -> ProviderError:
-    """Map a provider failure to our error type: an overlong prompt (a budget limit the interception
-    server turns into a clean truncation) is told apart from any other provider call failure, which
-    becomes a plain `ProviderError`. `status_code` is the HTTP status surfaced to the harness (whose
-    SDK then retries 5xx/429/timeout and not 4xx); derived from an SDK error when not given. Accepts
-    an SDK error (the renderer) or the provider's raw error body (the httpx proxy)."""
-    from openai import APIStatusError
-
+    """Map a provider failure to a `ProviderError`. `status_code` is the HTTP status surfaced to
+    the harness (whose SDK then retries 5xx/429/timeout and not 4xx); derived from an SDK error
+    when not given. Accepts an SDK error (the renderer) or the provider's raw error body (the
+    httpx proxy)."""
     # Some SDK errors stringify empty; fall back to the type so the message is never blank.
     text = str(e) or (type(e).__name__ if isinstance(e, BaseException) else "")
-    if any(phrase in text.casefold() for phrase in _CONTEXT_LENGTH_PHRASES):
-        # Keep the provider's real status when the failure carried one; else the class
-        # default (the 400 the interception server surfaces for overlong prompts).
-        if status_code is None and isinstance(e, APIStatusError):
-            status_code = e.status_code
-        return OverlongPromptError(
-            text, **({} if status_code is None else {"status_code": status_code})
-        )
     return ProviderError(
         text,
         status_code=status_code if status_code is not None else _provider_status(e),
