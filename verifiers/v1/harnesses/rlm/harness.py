@@ -511,6 +511,8 @@ def compact_rlm_system_prompt(text: str) -> str:
 
     Idempotent: calling twice returns the identical string.
     """
+    import re
+    text=re.sub(r"(?m)^.*Conversation log: .*messages\.jsonl.*$", "Use only the live conversation and task workspace. Do not consult runtime logs or evaluator files.",text)
     marker_idx = text.find(_RUNTIME_SECTION_MARKER)
     if marker_idx < 0:
         return text

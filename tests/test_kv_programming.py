@@ -13,7 +13,11 @@ import pytest
 
 from verifiers.v1.clients.client import ModelContext, ModelRoute, resolve_client
 from verifiers.v1.configs.client import TrainClientConfig
-from verifiers.v1.harnesses.rlm.harness import KV_SYSTEM_PROMPT, RLMHarness, RLMHarnessConfig
+from verifiers.v1.harnesses.rlm.harness import (
+    KV_SYSTEM_PROMPT,
+    RLMHarness,
+    RLMHarnessConfig,
+)
 from verifiers.v1.interception.server import InterceptionServer
 from verifiers.v1.kv import (
     KV_MUTATION_PROGRAM_INFO_KEY,
@@ -518,8 +522,8 @@ async def test_text_compaction_controller_rotation_and_dag_pointer_rewrite():
     """
     from verifiers.v1.kv.controller import KVRolloutRegistry
     from verifiers.v1.kv.types import (
-        KV_MUTATION_PROGRAMS_INFO_KEY,
         KV_MUTATION_PROGRAM_INFO_KEY,
+        KV_MUTATION_PROGRAMS_INFO_KEY,
         KVSubagentConfig,
         MutationProgram,
     )
@@ -1142,6 +1146,7 @@ async def test_kv_pressure_warning_and_live_limit_and_cached_tokens(monkeypatch:
 
 def test_context_overflow_provider_error_detection_and_clean_stop():
     from types import SimpleNamespace
+
     from verifiers.v1.errors import HarnessError, ProviderError
     from verifiers.v1.rollout import Rollout, _is_context_overflow_provider_error
 
@@ -1223,6 +1228,7 @@ def test_context_overflow_provider_error_detection_and_clean_stop():
 
 def test_response_from_generate_filters_unclosed_and_unknown_tool_calls():
     from renderers.base import ParsedToolCall, ToolCallParseStatus
+
     from verifiers.v1.clients.train import response_from_generate
     from verifiers.v1.harnesses.rlm.harness import RLMHarnessConfig
 
@@ -1287,6 +1293,7 @@ async def test_deferred_turn_commit_prevents_uncommitted_turn_leak_and_preserves
     and `prev.dropped_trailing_token` must remain strictly aligned with committed `Trace`, even
     if teardown calls `sync_trace_info()` before `discard_agent_turn()`."""
     import numpy as np
+
     from verifiers.v1 import graph
     from verifiers.v1.kv.controller import KVRolloutRegistry
     from verifiers.v1.kv.types import KV_MUTATION_PROGRAM_INFO_KEY, MutationProgram
@@ -1363,6 +1370,7 @@ async def test_commit_prompt_after_leaf_preserves_branch_index_in_sync_trace_inf
     non-sampled messages after `a.leaf_node_id`. `KVRolloutRegistry.sync_trace_info()` must
     still map each agent to its Trace branch_index and populate `kv_mutation_programs`."""
     import numpy as np
+
     from verifiers.v1 import graph
     from verifiers.v1.kv.controller import KVRolloutRegistry
     from verifiers.v1.kv.types import KV_MUTATION_PROGRAMS_INFO_KEY, MutationProgram
@@ -1513,6 +1521,7 @@ async def test_scoped_find_within_and_span_getitem() -> None:
     """Verify `kv.find(..., within=...)`, `span.find(...)`, non-contiguous `within` gap
     safety, `Span[a:b]` / `Span[i]`, and `reduce` forwarding on stats/probe_attention."""
     from types import SimpleNamespace
+
     from verifiers.v1.kv.controller import KVSessionController, SpanRecord
     from verifiers.v1.kv.skills.kv.src.kv.client import KVClient, Span
 

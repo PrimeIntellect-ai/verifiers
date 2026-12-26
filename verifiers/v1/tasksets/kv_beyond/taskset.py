@@ -7,7 +7,7 @@ from typing import Any, Literal
 import verifiers.v1 as vf
 from pydantic import Field, PositiveInt
 
-from verifiers.v1.kv.metrics import extract_kv_telemetry
+from verifiers.v1.kv.metrics import efficiency_credit, extract_kv_telemetry
 from verifiers.v1.tasksets.kv_beyond.generator import (
     ALL_ARCHETYPES,
     ArchetypeName,
@@ -38,7 +38,7 @@ class KVBeyondTaskConfig(vf.TaskConfig):
     partial_credit_weight: float = Field(default=0.0, ge=0.0, le=1.0)
     """0.0 = strict exact match; >0 blends graded field_accuracy."""
     kv_efficiency_bonus_weight: float = Field(default=0.0, ge=0.0, le=0.5)
-    """Strictly correctness-gated bonus (+w * kv_c_kv_savings) added ONLY when exact_match == 1.0."""
+    """Strictly correctness-gated bonus (fixed-reference absolute cost credit) added ONLY when exact_match == 1.0."""
 
 
 class KVBeyondTask(vf.Task[KVBeyondTaskData, BeyondState, KVBeyondTaskConfig]):
@@ -47,27 +47,24 @@ class KVBeyondTask(vf.Task[KVBeyondTaskData, BeyondState, KVBeyondTaskConfig]):
         return [BeyondToolset(config.tools)]
 
     def _collect_predictions(self, trace: vf.Trace) -> dict[str, Any]:
-        preds: dict[str, Any] = {}
-        if trace.state is not None and isinstance(trace.state.submitted_answers, dict):
-            preds.update(trace.state.submitted_answers)
-        # Also merge final `<answer>...</answer>` JSON (primary path for single-turn query tasks,
-        # and fallback if multi-turn model emitted fields in final reply)
-        final_parsed = parse_json_answer(str(trace.last_reply or ""))
-        for k, v in final_parsed.items():
-            if k not in preds:
-                preds[k] = v
-        return preds
+        if trace.state is None or not trace.state.query_served: return {}
+        if self.data.archetype=='demand01':
+            from .feed import parse
+            if trace.state.cursor!=len(self.data.items) or trace.state.turns_submitted:return {}
+            return parse(str(trace.last_reply or ""),self.data.expected)
+        return parse_json_answer(str(trace.last_reply or ""))
 
     @vf.reward(weight=1.0)
     async def accuracy(self, trace: vf.Trace) -> float:
         preds = self._collect_predictions(trace)
+        if self.data.archetype=='demand01':return float(preds==self.data.expected and len(preds)==4)
         exact, frac, _hits = score_dict_answer(preds, self.data.expected)
         w = float(self.config.partial_credit_weight)
         base = (1.0 - w) * exact + w * frac
         eff_w = float(self.config.kv_efficiency_bonus_weight)
-        if eff_w > 0.0 and exact >= 1.0:
+        if eff_w > 0.0 and exact >= 1.0 and trace.stop_condition == "agent_completed" and not trace.is_truncated:
             tel = extract_kv_telemetry(trace)
-            return base + eff_w * tel["kv_c_kv_savings"]
+            return base + eff_w * efficiency_credit(trace, tel)
         return base
 
     @vf.metric
@@ -87,6 +84,10 @@ class KVBeyondTask(vf.Task[KVBeyondTaskData, BeyondState, KVBeyondTaskConfig]):
         total = max(1, len(self.data.items))
         cur = int(trace.state.cursor) if trace.state is not None else 0
         return float(cur) / float(total)
+
+    @vf.metric
+    async def kv_real_c_kv(self, trace: vf.Trace) -> float:
+        return extract_kv_telemetry(trace)["kv_real_c_kv"]
 
     @vf.metric
     async def kv_c_kv_savings(self, trace: vf.Trace) -> float:
@@ -133,6 +134,12 @@ class KVBeyondTaskset(vf.Taskset[KVBeyondTask, KVBeyondTasksetConfig]):
                 if self.config.archetype is not None
                 else ALL_ARCHETYPES[idx % len(ALL_ARCHETYPES)]
             )
+            if self.config.archetype_kwargs.get("feed")=="demand01":
+                from .feed import episode
+                d=episode(idx,self.config.split)
+                data=KVBeyondTaskData(idx=offset,name=d["id"],split=self.config.split,**d)
+                tasks.append(KVBeyondTask(data,self.config.task))
+                continue
             spec = generate_beyond_episode(
                 archetype=arch,
                 split=self.config.split,

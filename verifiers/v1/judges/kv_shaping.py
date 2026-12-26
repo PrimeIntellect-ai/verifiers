@@ -1,18 +1,4 @@
-"""Deterministic zero-LLM judge plugin for universal correctness-gated KV efficiency & compaction shaping.
-
-Runs after every task's own ``@vf.reward`` methods (via ``TaskConfig.judges``), reads the
-task's already-recorded primary reward (``trace.reward``), records full DAG-aware KV
-telemetry metrics onto ``trace``, and emits a bounded shaping delta:
-
-* When solved (``base_reward >= min_correct_reward``):
-    - If ``kv_compactions == 0`` and ``kv_evicted_tokens >= min_evicted_tokens``:
-      ``+ base_scale * c_kv_bonus_weight * kv_c_kv_savings``
-    - If ``kv_compactions > 0``:
-      ``- base_scale * min(max_compaction_penalty, compaction_penalty * kv_compactions)``
-      (never awards ``c_kv_bonus`` for savings produced by emergency compaction)
-* When unsolved (``base_reward < min_correct_reward``): ``0.0`` (never rewards failures
-  or creates negative-reward incentives to give up early).
-"""
+"""Final correctness-gated absolute KV cost bonus and compaction penalty."""
 
 from __future__ import annotations
 
@@ -21,7 +7,7 @@ from pydantic import Field
 from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import Judge
-from verifiers.v1.kv.metrics import extract_kv_telemetry
+from verifiers.v1.kv.metrics import efficiency_credit, extract_kv_telemetry
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 
@@ -41,7 +27,7 @@ class KVShapingJudgeConfig(JudgeConfig):
     min_correct_reward: float = Field(default=0.5, ge=0.0, le=1.0)
     """Minimum primary task reward required before any KV bonus/penalty applies."""
     min_evicted_tokens: int = Field(default=512, ge=0)
-    """Minimum KV-evicted tokens required before `c_kv_bonus_weight` activates."""
+    """Legacy config field. Absolute cost credit has no eviction threshold."""
     scale_by_base_reward: bool = True
     """Multiply shaping delta by `min(1.0, base_reward)` for continuous scorers (e.g. Oolong)."""
     record_telemetry_metrics: bool = True
@@ -66,9 +52,6 @@ class KVShapingJudge(Judge[float, KVShapingJudgeConfig]):
 
         scale = min(1.0, max(0.0, base_reward)) if self.config.scale_by_base_reward else 1.0
         compactions = int(round(telemetry.get("kv_compactions", 0.0)))
-        evicted = float(telemetry.get("kv_evicted_tokens", 0.0))
-        savings = float(telemetry.get("kv_c_kv_savings", 0.0))
-
         if compactions > 0:
             pen = min(
                 self.config.max_compaction_penalty,
@@ -76,10 +59,9 @@ class KVShapingJudge(Judge[float, KVShapingJudgeConfig]):
             )
             return -scale * pen
 
-        if evicted >= float(self.config.min_evicted_tokens) and savings > 0.0:
-            return scale * self.config.c_kv_bonus_weight * savings
-
-        return 0.0
+        if base_reward < 1.0 or "num_compactions" not in trace.metrics:
+            return 0.0
+        return self.config.c_kv_bonus_weight * efficiency_credit(trace, telemetry)
 
 
 __all__ = ["KVShapingJudge", "KVShapingJudgeConfig"]

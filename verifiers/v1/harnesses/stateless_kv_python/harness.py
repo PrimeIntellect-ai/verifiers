@@ -325,6 +325,12 @@ class StatelessKVPythonHarness(Harness[StatelessKVPythonHarnessConfig]):
                         return ProgramResult(exit_code=code, stdout="", stderr=detail)
 
                     message = completion.choices[0].message
+                    # A malformed tool message cannot safely be replayed as input.
+                    if any(not valid_arguments(c.function.arguments) for c in message.tool_calls or []):
+                        trace.record_metric("invalid_tool_arguments",1.)
+                        trace.record_reward("v9",0.)
+                        stop_reason="invalid_tool_arguments"
+                        break
                     messages.append(message.model_dump(exclude_none=True))
                     if not message.tool_calls:
                         break
@@ -390,7 +396,7 @@ class StatelessKVPythonHarness(Harness[StatelessKVPythonHarnessConfig]):
                                         limit = int(self.config.kv_live_limit_tokens)
                                         est_chunk = len(content) // 4
                                         warn_at = int(limit * self.config.kv_warn_fraction)
-                                        if live + est_chunk >= warn_at:
+                                        if warn_at > 0 and live + est_chunk >= warn_at:
                                             pct = 100.0 * (live + est_chunk) / max(limit, 1)
                                             content = (
                                                 f"{content}\n\n[KV WARNING] Live KV is {live:,} tokens "
@@ -425,3 +431,10 @@ class StatelessKVPythonHarness(Harness[StatelessKVPythonHarnessConfig]):
         if stop_reason is not None:
             trace.stop(stop_reason)
         return ProgramResult(exit_code=0, stdout="", stderr="")
+
+
+def valid_arguments(raw):
+    try:
+        return isinstance(json.loads(raw),dict)
+    except (TypeError,ValueError,RecursionError):
+        return False

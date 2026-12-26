@@ -7,7 +7,7 @@ from typing import Any, Literal
 import verifiers.v1 as vf
 from pydantic import Field, PositiveInt
 
-from verifiers.v1.kv.metrics import extract_kv_telemetry
+from verifiers.v1.kv.metrics import efficiency_credit, extract_kv_telemetry
 from verifiers.v1.tasksets.kv_stream.generator import (
     FamilyName,
     generate_stream_episode,
@@ -34,7 +34,7 @@ class KVStreamTaskConfig(vf.TaskConfig):
     partial_credit_weight: float = Field(default=0.0, ge=0.0, le=1.0)
     """Optional blend of field-fraction partial credit (default 0.0 = strict exact match)."""
     kv_efficiency_bonus_weight: float = Field(default=0.0, ge=0.0, le=0.5)
-    """Strictly correctness-gated bonus (+w * kv_c_kv_savings) added ONLY when exact_match == 1.0."""
+    """Strictly correctness-gated bonus (fixed-reference absolute cost credit) added ONLY when exact_match == 1.0."""
 
 
 class KVStreamTask(vf.Task[KVStreamTaskData, StreamState, KVStreamTaskConfig]):
@@ -49,9 +49,9 @@ class KVStreamTask(vf.Task[KVStreamTaskData, StreamState, KVStreamTaskConfig]):
         w = float(self.config.partial_credit_weight)
         base = (1.0 - w) * exact + w * frac
         eff_w = float(self.config.kv_efficiency_bonus_weight)
-        if eff_w > 0.0 and exact >= 1.0:
+        if eff_w > 0.0 and exact >= 1.0 and trace.stop_condition == "agent_completed" and not trace.is_truncated:
             tel = extract_kv_telemetry(trace)
-            return base + eff_w * tel["kv_c_kv_savings"]
+            return base + eff_w * efficiency_credit(trace, tel)
         return base
 
     @vf.metric
@@ -68,6 +68,10 @@ class KVStreamTask(vf.Task[KVStreamTaskData, StreamState, KVStreamTaskConfig]):
     async def chunks_read_fraction(self, trace: vf.Trace) -> float:
         total = max(1, len(self.data.chunks))
         return float(trace.state.cursor) / float(total)
+
+    @vf.metric
+    async def kv_real_c_kv(self, trace: vf.Trace) -> float:
+        return extract_kv_telemetry(trace)["kv_real_c_kv"]
 
     @vf.metric
     async def kv_c_kv_savings(self, trace: vf.Trace) -> float:
@@ -107,23 +111,34 @@ class KVStreamTaskset(vf.Taskset[KVStreamTask, KVStreamTasksetConfig]):
         tasks: list[KVStreamTask] = []
         for offset in range(int(self.config.num_tasks)):
             idx = int(self.config.start_idx) + offset
+            import random
+            rng=random.Random(f'v9-stream-{idx}')
             spec = generate_stream_episode(
                 split=self.config.split,
                 idx=idx,
                 family=self.config.family,
-                num_chunks=int(self.config.num_chunks),
-                target_chunk_chars=int(self.config.target_chunk_chars),
+                num_chunks=16 if idx%32<24 else rng.choice([16,17,18]),
+                target_chunk_chars=rng.choice([7000,9000,11500,13500]),
             )
+            pages=[]
+            for ch in spec.chunks:
+                body=ch["body"]
+                pieces=[body]
+                if idx%32>=24 and rng.random()<.4 and len(body)>4000:
+                    cut=body.find("\n",rng.randint(len(body)//4,len(body)*2//3))
+                    if 0<cut<len(body)-500: pieces=[body[:cut+1],body[cut+1:]]
+                assert "".join(pieces)==body
+                pages.extend({**ch,"body":piece} for piece in pieces)
             data = KVStreamTaskData(
                 idx=offset,
                 id=spec.task_id,
                 name=spec.task_id,
                 description=f"{spec.archetype}/{spec.family} ({spec.split}, {len(spec.chunks)} chunks, ~{spec.approx_total_tokens} tok)",
-                prompt=spec.prompt,
+                prompt=spec.prompt+("\nA logical chunk can span multiple variable-size pages. Each stream_next_chunk call returns one page. Read through the final page before answering. Use stream_status to check remaining pages." if len(pages)>len(spec.chunks) else ""),
                 family=spec.family,
                 archetype=spec.archetype,
                 split=spec.split,
-                chunks=spec.chunks,
+                chunks=pages,
                 expected=spec.expected,
                 approx_total_tokens=spec.approx_total_tokens,
             )

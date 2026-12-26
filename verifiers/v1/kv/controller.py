@@ -605,6 +605,7 @@ class KVSessionController:
 
     def pressure_warning(self) -> str | None:
         """Return a concise 1-line warning when live KV or cumulative trajectory approaches its cap."""
+        if self.kv_warn_fraction<=0: return None
         warnings: list[str] = []
         live = len(self.live_tokens)
         if self.kv_live_limit_tokens is not None and self.warn_at_tokens is not None:

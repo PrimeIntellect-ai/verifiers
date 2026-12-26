@@ -372,6 +372,8 @@ class Task(Generic[DataT, StateT, ConfigT]):
                 for key, value in items:
                     if value is not None:
                         trace.record_reward(key, value, judge.config.weight)
+            from verifiers.v1.kv.v9 import finalize
+            finalize(self,trace)
 
     @classmethod
     def data_type(cls) -> type[TaskData]:

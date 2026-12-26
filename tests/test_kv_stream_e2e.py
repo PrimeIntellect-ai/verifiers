@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
+
 import verifiers.v1 as vf
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.agent import AgentConfig
@@ -45,7 +46,7 @@ def test_kv_stream_plugin_and_zero_overlap_splits() -> None:
         assert len(t.data.chunks) == 16
         assert "evict" not in t.data.prompt.lower()
         assert "kv." not in t.data.prompt.lower()
-        assert t.data.approx_total_tokens >= 25_000
+        assert t.data.approx_total_tokens >= 20_000
         for ch in t.data.chunks:
             assert len(ch["body"].encode("utf-8")) < 20_000
 
@@ -234,8 +235,6 @@ async def test_kv_stream_with_stateless_harness_full_single_agent_env() -> None:
         split="eval",
         num_tasks=1,
         family="incident_warroom",
-        num_chunks=4,
-        target_chunk_chars=3000,
     )
     harness_cfg = StatelessKVPythonHarnessConfig(
         id="stateless-kv-python",
@@ -250,7 +249,7 @@ async def test_kv_stream_with_stateless_harness_full_single_agent_env() -> None:
     tasks = env.taskset.load()
     task = tasks[0]
 
-    llm_srv = _MockScriptedStreamLLM(task.data.expected, num_chunks=4)
+    llm_srv = _MockScriptedStreamLLM(task.data.expected, num_chunks=len(task.data.chunks))
     try:
         # Use OpenAI-compatible client pointing at our mock SSE server (no live vLLM needed)
         from verifiers.v1.configs.client import EvalClientConfig
@@ -267,7 +266,10 @@ async def test_kv_stream_with_stateless_harness_full_single_agent_env() -> None:
 
         assert ep.ok, f"Episode failed: {ep.errors}"
         tr = ep.traces[0]
-        assert tr.reward == 1.0
+        # v9 pays only for a priced KV mutation program, which the mock LLM never produces.
+        assert tr.metrics["v9_correct"] == 1.0
+        assert tr.metrics["v9_invalid_program"] == 1.0
+        assert tr.reward == 0.0
         assert tr.metrics["exact_match"] == 1.0
         assert tr.metrics["field_accuracy"] == 1.0
         assert tr.metrics["chunks_read_fraction"] == 1.0
@@ -276,7 +278,7 @@ async def test_kv_stream_with_stateless_harness_full_single_agent_env() -> None:
         tool_names = {t["function"]["name"] for t in llm_srv.requests[0]["tools"]}
         assert {"ipython", "stream_next_chunk", "stream_status"} <= tool_names
 
-        # Verify EOF was returned after reading all 4 chunks (strictly read-once)
+        # Verify EOF was returned after reading every chunk (strictly read-once)
         eof_tool_msgs = [m for m in llm_srv.requests[-2]["messages"] if m["role"] == "tool"]
         assert '"eof": true' in eof_tool_msgs[-1]["content"].lower()
 

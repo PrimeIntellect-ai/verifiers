@@ -26,7 +26,6 @@ from verifiers.v1.errors import (
     ToolsetError,
     boundary,
 )
-from verifiers.v1.harnesses.utils.compaction import CONTEXT_OVERFLOW_MARKERS
 from verifiers.v1.grading import (
     grade_task,
     score_shared,
@@ -35,6 +34,7 @@ from verifiers.v1.grading import (
 )
 from verifiers.v1.harness import Harness, HarnessSession
 from verifiers.v1.harnesses.codex import CodexHarness
+from verifiers.v1.harnesses.utils.compaction import CONTEXT_OVERFLOW_MARKERS
 from verifiers.v1.interception import Interception, serve_interception
 from verifiers.v1.interception.relay import RELEASE_ATTEMPTS, Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
@@ -765,6 +765,7 @@ class Rollout:
                         if kv_engine_urls
                         else client_cfg.base_url
                     )
+                    self.trace.info["v9_limit"] = hcfg.kv_live_limit_tokens
                     kv_controller = KVRolloutRegistry(
                         trace=self.trace,
                         vllm_base_url=kv_base_url,
@@ -2190,6 +2191,7 @@ class Rollout:
                 await self._stack.aclose()
             trace.is_completed = True
             trace.ok = not self._failed
+            if self._failed and "v9" in trace.rewards: trace.record_reward("v9",0.)
             now = time.time()
             for span in (
                 trace.timing.boot,

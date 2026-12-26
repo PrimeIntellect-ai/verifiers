@@ -1979,51 +1979,12 @@ def generate_stream_episode(
     raise ValueError(f"Unknown kv-stream family: {fam!r}")
 
 
-def parse_answer_json(reply: str) -> dict[str, Any] | None:
-    """Extract the JSON dict from `<answer>...</answer>` (or last JSON object in reply)."""
-    import re
+from verifiers.v1.kv.strict import parse as parse_answer_json
 
-    m = re.search(r"<answer>\s*(.*?)\s*</answer>", reply or "", flags=re.DOTALL | re.IGNORECASE)
-    cand = m.group(1).strip() if m else (reply or "").strip()
-    cand = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand, flags=re.IGNORECASE).strip()
-    try:
-        parsed = json.loads(cand)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        pass
-    objs = list(re.finditer(r"\{[^{}]*\}", reply or "", flags=re.DOTALL))
-    for match in reversed(objs):
-        try:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            continue
-    return None
-
-
-def score_answer(reply: str, expected: dict[str, Any]) -> tuple[float, float, dict[str, bool]]:
-    """Return (exact_match_reward, field_fraction, per_field_hits)."""
-    parsed = parse_answer_json(reply)
-    hits: dict[str, bool] = {}
-    if not isinstance(parsed, dict):
-        return 0.0, 0.0, {k: False for k in expected}
-
-    for k, exp_v in expected.items():
-        got_v = parsed.get(k)
-        if isinstance(exp_v, int):
-            try:
-                hits[k] = int(got_v) == exp_v
-            except (TypeError, ValueError):
-                hits[k] = False
-        else:
-            hits[k] = str(got_v or "").strip() == str(exp_v).strip()
-
-    frac = sum(1 for ok in hits.values() if ok) / max(1, len(expected))
-    exact = 1.0 if all(hits.values()) else 0.0
-    return exact, frac, hits
-
+def score_answer(reply,expected):
+    parsed=parse_answer_json(reply)
+    hits={k:k in parsed and str(parsed[k]).strip()==str(v).strip() for k,v in expected.items()}
+    return float(bool(expected) and parsed.keys()==expected.keys() and all(hits.values())),sum(hits.values())/max(len(hits),1),hits
 
 __all__ = [
     "ArchetypeName",

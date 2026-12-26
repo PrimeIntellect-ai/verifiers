@@ -1103,6 +1103,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
             "max_total_tokens",
             "max_turn_tokens",
             "compaction_failed",
+            "kv_context_exceeded",
         ):
             return True
         last = next((c for c in reversed(self.calls) if c.error is None), None)

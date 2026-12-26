@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -213,4 +214,13 @@ def extract_kv_telemetry(trace: Any) -> dict[str, float]:
         return zeros
 
 
-__all__ = ["extract_kv_telemetry"]
+def efficiency_credit(trace: Any, telemetry: Mapping[str, float]) -> float:
+    """Final-only credit. A fixed reference cannot be inflated by adding history."""
+    cost = telemetry.get("kv_real_c_kv", 0.0)
+    if (trace.stop_condition != "agent_completed" or trace.is_truncated
+            or telemetry.get("kv_compactions", 0) or not math.isfinite(cost) or cost <= 0):
+        return 0.0
+    return 12_000_000.0 / (12_000_000.0 + cost)
+
+
+__all__ = ["extract_kv_telemetry", "efficiency_credit"]

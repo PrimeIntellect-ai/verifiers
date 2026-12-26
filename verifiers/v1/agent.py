@@ -1240,6 +1240,12 @@ class Agent:
         """Resolve one run's runtime config, pairing checks, timeouts,
         interception — shared by `run` and `interaction`."""
         harness = self.harness
+        if getattr(harness.config,"kv_programming",False):
+            from verifiers.v1.kv.v9 import budget
+            limit=budget(task)
+            harness=type(harness)(harness.config.model_copy(update={
+                "kv_live_limit_tokens":limit,"kv_warn_fraction":0.,
+                "append_to_system_prompt":f"Live KV cache limit: {limit:,} tokens. Exceeding this limit terminates the session."}))
         skills = [*task.data.skills, *harness.config.skills]
         if skills:
             # Skill installations can hold run-specific state, such as RLM's package environment.

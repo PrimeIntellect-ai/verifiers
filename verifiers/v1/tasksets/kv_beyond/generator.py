@@ -861,32 +861,7 @@ def generate_beyond_episode(
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
 
 
-def parse_json_answer(text: str) -> dict[str, Any]:
-    """Extract the last JSON object from `<answer>...</answer>` or raw reply text."""
-    m_all = _ANSWER_RE.findall(text or "")
-    candidates = [m_all[-1].strip()] if m_all else []
-    candidates.append((text or "").strip())
-    for cand in candidates:
-        if not cand:
-            continue
-        # Strip optional markdown code fences
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand.strip(), flags=re.IGNORECASE)
-        try:
-            obj = json.loads(cleaned)
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            pass
-        # Fallback: find last {...} block
-        for match in reversed(list(re.finditer(r"\{[^{}]*\}", cleaned, re.DOTALL))):
-            try:
-                obj = json.loads(match.group(0))
-                if isinstance(obj, dict):
-                    return obj
-            except Exception:
-                continue
-    return {}
-
+from verifiers.v1.kv.strict import parse as parse_json_answer
 
 def _norm(val: Any) -> str:
     return re.sub(r"\s+", " ", str(val or "").strip()).lower()
@@ -897,9 +872,9 @@ def score_dict_answer(
     expected: dict[str, Any],
 ) -> tuple[float, float, dict[str, bool]]:
     """Return `(exact_match, field_accuracy, per_field_hits)`."""
-    if not expected:
-        return 1.0, 1.0, {}
-    pred_norm = {_norm(k): _norm(v) for k, v in (predicted or {}).items()}
+    pred_norm = {_norm(k): _norm(v) for k,v in predicted.items()}
+    if not expected or len(pred_norm)!=len(predicted) or set(pred_norm)!={_norm(k) for k in expected}:
+        return 0.,0.,{k:False for k in expected}
     hits: dict[str, bool] = {}
     for k, exp_v in expected.items():
         got = pred_norm.get(_norm(k), "")
