@@ -60,9 +60,8 @@ def _answer_text(content: str | None) -> str | None:
     if not content:
         return None
     end = content.rfind("</think>")
-    if end >= 0:
-        return content[end + len("</think>") :]
-    return None if "<think>" in content else content
+    answer = content[end + len("</think>") :] if end >= 0 else content
+    return None if "<think>" in answer else answer
 
 
 def parse_judge_choice(
