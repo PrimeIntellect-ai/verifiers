@@ -349,6 +349,10 @@ class KVTrainClient(TrainClient):
                     and prompt_ids[: len(prev_prefix)] == prev_prefix
                 )
                 if not prefix_matches:
+                    # A renderer may have yielded while a sibling advanced
+                    # or replaced this session. Do not rotate that newer state.
+                    if prepared != ctrl._checkpoint() or ctrl.staged_ops:
+                        raise ProviderError("KV session changed while rendering this turn", status_code=409)
                     if not isinstance(kv_controller, KVRolloutRegistry):
                         raise ProviderError("Rendered prompt diverged from the parked KV session", status_code=409)
                     ctrl = await kv_controller.rotate_agent_controller(ctrl.agent_id)

@@ -2262,3 +2262,73 @@ async def test_cancelled_snapshot_unwinds_remote_clone_before_unlocking_parent()
     finally:
         finish.set()
         await reg.close()
+
+
+@pytest.mark.asyncio
+async def test_rotation_preserves_pending_turn_and_publishes_replacement_before_remote_close():
+    from verifiers.v1.kv.controller import AgentBusyError, KVRolloutRegistry
+
+    reg = KVRolloutRegistry(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def close_old(path, json):
+        if not old._needs_rotation:
+            pytest.fail("rotated a busy session")
+        assert json["session_id"] == old.session_id
+        started.set()
+        await finish.wait()
+
+    reg._http.post = close_old
+    try:
+        old = await reg.get_or_create_agent("root")
+        old.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2], completion_ids=[3], completion_logprobs=[0.0])
+        old.state = "GENERATING"
+        with pytest.raises(AgentBusyError):
+            await reg.rotate_agent_controller("root")
+        old.state = "IDLE_PARKED"
+        async with old._lock:
+            with pytest.raises(AgentBusyError):
+                await reg.rotate_agent_controller("root")
+        assert reg.agent_order == ["root"] and old.agent_id == "root"
+        old._needs_rotation = True
+        task = asyncio.create_task(reg.rotate_agent_controller("root"))
+        await asyncio.wait_for(started.wait(), 1)
+        fresh = reg.agents["root"]
+        assert fresh is not old and reg.agents["root__seg0"] is old
+        with pytest.raises(AgentBusyError):
+            await reg.rotate_agent_controller("root")
+        task.cancel()
+        await asyncio.sleep(0)
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await reg.get_or_create_agent("root") is fresh
+        assert reg.agent_order == ["root__seg0", "root"]
+        fresh._require_parked()
+    finally:
+        finish.set()
+        await reg.close()
+
+
+@pytest.mark.asyncio
+async def test_broken_trace_does_not_prevent_remote_cleanup():
+    from verifiers.v1.kv.controller import KVRolloutRegistry
+
+    reg = KVRolloutRegistry(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    reg._http.post = AsyncMock()
+    agents = [await reg.get_or_create_agent(name) for name in ("root", "sibling")]
+    for agent in agents:
+        agent.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2], completion_ids=[3], completion_logprobs=[0.0])
+
+    def broken():
+        raise ValueError("cannot serialize trace")
+
+    reg.sync_trace_info = broken
+    for agent in agents:
+        agent._on_sync = broken
+    with pytest.raises(ValueError, match="cannot serialize trace"):
+        await reg.close()
+    assert {call.kwargs["json"]["session_id"] for call in reg._http.post.await_args_list} == {
+        agent.session_id for agent in agents
+    }
+    assert reg._http.is_closed

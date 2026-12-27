@@ -1005,8 +1005,8 @@ class KVSessionController:
             if source is not None:
                 source._turn_users.remove(done)
 
-    def _require_parked(self, *, unlocked: bool = True, reader: bool = False) -> None:
-        if self._closed or self._needs_rotation:
+    def _require_parked(self, *, unlocked: bool = True, reader: bool = False, rotating: bool = False) -> None:
+        if self._closed or (self._needs_rotation and not rotating):
             raise RuntimeError("KV session closed or interrupted, cannot edit its cache")
         if self.state == "GENERATING" or (not reader and self._turn_users) or (unlocked and self._lock.locked()):
             raise AgentBusyError(f"KV session {self.agent_id!r} is busy")
@@ -1438,7 +1438,7 @@ class KVSessionController:
             return await self.commit()
         raise ValueError(f"Unknown KV control-plane op: {op!r}")
 
-    async def close(self) -> None:
+    async def close(self, *, sync_trace: bool = True) -> None:
         """Guarantee vLLM session or snapshot cleanup so 0 KV blocks ever leak, even on cancellation."""
         if self._closed:
             return
@@ -1453,7 +1453,6 @@ class KVSessionController:
                     await asyncio.wait(self._turn_users)
                 async with self._lock:
                     self._clear_staged()
-                    self.sync_trace_info()
                 # The first reply can be lost after vLLM parked the session.
                 if self._session_started or self._turn_sent:
                     async with asyncio.timeout(10.0):
@@ -1472,6 +1471,8 @@ class KVSessionController:
                         await self._http.aclose()
                     except Exception:
                         pass
+                if sync_trace:
+                    self.sync_trace_info()
 
         cleanup_task = asyncio.create_task(_remote_cleanup())
         try:
@@ -1763,7 +1764,12 @@ class KVRolloutRegistry:
         targeting it, closes its parked vLLM session to reclaim GPU blocks immediately, and
         returns a clean controller bound to `agent_id` for the new post-compaction branch.
         """
+        if self._closed:
+            raise RuntimeError("KV registry is closed")
         old_ctrl = self.agents[agent_id]
+        # Never archive an in-flight turn, mutation, snapshot or import source.
+        # Interrupted sessions may rotate even though they cannot accept edits.
+        old_ctrl._require_parked(rotating=True)
         rot_idx = self._rotation_counts.get(agent_id, 0) + 1
         self._rotation_counts[agent_id] = rot_idx
         archived_id = f"{agent_id}__seg{rot_idx - 1}"
@@ -1789,9 +1795,6 @@ class KVRolloutRegistry:
                     if op.src_agent_id == agent_id:
                         op.src_agent_id = archived_id
 
-        # Free the old parked vLLM KV session immediately (zero block leak across compactions)
-        await old_ctrl.close()
-
         base_sess = f"kv_{self.trace.id}" if agent_id == self.root_agent_id else f"kv_{self.trace.id}_a{len(self.agent_order)}"
         new_ctrl = self._new_controller(
             agent_id=agent_id,
@@ -1802,8 +1805,14 @@ class KVRolloutRegistry:
             keep_kv=old_ctrl.keep_kv,
             persistent=old_ctrl.persistent,
         )
+        # Publish the entire rewrite before the first suspension. If remote
+        # cleanup is cancelled the registry must still have a usable root.
         self.agents[agent_id] = new_ctrl
         self.agent_order.append(agent_id)
+        async with new_ctrl._lock:
+            await old_ctrl.close()
+        if self._closed or new_ctrl._closed:
+            raise RuntimeError("KV session closed during rotation")
         return new_ctrl
 
     # ------------------------------------------------------------------
@@ -2190,7 +2199,6 @@ class KVRolloutRegistry:
         if self._closed:
             return
         self._closed = True
-        self.sync_trace_info()
 
         async def _close_all() -> None:
             try:
@@ -2198,15 +2206,19 @@ class KVRolloutRegistry:
                 for aid in reversed(self.agent_order):
                     ctrl = self.agents.get(aid)
                     if ctrl is not None and not ctrl._closed:
-                        await ctrl.close()
+                        await ctrl.close(sync_trace=False)
                 for snap in list(self.snapshots.values()):
                     if not snap._closed:
-                        await snap.close()
+                        await snap.close(sync_trace=False)
             finally:
                 try:
                     await self._http.aclose()
                 except Exception:
                     pass
+
+            # Persist once after draining writers and releasing pages. An
+            # invalid trace must never prevent cleanup of the remaining agents.
+            self.sync_trace_info()
 
         cleanup_task = asyncio.create_task(_close_all())
         try:
