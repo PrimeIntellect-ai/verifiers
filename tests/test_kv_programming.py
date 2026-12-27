@@ -2073,3 +2073,71 @@ async def test_search_and_eviction_respect_role_gaps_utf8_boundaries_tags_and_pi
         assert ctrl.find_text("😀")[0]["length"] == 4
     finally:
         await ctrl.close()
+
+
+@pytest.mark.asyncio
+async def test_measured_merge_restores_scales_in_order_and_rejects_cursor_drift():
+    ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    ctrl.record_turn(turn_idx=0, vllm_input_token_ids=list(range(32)), completion_ids=[55], completion_logprobs=[-2.0])
+    calls = []
+    drift = False
+
+    async def rpc(op, payload):
+        calls.append((op, payload))
+        if op == "anatomy":
+            return {"measured_merges": True, "unit_block_size": 4}
+        ops = payload["mutation_ops"]
+        result = {
+            "records": [{"op": x["op"], "details": {"swa_starts": [4, 4, 4]}} for x in ops],
+            "new_num_computed_tokens": 33 if drift else 32,
+        }
+        if op == "apply_measured_batch":
+            norm = dict(layer_id=1, pass_idx=2, kind="swa_attn", k_norm_mean=1.0, v_norm_mean=1.0)
+            return {**result, "pre_norms": [norm], "post_norms": [norm | {"k_norm_mean": 0.5}]}
+        assert op == "apply_batch"
+        return result
+
+    ctrl._rpc = rpc
+    try:
+        for start in (0, 16):
+            ctrl.stage(dict(kind="merge", positions=[start, start + 1], src_groups=[[8, 9]], evict_sources=False))
+        await ctrl.commit()
+        assert [op for op, _ in calls] == ["anatomy", "apply_measured_batch", "apply_measured_batch", "apply_batch"]
+        assert [p["measure"]["offset"] for op, p in calls if op == "apply_measured_batch"] == [0, 1]
+        recorded = ctrl.program.segments[0].edits_after_turn
+        assert [op.op for op in recorded] == ["copy_span_kv", "scale_kv"] * 2
+        assert all(op.swa_starts == [4, 4, 4] for op in recorded)
+        assert recorded[1].k_scale == round(2**0.8, 6) and recorded[3].positions == [16, 17]
+        drift = True
+        ctrl.stage(dict(kind="scale", positions=[0, 1], k_scale=0.5))
+        with pytest.raises(ValueError, match="KV length"):
+            await ctrl.commit()
+        assert ctrl._needs_rotation and len(recorded) == 4
+    finally:
+        await ctrl.close()
+
+
+@pytest.mark.asyncio
+async def test_undiscovered_block_size_uses_token_eviction_and_is_retried():
+    ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1", unit_block_size=4)
+    ctrl.record_turn(turn_idx=0, vllm_input_token_ids=list(range(32)), completion_ids=[55], completion_logprobs=[-2.0])
+    calls = []
+
+    async def rpc(op, payload):
+        calls.append(op)
+        if op == "anatomy":
+            if calls.count("anatomy") == 1:
+                raise TimeoutError()
+            return {"unit_block_size": 8}
+        return {}
+
+    ctrl._rpc = rpc
+    try:
+        ctrl.stage(dict(kind="evict", positions=list(range(8))))
+        rec = await ctrl.commit()
+        assert rec["ops"] == ["evict_and_compact_tokens"]
+        ctrl.stage(dict(kind="evict", positions=list(range(8))))
+        rec = await ctrl.commit()
+        assert rec["ops"] == ["evict_blocks"] and ctrl.unit_block_size == 8
+    finally:
+        await ctrl.close()

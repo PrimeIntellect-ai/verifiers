@@ -28,7 +28,12 @@ from typing import Any, Literal
 import httpx
 import numpy as np
 
-from verifiers.v1.kv.optimizer import compile_staged_ops, validate_merge_weights
+from verifiers.v1.kv.optimizer import (
+    CompileResult,
+    MergeNormAnchor,
+    compile_staged_ops,
+    validate_merge_weights,
+)
 from verifiers.v1.kv.types import (
     KV_MUTATION_PROGRAM_INFO_KEY,
     KV_MUTATION_PROGRAMS_INFO_KEY,
@@ -55,6 +60,35 @@ _READ_ONLY_OPS = frozenset(
     {"info", "turns", "messages", "read_text", "find", "stats", "probe_attention", "staged"}
 )
 _WRITE_OPS = frozenset({"tag", "untag", "pin", "unpin", "stage", "reset_staged", "commit"})
+
+
+def _merge_scales(
+    anchor: MergeNormAnchor, pre: list[dict[str, Any]], post: list[dict[str, Any]],
+) -> list[MutationOp]:
+    """Damped restoration of reference norms per layer and pass, journaled as ordinary scales."""
+    def key(row):
+        return int(row["layer_id"]), int(row["pass_idx"]), str(row["kind"])
+
+    def scale(old, new):
+        p, q = float(old or 0.0), float(new or 0.0)
+        return min(max((p / q) ** 0.8, 0.5), 4.0) if p > 1e-6 and q > 1e-6 else 1.0
+
+    before = {key(row): row for row in pre}
+    scales = []
+    for row in post:
+        lid, visit, kind = key(row)
+        previous = before.get((lid, visit, kind))
+        if previous is None:
+            continue
+        ks = scale(previous.get("k_norm_mean"), row.get("k_norm_mean"))
+        vs = scale(previous.get("v_norm_mean"), row.get("v_norm_mean"))
+        if abs(ks - 1.0) > 0.005 or abs(vs - 1.0) > 0.005:
+            scales.append(MutationOp(
+                op="scale_kv", scope=kind, positions=list(anchor.dst_positions),
+                layer_ids=[lid], passes=[visit], heads=list(anchor.heads) if anchor.heads is not None else None,
+                k_scale=round(ks, 6), v_scale=round(vs, 6),
+            ))
+    return scales
 
 
 def _contiguous_runs(candidates: list[Sequence[int]]):
@@ -234,7 +268,9 @@ class KVSessionController:
         if self._anatomy is None:
             try:
                 self._anatomy = await self._rpc("anatomy", {})
-                pool = await self._rpc("pool_stats", {})
+                pool = self._anatomy
+                if not isinstance(pool, dict) or "unit_block_size" not in pool:
+                    pool = await self._rpc("pool_stats", {})
                 if isinstance(pool, dict):
                     self._unit_block_size_from_pool(pool)
                     self._free_blocks = pool.get("free_blocks")
@@ -242,12 +278,14 @@ class KVSessionController:
                 self._extract_sliding_window(self._anatomy)
             except Exception as exc:
                 logger.debug("Failed to fetch vLLM KV anatomy: %s", exc)
-                self._anatomy = {}
-        return self._anatomy
+                # Do not cache a transient failure. Without a confirmed page
+                # size the compiler will issue exact token drops instead.
+                self._anatomy = None
+        return self._anatomy or {}
 
     def _unit_block_size_from_pool(self, pool: dict[str, Any]) -> None:
         ubs = pool.get("unit_block_size")
-        if isinstance(ubs, int) and ubs > 0:
+        if type(ubs) is int and ubs > 0:
             self.unit_block_size = ubs
             self._unit_block_size_discovered = True
             if self._on_unit_block_size is not None:
@@ -577,8 +615,9 @@ class KVSessionController:
     # Public Agent API Operations
     # ------------------------------------------------------------------
     async def info(self, *, verbose: bool = False) -> dict[str, Any]:
+        cached = self._anatomy is not None
         anatomy = await self.ensure_anatomy()
-        if self._session_started and not self._closed:
+        if cached and self._session_started and not self._closed:
             try:
                 pool = await self._rpc("pool_stats", {})
                 if isinstance(pool, dict):
@@ -1128,18 +1167,20 @@ class KVSessionController:
         self._clear_staged()
         return {"cleared": dropped}
 
-    async def _apply_batch(self, ops: list[MutationOp]) -> None:
+    async def _apply_batch(
+        self, ops: list[MutationOp], measure: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Record live cache residency with the exact ops handed to the trainer."""
         if self._needs_rotation:
             raise RuntimeError("Cannot edit a session whose last operation was interrupted")
         try:
-            result = await self._rpc(
-                "apply_batch",
-                {"req_id": self.session_id, "mutation_ops": [op.to_dict() for op in ops]},
-            )
+            payload = {"req_id": self.session_id, "mutation_ops": [op.to_dict() for op in ops]}
+            if measure is not None:
+                payload["measure"] = measure
+            result = await self._rpc("apply_measured_batch" if measure is not None else "apply_batch", payload)
             self._applied_batches += 1
             if not isinstance(result, dict):
-                raise RuntimeError("Missing KV mutation response")
+                raise TypeError("Missing KV mutation response")
             if result.get("free_blocks") is not None:
                 self._free_blocks = int(result["free_blocks"])
             records = result.get("records")
@@ -1149,11 +1190,63 @@ class KVSessionController:
                         raise ValueError("Mismatched mutation record in KV batch")
                     details = rec.get("details") or {}
                     op.record_layout(details)
+            if measure is not None and (records is None or "pre_norms" not in result or "post_norms" not in result):
+                raise ValueError("Incomplete measured merge response")
+            return result
         except BaseException:
             # A timeout or failed rank can leave only part of the program
             # applied. Do not continue a trace against an uncertain cache.
             self._needs_rotation = True
             raise
+
+    async def _merge_norms(self, anchor: MergeNormAnchor, positions: list[int]) -> list[dict[str, Any]]:
+        result = await self._rpc("kv_stats", {
+            "req_id": self.session_id, "positions": positions, "scope": anchor.scope,
+            "layer_ids": anchor.layer_ids, "passes": anchor.passes, "heads": anchor.heads,
+            "reduce": "summary", "norms_only": True,
+        })
+        return result["layers"]
+
+    async def _execute_compiled(self, compiled: CompileResult) -> list[MutationOp]:
+        """Preserve the order of every edit, including scales derived from live norms."""
+        measured = bool((self._anatomy or {}).get("measured_merges"))
+        executed: list[MutationOp] = []
+        pending: list[MutationOp] = []
+        cursor = 0
+        result = {}
+        for anchor in compiled.merge_norm_anchors:
+            pending.extend(compiled.ops[cursor : anchor.op_start])
+            merge = compiled.ops[anchor.op_start : anchor.op_end]
+            if measured:
+                measure = {
+                    "offset": len(pending),
+                    "ref_positions": anchor.ref_positions,
+                    "dst_positions": anchor.dst_positions,
+                }
+                pending.extend(merge)
+                result = await self._apply_batch(pending, measure)
+                pre, post = result["pre_norms"], result["post_norms"]
+            else:
+                # Engines predating measured batches still support ordered
+                # probes. Do not retry a write if a response is ambiguous.
+                if pending:
+                    await self._apply_batch(pending)
+                pre = await self._merge_norms(anchor, anchor.ref_positions)
+                result = await self._apply_batch(merge)
+                post = await self._merge_norms(anchor, anchor.dst_positions) if pre else []
+                pending.extend(merge)
+            executed.extend(pending)
+            pending = _merge_scales(anchor, pre, post)
+            cursor = anchor.op_end
+        pending.extend(compiled.ops[cursor:])
+        if pending:
+            result = await self._apply_batch(pending)
+            executed.extend(pending)
+
+        expected = len(self.live_tokens) + len(compiled.appended_tokens) - len(compiled.evicted_positions)
+        if result.get("new_num_computed_tokens", expected) != expected:
+            raise ValueError("Engine and controller disagree on the committed KV length")
+        return executed
 
     async def commit(self) -> dict[str, Any]:
         """Coalesce, lower, and atomically execute all staged KV ops on the live vLLM session/snapshot."""
@@ -1176,7 +1269,7 @@ class KVSessionController:
                     self.staged_ops,
                     live_len=tokens_before,
                     pinned_positions=self._pinned,
-                    unit_block_size=self.unit_block_size,
+                    unit_block_size=self.unit_block_size if self._unit_block_size_discovered else 0,
                 )
             finally:
                 self._clear_staged()
@@ -1196,119 +1289,7 @@ class KVSessionController:
                 }
 
             t0 = time.perf_counter()
-            executed_ops: list[MutationOp] = []
-            if self._session_started:
-                if not compiled.merge_norm_anchors:
-                    await self._apply_batch(compiled.ops)
-                    executed_ops = list(compiled.ops)
-                else:
-                    # Execute around each `preserve_norm=True` merge anchor so we restore
-                    # per-(layer, pass) K/V norms after convex averaging while keeping
-                    # exact 1:1 MVCC replay parity via journaled `scale_kv` ops.
-                    cursor = 0
-                    for anchor in compiled.merge_norm_anchors:
-                        pre_chunk = compiled.ops[cursor : anchor.op_start]
-                        if pre_chunk:
-                            await self._apply_batch(pre_chunk)
-                            executed_ops.extend(pre_chunk)
-
-                        pre_stats: dict[str, Any] | None = None
-                        try:
-                            pre_stats = await self._rpc(
-                                "kv_stats",
-                                {
-                                    "req_id": self.session_id,
-                                    "positions": anchor.ref_positions,
-                                    "scope": anchor.scope,
-                                    "layer_ids": anchor.layer_ids,
-                                    "passes": anchor.passes,
-                                    "heads": anchor.heads,
-                                    "reduce": "summary",
-                                    "norms_only": True,
-                                },
-                            )
-                        except Exception as exc:
-                            logger.debug("preserve_norm pre kv_stats skipped: %s", exc)
-
-                        merge_chunk = compiled.ops[anchor.op_start : anchor.op_end]
-                        if merge_chunk:
-                            await self._apply_batch(merge_chunk)
-                            executed_ops.extend(merge_chunk)
-
-                        if isinstance(pre_stats, dict) and pre_stats.get("layers"):
-                            try:
-                                post_stats = await self._rpc(
-                                    "kv_stats",
-                                    {
-                                        "req_id": self.session_id,
-                                        "positions": anchor.dst_positions,
-                                        "scope": anchor.scope,
-                                        "layer_ids": anchor.layer_ids,
-                                        "passes": anchor.passes,
-                                        "heads": anchor.heads,
-                                        "reduce": "summary",
-                                        "norms_only": True,
-                                    },
-                                )
-                            except Exception as exc:
-                                logger.debug("preserve_norm post kv_stats skipped: %s", exc)
-                                post_stats = None
-
-                            if isinstance(post_stats, dict) and post_stats.get("layers"):
-                                pre_map = {
-                                    (int(l["layer_id"]), int(l["pass_idx"]), str(l["kind"])): (
-                                        float(l.get("k_norm_mean") or 0.0),
-                                        float(l.get("v_norm_mean") or 0.0),
-                                    )
-                                    for l in pre_stats["layers"]
-                                }
-                                renorm_ops: list[MutationOp] = []
-                                for l in post_stats["layers"]:
-                                    key = (int(l["layer_id"]), int(l["pass_idx"]), str(l["kind"]))
-                                    if key not in pre_map:
-                                        continue
-                                    pk, pv = pre_map[key]
-                                    qk = float(l.get("k_norm_mean") or 0.0)
-                                    qv = float(l.get("v_norm_mean") or 0.0)
-                                    # Damped per-(layer, pass) restoration (exp=0.8) brings merged
-                                    # noisy entries back near the K/V norm manifold without pushing
-                                    # shared/static tokens above QK L2 clip thresholds.
-                                    ks = (
-                                        min(max((pk / qk) ** 0.8, 0.5), 4.0)
-                                        if pk > 1e-6 and qk > 1e-6
-                                        else 1.0
-                                    )
-                                    vs = (
-                                        min(max((pv / qv) ** 0.8, 0.5), 4.0)
-                                        if pv > 1e-6 and qv > 1e-6
-                                        else 1.0
-                                    )
-                                    if abs(ks - 1.0) > 0.005 or abs(vs - 1.0) > 0.005:
-                                        renorm_ops.append(
-                                            MutationOp(
-                                                op="scale_kv",
-                                                scope=str(l["kind"]),
-                                                positions=list(anchor.dst_positions),
-                                                layer_ids=[int(l["layer_id"])],
-                                                passes=[int(l["pass_idx"])],
-                                                heads=list(anchor.heads)
-                                                if anchor.heads is not None
-                                                else None,
-                                                k_scale=round(ks, 6),
-                                                v_scale=round(vs, 6),
-                                            )
-                                        )
-                                if renorm_ops:
-                                    await self._apply_batch(renorm_ops)
-                                    executed_ops.extend(renorm_ops)
-                        cursor = anchor.op_end
-
-                    tail_chunk = compiled.ops[cursor:]
-                    if tail_chunk:
-                        await self._apply_batch(tail_chunk)
-                        executed_ops.extend(tail_chunk)
-            else:
-                executed_ops = list(compiled.ops)
+            executed_ops = await self._execute_compiled(compiled) if self._session_started else list(compiled.ops)
 
             # Update authoritative journal & live physical span map
             if self.is_snapshot:
@@ -1512,7 +1493,7 @@ class KVRolloutRegistry:
         self._closed: bool = False
 
     def _on_controller_unit_block_size(self, ubs: int) -> None:
-        if isinstance(ubs, int) and ubs > 0:
+        if type(ubs) is int and ubs > 0:
             self.unit_block_size = ubs
             for ctrl in (*self.agents.values(), *self.snapshots.values()):
                 if not ctrl._unit_block_size_discovered:
