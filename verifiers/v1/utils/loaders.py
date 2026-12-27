@@ -92,6 +92,9 @@ def _import_plugin(plugin_id: str, kind: str, group: str) -> ModuleType:
     try:
         return importlib.import_module(target)
     except ModuleNotFoundError as e:
+        # The plugin exists if the failure came from one of its imports.
+        if e.name != target:
+            raise
         if kind == "harness" and plugin_id == "default":
             raise ModuleNotFoundError(
                 "the `default` harness was renamed to `bash`: "
