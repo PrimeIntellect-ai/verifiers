@@ -19,7 +19,8 @@ import asyncio
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Literal
 
 import httpx
@@ -161,6 +162,8 @@ class KVSessionController:
         self._session_started: bool = bool(is_snapshot)
         self._closed: bool = False
         self._lock = asyncio.Lock()
+        self._staged_sources: dict[KVSessionController, tuple] = {}
+        self._applied_batches = 0
 
         # Semantic addressing structures (all positions are live physical indices)
         self._spans: list[SpanRecord] = []
@@ -299,13 +302,14 @@ class KVSessionController:
             try:
                 return await self.commit()
             except (ValueError, TypeError) as exc:
+                if self._needs_rotation:
+                    raise
                 logger.warning(
                     "Discarding invalid un-committed staged KV ops before next turn for %s: %s",
                     self.agent_id,
                     exc,
                 )
-                self.staged_ops.clear()
-                self._pending_append_count = 0
+                self._clear_staged()
                 return None
         return None
 
@@ -879,9 +883,47 @@ class KVSessionController:
             },
         )
 
+    def _require_parked(self, *, unlocked: bool = True) -> None:
+        if self._closed or self._needs_rotation:
+            raise RuntimeError("KV session closed or interrupted, cannot edit its cache")
+        if self.state == "GENERATING" or (unlocked and self._lock.locked()):
+            raise AgentBusyError(f"KV session {self.agent_id!r} is busy")
+
+    def _checkpoint(self) -> tuple:
+        return (
+            self.session_id, self.agent_id, self.current_checkpoint_coords(),
+            self.committed_epochs, len(self.fork_edits), len(self.live_tokens),
+        )
+
+    @asynccontextmanager
+    async def _commit_guard(self) -> AsyncIterator[None]:
+        """Keep each imported source at its journaled checkpoint until the last RPC."""
+        async with self._lock, AsyncExitStack() as sources:
+            self._require_parked(unlocked=False)
+            for source, expected in self._staged_sources.items():
+                if source is not self:
+                    # Avoid deadlocks between concurrent opposite-direction imports.
+                    if source._lock.locked():
+                        raise AgentBusyError(f"KV import source {source.agent_id!r} is busy")
+                    await sources.enter_async_context(source._lock)
+                if source._closed or source._needs_rotation or source._checkpoint() != expected:
+                    self._clear_staged()
+                    raise ValueError("KV import source changed after staging, select the source again")
+                source._require_parked(unlocked=False)
+            applied = self._applied_batches
+            try:
+                yield
+            except BaseException:
+                if applied != self._applied_batches:
+                    self._needs_rotation = True
+                raise
+
     def stage(self, op_dict: dict[str, Any]) -> dict[str, Any]:
         """Stage a high-level mutation op (resolved against current live + pending-append coordinates)."""
+        self._require_parked()
         kind = op_dict["kind"]
+        if kind == "import_span":
+            raise ValueError("Use import_span with a resolved source controller")
         positions = (
             self.resolve_positions(
                 op_dict.get("target", op_dict.get("positions")),
@@ -951,12 +993,18 @@ class KVSessionController:
         heads: list[int] | None = None,
     ) -> dict[str, Any]:
         """Stage a cross-agent/snapshot `import_span` (append if `dst_target is None`, else copy/blend)."""
+        self._require_parked()
+        src_ctrl._require_parked()
+        if not src_positions or any(type(p) is not int or not 0 <= p < len(src_ctrl.live_tokens) for p in src_positions):
+            raise ValueError("import_span requires live source positions")
         is_append = dst_target is None
         eff_scope = scope if scope is not None else ("all" if is_append else "all_attn")
         dst_pos: list[int] = []
         if not is_append:
             dst_pos = self.resolve_positions(dst_target, allow_pending_appends=True)
             n = min(len(src_positions), len(dst_pos))
+            if not n:
+                raise ValueError("import_span resolved to zero destination positions")
             src_positions = src_positions[:n]
             dst_pos = dst_pos[:n]
 
@@ -981,7 +1029,6 @@ class KVSessionController:
         if is_append:
             prospective_start = self._effective_live_len()
             prospective_end = prospective_start + len(src_positions)
-            self._pending_append_count += len(src_positions)
             span_positions = list(range(prospective_start, prospective_end))
         else:
             span_positions = list(dst_pos)
@@ -1003,6 +1050,9 @@ class KVSessionController:
             append=is_append,
             src_tokens=src_tokens,
         )
+        self._staged_sources.setdefault(src_ctrl, src_ctrl._checkpoint())
+        if is_append:
+            self._pending_append_count += len(src_positions)
         self.staged_ops.append(staged)
 
         preview = src_ctrl._preview_for(src_positions)
@@ -1034,10 +1084,15 @@ class KVSessionController:
             "span": span_dict,
         }
 
-    def reset_staged(self) -> dict[str, Any]:
-        dropped = len(self.staged_ops)
+    def _clear_staged(self) -> None:
         self.staged_ops.clear()
+        self._staged_sources.clear()
         self._pending_append_count = 0
+
+    def reset_staged(self) -> dict[str, Any]:
+        self._require_parked()
+        dropped = len(self.staged_ops)
+        self._clear_staged()
         return {"cleared": dropped}
 
     async def _apply_batch(self, ops: list[MutationOp]) -> None:
@@ -1049,6 +1104,7 @@ class KVSessionController:
                 "apply_batch",
                 {"req_id": self.session_id, "mutation_ops": [op.to_dict() for op in ops]},
             )
+            self._applied_batches += 1
             if not isinstance(result, dict):
                 raise RuntimeError("Missing KV mutation response")
             if result.get("free_blocks") is not None:
@@ -1068,7 +1124,7 @@ class KVSessionController:
 
     async def commit(self) -> dict[str, Any]:
         """Coalesce, lower, and atomically execute all staged KV ops on the live vLLM session/snapshot."""
-        async with self._lock:
+        async with self._commit_guard():
             if not self.staged_ops:
                 return {
                     "committed_ops": 0,
@@ -1090,8 +1146,7 @@ class KVSessionController:
                     unit_block_size=self.unit_block_size,
                 )
             finally:
-                self.staged_ops.clear()
-                self._pending_append_count = 0
+                self._clear_staged()
 
             if not compiled.ops:
                 return {
@@ -1321,10 +1376,14 @@ class KVSessionController:
             return
         self._closed = True
         self.state = "CLOSED"
-        self.sync_trace_info()
 
         async def _remote_cleanup() -> None:
             try:
+                # An import may still be reading this session. Prevent new
+                # leases immediately and wait to free its pages until it exits.
+                async with self._lock:
+                    self._clear_staged()
+                    self.sync_trace_info()
                 if self._session_started:
                     async with asyncio.timeout(10.0):
                         if self.is_snapshot:

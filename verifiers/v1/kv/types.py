@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 MutationOpType = Literal[
     "scale_kv",
@@ -79,6 +79,10 @@ class MutationOp:
         self._validate_layout()
 
     def __post_init__(self) -> None:
+        if self.op not in get_args(MutationOpType):
+            raise ValueError(f"Unknown KV operation: {self.op!r}")
+        if self.scope not in ("all_attn", "swa_attn", "full_attn", "sconv", "all"):
+            raise ValueError(f"Unknown KV scope: {self.scope!r}")
         self._validate_layout()
 
     def _validate_layout(self) -> None:
@@ -265,6 +269,19 @@ class StagedOp:
     src_session_id: str | None = None
     append: bool = False
     src_tokens: list[int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("evict", "keep_only", "scale", "affine", "copy", "merge", "import_span"):
+            raise ValueError(f"Unknown staged KV operation: {self.kind!r}")
+        if self.scope not in get_args(KVScope):
+            raise ValueError(f"Unknown KV scope: {self.scope!r}")
+        # Do not let mutable aliases change a staged selector before commit.
+        for key in ("layer_ids", "passes", "heads"):
+            ids = getattr(self, key)
+            if ids is not None:
+                if not isinstance(ids, (list, tuple)) or any(type(i) is not int or i < 0 for i in ids):
+                    raise ValueError(f"Invalid {key}, expected a sequence of nonnegative integers")
+                setattr(self, key, list(ids))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

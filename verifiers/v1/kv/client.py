@@ -231,6 +231,7 @@ class KVTrainClient(TrainClient):
 
         # Auto-flush any un-committed staged KV edits before starting the next turn
         await ctrl.prepare_next_turn()
+        prepared = ctrl._checkpoint()
 
         prompt_ids: list[int] | None = None
         prompt_attribution: RenderedTokens | None = None
@@ -321,6 +322,7 @@ class KVTrainClient(TrainClient):
                 )
                 if not prefix_matches and isinstance(kv_controller, KVRolloutRegistry):
                     ctrl = await kv_controller.rotate_agent_controller(ctrl.agent_id)
+                    prepared = ctrl._checkpoint()
                     if tokenizer is not None:
                         ctrl.bind_decoder(
                             lambda toks, _tok=tokenizer: _tok.decode(toks, skip_special_tokens=False)
@@ -395,8 +397,12 @@ class KVTrainClient(TrainClient):
                     f"KV session {ctrl.session_id!r} for agent {ctrl.agent_id!r} was closed/released before turn",
                     status_code=410,
                 )
-            expected_turn_idx = len(ctrl.program.segments)
-            ctrl.state = "GENERATING"
+            async with ctrl._lock:
+                ctrl._require_parked(unlocked=False)
+                if prepared != ctrl._checkpoint() or ctrl.staged_ops:
+                    raise ProviderError("KV session changed while rendering this turn", status_code=409)
+                expected_turn_idx = len(ctrl.program.segments)
+                ctrl.state = "GENERATING"
             returned_ok = False
             try:
                 try:

@@ -1942,3 +1942,73 @@ async def test_commit_journals_physical_windows_and_quarantines_interrupted_batc
         assert ctrl._rpc.await_count == 2
     finally:
         await ctrl.close()
+
+
+@pytest.mark.asyncio
+async def test_staged_import_requires_live_source_and_stable_checkpoint():
+    from verifiers.v1.kv.controller import AgentBusyError
+
+    def agent(name):
+        ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1", agent_id=name)
+        ctrl.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2, 3, 4], completion_ids=[5], completion_logprobs=[-0.2])
+        ctrl._anatomy = {}
+        ctrl._http.post = AsyncMock()
+        ctrl._rpc = AsyncMock(return_value={"free_blocks": 10})
+        return ctrl
+
+    src, dst = agent("src"), agent("dst")
+    try:
+        with pytest.raises(ValueError, match="live source"):
+            dst.stage_import(src_ctrl=src, src_positions=[0, 4])
+        with pytest.raises(ValueError, match="scope"):
+            dst.stage_import(src_ctrl=src, src_positions=[1], scope="typo")
+        assert dst._pending_append_count == 0
+        dst.stage_import(src_ctrl=src, src_positions=[0, 3])
+        src.stage({"kind": "scale", "positions": [0], "k_scale": 0.5})
+        await src.commit()  # same live length but another checkpoint
+        with pytest.raises(ValueError, match="changed after staging"):
+            await dst.commit()
+        assert not dst.staged_ops and dst._pending_append_count == 0
+        dst._rpc.assert_not_awaited()
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_import(op, payload):
+            entered.set()
+            await resume.wait()
+            return {"records": [{"op": "import_span_kv(append=True)"}]}
+
+        dst._rpc = wait_for_import
+        dst.stage_import(src_ctrl=src, src_positions=[0, 3])
+        pending = asyncio.create_task(dst.commit())
+        await asyncio.wait_for(entered.wait(), 2)
+        for ctrl in (src, dst):
+            with pytest.raises(AgentBusyError):
+                ctrl.stage({"kind": "evict", "positions": [1]})
+        releasing = asyncio.create_task(src.close())
+        await asyncio.sleep(0)
+        assert not releasing.done()
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(pending, releasing), 2)
+        assert dst.live_tokens == [1, 2, 3, 4, 1, 4]
+        assert dst.program.segments[-1].edits_after_turn[0].src_edit_idx == 1
+    finally:
+        await src.close()
+        await dst.close()
+
+
+@pytest.mark.asyncio
+async def test_controller_rejects_unknown_scopes_and_unresolved_imports_before_staging():
+    ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    try:
+        for invalid in (
+            {"kind": "scale", "scope": "swaa_attn"},
+            {"kind": "affine", "heads": [1, -1]},
+            {"kind": "bogus"},
+            {"kind": "import_span", "src_positions": [1]},
+        ):
+            with pytest.raises(ValueError):
+                ctrl.stage(invalid)
+        assert ctrl.staged_ops == []
+    finally:
+        await ctrl.close()
