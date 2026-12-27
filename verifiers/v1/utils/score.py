@@ -101,11 +101,28 @@ def parse_judge_choice(
 
     verdict = re.search(verdict_re, text_upper)
     if verdict:
-        match = re.search(choice_re, text_upper[verdict.end() :])
-        return choices_by_upper.get(match.group(1)) if match else None
+        # `verdict.end()` also indexes `text`: upper() keeps ASCII offsets.
+        rest = text[verdict.end() :].lstrip(" \t\n*_([{'\"")
+        matches = _find_choices(choice_re, rest)
+        return choices_by_upper.get(matches[0]) if matches else None
 
-    matches = re.findall(choice_re, text_upper)
+    matches = _find_choices(choice_re, text)
     return choices_by_upper.get(matches[-1]) if matches else None
+
+
+def _find_choices(choice_re: str, text: str) -> list[str]:
+    """Uppercased choices named in `text`, in order. A lowercase "a" counts only
+    when nothing but punctuation surrounds it; anywhere else it
+    is the English article, not a vote for choice A."""
+    found = []
+    for match in re.finditer(choice_re, text, re.IGNORECASE):
+        token = match.group(1)
+        if token == "a" and re.search(
+            r"\w", text[: match.start()] + text[match.end() :]
+        ):
+            continue
+        found.append(token.upper())
+    return found
 
 
 def verify_boxed_math_answer(
