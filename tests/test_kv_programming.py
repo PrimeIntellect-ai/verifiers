@@ -2153,3 +2153,112 @@ async def test_undiscovered_block_size_uses_token_eviction_and_is_retried():
         assert rec["ops"] == ["evict_blocks"] and ctrl.unit_block_size == 8
     finally:
         await ctrl.close()
+
+
+@pytest.mark.asyncio
+async def test_trajectory_budget_counts_sampled_bridge_once_even_with_empty_completion():
+    from verifiers.v1.kv.controller import KVRolloutRegistry
+
+    reg = KVRolloutRegistry(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    reg._http.post = AsyncMock()
+    try:
+        root = await reg.get_or_create_agent("root")
+        root.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2], completion_ids=[3, 4], completion_logprobs=[0.0] * 2)
+        root.record_turn(turn_idx=1, vllm_input_token_ids=[4, 5], completion_ids=[], completion_logprobs=[],
+                         defer_program_commit=True)
+        assert root.cumulative_tokens == reg._total_copacked_tokens() == 4
+        root.commit_pending_turn()
+        assert root.cumulative_tokens == reg._total_copacked_tokens() == 5
+        root.record_turn(turn_idx=2, vllm_input_token_ids=[6], completion_ids=[7], completion_logprobs=[0.0])
+        assert root.cumulative_tokens == reg._total_copacked_tokens() == 7
+        assert root.live_tokens == list(range(1, 7))
+    finally:
+        await reg.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_forks_share_one_snapshot_but_never_share_a_session():
+    from verifiers.v1.kv.controller import AgentBusyError, KVRolloutRegistry
+    from verifiers.v1.kv.types import KVSubagentConfig
+
+    reg = KVRolloutRegistry(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1",
+                            subagent_config=KVSubagentConfig(mode="shared_dag", max_parked_kv_sessions=6))
+    reg._http.post = AsyncMock()
+    try:
+        root = await reg.get_or_create_agent("root")
+        root._rpc = AsyncMock(return_value={"num_computed_tokens": 3})
+        root.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2, 3], completion_ids=[4], completion_logprobs=[0.0])
+        sid = (await reg.handle_rpc("snapshot"))["snapshot_id"]
+        snap = reg.snapshots[sid]
+        snap._rpc = AsyncMock(return_value={"free_blocks": 32})
+        children = []
+        for suffix in ("a", "b", "c"):
+            name = "shared-prefix-000-" + suffix
+            ticket = await reg.handle_rpc("register_spawn", {"snapshot_id": sid})
+            reg.strip_and_bind_spawn_ticket(name, {"messages": [{"content": ticket["prefix"] + "go"}]})
+            children.append(await reg.get_or_create_agent(name))
+        assert len({c.session_id for c in children}) == 3
+        with pytest.raises(AgentBusyError):
+            children[0].stage({"kind": "scale", "positions": [0]})
+        with children[0]._turn_request(), children[1]._turn_request():
+            assert len(snap._turn_users) == 2
+            with pytest.raises(AgentBusyError):
+                snap.stage({"kind": "scale", "positions": [0]})
+        snap.stage({"kind": "scale", "positions": [0], "k_scale": 1.5})
+        await snap.commit()
+        with pytest.raises(ValueError, match="snapshot changed"), children[2]._turn_request():
+            pytest.fail("A child must never read a later snapshot than its journal")
+        assert not children[2]._turn_sent
+        # No first response arrived. Remote sessions may already exist.
+        await reg.close()
+        closed = [call.kwargs["json"]["session_id"] for call in reg._http.post.await_args_list]
+        assert set(closed) == {root.session_id, children[0].session_id, children[1].session_id}
+    finally:
+        await reg.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_snapshot_unwinds_remote_clone_before_unlocking_parent():
+    from verifiers.v1.kv.controller import AgentBusyError, KVRolloutRegistry
+    from verifiers.v1.kv.types import KVSubagentConfig
+
+    reg = KVRolloutRegistry(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1",
+                            subagent_config=KVSubagentConfig(mode="fork"))
+    started, finish = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def clone(op, payload):
+        assert op == "clone_session"
+        started.set()
+        await finish.wait()
+        events.append(("clone", payload["snapshot_id"]))
+        return {"num_computed_tokens": 2}
+
+    async def post(path, json):
+        import httpx
+
+        if path == "/kv_lab_rpc":
+            events.append((json["op"], json["payload"]["snapshot_id"]))
+        return httpx.Response(200, request=httpx.Request("POST", "http://unused/"), json={"result": {}})
+
+    reg._http.post = post
+    try:
+        parent = await reg.get_or_create_agent("root")
+        parent._rpc = clone
+        parent.record_turn(turn_idx=0, vllm_input_token_ids=[1, 2], completion_ids=[], completion_logprobs=[])
+        task = asyncio.create_task(reg.handle_rpc("snapshot"))
+        await asyncio.wait_for(started.wait(), 2)
+        with pytest.raises(AgentBusyError):
+            parent.stage({"kind": "evict", "positions": [1]})
+        task.cancel()
+        await asyncio.sleep(0)
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert [k for k, _ in events] == ["clone", "release_snapshot"]
+        assert events[0][1] == events[1][1]
+        assert not reg.snapshots and reg._active_parked_count() == 1
+        assert not parent._lock.locked()
+    finally:
+        finish.set()
+        await reg.close()

@@ -449,8 +449,11 @@ class KVTrainClient(TrainClient):
                     if init_snapshot_id is not None:
                         turn_payload["init_snapshot_id"] = init_snapshot_id
                     kv_http = self._get_kv_http(ctrl.vllm_root)
-                    sent = True
-                    http_resp = await kv_http.post("/kv_lab/session/turn", json=turn_payload)
+                    with ctrl._turn_request():
+                        sent = True
+                        http_resp = await kv_http.post("/kv_lab/session/turn", json=turn_payload)
+                    if ctrl._closed:
+                        raise ProviderError("KV session closed while waiting for a turn", status_code=410)
                     if http_resp.status_code >= 400:
                         if http_resp.status_code == 400 and "maximum context length" in http_resp.text.lower():
                             sent = False  # refused before the streaming request changed

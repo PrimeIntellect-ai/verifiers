@@ -20,8 +20,8 @@ import re
 import secrets
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from itertools import accumulate, compress, islice
 from typing import Any, Literal
 
@@ -236,6 +236,9 @@ class KVSessionController:
         self._closed: bool = False
         self._lock = asyncio.Lock()
         self._staged_sources: dict[KVSessionController, tuple] = {}
+        self._init_source: tuple[KVSessionController, tuple] | None = None
+        self._turn_users: set[asyncio.Future[None]] = set()
+        self._turn_sent = False
         self._applied_batches = 0
 
         # Semantic addressing structures (all positions are live physical indices)
@@ -410,6 +413,7 @@ class KVSessionController:
         """
         self._session_started = True
         self.init_snapshot_id = None  # consumed on Turn 0
+        self._init_source = None
         if free_blocks is not None:
             self._free_blocks = int(free_blocks)
 
@@ -684,6 +688,7 @@ class KVSessionController:
         """Total logical tokens ever appended/generated on this session (MVCC Q-axis length)."""
         return sum(
             len(seg.input_token_ids) + len(seg.generated_token_ids)
+            - int(seg.dropped_trailing_token and len(seg.generated_token_ids) > 0)
             for seg in self.program.segments
         )
 
@@ -974,10 +979,36 @@ class KVSessionController:
             },
         )
 
-    def _require_parked(self, *, unlocked: bool = True) -> None:
+    @contextmanager
+    def _turn_request(self) -> Iterator[None]:
+        """Keep the first turn and its fork source alive through HTTP delivery.
+
+        Several children may read the same snapshot concurrently. No writer
+        may change it between validation and EngineCore hydrating the child.
+        """
+        source = None
+        if self._init_source is not None:
+            source, expected = self._init_source
+            source._require_parked(reader=True)
+            if source._checkpoint() != expected:
+                raise ValueError("Fork snapshot changed before first turn")
+        done = asyncio.get_running_loop().create_future()
+        self._turn_users.add(done)
+        if source is not None:
+            source._turn_users.add(done)
+        self._turn_sent = True
+        try:
+            yield
+        finally:
+            done.set_result(None)
+            self._turn_users.remove(done)
+            if source is not None:
+                source._turn_users.remove(done)
+
+    def _require_parked(self, *, unlocked: bool = True, reader: bool = False) -> None:
         if self._closed or self._needs_rotation:
             raise RuntimeError("KV session closed or interrupted, cannot edit its cache")
-        if self.state == "GENERATING" or (unlocked and self._lock.locked()):
+        if self.state == "GENERATING" or (not reader and self._turn_users) or (unlocked and self._lock.locked()):
             raise AgentBusyError(f"KV session {self.agent_id!r} is busy")
 
     def _checkpoint(self) -> tuple:
@@ -1012,6 +1043,8 @@ class KVSessionController:
     def stage(self, op_dict: dict[str, Any]) -> dict[str, Any]:
         """Stage a high-level mutation op (resolved against current live + pending-append coordinates)."""
         self._require_parked()
+        if self.init_snapshot_id is not None:
+            raise AgentBusyError("Edit the snapshot or wait for the child's first turn")
         kind = op_dict["kind"]
         if kind == "import_span":
             raise ValueError("Use import_span with a resolved source controller")
@@ -1085,6 +1118,8 @@ class KVSessionController:
     ) -> dict[str, Any]:
         """Stage a cross-agent/snapshot `import_span` (append if `dst_target is None`, else copy/blend)."""
         self._require_parked()
+        if self.init_snapshot_id is not None:
+            raise AgentBusyError("Wait for the child's first turn before importing")
         src_ctrl._require_parked()
         if not src_positions or any(type(p) is not int or not 0 <= p < len(src_ctrl.live_tokens) for p in src_positions):
             raise ValueError("import_span requires live source positions")
@@ -1414,10 +1449,13 @@ class KVSessionController:
             try:
                 # An import may still be reading this session. Prevent new
                 # leases immediately and wait to free its pages until it exits.
+                if self._turn_users:
+                    await asyncio.wait(self._turn_users)
                 async with self._lock:
                     self._clear_staged()
                     self.sync_trace_info()
-                if self._session_started:
+                # The first reply can be lost after vLLM parked the session.
+                if self._session_started or self._turn_sent:
                     async with asyncio.timeout(10.0):
                         if self.is_snapshot:
                             await self._rpc("release_snapshot", {"snapshot_id": self.session_id})
@@ -1506,6 +1544,7 @@ class KVRolloutRegistry:
         self.child_by_name: dict[tuple[str, str], str] = {}
         self.pending_spawns: dict[str, dict[str, Any]] = {}
         self.bound_spawns: dict[str, dict[str, Any]] = {}
+        self._pending_clones = 0
         self._closed: bool = False
 
     def _on_controller_unit_block_size(self, ubs: int) -> None:
@@ -1556,15 +1595,15 @@ class KVRolloutRegistry:
         return any(c.live_limit_exceeded for c in self.agents.values())
 
     def _active_parked_count(self) -> int:
-        active_agents = sum(1 for c in self.agents.values() if not c._closed and c._session_started)
+        active_agents = sum(
+            1 for c in self.agents.values()
+            if not c._closed and (c._session_started or c._turn_sent or c.init_snapshot_id is not None)
+        )
         active_snaps = sum(1 for s in self.snapshots.values() if not s._closed)
-        return active_agents + active_snaps
+        return active_agents + active_snaps + self._pending_clones
 
     def _total_copacked_tokens(self) -> int:
-        return sum(
-            sum(len(seg.input_token_ids) + len(seg.generated_token_ids) for seg in c.program.segments)
-            for c in self.agents.values()
-        )
+        return sum(c.cumulative_tokens for c in self.agents.values())
 
     # ------------------------------------------------------------------
     # InterceptionServer & KVTrainClient Integration Hooks
@@ -1611,6 +1650,8 @@ class KVRolloutRegistry:
 
     async def get_or_create_agent(self, agent_id: str | None) -> KVSessionController:
         """Return (or create & fork-hydrate) the `KVSessionController` for `agent_id`."""
+        if self._closed:
+            raise RuntimeError("KV registry is closed")
         aid = agent_id or self.root_agent_id or "root"
         if self.root_agent_id is None:
             self.root_agent_id = aid
@@ -1621,7 +1662,7 @@ class KVRolloutRegistry:
         if ctrl is not None:
             return ctrl
 
-        spec = self.bound_spawns.pop(aid, None) or {}
+        spec = self.bound_spawns.get(aid) or {}
         parent_id = spec.get("parent_id")
         if parent_id is None and aid != self.root_agent_id:
             parent_id = self.root_agent_id
@@ -1636,6 +1677,14 @@ class KVRolloutRegistry:
             # Auto-commit any staged edits on the editable snapshot before booting child!
             if snap_ctrl.staged_ops:
                 await snap_ctrl.commit()
+            async with snap_ctrl._lock:
+                if aid in self.agents:
+                    return self.agents[aid]
+                snap_ctrl._require_parked(unlocked=False, reader=True)
+                if self._closed:
+                    raise RuntimeError("KV registry is closed")
+                if self._active_parked_count() >= self.subagent_config.max_parked_kv_sessions:
+                    raise KVBudgetError("No free KV session for the bound snapshot")
             assert snap_ctrl.fork_from is not None
             fork_spec = ForkSpec(
                 parent_agent_id=snap_ctrl.fork_from.parent_agent_id,
@@ -1645,7 +1694,9 @@ class KVRolloutRegistry:
                 snapshot_id=str(snap_id),
             )
 
-        sess_id = f"kv_{self.trace.id}" if aid == self.root_agent_id else f"kv_{self.trace.id}_{aid[:12]}"
+        # Agent IDs can share a long common prefix. The chronological
+        # agent order only grows, including across controller rotations.
+        sess_id = f"kv_{self.trace.id}" if aid == self.root_agent_id else f"kv_{self.trace.id}_a{len(self.agent_order)}"
         ctrl = self._new_controller(
             agent_id=aid,
             session_id=sess_id,
@@ -1658,7 +1709,9 @@ class KVRolloutRegistry:
         if snap_ctrl is not None:
             snap_ctrl.clone_local_state_into(ctrl)
             ctrl.init_snapshot_id = str(snap_id)
+            ctrl._init_source = (snap_ctrl, snap_ctrl._checkpoint())
 
+        self.bound_spawns.pop(aid, None)
         self.agents[aid] = ctrl
         self.agent_order.append(aid)
         if parent_id is not None:
@@ -1739,7 +1792,7 @@ class KVRolloutRegistry:
         # Free the old parked vLLM KV session immediately (zero block leak across compactions)
         await old_ctrl.close()
 
-        base_sess = f"kv_{self.trace.id}" if agent_id == self.root_agent_id else f"kv_{self.trace.id}_{agent_id[:12]}"
+        base_sess = f"kv_{self.trace.id}" if agent_id == self.root_agent_id else f"kv_{self.trace.id}_a{len(self.agent_order)}"
         new_ctrl = self._new_controller(
             agent_id=agent_id,
             session_id=f"{base_sess}_c{rot_idx}",
@@ -1839,6 +1892,42 @@ class KVRolloutRegistry:
 
         return child
 
+    async def _clone_snapshot(self, source: KVSessionController, owner: str) -> dict[str, Any]:
+        """The caller holds the source lock through the local and remote snapshot."""
+        snap_id = f"snap_{secrets.token_hex(12)}"
+        turn_idx, edit_idx = source.current_checkpoint_coords()
+        snapshot = self._new_controller(
+            agent_id=snap_id, session_id=snap_id, parent_agent_id=source.agent_id, name=snap_id,
+            is_snapshot=True, fork_from=ForkSpec(source.agent_id, turn_idx, edit_idx, [], snap_id),
+        )
+        clone = asyncio.create_task(source._rpc(
+            "clone_session", {"src_req_id": source.session_id, "snapshot_id": snap_id},
+        ))
+        try:
+            result = await asyncio.shield(clone)
+            if self._closed or source._closed:
+                raise RuntimeError("KV session closed during snapshot creation")
+            if result.get("snapshot_id", snap_id) != snap_id or (
+                result.get("num_computed_tokens", len(source.live_tokens)) != len(source.live_tokens)
+            ):
+                raise ValueError("Engine returned an inconsistent snapshot")
+            source.clone_local_state_into(snapshot)
+        except BaseException:
+            # A release must not race ahead of a cancelled in-flight clone.
+            await asyncio.gather(clone, return_exceptions=True)
+            await snapshot.close()
+            raise
+        self.snapshots[snap_id] = snapshot
+        self.snapshot_owners[snap_id] = owner
+        return {
+            "snapshot_id": snap_id,
+            "parent_agent_id": source.agent_id,
+            "parent_turn_idx": turn_idx,
+            "parent_edit_idx": edit_idx,
+            "live_tokens": len(snapshot.live_tokens),
+            "free_blocks": result.get("free_blocks"),
+        }
+
     # ------------------------------------------------------------------
     # HTTP RPC Dispatch (called by InterceptionServer.handle_kv)
     # ------------------------------------------------------------------
@@ -1864,48 +1953,19 @@ class KVRolloutRegistry:
                 raise ValueError("Cannot snapshot an existing snapshot; edit the snapshot directly")
             if not src_ctrl._session_started:
                 raise RuntimeError("Cannot snapshot before Turn 0 has completed")
-            if self._active_parked_count() >= self.subagent_config.max_parked_kv_sessions:
-                raise KVBudgetError(
-                    f"KVBudgetError: max_parked_kv_sessions={self.subagent_config.max_parked_kv_sessions} reached; "
-                    "release unused snapshots or child KVs first"
-                )
-            # Auto-commit any pending edits on caller before taking the CoW snapshot
             if src_ctrl.staged_ops:
                 await src_ctrl.commit()
-
-            snap_id = f"snap_{secrets.token_hex(6)}"
-            rpc_res = await src_ctrl._rpc(
-                "clone_session",
-                {"src_req_id": src_ctrl.session_id, "snapshot_id": snap_id},
-            )
-            turn_idx, edit_idx = src_ctrl.current_checkpoint_coords()
-            fspec = ForkSpec(
-                parent_agent_id=src_ctrl.agent_id,
-                parent_turn_idx=turn_idx,
-                parent_edit_idx=edit_idx,
-                fork_edits=[],
-                snapshot_id=snap_id,
-            )
-            snap_ctrl = self._new_controller(
-                agent_id=snap_id,
-                session_id=snap_id,
-                parent_agent_id=src_ctrl.agent_id,
-                name=snap_id,
-                is_snapshot=True,
-                fork_from=fspec,
-            )
-            src_ctrl.clone_local_state_into(snap_ctrl)
-            snap_ctrl._session_started = True
-            self.snapshots[snap_id] = snap_ctrl
-            self.snapshot_owners[snap_id] = caller.agent_id
-            return {
-                "snapshot_id": snap_id,
-                "parent_agent_id": src_ctrl.agent_id,
-                "parent_turn_idx": turn_idx,
-                "parent_edit_idx": edit_idx,
-                "live_tokens": len(snap_ctrl.live_tokens),
-                "free_blocks": rpc_res.get("free_blocks") if isinstance(rpc_res, dict) else None,
-            }
+            async with src_ctrl._lock:
+                src_ctrl._require_parked(unlocked=False)
+                if self._closed:
+                    raise RuntimeError("KV registry is closed")
+                if self._active_parked_count() >= self.subagent_config.max_parked_kv_sessions:
+                    raise KVBudgetError("No free KV session for another snapshot")
+                self._pending_clones += 1
+                try:
+                    return await self._clone_snapshot(src_ctrl, caller.agent_id)
+                finally:
+                    self._pending_clones -= 1
 
         if op == "register_spawn":
             snap_id = p.get("snapshot_id")
