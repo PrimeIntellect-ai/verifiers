@@ -434,19 +434,19 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             # is replaced by a fresh directory. Ownership is set to the staging user
             # when switching from root, so a pre-existing /tests (e.g. mode 0700 owned
             # by agent_user) or missing /tests never blocks the non-root unpack.
-            # Also clear /tmp/tests.tgz first so an agent-planted file or symlink at
-            # that path cannot be written through by `runtime.write`.
             clear = (
                 "if [ -d /tests ] && [ ! -L /tests ]; then "
                 "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
                 'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p" || exit 1; fi; '
                 "done; "
                 "else rm -f /tests && mkdir /tests; fi"
-                f"{owner} && rm -rf /tmp/tests.tgz && "
+                f"{owner} && "
             )
-            # The archive holds the hidden tests: left in /tmp, it stays readable by
-            # whatever `test.sh` runs as another user, however /tests is protected.
-            stage = "tar -xzf /tmp/tests.tgz -C /tests && rm -f /tmp/tests.tgz"
+            # `$1` is the private directory that holds the archive (made below). It
+            # goes once the archive is unpacked, and also when unpacking fails: the
+            # archive holds the hidden tests, and left behind it would stay readable
+            # by whatever `test.sh` runs as another user.
+            stage = 'tar -xzf "$1/tests.tgz" -C /tests; s=$?; rm -rf -- "$1"; exit $s'
         # Verifier subprocesses can use different users; opening their log directory
         # requires its owner or root, even when it is already writable. A grading box
         # of its own starts with an empty log directory: anything already there came
@@ -463,15 +463,37 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 f"staging tests failed (exit {result.exit_code}): "
                 f"{(result.stderr or result.stdout).strip()[-500:]}"
             )
+        folder = ""
         if clear:
-            await runtime.write(
-                "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
-            )
+            # The agent's programs may still run, as its user, while the tests are
+            # staged. A fixed name in /tmp would let them create that file first: the
+            # write would then go into a file they own, which they could change before
+            # the unpack (or, where `fs.protected_regular` forbids writing into it,
+            # fail and leave the rollout unscored). `mktemp -d` makes a directory under
+            # a random name that only the staging user can open, so the archive
+            # unpacked is the one written.
+            made = await runtime.run(["mktemp", "-d", "/tmp/vf-tests.XXXXXX"], {})
+            folder = made.stdout.strip()
+            if made.exit_code or not folder.startswith("/tmp/vf-tests."):
+                raise TaskError(
+                    f"staging tests failed: could not make a private directory "
+                    f"(exit {made.exit_code}): "
+                    f"{(made.stderr or made.stdout).strip()[-500:]}"
+                )
+            try:
+                await runtime.write(
+                    f"{folder}/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
+                )
+            except Exception:
+                await runtime.run(["rm", "-rf", "--", folder], {})
+                raise
         result = await runtime.run(
             [
                 "sh",
                 "-c",
                 f"rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && {stage}",
+                "sh",
+                folder,
             ],
             {},
         )
